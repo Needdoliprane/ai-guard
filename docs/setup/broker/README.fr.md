@@ -421,6 +421,14 @@ Si le répertoire des journaux, le profil ou le namespace du journal requis est 
 
 La réponse contient les UUID et têtes confirmés des jobs acceptés, sans activité runtime, contenu métier ou total de workers. Utiliser un `operation_id` retourné avec `recovery-status` ci-dessus. La pagination accepte `--limit` de 1 à 100 et un UUID `--after` facultatif ; poursuivre seulement avec le `next_after` retourné. Un scan partiel fournit des problèmes explicites et aucune garantie de continuation ; des données absentes ne prouvent pas l'inactivité du runtime. La perte d'une ancre commune du journal refuse la lecture. Le scan peut encore lire jusqu'aux bornes configurées du journal ; une petite page ne garantit pas une faible latence. Un seul inventaire est en file ou en cours par writer retenu, même après timeout du demandeur. Cela ne préempte pas un scan en cours et ne réserve pas de place aux annulations.
 
+Avec un journal STOP retenu, lire l’assignation conservée du relais pour le job et le profil broker authentifié.
+
+```sh
+"$AIGUARD_BIN" broker recovery-relay-status --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION"
+```
+
+L’état `confirmed_retained_assignment` fournit l’identifiant de l’Arm worker d’origine, la révision source et son empreinte confirmée dans le journal du job. La lecture décrit les métadonnées durables. Consulter le motif indiqué si l’état est `unknown` ou si le broker demande une réconciliation.
+
 Pour une réconciliation explicite du même job accepté, quand contrôle et runtime requis sont disponibles :
 
 ```sh

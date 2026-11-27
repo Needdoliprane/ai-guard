@@ -413,6 +413,14 @@ If the required journal directory, profile or journal namespace is absent, valid
 
 The response contains confirmed accepted-job UUIDs and journal heads, not runtime activity, business payloads or a total worker count. Use a returned `operation_id` with `recovery-status` above. Pagination accepts `--limit` from 1 to 100 and an optional `--after` UUID; continue only with the returned `next_after`. A partial scan supplies issues and no continuation guarantee; missing data is not evidence of an idle runtime. Loss of a shared journal anchor fails the read. A scan can still read the journal's configured bounds; a small page does not guarantee low latency. At most one inventory is queued or running per retained writer, including after a caller timeout. This does not preempt an ongoing scan or reserve queue space for cancellation.
 
+With a retained STOP-only journal, read the job’s retained relay assignment using the authenticated broker profile.
+
+```sh
+"$AIGUARD_BIN" broker recovery-relay-status --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION"
+```
+
+A `confirmed_retained_assignment` result supplies the original worker Arm ID and the source revision and hash confirmed in the job’s journal. This read describes durable metadata. Consult the returned reason when the state is `unknown` or the broker requires reconciliation.
+
 For explicit reconciliation of the same accepted job, once the required control and runtime are available:
 
 ```sh
