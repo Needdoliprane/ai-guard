@@ -60,7 +60,6 @@ fn cancellation_admission(
         fact.version == 1
             && fact.binding_ref == binding_ref
             && fact.admission.audit_seq < stored.seq
-            && fact.grant.is_some()
             && stored.seq < before_seq,
     )?;
     Ok(fact)
@@ -74,7 +73,8 @@ fn require_cancel_predecessor(
 ) -> anyhow::Result<()> {
     let mutation = &request.mutation;
     conflict(
-        request.namespace == supervision::namespace(db)?
+        fact.grant.is_some()
+            && request.namespace == supervision::namespace(db)?
             && request.admission == fact.admission
             && mutation.worker_id == parent.worker_id
             && mutation.attempt_id == parent.attempt.attempt_id
@@ -139,7 +139,6 @@ impl Store {
     /// including after human authority was withdrawn or supervision reopened.
     /// The Store establishes the absence of a durable arm or claim. The broker
     /// must independently establish that no runtime work preceded this boundary.
-    #[allow(dead_code, reason = "private named cancellation transport is pending")]
     pub(crate) fn cancel_legacy_named_reservation(
         &self,
         broker: &BrokerIdentityV1,
@@ -158,6 +157,15 @@ impl Store {
         );
         let clock = workload::capture_control_time(&tx)?;
         workload::revalidate_broker_identity_checked(&tx, broker, clock.at())?;
+        let before_seq = audit_head(&tx)?
+            .0
+            .checked_add(1)
+            .context("audit sequence exhausted")?;
+        let fact = cancellation_admission(&tx, request.binding_ref, before_seq)?;
+        anyhow::ensure!(
+            fact.actor.matches_binding(broker) && fact.grant.is_some(),
+            ControlFailure::NotFound
+        );
 
         let result = if let Some((stored, record)) =
             supervision::load_record(&tx, &request.mutation.operation_id)?
@@ -166,16 +174,13 @@ impl Store {
                 return Err(ControlFailure::Conflict.into());
             };
             let fact = cancellation_admission(&tx, cancel.request.binding_ref, stored.seq)?;
-            anyhow::ensure!(fact.actor.matches_binding(broker), ControlFailure::NotFound);
+            anyhow::ensure!(
+                fact.actor.matches_binding(broker) && fact.grant.is_some(),
+                ControlFailure::NotFound
+            );
             conflict(cancel.request.input_hash()? == input_hash)?;
             cancellation_result(&stored, &record)?
         } else {
-            let before_seq = audit_head(&tx)?
-                .0
-                .checked_add(1)
-                .context("audit sequence exhausted")?;
-            let fact = cancellation_admission(&tx, request.binding_ref, before_seq)?;
-            anyhow::ensure!(fact.actor.matches_binding(broker), ControlFailure::NotFound);
             let parent = control_store::worker_at(&tx, &request.mutation.worker_id, before_seq)?
                 .ok_or(ControlFailure::NotFound)?;
             require_cancel_predecessor(&tx, &fact, request, &parent)?;
