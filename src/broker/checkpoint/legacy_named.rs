@@ -470,6 +470,33 @@ impl LegacyNamedAdmissionCheckpoint {
             .map(|saved| (saved.request(), saved.receipt()))
     }
 
+    /// Build the evidence for a separate verification Arm from the exact
+    /// acknowledged Import result. Store still checks the current parent.
+    #[allow(dead_code, reason = "the separate verification Arm is composed next")]
+    pub(crate) fn import_verification_permission(&self) -> JournalResult<HelperPermissionV1> {
+        let (request, Some(receipt)) = self
+            .import_observation(LegacyNamedImportObservationPhaseV1::Terminal)
+            .ok_or(JournalError::Conflict)?
+        else {
+            return Err(JournalError::Conflict);
+        };
+        self.validate_import_observation_request(request)?;
+        checked(request.validate_receipt(receipt))?;
+        ensure(request.observation.observation.exit_code == Some(0))?;
+        Ok(HelperPermissionV1::ImportVerification {
+            import_helper_id: request.observation.helper_id.clone(),
+            import_arm: request.observation.arm_receipt.clone(),
+            import_terminal: receipt.clone(),
+            manifest_digest: self
+                .request
+                .admission
+                .admission
+                .launch
+                .workspace_manifest_digest
+                .clone(),
+        })
+    }
+
     /// Persist the exact observation payload before it is submitted to Store.
     /// Reconciliation reuses this identity; it cannot manufacture an Arm or
     /// a launch permission.
@@ -1001,6 +1028,69 @@ mod tests {
                 verification: None,
             },
         }
+    }
+
+    /// Reopen an existing named Writer journal and retry the exact retained
+    /// observation. This is a cold Writer fixture only, not a Service or
+    /// runtime reconciliation test.
+    async fn reopen_and_replay_import_observation(
+        root: &std::path::Path,
+        journal_name: &str,
+        scope: &JournalScopeV1,
+        plan: &LegacyConfirmedPlanV1,
+        request: &LegacyNamedImportObservationRequestV1,
+        receipt: &MutationReceiptV1,
+    ) -> anyhow::Result<crate::broker::journal::RevisionRefV1> {
+        let journal_dir = Directory::open_existing(&root.join(journal_name))?;
+        let journal = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match Journal::open(
+                    &journal_dir,
+                    scope.clone(),
+                    &FsExclusions::new(),
+                    JournalLimitsV1::default(),
+                    ControlSecrets::new(vec![])?,
+                ) {
+                    Ok(journal) => break Ok(journal),
+                    Err(JournalError::Busy) => tokio::task::yield_now().await,
+                    Err(error) => break Err(error),
+                }
+            }
+        })
+        .await??;
+        let writer = WriterClient::start(journal, 8, Duration::from_secs(5))?;
+        let retained = writer
+            .load_legacy_named_import_observation(plan.operation_id, request.phase)
+            .await?
+            .expect("cold Writer retains the exact observation");
+        assert!(equal(retained.request(), request)?);
+        assert_eq!(retained.receipt(), Some(receipt));
+        let head_before_replay = writer
+            .load(plan.operation_id)
+            .await?
+            .unwrap()
+            .head()
+            .clone();
+        let replay = writer
+            .record_legacy_named_import_observation(plan, request.clone())
+            .await?;
+        assert_eq!(replay.receipt(), Some(receipt));
+        writer
+            .acknowledge_legacy_named_import_observation(
+                plan.operation_id,
+                request,
+                receipt.clone(),
+            )
+            .await?;
+        let head_after_replay = writer
+            .load(plan.operation_id)
+            .await?
+            .unwrap()
+            .head()
+            .clone();
+        assert_eq!(head_after_replay, head_before_replay);
+        drop(writer);
+        Ok(head_after_replay)
     }
 
     #[tokio::test]
@@ -2224,42 +2314,44 @@ mod tests {
             audit_seq: claim_receipt.audit_seq + 1,
             audit_hash: "d".repeat(64),
         };
-        let pause = observation_writer.pause_for_test().await?;
-        let acknowledgement = observation_writer.acknowledge_legacy_named_import_observation(
-            operation,
-            &started_request,
-            started_receipt.clone(),
-        );
-        tokio::pin!(acknowledgement);
-        assert!(futures_util::poll!(&mut acknowledgement).is_pending());
-        let stops = observation_writer.stops();
-        let stop_id = Uuid::new_v4();
-        let cancellation = stops.append_cancel(CancelInputV1::new(operation, stop_id)?);
-        tokio::pin!(cancellation);
-        assert!(futures_util::poll!(&mut cancellation).is_pending());
-        assert!(pause.is_paused());
-        drop(pause);
-        let stopped = cancellation.await.map_err(|failure| failure.error())?;
-        assert!(stopped.incomplete());
-        let stopped_job = observation_writer.load(operation).await?.unwrap();
-        acknowledgement.await?;
-        let after_started_ack = observation_writer.load(operation).await?.unwrap();
-        assert_eq!(
-            after_started_ack
-                .broker_checkpoint_v2()
-                .unwrap()
-                .supervision()
-                .legacy_named_admission()
-                .unwrap()
-                .import_observation(LegacyNamedImportObservationPhaseV1::Started)
-                .unwrap()
-                .1,
-            Some(&started_receipt)
-        );
-        assert!(equal(
-            &after_started_ack.broker_checkpoint_v3().unwrap().commands(),
-            &stopped_job.broker_checkpoint_v3().unwrap().commands()
-        )?);
+        {
+            let pause = observation_writer.pause_for_test().await?;
+            let acknowledgement = observation_writer.acknowledge_legacy_named_import_observation(
+                operation,
+                &started_request,
+                started_receipt.clone(),
+            );
+            tokio::pin!(acknowledgement);
+            assert!(futures_util::poll!(&mut acknowledgement).is_pending());
+            let stops = observation_writer.stops();
+            let stop_id = Uuid::new_v4();
+            let cancellation = stops.append_cancel(CancelInputV1::new(operation, stop_id)?);
+            tokio::pin!(cancellation);
+            assert!(futures_util::poll!(&mut cancellation).is_pending());
+            assert!(pause.is_paused());
+            drop(pause);
+            let stopped = cancellation.await.map_err(|failure| failure.error())?;
+            assert!(stopped.incomplete());
+            let stopped_job = observation_writer.load(operation).await?.unwrap();
+            acknowledgement.await?;
+            let after_started_ack = observation_writer.load(operation).await?.unwrap();
+            assert_eq!(
+                after_started_ack
+                    .broker_checkpoint_v2()
+                    .unwrap()
+                    .supervision()
+                    .legacy_named_admission()
+                    .unwrap()
+                    .import_observation(LegacyNamedImportObservationPhaseV1::Started)
+                    .unwrap()
+                    .1,
+                Some(&started_receipt)
+            );
+            assert!(equal(
+                &after_started_ack.broker_checkpoint_v3().unwrap().commands(),
+                &stopped_job.broker_checkpoint_v3().unwrap().commands()
+            )?);
+        }
 
         let terminal_first = observation_base
             .clone()
@@ -2270,13 +2362,13 @@ mod tests {
                 .is_some()
         );
         assert!(matches!(
+            terminal_first.import_verification_permission(),
+            Err(JournalError::Conflict)
+        ));
+        assert!(matches!(
             terminal_first.with_import_observation(started_request.clone()),
             Err(JournalError::Conflict)
         ));
-        let terminal_pending = observation_writer
-            .record_legacy_named_import_observation(&plan, terminal_request.clone())
-            .await?;
-        assert!(terminal_pending.receipt().is_none());
         let terminal_receipt = MutationReceiptV1 {
             operation_id: terminal_request.observation.operation_id.clone(),
             worker_id: Some(arm.worker_id.clone()),
@@ -2285,6 +2377,46 @@ mod tests {
             audit_seq: claim_receipt.audit_seq + 2,
             audit_hash: "e".repeat(64),
         };
+        let verified_prefix = observation_base
+            .clone()
+            .with_import_observation(terminal_request.clone())?
+            .acknowledge_import_observation(&terminal_request, terminal_receipt.clone())?;
+        let reopened: LegacyNamedAdmissionCheckpoint =
+            serde_json::from_slice(&canonical(&verified_prefix)?)?;
+        assert!(equal(
+            &reopened.import_verification_permission()?,
+            &HelperPermissionV1::ImportVerification {
+                import_helper_id: terminal_request.observation.helper_id.clone(),
+                import_arm: arm_result.receipt.clone(),
+                import_terminal: terminal_receipt.clone(),
+                manifest_digest: accepted
+                    .request()
+                    .admission
+                    .admission
+                    .launch
+                    .workspace_manifest_digest
+                    .clone(),
+            }
+        )?);
+        let mut failed = terminal_request.clone();
+        failed.observation.observation.exit_code = Some(1);
+        let failed_receipt = MutationReceiptV1 {
+            input_hash: failed.input_hash()?,
+            ..terminal_receipt.clone()
+        };
+        let failed_prefix = observation_base
+            .clone()
+            .with_import_observation(failed.clone())?
+            .acknowledge_import_observation(&failed, failed_receipt)?;
+        assert!(matches!(
+            failed_prefix.import_verification_permission(),
+            Err(JournalError::Conflict)
+        ));
+        let terminal_pending = observation_writer
+            .record_legacy_named_import_observation(&plan, terminal_request.clone())
+            .await?;
+        assert!(terminal_pending.receipt().is_none());
+        assert!(equal(terminal_pending.request(), &terminal_request)?);
         observation_writer
             .acknowledge_legacy_named_import_observation(
                 operation,
@@ -2324,7 +2456,27 @@ mod tests {
             .unwrap();
         assert!(equal(retained.request(), &terminal_request)?);
         assert_eq!(retained.receipt(), Some(&terminal_receipt));
-
+        let terminal_ack_head = observation_writer
+            .load(operation)
+            .await?
+            .unwrap()
+            .head()
+            .clone();
+        // Drop every live Writer handle, reacquire the same journal, and
+        // reconcile the exact retained Terminal bytes after the process-local
+        // owner is gone. This proves Writer recovery/replay only; the Service
+        // cold route and native runtime inspection remain outside this oracle.
+        drop(observation_writer);
+        let cold_head = reopen_and_replay_import_observation(
+            &root,
+            "import-observation-race",
+            &scope,
+            &plan,
+            &terminal_request,
+            &terminal_receipt,
+        )
+        .await?;
+        assert_eq!(cold_head, terminal_ack_head);
         let writer = start_admitted_writer("import-creation").await?;
         let before_creation = writer.load(operation).await?.unwrap();
         assert!(matches!(

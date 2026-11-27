@@ -191,7 +191,9 @@ pub(super) struct ObservedLegacyNamedImport {
 
 struct LegacyNamedImportPublication<'a> {
     control: &'a LegacyNamedControl,
-    admission: &'a AdmittedLegacyNamedLaunch,
+    writer: &'a WriterClient,
+    plan: &'a LegacyConfirmedPlanV1,
+    worker: &'a WorkerV1,
     policy: &'a HelperExecutionPolicyV1,
     claim: &'a LegacyNamedImportClaimRequestV1,
     claim_receipt: &'a MutationReceiptV1,
@@ -203,11 +205,11 @@ impl LegacyNamedImportPublication<'_> {
         phase: LegacyNamedImportObservationPhaseV1,
         observed: &ContainerObservation,
     ) -> Result<MutationReceiptV1, BrokerErrorCodeV1> {
-        let plan = &self.admission.material.plan;
+        let plan = self.plan;
         let claim_id = canonical_uuid(&self.claim.claim.operation_id)
             .map_err(|_| BrokerErrorCodeV1::Conflict)?;
         let observation =
-            crate::runner::broker_helper_observation(&self.admission.worker, self.policy, observed)
+            crate::runner::broker_helper_observation(self.worker, self.policy, observed)
                 .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
         let request = LegacyNamedImportObservationRequestV1 {
             version: 1,
@@ -229,7 +231,7 @@ impl LegacyNamedImportPublication<'_> {
             },
         };
         self.control
-            .publish_legacy_named_import_observation(&self.admission.request.writer, plan, &request)
+            .publish_legacy_named_import_observation(self.writer, plan, &request)
             .await
             .map_err(named_effect_error)
     }
@@ -1208,7 +1210,9 @@ impl Service {
             let claim_receipt = acknowledgement.receipt().clone();
             let publication = LegacyNamedImportPublication {
                 control,
-                admission: &admission,
+                writer: &admission.request.writer,
+                plan: &admission.material.plan,
+                worker: &admission.worker,
                 policy,
                 claim: &claim,
                 claim_receipt: &claim_receipt,
@@ -1267,6 +1271,129 @@ impl Service {
         result
     }
 
+    /// Reconcile the original Import claim's observations after losing the
+    /// live owner. Only a fresh inspection of that exact helper can fill a
+    /// Terminal fact that was never retained.
+    #[allow(
+        dead_code,
+        reason = "the named Import recovery caller is composed separately"
+    )]
+    pub(super) async fn reconcile_legacy_named_import_terminal(
+        &self,
+        request: &AuthorizedRequest,
+        operation: Uuid,
+    ) -> Result<MutationReceiptV1, BrokerErrorCodeV1> {
+        use LegacyNamedImportObservationPhaseV1::{Started, Terminal};
+
+        self.validate_control().await?;
+        let writer = &request.writer;
+        let scope = &request.verified.scope;
+        let scope_bytes = canonical(scope).map_err(jobs::journal_error)?;
+        if request.profile.id != scope.profile_id()
+            || canonical(writer.scope()).map_err(jobs::journal_error)? != scope_bytes
+        {
+            return Err(BrokerErrorCodeV1::Conflict);
+        }
+        let retained = writer
+            .load(operation)
+            .await
+            .map_err(jobs::journal_error)?
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        let material = retained
+            .intent()
+            .legacy_named_launch()
+            .ok_or(BrokerErrorCodeV1::Conflict)?;
+        let plan = &material.plan;
+        if retained.operation_id() != operation
+            || plan.operation_id != operation
+            || plan.broker_profile_id != scope.profile_id()
+            || plan.control_namespace_uuid != scope.control_namespace_uuid().to_string()
+            || canonical(retained.scope()).map_err(jobs::journal_error)? != scope_bytes
+        {
+            return Err(BrokerErrorCodeV1::Conflict);
+        }
+
+        // Serialize with any live execution or other observer for this job.
+        // Writer CAS can still merge a concurrent durable STOP.
+        let _running = request.jobs.job(operation)?.enter()?;
+        let control = request
+            .jobs
+            .named_control
+            .get()
+            .ok_or(BrokerErrorCodeV1::IncompatibleControl)?;
+        let named = writer
+            .load_legacy_named_admission(operation)
+            .await
+            .map_err(jobs::journal_error)?;
+        if named.plan() != plan {
+            return Err(BrokerErrorCodeV1::Conflict);
+        }
+        let started = control
+            .reconcile_legacy_named_import_observation(writer, operation, Started)
+            .await
+            .map_err(named_effect_error)?;
+        if named.import_observation(Started).is_some() && started.is_none() {
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+        if let Some(terminal) = control
+            .reconcile_legacy_named_import_observation(writer, operation, Terminal)
+            .await
+            .map_err(named_effect_error)?
+        {
+            return Ok(terminal);
+        }
+        if named.import_observation(Terminal).is_some() {
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+
+        let claim = named
+            .import_claim()
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        let claim_receipt = claim
+            .receipt()
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        claim
+            .request()
+            .validate_receipt(claim_receipt)
+            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+        let preparation = named
+            .import_creation()
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        let owned = preparation
+            .owned()
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        let worker = named
+            .admission_result()
+            .and_then(|result| result.worker.as_ref())
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        let runtime = self
+            .reopen_retained_legacy_named_runtime(&request.profile, &retained, material)
+            .await
+            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+        named
+            .require_import_creation_binding(runtime.binding())
+            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+        let terminal = runtime
+            .resume_terminal(&owned.handle)
+            .await
+            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+        terminal
+            .validate_terminal(runtime.binding().kind, &owned.observation)
+            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+        self.validate_control().await?;
+        LegacyNamedImportPublication {
+            control,
+            writer,
+            plan,
+            worker,
+            policy: preparation.policy(),
+            claim: claim.request(),
+            claim_receipt,
+        }
+        .publish(Terminal, &terminal)
+        .await
+    }
+
     /// Settle a lost creation result from the original Writer intent. The
     /// inspection can retain evidence even after STOP and grants no handoff.
     #[allow(
@@ -1304,25 +1431,9 @@ impl Service {
             return Ok(());
         }
 
-        let profile = &request.profile;
-        let options = retained.intent().initial_options().run_options();
-        if options.runtime_endpoint.as_deref() != Some(profile.runtime_endpoint.as_str()) {
-            return Err(BrokerErrorCodeV1::Conflict);
-        }
-        let config_path = profile.config_dir.clone();
-        let kind = profile.runtime;
-        let program = profile.runtime_program.clone();
-        let (config, approved) = self
-            .filesystem(move || {
-                Ok((
-                    Directory::open_existing(&config_path)?,
-                    Runtime::with_program(kind, &program)?,
-                ))
-            })
+        let runtime = self
+            .reopen_retained_legacy_named_runtime(&request.profile, &retained, material)
             .await?;
-        let runtime = reopen_legacy_named_runtime(material, &options, &config, &approved)
-            .await
-            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
         named
             .require_import_creation_binding(runtime.binding())
             .map_err(jobs::journal_error)?;
@@ -1343,6 +1454,32 @@ impl Service {
             )
             .await
             .map_err(jobs::journal_error)
+    }
+
+    async fn reopen_retained_legacy_named_runtime(
+        &self,
+        profile: &ControlProfileV1,
+        retained: &AcceptedJobV1,
+        material: &LegacyConfirmedLaunchSpecV1,
+    ) -> Result<ManagedRuntime, BrokerErrorCodeV1> {
+        let options = retained.intent().initial_options().run_options();
+        if options.runtime_endpoint.as_deref() != Some(profile.runtime_endpoint.as_str()) {
+            return Err(BrokerErrorCodeV1::Conflict);
+        }
+        let config_path = profile.config_dir.clone();
+        let kind = profile.runtime;
+        let program = profile.runtime_program.clone();
+        let (config, approved) = self
+            .filesystem(move || {
+                Ok((
+                    Directory::open_existing(&config_path)?,
+                    Runtime::with_program(kind, &program)?,
+                ))
+            })
+            .await?;
+        reopen_legacy_named_runtime(material, &options, &config, &approved)
+            .await
+            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)
     }
 
     async fn named_preflight(
