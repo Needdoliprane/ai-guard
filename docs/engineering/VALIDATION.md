@@ -1,5 +1,17 @@
 # Validation courante
 
+## 28 novembre 2026 — acquittement SessionStart dans l’image worker
+
+[La recette Docker Linux](https://github.com/Needdoliprane/ai-guard/actions/runs/46081977300) réussit sur `c47a7ea8` (arbre `201e2248`). Le test `production_image_session_start_is_spooled_before_recorded_ack` isole le binaire de l’image worker avec un système racine en lecture seule, un tmpfs et un réseau désactivé. Le helper reçoit un événement Claude Code synthétique, l’inscrit dans le spool puis confirme un seul ACK `Recorded`. L’arrêt du helper est observé et les compteurs de perte restent à zéro.
+
+L’image construite porte l’ID `sha256:6182e9cb375f65a717e75f2219c7972b598e4b895488e18c18fe4c787304882c`. Ses profils et versions de clients fournisseurs sont vides. Le test repris dans `504141b1` a le blob exact `750d37b2235ab3ffb59ad9e57bdb6606fb14b1e8`. Reçu conservé, SHA-256 `3e82234c89c2d7cfa2aa2ddbebf99766e827561ba6368fd31a05be400e014490`. Les parcours réels Claude Code en API et abonnement conservent leurs propres critères.
+
+## 28 novembre 2026 — arrêt après redémarrage Full3
+
+[Le diagnostic Linux](https://github.com/Needdoliprane/ai-guard/actions/runs/46081910159) compile `07f8ba44` (arbre `940c7aea`). Les deux recettes de refus d’assignation franchissent le refus Resume, la relecture confirmée du journal et l’acquittement STOP après redémarrage. Chacune atteint la borne de 15 s en attendant le constat terminal. Les deux fixtures sont fermées. Le statut G09 reste FAIL.
+
+La source contient déjà l’équivalent de `990e04dc`, qui réussit dans le témoin Handoff avec transport initial encore détenu. La recette Full3 redémarre le broker avant STOP. Le diagnostic suivant distinguera état du témoin d’exécution et état publié dans le Store. Reçu privé, SHA-256 `41b8aad8cc06c891442f20202e0afd2c2445fa2a34c977e3a5289547009ba192`.
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
