@@ -7,15 +7,16 @@ use crate::{
         ExecutionEnforcerV1, LegacyNamedImportPrepared, LegacyNamedProspectiveBind,
         LegacyNamedProspectiveBindAck, SlotPhaseV1,
     },
-    broker::presence::LegacyNamedAdmissionOutcome,
+    broker::presence::{LegacyNamedAdmissionOutcome, LegacyNamedControl},
     control::{
-        ArmSubjectV1, ArmV1, ClaimDispositionV1, HelperPermissionV1, HelperPurposeV1,
-        HelperStartClaimV1, MutationReceiptV1, WorkerMutationV1, WorkerStateV1, WorkerTransitionV1,
-        WorkerV1,
+        ArmSubjectV1, ArmV1, ClaimDispositionV1, HelperExecutionPolicyV1, HelperObservationV1,
+        HelperPermissionV1, HelperPurposeV1, HelperStartClaimV1, MutationReceiptV1,
+        WorkerMutationV1, WorkerStateV1, WorkerTransitionV1, WorkerV1,
         session_control::{
             LegacyConfirmedLaunchSpecV1, LegacyConfirmedPlanV1, LegacyNamedAdmissionReceiptV1,
             LegacyNamedImportArmRequestV1, LegacyNamedImportClaimRequestV1,
-            LegacyNamedInitialDecisionV1,
+            LegacyNamedImportObservationPhaseV1, LegacyNamedImportObservationRequestV1,
+            LegacyNamedInitialDecisionV1, canonical_uuid,
         },
     },
     model::Outcome,
@@ -24,7 +25,10 @@ use crate::{
         create_import_volume, reopen_legacy_named_archive, reopen_legacy_named_runtime,
         retain_legacy_named_archive,
     },
-    runtime::{ManagedRuntime, OwnedContainerSnapshot, Runtime},
+    runtime::{
+        ContainerObservation, ManagedPrearmedExecution, ManagedPrearmedOutcome, ManagedRuntime,
+        OwnedContainerSnapshot, PrearmedStartDirective, Runtime,
+    },
 };
 use std::fs::File;
 
@@ -173,6 +177,62 @@ impl NamedImportPrepareClaim {
 pub(super) struct PreparedLegacyNamedImport {
     created: CreatedLegacyNamedImport,
     acknowledgement: LegacyNamedImportPrepared,
+}
+
+/// The observed, audited terminal result retains its job owner and capacity.
+/// It confers neither a second start nor permission to retire the guardian.
+#[allow(dead_code, reason = "named Import Verification is composed separately")]
+pub(super) struct ObservedLegacyNamedImport {
+    admission: Box<AdmittedLegacyNamedLaunch>,
+    runtime: ManagedRuntime,
+    execution: ManagedPrearmedExecution,
+    terminal_receipt: MutationReceiptV1,
+}
+
+struct LegacyNamedImportPublication<'a> {
+    control: &'a LegacyNamedControl,
+    admission: &'a AdmittedLegacyNamedLaunch,
+    policy: &'a HelperExecutionPolicyV1,
+    claim: &'a LegacyNamedImportClaimRequestV1,
+    claim_receipt: &'a MutationReceiptV1,
+}
+
+impl LegacyNamedImportPublication<'_> {
+    async fn publish(
+        &self,
+        phase: LegacyNamedImportObservationPhaseV1,
+        observed: &ContainerObservation,
+    ) -> Result<MutationReceiptV1, BrokerErrorCodeV1> {
+        let plan = &self.admission.material.plan;
+        let claim_id = canonical_uuid(&self.claim.claim.operation_id)
+            .map_err(|_| BrokerErrorCodeV1::Conflict)?;
+        let observation =
+            crate::runner::broker_helper_observation(&self.admission.worker, self.policy, observed)
+                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+        let request = LegacyNamedImportObservationRequestV1 {
+            version: 1,
+            binding_ref: plan.binding_ref,
+            namespace: plan.control_namespace_uuid.clone(),
+            phase,
+            claim_receipt: self.claim_receipt.clone(),
+            observation: HelperObservationV1 {
+                version: 1,
+                operation_id: LegacyNamedImportObservationRequestV1::operation_id(
+                    plan.binding_ref,
+                    claim_id,
+                    phase,
+                ),
+                helper_id: self.claim.claim.helper_id.clone(),
+                arm_receipt: self.claim.claim.arm_receipt.clone(),
+                observation,
+                verification: None,
+            },
+        };
+        self.control
+            .publish_legacy_named_import_observation(&self.admission.request.writer, plan, &request)
+            .await
+            .map_err(named_effect_error)
+    }
 }
 
 impl Service {
@@ -1091,6 +1151,116 @@ impl Service {
                     })
                 })
                 .map_err(|_| BrokerErrorCodeV1::Interrupted)?
+        }
+        .await;
+        job.result(result.as_ref().err().copied());
+        result
+    }
+
+    /// Run only the already-created helper and retain the audited observation
+    /// of its terminal effect before handing off to Import Verification.
+    #[allow(
+        dead_code,
+        reason = "the private named submission caller is composed separately"
+    )]
+    pub(super) async fn start_prepared_legacy_named_import(
+        &self,
+        prepared: PreparedLegacyNamedImport,
+    ) -> Result<ObservedLegacyNamedImport, BrokerErrorCodeV1> {
+        let PreparedLegacyNamedImport {
+            created,
+            acknowledgement,
+        } = prepared;
+        let CreatedLegacyNamedImport {
+            admission,
+            runtime,
+            owned,
+            writer_creation_prefix,
+        } = created;
+        let job = Arc::clone(&admission.job);
+        let generation = admission.running.generation();
+        let result = async {
+            require_generation(&job.cancel, generation)?;
+            self.require_starts().await?;
+            self.validate_control().await?;
+            let control = admission
+                .request
+                .jobs
+                .named_control
+                .get()
+                .ok_or(BrokerErrorCodeV1::IncompatibleControl)?;
+            let policy = writer_creation_prefix
+                .import_creation()
+                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?
+                .policy();
+            writer_creation_prefix
+                .require_import_creation_binding(runtime.binding())
+                .map_err(jobs::journal_error)?;
+            let spec =
+                broker_helper_spec(policy).map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+            // Duplicate the retained open description, preserving the verified
+            // archive rather than resolving its path again.
+            let archive = admission
+                .archive
+                .try_clone()
+                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+            let claim = acknowledgement.claim().clone();
+            let claim_receipt = acknowledgement.receipt().clone();
+            let publication = LegacyNamedImportPublication {
+                control,
+                admission: &admission,
+                policy,
+                claim: &claim,
+                claim_receipt: &claim_receipt,
+            };
+            let started = &publication;
+            let stopping = Arc::clone(&self.stopping);
+            let fenced = Arc::clone(&self.fenced);
+            let start_control = acknowledgement
+                .into_start_control(move || {
+                    anyhow::ensure!(
+                        !stopping.load(Ordering::SeqCst) && !fenced.load(Ordering::SeqCst),
+                        "broker named admission is fenced"
+                    );
+                    Ok(())
+                })
+                .await
+                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+            let outcome = runtime
+                .start_owned_prearmed_retained(
+                    &spec,
+                    &owned,
+                    Some(archive),
+                    256 * 1024,
+                    |_| async { Ok(PrearmedStartDirective::EmitOnce(start_control)) },
+                    move |observation| async move {
+                        // A short lived helper can already be terminal at the
+                        // first inspection; that fact must not be called Running.
+                        if observation.process.running == Some(true) {
+                            started
+                                .publish(LegacyNamedImportObservationPhaseV1::Started, &observation)
+                                .await?;
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+            let ManagedPrearmedOutcome::Executed(execution) = outcome else {
+                return Err(BrokerErrorCodeV1::NeedsReconciliation);
+            };
+            let terminal_receipt = publication
+                .publish(
+                    LegacyNamedImportObservationPhaseV1::Terminal,
+                    execution.terminal(),
+                )
+                .await?;
+            Ok(ObservedLegacyNamedImport {
+                admission,
+                runtime,
+                execution,
+                terminal_receipt,
+            })
         }
         .await;
         job.result(result.as_ref().err().copied());

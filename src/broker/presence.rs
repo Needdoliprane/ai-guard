@@ -10,6 +10,7 @@ use crate::{
         ArmResultV1, HelperClaimResultV1, MutationReceiptV1,
         session_control::{
             LegacyConfirmedLaunchSpecV1, LegacyConfirmedPlanV1, LegacyNamedImportClaimRequestV1,
+            LegacyNamedImportObservationPhaseV1, LegacyNamedImportObservationRequestV1,
             LegacyNamedInitialDecisionV1,
         },
     },
@@ -549,6 +550,29 @@ impl LegacyNamedControl {
     ) -> Result<Option<MutationReceiptV1>> {
         self.0.revalidate()?;
         legacy_named_admission::reconcile_import_claim(&self.0, writer, operation).await
+    }
+
+    pub(in crate::broker) async fn publish_legacy_named_import_observation(
+        &self,
+        writer: &WriterClient,
+        plan: &LegacyConfirmedPlanV1,
+        request: &LegacyNamedImportObservationRequestV1,
+    ) -> Result<MutationReceiptV1> {
+        legacy_named_admission::publish_import_observation(&self.0, writer, plan, request).await
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the named Import observation recovery caller is composed separately"
+    )]
+    pub(crate) async fn reconcile_legacy_named_import_observation(
+        &self,
+        writer: &WriterClient,
+        operation: Uuid,
+        phase: LegacyNamedImportObservationPhaseV1,
+    ) -> Result<Option<MutationReceiptV1>> {
+        legacy_named_admission::reconcile_import_observation(&self.0, writer, operation, phase)
+            .await
     }
 
     /// Reconcile a reservation already frozen by a confirmed broker STOP.

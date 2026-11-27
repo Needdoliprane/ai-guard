@@ -815,6 +815,143 @@ fn decode_import_claim(
     Ok(Some(result))
 }
 
+/// Freeze the observed fact before its first network effect. An interrupted
+/// acknowledgement is reconciled using the retained request, even after STOP.
+pub(super) async fn publish_import_observation(
+    presence: &PresenceAuthority,
+    writer: &WriterClient,
+    plan: &LegacyConfirmedPlanV1,
+    request: &LegacyNamedImportObservationRequestV1,
+) -> Result<MutationReceiptV1> {
+    validate_scope(presence, writer.scope())?;
+    validate_plan_scope(
+        &presence.scope.control_namespace_uuid.to_string(),
+        writer.scope().profile_id(),
+        request.binding_ref,
+        plan,
+    )?;
+    request.validate().map_err(|_| PresenceError::Protocol)?;
+    presence.screen(&serde_json::to_value(request).map_err(|_| PresenceError::Protocol)?)?;
+    let recorded = writer
+        .record_legacy_named_import_observation(plan, request.clone())
+        .await
+        .map_err(import_arm_journal_error)?;
+    if let Some(receipt) = recorded.receipt() {
+        return Ok(receipt.clone());
+    }
+    let request = recorded.request();
+    let receipt = exchange_import_observation(presence, request, false)
+        .await?
+        .ok_or(PresenceError::AdmissionOutcomeUnknown)?;
+    writer
+        .acknowledge_legacy_named_import_observation(plan.operation_id, request, receipt.clone())
+        .await
+        .map_err(|_| PresenceError::AdmissionOutcomeUnknown)?;
+    Ok(receipt)
+}
+
+pub(super) async fn reconcile_import_observation(
+    presence: &PresenceAuthority,
+    writer: &WriterClient,
+    operation: Uuid,
+    phase: LegacyNamedImportObservationPhaseV1,
+) -> Result<Option<MutationReceiptV1>> {
+    validate_scope(presence, writer.scope())?;
+    let Some(saved) = writer
+        .load_legacy_named_import_observation(operation, phase)
+        .await
+        .map_err(import_arm_journal_error)?
+    else {
+        return Ok(None);
+    };
+    let request = saved.request();
+    let receipt = match exchange_import_observation(presence, request, true).await? {
+        Some(receipt) => receipt,
+        None if saved.receipt().is_none() => {
+            // Typed absence permits retry of this exact observed fact with its
+            // original operation identity. It never authorizes re-execution.
+            exchange_import_observation(presence, request, false)
+                .await?
+                .ok_or(PresenceError::AdmissionOutcomeUnknown)?
+        }
+        None => return Err(PresenceError::AdmissionOutcomeUnknown),
+    };
+    writer
+        .acknowledge_legacy_named_import_observation(operation, request, receipt.clone())
+        .await
+        .map_err(|_| PresenceError::AdmissionOutcomeUnknown)?;
+    Ok(Some(receipt))
+}
+
+async fn exchange_import_observation(
+    presence: &PresenceAuthority,
+    request: &LegacyNamedImportObservationRequestV1,
+    reconcile: bool,
+) -> Result<Option<MutationReceiptV1>> {
+    request.validate().map_err(|_| PresenceError::Protocol)?;
+    if request.namespace != presence.scope.control_namespace_uuid.to_string() {
+        return Err(PresenceError::Forbidden);
+    }
+    let value = serde_json::to_value(request).map_err(|_| PresenceError::Protocol)?;
+    presence.screen(&value)?;
+    let body = serde_json::to_vec(request).map_err(|_| PresenceError::Protocol)?;
+    if body.len() > LEGACY_NAMED_ADMISSION_REQUEST_BYTES {
+        return Err(PresenceError::Protocol);
+    }
+    let suffix = if reconcile { "/reconcile" } else { "" };
+    let path = format!(
+        "/api/v1/control/session-confirmations/{}/admission/import-observation{suffix}",
+        request.binding_ref
+    );
+    presence.revalidate()?;
+    let client = Client::new(presence)?;
+    let before = checked_identity(&client, presence).await?;
+    presence.revalidate()?;
+    let (status, bytes) = client
+        .send_session_bounded(
+            Method::POST,
+            &path,
+            Some(body),
+            Limits {
+                request: LEGACY_NAMED_ADMISSION_REQUEST_BYTES as u64,
+                success: LEGACY_NAMED_IMPORT_OBSERVATION_RESPONSE_BYTES as u64,
+                error: LEGACY_NAMED_IMPORT_OBSERVATION_RESPONSE_BYTES as u64,
+            },
+        )
+        .await
+        .map_err(|_| PresenceError::AdmissionOutcomeUnknown)?;
+    let value = crate::json::decode_unique(&bytes, 64)
+        .map_err(|_| PresenceError::AdmissionOutcomeUnknown)?;
+    presence
+        .screen(&value)
+        .map_err(|_| PresenceError::AdmissionOutcomeUnknown)?;
+    let result = if status == StatusCode::OK || (!reconcile && status == StatusCode::CREATED) {
+        let receipt =
+            serde_json::from_value(value).map_err(|_| PresenceError::AdmissionOutcomeUnknown)?;
+        request
+            .validate_receipt(&receipt)
+            .map_err(|_| PresenceError::AdmissionOutcomeUnknown)?;
+        Some(receipt)
+    } else if reconcile
+        && status == StatusCode::NOT_FOUND
+        && value["error"]["code"] == LEGACY_NAMED_IMPORT_OBSERVATION_RECEIPT_NOT_FOUND
+    {
+        None
+    } else {
+        return Err(PresenceError::AdmissionOutcomeUnknown);
+    };
+    let after = checked_identity(&client, presence)
+        .await
+        .map_err(|_| PresenceError::AdmissionOutcomeUnknown)?;
+    if before != after {
+        return Err(PresenceError::AdmissionOutcomeUnknown);
+    }
+    presence
+        .revalidate()
+        .map_err(|_| PresenceError::AdmissionOutcomeUnknown)?;
+    Ok(result)
+}
+
 pub(super) async fn cancel_reserved(
     presence: &Arc<PresenceAuthority>,
     stop: &Arc<CancelStopProjectionV1>,
