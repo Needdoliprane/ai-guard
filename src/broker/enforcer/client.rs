@@ -40,6 +40,7 @@ const MAX_LEGACY_RETAINED_STOPS: usize = 16_384;
 
 #[path = "client_legacy.rs"]
 mod legacy;
+pub(in crate::broker) use legacy::LegacyNamedImportPrepared;
 use legacy::LegacyTransport;
 #[cfg(test)]
 pub(in crate::broker) use legacy::connect_named_legacy_fixture;

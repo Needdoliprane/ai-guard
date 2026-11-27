@@ -39,6 +39,7 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(in crate::broker) use client::LegacyNamedImportPrepared;
 #[cfg(test)]
 pub(in crate::broker) use client::connect_named_legacy_fixture;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
