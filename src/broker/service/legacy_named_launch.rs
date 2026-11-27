@@ -8,6 +8,7 @@ use crate::{
         LegacyNamedProspectiveBindAck, SlotPhaseV1,
     },
     broker::presence::{LegacyNamedAdmissionOutcome, LegacyNamedControl},
+    broker::writer::RecordedLegacyNamedImportVerificationPlan,
     control::{
         ArmSubjectV1, ArmV1, ClaimDispositionV1, HelperExecutionPolicyV1, HelperObservationV1,
         HelperPermissionV1, HelperPurposeV1, HelperStartClaimV1, MutationReceiptV1,
@@ -187,6 +188,8 @@ pub(super) struct ObservedLegacyNamedImport {
     runtime: ManagedRuntime,
     execution: ManagedPrearmedExecution,
     terminal_receipt: MutationReceiptV1,
+    // A failed preparation does not discard the acknowledged Import or its owner.
+    verification: Result<Option<RecordedLegacyNamedImportVerificationPlan>, BrokerErrorCodeV1>,
 }
 
 struct LegacyNamedImportPublication<'a> {
@@ -1259,16 +1262,121 @@ impl Service {
                     execution.terminal(),
                 )
                 .await?;
+            let verification = match execution.terminal().process.exit_code {
+                Some(0) => self
+                    .record_legacy_named_import_verification_plan(&admission, &terminal_receipt)
+                    .await
+                    .map(Some),
+                Some(_) => Ok(None),
+                None => Err(BrokerErrorCodeV1::NeedsReconciliation),
+            };
             Ok(ObservedLegacyNamedImport {
                 admission,
                 runtime,
                 execution,
                 terminal_receipt,
+                verification,
             })
         }
         .await;
         job.result(result.as_ref().err().copied());
         result
+    }
+
+    async fn record_legacy_named_import_verification_plan(
+        &self,
+        admission: &AdmittedLegacyNamedLaunch,
+        terminal_receipt: &MutationReceiptV1,
+    ) -> Result<RecordedLegacyNamedImportVerificationPlan, BrokerErrorCodeV1> {
+        let cancel = &admission.job.cancel;
+        let generation = admission.running.generation();
+        let require_unfenced = || {
+            if self.recovery_only()
+                || self.stopping.load(Ordering::SeqCst)
+                || self.fenced.load(Ordering::SeqCst)
+            {
+                return Err(BrokerErrorCodeV1::NeedsReconciliation);
+            }
+            Ok(())
+        };
+        require_generation(cancel, generation)?;
+        let plan = &admission.material.plan;
+        let writer = &admission.request.writer;
+        let scope = canonical(&admission.request.verified.scope).map_err(jobs::journal_error)?;
+        if canonical(writer.scope()).map_err(jobs::journal_error)? != scope {
+            return Err(BrokerErrorCodeV1::Conflict);
+        }
+        let retained = writer
+            .load(plan.operation_id)
+            .await
+            .map_err(jobs::journal_error)?
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        require_named_intent(&retained, plan, admission.accepted.intent_hash())?;
+        if retained.operation_id() != plan.operation_id
+            || canonical(retained.scope()).map_err(jobs::journal_error)? != scope
+        {
+            return Err(BrokerErrorCodeV1::Conflict);
+        }
+        let checkpoint = retained
+            .broker_checkpoint_v3()
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        if checkpoint
+            .commands()
+            .iter()
+            .any(|command| matches!(command.request(), LocalCommandRequestV1::CancelRequested))
+        {
+            return Err(BrokerErrorCodeV1::Interrupted);
+        }
+        let named = checkpoint
+            .broker()
+            .supervision()
+            .legacy_named_admission()
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        let (_, Some(saved_receipt)) = named
+            .import_observation(LegacyNamedImportObservationPhaseV1::Terminal)
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?
+        else {
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        };
+        let reserved = named
+            .admission_result()
+            .and_then(|result| result.worker.as_ref())
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        if named.plan() != plan
+            || named.archive_digest() != Some(admission.archive_digest.as_str())
+            || saved_receipt != terminal_receipt
+            || canonical(reserved).map_err(jobs::journal_error)?
+                != canonical(&admission.worker).map_err(jobs::journal_error)?
+        {
+            return Err(BrokerErrorCodeV1::Conflict);
+        }
+        let helper_id = match named.import_verification_plan() {
+            Some(saved) => canonical_uuid(&saved.preparation().policy().helper_id)
+                .map_err(|_| BrokerErrorCodeV1::Conflict)?,
+            None => Uuid::new_v4(),
+        };
+
+        // Persisting the evidence does not reserve a guardian slot. Capacity
+        // will be checked at the separate effect boundary.
+        require_unfenced()?;
+        require_generation(cancel, generation)?;
+        let recorded = writer
+            .record_legacy_named_import_verification_plan(plan, helper_id)
+            .await
+            .map_err(jobs::journal_error)?;
+        if !matches!(
+            recorded.preparation().permission(),
+            HelperPermissionV1::ImportVerification { import_terminal, .. }
+                if import_terminal == terminal_receipt
+        ) {
+            return Err(BrokerErrorCodeV1::Conflict);
+        }
+        cancel
+            .with_current_generation(generation, || {
+                require_unfenced()?;
+                Ok(recorded)
+            })
+            .map_err(|_| BrokerErrorCodeV1::Interrupted)?
     }
 
     /// Reconcile the original Import claim's observations after losing the

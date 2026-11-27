@@ -42,6 +42,12 @@ pub(crate) struct LegacyNamedAdmissionCheckpoint {
     import_claim: Option<Box<LegacyNamedImportClaimCheckpointV1>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     import_observations: Vec<LegacyNamedImportObservationCheckpointV1>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    import_verification: Option<Box<LegacyNamedImportVerificationPlanV1>>,
 }
 
 fn deserialize_present<'de, D, T>(decoder: D) -> Result<Option<T>, D::Error>
@@ -125,6 +131,26 @@ pub(crate) struct LegacyNamedImportObservationCheckpointV1 {
     version: u32,
     request: LegacyNamedImportObservationRequestV1,
     receipt: Option<MutationReceiptV1>,
+}
+
+/// Durable intent for a distinct ImportVerification helper. It contains no
+/// owned handle or runtime authority; the successful named Terminal receipt
+/// and immutable helper policy are the only inputs to a later effect.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LegacyNamedImportVerificationPlanV1 {
+    version: u32,
+    preparation: HelperPreparationV1,
+    parent_revision: u64,
+}
+
+impl LegacyNamedImportVerificationPlanV1 {
+    pub(crate) fn preparation(&self) -> &HelperPreparationV1 {
+        &self.preparation
+    }
+    pub(crate) fn parent_revision(&self) -> u64 {
+        self.parent_revision
+    }
 }
 
 impl LegacyNamedImportObservationCheckpointV1 {
@@ -227,6 +253,7 @@ impl LegacyNamedAdmissionCheckpoint {
             import_creation: None,
             import_claim: None,
             import_observations: Vec::new(),
+            import_verification: None,
         };
         let namespace = uuid(&value.plan.control_namespace_uuid)?;
         value.validate_shape(namespace)?;
@@ -470,6 +497,59 @@ impl LegacyNamedAdmissionCheckpoint {
             .map(|saved| (saved.request(), saved.receipt()))
     }
 
+    pub(crate) fn import_verification_plan(&self) -> Option<&LegacyNamedImportVerificationPlanV1> {
+        self.import_verification.as_deref()
+    }
+
+    /// Add the one immutable verification-helper intent after the exact
+    /// successful named Import Terminal receipt is retained. Replaying the
+    /// same helper id is idempotent; a different id conflicts.
+    pub(crate) fn with_import_verification_plan(mut self, helper_id: Uuid) -> JournalResult<Self> {
+        let namespace = uuid(&self.plan.control_namespace_uuid)?;
+        self.validate_shape(namespace)?;
+        if let Some(saved) = self.import_verification_plan() {
+            ensure(saved.preparation().policy().helper_id == helper_id.to_string())?;
+            return Ok(self);
+        }
+        let (parent, permission) = self.import_verification_inputs()?;
+        let policy = checked(helper_execution_policy_v1(
+            &parent,
+            HelperPurposeV1::ImportVerification,
+            helper_id,
+        ))?;
+        let preparation = HelperPreparationV1::new(policy, permission, None)?;
+        self.import_verification = Some(Box::new(LegacyNamedImportVerificationPlanV1 {
+            version: 1,
+            preparation,
+            parent_revision: parent.revision,
+        }));
+        self.validate_shape(namespace)?;
+        Ok(self)
+    }
+
+    fn import_verification_inputs(&self) -> JournalResult<(WorkerV1, HelperPermissionV1)> {
+        let reserved = self
+            .admission_result()
+            .filter(|result| result.accepted)
+            .and_then(|result| result.worker.as_ref())
+            .ok_or(JournalError::Conflict)?;
+        let import_arm = self
+            .import_arm()
+            .filter(|arm| arm.receipt().is_some())
+            .ok_or(JournalError::Conflict)?;
+        let prepare = WorkerMutationV1 {
+            version: 1,
+            operation_id: import_arm.arm.operation_id.clone(),
+            worker_id: reserved.worker_id.clone(),
+            attempt_id: reserved.attempt.attempt_id.clone(),
+            expected_revision: reserved.revision,
+            transition: WorkerTransitionV1::Prepare,
+        };
+        let parent = checked(crate::audit::expected_worker_transition(reserved, &prepare))?;
+        checked(import_arm.arm.validate_for_parent(&parent))?;
+        Ok((parent, self.import_verification_permission()?))
+    }
+
     /// Build the evidence for a separate verification Arm from the exact
     /// acknowledged Import result. Store still checks the current parent.
     #[allow(dead_code, reason = "the separate verification Arm is composed next")]
@@ -560,6 +640,7 @@ impl LegacyNamedAdmissionCheckpoint {
                 .import_observations
                 .iter()
                 .any(|observation| observation.receipt().is_none())
+            || self.import_verification_plan().is_some()
     }
 
     #[allow(
@@ -586,7 +667,8 @@ impl LegacyNamedAdmissionCheckpoint {
                     && self.import_arm.is_none()
                     && self.import_creation.is_none()
                     && self.import_claim.is_none()
-                    && self.import_observations.is_empty(),
+                    && self.import_observations.is_empty()
+                    && self.import_verification.is_none(),
             )?,
             2 => hash(self.archive_digest().ok_or(JournalError::Conflict)?)?,
             _ => return Err(JournalError::UnsupportedVersion),
@@ -644,6 +726,29 @@ impl LegacyNamedAdmissionCheckpoint {
             self.validate_import_claim(claim)?;
         }
         self.validate_import_observations()?;
+        if let Some(saved) = self.import_verification_plan() {
+            ensure(saved.version == 1 && saved.preparation().owned().is_none())?;
+            let helper_id = uuid(&saved.preparation().policy().helper_id)?;
+            let (parent, permission) = self.import_verification_inputs()?;
+            let expected = checked(helper_execution_policy_v1(
+                &parent,
+                HelperPurposeV1::ImportVerification,
+                helper_id,
+            ))?;
+            ensure(
+                saved.preparation().policy().purpose == HelperPurposeV1::ImportVerification
+                    && saved.parent_revision() == parent.revision
+                    && equal(saved.preparation().policy(), &expected)?
+                    && equal(saved.preparation().permission(), &permission)?,
+            )?;
+            let import_helper = match permission {
+                HelperPermissionV1::ImportVerification {
+                    import_helper_id, ..
+                } => uuid(&import_helper_id)?,
+                _ => return Err(JournalError::Conflict),
+            };
+            ensure(helper_id != import_helper && helper_id != self.plan.operation_id)?;
+        }
         ensure(canonical(self)?.len() <= MAX_OPERATION_BYTES)
     }
 
@@ -814,7 +919,8 @@ impl LegacyNamedAdmissionCheckpoint {
                 self.receipt.is_none()
                     && self.import_arm.is_none()
                     && self.import_creation.is_none()
-                    && self.import_claim.is_none(),
+                    && self.import_claim.is_none()
+                    && self.import_verification.is_none(),
             ),
             Some(old) => {
                 ensure(
@@ -886,6 +992,26 @@ impl LegacyNamedAdmissionCheckpoint {
                         let current_receipt = current.receipt().ok_or(JournalError::Conflict)?;
                         ensure(equal(receipt, current_receipt)?)?;
                     }
+                }
+                match (
+                    old.import_verification_plan(),
+                    self.import_verification_plan(),
+                ) {
+                    (None, None) => {}
+                    (None, Some(current)) => {
+                        // The named Terminal ACK must predate the verification
+                        // intent; one atomic write cannot invent both facts.
+                        let previous_permission = old.import_verification_permission()?;
+                        ensure(
+                            current.version == 1
+                                && current.preparation().owned().is_none()
+                                && equal(current.preparation().permission(), &previous_permission)?,
+                        )?;
+                    }
+                    (Some(previous), Some(current)) => {
+                        ensure(equal(previous, current)?)?;
+                    }
+                    (Some(_), None) => return Err(JournalError::Conflict),
                 }
                 match (old.import_arm(), self.import_arm()) {
                     (None, None) => Ok(()),
@@ -1028,6 +1154,54 @@ mod tests {
                 verification: None,
             },
         }
+    }
+
+    async fn seed_named_import_writer_through_claim(
+        writer: &WriterClient,
+        plan: &LegacyConfirmedPlanV1,
+        archive_digest: &str,
+        helper_id: Uuid,
+        authority: &RuntimeAuthority,
+        owned: &OwnedContainerSnapshot,
+        arm: &ArmV1,
+        arm_result: &ArmResultV1,
+        claim: &LegacyNamedImportClaimRequestV1,
+        claim_receipt: &MutationReceiptV1,
+    ) -> anyhow::Result<u64> {
+        writer
+            .record_legacy_named_import_creation(plan, archive_digest, helper_id, authority)
+            .await?;
+        let creation_revision = writer
+            .load(plan.operation_id)
+            .await?
+            .ok_or(JournalError::Conflict)?
+            .head()
+            .revision();
+        writer
+            .acknowledge_legacy_named_import_creation(
+                plan,
+                archive_digest,
+                authority,
+                owned.clone(),
+            )
+            .await?;
+        let recorded_arm = writer
+            .record_legacy_named_import_arm(plan, archive_digest, arm.clone())
+            .await?;
+        writer
+            .acknowledge_legacy_named_import_arm(
+                plan.operation_id,
+                recorded_arm.request(),
+                arm_result.clone(),
+            )
+            .await?;
+        writer
+            .record_legacy_named_import_claim(plan, claim.clone())
+            .await?;
+        writer
+            .acknowledge_legacy_named_import_claim(plan.operation_id, claim, claim_receipt.clone())
+            .await?;
+        Ok(creation_revision)
     }
 
     /// Reopen an existing named Writer journal and retry the exact retained
@@ -2191,28 +2365,19 @@ mod tests {
         // guardian. Exercise write-before-send, Started -> Terminal, exact
         // replay, divergence refusal, and ACK CAS after a concurrent STOP.
         let observation_writer = start_admitted_writer("import-observation-race").await?;
-        let creation = observation_writer
-            .record_legacy_named_import_creation(&plan, &digest, helper_id, &authority)
-            .await?;
-        observation_writer
-            .acknowledge_legacy_named_import_creation(&plan, &digest, &authority, owned.clone())
-            .await?;
-        let recorded_arm = observation_writer
-            .record_legacy_named_import_arm(&plan, &digest, arm.clone())
-            .await?;
-        observation_writer
-            .acknowledge_legacy_named_import_arm(
-                operation,
-                recorded_arm.request(),
-                arm_result.clone(),
-            )
-            .await?;
-        observation_writer
-            .record_legacy_named_import_claim(&plan, claim.clone())
-            .await?;
-        observation_writer
-            .acknowledge_legacy_named_import_claim(operation, &claim, claim_receipt.clone())
-            .await?;
+        let creation_revision = seed_named_import_writer_through_claim(
+            &observation_writer,
+            &plan,
+            &digest,
+            helper_id,
+            &authority,
+            &owned,
+            &arm,
+            &arm_result,
+            &claim,
+            &claim_receipt,
+        )
+        .await?;
         assert!(
             observation_writer
                 .load(operation)
@@ -2220,7 +2385,7 @@ mod tests {
                 .unwrap()
                 .head()
                 .revision()
-                > creation.job().head().revision()
+                > creation_revision
         );
 
         let now = chrono::Utc::now();
@@ -2366,6 +2531,12 @@ mod tests {
             Err(JournalError::Conflict)
         ));
         assert!(matches!(
+            terminal_first
+                .clone()
+                .with_import_verification_plan(Uuid::new_v4()),
+            Err(JournalError::Conflict)
+        ));
+        assert!(matches!(
             terminal_first.with_import_observation(started_request.clone()),
             Err(JournalError::Conflict)
         ));
@@ -2398,6 +2569,48 @@ mod tests {
                     .clone(),
             }
         )?);
+        let verification_helper_id = Uuid::new_v4();
+        let verification_plan = verified_prefix
+            .clone()
+            .with_import_verification_plan(verification_helper_id)?;
+        let retained_plan = verification_plan
+            .import_verification_plan()
+            .ok_or(JournalError::Conflict)?;
+        assert_eq!(
+            retained_plan.preparation().policy().purpose,
+            HelperPurposeV1::ImportVerification
+        );
+        assert!(retained_plan.preparation().owned().is_none());
+        assert_eq!(retained_plan.parent_revision(), arm.expected_revision);
+        assert!(equal(
+            retained_plan.preparation().permission(),
+            &verified_prefix.import_verification_permission()?
+        )?);
+        let verification_bytes = canonical(&verification_plan)?;
+        let reopened_plan: LegacyNamedAdmissionCheckpoint =
+            serde_json::from_slice(&verification_bytes)?;
+        assert_eq!(canonical(&reopened_plan)?, verification_bytes);
+        assert!(equal(
+            reopened_plan.import_verification_plan().unwrap(),
+            retained_plan
+        )?);
+        assert!(equal(
+            &verification_plan
+                .clone()
+                .with_import_verification_plan(verification_helper_id)?,
+            &verification_plan
+        )?);
+        assert!(matches!(
+            verification_plan
+                .clone()
+                .with_import_verification_plan(Uuid::new_v4()),
+            Err(JournalError::Conflict)
+        ));
+        verification_plan.validate_transition(Some(&verified_prefix))?;
+        assert!(matches!(
+            verification_plan.validate_transition(Some(&observation_base)),
+            Err(JournalError::Conflict)
+        ));
         let mut failed = terminal_request.clone();
         failed.observation.observation.exit_code = Some(1);
         let failed_receipt = MutationReceiptV1 {
@@ -2410,6 +2623,10 @@ mod tests {
             .acknowledge_import_observation(&failed, failed_receipt)?;
         assert!(matches!(
             failed_prefix.import_verification_permission(),
+            Err(JournalError::Conflict)
+        ));
+        assert!(matches!(
+            failed_prefix.with_import_verification_plan(Uuid::new_v4()),
             Err(JournalError::Conflict)
         ));
         let terminal_pending = observation_writer
@@ -2456,6 +2673,12 @@ mod tests {
             .unwrap();
         assert!(equal(retained.request(), &terminal_request)?);
         assert_eq!(retained.receipt(), Some(&terminal_receipt));
+        assert!(matches!(
+            observation_writer
+                .record_legacy_named_import_verification_plan(&plan, Uuid::new_v4())
+                .await,
+            Err(JournalError::Interrupted)
+        ));
         let terminal_ack_head = observation_writer
             .load(operation)
             .await?
@@ -2477,6 +2700,264 @@ mod tests {
         )
         .await?;
         assert_eq!(cold_head, terminal_ack_head);
+
+        // A second real Writer gives the verification intent a clean
+        // post-Terminal, pre-STOP insertion point. The exact plan remains
+        // replayable after STOP and cold reopen, while a new helper id cannot
+        // replace it.
+        let verification_writer = start_admitted_writer("import-verification-plan").await?;
+        seed_named_import_writer_through_claim(
+            &verification_writer,
+            &plan,
+            &digest,
+            helper_id,
+            &authority,
+            &owned,
+            &arm,
+            &arm_result,
+            &claim,
+            &claim_receipt,
+        )
+        .await?;
+        let terminal_pending = verification_writer
+            .record_legacy_named_import_observation(&plan, terminal_request.clone())
+            .await?;
+        assert!(terminal_pending.receipt().is_none());
+        verification_writer
+            .acknowledge_legacy_named_import_observation(
+                operation,
+                &terminal_request,
+                terminal_receipt.clone(),
+            )
+            .await?;
+        let plan_base = verification_writer
+            .load(operation)
+            .await?
+            .ok_or(JournalError::Conflict)?;
+        let plan_base_lifecycle = plan_base
+            .broker_checkpoint_v3()
+            .ok_or(JournalError::Conflict)?;
+        let plan_base_head = plan_base.head().clone();
+        let pending_plan = plan_base
+            .broker_checkpoint_v2()
+            .and_then(|checkpoint| checkpoint.supervision().legacy_named_admission())
+            .ok_or(JournalError::Conflict)?
+            .clone()
+            .with_import_verification_plan(verification_helper_id)?;
+        let pending_supervision = plan_base_lifecycle
+            .broker()
+            .supervision()
+            .clone()
+            .with_legacy_named_admission(pending_plan)?;
+        let pending_broker = BrokerCheckpointV2::new(
+            plan_base_lifecycle.broker().runner().clone(),
+            pending_supervision,
+        )?;
+        let exact_pending_lifecycle =
+            BrokerCheckpointV3::new(pending_broker, plan_base_lifecycle.commands().to_vec())?;
+        // Exercise concurrent callers without depending on which one the
+        // executor polls first. A direct stale write below proves the exact
+        // same V3 candidate cannot publish twice from this saved head.
+        let (inserted, concurrent) = tokio::join!(
+            verification_writer
+                .record_legacy_named_import_verification_plan(&plan, verification_helper_id),
+            verification_writer
+                .record_legacy_named_import_verification_plan(&plan, verification_helper_id),
+        );
+        let inserted = inserted?;
+        let concurrent = concurrent?;
+        assert_ne!(inserted.inserted(), concurrent.inserted());
+        let (inserted, concurrent) = if inserted.inserted() {
+            (&inserted, &concurrent)
+        } else {
+            (&concurrent, &inserted)
+        };
+        assert!(inserted.inserted());
+        assert!(!concurrent.inserted());
+        assert!(equal(
+            inserted.preparation().permission(),
+            &verified_prefix.import_verification_permission()?
+        )?);
+        assert_eq!(inserted.parent_revision(), arm.expected_revision);
+        let committed_lifecycle = verification_writer
+            .load(operation)
+            .await?
+            .and_then(|job| job.broker_checkpoint_v3().cloned())
+            .ok_or(JournalError::Conflict)?;
+        assert_eq!(
+            committed_lifecycle.canonical_bytes()?,
+            exact_pending_lifecycle.canonical_bytes()?
+        );
+        assert!(matches!(
+            verification_writer
+                .advance_lifecycle(operation, plan_base_head, exact_pending_lifecycle.clone())
+                .await,
+            Err(JournalError::Conflict)
+        ));
+        let planned_head = verification_writer
+            .load(operation)
+            .await?
+            .unwrap()
+            .head()
+            .clone();
+        assert!(equal(concurrent.preparation(), inserted.preparation())?);
+        assert_eq!(
+            verification_writer.load(operation).await?.unwrap().head(),
+            &planned_head
+        );
+        let verification_stops = verification_writer.stops();
+        verification_stops
+            .append_cancel(CancelInputV1::new(operation, Uuid::new_v4())?)
+            .await
+            .map_err(|failure| failure.error())?;
+        assert!(matches!(
+            verification_writer
+                .record_legacy_named_import_verification_plan(&plan, Uuid::new_v4())
+                .await,
+            Err(JournalError::Conflict)
+        ));
+        let stopped_plan = verification_writer
+            .load_legacy_named_import_verification_plan(operation)
+            .await?
+            .ok_or(JournalError::Conflict)?;
+        assert!(equal(
+            &stopped_plan,
+            verification_plan.import_verification_plan().unwrap()
+        )?);
+        let stopped_head = verification_writer
+            .load(operation)
+            .await?
+            .unwrap()
+            .head()
+            .clone();
+        drop(verification_stops);
+        drop(verification_writer);
+        let journal_dir = Directory::open_existing(&root.join("import-verification-plan"))?;
+        let journal = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match Journal::open(
+                    &journal_dir,
+                    scope.clone(),
+                    &FsExclusions::new(),
+                    JournalLimitsV1::default(),
+                    ControlSecrets::new(vec![])?,
+                ) {
+                    Ok(journal) => break Ok(journal),
+                    Err(JournalError::Busy) => tokio::task::yield_now().await,
+                    Err(error) => break Err(error),
+                }
+            }
+        })
+        .await??;
+        let cold_verification_writer = WriterClient::start(journal, 8, Duration::from_secs(5))?;
+        let cold_plan = cold_verification_writer
+            .load_legacy_named_import_verification_plan(operation)
+            .await?
+            .ok_or(JournalError::Conflict)?;
+        assert!(equal(
+            &cold_plan,
+            verification_plan.import_verification_plan().unwrap()
+        )?);
+        let cold_replay = cold_verification_writer
+            .record_legacy_named_import_verification_plan(&plan, verification_helper_id)
+            .await?;
+        assert!(!cold_replay.inserted());
+        assert_eq!(
+            cold_verification_writer
+                .load(operation)
+                .await?
+                .unwrap()
+                .head(),
+            &stopped_head
+        );
+        drop(cold_verification_writer);
+
+        // The lifecycle validator must independently fence adding this new
+        // stage after a durable STOP, even if a caller bypasses WriterClient's
+        // open-lifecycle check and supplies an otherwise valid named plan.
+        let stopped_plan_writer = start_admitted_writer("verification-stop-transition").await?;
+        seed_named_import_writer_through_claim(
+            &stopped_plan_writer,
+            &plan,
+            &digest,
+            helper_id,
+            &authority,
+            &owned,
+            &arm,
+            &arm_result,
+            &claim,
+            &claim_receipt,
+        )
+        .await?;
+        stopped_plan_writer
+            .record_legacy_named_import_observation(&plan, terminal_request.clone())
+            .await?;
+        stopped_plan_writer
+            .acknowledge_legacy_named_import_observation(
+                operation,
+                &terminal_request,
+                terminal_receipt.clone(),
+            )
+            .await?;
+        let before_stop = stopped_plan_writer
+            .load(operation)
+            .await?
+            .ok_or(JournalError::Conflict)?;
+        let before_lifecycle = before_stop
+            .broker_checkpoint_v3()
+            .ok_or(JournalError::Conflict)?;
+        stopped_plan_writer
+            .stops()
+            .append_cancel(CancelInputV1::new(operation, Uuid::new_v4())?)
+            .await
+            .map_err(|failure| failure.error())?;
+        let after_stop = stopped_plan_writer
+            .load(operation)
+            .await?
+            .ok_or(JournalError::Conflict)?;
+        let after_stop_lifecycle = after_stop
+            .broker_checkpoint_v3()
+            .ok_or(JournalError::Conflict)?;
+        let stopped_named = after_stop
+            .broker_checkpoint_v2()
+            .and_then(|checkpoint| checkpoint.supervision().legacy_named_admission())
+            .ok_or(JournalError::Conflict)?
+            .clone()
+            .with_import_verification_plan(verification_helper_id)?;
+        let forged_supervision = after_stop_lifecycle
+            .broker()
+            .supervision()
+            .clone()
+            .with_legacy_named_admission(stopped_named)?;
+        let forged_broker = BrokerCheckpointV2::new(
+            after_stop_lifecycle.broker().runner().clone(),
+            forged_supervision,
+        )?;
+        let forged_after_stop =
+            BrokerCheckpointV3::new(forged_broker, after_stop_lifecycle.commands().to_vec())?;
+        assert!(
+            forged_after_stop
+                .validate_transition(
+                    Some(before_lifecycle),
+                    Some(before_lifecycle.broker()),
+                    before_stop.checkpoint(),
+                    None,
+                )
+                .is_err()
+        );
+        let stopped_head = after_stop.head().clone();
+        assert!(matches!(
+            stopped_plan_writer
+                .advance_lifecycle(operation, stopped_head.clone(), forged_after_stop)
+                .await,
+            Err(JournalError::Conflict)
+        ));
+        assert_eq!(
+            stopped_plan_writer.load(operation).await?.unwrap().head(),
+            &stopped_head
+        );
+        drop(stopped_plan_writer);
+
         let writer = start_admitted_writer("import-creation").await?;
         let before_creation = writer.load(operation).await?.unwrap();
         assert!(matches!(
