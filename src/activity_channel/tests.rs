@@ -8,6 +8,13 @@ use super::{
     wire::*,
 };
 use crate::control_fs::Directory;
+use crate::{
+    provider_activity::{
+        ActivityClient, ActivityCollector, ActivityContext, ActivityLimits, ActivitySpool, HookAck,
+        HookFrame, HookTransport, pump_hooks,
+    },
+    redaction::Redactor,
+};
 use serde_json::json;
 use std::{
     ffi::OsString,
@@ -23,6 +30,7 @@ use tokio::{
         UnixStream,
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
+    sync::oneshot,
     task::JoinHandle,
     time::{Instant, timeout},
 };
@@ -979,6 +987,173 @@ async fn a_recorded_gate_process_exits_zero_without_any_output() {
     assert!(result.stdout_after_start.is_empty());
     drop(broker);
     assert_eq!(join(task).await, Ok(()));
+}
+
+/// The parent-side adapter used by the real activity pump in the SessionStart
+/// fixture. It preserves the helper's sequence and payload and routes the
+/// pump's recorded/refused decision back over the real helper socket.
+struct PumpBroker {
+    broker: Broker,
+    root: PathBuf,
+    child: Option<JoinHandle<ProcessResult>>,
+    child_result: Option<oneshot::Sender<ChildObservation>>,
+    ack_sent: bool,
+}
+
+struct ChildObservation {
+    result: ProcessResult,
+    loss_entries: usize,
+}
+
+impl HookTransport for PumpBroker {
+    async fn next(&mut self) -> anyhow::Result<Option<HookFrame>> {
+        if self.ack_sent {
+            self.ack_sent = false;
+            let child = self
+                .child
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("fixture child is missing"))?;
+            let result = child
+                .await
+                .map_err(|_| anyhow::anyhow!("fixture child task failed"))?;
+            let loss_entries = std::fs::read_dir(self.root.join(LOSS_DIRECTORY))?
+                .collect::<std::io::Result<Vec<_>>>()?
+                .len();
+            self.child_result
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("fixture child observer is missing"))?
+                .send(ChildObservation {
+                    result,
+                    loss_entries,
+                })
+                .map_err(|_| anyhow::anyhow!("fixture child observer was dropped"))?;
+            // Only close the helper after its ACK has reached the wrapper and
+            // the wrapper has exited. That preserves the loss marker as an
+            // independent witness if the child did not receive Recorded.
+            self.broker.output.take();
+        }
+
+        match self.broker.next().await {
+            Some(HelperFrameV1::Hook(hook)) => {
+                anyhow::ensure!(hook.seq == 1, "expected the first helper sequence");
+                anyhow::ensure!(
+                    hook.submit.client == ClientV1::ClaudeCode
+                        && hook.submit.event == EventV1::SessionStart
+                        && !hook.submit.gate
+                        && !hook.submit.stdin_truncated
+                        && !hook.submit.payload_invalid_utf8,
+                    "expected a complete Claude SessionStart"
+                );
+                Ok(Some(HookFrame::Hook {
+                    seq: hook.seq,
+                    event: hook.submit.event,
+                    payload: hook.submit.payload,
+                    truncated: hook.submit.stdin_truncated || hook.submit.payload_invalid_utf8,
+                }))
+            }
+            Some(HelperFrameV1::Loss(loss)) => Ok(Some(HookFrame::Loss {
+                seq: loss.seq,
+                count: loss.count,
+                reason: format!("{:?}", loss.reason),
+            })),
+            None => Ok(None),
+            other => anyhow::bail!("expected one Claude hook frame, got {other:?}"),
+        }
+    }
+
+    async fn ack(&mut self, seq: u64, ack: HookAck) -> anyhow::Result<()> {
+        let status = match ack {
+            HookAck::Recorded => StatusV1::Recorded,
+            HookAck::Refused => StatusV1::Refused,
+        };
+        self.broker.ack(seq, status).await;
+        self.ack_sent = true;
+        Ok(())
+    }
+}
+
+impl Drop for PumpBroker {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            child.abort();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_session_start_is_spooled_and_acked_by_the_parent_pump() {
+    let (_temporary, root) = fixture_root();
+    let (_spool_temporary, spool_root) = fixture_root();
+    let (mut broker, helper) = Broker::start(root.clone());
+    broker.ready().await;
+
+    let hook_root = root.path().to_owned();
+    let hook_process = tokio::spawn(async move {
+        hook_process(
+            &hook_root,
+            "claude-code SessionStart",
+            br#"{"hook_event_name":"SessionStart","session_id":"fixture-session","source":"startup","model":"fixture-model"}"#,
+        )
+        .await
+    });
+
+    let session = uuid::Uuid::new_v4();
+    let collector = ActivityCollector::new(
+        ActivitySpool::create(&spool_root, session).unwrap(),
+        ActivityContext {
+            session,
+            session_id: Some("fixture-session".into()),
+            project_id: Some("fixture-project".into()),
+            sandbox_id: Some("fixture-sandbox".into()),
+            agent_id: Some("fixture-agent".into()),
+            correlation_id: None,
+            trace_id: None,
+            worker_id: Some("fixture-worker".into()),
+            attempt_id: Some("fixture-attempt".into()),
+            client: ActivityClient::ClaudeCode,
+            interactive: true,
+            client_version_label: Some("fixture".into()),
+        },
+        Redactor::new(Vec::new()),
+        ActivityLimits::default(),
+    )
+    .unwrap();
+    let (child_result_tx, child_result_rx) = oneshot::channel();
+    let transport = PumpBroker {
+        broker,
+        root: root.path().to_owned(),
+        child: Some(hook_process),
+        child_result: Some(child_result_tx),
+        ack_sent: false,
+    };
+
+    let outcome = pump_hooks(collector.clone(), transport).await;
+    assert_eq!(outcome.hooks, 1);
+    assert_eq!(outcome.recorded, 1);
+    assert_eq!(outcome.refused, 0);
+    assert!(!outcome.transport_error);
+    let child = child_result_rx.await.unwrap();
+    let result = child.result;
+    assert_eq!(result.code, Some(EXIT_CONTINUE));
+    assert!(result.stderr.is_empty());
+    assert!(result.stdout_after_start.is_empty());
+    assert_eq!(
+        child.loss_entries, 0,
+        "the wrapper must receive Recorded, not lose the hook"
+    );
+    assert_eq!(outcome.declared_losses, 0);
+    let summary = collector.summary().unwrap();
+    assert_eq!(summary.hook.records, 1);
+    assert_eq!(summary.hook.mapped, 1);
+    assert!(
+        summary.spooled_events > 0,
+        "SessionStart must be durably spooled before ACK"
+    );
+
+    // Dropping the transport closes the broker side; the helper must then
+    // finish cleanly after the hook client received the pump's ACK.
+    drop(collector);
+    assert_eq!(join(helper).await, Ok(()));
 }
 
 /// Internal child of the process tests above; not a provider qualification.
