@@ -237,7 +237,6 @@ impl Projection {
 
     /// Replay Review binding markers already verified as audit chain links.
     /// The source and namespace come from the verified creation anchor.
-    #[cfg(feature = "mysql-storage")]
     pub(crate) fn observe_for_source(
         &mut self,
         stored: &StoredEvent,
@@ -254,6 +253,13 @@ impl Projection {
                 && record.snapshot.binding.control_namespace_uuid == namespace.to_string(),
         )?;
         self.apply(&record, stored.seq, tenant)
+    }
+
+    pub(in crate::audit) fn snapshot_at_prefix(
+        &self,
+        id: &str,
+    ) -> Option<&ReviewBindingSnapshotV1> {
+        self.snapshots.get(id).map(|(snapshot, _)| snapshot)
     }
 
     #[cfg(feature = "mysql-storage")]

@@ -7,15 +7,15 @@ use rusqlite::OpenFlags;
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 use uuid::Uuid;
 
-struct Ledger {
+pub(super) struct Ledger {
     _directory: tempfile::TempDir,
     path: PathBuf,
-    first: AuthorityReceiptV1,
-    limits: Source16EgressLimitsV1,
+    pub(super) first: AuthorityReceiptV1,
+    pub(super) limits: Source16EgressLimitsV1,
 }
 
 impl Ledger {
-    fn create() -> anyhow::Result<Self> {
+    pub(super) fn create() -> anyhow::Result<Self> {
         let directory = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(fs::canonicalize(std::env::temp_dir())?)?;
@@ -51,7 +51,7 @@ impl Ledger {
         })
     }
 
-    fn open(&self, mode: OpenFlags) -> anyhow::Result<Connection> {
+    pub(super) fn open(&self, mode: OpenFlags) -> anyhow::Result<Connection> {
         Ok(Connection::open_with_flags(
             &self.path,
             mode | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -61,7 +61,7 @@ impl Ledger {
 
 // The native gateway has no E2 writer in this checkout. Install a synthetic
 // journal row only in this private fixture using the real hash and floor.
-fn append_fixture(tx: &Transaction<'_>, event: Event) -> anyhow::Result<i64> {
+pub(super) fn append_fixture(tx: &Transaction<'_>, event: Event) -> anyhow::Result<i64> {
     let (event, payload) = event_codec::prepare_event(&Redactor::new(vec![]), event)?;
     let (previous_seq, previous_hash) = audit_head(tx)?;
     let seq = previous_seq + 1;
@@ -198,7 +198,9 @@ fn native_flow_receipt_must_point_to_its_exact_suffix_event() -> anyhow::Result<
     let operation_id = event.id.clone();
     let input_hash = "a".repeat(64);
     event.coverage = "native".into();
-    event.data = serde_json::json!({"input_hash":input_hash});
+    event.data = serde_json::json!({"input_hash":input_hash, "reporter":{
+        "reporter":"broker", "credential_id":Uuid::new_v4().to_string(),"binding_revision":1,"grant_revision":1
+    }});
     let seq = append_fixture(&tx, event)?;
     let (_, hash) = audit_head(&tx)?;
     let broker = Uuid::new_v4().to_string();

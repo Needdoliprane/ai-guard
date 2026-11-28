@@ -6,6 +6,7 @@ use crate::control::egress_flow::Source16EgressLimitsV1;
 use rusqlite::{Connection, Transaction, params};
 
 mod clock;
+mod runner_reduction;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +19,7 @@ pub(in crate::audit) enum SuffixFailure {
     ProjectionMismatch,
     UnknownEvent,
     IncompleteHistory,
+    FlowHistoryMismatch,
     AttributedReplayRequired,
 }
 
@@ -27,6 +29,9 @@ impl std::fmt::Display for SuffixFailure {
             Self::ProjectionMismatch => "native E2 projection differs from its audit",
             Self::UnknownEvent => "unrecognized native E2 audit event",
             Self::IncompleteHistory => "native E2 suffix needs a complete bounded audit history",
+            Self::FlowHistoryMismatch => {
+                "native E2 flow report differs from its historical evidence"
+            }
             Self::AttributedReplayRequired => "native E2 activity requires attributed replay",
         })
     }
@@ -168,6 +173,7 @@ pub(in crate::audit) fn verify_inactive_suffix(
         &channel,
     )?;
     clock::verify_projected_samples(tx, &genesis)?;
+    runner_reduction::verify(tx, &genesis)?;
     let within_limits: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM egress_flow_heads LIMIT 1 OFFSET ?1)
           AND NOT EXISTS(SELECT 1 FROM egress_flow_heads h JOIN events e ON e.seq=h.event_seq
