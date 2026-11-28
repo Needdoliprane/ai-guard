@@ -1,4 +1,10 @@
 use super::*;
+use crate::audit::fresh_tenant::{
+    FreshTenantOrigin,
+    catalog_origin::{CatalogOrigin, read_markers},
+};
+
+type Origin = CatalogOrigin<10>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -7,12 +13,14 @@ struct Genesis {
     protocol: String,
     tenant_id: String,
     control_namespace_uuid: String,
-    from_schema: u32,
     previous_seq: i64,
     previous_hash: String,
 }
 pub(super) fn marker(event: &Event) -> anyhow::Result<()> {
-    let marker: Genesis = serde_json::from_value(event.data.clone())?;
+    checked_marker(event).map(|_| ())
+}
+fn checked_marker(event: &Event) -> anyhow::Result<(Genesis, Origin)> {
+    let (marker, origin) = Origin::decode::<Genesis>(&event.data)?;
     crate::tenancy::validate_tenant_id(&marker.tenant_id)?;
     uuid(&marker.control_namespace_uuid)?;
     uuid(&event.id)?;
@@ -20,7 +28,6 @@ pub(super) fn marker(event: &Event) -> anyhow::Result<()> {
     require(
         marker.version == 2
             && marker.protocol == "kubernetes_session_reservation_v2"
-            && marker.from_schema == 10
             && marker.previous_seq > 0
             && event.kind == GENESIS_KIND
             && event.source == "gateway"
@@ -37,17 +44,15 @@ pub(super) fn marker(event: &Event) -> anyhow::Result<()> {
             && event.decision.is_none()
             && event.result.is_none()
             && format_time(parse_time(&event.timestamp)?) == event.timestamp,
-    )
+    )?;
+    Ok((marker, origin))
 }
 pub(super) fn genesis(db: &Connection, tenant: &str) -> anyhow::Result<(i64, String)> {
-    let mut query = db.prepare("SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind=?1 ORDER BY seq LIMIT 2")?;
-    let rows = query
-        .query_map([GENESIS_KIND], row_event)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = read_markers(db, GENESIS_KIND)?;
     conflict(rows.len() == 1)?;
     let stored = &rows[0];
-    marker(&stored.event)?;
-    let marker: Genesis = serde_json::from_value(stored.event.data.clone())?;
+    let (marker, origin) = checked_marker(&stored.event)?;
+    origin.verify(db)?;
     let namespace: String = db.query_row(
         "SELECT namespace_uuid FROM control_meta WHERE singleton=1",
         [],
@@ -74,6 +79,19 @@ pub(super) fn genesis(db: &Connection, tenant: &str) -> anyhow::Result<(i64, Str
 pub(super) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
     let schema: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     require(schema == 10)?;
+    write_genesis(store, tx, Origin::migrated())
+}
+pub(in crate::audit) fn initialize_fresh(
+    store: &Store,
+    tx: &Transaction<'_>,
+    origin: &FreshTenantOrigin,
+) -> anyhow::Result<()> {
+    let origin = Origin::fresh(tx, origin, GENESIS_KIND)?;
+    write_genesis(store, tx, origin)?;
+    genesis(tx, &store.tenant_id)?;
+    Ok(())
+}
+fn write_genesis(store: &Store, tx: &Transaction<'_>, origin: Origin) -> anyhow::Result<()> {
     for (_, _, sql) in SCHEMA {
         tx.execute_batch(sql)?;
     }
@@ -84,12 +102,11 @@ pub(super) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<
         |row| row.get(0),
     )?;
     let mut event = Event::new(GENESIS_KIND);
-    event.data = serde_json::to_value(Genesis {
+    event.data = origin.encode(Genesis {
         version: 2,
         protocol: "kubernetes_session_reservation_v2".into(),
         tenant_id: store.tenant_id.clone(),
         control_namespace_uuid: namespace,
-        from_schema: 10,
         previous_seq,
         previous_hash,
     })?;
@@ -97,7 +114,7 @@ pub(super) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<
     let original = serde_json::to_value(&event)?;
     let (event, payload) = store.prepare_event(event)?;
     permission(serde_json::to_value(&event)? == original)?;
-    // Only this exact maintenance marker uses the existing control reserve.
+    // The control append and reservation projection commit in the same transaction.
     let stored = store.append_in_transaction(tx, event, payload)?;
     tx.execute("INSERT INTO kubernetes_session_reservation_meta(singleton,genesis_seq,genesis_hash) VALUES(1,?1,?2)", params![stored.seq, stored.hash])?;
     Ok(())

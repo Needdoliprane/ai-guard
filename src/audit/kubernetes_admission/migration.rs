@@ -1,18 +1,22 @@
-//! Semantic format maintenance; no new tables, activation or emission authority.
+//! Audited policy and recovery format markers for held Kubernetes creates.
 use super::*;
+use crate::audit::fresh_tenant::{
+    FreshTenantOrigin,
+    catalog_origin::{CatalogOrigin, read_markers},
+};
 use crate::broker_registry::{format_time, parse_time};
 
 pub(super) const POLICY_GENESIS_KIND: &str = "control.kubernetes.create.policy.genesis";
 const POLICY_PROTOCOL: &str = "kubernetes_held_create_policy_v1";
 pub(super) const RECOVERY_GENESIS_KIND: &str = "control.kubernetes.create.recovery.genesis";
 const RECOVERY_PROTOCOL: &str = "kubernetes_create_recovery_v3";
+type RecoveryOrigin = CatalogOrigin<12>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecoveryGenesis {
     version: u32,
     protocol: String,
-    from_schema: u32,
     tenant_id: String,
     control_namespace_uuid: String,
     create_genesis_seq: i64,
@@ -25,7 +29,12 @@ struct RecoveryGenesis {
 
 /// Isolated descriptive validation for global scanners without a DB handle.
 pub(super) fn recovery_event(event: &Event) -> anyhow::Result<()> {
-    let marker: RecoveryGenesis = serde_json::from_value(event.data.clone())?;
+    checked_recovery_event(event).map(|_| ())
+}
+
+fn checked_recovery_event(event: &Event) -> anyhow::Result<(RecoveryGenesis, RecoveryOrigin)> {
+    let (marker, origin) = RecoveryOrigin::decode::<RecoveryGenesis>(&event.data)
+        .context("invalid held Kubernetes recovery format marker")?;
     crate::tenancy::validate_tenant_id(&marker.tenant_id)?;
     crate::control::uuid(&marker.control_namespace_uuid)?;
     crate::control::uuid(&event.id)?;
@@ -43,7 +52,6 @@ pub(super) fn recovery_event(event: &Event) -> anyhow::Result<()> {
     }
     anyhow::ensure!(
         marker.version == 13
-            && marker.from_schema == 12
             && marker.protocol == RECOVERY_PROTOCOL
             && marker.create_genesis_seq > 0
             && marker.policy_genesis_seq > marker.create_genesis_seq
@@ -65,7 +73,7 @@ pub(super) fn recovery_event(event: &Event) -> anyhow::Result<()> {
             && format_time(parse_time(&event.timestamp)?) == event.timestamp,
         "invalid held Kubernetes recovery format marker"
     );
-    Ok(())
+    Ok((marker, origin))
 }
 
 fn unique_marker(db: &Connection, kind: &str) -> anyhow::Result<StoredEvent> {
@@ -82,25 +90,21 @@ fn unique_marker(db: &Connection, kind: &str) -> anyhow::Result<StoredEvent> {
 
 pub(super) fn validate_recovery_marker(db: &Connection) -> anyhow::Result<()> {
     let schema: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM events WHERE kind=?1",
-        [RECOVERY_GENESIS_KIND],
-        |row| row.get(0),
-    )?;
+    let markers = read_markers(db, RECOVERY_GENESIS_KIND)?;
     if schema < 13 {
         anyhow::ensure!(
-            count == 0,
+            markers.is_empty(),
             "held Kubernetes recovery marker requires schema13"
         );
         return Ok(());
     }
     anyhow::ensure!(
-        matches!(schema, 13..=15) && count == 1,
+        matches!(schema, 13..=15) && markers.len() == 1,
         "invalid schema13 recovery marker count"
     );
-    let stored = unique_marker(db, RECOVERY_GENESIS_KIND)?;
-    recovery_event(&stored.event)?;
-    let marker: RecoveryGenesis = serde_json::from_value(stored.event.data.clone())?;
+    let stored = &markers[0];
+    let (marker, origin) = checked_recovery_event(&stored.event)?;
+    origin.verify(db)?;
     let create = unique_marker(db, GENESIS_KIND)?;
     let policy = unique_marker(db, POLICY_GENESIS_KIND)?;
     let checkpoint = unique_marker(db, "control.broker_checkpoints.genesis")?;
@@ -146,6 +150,24 @@ pub(super) fn initialize_recovery(store: &Store, tx: &Transaction<'_>) -> anyhow
         "held Kubernetes recovery migration requires exact schema12"
     );
     validate_recovery_marker(tx)?;
+    write_recovery_genesis(store, tx, RecoveryOrigin::migrated())
+}
+
+pub(in crate::audit) fn initialize_fresh_recovery(
+    store: &Store,
+    tx: &Transaction<'_>,
+    origin: &FreshTenantOrigin,
+) -> anyhow::Result<()> {
+    let origin = RecoveryOrigin::fresh(tx, origin, RECOVERY_GENESIS_KIND)?;
+    write_recovery_genesis(store, tx, origin)?;
+    validate_recovery_marker(tx)
+}
+
+fn write_recovery_genesis(
+    store: &Store,
+    tx: &Transaction<'_>,
+    origin: RecoveryOrigin,
+) -> anyhow::Result<()> {
     let create = unique_marker(tx, GENESIS_KIND)?;
     let policy = unique_marker(tx, POLICY_GENESIS_KIND)?;
     let (previous_seq, previous_hash) = audit_head(tx)?;
@@ -155,10 +177,9 @@ pub(super) fn initialize_recovery(store: &Store, tx: &Transaction<'_>) -> anyhow
         |row| row.get(0),
     )?;
     let mut event = Event::new(RECOVERY_GENESIS_KIND);
-    event.data = serde_json::to_value(RecoveryGenesis {
+    event.data = origin.encode(RecoveryGenesis {
         version: 13,
         protocol: RECOVERY_PROTOCOL.into(),
-        from_schema: 12,
         tenant_id: store.tenant_id.clone(),
         control_namespace_uuid: namespace,
         create_genesis_seq: create.seq,
@@ -175,7 +196,7 @@ pub(super) fn initialize_recovery(store: &Store, tx: &Transaction<'_>) -> anyhow
         serde_json::to_value(&event)? == original,
         "held Kubernetes recovery marker changed during preparation"
     );
-    // Ordinary backed-up maintenance, not a protected identity/broker reserve.
+    // The recovery marker is charged to control capacity.
     store.append_in_transaction(tx, event, payload)?;
     Ok(())
 }

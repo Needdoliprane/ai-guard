@@ -4,6 +4,7 @@ use crate::control::kubernetes_admission::*;
 mod authorization;
 pub(crate) use authorization::KubernetesCreateAuthorization;
 mod migration;
+pub(super) use migration::initialize_fresh_recovery;
 mod model;
 mod mutations;
 mod recovery;
