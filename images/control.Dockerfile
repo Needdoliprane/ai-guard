@@ -25,7 +25,9 @@ ARG AI_GUARD_BUILD_REVISION=""
 ENV AI_GUARD_VERSION=${AI_GUARD_VERSION} \
     AI_GUARD_BUILD_ID=${AI_GUARD_BUILD_ID} \
     AI_GUARD_BUILD_REVISION=${AI_GUARD_BUILD_REVISION}
-RUN cargo build --release --locked --bin agentsandbox --bin ai-guard-audit-checkpoint --bin ai-guard-diagnose
+# Bound the Rust compiler concurrency on local build VMs.
+ARG CARGO_BUILD_JOBS=1
+RUN cargo build --jobs "$CARGO_BUILD_JOBS" --release --locked --bin agentsandbox --bin ai-guard-audit-checkpoint --bin ai-guard-diagnose
 
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 LABEL ai-guard.image.recipe="images/control.Dockerfile"
