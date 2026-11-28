@@ -92,6 +92,8 @@ Le conciliateur de reprise Legacy non scellée capture les Writers StopsOnly apr
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
 
+Sur `78b21a00` (arbre `b2269e8c`), les deux tests de divergence passent à 8 Mio dans un seul libtest avec `mysql-storage`. Le lecteur Legacy conserve le type d’erreur, la tête vérifiée avant la divergence et la séquence fautive. Le lecteur de publication fraîche conserve ses motifs et son type d’erreur historiques pour les divergences de lien, de séquence et de hash. Les deux blobs du gel sont exacts dans `587dab96`. Le rejeu du suffixe d’un historique alimenté, les projections et l’admission du gateway restent ouverts. [Classification des divergences de chaîne](https://github.com/Needdoliprane/ai-guard/actions/runs/46113199469)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
