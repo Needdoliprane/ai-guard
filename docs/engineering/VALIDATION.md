@@ -104,6 +104,8 @@ Sur `78b21a00` (arbre `b2269e8c`), les deux tests de divergence passent à 8 Mio
 
 Sur `ee12975f` (arbre `eec4c9e2`), le test du rejeu pur passe à 8 Mio. Il accepte le suffixe exact, refuse un raccord à une autre ancre, une tête d’octets divergente et un événement supplémentaire au-delà de la tête déclarée. Le blob `4f5aef03` correspond exactement au port `8abafd6a`. Le lecteur de publication fraîche utilise le même vérificateur et conserve ses prérequis de deux lignes. L’exécution du rejeu sur une connexion MySQL, les projections et l’ouverture de l’audit du gateway restent à qualifier. [Rejeu du suffixe et tête exacte](https://github.com/Needdoliprane/ai-guard/actions/runs/46114278628)
 
+Le port `59426fff` lit le préfixe frais avec un curseur dans le même snapshot SQL. Il exige deux lignes brutes et vérifie l’absence d’une troisième. Le curseur est vidé avant le décodage, les contrôles de projections et la sortie de la transaction. Le blob `35113a21` est exact dans le composé compilé `36c3e42b` avec `mysql-storage`. Revue statique indépendante et compilation uniquement. Le comportement du curseur sur une instance MySQL reste à qualifier.
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
