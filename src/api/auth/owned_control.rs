@@ -376,6 +376,74 @@ pub(in crate::api) async fn authenticate(
 }
 
 impl OwnedProtocol {
+    pub(in crate::api) async fn publish_source15_cleanup(
+        self: Arc<Self>,
+        request: crate::control::WorkerMutationV1,
+    ) -> ApiResult<crate::control::MutationResultV1> {
+        let owned = self.identity.owned.clone();
+        let result = store_io::run_retaining(
+            self.identity.state.io.clone(),
+            Some(self.identity.tenant.io.clone()),
+            store_io::Lane::Control,
+            false,
+            self.identity._usage.clone(),
+            move || {
+                let identity = &self.identity;
+                if !identity.owned.technical_candidate(&identity.digest)? {
+                    return Err(human_sources::unavailable());
+                }
+                let source = identity
+                    .owned
+                    .sources
+                    .get(identity.index)
+                    .ok_or_else(human_sources::unavailable)?;
+                let epoch = identity
+                    .owned
+                    .owner
+                    .try_read_epoch()
+                    .map_err(|_| human_sources::unavailable())?;
+                let generation = identity
+                    .owned
+                    .discovery_generation(identity.index)
+                    .ok_or_else(human_sources::unavailable)?;
+                let result = identity
+                    .tenant
+                    .store
+                    .sqlite_api()?
+                    .publish_worker_cleanup_result_scoped(
+                        &epoch,
+                        source,
+                        &identity.credential,
+                        generation,
+                        &request,
+                    );
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<crate::audit::HumanDiscoveryStale>())
+                {
+                    identity.owned.require_rebuild();
+                }
+                let receipt = result.map_err(super::super::control_error)?;
+                identity
+                    .credential
+                    .revalidate()
+                    .map_err(|_| human_sources::unavailable())?;
+                epoch
+                    .validate_source(source)
+                    .map_err(|_| human_sources::unavailable())?;
+                if !identity.owned.technical_candidate(&identity.digest)? {
+                    return Err(human_sources::unavailable());
+                }
+                Ok(receipt)
+            },
+        )
+        .await?;
+        if !owned.healthy() {
+            return Err(human_sources::unavailable());
+        }
+        Ok(result)
+    }
+
     pub(in crate::api) async fn read(self: Arc<Self>) -> ApiResult<Json<ControlProtocolV1>> {
         let owned = self.identity.owned.clone();
         let state = self.identity.state.clone();

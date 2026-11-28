@@ -1011,13 +1011,13 @@ async fn security_headers_inner(
     response
 }
 
-/// Public routes plus an explicit control transport on the same origin. Both
-/// this nest and the dedicated listener share tenant-owned admission capacity.
+/// Public API with the shared control routes under `/control`. This nest and
+/// the dedicated listener use the same tenant-owned admission capacity.
 pub fn gateway_router(state: GatewayState) -> Router {
-    gateway_base_router(state.clone()).nest("/control", gateway_control_router(state))
+    gateway_base_router(state.clone()).nest("/control", control_transport::nested_router(state))
 }
 
-/// Private gateway-root control API, for the fixed internal relay destination.
+/// Control API served at the root of the dedicated listener.
 pub fn gateway_control_router(state: GatewayState) -> Router {
     control_transport::router(state)
 }

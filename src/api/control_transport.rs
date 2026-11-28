@@ -4,9 +4,18 @@ use super::*;
 use crate::{
     broker_registry::owned_supervision::OwnedBrokerOperationV2,
     control::session_control::LEGACY_NAMED_ADMISSION_REQUEST_BYTES,
-    control_transport::{ControlRouteIdentity, control_query, control_route},
+    control::{MutationResultV1, WorkerMutationV1},
+    control_transport::{
+        ControlRouteIdentity, SOURCE15_CLEANUP_ROUTE, control_query, control_route,
+        source15_cleanup_route,
+    },
 };
-use axum::{body::HttpBody, extract::FromRequestParts};
+use axum::{
+    body::HttpBody,
+    extract::{FromRequest, FromRequestParts},
+    http::Method,
+    routing::MethodRouter,
+};
 use tokio::sync::Semaphore;
 
 const RUNNER_OPERATIONS: usize = 16;
@@ -14,6 +23,7 @@ const BROKER_PRESENCE: usize = 4;
 const BROKER_SESSION_OPERATIONS: usize = 4;
 const WORKER_RELAY_OPERATIONS: usize = 8;
 const MAX_BODY: usize = 262_144;
+const MAX_SOURCE15_CLEANUP_BODY: usize = 8_192;
 const UPLOAD_TOTAL: Duration = Duration::from_secs(5);
 const UPLOAD_IDLE: Duration = Duration::from_secs(2);
 
@@ -28,6 +38,8 @@ pub(super) struct ControlTransportRequest(());
 pub(super) struct ReservedPolicy(());
 #[derive(Clone)]
 pub(super) struct ReservedPolicyInspection(());
+#[derive(Clone)]
+struct ReservedSource15Cleanup;
 
 pub(super) fn owned_policy_inspection_request(request: &Request) -> bool {
     request.method() == axum::http::Method::POST
@@ -111,15 +123,60 @@ impl ControlCapacity {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Mount {
+    PublicNest,
+    DedicatedListener,
+}
+
+impl Mount {
+    fn identity(self, method: &Method, path: &str) -> Option<ControlRouteIdentity> {
+        if source15_cleanup_route(method, path) {
+            return matches!(self, Self::DedicatedListener).then_some(ControlRouteIdentity::Runner);
+        }
+        control_route(method, path)
+    }
+}
+
+pub(super) fn nested_router(state: GatewayState) -> Router {
+    control_router(state, Mount::PublicNest)
+}
+
 pub(super) fn router(state: GatewayState) -> Router {
-    // No recursion: this is the existing API builder without its /control nest.
-    // The gate is outermost; non-control routes cannot reach the base router.
+    control_router(state, Mount::DedicatedListener)
+}
+
+fn control_router(state: GatewayState, mount: Mount) -> Router {
+    let cleanup = match mount {
+        Mount::DedicatedListener => post(publish_source15_cleanup),
+        // Axum skips the default fallback when nesting. Match this exact path
+        // so the gate can refuse it before upload, without a public handler.
+        Mount::PublicNest => MethodRouter::new(),
+    };
     super::gateway_base_router(state.clone())
-        .layer(middleware::from_fn_with_state(state.clone(), gate))
+        .route(SOURCE15_CLEANUP_ROUTE, cleanup)
+        .layer(middleware::from_fn_with_state((state.clone(), mount), gate))
         .layer(middleware::from_fn_with_state(
             state,
             gateway_security_headers,
         ))
+}
+
+async fn publish_source15_cleanup(request: Request) -> ApiResult<Json<MutationResultV1>> {
+    let work = request
+        .extensions()
+        .get::<ReservedSource15Cleanup>()
+        .and_then(|_| {
+            request
+                .extensions()
+                .get::<Arc<auth::owned_control::OwnedProtocol>>()
+        })
+        .cloned()
+        .ok_or_else(human_sources::unavailable)?;
+    let Json(mutation) = Json::<WorkerMutationV1>::from_request(request, &())
+        .await
+        .map_err(|_| control_error(ControlFailure::InvalidRequest.into()))?;
+    work.publish_source15_cleanup(mutation).await.map(Json)
 }
 
 fn refused(status: StatusCode, code: &'static str, message: &'static str) -> Response {
@@ -178,10 +235,17 @@ async fn read_body(body: Body, max_body: usize) -> Result<Vec<u8>, Response> {
     }
 }
 
-async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -> Response {
+async fn gate(
+    State((state, mount)): State<(GatewayState, Mount)>,
+    request: Request,
+    next: Next,
+) -> Response {
     let owned_broker =
         OwnedBrokerOperationV2::classify(request.method().as_str(), request.uri().path());
-    if owned_broker.is_some() && state.owned_human.is_none() {
+    let source15_cleanup = source15_cleanup_route(request.method(), request.uri().path());
+    if source15_cleanup && matches!(mount, Mount::PublicNest)
+        || state.owned_human.is_none() && (owned_broker.is_some() || source15_cleanup)
+    {
         return refused(
             StatusCode::NOT_FOUND,
             "unknown_control_route",
@@ -202,6 +266,7 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
     }
     if state.owned_human.is_some()
         && !(crate::control_transport::owned_protocol_route(request.method(), request.uri().path())
+            || source15_cleanup
             || policy_route
             || owned_broker.is_some())
     {
@@ -210,12 +275,12 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
         } else {
             request.method()
         };
-        if control_route(method, request.uri().path()).is_some() {
+        if mount.identity(method, request.uri().path()).is_some() {
             return super::human_sources::unavailable().into_response();
         }
         if [axum::http::Method::GET, axum::http::Method::POST]
             .iter()
-            .any(|method| control_route(method, request.uri().path()).is_some())
+            .any(|method| mount.identity(method, request.uri().path()).is_some())
         {
             return refused(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -247,7 +312,7 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
             "Invalid control request target.",
         );
     }
-    let Some(identity) = control_route(request.method(), request.uri().path()) else {
+    let Some(identity) = mount.identity(request.method(), request.uri().path()) else {
         return refused(
             StatusCode::NOT_FOUND,
             "unknown_control_route",
@@ -256,6 +321,8 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
     };
     let max_body = if policy_route {
         crate::control::egress_policy::REQUEST_BYTES
+    } else if source15_cleanup {
+        MAX_SOURCE15_CLEANUP_BODY
     } else if let Some(operation) = owned_broker {
         operation.request_limit()
     } else if identity == ControlRouteIdentity::BrokerSession {
@@ -362,7 +429,11 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
         }
         None
     } else if let Some(identity) = owned_identity {
-        parts.extensions.insert(ReservedProtocol(()));
+        if source15_cleanup {
+            parts.extensions.insert(ReservedSource15Cleanup);
+        } else {
+            parts.extensions.insert(ReservedProtocol(()));
+        }
         parts
             .extensions
             .insert(Arc::new(identity.accept(operation)));

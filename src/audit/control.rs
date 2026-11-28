@@ -5,6 +5,10 @@ use super::worker_transition::{
 use super::*;
 use crate::control::*;
 
+mod owned_cleanup;
+#[cfg(all(test, unix))]
+mod owned_cleanup_tests;
+
 #[path = "supervision.rs"]
 pub(super) mod supervision;
 
@@ -294,6 +298,7 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
             ],
         );
     let mut workers: BTreeMap<String, WorkerV1> = BTreeMap::new();
+    let mut cleanup_history = owned_cleanup::History::default();
     let mut overlay = supervision::Replay::new(db, version, namespace.clone())?;
     let mut statement=db.prepare("SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE seq>?1 AND kind GLOB 'control.*' ORDER BY seq")?;
     let events = statement
@@ -311,6 +316,9 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
         if stored.event.kind.starts_with("control.egress_policy.") {
             anyhow::ensure!(version == 15, "egress policy requires exact schema15");
             super::egress::marker(&stored.event)?;
+            if stored.event.kind == "control.egress_policy.genesis" {
+                cleanup_history.source15_genesis();
+            }
             continue;
         }
         if stored.event.kind.starts_with("control.session_prepare.") {
@@ -352,6 +360,7 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
                 "review authority requires schema14"
             );
             super::review_authority::marker(&stored.event)?;
+            cleanup_history.observe_authority(&stored.event)?;
             continue;
         }
         if matches!(
@@ -362,6 +371,7 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
                 .as_deref()
                 .context("review binding requires schema14")?;
             super::review_binding::marker(&stored.event, tenant)?;
+            cleanup_history.observe_binding(&stored.event)?;
             continue;
         }
         if stored.event.kind == super::broker_checkpoint_migration::GENESIS_KIND {
@@ -431,7 +441,8 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
                 stored.event.source == "gateway" && stored.event.provenance == "observed",
                 "unexpected control provenance"
             );
-            let record: ControlRecord = serde_json::from_value(stored.event.data.clone())?;
+            let (record, reporter) = owned_cleanup::decode(&stored.event)?;
+            cleanup_history.verify_result(&record, reporter.as_ref(), &workers)?;
             overlay.legacy_allowed(stored.seq, &record)?;
             let row = mutation_row(&record, stored.seq);
             (Some(record), row)
@@ -712,7 +723,7 @@ fn worker_snapshot_before(
         return Ok(None);
     };
     let worker = if stored.event.kind == "control.worker.transition" {
-        serde_json::from_value::<ControlRecord>(stored.event.data)?.worker
+        owned_cleanup::decode(&stored.event)?.0.worker
     } else {
         supervision::worker_snapshot(&stored)?
     };
@@ -756,14 +767,19 @@ fn load_operation(
     db: &Connection,
     id: &str,
 ) -> anyhow::Result<Option<(StoredEvent, ControlRecord)>> {
+    let Some(stored) = load_worker_event(db, id)? else {
+        return Ok(None);
+    };
+    let (record, _) = owned_cleanup::decode(&stored.event)?;
+    Ok(Some((stored, record)))
+}
+
+fn load_worker_event(db: &Connection, id: &str) -> anyhow::Result<Option<StoredEvent>> {
     let stored=db.query_row("SELECT e.seq,e.received_at,e.prev_hash,e.hash,e.payload FROM worker_mutations m JOIN events e ON e.seq=m.event_seq WHERE m.operation_id=?1",[id],row_event).optional()?;
-    stored
-        .map(|stored: StoredEvent| {
-            conflict(stored.event.kind == "control.worker.transition")?;
-            let record = serde_json::from_value(stored.event.data.clone())?;
-            Ok((stored, record))
-        })
-        .transpose()
+    if let Some(stored) = &stored {
+        conflict(stored.event.kind == "control.worker.transition")?;
+    }
+    Ok(stored)
 }
 
 pub(super) fn quota_usage(db: &Connection, policy: &QuotaPolicyV1) -> anyhow::Result<QuotaUsageV1> {
@@ -1021,13 +1037,23 @@ impl Store {
     ) -> anyhow::Result<StoredEvent> {
         let mut event = Event::new("control.worker.transition");
         event.data = serde_json::to_value(record)?;
+        self.persist_control_event(tx, record, admission, event)
+    }
+
+    fn persist_control_event(
+        &self,
+        tx: &Transaction<'_>,
+        record: &ControlRecord,
+        admission: bool,
+        mut event: Event,
+    ) -> anyhow::Result<StoredEvent> {
         if let Some(worker) = &record.worker {
             event.session_id = Some(worker.launch.session_id.clone());
         }
-        let (prepared, payload) = self.prepare_event(event.clone())?;
+        let mut expected = event.data.clone();
+        let (prepared, payload) = self.prepare_event(event)?;
         // The masking policy must not silently change identities or snapshots.
         // Explanatory policy/Jev evidence is allowed to be masked separately.
-        let mut expected = serde_json::to_value(record)?;
         if let Some(policy) = expected.get_mut("admission_policy") {
             *policy = self.redactor.value(policy);
         }
