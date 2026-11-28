@@ -160,6 +160,31 @@ pub fn validate_owned_technical_credentials_configuration(
     closure: &crate::human_authority::HumanAuthorityClosureV1,
     tenants: &[(&str, &str, &str)],
 ) -> anyhow::Result<()> {
+    validated_owned_credentials(bytes, closure, tenants).map(|_| ())
+}
+
+impl TechnicalCredentialIdentityV1 {
+    /// Descriptive runner tuple from the independently validated installation.
+    /// It contains no token and confers no authority to authenticate or launch.
+    pub(crate) fn configured_review_runner(
+        bytes: &[u8],
+        closure: &crate::human_authority::HumanAuthorityClosureV1,
+        tenants: &[(&str, &str, &str)],
+        tenant_id: &str,
+    ) -> anyhow::Result<Self> {
+        validated_owned_credentials(bytes, closure, tenants)?
+            .runners
+            .into_values()
+            .find(|runner| runner.tenant_id == tenant_id)
+            .ok_or_else(|| ReviewCredentialFailure::InvalidConfiguration.into())
+    }
+}
+
+fn validated_owned_credentials(
+    bytes: &[u8],
+    closure: &crate::human_authority::HumanAuthorityClosureV1,
+    tenants: &[(&str, &str, &str)],
+) -> anyhow::Result<ValidatedEnvelopeConfiguration> {
     let tenant_order = tenants
         .iter()
         .map(|(tenant, _, _)| (*tenant).to_owned())
@@ -181,7 +206,7 @@ pub fn validate_owned_technical_credentials_configuration(
             ]
         }),
     )?;
-    validate_runtime_configuration(bytes, &index, &tenant_order, closure).map(|_| ())
+    validate_runtime_configuration(bytes, &index, &tenant_order, closure)
 }
 
 /// Preserve every technical identity and token when advancing the closure.

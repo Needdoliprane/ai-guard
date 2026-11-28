@@ -13,6 +13,9 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 
+mod review_binding;
+pub use review_binding::provision_first_native_review_binding;
+
 /// A metadata snapshot for expected configuration only. It owns no lock or
 /// SQLite connection and cannot authenticate a source across this TOCTOU gap.
 /// acquire/startup must revalidate the real retained filesystem and source.
@@ -85,20 +88,49 @@ enum Opening {
 
 impl HumanOwnedStartupBundle {
     pub fn open(request: HumanOwnedStartupRequest) -> Result<Self> {
-        Self::open_with_store_origin(request, false)
+        OwnedStartupPreparation::acquire(request, false)?.open(|| Ok(()))
     }
 
     /// Open an owned union whose tenant SQLite Stores were initialized natively.
     /// All Store origins are checked under the Owner before opening any database
     /// read-write. Existing authentication sources use their usual validation.
     pub fn open_native_sqlite(request: HumanOwnedStartupRequest) -> Result<Self> {
-        Self::open_with_store_origin(request, true)
+        OwnedStartupPreparation::acquire(request, true)?.open(|| Ok(()))
+    }
+}
+
+/// Holds the same exclusive installation from read-only preflight through
+/// startup. Local enrollment can verify a published receipt without starting it.
+pub(crate) struct OwnedStartupPreparation {
+    owner: OwnedHumanSources,
+    sources: BTreeMap<Uuid, HumanOwnedSourceOptions>,
+    require_native: bool,
+}
+
+impl OwnedStartupPreparation {
+    pub(crate) fn for_local_reader(
+        request: HumanOwnedStartupRequest,
+        source_id: Uuid,
+    ) -> Result<(Self, OwnedSourceToken)> {
+        let preparation = Self::acquire(request, true)?;
+        let source = preparation.owner.source_token(source_id)?;
+        ensure!(
+            source.descriptor().kind == HumanSourceKindV1::TenantStore,
+            "local reader requires a tenant Store"
+        );
+        Ok((preparation, source))
     }
 
-    fn open_with_store_origin(
-        request: HumanOwnedStartupRequest,
-        require_native: bool,
-    ) -> Result<Self> {
+    pub(crate) fn local_reader_read_epoch(
+        &self,
+        source: &OwnedSourceToken,
+    ) -> Result<HumanSourcesReadEpoch> {
+        let epoch = self.owner.try_read_epoch()?;
+        epoch.validate_source(source)?;
+        Ok(epoch)
+    }
+
+    fn acquire(request: HumanOwnedStartupRequest, require_native: bool) -> Result<Self> {
         // Check exact source set and resolve all policy constraints before
         // SQLite. The owner retains manifest/configuration/physical locks.
         let expected: BTreeSet<_> = request
@@ -130,18 +162,6 @@ impl HumanOwnedStartupBundle {
             }
         }
         let owner = OwnedHumanSources::acquire(request.manifest, request.configuration)?;
-        let result = Self::open_owned(owner.clone(), request.sources, require_native);
-        if result.is_err() {
-            owner.begin_close();
-        }
-        result
-    }
-
-    fn open_owned(
-        owner: OwnedHumanSources,
-        mut options: BTreeMap<Uuid, HumanOwnedSourceOptions>,
-        require_native: bool,
-    ) -> Result<Self> {
         if require_native {
             for descriptor in &owner.closure().sources {
                 if descriptor.kind == HumanSourceKindV1::TenantStore {
@@ -150,8 +170,44 @@ impl HumanOwnedStartupBundle {
                 }
             }
         }
+        Ok(Self {
+            owner,
+            sources: request.sources,
+            require_native,
+        })
+    }
+
+    pub(crate) fn open_for_local_reader(
+        self,
+        check_preparation: impl Fn() -> Result<()>,
+    ) -> Result<HumanOwnedStartupBundle> {
+        self.open(check_preparation)
+    }
+
+    fn open(self, check_preparation: impl Fn() -> Result<()>) -> Result<HumanOwnedStartupBundle> {
+        let result = HumanOwnedStartupBundle::open_owned(
+            self.owner.clone(),
+            self.sources,
+            self.require_native,
+            check_preparation,
+        );
+        if result.is_err() {
+            self.owner.begin_close();
+        }
+        result
+    }
+}
+
+impl HumanOwnedStartupBundle {
+    fn open_owned(
+        owner: OwnedHumanSources,
+        mut options: BTreeMap<Uuid, HumanOwnedSourceOptions>,
+        require_native: bool,
+        check_preparation: impl Fn() -> Result<()>,
+    ) -> Result<Self> {
         let mut opened = Vec::new();
         for descriptor in &owner.closure().sources {
+            check_preparation()?;
             let source = owner.source_token(descriptor.source_id)?;
             let configuration = options
                 .remove(&descriptor.source_id)
@@ -231,6 +287,7 @@ impl HumanOwnedStartupBundle {
         let mut authentication = None;
         for (source, opening, configuration, _) in opened {
             let epoch = owner.try_write_epoch()?;
+            check_preparation()?;
             match (opening, configuration) {
                 (Opening::Store(store), HumanOwnedSourceOptions::TenantStore { .. }) => {
                     let revision = store.current_incarnation_revision(&epoch)?;
