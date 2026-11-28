@@ -65,6 +65,9 @@ pub(crate) enum HumanSourcesCommand {
     #[cfg(unix)]
     #[command(name = "initialize-native")]
     InitializeNative(fresh::InitializeNativeArgs),
+    /// Enroll a named local content reader under the stopped native installation owner.
+    #[cfg(unix)]
+    ProvisionLocalReader(fresh::ProvisionLocalReaderArgs),
     /// Offline owned broker identity (proposal): enroll, rotate, revoke, resume, status.
     BrokerIdentity(broker_identity::BrokerIdentityArgs),
 }
@@ -85,6 +88,8 @@ pub(crate) async fn run(args: HumanSourcesArgs) -> Result<()> {
     match args.command {
         #[cfg(unix)]
         HumanSourcesCommand::InitializeNative(args) => fresh::run(args),
+        #[cfg(unix)]
+        HumanSourcesCommand::ProvisionLocalReader(args) => fresh::provision_local_reader(args),
         #[cfg(unix)]
         HumanSourcesCommand::InitializeLocalVolume => {
             let source = agentsandbox::operations::native_compose::prepare_local_volume(
