@@ -366,6 +366,34 @@ et archive `0744d23b…4d06`. Le gel couvre le précontrôle d’une
 source physique 15. La sauvegarde, le passage au format 16 et
 l’acceptation opérateur sur l’union restent à intégrer et qualifier.
 
+### Catalogue Source16, autorisation privée et copie du préfixe 15
+
+Le composé `b7286210` (arbre `4a930994`) passe cinq sélecteurs
+sur macOS ARM64 avec `mysql-storage`. L’oracle compose le catalogue
+E2 avec une base Store15 existante dans une fixture SQLite et
+confirme le refus de la voie d’ouverture ordinaire. Les contrôles
+du fichier de permission couvrent la forme, les bornes et le
+remplacement du fichier par un autre inode. La revue a identifié
+deux cas hors de ce gel, un littéral SQL hérité altéré qui passe la
+comparaison et le namespace du principal local distinct de celui du
+Store déclaré.
+
+Le composé `88218f18` (arbre `f7b85351`) passe ensuite sept
+sélecteurs. Le writer de maintenance cible16 produit une sauvegarde
+privée au format 15. L’oracle rouvre ce fichier et confirme la tête
+et le nombre d’événements du Store15 avant mutation. Il exerce le
+refus du répertoire source et d’une destination existante. Les
+oracles d’identité utilisent un Store qui authentifie un vrai
+credential de fixture, attestent son namespace distinct de l’UUID
+d’installation et refusent un grant avec une clé exacte qui désigne
+un compte d’un autre Store. Le registre revalide la source en reprise.
+
+Reçus privés `204a7c27…b332` et `1b7ce558…8b24`. Archives
+vérifiées par le manifeste `290fa69d…71a8`. Le raccord du gateway et
+la comparaison du littéral hérité exigent encore leurs preuves. La
+copie de reprise après crash, la transaction de migration et le canal
+privé du CLI restent à intégrer.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
