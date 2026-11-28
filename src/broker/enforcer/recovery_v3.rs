@@ -2090,6 +2090,188 @@ pub(super) async fn start_watch(connection: &mut StopConnection) -> EnforcerResu
     })
 }
 
+impl EnforcerStopClient {
+    /// Read the terminal observation retained by the exact Full3 guardian
+    /// which acknowledged this report's durable STOP. This is a bounded
+    /// StopsOnly query; it neither starts a helper nor interprets the result
+    /// as a settled runtime effect.
+    pub(in crate::broker) async fn read_full3_terminal_observation(
+        &self,
+        evidence: &std::sync::Arc<crate::broker::journal::recovery::Full3WorkerTerminalEvidenceV1>,
+    ) -> EnforcerResult<ContainerObservation> {
+        if self.0.protocol != StopProtocol::V3
+            || !matches!(&self.0.affinity, StopAffinity::ExistingFull3(_))
+        {
+            return Err(EnforcerError::Unauthorized);
+        }
+
+        let binding = evidence.binding();
+        let arm_id = evidence.arm().operation_id.clone();
+        let registration = recovery_registration(
+            evidence.scope(),
+            evidence.arm(),
+            evidence.arm_receipt(),
+            evidence.authority(),
+            evidence.owned(),
+        )?;
+        let registration_hash = registration.digest()?;
+        let arm_uuid = Uuid::parse_str(&arm_id).map_err(|_| EnforcerError::InvalidInput)?;
+        let expected_cancel = CancelReferenceV1::from_receipt(evidence.cancel_receipt());
+        let scope_hash = recovery_scope_hash(evidence.scope())?;
+        if binding.arm_id() != arm_uuid
+            || binding.registration_hash().as_str() != registration_hash
+            || binding.original_epoch().is_nil()
+        {
+            return Err(EnforcerError::Conflict);
+        }
+        self.0
+            .affinity
+            .check(&arm_id, &registration_hash, Some(binding))?;
+
+        let (epoch, version, revision, retained) = {
+            let cache = self.0.cache.lock().map_err(|_| EnforcerError::Unhealthy)?;
+            let (epoch, entry) =
+                super::legacy_terminal::acknowledged_restore_for_latch(&cache, &arm_id)?;
+            let request = &entry.retained.request;
+            let owner_matches = match &entry.retained.owner {
+                StopOwner::Report(report) => evidence.belongs_to(report),
+                StopOwner::Cancel(_) => false,
+            };
+            let retained_binding_matches = match &entry.retained.binding {
+                Some(known) => {
+                    serde_json::to_vec(known).map_err(|_| EnforcerError::InvalidInput)?
+                        == serde_json::to_vec(binding).map_err(|_| EnforcerError::InvalidInput)?
+                }
+                None => false,
+            };
+            if epoch != binding.original_epoch()
+                || request.registration_hash != registration_hash
+                || request.source.scope_hash != scope_hash
+                || request.source.job_id != evidence.operation_id()
+                || request.source.intent_hash != evidence.arm().intent_hash
+                || &request.source.confirmed_head != evidence.head()
+                || request.durable_cancel.as_ref() != Some(&expected_cancel)
+                || request.cancel_prefix.last() != Some(&expected_cancel)
+                || !owner_matches
+                || !retained_binding_matches
+            {
+                return Err(EnforcerError::Conflict);
+            }
+            self.0.affinity.check_retained(&entry.retained)?;
+            (
+                epoch,
+                cache.observation_version,
+                entry.revision,
+                entry.retained.clone(),
+            )
+        };
+
+        let root = self.0.root.clone();
+        let key = self.0.capability;
+        let affinity = self.0.affinity.clone();
+        let initial_owner = retained.owner.clone();
+        let initial_evidence = std::sync::Arc::clone(evidence);
+        let result = tokio::time::timeout(IO_TIMEOUT * 2, async {
+            let initial_root = root.clone();
+            let initial_affinity = affinity.clone();
+            tokio::task::spawn_blocking(move || {
+                initial_root
+                    .revalidate()
+                    .map_err(|_| EnforcerError::UnsafeFilesystem)?;
+                initial_affinity.check_root(&initial_root)?;
+                if capability(&initial_root, false)? != key {
+                    return Err(EnforcerError::Unauthorized);
+                }
+                initial_owner.revalidate()?;
+                initial_evidence
+                    .revalidate()
+                    .map_err(|_| EnforcerError::UnsafeFilesystem)
+            })
+            .await
+            .map_err(|_| EnforcerError::Unavailable)??;
+
+            let (mut connection, root_binding) = self
+                .open_with_binding(Some(epoch))
+                .await
+                .map_err(|failure| match failure {
+                    OpenFailure::Other(error) => error,
+                    OpenFailure::Absent | OpenFailure::Superseded => EnforcerError::Unavailable,
+                })?;
+            if connection.epoch != epoch || connection.v3.is_none() {
+                return Err(EnforcerError::Conflict);
+            }
+            let response = request(
+                &mut connection,
+                StopRequest::QueryFull3TerminalObservation {
+                    arm_id: arm_id.clone(),
+                    registration_hash: registration_hash.clone(),
+                    original_epoch: epoch,
+                    cancel: expected_cancel.clone(),
+                },
+            )
+            .await?;
+            let ReplyValue3::Full3TerminalObservation { value } = response else {
+                return Err(EnforcerError::Conflict);
+            };
+            if value.arm_id != arm_id
+                || value.registration_hash != registration_hash
+                || value.generation != retained.request.cancel_generation
+                || !matches!(value.phase, SlotPhaseV1::Stopping | SlotPhaseV1::Quarantined)
+                || !value.prepared_once
+            {
+                return Err(EnforcerError::Conflict);
+            }
+            let observation = value.observation.clone().ok_or(EnforcerError::NotReady)?;
+
+            let checked_root = root.clone();
+            let checked_affinity = affinity.clone();
+            let checked_owner = retained.owner.clone();
+            let checked_evidence = std::sync::Arc::clone(evidence);
+            tokio::task::spawn_blocking(move || {
+                checked_root
+                    .revalidate()
+                    .map_err(|_| EnforcerError::UnsafeFilesystem)?;
+                checked_affinity.check_root(&checked_root)?;
+                let current = load_endpoint(&checked_root)?.ok_or(EnforcerError::Unavailable)?;
+                if current.epoch() != epoch
+                    || recovery_root_binding(&checked_root, &current)? != root_binding
+                {
+                    return Err(EnforcerError::Conflict);
+                }
+                if capability(&checked_root, false)? != key {
+                    return Err(EnforcerError::Unauthorized);
+                }
+                checked_owner.revalidate()?;
+                checked_evidence
+                    .revalidate()
+                    .map_err(|_| EnforcerError::UnsafeFilesystem)
+            })
+            .await
+            .map_err(|_| EnforcerError::Unavailable)??;
+            let cache = self.0.cache.lock().map_err(|_| EnforcerError::Unhealthy)?;
+            let (latest_epoch, latest) =
+                super::legacy_terminal::acknowledged_restore_for_latch(&cache, &arm_id)?;
+            if latest_epoch != epoch
+                || cache.observation_version != version
+                || latest.revision != revision
+                || latest.retained.request.semantic_bytes()?
+                    != retained.request.semantic_bytes()?
+                || serde_json::to_vec(&latest.retained.binding)
+                    .map_err(|_| EnforcerError::InvalidInput)?
+                    != serde_json::to_vec(&retained.binding)
+                        .map_err(|_| EnforcerError::InvalidInput)?
+                || !matches!(&latest.retained.owner, StopOwner::Report(report) if evidence.belongs_to(report))
+            {
+                return Err(EnforcerError::Conflict);
+            }
+            Ok(observation)
+        })
+        .await
+        .map_err(|_| EnforcerError::Unavailable)??;
+        Ok(result)
+    }
+}
+
 /// Distinct Stop3 client. Its private core shares only STOP algorithms with V2.
 #[derive(Clone)]
 pub struct EnforcerStopClientV3 {

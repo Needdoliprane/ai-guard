@@ -142,7 +142,7 @@ impl EnforcerStopClient {
     }
 }
 
-fn acknowledged_restore_for_latch<'a>(
+pub(super) fn acknowledged_restore_for_latch<'a>(
     cache: &'a StopCache,
     arm_id: &str,
 ) -> EnforcerResult<(Uuid, &'a PendingRestore)> {

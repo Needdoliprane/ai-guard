@@ -3272,9 +3272,8 @@ impl Service {
         progress: super::retirement_startup::RestoreProgress,
     ) -> Result<usize, BrokerErrorCodeV1> {
         let scope = report.scope().clone();
-        let (restored, mut partial) = if let Some(completed) =
-            startup_owner.as_ref().and_then(|owner| owner.restored())
-        {
+        let completed = startup_owner.as_ref().and_then(|owner| owner.restored());
+        let (restored, mut partial) = if let Some(completed) = completed {
             completed
         } else {
             let (ordinary, named_partial) = tokio::join!(
@@ -3307,6 +3306,9 @@ impl Service {
             .filesystem(move || Ok(proof.revalidate()?))
             .await
             .is_err();
+        if completed.is_none() && !partial && restored != 0 {
+            self.observe_recovered_full3_terminals(jobs, &report).await;
+        }
         // One factory inherits the retained reader/core after both passes.
         let proof = Arc::clone(&report);
         // Resolving this owner's IO ambiguity never restores business
@@ -3353,6 +3355,128 @@ impl Service {
             self.fenced.store(true, Ordering::SeqCst);
         }
         Ok(restored)
+    }
+
+    async fn observe_recovered_full3_terminals(
+        &self,
+        jobs: &ProfileJobs,
+        report: &Arc<StopRecoveryReportV1>,
+    ) {
+        use crate::{control::ArmSubjectV1, runner::ColdAuditBudget};
+        use tokio::{sync::mpsc, time::Instant};
+
+        let Some(stop) = &self.stop_enforcer else {
+            return;
+        };
+        let deadline = ColdAuditBudget::start().deadline();
+        let targets = report
+            .jobs()
+            .iter()
+            .filter_map(|recovered| {
+                let operation = recovered.operation_id();
+                jobs.known(operation)?;
+                let target = recovered.stops().iter().find(|target| {
+                    matches!(&target.arm().subject, ArmSubjectV1::Worker)
+                        && target.retirement().is_none()
+                })?;
+                Some((
+                    operation,
+                    recovered.head().clone(),
+                    target.cancel_after_arm()?,
+                    target.full3_registration_binding()?.clone(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty() || Instant::now() >= deadline {
+            return;
+        }
+        let Ok(capacity) = Arc::clone(&self.preparation).try_acquire_owned() else {
+            return;
+        };
+        let report = Arc::clone(report);
+        let stop = stop.clone();
+        let (results, mut received) = mpsc::channel(1);
+        // Every read and its nested blocking work stays off the writer's pool.
+        // Expiring the receiver leaves the preparation permit with the owner.
+        if std::thread::Builder::new()
+            .name("broker-full3-terminal".into())
+            .spawn(move || {
+                let _capacity = capacity;
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .max_blocking_threads(1)
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async move {
+                    let within_budget = || !results.is_closed() && Instant::now() < deadline;
+                    for (operation, head, command, binding) in targets {
+                        if !within_budget() {
+                            break;
+                        }
+                        let Ok(evidence) = report.full3_worker_terminal_evidence(
+                            report.scope(),
+                            operation,
+                            &head,
+                            command,
+                            &binding,
+                        ) else {
+                            continue;
+                        };
+                        if !within_budget() {
+                            break;
+                        }
+                        let evidence = Arc::new(evidence);
+                        let mut observed = stop.read_full3_terminal_observation(&evidence).await;
+                        let retry_at = Instant::now() + Duration::from_millis(250);
+                        if matches!(&observed, Err(EnforcerError::NotReady)) && retry_at < deadline
+                        {
+                            tokio::select! {
+                                _ = results.closed() => break,
+                                _ = tokio::time::sleep_until(retry_at) => {}
+                            }
+                            if !within_budget() {
+                                break;
+                            }
+                            observed = stop.read_full3_terminal_observation(&evidence).await;
+                        }
+                        let Ok(observed) = observed else {
+                            continue;
+                        };
+                        if legacy_worker_terminal::validate_worker_terminal_observation(
+                            evidence.worker(),
+                            &operation.to_string(),
+                            evidence.authority().kind,
+                            evidence.owned().handle.id(),
+                            &evidence.owned().observation,
+                            &observed,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                        if !within_budget() || results.send(operation).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                // Tokio may still own blocking I/O after an inner timeout.
+                drop(runtime);
+            })
+            .is_err()
+        {
+            return;
+        }
+        while let Ok(Some(operation)) = tokio::time::timeout_at(deadline, received.recv()).await {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Some(job) = jobs.known(operation) {
+                // The original START needs reconciliation before publication.
+                job.result(Some(BrokerErrorCodeV1::NeedsReconciliation));
+            }
+        }
     }
 
     async fn restore_named_import_stops(&self, report: &Arc<StopRecoveryReportV1>) -> bool {
