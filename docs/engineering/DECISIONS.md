@@ -1890,3 +1890,30 @@ de sélection avec tête, reçus, quota, projections et registre conservés ;
 tête broker incomplète → refus). Le format de publication et les interfaces
 de scellement découlent de ces choix ; leur implémentation et leurs tests
 restent à livrer. [R1](../../docs/setup/audit-retention/README.fr.md)
+
+## 28 novembre 2026 — G09 Full3, règlement du START après reprise
+
+**Proposition soumise au mainteneur.** Le broker reste l’émetteur unique du
+START. L’adaptateur moteur sépare le résultat de la demande native exacte
+de la durée de vie du transport attaché. La preuve lie le CID, l’Arm, le
+claim, l’émetteur, la génération et le nonce. Le gardien conserve
+l’arrêt de la cible et son échéance d’origine.
+
+La reprise utilise un reçu natif récupérable ou une exclusion
+irréversible établie par le même moteur pour cette émission. Une
+coupure entre l’acceptation moteur et l’écriture du reçu laisse le
+règlement inconnu si la source native ne permet pas de retrouver le
+résultat exact. Dans ce cas, garder STOP armé, le claim consommé et le
+quota retenu. Les checkpoints V5 existants restent lisibles avec ce
+même état inconnu. Un format versionné ne devient utile qu’une fois sa
+source de preuve établie.
+
+**Acceptation.** Qualifier Docker et Podman séparément. Maintenir les
+arrêts et le quota à travers les coupures avant émission et après
+acceptation sans reçu. Prouver, pour un reçu retrouvé, la corrélation
+avec le terminal de la même cible, son acquittement central et
+l’unicité de l’allocation d’usage. Une tentative redémarrée conserve
+son échéance et n’émet aucun nouveau START. La variante d’exclusion
+irréversible reste soumise au contrat D5 et à sa preuve par moteur.
+[Contrat D5 et complétion Docker](BROKER_SUPERVISION.md#deux-preuves-initiales-fermées)
+[Résultat actuel Full3](VALIDATION.md#28-novembre-2026--arrêt-après-redémarrage-full3)
