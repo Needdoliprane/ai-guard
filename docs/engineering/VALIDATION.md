@@ -389,10 +389,24 @@ d’installation et refusent un grant avec une clé exacte qui désigne
 un compte d’un autre Store. Le registre revalide la source en reprise.
 
 Reçus privés `204a7c27…b332` et `1b7ce558…8b24`. Archives
-vérifiées par le manifeste `290fa69d…71a8`. Le raccord du gateway et
-la comparaison du littéral hérité exigent encore leurs preuves. La
-copie de reprise après crash, la transaction de migration et le canal
-privé du CLI restent à intégrer.
+vérifiées par le manifeste `290fa69d…71a8`.
+
+Le composé `e6bf9097` (arbre `0bc1ff50`) passe cinq sélecteurs dans
+un même libtest macOS ARM64 avec `mysql-storage`. La lecture par le
+gateway utilise le credential nominatif réellement reconnu dans
+l’union de Stores de fixture et le grant explicite de l’installation.
+La recette couvre aussi la dérive de la découverte, le refus hors
+namespace, la préservation des littéraux SQL hérités et la genèse E2
+avec ses projections initiales. Reçu privé `219dcdc7…4d53`, manifeste
+d’archive `6464bcc5…1457`. Le vérificateur utilise ensuite un témoin
+d’authentification opaque sur `a9ae5bb4` pour empêcher la recomposition
+de sa provenance. La revue l’accepte et ce composé antérieur ne porte
+pas son exécution.
+
+La recette de reprise après crash, la publication de la migration
+et le raccord du canal privé du CLI restent à intégrer et qualifier
+sur la branche de composition. Le candidat produit conserve son
+état de qualification.
 
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
