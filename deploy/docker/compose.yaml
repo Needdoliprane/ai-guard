@@ -3,6 +3,7 @@ services:
   native-init:
     profiles: [native-create]
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
+    pull_policy: never
     command: ["human-sources", "initialize-local-volume"]
     user: "1000:1000"
     read_only: true
@@ -18,6 +19,7 @@ services:
     restart: "no"
   gateway:
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
+    pull_policy: never
     command: ["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788", "--container-listen", "--human-source-mode", "owned_sources", "--tenants-file", "/data/installation/tenants.json", "--human-sources-manifest", "/data/installation/closure/manifest.json", "--human-credentials-envelope", "/data/installation/technical-credentials.json", "--human-control-config-revision", "1", "--require-native-compose-binding", "--policy", "/app/policies/default.json"]
     user: "1000:1000"
     read_only: true
@@ -42,6 +44,7 @@ services:
       options: {max-size: "10m", max-file: "3"}
   dashboard:
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
+    pull_policy: never
     command: ["dashboard", "--listen", "0.0.0.0:4000", "--container-listen", "--upstream", "http://gateway:8787", "--human-source-mode", "owned_sources", "--shared-tenants", "--front-dir", "/app/front"]
     user: "1000:1000"
     read_only: true
@@ -67,6 +70,7 @@ services:
       options: {max-size: "10m", max-file: "3"}
   ingress:
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
+    pull_policy: never
     command: ["ingress", "--gateway-listen", "0.0.0.0:8787", "--dashboard-listen", "0.0.0.0:4000", "--container-listen", "--gateway-upstream", "http://gateway:8787", "--control-upstream", "http://gateway:8788", "--dashboard-upstream", "http://dashboard:4000"]
     user: "1000:1000"
     read_only: true

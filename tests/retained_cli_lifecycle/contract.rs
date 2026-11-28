@@ -494,12 +494,14 @@ async fn retained_cli_rejects_unbounded_arguments_and_unapproved_environment_bef
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retained_cli_limits_port_overrides_to_canonical_compose_up() {
+async fn retained_cli_limits_image_and_port_overrides_to_their_compose_actions() {
     let _serial = SERIAL.lock().await;
     let engine = Engine::compile().await;
     let config = "AGENTSANDBOX_CONFIG_DIR";
     let gateway = "AI_GUARD_GATEWAY_PORT";
     let dashboard = "AI_GUARD_DASHBOARD_PORT";
+    let image = "AI_GUARD_CONTROL_IMAGE";
+    let id = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let compose = |action: &[&str]| {
         [
             "compose",
@@ -517,6 +519,20 @@ async fn retained_cli_limits_port_overrides_to_canonical_compose_up() {
     };
     let up = || compose(&["up", "--detach", "--force-recreate"]);
     let mut refused = vec![
+        (compose(&["down"]), vec![(image, id)]),
+        (compose(&["run", "native-init"]), vec![(image, id)]),
+        (vec!["build".into()], vec![(image, id)]),
+        (up(), vec![(image, id), (image, id)]),
+        (up(), vec![(image, "control:local")]),
+        (up(), vec![(image, &id["sha256:".len()..])]),
+        (
+            up(),
+            vec![(
+                image,
+                "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            )],
+        ),
+        (up(), vec![("UNAPPROVED_CONTROL_IMAGE", id)]),
         (compose(&["down"]), vec![(gateway, "9001")]),
         (
             compose(&["run", "--rm", "--no-deps", "-T", "native-init"]),
@@ -555,7 +571,12 @@ async fn retained_cli_limits_port_overrides_to_canonical_compose_up() {
     for (prefix, environment, observed) in [
         (
             vec!["--host".into(), "unix:///fixture.sock".into()],
-            vec![(config, "/control"), (gateway, "1"), (dashboard, "65535")],
+            vec![
+                (config, "/control"),
+                (image, id),
+                (gateway, "1"),
+                (dashboard, "65535"),
+            ],
             "1 65535",
         ),
         (

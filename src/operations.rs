@@ -7,8 +7,9 @@ use crate::{
     runtime::{
         RuntimeKind,
         retained_cli::{
-            COMPOSE_DASHBOARD_PORT_ENV, COMPOSE_GATEWAY_PORT_ENV, COMPOSE_NATIVE_INIT_ACTION,
-            COMPOSE_UP_ACTION, DEFAULT_DASHBOARD_PORT, DEFAULT_GATEWAY_PORT,
+            COMPOSE_CONTROL_IMAGE_ENV, COMPOSE_DASHBOARD_PORT_ENV, COMPOSE_GATEWAY_PORT_ENV,
+            COMPOSE_NATIVE_INIT_ACTION, COMPOSE_UP_ACTION, DEFAULT_DASHBOARD_PORT,
+            DEFAULT_GATEWAY_PORT,
         },
     },
 };
@@ -36,6 +37,12 @@ pub use fresh_owned_sqlite::{
 };
 
 const DEFAULT_STACK_NAME: &str = "agentsandbox";
+
+fn parse_control_image_id(value: &str) -> std::result::Result<String, &'static str> {
+    crate::runtime::model_tls::image_id(value)
+        .then(|| value.to_owned())
+        .ok_or("use sha256: followed by 64 lowercase hexadecimal digits of the local image ID")
+}
 
 /// A Compose project name that one stack owns: lowercase letters, digits, dashes and underscores,
 /// starting with a letter or a digit, at most 63 bytes.
@@ -110,6 +117,9 @@ pub enum OperatorCommand {
         initial_operator_name: Option<String>,
         #[arg(long, requires = "initialize_new")]
         initial_operator_organization: Option<String>,
+        /// Use this exact local control image for initialization and all control services.
+        #[arg(long, value_name = "ID", value_parser = parse_control_image_id)]
+        control_image_id: Option<String>,
         #[arg(long, value_enum, default_value = "docker")]
         runtime: RuntimeKind,
         #[arg(long)]
@@ -805,6 +815,7 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             initialize_new,
             initial_operator_name,
             initial_operator_organization,
+            control_image_id,
             runtime,
             runtime_program,
             runtime_endpoint,
@@ -832,7 +843,6 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                     secrets.read_private_file(role, 514)?;
                 }
             }
-            let config = initialize_config_directory(&config_dir)?;
             let create = if initialize_new {
                 Some((
                     initial_operator_name
@@ -845,7 +855,18 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             } else {
                 None
             };
-            let mut local = native_compose::LocalInstallation::open(&config, &stack_name, create)?;
+            let open_installation = || -> Result<_> {
+                let config = initialize_config_directory(&config_dir)?;
+                let local = native_compose::LocalInstallation::open(&config, &stack_name, create)?;
+                Ok((config, local))
+            };
+            // Ordinary startup checks the installation first. An explicit image
+            // must pass inspection before credentials are created or projected.
+            let installation = if control_image_id.is_none() {
+                Some(open_installation()?)
+            } else {
+                None
+            };
 
             let source = source.canonicalize()?;
             let runtime = selected_runtime(
@@ -855,7 +876,18 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 Some(&source),
             )
             .await?;
-            let info = runtime.doctor(allow_rootful_runtime).await?;
+            let info = match control_image_id.as_deref() {
+                Some(image) => {
+                    runtime
+                        .verify_control_image(image, allow_rootful_runtime)
+                        .await?
+                }
+                None => runtime.doctor(allow_rootful_runtime).await?,
+            };
+            let (config, mut local) = match installation {
+                Some(installation) => installation,
+                None => open_installation()?,
+            };
             if !info.rootless {
                 eprintln!(
                     "WARNING: explicitly using a runtime that does not report rootless mode."
@@ -864,9 +896,17 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             {
                 let prepared = source_snapshot::prepare_compose(&source, runtime.kind).await?;
                 if local.needs_source() {
-                    let result = compose(&runtime, &prepared, &config, &stack_name,
-                        (DEFAULT_GATEWAY_PORT, DEFAULT_DASHBOARD_PORT), &COMPOSE_NATIVE_INIT_ACTION)
-                        .await.context("local initialization or recovery failed; preserve the volume and configuration")?;
+                    let result = compose(
+                        &runtime,
+                        &prepared,
+                        &config,
+                        &stack_name,
+                        (DEFAULT_GATEWAY_PORT, DEFAULT_DASHBOARD_PORT),
+                        control_image_id.as_deref(),
+                        &COMPOSE_NATIVE_INIT_ACTION,
+                    )
+                    .await
+                    .context("local initialization or recovery failed; preserve the volume and configuration")?;
                     anyhow::ensure!(
                         !result.truncated,
                         "local installation receipt exceeded its bound"
@@ -881,6 +921,7 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                     &config,
                     &stack_name,
                     (gateway_port, dashboard_port),
+                    control_image_id.as_deref(),
                     &COMPOSE_UP_ACTION,
                 )
                 .await?;
@@ -924,6 +965,7 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 &config,
                 &stack_name,
                 (DEFAULT_GATEWAY_PORT, DEFAULT_DASHBOARD_PORT),
+                None,
                 &["down"],
             )
             .await?;
@@ -1077,6 +1119,49 @@ struct OperatorRuntime {
     podman_compose_endpoint: Option<String>,
 }
 impl OperatorRuntime {
+    async fn verify_control_image(
+        &self,
+        image: &str,
+        allow_rootful: bool,
+    ) -> Result<crate::runtime::RuntimeInfo> {
+        anyhow::ensure!(
+            crate::runtime::model_tls::image_id(image),
+            "invalid local control image ID"
+        );
+        if let Some(docker) = &self.docker {
+            let info = docker.doctor(allow_rootful).await?;
+            let observed = docker.resolve_image(image).await?;
+            anyhow::ensure!(
+                observed == image,
+                "local control image ID differs from the requested ID"
+            );
+            return Ok(info);
+        }
+        let endpoint = self.podman_compose_endpoint.as_deref().context(
+            "cannot verify a local image ID without a resolved Podman Compose socket; select a running Podman machine with a host socket or use Docker with --runtime-endpoint",
+        )?;
+        let (info, _) = self
+            .approved
+            .diagnose_podman(endpoint, allow_rootful)
+            .await?;
+        let mut arguments = crate::runtime::selected_podman_target_args(endpoint)?;
+        arguments.extend(["image", "inspect", "--format", "{{.Id}}", image].map(str::to_owned));
+        let output = self
+            .approved
+            .cli(&arguments, Duration::from_secs(15))
+            .await
+            .context(
+                "could not inspect the requested local control image on the Podman Compose socket",
+            )?;
+        let observed = std::str::from_utf8(&output.bytes).ok().map(str::trim_end);
+        anyhow::ensure!(
+            !output.truncated
+                && (observed == Some(image) || observed == image.strip_prefix("sha256:")),
+            "local control image ID differs from the requested ID"
+        );
+        Ok(info)
+    }
+
     async fn doctor(&self, allow_rootful: bool) -> Result<crate::runtime::RuntimeInfo> {
         match &self.docker {
             Some(runtime) => runtime.doctor(allow_rootful).await,
@@ -1564,6 +1649,7 @@ async fn compose(
     config: &crate::control_fs::Directory,
     stack_name: &str,
     (gateway_port, dashboard_port): (u16, u16),
+    control_image_id: Option<&str>,
     action: &[&str],
 ) -> Result<crate::runtime::Capture> {
     config.revalidate()?;
@@ -1579,6 +1665,9 @@ async fn compose(
     let gateway_port_text = gateway_port.to_string();
     let dashboard_port_text = dashboard_port.to_string();
     let mut environment = vec![("AGENTSANDBOX_CONFIG_DIR", config_path)];
+    if let Some(image) = control_image_id {
+        environment.push((COMPOSE_CONTROL_IMAGE_ENV, image));
+    }
     if gateway_port != DEFAULT_GATEWAY_PORT {
         environment.push((COMPOSE_GATEWAY_PORT_ENV, gateway_port_text.as_str()));
     }
