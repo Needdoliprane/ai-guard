@@ -218,6 +218,7 @@ async fn collect_and_finish_clean_claude_hook(
     context: ActivityContext,
     sink: &RecordedActivity,
     live_stdout: bool,
+    permission_denied_confirmed: bool,
 ) -> Result<()> {
     let session_id = context.session;
     let mut session = LiveSession::open(
@@ -228,6 +229,9 @@ async fn collect_and_finish_clean_claude_hook(
         ActivityLimits::default(),
         live_stdout,
     )?;
+    session
+        .hook_attacher(ActivityClient::ClaudeCode)
+        .record_permission_denied_coverage(permission_denied_confirmed);
     if live_stdout {
         let tap = session.take_tap().expect("fixture stdout tap");
         let frame = serde_json::json!({
@@ -274,10 +278,33 @@ async fn collect_and_finish_clean_claude_hook(
 }
 
 #[tokio::test]
+async fn a_legacy_hello_keeps_denial_coverage_partial_without_inventing_a_loss() -> Result<()> {
+    let (_temporary, root, context) = retained_fixture();
+    let sink = RecordedActivity::default();
+    collect_and_finish_clean_claude_hook(&root, context, &sink, false, false).await?;
+    let events = sink.0.lock().unwrap();
+    assert!(events.iter().any(|event| {
+        event.kind == "activity.channel"
+            && event.data["channel"] == "hook"
+            && event.data["state"] == "partial"
+            && event.data["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("PermissionDenied"))
+    }));
+    assert!(events.iter().any(|event| event.kind == "session.declared"));
+    assert!(!events.iter().any(|event| event.kind == "activity.loss"));
+    let coverage = events.last().unwrap();
+    assert_eq!(coverage.kind, "activity.coverage");
+    assert_eq!(coverage.data["complete"], false);
+    assert_eq!(coverage.data["hook"]["declared_losses"], 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_reopened_claude_spool_keeps_coverage_partial_after_a_clean_live_drain() -> Result<()> {
     let (_fresh, fresh_root, fresh_context) = retained_fixture();
     let clean = RecordedActivity::default();
-    collect_and_finish_clean_claude_hook(&fresh_root, fresh_context, &clean, false).await?;
+    collect_and_finish_clean_claude_hook(&fresh_root, fresh_context, &clean, false, true).await?;
     {
         let events = clean.0.lock().unwrap();
         let coverage = events.last().unwrap();
@@ -302,7 +329,7 @@ async fn a_reopened_claude_spool_keeps_coverage_partial_after_a_clean_live_drain
     let prefix = std::fs::read(&path)?;
 
     let resumed = RecordedActivity::default();
-    collect_and_finish_clean_claude_hook(&root, context.clone(), &resumed, true).await?;
+    collect_and_finish_clean_claude_hook(&root, context.clone(), &resumed, true, true).await?;
     let sealed = std::fs::read(&path)?;
     assert!(sealed.starts_with(&prefix));
     {
