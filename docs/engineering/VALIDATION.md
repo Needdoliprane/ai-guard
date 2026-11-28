@@ -48,6 +48,8 @@ La recette du collecteur parent passe à 8 Mio sur `ff0561db` (arbre `5850affb`)
 
 Deux tests d’intégration passent sur `11376cf0` (arbre `03ab1dbe`). La fixture vérifie que `PermissionDenied` et `PostToolUseFailure` restent des résultats déclarés en erreur, que la sortie `SubagentStop` est liée au sous-agent et que le contexte d’origine est préservé. Les deux blobs correspondent à `8cc5bd83`. Les événements proviennent des fixtures, sans processus Claude ou requête fournisseur. [Recette hors ligne des hooks](https://github.com/Needdoliprane/ai-guard/actions/runs/46095207760)
 
+Sur `ed6fd380` (arbre `f2c10377`), deux tests à 8 Mio passent avec le même libtest. Le premier remplit le backlog du vrai spool après `Ready`. Le vrai collecteur émet un seul `Refused` pour `PreToolUse`. Le processus de test sort avec le code 2 et le spool reste inchangé octet pour octet. Le second conserve le `Recorded` de `SessionStart` et l’absence de perte déclarée. Le blob de test `7b3ef21b` est identique dans `d192b81a`. Le refus est déclenché par la capacité du backlog. Les erreurs d’E/S, les limites en octets ou en âge et le comportement d’un processus Claude réel gardent leurs propres recettes. [Refus du hook quand le backlog est plein](https://github.com/Needdoliprane/ai-guard/actions/runs/46112857068)
+
 ## 28 novembre 2026 — arrêt après redémarrage Full3
 
 [Le diagnostic Linux](https://github.com/Needdoliprane/ai-guard/actions/runs/46081910159) compile `07f8ba44` (arbre `940c7aea`). Les deux recettes de refus d’assignation franchissent le refus Resume, la relecture confirmée du journal et l’acquittement STOP après redémarrage. Chacune atteint la borne de 15 s en attendant le constat terminal. Les deux fixtures sont fermées. Le statut G09 reste FAIL.
