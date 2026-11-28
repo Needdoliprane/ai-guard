@@ -429,10 +429,21 @@ gardent le bearer de fixture dans la requête et corrèlent la réponse par
 UUID. La réponse décrit l’admission. Reçu privé `069d2eae…f768`,
 archive `dafcd3b8…b26a`.
 
-Le canal CLI doit encore être branché au superviseur. La publication
-du changement sur l’union de Stores et sa reprise après crash exigent
-toujours leur propre implémentation et recette. Le candidat produit
-conserve son état de qualification.
+Sur `66635187` (arbre `69cd4930`), cinq sélecteurs exercés sur macOS
+ARM64 joignent le superviseur du gateway. L’oracle Source16 part du
+credential nominatif reconnu par le Store de fixture. Il relit
+l’enregistrement Registered avant l’arrêt, vérifie la phase Accepted
+dans le callback et observe la fermeture exclusive de l’union même
+après disparition du destinataire de l’issue. Les régressions couvrent
+l’échec avant ou pendant le drain et le refus d’une union divergente.
+Reçu privé `b8c4654a…bb33`, archive `614e32e0…67b8`. La revue de
+ce gel identifie une perte de la garde créatrice si l’émission est
+certainement refusée. Cette reprise reste à éprouver sur le correctif.
+
+Le canal CLI doit encore être branché au superviseur. Les chemins de
+publication du changement sur l’union de Stores et de reprise après
+crash restent à intégrer et qualifier. Le candidat produit conserve son
+état de qualification.
 
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
