@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     api::{AuthenticatedReviewRunnerCredential, authenticate_review_runner_fixture},
-    audit::control16_obligations::legacy_obligations_settled,
     control::review_binding::{
         ReviewBindingRevocationReasonV1, ReviewBindingSnapshotV1, RevokeRunnerReviewBindingV1,
     },
@@ -28,12 +27,25 @@ fn head(store: &Store) -> (i64, String) {
     audit_head(&store.db.lock().unwrap()).unwrap()
 }
 
-fn settled(store: &Store) -> bool {
+fn assert_cleanup_projection(store: &Store, request: &WorkerMutationV1) {
+    let WorkerTransitionV1::CleanupResult { removed, error } = &request.transition else {
+        panic!("expected a worker cleanup request");
+    };
     let mut db = store.db.lock().unwrap();
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .unwrap();
-    legacy_obligations_settled(&tx).unwrap()
+    let tx = db.transaction().unwrap();
+    assert!(Store::check_integrity(&tx).unwrap().valid);
+    validate(&tx).unwrap();
+    let worker = load_worker(&tx, &request.worker_id).unwrap().unwrap();
+    assert_eq!(worker.worker_id, request.worker_id);
+    assert_eq!(worker.attempt.attempt_id, request.attempt_id);
+    assert_eq!(
+        worker.revision,
+        request.expected_revision.checked_add(1).unwrap()
+    );
+    assert_eq!(worker.state, WorkerStateV1::Terminal);
+    assert!(!worker.quota_held);
+    assert_eq!(worker.cleanup_removed, Some(*removed));
+    assert_eq!(worker.cleanup_error.as_deref(), error.as_deref());
 }
 
 // Exercise the typed chronological replay itself. The isolated transaction
@@ -106,7 +118,7 @@ fn source15_replays_legacy_and_attributed_cleanup_without_republishing() {
     let generation = discover(store, &source);
     let other_generation = discover(other_store, &other_source);
     // Each invocation receives the real epoch of that request. Journal and
-    // preflight assertions run outside its lifetime.
+    // projection assertions run outside its lifetime.
     let publish_as = |token: &OwnedSourceToken,
                       credential: &AuthenticatedReviewRunnerCredential,
                       expected: HumanDiscoveryGeneration,
@@ -127,7 +139,7 @@ fn source15_replays_legacy_and_attributed_cleanup_without_republishing() {
     };
     let publish = |request: &WorkerMutationV1| publish_as(&source, &runner, generation, request);
     let published = {
-        assert!(!settled(store));
+        assert_cleanup_projection(store, &failure);
         let before = head(store);
         assert_eq!(publish(&failure).unwrap().receipt, original.receipt);
         let legacy_event = load_worker_event(&store.db.lock().unwrap(), &failure.operation_id)
@@ -173,7 +185,7 @@ fn source15_replays_legacy_and_attributed_cleanup_without_republishing() {
             assert!(publish(&bad).is_err());
         }
         assert_eq!(head(store), before);
-        assert!(!settled(store));
+        assert_cleanup_projection(store, &failure);
         let result = publish(&success).unwrap();
         assert!(result.disposition.is_none());
         assert_eq!(result.receipt.audit_seq, before.0 + 1);
@@ -206,7 +218,7 @@ fn source15_replays_legacy_and_attributed_cleanup_without_republishing() {
         assert!(publish(&changed).is_err());
         assert!(publish(&cleanup(&published.worker, None)).is_err());
         assert_eq!(head(store), after);
-        assert!(settled(store));
+        assert_cleanup_projection(store, &success);
         let db = store.db.lock().unwrap();
         assert_eq!(
             supervision::operation_receipt(&db, &success.operation_id).unwrap(),
@@ -299,5 +311,5 @@ fn source15_replays_legacy_and_attributed_cleanup_without_republishing() {
     let after_revoke = head(store);
     assert!(publish(&success).is_err());
     assert_eq!(head(store), after_revoke);
-    assert!(settled(store));
+    assert_cleanup_projection(store, &success);
 }
