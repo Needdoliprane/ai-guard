@@ -181,6 +181,17 @@ Diagnostic scellé sous `af37a1ad…f83b`. La chaîne locale vérifiée
 atteint la révision 39. La durée entre les deux constats ne mesure
 pas à elle seule le coût d’une opération du journal.
 
+Un essai différentiel avec les mêmes binaires et la même image
+utilise une échéance de 15 s. Il échoue en 84,726 s (RC101) avant
+la perte planifiée du broker. Le contrôle acquitte le claim
+en séquence 17 et conserve le worker à `start_issued` avec
+son quota. Le journal local enregistre une observation Running
+sans ACK. L’inspection du même CID sur Docker relit le même
+`StartedAt`, puis `exited`, code 137 et absence d’OOM. Cette
+observation n’attribue pas l’arrêt à la faute prévue.
+Manifeste d’exécution `201160cf…d3e1`, constat indépendant
+`f5c4de57…7534`. Les deux variantes restent FAIL.
+
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
