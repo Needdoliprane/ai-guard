@@ -51,6 +51,7 @@ pub const STOP_OBSERVATION: Duration = Duration::from_secs(2);
 pub(crate) const COMPOSE_NATIVE_INIT_ACTION: [&str; 5] =
     ["run", "--rm", "--no-deps", "-T", "native-init"];
 pub(crate) const COMPOSE_UP_ACTION: [&str; 3] = ["up", "--detach", "--force-recreate"];
+pub(crate) const COMPOSE_CONTROL_IMAGE_ENV: &str = "AI_GUARD_CONTROL_IMAGE";
 pub(crate) const COMPOSE_GATEWAY_PORT_ENV: &str = "AI_GUARD_GATEWAY_PORT";
 pub(crate) const COMPOSE_DASHBOARD_PORT_ENV: &str = "AI_GUARD_DASHBOARD_PORT";
 pub(crate) const DEFAULT_GATEWAY_PORT: u16 = 8787;
@@ -509,6 +510,7 @@ impl Runtime {
     /// keys; a zero or over-30-minute bound; a retained command already owned
     /// by this process. The environment may include one absolute
     /// `AGENTSANDBOX_CONFIG_DIR` of at most 4096 bytes without control characters.
+    /// Prepared native initialization and startup can select one immutable control image ID.
     /// Only prepared Compose startup may also override the two loopback ports
     /// with canonical nonzero u16 values, with distinct effective ports.
     /// Capacity is decided before a stop request is looked at.
@@ -588,14 +590,22 @@ fn approved(argv: &[String], duration: Duration, environment: &[(&str, &str)]) -
         && duration <= MAX_DURATION
 }
 
-fn retained_compose_up(argv: &[String]) -> bool {
+fn retained_compose_action(argv: &[String]) -> Option<&[String]> {
     let command = match argv {
         [host, _, command @ ..] if host == "--host" => command,
         _ => argv,
     };
-    matches!(command, [verb, project, _, env_file, _, compose_file, _, action @ ..]
-        if verb == "compose" && project == "--project-name" && env_file == "--env-file"
-            && compose_file == "--file" && action == COMPOSE_UP_ACTION)
+    match command {
+        [verb, project, _, env_file, _, compose_file, _, action @ ..]
+            if verb == "compose"
+                && project == "--project-name"
+                && env_file == "--env-file"
+                && compose_file == "--file" =>
+        {
+            Some(action)
+        }
+        _ => None,
+    }
 }
 
 fn canonical_port(value: &str) -> Option<NonZeroU16> {
@@ -609,11 +619,15 @@ fn canonical_port(value: &str) -> Option<NonZeroU16> {
 }
 
 fn approved_environment(argv: &[String], environment: &[(&str, &str)]) -> bool {
-    if environment.len() > 3 {
+    if environment.len() > 4 {
         return false;
     }
-    let compose_up = retained_compose_up(argv);
+    let action = retained_compose_action(argv);
+    let compose_up = action.is_some_and(|action| action == COMPOSE_UP_ACTION);
+    let accepts_image =
+        compose_up || action.is_some_and(|action| action == COMPOSE_NATIVE_INIT_ACTION);
     let mut config_seen = false;
+    let mut image_seen = false;
     let (mut gateway, mut dashboard) = (None, None);
     for &(key, value) in environment {
         if key == "AGENTSANDBOX_CONFIG_DIR" {
@@ -625,6 +639,13 @@ fn approved_environment(argv: &[String], environment: &[(&str, &str)]) -> bool {
                 return false;
             }
             config_seen = true;
+            continue;
+        }
+        if key == COMPOSE_CONTROL_IMAGE_ENV {
+            if image_seen || !accepts_image || !super::model_tls::image_id(value) {
+                return false;
+            }
+            image_seen = true;
             continue;
         }
         let published = match key {

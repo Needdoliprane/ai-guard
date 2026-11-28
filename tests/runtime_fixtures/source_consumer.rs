@@ -80,6 +80,8 @@ fn main() {
 ///   `live-version n`.
 /// - `hold=first-call`: the first invocation holds, whatever its verb.
 /// - `hold=consume`: every `build` or `compose` invocation holds after its reads.
+/// - `image-id=<id>`: output of a local image inspection. Without it the image is absent.
+/// - `podman-socket=<path>`: host socket reported by the running fixture machine.
 /// - `descendant=same-group|own-group`: a consuming leader starts a descendant
 ///   that inherits both output pipes, reads the same inputs and holds.
 /// - `leader-exit=<code>`: the leader exits once its descendant is ready.
@@ -142,6 +144,7 @@ fn leader(executable: &Path, state: &Path, arguments: &[String]) {
     if verb == "compose" {
         let variables = [
             "AGENTSANDBOX_CONFIG_DIR",
+            "AI_GUARD_CONTROL_IMAGE",
             "AI_GUARD_DASHBOARD_PORT",
             "AI_GUARD_GATEWAY_PORT",
         ];
@@ -155,6 +158,16 @@ fn leader(executable: &Path, state: &Path, arguments: &[String]) {
             .collect();
         fs::write(observed.join("environment"), environment.join("\n"))
             .expect("fixture Compose variables");
+        if let (Ok(docker), Ok(podman)) = (
+            std::env::var("DOCKER_HOST"),
+            std::env::var("CONTAINER_HOST"),
+        ) {
+            fs::write(
+                observed.join("provider-endpoints"),
+                format!("{docker}\n{podman}"),
+            )
+            .expect("fixture Compose endpoints");
+        }
     }
     let target = arguments
         .windows(2)
@@ -167,6 +180,17 @@ fn leader(executable: &Path, state: &Path, arguments: &[String]) {
         presence.hold(&Reading::default());
     }
     match verb {
+        "machine" => match plan.get("podman-socket") {
+            Some(socket) => emit_line(&format!(
+                r#"[{{"Name":"podman-machine-default","State":"running","ConnectionInfo":{{"PodmanSocket":{{"Path":{}}}}}}}]"#,
+                json_string(socket)
+            )),
+            None => exit(EXIT_UNSUPPORTED),
+        },
+        "image" => match plan.get("image-id") {
+            Some(id) => emit_line(id),
+            None => exit(EXIT_UNSUPPORTED),
+        },
         "context" | "info" => {
             alter_prepared(&plan, state, verb);
             mutate(&plan, state, invocation);
@@ -290,7 +314,7 @@ fn verb(arguments: &[String]) -> &str {
         .find(|argument| {
             matches!(
                 *argument,
-                "context" | "info" | "version" | "build" | "compose"
+                "context" | "info" | "version" | "build" | "compose" | "image" | "machine"
             )
         })
         .unwrap_or("unknown")

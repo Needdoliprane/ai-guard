@@ -989,7 +989,7 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_checked(&mut db)?;
-        self.provision_local_human_checked(tx, provision, false)
+        self.provision_local_human_checked(tx, provision, false, || Ok(()))
     }
     /// Exact three-operation provisioning under the same write epoch and real
     /// SQLite transaction. No serialized scope or stopped-control assertion can
@@ -1002,7 +1002,23 @@ impl Store {
         source: &crate::human_authority::OwnedSourceToken,
         provision: &LocalHumanProvisionV1,
     ) -> anyhow::Result<Vec<IdentityReceiptV1>> {
-        self.provision_local_human_in_epoch(epoch, source, provision, false)
+        self.provision_local_human_in_epoch(epoch, source, provision, false, || Ok(()))
+    }
+
+    /// Hold the private preparation and unpublished destination through the
+    /// existing atomic write. A failed guard rolls the transaction back.
+    pub(crate) fn provision_prepared_local_reader_scoped(
+        &self,
+        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
+        source: &crate::human_authority::OwnedSourceToken,
+        provision: &LocalHumanProvisionV1,
+        check_preparation: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Vec<IdentityReceiptV1>> {
+        self.provision_local_human_in_epoch(epoch, source, provision, false, || {
+            check_preparation()?;
+            epoch.validate_source(source)?;
+            Ok(())
+        })
     }
 
     pub(crate) fn provision_initial_local_human_scoped(
@@ -1011,7 +1027,7 @@ impl Store {
         source: &crate::human_authority::OwnedSourceToken,
         provision: &LocalHumanProvisionV1,
     ) -> anyhow::Result<Vec<IdentityReceiptV1>> {
-        self.provision_local_human_in_epoch(epoch, source, provision, true)
+        self.provision_local_human_in_epoch(epoch, source, provision, true, || Ok(()))
     }
 
     fn provision_local_human_in_epoch(
@@ -1020,6 +1036,7 @@ impl Store {
         source: &crate::human_authority::OwnedSourceToken,
         provision: &LocalHumanProvisionV1,
         initial: bool,
+        check_preparation: impl Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<Vec<IdentityReceiptV1>> {
         provision.validate()?;
         let access = HumanSourceAccess::write(epoch, source)?;
@@ -1029,15 +1046,17 @@ impl Store {
             .map_err(|_| crate::human_authority::HumanAuthorityFailure::StorageUnavailable)?;
         let tx =
             self.begin_checked_scoped(&mut db, &access, StoreOperationClass::IdentityAuthority)?;
-        self.provision_local_human_checked(tx, provision, initial)
+        self.provision_local_human_checked(tx, provision, initial, check_preparation)
     }
     fn provision_local_human_checked(
         &self,
         mut tx: CheckedTransaction<'_>,
         provision: &LocalHumanProvisionV1,
         initial: bool,
+        check_preparation: impl Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<Vec<IdentityReceiptV1>> {
         tx.require_identity_authority()?;
+        check_preparation()?;
         provision.validate()?;
         require_identity_projection(&tx)?;
         if initial {
@@ -1081,7 +1100,7 @@ impl Store {
             .map(|mutation| self.persist_identity_mutation(&tx, mutation))
             .collect::<anyhow::Result<Vec<_>>>()?;
         tx.positive_bindings = Some(metadata::PositiveBindings::load(&tx)?);
-        self.commit_checked(tx)?;
+        self.commit_checked_guarded(tx, |_| check_preparation())?;
         Ok(receipts)
     }
     /// Persist one identity mutation inside a held identity-authority transaction

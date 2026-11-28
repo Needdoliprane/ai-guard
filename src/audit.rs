@@ -600,11 +600,9 @@ fn normalized_schema(sql: &str) -> String {
     normalized
 }
 
-/// Recognize only the exact schema shipped by this application. Legacy version
-/// zero may omit tenant_binding; a versioned database must never be repaired by
-/// CREATE IF NOT EXISTS after a table or index has disappeared.
-fn validate_schema(db: &Connection, allow_legacy: bool) -> anyhow::Result<bool> {
-    validate_schema_for(db, allow_legacy, false).map(|(empty, _)| empty)
+/// Recognize the exact catalog or an empty database authorized for initialization.
+fn validate_schema(db: &Connection, allow_initialization: bool) -> anyhow::Result<bool> {
+    validate_schema_for(db, allow_initialization, false).map(|(empty, _)| empty)
 }
 
 /// The in-place identity writer and its backup can inspect a known historical
@@ -617,13 +615,21 @@ fn validate_in_place_identity_schema(
 
 fn validate_schema_for(
     db: &Connection,
-    allow_legacy: bool,
+    allow_initialization: bool,
     allow_historical_prepare: bool,
 ) -> anyhow::Result<(bool, Option<session_prepare::catalog::HistoricalCatalog>)> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version == 0 && allow_initialization {
+        let empty: bool = db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(empty, "unversioned audit schema is not empty");
+        return Ok((true, None));
+    }
     anyhow::ensure!(
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version)
-            || (allow_legacy && version == 0),
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version),
         "unsupported audit schema version"
     );
     let mut statement = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema")?;
@@ -637,13 +643,7 @@ fn validate_schema_for(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if objects.is_empty() {
-        anyhow::ensure!(
-            allow_legacy && version == 0,
-            "versioned audit schema is missing"
-        );
-        return Ok((true, None));
-    }
+    anyhow::ensure!(!objects.is_empty(), "versioned audit schema is missing");
     let retention = objects
         .iter()
         .any(|(kind, name, _, _)| kind == "table" && name == "events")
@@ -762,18 +762,7 @@ fn validate_schema_for(
                 .filter(move |_| prepare && historical_prepare.is_none()),
         )
         .chain(effect_indexes.iter())
-        .filter(|(table, _)| {
-            if *table == "events" {
-                true
-            } else if *table == "tenant_binding" {
-                version != 0
-                    || objects
-                        .iter()
-                        .any(|(kind, name, _, _)| kind == "table" && name == "tenant_binding")
-            } else {
-                version >= 2
-            }
-        })
+        .filter(|(table, _)| matches!(*table, "events" | "tenant_binding") || version >= 2)
         .flat_map(|(table, count)| {
             (1..=*count).map(move |ordinal| (format!("sqlite_autoindex_{table}_{ordinal}"), *table))
         })
@@ -856,9 +845,6 @@ fn validate_schema_for(
     )
     .chain(effect_capability.iter())
     {
-        if allow_legacy && version == 0 && name == "tenant_binding" {
-            continue;
-        }
         anyhow::ensure!(
             objects
                 .iter()
@@ -931,8 +917,7 @@ impl Store {
             true,
         )
     }
-    /// Open maintenance data without creating a missing database, initializing
-    /// an empty file or adopting an unversioned audit.
+    /// Open existing, versioned maintenance data with its tenant binding.
     pub fn open_existing_for_tenant(
         path: &Path,
         tenant_id: &str,
@@ -1031,26 +1016,20 @@ impl Store {
         max_events: u64,
         allow_initialization: bool,
     ) -> anyhow::Result<Self> {
-        let mut flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        if !allow_initialization {
-            flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
-        }
-        let mut db = Connection::open_with_flags(backing.path(), flags)?;
-        backing.verify(&db)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA trusted_schema=OFF;")?;
-        // Descriptive format14 validation is also used by maintenance. A
-        // legacy opener must not thereby acquire access or alter its journal.
-        let prepared_format: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if matches!(prepared_format, 14 | 15) {
-            review_access::require_legacy(&db)?;
-        }
-        // Unknown schemas are inspected without even changing journal mode.
-        // Revalidate below while holding the write transaction to close races.
-        if !validate_schema(&db, allow_initialization)? && prepared_format < 16 {
-            // Refuse an incompatible history before enabling WAL on a Legacy source.
-            // The full integrity read below checks the same prefixes under the writer.
-            let reserved: bool = db.query_row(
+        // Inspect the retained database read-only before opening a writer or
+        // setting its journal mode. The writer then checks the catalog again.
+        let mut probe = Connection::open_with_flags(
+            backing.path(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        backing.verify(&probe)?;
+        probe.busy_timeout(std::time::Duration::from_secs(5))?;
+        probe.execute_batch("PRAGMA trusted_schema=OFF;")?;
+        let snapshot = probe.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let initialize = Self::validate_open_schema(&snapshot, tenant_id, allow_initialization)?;
+        if !initialize {
+            // Legacy readers refuse reserved Source16 history before opening a writer.
+            let reserved: bool = snapshot.query_row(
                 "SELECT EXISTS(SELECT 1 FROM events
                  WHERE lower(kind) GLOB (?1 || '*') OR lower(kind) GLOB (?2 || '*')
                     OR lower(kind) GLOB (?3 || '*'))",
@@ -1059,67 +1038,44 @@ impl Store {
             )?;
             anyhow::ensure!(!reserved, ReservedSource16Event);
         }
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
-            PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=16777216;")?;
-        // A transaction serializes first-open binding across concurrent processes.
-        // A preexisting audit can only be adopted by the historical local identity.
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        snapshot.commit()?;
+        backing.verify(&probe)?;
+        probe.close().map_err(|(_, error)| error)?;
+
+        let mut flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
+        let mut db = Connection::open_with_flags(backing.path(), flags)?;
+        backing.verify(&db)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+            PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=16777216;",
+        )?;
+        let behavior = if initialize {
+            // BEGIN IMMEDIATE can allocate page one in the pager before
+            // inspecting an empty file. Take a read snapshot, then let
+            // SQLite promote it atomically for the first schema write.
+            rusqlite::TransactionBehavior::Deferred
+        } else {
+            rusqlite::TransactionBehavior::Immediate
+        };
+        let tx = db.transaction_with_behavior(behavior)?;
         backing.verify(&tx)?;
-        let initial_version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        // A maintenance writer can commit format14 after the initial probe.
-        // Recheck inside this writer before any binding or projection access.
-        // Format0 still follows the ordinary empty-database initialization.
-        if matches!(initial_version, 14 | 15) {
-            review_access::require_legacy(&tx)?;
-        }
-        let empty = validate_schema(&tx, allow_initialization)?;
-        if empty {
+        anyhow::ensure!(
+            Self::validate_open_schema(&tx, tenant_id, initialize)? == initialize,
+            "audit initialization state changed during startup"
+        );
+        if initialize {
             for (_, _, sql) in SCHEMA {
                 tx.execute_batch(sql)?;
             }
             tx.execute("INSERT INTO quota(id,bytes) VALUES(1,0)", [])?;
-        } else {
-            // The only supported legacy migration adds the missing binding.
-            // No events, quota rows, indexes or unknown schemas are repaired.
-            tx.execute_batch(&BINDING_SCHEMA.replacen(
-                "CREATE TABLE",
-                "CREATE TABLE IF NOT EXISTS",
-                1,
-            ))?;
-        }
-        let binding: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT tenant_id,schema_version FROM tenant_binding WHERE singleton=1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((bound, version)) = binding {
-            anyhow::ensure!(
-                bound == tenant_id && version == 1,
-                "database tenant binding mismatch or unsupported schema"
-            );
-        } else {
-            anyhow::ensure!(
-                allow_initialization,
-                "existing audit tenant binding is missing"
-            );
-            let existing: bool =
-                tx.query_row("SELECT EXISTS(SELECT 1 FROM events)", [], |row| row.get(0))?;
-            anyhow::ensure!(
-                !existing || tenant_id == LOCAL_TENANT,
-                "legacy audit requires explicit local identity; tenant migration is not automatic"
-            );
             tx.execute(
                 "INSERT INTO tenant_binding(singleton,tenant_id,schema_version) VALUES(1,?1,1)",
                 [tenant_id],
             )?;
-        }
-        if empty {
             control::initialize(&tx, max_events, &redactor)?;
             tx.pragma_update(None, "user_version", 2)?;
-        } else if initial_version == 0 {
-            tx.pragma_update(None, "user_version", 1)?;
         }
         let initial_integrity = Self::check_integrity(&tx)?;
         let initial_valid = initial_integrity.valid
@@ -1149,12 +1105,18 @@ impl Store {
         } else {
             metadata::PositiveBindings::default()
         };
+        let fresh_origin = backing.created_here() && initialize && initial_valid;
         tx.commit()?;
         backing.verify(&db)?;
+        // Reopen existing databases in their persisted mode. An inode created
+        // here can select WAL after its verified empty genesis has committed.
+        if fresh_origin {
+            db.execute_batch("PRAGMA journal_mode=WAL;")?;
+            backing.verify(&db)?;
+        }
         if let Some(prefix) = capacity_prefix {
             capacity.publish(prefix);
         }
-        let fresh_origin = backing.created_here() && empty && initial_valid;
         Ok(Self::from_prepared_connection(
             backing,
             db,
@@ -2238,16 +2200,48 @@ impl Store {
         }
         result
     }
-    fn validate_metadata(db: &Connection, tenant_id: &str) -> anyhow::Result<()> {
-        let binding: (i64, String, i64) = db.query_row(
-            "SELECT singleton,tenant_id,schema_version FROM tenant_binding",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+    fn validate_open_schema(
+        db: &Connection,
+        tenant_id: &str,
+        allow_initialization: bool,
+    ) -> anyhow::Result<bool> {
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        // The shared catalog validator also recognizes owned sources, whose
+        // authority is checked before Legacy opens or prepares a writer.
+        if matches!(version, 14 | 15) {
+            review_access::require_legacy(db)?;
+        }
+        let empty = validate_schema(db, allow_initialization)?;
+        if empty {
+            let pages: i64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+            anyhow::ensure!(
+                pages == 0,
+                "unversioned audit contains residual SQLite pages"
+            );
+        } else {
+            Self::validate_tenant_binding(db, tenant_id)?;
+        }
+        Ok(empty)
+    }
+
+    fn validate_tenant_binding(db: &Connection, tenant_id: &str) -> anyhow::Result<()> {
+        let binding: (i64, String, i64) = db
+            .query_row(
+                "SELECT singleton,tenant_id,schema_version FROM tenant_binding",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .context("existing audit tenant binding is missing")?;
         anyhow::ensure!(
             binding == (1, tenant_id.to_owned(), 1),
             "database tenant binding mismatch"
         );
+        Ok(())
+    }
+
+    fn validate_metadata(db: &Connection, tenant_id: &str) -> anyhow::Result<()> {
+        Self::validate_tenant_binding(db, tenant_id)?;
         let (rows, used): (i64, i64) = db.query_row(
             "SELECT count(*),COALESCE(SUM(bytes),0) FROM quota WHERE id=1",
             [],
@@ -2557,6 +2551,160 @@ mod incremental_integrity_tests {
         .unwrap();
         assert!(store.integrity().unwrap().valid);
         (directory, store)
+    }
+
+    #[test]
+    fn a_binding_lost_after_read_preflight_cannot_switch_journal_or_repair_catalog() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (directory, store) = fixture();
+        let path = directory.path().join("audit.sqlite");
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        let mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let mode: String = db
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        let schema_version: i64 = db
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap();
+        let catalog: i64 = db
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .unwrap();
+        drop(db);
+        let before = std::fs::metadata(&path).unwrap();
+
+        let (backing, guard) = StoreStorage::open_existing(&path).unwrap();
+        let source = path.clone();
+        let mut verifications = 0;
+        backing.test_hook.set(move || {
+            verifications += 1;
+            if verifications == 2 {
+                // The read snapshot has committed. A different SQLite
+                // connection can change the same inode without the Store guard.
+                let writer = Connection::open_with_flags(
+                    &source,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?;
+                writer.execute("DELETE FROM tenant_binding WHERE singleton=1", [])?;
+            }
+            Ok(())
+        });
+        let error = Store::open_prepared_for_tenant(
+            backing,
+            guard,
+            LOCAL_TENANT,
+            Redactor::new(vec![]),
+            100,
+            true,
+        )
+        .err()
+        .expect("the write transaction must refuse the changed binding");
+        assert_eq!(
+            error.to_string(),
+            "existing audit tenant binding is missing"
+        );
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+
+        let db = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        let mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let preserved: (i64, i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema),
+                        (SELECT count(*) FROM tenant_binding),
+                        (SELECT count(*) FROM events)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let retained_schema_version: i64 = db
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        assert_eq!(version, 2);
+        assert_eq!(retained_schema_version, schema_version);
+        assert_eq!(preserved, (catalog, 0, 1));
+    }
+
+    #[test]
+    fn empty_startup_refuses_a_competing_sqlite_writer_before_genesis() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = directory.path().join("audit.sqlite");
+        let (backing, guard) = StoreStorage::open(&path).unwrap();
+        assert!(backing.created_here());
+        let before = std::fs::metadata(&path).unwrap();
+        assert_eq!(before.len(), 0);
+
+        let writer = Arc::new(Mutex::new(None::<Connection>));
+        let competing_writer = Arc::clone(&writer);
+        let source = path.clone();
+        let mut verifications = 0;
+        backing.test_hook.set(move || {
+            verifications += 1;
+            if verifications == 4 {
+                // The opener has started its deferred transaction. An
+                // independent SQLite connection now reserves the write lock.
+                let connection = Connection::open_with_flags(
+                    &source,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?;
+                connection.busy_timeout(std::time::Duration::ZERO)?;
+                connection.execute_batch("BEGIN IMMEDIATE")?;
+                *competing_writer.lock().unwrap() = Some(connection);
+            }
+            Ok(())
+        });
+        let error = Store::open_prepared_for_tenant(
+            backing,
+            guard,
+            LOCAL_TENANT,
+            Redactor::new(vec![]),
+            100,
+            true,
+        )
+        .err()
+        .expect("the empty read snapshot must not bypass SQLite's write lock");
+        assert!(
+            error.chain().any(|cause| matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(code, _))
+                    if code.code == rusqlite::ErrorCode::DatabaseBusy
+            )),
+            "{error:#}"
+        );
+        let connection = writer.lock().unwrap().take().expect("competing writer");
+        connection.execute_batch("ROLLBACK").unwrap();
+        drop(connection);
+
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(after.len(), 0);
+        for name in [
+            "audit.sqlite-journal",
+            "audit.sqlite-wal",
+            "audit.sqlite-shm",
+        ] {
+            assert!(!directory.path().join(name).exists());
+        }
     }
 
     #[test]

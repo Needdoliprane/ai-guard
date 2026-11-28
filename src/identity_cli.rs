@@ -8,12 +8,16 @@ use std::path::PathBuf;
 
 mod export;
 mod http;
+#[cfg(unix)]
+mod native_reader;
 mod offline;
 mod oidc;
 mod oidc_callback;
 mod oidc_session;
 mod trust;
 
+#[cfg(unix)]
+pub use native_reader::provision_native_local_reader;
 pub(crate) use offline::{LocalProvisionInput, prepare_local_provision};
 
 #[derive(Args)]

@@ -485,7 +485,7 @@ fn historical_result(
 }
 
 fn source_matches(
-    store: &Store,
+    tenant: &str,
     source: &OwnedSourceToken,
     binding: &RunnerReviewBindingV1,
 ) -> anyhow::Result<()> {
@@ -493,8 +493,8 @@ fn source_matches(
     let closure = source.closure();
     permission(
         descriptor.kind == HumanSourceKindV1::TenantStore
-            && descriptor.tenant_id.as_deref() == Some(store.tenant_id())
-            && binding.tenant_id == store.tenant_id()
+            && descriptor.tenant_id.as_deref() == Some(tenant)
+            && binding.tenant_id == tenant
             && descriptor.durable_namespace_id.to_string() == binding.control_namespace_uuid
             && matches!(descriptor.required_format, 14 | 15)
             && closure.closure_id.to_string() == binding.closure_id
@@ -603,7 +603,57 @@ fn derive_session_grant(
     Ok(grant)
 }
 
-// Closed Review binding mutation target; production wiring pending.
+enum BindingDisposition {
+    Recorded(ReviewBindingMutationResultV1),
+    Prepare {
+        snapshot: ReviewBindingSnapshotV1,
+        previous_revision: Option<u64>,
+    },
+}
+
+// Shared by the native read-only preflight and the final checked transaction.
+// A historical operation is evaluated against its original body before current ACLs.
+fn disposition(
+    db: &Connection,
+    tenant: &str,
+    source: &OwnedSourceToken,
+    change: &BindingChangeV1,
+) -> anyhow::Result<BindingDisposition> {
+    let projection = replay(db, tenant)?;
+    let previous = projection
+        .snapshots
+        .get(change.binding_id())
+        .map(|(snapshot, _)| snapshot);
+    let basis = match change {
+        BindingChangeV1::Provision { command } => &command.binding,
+        BindingChangeV1::Revoke { .. } => {
+            &previous.ok_or(ReviewBindingFailureV1::NotFound)?.binding
+        }
+    };
+    source_matches(tenant, source, basis)?;
+    let old = db
+        .query_row(
+            "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE id=?1",
+            [change.operation_id()],
+            row_event,
+        )
+        .optional()?;
+    if let Some(stored) = old {
+        let result = historical_result(&stored, change, tenant, &source.source_id().to_string())?;
+        return Ok(BindingDisposition::Recorded(result));
+    }
+    if let BindingChangeV1::Provision { command } = change {
+        validate_policy_accounts(db, &command.policy)?;
+    }
+    let snapshot = transition(previous, change)?;
+    ensure_cardinality(&projection, &snapshot)?;
+    Ok(BindingDisposition::Prepare {
+        snapshot,
+        previous_revision: previous.map(|old| old.binding.revision),
+    })
+}
+
+// Review binding mutations are restricted to the retained source and scoped epoch.
 #[allow(dead_code)]
 impl Store {
     /// Operator maintenance only. The owned write epoch, real modern source
@@ -620,7 +670,57 @@ impl Store {
             BindingChangeV1::Provision {
                 command: command.clone(),
             },
+            None,
         )
+    }
+
+    pub(crate) fn provision_review_binding_guarded(
+        &self,
+        epoch: &HumanSourcesWriteEpoch,
+        source: &OwnedSourceToken,
+        command: &ProvisionRunnerReviewBindingV1,
+        check_instruction: &impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<ReviewBindingMutationResultV1> {
+        self.mutate_review_binding(
+            epoch,
+            source,
+            BindingChangeV1::Provision {
+                command: command.clone(),
+            },
+            Some(check_instruction),
+        )
+    }
+
+    /// Historical receipts and admissibility from a single verified native
+    /// snapshot. Only the checked writer can commit a new operation.
+    pub(crate) fn preflight_native_review_binding(
+        epoch: &HumanSourcesReadEpoch,
+        source: &OwnedSourceToken,
+        command: &ProvisionRunnerReviewBindingV1,
+    ) -> anyhow::Result<Option<ReviewBindingReceiptV1>> {
+        command.validate()?;
+        epoch.validate_source(source)?;
+        let tenant = source
+            .descriptor()
+            .tenant_id
+            .as_deref()
+            .ok_or(ReviewBindingFailureV1::PermissionDenied)?;
+        let change = BindingChangeV1::Provision {
+            command: command.clone(),
+        };
+        let receipt = Self::probe_native_review(source, |tx| {
+            epoch.validate_source(source)?;
+            let clock = workload::capture_control_time(tx)?;
+            let receipt = match disposition(tx, tenant, source, &change)? {
+                BindingDisposition::Recorded(result) => Some(result.receipt),
+                BindingDisposition::Prepare { .. } => None,
+            };
+            workload::validate_fresh_control_time(tx, &clock)?;
+            epoch.validate_source(source)?;
+            Ok(receipt)
+        })?;
+        epoch.validate_source(source)?;
+        Ok(receipt)
     }
     pub(crate) fn revoke_review_binding(
         &self,
@@ -634,6 +734,7 @@ impl Store {
             BindingChangeV1::Revoke {
                 command: command.clone(),
             },
+            None,
         )
     }
     fn mutate_review_binding(
@@ -641,6 +742,7 @@ impl Store {
         epoch: &HumanSourcesWriteEpoch,
         source: &OwnedSourceToken,
         change: BindingChangeV1,
+        check_instruction: Option<&dyn Fn() -> anyhow::Result<()>>,
     ) -> anyhow::Result<ReviewBindingMutationResultV1> {
         change.validate()?;
         epoch.validate_source(source)?;
@@ -655,81 +757,64 @@ impl Store {
         require_modern(&tx)?;
         self.revalidate_review_binding_source_in_transaction(&tx, source)?;
         let clock = workload::capture_control_time(&tx)?;
-        let projection = replay(&tx, self.tenant_id())?;
-        let previous = projection
-            .snapshots
-            .get(change.binding_id())
-            .map(|(snapshot, _)| snapshot);
-        let basis = match &change {
-            BindingChangeV1::Provision { command } => &command.binding,
-            BindingChangeV1::Revoke { .. } => {
-                &previous.ok_or(ReviewBindingFailureV1::NotFound)?.binding
+        let result = match disposition(&tx, self.tenant_id(), source, &change)? {
+            BindingDisposition::Recorded(result) => result,
+            BindingDisposition::Prepare {
+                snapshot,
+                previous_revision,
+            } => {
+                let record = BindingRecordV1 {
+                    version: 1,
+                    authority_source_id: source.source_id().to_string(),
+                    owner_incarnation: source.incarnation().to_string(),
+                    input_hash: change.input_hash()?,
+                    previous_revision: change.expected_revision(),
+                    change,
+                    snapshot,
+                };
+                record.validate(self.tenant_id())?;
+                let mut event = Event::new(record.change.kind());
+                event.id = record.change.operation_id().into();
+                event.timestamp = crate::broker_registry::format_time(clock.at());
+                event.coverage = "native".into();
+                event.data = serde_json::to_value(&record)?;
+                let original = serde_json::to_value(&event)?;
+                let (event, payload) = self.prepare_event(event)?;
+                permission(serde_json::to_value(&event)? == original)?;
+                let stored =
+                    self.append_authorized_identity_in_transaction(&tx, event, payload, &clock)?;
+                write_snapshot(&tx, &record.snapshot, stored.seq, previous_revision)?;
+                // Check the actual event and projections before commit.
+                replay(&tx, self.tenant_id())?;
+                ReviewBindingMutationResultV1 {
+                    version: 1,
+                    receipt: receipt(&stored, &record),
+                    snapshot: record.snapshot,
+                    replayed: false,
+                }
             }
         };
-        source_matches(self, source, basis)?;
-        let old = tx
-            .query_row(
-                "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE id=?1",
-                [change.operation_id()],
-                row_event,
-            )
-            .optional()?;
-        if let Some(stored) = old {
-            let result = historical_result(
-                &stored,
-                &change,
-                self.tenant_id(),
-                &source.source_id().to_string(),
-            )?;
-            epoch.validate_source(source)?;
-            self.revalidate_review_binding_source_in_transaction(&tx, source)?;
-            self.commit_authorized(tx, &clock)?;
-            epoch.validate_source(source)?;
-            return Ok(result);
-        }
-        if let BindingChangeV1::Provision { command } = &change {
-            validate_policy_accounts(&tx, &command.policy)?;
-        }
-        let snapshot = transition(previous, &change)?;
-        ensure_cardinality(&projection, &snapshot)?;
-        let record = BindingRecordV1 {
-            version: 1,
-            authority_source_id: source.source_id().to_string(),
-            owner_incarnation: source.incarnation().to_string(),
-            input_hash: change.input_hash()?,
-            previous_revision: change.expected_revision(),
-            change,
-            snapshot,
-        };
-        record.validate(self.tenant_id())?;
-        let mut event = Event::new(record.change.kind());
-        event.id = record.change.operation_id().into();
-        event.timestamp = crate::broker_registry::format_time(clock.at());
-        event.coverage = "native".into();
-        event.data = serde_json::to_value(&record)?;
-        let original = serde_json::to_value(&event)?;
-        let (event, payload) = self.prepare_event(event)?;
-        permission(serde_json::to_value(&event)? == original)?;
-        let stored = self.append_authorized_identity_in_transaction(&tx, event, payload, &clock)?;
-        write_snapshot(
-            &tx,
-            &record.snapshot,
-            stored.seq,
-            previous.map(|old| old.binding.revision),
-        )?;
-        // Check the newly persisted projection against actual event replay
-        // before committing, rather than trusting the supplied snapshot.
-        replay(&tx, self.tenant_id())?;
         epoch.validate_source(source)?;
         self.revalidate_review_binding_source_in_transaction(&tx, source)?;
-        self.commit_authorized(tx, &clock)?;
+        if let Some(check) = check_instruction {
+            review_access::validate_context(
+                self,
+                tx.connection,
+                tx.source_access,
+                tx.operation_class,
+            )?;
+            workload::validate_fresh_control_time(&tx, &clock)?;
+            self.commit_checked_guarded(tx, |held| {
+                self.revalidate_review_binding_source_in_transaction(held, source)?;
+                check()?;
+                epoch.validate_source(source)?;
+                workload::validate_fresh_control_time(held, &clock)
+            })?;
+        } else {
+            self.commit_authorized(tx, &clock)?;
+        }
         epoch.validate_source(source)?;
-        Ok(ReviewBindingMutationResultV1 {
-            version: 1,
-            receipt: receipt(&stored, &record),
-            snapshot: record.snapshot,
-            replayed: false,
-        })
+        Ok(result)
     }
 }
 
@@ -853,7 +938,7 @@ impl VerifiedRunnerReviewBinding<'_, '_> {
         self.epoch.validate_source(self.source)?;
         self.store
             .revalidate_review_binding_source_in_transaction(self.tx, self.source)?;
-        source_matches(self.store, self.source, &self.snapshot.binding)?;
+        source_matches(self.store.tenant_id(), self.source, &self.snapshot.binding)?;
         compare_credential(&self.snapshot.binding, self.credential)?;
         let projection = replay(self.tx, self.store.tenant_id())?;
         let (current, _) = projection
@@ -931,7 +1016,7 @@ impl Store {
             .0
             .clone();
         permission(active.next().is_none())?;
-        source_matches(self, source, &snapshot.binding)?;
+        source_matches(self.tenant_id(), source, &snapshot.binding)?;
         compare_credential(&snapshot.binding, credential)?;
         permission(snapshot.policy.active)?;
         validate_policy_accounts(tx, &snapshot.policy)?;

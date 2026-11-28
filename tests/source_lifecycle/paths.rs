@@ -52,6 +52,18 @@ const COMPOSE_BOUND: Duration = Duration::from_secs(180);
 
 const RETAINED_ANCHOR: &str = "docs/setup/local/README.md#prepared-source-retained";
 const UNKNOWN_MARKER: &str = "RETAINED-UNKNOWN.json";
+const CONTROL_IMAGE: &str =
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn copy_shipped_compose(scenario: &Operator, relative: &str) {
+    let destination = scenario.source.join(relative);
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(relative),
+        destination,
+    )
+    .unwrap();
+}
 
 fn succeed(action: &str, exit: &Exit) {
     assert!(
@@ -282,6 +294,7 @@ fn r9_up_hands_the_prepared_compose_file_to_the_engine_and_ends_when_the_stack_a
         &[
             ("AI_GUARD_GATEWAY_PORT", "9487"),
             ("AI_GUARD_DASHBOARD_PORT", "9400"),
+            ("AI_GUARD_CONTROL_IMAGE", "ambient-tag:local"),
         ],
     );
     let asked = readiness.finish();
@@ -1379,6 +1392,8 @@ fn r18_a_build_log_beyond_its_bound_is_printed_up_to_256_kib_and_the_cut_is_anno
 #[test]
 fn r19_named_stack_uses_the_selected_ports_and_stops_the_same_project() {
     let scenario = Operator::prepare();
+    copy_shipped_compose(&scenario, COMPOSE_FILE);
+    scenario.state.plan(&[("image-id", CONTROL_IMAGE)]);
     published_local_config(&scenario, "qa-second");
     let mut original_config = tree_manifest(&scenario.config);
     let readiness = Readiness::listen(
@@ -1393,6 +1408,7 @@ fn r19_named_stack_uses_the_selected_ports_and_stops_the_same_project() {
     let ambient_gateway = (gateway_port % u16::MAX + 1).to_string();
     let ambient_dashboard = (dashboard_port % u16::MAX + 1).to_string();
     let ambient = [
+        ("AI_GUARD_CONTROL_IMAGE", "ambient-tag:local"),
         ("AI_GUARD_GATEWAY_PORT", ambient_gateway.as_str()),
         ("AI_GUARD_DASHBOARD_PORT", ambient_dashboard.as_str()),
     ];
@@ -1403,6 +1419,8 @@ fn r19_named_stack_uses_the_selected_ports_and_stops_the_same_project() {
             &config,
             "--stack-name",
             "qa-second",
+            "--control-image-id",
+            CONTROL_IMAGE,
             "--gateway-port",
             &gateway_port_text,
             "--dashboard-port",
@@ -1438,10 +1456,19 @@ fn r19_named_stack_uses_the_selected_ports_and_stops_the_same_project() {
     assert_eq!(commands.len(), 1, "calls: {}", scenario.state.calls());
     let up = &commands[0];
     assert_eq!(up.value("--project-name"), Some("qa-second"));
+    let inspected = scenario.state.consumers("image");
+    assert_eq!(inspected.len(), 1);
+    assert_eq!(
+        inspected[0].engine_arguments(),
+        ["image", "inspect", "--format", "{{.Id}}", CONTROL_IMAGE]
+    );
+    assert_eq!(inspected[0].value("--host"), up.value("--host"));
+    assert!(inspected[0].value("--host").is_some() && inspected[0].number < up.number);
     assert_eq!(
         up.compose_environment(),
         vec![
             format!("AGENTSANDBOX_CONFIG_DIR={config}"),
+            format!("AI_GUARD_CONTROL_IMAGE={CONTROL_IMAGE}"),
             format!("AI_GUARD_DASHBOARD_PORT={dashboard_port}"),
             format!("AI_GUARD_GATEWAY_PORT={gateway_port}"),
         ],
@@ -1471,6 +1498,7 @@ fn r19_named_stack_uses_the_selected_ports_and_stops_the_same_project() {
     let commands = scenario.state.consumers("compose");
     assert_eq!(commands.len(), 2, "calls: {}", scenario.state.calls());
     let down = &commands[1];
+    assert_eq!(scenario.state.consumers("image").len(), 1);
     assert_eq!(down.value("--project-name"), up.value("--project-name"));
     assert_eq!(down.engine_arguments()[7..], ["down"]);
     assert_eq!(
@@ -1510,6 +1538,9 @@ fn r20_stack_options_are_refused_before_configuration_or_engine_effects() {
         ("up", "--gateway-port", "0"),
         ("up", "--dashboard-port", "65536"),
         ("up", "--runtime", "kubernetes"),
+        ("up", "--control-image-id", "agentsandbox-control:local"),
+        ("up", "--control-image-id", "sha256:abc"),
+        ("down", "--control-image-id", CONTROL_IMAGE),
         ("down", "--stack-name", "Upper"),
     ] {
         let exit = scenario.run(
@@ -1529,4 +1560,151 @@ fn r20_stack_options_are_refused_before_configuration_or_engine_effects() {
         !scenario.config.exists(),
         "FAIL: a refused command initialized a configuration"
     );
+}
+
+#[test]
+fn r21_missing_or_different_control_image_refuses_before_native_initialization() {
+    let scenario = Operator::prepare();
+    copy_shipped_compose(&scenario, COMPOSE_FILE);
+    let other = format!("sha256:{}", "b".repeat(64));
+    for observed in [None, Some(other.as_str())] {
+        let directive = observed.map(|value| ("image-id", value));
+        scenario.state.plan(directive.as_slice());
+        let result = scenario.run(
+            "up",
+            &[
+                "--config-dir",
+                scenario.config.to_str().unwrap(),
+                "--initialize-new",
+                "--initial-operator-name",
+                "Fixture Operator",
+                "--initial-operator-organization",
+                "fixture",
+                "--control-image-id",
+                CONTROL_IMAGE,
+            ],
+            &Spawn::default(),
+        );
+        assert!(!result.status.success());
+        assert!(scenario.state.consumers("compose").is_empty());
+        assert!(scenario.state.consumers("build").is_empty());
+        assert!(!scenario.config.exists());
+    }
+    assert_eq!(scenario.state.consumers("image").len(), 2);
+}
+
+#[test]
+fn r22_native_initialization_requires_the_same_podman_socket_as_the_local_image_inspection() {
+    let mut scenario = Operator::prepare();
+    scenario.program = install_engine(scenario.program.parent().unwrap(), "podman");
+    scenario.state = FixtureState::for_program(&scenario.program);
+    copy_shipped_compose(&scenario, "deploy/podman/compose.yaml");
+    let config = scenario.config.to_str().unwrap();
+    let args = [
+        "--runtime",
+        "podman",
+        "--config-dir",
+        config,
+        "--initialize-new",
+        "--initial-operator-name",
+        "Fixture Operator",
+        "--initial-operator-organization",
+        "fixture",
+        "--control-image-id",
+        CONTROL_IMAGE,
+    ];
+    let unresolved = scenario.run("up", &args, &Spawn::default());
+    assert!(!unresolved.status.success());
+    assert!(unresolved.stderr.contains("resolved Podman Compose socket"));
+    assert!(scenario.state.consumers("image").is_empty());
+    assert!(scenario.state.consumers("compose").is_empty());
+    assert!(!scenario.config.exists());
+
+    let socket = scenario.tmp.join("podman.sock");
+    let socket = socket.to_str().unwrap();
+    let endpoint = format!("unix://{socket}");
+    scenario.state.plan(&[
+        ("podman-socket", socket),
+        ("image-id", CONTROL_IMAGE.strip_prefix("sha256:").unwrap()),
+    ]);
+    let result = scenario.run("up", &args, &Spawn::default());
+    // The fixture executes no service and cannot return a native Store receipt.
+    assert!(!result.status.success());
+    let inspected = scenario.state.consumers("image");
+    assert_eq!(inspected.len(), 1);
+    assert_eq!(
+        inspected[0].arguments,
+        [
+            "--remote",
+            "--url",
+            &endpoint,
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            CONTROL_IMAGE
+        ]
+    );
+    let commands = scenario.state.consumers("compose");
+    assert_eq!(commands.len(), 1);
+    let init = &commands[0];
+    assert!(inspected[0].number < init.number);
+    assert_eq!(
+        init.engine_arguments()[7..],
+        ["run", "--rm", "--no-deps", "-T", "native-init"]
+    );
+    assert_eq!(
+        init.compose_environment(),
+        [
+            format!("AGENTSANDBOX_CONFIG_DIR={config}"),
+            format!("AI_GUARD_CONTROL_IMAGE={CONTROL_IMAGE}")
+        ]
+    );
+    assert_eq!(
+        init.observed("provider-endpoints").unwrap(),
+        format!("{endpoint}\n{endpoint}").as_bytes()
+    );
+}
+
+#[test]
+fn r23_pinned_image_rejects_old_or_custom_compose_before_creating_native_configuration() {
+    let scenario = Operator::prepare();
+    scenario.state.plan(&[("image-id", CONTROL_IMAGE)]);
+    let shipped =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(COMPOSE_FILE)).unwrap();
+    for changed in [
+        shipped.replace("    pull_policy: never\n", ""),
+        shipped.replace(
+            "${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}",
+            "unrelated:local",
+        ),
+    ] {
+        assert_ne!(changed, shipped);
+        fs::write(scenario.source.join(COMPOSE_FILE), changed).unwrap();
+        let result = scenario.run(
+            "up",
+            &[
+                "--config-dir",
+                scenario.config.to_str().unwrap(),
+                "--initialize-new",
+                "--initial-operator-name",
+                "Fixture Operator",
+                "--initial-operator-organization",
+                "fixture",
+                "--control-image-id",
+                CONTROL_IMAGE,
+            ],
+            &Spawn::default(),
+        );
+        assert!(!result.status.success());
+        assert!(
+            result
+                .stderr
+                .contains("--control-image-id requires the shipped deploy/docker/compose.yaml")
+        );
+        assert!(scenario.state.consumers("compose").is_empty());
+        assert!(scenario.state.consumers("build").is_empty());
+        assert!(!scenario.config.exists());
+        assert!(scenario.prepared_directories().is_empty());
+    }
 }
