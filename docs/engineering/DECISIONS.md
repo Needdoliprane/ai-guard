@@ -1961,6 +1961,24 @@ des plafonds reste consultable et exige une nouvelle demande
 liée avant toute migration.
 [Plan de migration](G11_SOURCE17_KUBERNETES_PROPOSAL.md#fermeture-du-propriétaire-sqlite-avant-source16)
 
+**Prévol des installations Store15 déjà adoptées.** Ajouter les couples
+au fichier privé change l’empreinte que le gateway compare au manifeste
+actif. Les commandes existantes adoptent Store13 ou font évoluer Store14
+vers Store15 en conservant la configuration antérieure. Elles ne publient
+pas de successeur de configuration pour un Store15 déjà adopté.
+
+La proposition opérateur est une maintenance 15→15 de l’union complète,
+hors ligne. Elle préserve l’ancien ensemble et prépare en destination
+neuve un manifeste et une enveloppe successeurs qui lient la nouvelle
+révision de configuration. Le contrôle doit vérifier que seuls les
+couples E2 changent, y compris lorsque des champs privés sont omis de la
+projection publique. L’ouverture doit contrôler une tête de
+configuration durable qui empêche de resélectionner l’ancien ensemble
+complet après la bascule. La recette doit prouver ce refus, la reprise
+sous le même identifiant et la conservation des préfixes d’audit avant
+d’engager la migration 15→16. Ce raccord reste à spécifier et qualifier.
+[Résolution du manifeste](../../src/gateway_config/human_sources.rs)
+
 ## 28 novembre 2026 — Source15, résultat de nettoyage attribué
 
 **Décision adoptée par le mainteneur.** La reprise d’un nettoyage worker
@@ -1982,3 +2000,13 @@ preuve restent distincts. Si l’effet ne peut pas être rapproché d’un
 résultat durable, le prévol garde l’obligation ouverte. Le scellement
 de cette décision autorise l’implémentation et la recette du format.
 [Validation Source16](VALIDATION.md#installation-transactionnelle-phase-durable-et-trames-privées)
+
+**Prévol du producteur Source15.** Le profil privé du broker fournit
+l’origine du gateway général. La destination du listener dédié lui
+manque. Le broker refuse par ailleurs l’exécution générale sur Store15.
+La proposition consiste à épingler une origine dédiée dans le profil
+privé et à borner la reprise à la livraison du résultat de nettoyage
+déjà journalisé, avec son identifiant et son reçu exacts. Un Store14,
+une origine absente ou une portée divergente conservent l’obligation
+ouverte. Le port du serveur et la validation du producteur restent
+deux étapes distinctes.
