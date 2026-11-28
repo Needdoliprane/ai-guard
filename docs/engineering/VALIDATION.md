@@ -56,6 +56,17 @@ Deux tests d’intégration passent sur `11376cf0` (arbre `03ab1dbe`). La fixtur
 
 Sur `ed6fd380` (arbre `f2c10377`), deux tests à 8 Mio passent avec le même libtest. Le premier remplit le backlog du vrai spool après `Ready`. Le vrai collecteur émet un seul `Refused` pour `PreToolUse`. Le processus de test sort avec le code 2 et le spool reste inchangé octet pour octet. Le second conserve le `Recorded` de `SessionStart` et l’absence de perte déclarée. Le blob de test `7b3ef21b` est identique dans `d192b81a`. Le refus est déclenché par la capacité du backlog. Les erreurs d’E/S, les limites en octets ou en âge et le comportement d’un processus Claude réel gardent leurs propres recettes. [Refus du hook quand le backlog est plein](https://github.com/Needdoliprane/ai-guard/actions/runs/46112857068)
 
+Le sélecteur SessionStart sur `db73b80c` (arbre `275b004c`) passe à 8 Mio.
+Au point d’émission de l’unique ACK `Recorded`, il rouvre une copie du
+spool avec le décodeur de reprise. Le préfixe chaîné contient l’attachement
+observé, puis la session Claude et l’agent racine déclarés. Le test distingue
+la session du contrôle de la session fournisseur, conserve le modèle inconnu,
+écarte le chemin du transcript et confirme zéro perte. Le blob exact
+`1f1cdecc` est intégré dans `067a80db`. Le harnais utilise l’enregistrement
+versionné Claude Code 2.1.329 et le wrapper Rust local. Les profils Claude
+réels et la persistance après coupure physique gardent leurs propres recettes.
+[Relecture du spool avant ACK](https://github.com/Needdoliprane/ai-guard/actions/runs/46125620587)
+
 ## 28 novembre 2026 — arrêt après redémarrage Full3
 
 [Le diagnostic Linux](https://github.com/Needdoliprane/ai-guard/actions/runs/46081910159) compile `07f8ba44` (arbre `940c7aea`). Les deux recettes de refus d’assignation franchissent le refus Resume, la relecture confirmée du journal et l’acquittement STOP après redémarrage. Chacune atteint la borne de 15 s en attendant le constat terminal. Les deux fixtures sont fermées. Le statut G09 reste FAIL.
