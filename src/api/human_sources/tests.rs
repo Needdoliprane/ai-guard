@@ -723,6 +723,58 @@ async fn server_drop_before_serve_keeps_real_accepted_usage_until_completion() {
     assert!(stores.iter().all(|store| store.upgrade().is_none()));
 }
 
+#[tokio::test]
+async fn owned_gateway_callback_panic_drains_usage_before_propagating() {
+    let (_fixture, state) = fixture();
+    let stores: Vec<_> = state
+        .tenants
+        .iter()
+        .map(|tenant| Arc::downgrade(tenant.store.sqlite().unwrap()))
+        .collect();
+    assert_eq!(stores.len(), 2);
+    let usage = state.owned_human.as_ref().unwrap().admit().unwrap();
+    let server = crate::gateway_server::GatewayServer::new_owned(
+        state.control_recovery_retirement(),
+        state.human_retirement().unwrap(),
+    )
+    .unwrap();
+    drop(state);
+
+    let expected = Arc::new(());
+    let marker = Arc::clone(&expected);
+    let serving = tokio::spawn(server.serve(
+        ("127.0.0.1:0".parse().unwrap(), Router::new()),
+        None,
+        futures_util::future::pending(),
+        move |_, _| std::panic::panic_any(marker),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while usage.bundle.usages.load(Ordering::Acquire) & CLOSED == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!serving.is_finished());
+    assert!(stores.iter().all(|store| store.strong_count() == 1));
+    drop(usage);
+
+    let error = tokio::time::timeout(Duration::from_secs(5), serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    let join = error.downcast::<tokio::task::JoinError>().unwrap();
+    assert!(join.is_panic());
+    let payload = join.into_panic();
+    assert!(
+        payload
+            .downcast_ref::<Arc<()>>()
+            .is_some_and(|original| Arc::ptr_eq(original, &expected))
+    );
+    assert!(stores.iter().all(|store| store.upgrade().is_none()));
+}
+
 #[test]
 fn modern_server_constructor_without_runtime_refuses_without_panicking() {
     let (_fixture, state) = fixture();

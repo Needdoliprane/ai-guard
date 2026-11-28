@@ -58,22 +58,15 @@ impl GatewayServer {
         let cleanup_retirement = retirement.clone();
         let cleanup_stop = stop.clone();
         let task = runtime.spawn(async move {
-            let result = match receiver.await {
-                Ok(serve) => serve.await,
-                Err(_) => Err(anyhow::anyhow!("gateway startup was cancelled")),
+            let serving = match receiver.await {
+                Ok(serve) => std::panic::AssertUnwindSafe(serve).catch_unwind().await,
+                Err(_) => Ok(Err(anyhow::anyhow!("gateway startup was cancelled"))),
             };
             cleanup_human.retire();
             cleanup_retirement.retire();
             cleanup_stop.send_replace(true);
             wait_for_usage_drain(&cleanup_retirement).await;
             let drained = cleanup_human.drain().await;
-            let result = match (result, drained) {
-                (Err(primary), Err(error)) => {
-                    Err(primary.context(format!("human source drain not established: {error:#}")))
-                }
-                (Ok(()), Err(error)) => Err(error.context("human source drain not established")),
-                (result, Ok(())) => result,
-            };
             // SQLite can perform file I/O when its last Store reference drops.
             let released = tokio::task::spawn_blocking(move || {
                 drop(stores);
@@ -81,6 +74,14 @@ impl GatewayServer {
             })
             .await
             .context("tenant store cleanup task did not finish");
+            let served = serving.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            let result = match (served, drained) {
+                (Err(primary), Err(error)) => {
+                    Err(primary.context(format!("human source drain not established: {error:#}")))
+                }
+                (Ok(()), Err(error)) => Err(error.context("human source drain not established")),
+                (result, Ok(())) => result,
+            };
             result.and(released)
         });
         Ok(Self {
