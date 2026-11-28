@@ -247,7 +247,10 @@ Sans option, la commande conserve le mode de préparation fraîche.
 La vérification a un budget de huit secondes. Si le délai expire, aucun reçu
 n’est produit et la libération du verrou côté MySQL reste non confirmée.
 Vérifier l’état de la session avant de reprendre l’administration du schéma.
-La recette sur une instance MySQL réelle reste à exécuter.
+Sur `981a2eac`, l’opération Rust et le processus CLI passent sur MySQL
+8.4.13 avec 14/TLS et 15/mTLS. Une connexion témoin vérifie la tête,
+la projection Review et la libération du verrou après les appels.
+[Validation physique History](../../../docs/engineering/VALIDATION.md#vérification-physique-de-lhistorique-mysql)
 
 ## Recettes physiques
 
