@@ -154,6 +154,24 @@ reconnu. Reçu `00b97698…64af`, archive `7f6d4b9e…de8c`.
 Le sélecteur logiciel et le scénario Docker restent
 `NOT_RUN` sur cette tentative.
 
+Le même gel `48fdc70c` lie le CLI ordinaire et le test
+`broker_runtime` en 102,868 s en retirant seulement le debuginfo
+du paquet ai-guard. Les fonctionnalités, les assertions et les
+contrôles de débordement du profil restent actifs. Le minimum
+mesuré est de 9 557 000 Kio. Les deux exécutables sont conservés
+et le canari du sélecteur de fixture ARM64 réussit 1/1.
+Manifeste `9bd96c61…4767`. Le reçu de résolution corrige le
+classement du CLI d’après le JSON du même build Cargo.
+
+Le scénario Full3 s’exécute ensuite sur Docker 29.9.3 ARM64 avec
+ces deux exécutables et l’image `50e2db50…cac6`. Il rend FAIL
+(RC101, 58,262 s) au démarrage du worker de recette. Le journal
+confirme `broker.batch.failure` à la séquence 17, étape
+`claim_exchange`, état du gardien `before_claim` et effet
+moteur déclaré inconnu. La perte planifiée du broker reste
+hors de ce résultat. Reçu `3d8c5ceb…f198`, manifeste
+`7a73abbc…e93ec`, fixture retenue pour diagnostic. G09 reste FAIL.
+
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
