@@ -312,6 +312,33 @@ Le snapshot Review, l’époque du propriétaire, l’admission à l’écriture
 du gateway et le comportement sous timeout ou administration
 concurrente restent à qualifier.
 
+### Liaison de l’empreinte d’incarnation Review à l’historique MySQL
+
+Le composé de recette `10f995df` (arbre `5f48a26d`) passe le test de
+comparaison en mémoire et le scénario physique
+`owned_fresh_source_publishes_once_and_replays_exactly`. Les trois
+fichiers concernés correspondent octet pour octet au changement
+`1b4ec0d1` intégré dans `5830ed66`. Le libtest
+`f06415de…2e51` a exécuté le scénario physique une seule fois, en
+0,82 s, sur MySQL 8.4.13 ARM64 dans un projet Docker jetable sur
+loopback. L’instance exigeait un transport sécurisé et les deux
+schémas étaient vierges au départ.
+
+Les profils 14/TLS et 15/mTLS passent. Dans chacun, le test vérifie que
+History accepte la référence Review jointe à l’événement à la même
+séquence, puis refuse une empreinte modifiée d’un octet sans modifier
+la séquence. Le test compare l’état avant et après le refus, puis
+reprend le verrou depuis une autre connexion. Le scénario contrôle
+aussi le refus Fresh après publication. Reçus privés
+`72b9989b6a61c5b5ed331d0c6f78787f8467d32564e6057139d76b2697a939bb`
+et `c52de08c6549d39762bf55c5fc80f865b514bdf364a0d1f982ebf6c5d141b4e5`.
+Archive vérifiée par le manifeste `dc0fca2c…0bef`. Conteneur, réseau,
+volume et fichiers temporaires de cette recette ont été retirés.
+
+Le CLI n’a pas été relancé sur cet arbre. Le snapshot Review complet
+sous autorité active, l’admission à l’écriture du gateway et la
+validation sous administration concurrente restent ouverts.
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
