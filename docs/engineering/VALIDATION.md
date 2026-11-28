@@ -498,11 +498,26 @@ reçus complets et le format cible 16. Le test séparé avec Auth5
 vérifie le plan de tout le périmètre. Reçu `14a1ef76…7542`,
 archive `81872f7a…7209`.
 
-Le chargeur du gateway doit encore remettre les vues résolues
-au superviseur et le CLI doit joindre son canal privé. Les chemins
-de publication du changement sur l’union de Stores et de reprise
-après crash restent à intégrer et qualifier. Le candidat produit
-conserve son état de qualification.
+Le premier gel du résultat attribué Source15, `9817908c`,
+compile. Le sélecteur du writer échoue lorsque plusieurs requêtes
+de la fixture partagent une époque expirée. Le sélecteur de
+quiescence voisin passe. Reçu `3ad99256…07e6`, archive
+`d125272b…5480`. Le gel `2608bca4` (arbre `f3f80aca`) donne
+une époque par requête et passe ses trois sélecteurs. L’oracle
+Source15 lit l’ancien format, publie le résultat attribué dans
+l’événement V2 et relit le même reçu après perte de réponse.
+L’ouverture par un ancien binaire complet garde sa propre
+recette. Reçu `4205ac2d…e586`, archive `9f6584bd…01c2`.
+[Décision sur l’événement](DECISIONS.md#28-novembre-2026--source15-résultat-de-nettoyage-attribué)
+
+Le même gel donne au garde les vues dérivées de la configuration
+déjà résolue du gateway sous l’époque d’acceptation. Les tests
+joignent le parcours de refus et la fermeture sur deux Stores et
+vérifient séparément le plan avec Auth5. La revue demande de
+revérifier les descripteurs des fichiers privés avant création
+de la feuille après fermeture. Le port CLI privé, le commit de
+migration et sa reprise restent à intégrer et qualifier. Le
+candidat produit conserve son état de qualification.
 
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
