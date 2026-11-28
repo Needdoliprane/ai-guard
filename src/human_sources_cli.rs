@@ -28,6 +28,8 @@ use std::{
 use uuid::Uuid;
 mod activation;
 mod broker_identity;
+#[cfg(unix)]
+mod fresh;
 mod human_rights;
 mod inputs;
 mod preparation;
@@ -44,6 +46,10 @@ pub(crate) struct HumanSourcesArgs {
 }
 #[derive(Subcommand)]
 pub(crate) enum HumanSourcesCommand {
+    /// Initialize a new private owned SQLite control for one tenant.
+    #[cfg(unix)]
+    #[command(name = "initialize-native")]
+    InitializeNative(fresh::InitializeNativeArgs),
     /// Adopt existing Store13/Auth4 files; stopped controls are an attestation.
     Prepare(PrepareArgs),
     /// Finish deterministic publications from the same durable recovery.
@@ -113,6 +119,8 @@ impl CheckStatus {
 
 pub(crate) async fn run(args: HumanSourcesArgs) -> Result<()> {
     let (step, recovery_action) = match &args.command {
+        #[cfg(unix)]
+        HumanSourcesCommand::InitializeNative(_) => ("initialize-native", "preserve_destination"),
         HumanSourcesCommand::Prepare(_) => (
             "prepare",
             "preserve_and_reconcile; never_reuse_conflicting_output",
@@ -138,6 +146,8 @@ pub(crate) async fn run(args: HumanSourcesArgs) -> Result<()> {
         }
     };
     let result = match args.command {
+        #[cfg(unix)]
+        HumanSourcesCommand::InitializeNative(args) => return fresh::run(args),
         HumanSourcesCommand::Prepare(args) => {
             preparation::prepare(args).map(|count| ("prepared_files_valid", count))
         }
