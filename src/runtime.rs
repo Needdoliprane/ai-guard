@@ -1086,15 +1086,15 @@ enum SpawnedPrearmedInput<'execution> {
     },
 }
 
-fn spawn_prearmed_cli<'execution>(
+fn spawn_prearmed_cli<'execution, 'target>(
     mut command: Command,
-    authority: &RuntimeAuthority,
-    created: &OwnedContainerSnapshot,
+    authority: &'target RuntimeAuthority,
+    created: &'target OwnedContainerSnapshot,
     input: OwnedStartInput<'execution>,
     guard: impl FnOnce(&RuntimeAuthority, &OwnedContainerSnapshot) -> Result<()>,
     stop: &tokio::sync::watch::Receiver<bool>,
     spawn_generation: Option<PrearmedGenerationFence>,
-) -> Result<(tokio::process::Child, SpawnedPrearmedInput<'execution>)> {
+) -> Result<(PrearmedAttach<'target>, SpawnedPrearmedInput<'execution>)> {
     let target = created.handle.id();
     command.args(["start", "--attach"]);
     match &input {
@@ -1150,7 +1150,12 @@ fn spawn_prearmed_cli<'execution>(
             stdin: bootstrap_stdin::PrearmedBootstrapStdin::take(&mut child),
         },
     };
-    Ok((child, input))
+    let attach = PrearmedAttach {
+        child,
+        authority,
+        created,
+    };
+    Ok((attach, input))
 }
 
 fn ensure_prearmed_live(stop: &tokio::sync::watch::Receiver<bool>) -> Result<()> {
@@ -1178,40 +1183,73 @@ async fn wait_prearmed_stop(
     }
 }
 
-async fn drain_prearmed_transport(child: &mut tokio::process::Child) -> Result<()> {
-    match timeout(Duration::from_secs(10), child.wait()).await {
-        Ok(status) => {
-            status.context("prearmed runtime attach wait failed")?;
-            Ok(())
-        }
-        Err(_) => {
-            // This is only the engine CLI transport, never the worker process.
-            let _ = child.start_kill();
-            bail!(
-                "prearmed runtime attach did not exit within its stop drainage bound; worker state unknown"
-            )
+struct PrearmedAttach<'target> {
+    child: tokio::process::Child,
+    authority: &'target RuntimeAuthority,
+    created: &'target OwnedContainerSnapshot,
+}
+
+impl<'target> PrearmedAttach<'target> {
+    async fn wait(&mut self) -> std::io::Result<JoinedPrearmedAttach<'target>> {
+        let status = self.child.wait().await?;
+        Ok(JoinedPrearmedAttach {
+            status,
+            authority: self.authority,
+            created: self.created,
+        })
+    }
+
+    async fn drain(&mut self) -> Result<JoinedPrearmedAttach<'target>> {
+        match timeout(Duration::from_secs(10), self.wait()).await {
+            Ok(joined) => joined.context("prearmed runtime attach wait failed"),
+            Err(_) => {
+                let _ = self.child.start_kill();
+                bail!(
+                    "prearmed runtime attach did not exit within its stop drainage bound; worker state unknown"
+                )
+            }
         }
     }
 }
 
-/// The local attach transport was joined after a confirmed start callback and
-/// a stop notification. The retained instance still needs independent inspection.
-pub(crate) struct JoinedPrearmedStop {
-    container_id: String,
+/// This exit status belongs to the local attach CLI. Its native START response is unknown.
+struct JoinedPrearmedAttach<'target> {
+    status: std::process::ExitStatus,
+    authority: &'target RuntimeAuthority,
+    created: &'target OwnedContainerSnapshot,
 }
-impl JoinedPrearmedStop {
-    fn after_join(container_id: &str, started: bool, message: &'static str) -> anyhow::Error {
-        if !started {
+impl JoinedPrearmedAttach<'_> {
+    fn stopped(&self, started_acknowledged: bool, message: &'static str) -> anyhow::Error {
+        if !started_acknowledged {
             return anyhow::Error::msg(message);
         }
-        anyhow::Error::new(Self {
-            container_id: container_id.to_owned(),
+        anyhow::Error::new(JoinedPrearmedStop {
+            authority: self.authority.clone(),
+            created: self.created.clone(),
         })
         .context(message)
     }
+}
 
-    pub(crate) fn container_id(&self) -> &str {
-        &self.container_id
+/// A live STOP with its Started callback acknowledged can request independent
+/// inspection of the original target. It carries no worker or native START result.
+pub(crate) struct JoinedPrearmedStop {
+    authority: RuntimeAuthority,
+    created: OwnedContainerSnapshot,
+}
+impl JoinedPrearmedStop {
+    pub(crate) fn matches_target(
+        &self,
+        authority: &RuntimeAuthority,
+        owned: &OwnedContainerSnapshot,
+    ) -> bool {
+        &self.authority == authority
+            && self.created.handle == owned.handle
+            && self
+                .created
+                .observation
+                .validate_identity_allocation(&owned.observation)
+                .is_ok()
     }
 }
 impl std::fmt::Debug for JoinedPrearmedStop {
@@ -2418,7 +2456,7 @@ impl Runtime {
             !input.is_bootstrap() || native_release.is_some(),
             "retained bootstrap requires the original native worker release authorization"
         );
-        let (mut child, input) = spawn_prearmed_cli(
+        let (mut attach, input) = spawn_prearmed_cli(
             command,
             authority.binding(),
             created,
@@ -2445,7 +2483,7 @@ impl Runtime {
                     authority,
                     created,
                     binding,
-                    child,
+                    attach.child,
                     stdin,
                     ready,
                     stop,
@@ -2462,18 +2500,18 @@ impl Runtime {
             .map(crate::provider_activity::StdoutTap::stall_release);
         let mut tasks = TransportTasks::default();
         let stdout = tokio::spawn(capture_stream_tapped(
-            child.stdout.take().context("missing stdout")?,
+            attach.child.stdout.take().context("missing stdout")?,
             stdout_limit,
             stdout_tap,
         ));
         tasks.0.push(stdout.abort_handle());
         let stderr = tokio::spawn(capture_stream(
-            child.stderr.take().context("missing stderr")?,
+            attach.child.stderr.take().context("missing stderr")?,
             256 * 1024,
         ));
         tasks.0.push(stderr.abort_handle());
         let writer = if let Some(file) = input {
-            let mut sink = child.stdin.take().context("missing archive stdin")?;
+            let mut sink = attach.child.stdin.take().context("missing archive stdin")?;
             let task = tokio::spawn(async move {
                 let mut source = tokio::fs::File::from_std(file);
                 tokio::io::copy(&mut source, &mut sink).await
@@ -2484,8 +2522,8 @@ impl Runtime {
             None
         };
         let start = Instant::now();
-        let mut observed_start = false;
-        let (status, state) = {
+        let mut started_acknowledged = false;
+        let (joined, state) = {
             // Poll inspection AND its callback as a select branch. A pending
             // writer/HTTP callback must not hide the independent stop signal.
             let started = async {
@@ -2513,29 +2551,28 @@ impl Runtime {
                 }
             };
             tokio::pin!(started);
-            let status = loop {
+            let joined = loop {
                 tokio::select! {
                     // A known stop/closed notifier wins over simultaneous EOF.
                     biased;
                     stopped = wait_prearmed_stop(&mut stop, stdout_release.as_ref()) => {
-                        drain_prearmed_transport(&mut child).await?;
+                        let joined = attach.drain().await?;
                         stopped?;
-                        return Err(JoinedPrearmedStop::after_join(
-                            &instance.target,
-                            observed_start,
+                        return Err(joined.stopped(
+                            started_acknowledged,
                             "independent stop signalled; owned instance retained for terminal reconciliation",
                         ));
                     }
-                    status = child.wait() => {
-                        let status = status?;
+                    joined = attach.wait() => {
+                        let joined = joined?;
                         if let Some(release) = &stdout_release {
                             release.send_replace(true);
                         }
-                        break status;
+                        break joined;
                     }
-                    result = &mut started, if !observed_start => {
+                    result = &mut started, if !started_acknowledged => {
                         result?;
-                        observed_start = true;
+                        started_acknowledged = true;
                     }
                 }
             };
@@ -2543,9 +2580,8 @@ impl Runtime {
                 biased;
                 stopped = wait_prearmed_stop(&mut stop, stdout_release.as_ref()) => {
                     stopped?;
-                    return Err(JoinedPrearmedStop::after_join(
-                        &instance.target,
-                        observed_start,
+                    return Err(joined.stopped(
+                        started_acknowledged,
                         "independent stop signalled during observation; terminal reconciliation required",
                     ));
                 }
@@ -2569,7 +2605,7 @@ impl Runtime {
                     &instance.target,
                 )
             })?;
-            if !observed_start {
+            if !started_acknowledged {
                 // EOF may race a callback that has already sent its RPC. Keep
                 // that exact future alive: invoking the callback again could
                 // create a different operation instead of replaying the first.
@@ -2579,16 +2615,19 @@ impl Runtime {
                         stopped?;
                         bail!("independent stop signalled during started acknowledgement; terminal reconciliation required");
                     }
-                    result = &mut started => result?,
+                    result = &mut started => {
+                        result?;
+                        started_acknowledged = true;
+                    }
                 }
             }
-            (status, state)
+            (joined, state)
         };
         let finish = async {
             if let Some(writer) = writer {
                 match timeout(Duration::from_secs(5), writer).await {
                     Ok(Ok(Ok(_))) => {}
-                    other if status.success() => {
+                    other if joined.status.success() => {
                         bail!("workspace archive transfer failed: {other:?}")
                     }
                     _ => {}
@@ -2604,7 +2643,7 @@ impl Runtime {
                 stdout,
                 stderr,
                 state,
-                exit_code: status.code(),
+                exit_code: joined.status.code(),
                 // Internal compatibility value only. The public prearmed result
                 // discards this field; only the enforcer records deadline facts.
                 timed_out: false,
@@ -2616,9 +2655,8 @@ impl Runtime {
             biased;
             stopped = wait_prearmed_stop(&mut stop, stdout_release.as_ref()) => {
                 stopped?;
-                Err(JoinedPrearmedStop::after_join(
-                    &instance.target,
-                    true,
+                Err(joined.stopped(
+                    started_acknowledged,
                     "independent stop signalled during observation; terminal reconciliation required",
                 ))
             }
