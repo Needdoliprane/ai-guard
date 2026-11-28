@@ -23,7 +23,7 @@ mod inspection;
 mod replay;
 pub(super) use inspection::require_inspection_format;
 use replay::*;
-pub(super) use replay::{marker, validate};
+pub(super) use replay::{marker, policy_context_unavailable_at, validate};
 mod mutation;
 pub(super) use mutation::TerminalReservation;
 mod migration;
@@ -36,6 +36,8 @@ pub(super) use migration::{
 
 #[cfg(all(test, unix))]
 mod fixtures;
+#[cfg(all(test, unix))]
+mod policy_prefix_tests;
 #[cfg(all(test, unix))]
 mod tests;
 

@@ -94,9 +94,7 @@ pub(super) fn require_session(
     before_seq: Option<i64>,
     tenant: &str,
 ) -> anyhow::Result<()> {
-    use crate::identity::{
-        IdentityChangeV1, IdentityMutationV1, ResourceGrantV1, ResourceKindV1, ResourceRefV1,
-    };
+    use crate::identity::{IdentityChangeV1, ResourceGrantV1, ResourceKindV1, ResourceRefV1};
     let EgressPolicySelectorV1::Session(id) = selector else {
         return Ok(());
     };
@@ -109,11 +107,12 @@ pub(super) fn require_session(
         let mut found = None;
         for row in query.query_map([before], |r| r.get::<_, String>(0))? {
             let event: Event = serde_json::from_str(&row?)?;
-            let mutation: IdentityMutationV1 =
-                serde_json::from_value(event.data["mutation"].clone())?;
-            if let IdentityChangeV1::ResourceGrant { grant, .. } = mutation.change
+            ensure(event.kind == "control.identity.mutation")?;
+            let record = identity::projection::Record::decode_replay(&event.data)?;
+            if let IdentityChangeV1::ResourceGrant { grant, .. } = record.mutation.change
                 && grant.resource == resource
             {
+                ensure(grant.tenant_id == tenant)?;
                 found = Some(grant);
                 break;
             }
@@ -128,6 +127,88 @@ pub(super) fn require_session(
         Ok(())
     } else {
         Err(EgressStoreFailure::Permission.into())
+    }
+}
+
+/// Descriptive check for a pre-context E2 refusal on the caller's validated
+/// native Store snapshot. The caller verifies E1, identity and audit integrity
+/// in this transaction. The last policy and Session changes before the refusal
+/// determine whether that context existed at the supplied observation time.
+pub(in crate::audit) fn policy_context_unavailable_at(
+    db: &Connection,
+    session_id: &str,
+    at: chrono::DateTime<chrono::Utc>,
+    before_seq: i64,
+) -> anyhow::Result<bool> {
+    valid(!db.is_autocommit() && before_seq > 0)?;
+    valid(db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? == 16)?;
+    let tenant: String = db.query_row(
+        "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    let session = EgressPolicySelectorV1::session(session_id)?;
+    let at_ms = u64::try_from(at.timestamp_millis())?;
+    // A missing portion of the prefix cannot establish the absence of a policy.
+    ensure(db.query_row(
+        "SELECT COUNT(*)=?1-1 AND MIN(seq) IS 1 FROM events WHERE seq<?1",
+        [before_seq],
+        |r| r.get(0),
+    )?)?;
+    let mut query = db.prepare(
+        "SELECT seq,received_at,prev_hash,hash,payload,id,kind FROM events WHERE seq<?1 AND
+            (lower(kind) GLOB 'control.egress_policy.*' OR lower(kind)='control.egress_policy')
+         ORDER BY seq LIMIT 1000002",
+    )?;
+    let mut rows = query.query([before_seq])?;
+    let mut source = None;
+    let mut tenant_active = false;
+    let mut session_active = false;
+    let mut mutations = 0usize;
+    while let Some(row) = rows.next()? {
+        ensure(row.get_ref(4)?.as_str()?.len() <= EVENT_BYTES)?;
+        let stored = row_event(row)?;
+        let event = &stored.event;
+        ensure(event.id == row.get_ref(5)?.as_str()? && event.kind == row.get_ref(6)?.as_str()?)?;
+        marker(event)?;
+        if event.kind == GENESIS_KIND {
+            let genesis: Genesis = serde_json::from_value(event.data.clone())?;
+            ensure(
+                source.is_none()
+                    && genesis.format == 16
+                    && genesis.tenant_id == tenant
+                    && genesis.previous_seq.checked_add(1) == Some(stored.seq)
+                    && genesis.previous_hash == stored.prev_hash,
+            )?;
+            require_genesis_anchor_order(&genesis, stored.seq)?;
+            let first = genesis
+                .first_receipt
+                .as_ref()
+                .ok_or(EgressStoreFailure::Integrity)?;
+            fresh_tenant::verify_first_receipt(db, first)?;
+            fresh_tenant::verify_native_event_bytes(db, &stored)?;
+            source = Some(genesis.source_id);
+            continue;
+        }
+        mutations += 1;
+        ensure(mutations <= 1_000_000)?;
+        let record: MutationRecord = serde_json::from_value(stored.event.data)?;
+        ensure(record.tenant_id == tenant && Some(record.actor.source_id) == source)?;
+        let active = match &record.change {
+            Change::Replace { policy, .. } => policy.active_at(at_ms),
+            Change::Revoke { .. } => false,
+        };
+        match record.change.selector() {
+            EgressPolicySelectorV1::Tenant => tenant_active = active,
+            scoped if scoped == &session => session_active = active,
+            _ => {}
+        }
+    }
+    ensure(source.is_some())?;
+    match require_session(db, &session, Some(before_seq), &tenant) {
+        Ok(()) => Ok(!tenant_active || !session_active),
+        Err(error) if error.downcast_ref() == Some(&EgressStoreFailure::Permission) => Ok(true),
+        Err(error) => Err(error),
     }
 }
 
