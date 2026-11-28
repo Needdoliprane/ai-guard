@@ -1,5 +1,24 @@
 # Validation courante
 
+## 28 novembre 2026 — démarrage SQLite natif et connexion locale après redémarrage
+
+Sur `7e14109b4bfa0ffaa6dce59b06e84490e221e09f` (arbre
+`5c7ec0578290faf7ef21737ee246f0c6f88fe149`), le test processus passe
+**1/1** sur macOS ARM64 en 12,40 s. Le CLI `human-sources initialize-native`
+crée le Store15 et enrôle le premier opérateur dans un emplacement neuf.
+Deux processus gateway successifs servent `human identity` sur loopback avec
+la même identité locale et une seule capacité de lecture des métadonnées.
+Après leur arrêt, le fichier SQLite conserve son inode et fournit les trois
+opérations d’enrôlement avec les empreintes et séquences des reçus. Le test
+exécute également `quick_check`. [Test processus](../../tests/v1_fresh_owned_gateway.rs)
+
+La compilation ciblée `--test v1_fresh_owned_gateway --no-run` passe avec
+`mysql-storage`. Le manifeste privé `execution-SHA256SUMS` vérifie neuf
+pièces (SHA-256 `168e28c2db022480ceb52d07191121784a13d44365c9041826ab0e1c180f2550`).
+Cette première preuve couvre SQLite Store15 et la connexion locale. Compose
+Docker et Podman, l’ouverture après usage d’E2, OIDC et les profils MySQL
+gardent leurs recettes propres.
+
 ## 28 novembre 2026 — plan nominatif et Arm de vérification de l’Import
 
 [Le test Writer Linux](https://github.com/Needdoliprane/ai-guard/actions/runs/46084512671) passe sur `a7b20fbe` (arbre `73f700bf`). Il inscrit le plan à partir du Terminal Import réussi et acquitté. Une seule première inscription est reconnue sous concurrence. Le rejeu depuis une ancienne tête et l’ajout d’un plan après STOP sont refusés. La réouverture retrouve le même plan. Les cinq fichiers vérifiés correspondent à `6434c138`.
