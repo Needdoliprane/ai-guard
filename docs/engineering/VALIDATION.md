@@ -1,5 +1,41 @@
 # Validation courante
 
+## 28 novembre 2026 — collecte Claude hors ligne et reprise Full3 logicielle
+
+Le gel `b0c34340946590fe5f1247708d2b7468f2852855` passe le contrôle
+`cargo check --tests` avec `mysql-storage`. Sept tests ciblés ont été liés
+puis exécutés séparément. Les trois témoins G07 passent. Ils vérifient la
+persistance d’un refus Claude déclaré avant l’ACK, la poursuite du canal
+quand l’extension de collecte n’est pas annoncée et les empreintes des hooks
+livrés. Le port G07 relu est intégré en `9c01d0c0` avec les mêmes douze blobs.
+Les essais d’abonnement et d’API restent à qualifier.
+[Profil Claude livré](../../images/provider-activity/claude-code/managed-settings.v1-onfailure.json)
+
+Trois témoins G09 passent sur le même gel. La perte de la réponse d’audit
+après commit d’un événement normalisé, la reprise du terminal d’un worker
+court et le contrôle de concordance à froid sont couverts en logiciel.
+Le test qui exige la libération du quota après une observation terminale exacte, au terme
+d’un état `InDoubt`, échoue en 194,44 s à
+`cancelled_recovery_tests.rs:156`. La première exécution a été interrompue
+par la borne du harnais.
+
+Le même test passe **1/1** en 240,93 s sur `b117c465edb479c34607f3e072da2e25ef1b942a`
+(arbre `79945e3c3e6266311d059450f41f4b7fb7d6c684`). Le diff se limite au
+harnais et à son oracle. Le pilote Tokio maintient le Watch et le serveur
+pendant les lectures synchrones du journal. Le test confirme le maintien du
+quota pendant `InDoubt`, puis le reçu terminal exact, une seule allocation et
+un seul résultat publié après l’acquittement. Cette preuve logicielle permet
+l’intégration locale dans `9dbbf6df`. Le gate G09 reste FAIL sur la qualification
+moteur. Le raccord Review au Store natif et le rapprochement terminal à froid
+restent à prouver sur Docker et Podman séparément.
+
+Le manifeste privé de campagne a pour SHA-256
+`440be9ae592d9de19cf7d4eb911d33669407ca1238ffe2cb90423f1d0bf40b25`.
+Le résultat de la reprise du test G09 figure dans le manifeste distinct
+`2c6a0f3405158507f8741f35753ed0e5e31fc45f72a30f9b534db2e22c4f704c`.
+Le reçu du rejeu corrigé a pour SHA-256
+`7cd5bba7195118bcd0593767e462de68f3bd6295bd0f99526011b9537f587517`.
+
 ## 28 novembre 2026 — démarrage SQLite natif et connexion locale après redémarrage
 
 Sur `7e14109b4bfa0ffaa6dce59b06e84490e221e09f` (arbre
