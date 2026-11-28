@@ -219,6 +219,12 @@ pub(crate) use review_authority::AuthorityReceiptV1;
 pub(crate) use review_authority_migration::{
     LegacySessionPrepareAdoptionRefused, ReviewSourceMigrationState, VerifiedReviewSourceBackup,
 };
+#[cfg(all(test, feature = "mysql-storage"))]
+pub(crate) use review_binding::review_binding_fixture;
+#[cfg(feature = "mysql-storage")]
+pub(crate) use review_binding::{
+    MAX_REVIEW_BINDING_RECORD_BYTES, Projection as ReviewBindingProjection, ReviewBindingRow,
+};
 pub(crate) use review_startup::{
     ReviewStoreMaintenance, ReviewStoreMaintenanceWriter, ReviewStoreStartup,
 };

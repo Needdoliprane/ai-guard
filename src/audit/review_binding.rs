@@ -32,6 +32,7 @@ pub(super) const SCHEMA: [(&str, &str, &str); 3] = [
 pub(super) const AUTO_INDEX_COUNTS: [(&str, u32); 1] = [("runner_review_bindings", 2)];
 const PROVISION_KIND: &str = "control.review_binding.provisioned";
 const REVOKE_KIND: &str = "control.review_binding.revoked";
+pub(crate) const MAX_REVIEW_BINDING_RECORD_BYTES: usize = 120 * 1024;
 
 fn require_modern(db: &Connection) -> anyhow::Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -122,7 +123,7 @@ impl BindingRecordV1 {
                     .is_ok_and(|id| !id.is_nil() && id.to_string() == *value),
             )?;
         }
-        require(serde_json::to_vec(self)?.len() <= 120 * 1024)
+        require(serde_json::to_vec(self)?.len() <= MAX_REVIEW_BINDING_RECORD_BYTES)
     }
 }
 
@@ -189,7 +190,7 @@ fn transition(
 }
 
 #[derive(Default)]
-struct Projection {
+pub(crate) struct Projection {
     snapshots: BTreeMap<String, (ReviewBindingSnapshotV1, i64)>,
     operations: BTreeMap<String, (String, i64)>,
     last_seq: i64,
@@ -230,6 +231,32 @@ impl Projection {
         self.apply(&record(stored, tenant)?, stored.seq, tenant)
     }
 
+    /// Replay Review binding markers already verified as audit chain links.
+    /// The source and namespace come from the verified creation anchor.
+    #[cfg(feature = "mysql-storage")]
+    pub(crate) fn observe_for_source(
+        &mut self,
+        stored: &StoredEvent,
+        tenant: &str,
+        source: uuid::Uuid,
+        namespace: uuid::Uuid,
+    ) -> anyhow::Result<()> {
+        if !stored.event.kind.starts_with("control.review_binding.") {
+            return Ok(());
+        }
+        let record = record(stored, tenant)?;
+        require(
+            record.authority_source_id == source.to_string()
+                && record.snapshot.binding.control_namespace_uuid == namespace.to_string(),
+        )?;
+        self.apply(&record, stored.seq, tenant)
+    }
+
+    #[cfg(feature = "mysql-storage")]
+    pub(crate) fn row_count(&self) -> usize {
+        self.snapshots.len()
+    }
+
     fn apply(&mut self, record: &BindingRecordV1, seq: i64, tenant: &str) -> anyhow::Result<()> {
         record.validate(tenant)?;
         require(seq > self.last_seq)?;
@@ -251,7 +278,7 @@ impl Projection {
         Ok(())
     }
 
-    fn rows(&self) -> impl Iterator<Item = anyhow::Result<ReviewBindingRow>> + '_ {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = anyhow::Result<ReviewBindingRow>> + '_ {
         self.snapshots
             .values()
             .map(|(snapshot, seq)| ReviewBindingRow::from_snapshot(snapshot, *seq))
@@ -296,16 +323,17 @@ fn record(stored: &StoredEvent, tenant: &str) -> anyhow::Result<BindingRecordV1>
 type SqlRow = Vec<rusqlite::types::Value>;
 
 /// The columns derived from the verified binding history before SQL encoding.
-struct ReviewBindingRow {
-    binding_id: String,
-    credential_id: String,
-    tenant_id: String,
-    active: bool,
-    binding_revision: i64,
-    policy_revision: i64,
-    snapshot_json: String,
-    snapshot_hash: String,
-    last_event_seq: i64,
+#[derive(PartialEq, Eq)]
+pub(crate) struct ReviewBindingRow {
+    pub(crate) binding_id: String,
+    pub(crate) credential_id: String,
+    pub(crate) tenant_id: String,
+    pub(crate) active: bool,
+    pub(crate) binding_revision: i64,
+    pub(crate) policy_revision: i64,
+    pub(crate) snapshot_json: String,
+    pub(crate) snapshot_hash: String,
+    pub(crate) last_event_seq: i64,
 }
 
 impl ReviewBindingRow {
@@ -973,6 +1001,78 @@ fn sqlite_projection_refuses_a_different_event_sequence_for_the_same_snapshot() 
     assert_eq!(
         error.downcast_ref::<ReviewBindingFailureV1>(),
         Some(&ReviewBindingFailureV1::Integrity)
+    );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "mysql-storage"))]
+pub(crate) fn review_binding_fixture(
+    tenant: &str,
+    source: uuid::Uuid,
+    namespace: uuid::Uuid,
+    sequence: i64,
+) -> anyhow::Result<(Event, ReviewBindingRow)> {
+    let mut command = crate::control::review_binding::tests::provision();
+    command.binding.tenant_id = tenant.into();
+    command.policy.tenant_id = tenant.into();
+    command.binding.control_namespace_uuid = namespace.to_string();
+    command.policy.control_namespace_uuid = namespace.to_string();
+    command.binding.session_binding_policy_digest = command.policy.digest()?;
+    let change = BindingChangeV1::Provision { command };
+    let snapshot = transition(None, &change)?;
+    let record = BindingRecordV1 {
+        version: 1,
+        authority_source_id: source.to_string(),
+        owner_incarnation: uuid::Uuid::from_u128(1).to_string(),
+        input_hash: change.input_hash()?,
+        previous_revision: change.expected_revision(),
+        change,
+        snapshot,
+    };
+    let mut event = Event::new(record.change.kind());
+    event.id = record.change.operation_id().into();
+    event.source = "gateway".into();
+    event.provenance = "observed".into();
+    event.coverage = "native".into();
+    event.data = serde_json::to_value(&record)?;
+    let row = ReviewBindingRow::from_snapshot(&record.snapshot, sequence)?;
+    Ok((event, row))
+}
+
+#[cfg(all(test, feature = "mysql-storage"))]
+#[test]
+fn review_binding_replay_requires_the_anchored_scope_and_known_marker() -> anyhow::Result<()> {
+    let source = uuid::Uuid::from_u128(2);
+    let namespace = uuid::Uuid::from_u128(3);
+    let (event, row) = review_binding_fixture("tenant-A", source, namespace, 3)?;
+    let mut stored = StoredEvent {
+        seq: 3,
+        received_at: event.timestamp.clone(),
+        prev_hash: "a".repeat(64),
+        hash: "b".repeat(64),
+        event,
+    };
+    let mut projection = Projection::default();
+    projection.observe_for_source(&stored, "tenant-A", source, namespace)?;
+    assert!(projection.rows().next().transpose()? == Some(row));
+
+    let foreign = uuid::Uuid::from_u128(4);
+    for (tenant, source, namespace) in [
+        ("tenant-B", source, namespace),
+        ("tenant-A", foreign, namespace),
+        ("tenant-A", source, foreign),
+    ] {
+        assert!(
+            Projection::default()
+                .observe_for_source(&stored, tenant, source, namespace)
+                .is_err()
+        );
+    }
+    stored.event.kind = "control.review_binding.unknown".into();
+    assert!(
+        Projection::default()
+            .observe_for_source(&stored, "tenant-A", source, namespace)
+            .is_err()
     );
     Ok(())
 }
