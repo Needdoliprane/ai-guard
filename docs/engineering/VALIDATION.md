@@ -12,7 +12,11 @@ Trois tests passent sur `8e89f2da` (arbre `788b4002`). Une première demande gé
 
 Sur `7ebf20bb` (arbre `e15bb6d7`), les deux tests de rapprochement passent avec SQLite et le routeur de contrôle. Le POST privé retrouve l’Arm exact du broker d’origine après réouverture et révocation humaine. Il distingue l’absence qualifiée d’un autre périmètre et refuse un identifiant divergent. Le filtre du transport autorise seulement ce POST avec l’UUID canonique. Les cinq fichiers sont intégrés en `3231e555`, arbre identique à `f07bab6a` qui passe le contrôle natif sources et tests. [Lecture privée et filtre](https://github.com/Needdoliprane/ai-guard/actions/runs/46087587556)
 
-Le périmètre G04 couvre la révision du plan et l’autorisation privée dans le Store. La création gardée du second helper, son claim, STOP, l’observation du résultat et la validation du manifeste sur moteur restent à qualifier.
+Le Writer retient une seule première intention Create dans le CAS. Il exige l’autorité complète de l’Import d’origine, émet un permis après confirmation de l’inscription et refuse toute première intention après STOP. Le rejeu exact ne redélivre aucun permis. L’oracle passe sur `8d779cfd` (arbre `d89060e4`). Le port `30e82d4` reprend les quatre fichiers du donneur après retrait des treize lignes de diagnostic du test. [Garde du Create et rejeu](https://github.com/Needdoliprane/ai-guard/actions/runs/46088810960)
+
+Le Store SQLite consomme une seule fois le claim lié à l’Arm de vérification exact. Le broker d’origine encore autorisé retrouve le même reçu après réouverture et révocation humaine. Le test passe sur `2ed5cb4e` (arbre `0546bfe9`). Les neuf blobs correspondent à `16f983fc`, arbre `f92827b6` compilé sous macOS ARM64 avec `cargo check --lib --tests --locked --offline`. Reçu natif privé, SHA-256 `afef42d75a6c3210aa9812a83e304f5ae1180e95bcf41bad6a1f8fcfc15e6cda`. [Claim V2](https://github.com/Needdoliprane/ai-guard/actions/runs/46088968446)
+
+Le raccord du permis au moteur, le transport et le Start du helper, son traitement par STOP, le constat du résultat et la vérification du manifeste sur moteur restent ouverts.
 
 ## 28 novembre 2026 — acquittement SessionStart dans l’image worker
 
@@ -30,7 +34,9 @@ Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
 
-Le test Service sur `a7222a4e` (arbre `17ff4e34`) compare le Worker retenu et ses divergences. Un GET authentifié sur le gateway loopback refuse une nouvelle sélection lorsque Core a déjà enregistré le terminal et que l’ACK a été perdu. La tête et le journal d’appels du moteur de fixture restent inchangés. Le port `2dead839` est inclus dans l’arbre compilé `f07bab6a`. L’oracle Service avec un Worker encore actif et la publication terminale gardée restent à valider. [Contrôle du Worker Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46087389108)
+Le test Service sur `a7222a4e` (arbre `17ff4e34`) compare le Worker retenu et ses divergences. Un GET authentifié sur le gateway loopback refuse une nouvelle sélection lorsque Core a déjà enregistré le terminal et que l’ACK a été perdu. La tête et le journal d’appels du moteur de fixture restent inchangés. Le port `2dead839` est inclus dans l’arbre compilé `f07bab6a`. L’oracle Service avec un Worker encore actif est vérifié séparément. La publication terminale gardée reste ouverte. [Contrôle du Worker Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46087389108)
+
+Le test positif `9e4d56f8` (arbre `939a17fd`) retrouve un Worker SQLite `Running` sous STOP confirmé au journal par un seul GET authentifié. Il garde le journal et le quota intacts et n’émet aucun POST ni commande moteur. Le port de test `8db90bc6` est inclus dans le contrôle composé `16f983fc`. [Lecture d’un Worker actif](https://github.com/Needdoliprane/ai-guard/actions/runs/46088605008)
 
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
