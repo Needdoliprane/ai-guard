@@ -1200,7 +1200,7 @@ fn legacy_schema_v1_audit_is_refused_without_modification() {
         refused.json()["errors"][0]["action"]
             .as_str()
             .unwrap()
-            .contains("migrate-control --target-version 2")
+            .contains("choose an audit database with a verified control namespace")
     );
     assert_eq!(std::fs::read(&legacy).unwrap(), before);
     let diagnosed = run(arguments(&[
@@ -1589,8 +1589,7 @@ fn emptied_legacy_or_foreign_database_is_refused_as_content() {
     );
     assert!(std::fs::read(&emptied).unwrap().is_empty());
 
-    // The legacy database names the objects it holds and the maintenance to
-    // run, and is left untouched.
+    // The legacy database reports its schema objects and stays untouched.
     let refused = create_with(&legacy);
     let error = &refused.json()["errors"][0];
     assert_eq!(error["detail"]["user_version"], 0);
@@ -1599,7 +1598,7 @@ fn emptied_legacy_or_foreign_database_is_refused_as_content() {
         error["action"]
             .as_str()
             .unwrap()
-            .contains("migrate-control --target-version 2")
+            .contains("needs a supported schema version for checkpointing")
     );
     assert_eq!(std::fs::read(&legacy).unwrap(), legacy_before);
 

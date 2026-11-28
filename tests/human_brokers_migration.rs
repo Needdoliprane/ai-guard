@@ -8,7 +8,6 @@ use agentsandbox::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::process::{Command, Stdio};
 
 fn v6(path: &std::path::Path, capacity: u64) -> Store {
     let store = Store::open_for_tenant(path, "tenant-a", Redactor::new(vec![]), capacity).unwrap();
@@ -62,28 +61,9 @@ fn explicit_schema7_migration_preserves_schema6_backup_without_activation() {
         .migrate_workload_v6(&path.with_extension("v5.bak"))
         .unwrap();
     let before = store.integrity().unwrap();
-    drop(store);
     let backup = directory.path().join("v6.bak");
-    let result = Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-        .args(["migrate-control", "--data"])
-        .arg(&path)
-        .args(["--tenant-id", "tenant-a", "--backup"])
-        .arg(&backup)
-        .args([
-            "--target-version",
-            "7",
-            "--confirm-control-stopped",
-            "--max-events",
-            "1000",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "explicit migration7 rejected: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    store.migrate_human_brokers_v7(&backup).unwrap();
+    drop(store);
     let after =
         Store::open_existing_for_tenant(&path, "tenant-a", Redactor::new(vec![]), 1000).unwrap();
     assert_eq!(after.supervision_state().unwrap().schema_version, 7);

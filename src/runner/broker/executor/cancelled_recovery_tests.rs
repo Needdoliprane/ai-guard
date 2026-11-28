@@ -1,4 +1,4 @@
-use crate::control::WorkerStateV1;
+use crate::control::{RuntimeStatusV1, WorkerStateV1, WorkerTransitionV1};
 use fixture::{Case, RecoveryFixture};
 
 #[path = "cancelled_recovery_fixture.rs"]
@@ -8,6 +8,479 @@ pub(crate) use fixture::{
     ColdRecoverySeed, running_seed_for_cold_terminal_test, terminal_cleanup_jobs_for_test,
     terminal_pending_seed_for_cold_audit_test,
 };
+
+#[test]
+fn full3_running_observation_replay_publishes_only_after_the_exact_terminal_ack() {
+    for core_committed in [false, true] {
+        RecoveryFixture::with_full3_pending_running(core_committed, |fixture, runtime| {
+            assert!(!fixture.cancel_present());
+            assert_eq!(
+                fixture.worker().state,
+                if core_committed {
+                    WorkerStateV1::Running
+                } else {
+                    WorkerStateV1::StartIssued
+                }
+            );
+            assert!(fixture.worker().quota_held && fixture.usage().is_empty());
+            let arm_claim = fixture.arm_claim_snapshot();
+            let pending = fixture.observations(RuntimeStatusV1::Running);
+            let [(original, None)] = pending.as_slice() else {
+                panic!("one pending Running request required")
+            };
+            let before = fixture.result_publication_snapshot();
+            assert!(before.result_outbox.is_empty() && before.stored_result_events.is_empty());
+
+            fixture
+                .run_sync(runtime)
+                .expect("Full3 resumes the pending Running request");
+
+            let running = fixture.observations(RuntimeStatusV1::Running);
+            let [(replayed, Some(running_ack))] = running.as_slice() else {
+                panic!("one Running acknowledgement required")
+            };
+            assert_eq!(
+                serde_json::to_value(replayed).unwrap(),
+                serde_json::to_value(original).unwrap()
+            );
+            assert_eq!(running_ack.receipt.operation_id, original.operation_id);
+            assert_eq!(running_ack.worker.revision, original.expected_revision + 1);
+            assert_eq!(running_ack.worker.state, WorkerStateV1::Running);
+            assert!(running_ack.worker.quota_held);
+            let terminals = fixture.observations(RuntimeStatusV1::Exited);
+            let [(terminal, Some(terminal_ack))] = terminals.as_slice() else {
+                panic!("one terminal acknowledgement required")
+            };
+            assert_eq!(terminal.worker_id, original.worker_id);
+            assert_eq!(terminal.attempt_id, original.attempt_id);
+            assert_eq!(terminal.expected_revision, running_ack.worker.revision);
+            assert_eq!(terminal_ack.receipt.operation_id, terminal.operation_id);
+            assert!(terminal_ack.receipt.audit_seq > running_ack.receipt.audit_seq);
+            assert_eq!(terminal_ack.worker.state, WorkerStateV1::Terminal);
+            assert!(!terminal_ack.worker.quota_held);
+            let WorkerTransitionV1::Observe { observation } = &terminal.transition else {
+                unreachable!()
+            };
+            assert_eq!(
+                terminal_ack.worker.last_observation.as_ref(),
+                Some(observation)
+            );
+            assert_eq!(
+                Some(&observation.inspection),
+                running_ack.worker.attempt.created_inspection.as_ref()
+            );
+            assert_eq!(
+                observation.started_at,
+                running_ack.worker.observed_started_at
+            );
+            let usage = fixture.usage();
+            let [allocation] = usage.as_slice() else {
+                panic!("one measured allocation required")
+            };
+            assert_eq!(allocation.terminal_observation_id, terminal.operation_id);
+            assert!(!allocation.billable);
+            let result = fixture.result_publication_snapshot();
+            let [(event_id, Some(sequence))] = result.result_outbox.as_slice() else {
+                panic!("one acknowledged result required")
+            };
+            assert!(result.output_acknowledged && *sequence > terminal_ack.receipt.audit_seq);
+            assert_eq!(
+                result.stored_result_events,
+                [(event_id.to_string(), *sequence)]
+            );
+            let facts = fixture.observed_result();
+            assert_eq!(facts.worker_id, terminal.worker_id);
+            assert_eq!(facts.attempt_id, terminal.attempt_id);
+            assert_eq!(
+                facts.observation.id,
+                terminal_ack.worker.attempt.container_id
+            );
+            assert_eq!(
+                facts.observation.process.started_at.unwrap(),
+                chrono::DateTime::parse_from_rfc3339(observation.started_at.as_deref().unwrap())
+                    .unwrap()
+            );
+            assert_eq!(facts.observation.process.exit_code, Some(137));
+            assert!(facts.transport.is_none());
+            assert_no_restart(fixture, &arm_claim);
+        });
+    }
+}
+
+#[test]
+fn full3_running_observation_replay_retains_quota_and_withholds_unconfirmed_results() {
+    for (case, expected_state) in [
+        (Case::ChangedStartedAt, WorkerStateV1::Running),
+        (Case::UnrepresentableDuration, WorkerStateV1::InDoubt),
+    ] {
+        RecoveryFixture::with_full3_pending_running(false, |fixture, runtime| {
+            let arm_claim = fixture.arm_claim_snapshot();
+            let before = fixture.result_publication_snapshot();
+            assert!(before.result_outbox.is_empty() && before.stored_result_events.is_empty());
+            fixture.set_case(case);
+            assert!(fixture.run_sync(runtime).is_err());
+            let running = fixture.observations(RuntimeStatusV1::Running);
+            let [(_, Some(ack))] = running.as_slice() else {
+                panic!("the original Running must be acknowledged")
+            };
+            assert_eq!(ack.worker.state, WorkerStateV1::Running);
+            let terminals = fixture.observations(RuntimeStatusV1::Exited);
+            if expected_state == WorkerStateV1::InDoubt {
+                let [(_, Some(ack))] = terminals.as_slice() else {
+                    panic!("an actual nonterminal Core receipt is required")
+                };
+                assert_eq!(ack.worker.state, WorkerStateV1::InDoubt);
+                assert!(ack.worker.quota_held);
+            } else {
+                assert!(
+                    terminals.is_empty(),
+                    "a different start cannot be submitted"
+                );
+            }
+            assert_eq!(fixture.worker().state, expected_state);
+            assert!(fixture.worker().quota_held && fixture.usage().is_empty());
+            assert_eq!(fixture.result_publication_snapshot(), before);
+            assert!(
+                fixture
+                    .runtime_calls()
+                    .iter()
+                    .all(|call| !call.starts_with("rm "))
+            );
+            assert_no_restart(fixture, &arm_claim);
+            if expected_state == WorkerStateV1::InDoubt {
+                fixture.set_case(Case::Full3PendingRunning {
+                    core_committed: false,
+                });
+                runtime.block_on(fixture.assert_full3_watch_healthy());
+                fixture
+                    .run_sync(runtime)
+                    .expect("a later exact terminal resolves the uncertain interval");
+                let terminals = fixture.observations(RuntimeStatusV1::Exited);
+                let [(_, Some(uncertain)), (corrected, Some(confirmed))] = terminals.as_slice()
+                else {
+                    panic!("expected the uncertain receipt followed by the corrected terminal")
+                };
+                let WorkerTransitionV1::Observe { observation } = &corrected.transition else {
+                    unreachable!()
+                };
+                assert_eq!(uncertain.worker.state, WorkerStateV1::InDoubt);
+                assert_eq!(corrected.expected_revision, uncertain.worker.revision);
+                assert_eq!(confirmed.receipt.operation_id, corrected.operation_id);
+                assert_eq!(
+                    confirmed.worker.last_observation.as_ref(),
+                    Some(observation)
+                );
+                assert_eq!(confirmed.worker.state, WorkerStateV1::Terminal);
+                assert!(confirmed.receipt.audit_seq > uncertain.receipt.audit_seq);
+                assert_eq!(fixture.worker().state, WorkerStateV1::Terminal);
+                assert!(!confirmed.worker.quota_held && !fixture.worker().quota_held);
+                let usage = fixture.usage();
+                let [allocation] = usage.as_slice() else {
+                    panic!("one allocation for the corrected terminal required")
+                };
+                assert_eq!(allocation.terminal_observation_id, corrected.operation_id);
+                assert!(!allocation.billable);
+                let published = fixture.result_publication_snapshot();
+                let [(event, Some(sequence))] = published.result_outbox.as_slice() else {
+                    panic!("one acknowledged result for the corrected terminal required")
+                };
+                assert!(published.output_acknowledged && *sequence > confirmed.receipt.audit_seq);
+                assert_eq!(
+                    published.stored_result_events,
+                    [(event.to_string(), *sequence)]
+                );
+                assert_eq!(
+                    fixture.observed_result().observation.process.exit_code,
+                    Some(137)
+                );
+                assert_no_restart(fixture, &arm_claim);
+            }
+        });
+    }
+}
+
+#[test]
+fn full3_running_observation_replay_recovers_a_lost_terminal_reply_without_a_second_result() {
+    RecoveryFixture::with_full3_pending_running(false, |fixture, runtime| {
+        runtime.block_on(fixture.reconcile_pending());
+        let arm_claim = fixture.arm_claim_snapshot();
+        fixture.arm_transition_response_cut();
+        assert!(fixture.run_sync(runtime).is_err());
+        assert!(!fixture.transition_response_cut_pending());
+        assert_eq!(fixture.worker().state, WorkerStateV1::Terminal);
+        let before = fixture.result_publication_snapshot();
+        assert!(
+            !before.output_acknowledged
+                && before.stored_result_events.is_empty()
+                && before.result_outbox.is_empty()
+        );
+        let pending = fixture.observations(RuntimeStatusV1::Exited);
+        let [(original, None)] = pending.as_slice() else {
+            panic!("exact terminal request must survive a lost response")
+        };
+        let usage = fixture.usage();
+        assert_eq!(usage.len(), 1);
+
+        fixture
+            .run_sync(runtime)
+            .expect("replay acknowledges the original terminal");
+        let terminals = fixture.observations(RuntimeStatusV1::Exited);
+        let [(replayed, Some(ack))] = terminals.as_slice() else {
+            panic!("exactly one terminal acknowledgement required")
+        };
+        assert_eq!(
+            serde_json::to_value(replayed).unwrap(),
+            serde_json::to_value(original).unwrap()
+        );
+        let published = fixture.result_publication_snapshot();
+        let [(event_id, Some(seq))] = published.result_outbox.as_slice() else {
+            panic!("one result required")
+        };
+        assert!(published.output_acknowledged && *seq > ack.receipt.audit_seq);
+        assert_eq!(
+            published.stored_result_events,
+            [(event_id.to_string(), *seq)]
+        );
+        fixture
+            .run_sync(runtime)
+            .expect("confirmed publication is idempotent");
+        assert_eq!(fixture.result_publication_snapshot(), published);
+        assert_eq!(fixture.usage(), usage);
+        assert_no_restart(fixture, &arm_claim);
+    });
+}
+
+fn assert_no_restart(fixture: &RecoveryFixture, arm_claim: &serde_json::Value) {
+    assert!(!fixture.cancel_present());
+    assert_eq!(&fixture.arm_claim_snapshot(), arm_claim);
+    let worker = fixture.worker();
+    let cid = worker.attempt.container_id.as_deref().unwrap();
+    let inspect = format!("inspect {cid}");
+    let cleanup = format!("rm {cid}");
+    let calls = fixture.runtime_calls();
+    assert!(calls.contains(&inspect));
+    assert!(calls.iter().all(|call| call == "info"
+        || call == "image inspect"
+        || call == &inspect
+        || call == &cleanup));
+}
+
+#[test]
+fn full3_captured_result_waits_for_the_exact_terminal_receipt_across_reply_loss() {
+    for terminal_already_pending in [false, true] {
+        RecoveryFixture::with_full3_pending_running(false, |fixture, runtime| {
+            runtime.block_on(fixture.reconcile_pending());
+            let claim = fixture.arm_claim_snapshot();
+            let retained = runtime.block_on(fixture.retain_full3_capture());
+            let original_id = retained["id"].as_str().unwrap();
+            assert_eq!(retained["data"]["transport"]["stdout"]["total_bytes"], 15);
+            assert_eq!(retained["data"]["transport"]["exit_code"], 137);
+            let before = fixture.result_publication_snapshot();
+            assert!(before.result_outbox.is_empty() && before.stored_result_events.is_empty());
+            assert!(fixture.worker().quota_held);
+            if terminal_already_pending {
+                runtime.block_on(fixture.retain_pending_terminal_and_result(&retained));
+            } else {
+                // Same engine allocation and StartedAt, different terminal exit code.
+                fixture.set_case(Case::TerminalAfterCancel);
+                assert!(fixture.run_sync(runtime).is_err());
+                assert!(fixture.worker().quota_held && fixture.usage().is_empty());
+                assert!(fixture.observations(RuntimeStatusV1::Exited).is_empty());
+                assert_eq!(fixture.result_publication_snapshot(), before);
+                fixture.set_case(Case::Full3PendingRunning {
+                    core_committed: false,
+                });
+            }
+            fixture.arm_transition_response_cut();
+            assert!(fixture.run_sync(runtime).is_err());
+            assert!(!fixture.transition_response_cut_pending());
+            assert_eq!(fixture.worker().state, WorkerStateV1::Terminal);
+            let withheld = fixture.result_publication_snapshot();
+            assert!(withheld.stored_result_events.is_empty() && !withheld.output_acknowledged);
+            assert_eq!(
+                withheld.result_outbox.len(),
+                usize::from(terminal_already_pending)
+            );
+            assert!(withheld.result_outbox.iter().all(|(_, seq)| seq.is_none()));
+            let pending = fixture.observations(RuntimeStatusV1::Exited);
+            let [(requested, None)] = pending.as_slice() else {
+                panic!("one pending terminal required")
+            };
+            fixture
+                .run_sync(runtime)
+                .expect("the retained capture follows its terminal receipt");
+            let terminals = fixture.observations(RuntimeStatusV1::Exited);
+            let [(replayed, Some(ack))] = terminals.as_slice() else {
+                panic!("one confirmed terminal required")
+            };
+            assert_eq!(
+                serde_json::to_value(replayed).unwrap(),
+                serde_json::to_value(requested).unwrap()
+            );
+            let published = fixture.result_publication_snapshot();
+            let [(id, Some(seq))] = published.result_outbox.as_slice() else {
+                panic!("one delivered result required")
+            };
+            assert_eq!(id.to_string(), original_id);
+            assert!(published.output_acknowledged && *seq > ack.receipt.audit_seq);
+            assert_eq!(
+                published.stored_result_events,
+                [(original_id.to_owned(), *seq)]
+            );
+            assert_eq!(
+                serde_json::to_value(fixture.result_event()).unwrap(),
+                retained
+            );
+            fixture
+                .run_sync(runtime)
+                .expect("a second resume preserves the confirmed result");
+            assert_eq!(fixture.result_publication_snapshot(), published);
+            assert_no_restart(fixture, &claim);
+        });
+    }
+}
+
+#[test]
+fn full3_captured_result_stays_private_when_core_returns_in_doubt() {
+    RecoveryFixture::with_full3_pending_running(false, |fixture, runtime| {
+        runtime.block_on(fixture.reconcile_pending());
+        let claim = fixture.arm_claim_snapshot();
+        fixture.set_case(Case::UnrepresentableDuration);
+        runtime.block_on(fixture.retain_full3_capture());
+        assert!(fixture.run_sync(runtime).is_err());
+        let terminal = fixture.observations(RuntimeStatusV1::Exited);
+        let [(_, Some(ack))] = terminal.as_slice() else {
+            panic!("one real Core response required")
+        };
+        assert_eq!(ack.worker.state, WorkerStateV1::InDoubt);
+        assert!(ack.worker.quota_held && fixture.worker().quota_held && fixture.usage().is_empty());
+        let publication = fixture.result_publication_snapshot();
+        assert!(
+            !publication.output_acknowledged
+                && publication.result_outbox.is_empty()
+                && publication.stored_result_events.is_empty()
+        );
+        assert_no_restart(fixture, &claim);
+    });
+}
+
+#[test]
+fn full3_captured_result_uses_the_existing_terminal_receipt_for_a_short_worker() {
+    RecoveryFixture::with_active_full3(Case::Full3FirstObservationTerminal, |fixture, runtime| {
+        let claim = fixture.arm_claim_snapshot();
+        assert_eq!(fixture.worker().state, WorkerStateV1::StartIssued);
+        let retained = runtime.block_on(fixture.retain_full3_capture());
+        assert_eq!(fixture.worker().state, WorkerStateV1::Terminal);
+        assert!(fixture.observations(RuntimeStatusV1::Running).is_empty());
+        assert!(
+            fixture
+                .result_publication_snapshot()
+                .result_outbox
+                .is_empty()
+        );
+        runtime.block_on(fixture.lose_captured_result_audit_reply());
+        let lost = fixture.result_publication_snapshot();
+        assert!(!lost.output_acknowledged && lost.result_outbox[0].1.is_none());
+        assert_eq!(lost.stored_result_events.len(), 1);
+        fixture
+            .run_sync(runtime)
+            .expect("the first terminal acknowledgement authorizes the matching capture");
+        let terminal = fixture.observations(RuntimeStatusV1::Exited);
+        let [(_, Some(ack))] = terminal.as_slice() else {
+            panic!("only the original terminal is accepted")
+        };
+        let published = fixture.result_publication_snapshot();
+        let [(id, Some(seq))] = published.result_outbox.as_slice() else {
+            panic!("one published capture required")
+        };
+        assert_eq!(id.to_string(), retained["id"].as_str().unwrap());
+        assert!(published.output_acknowledged && *seq > ack.receipt.audit_seq);
+        assert_eq!(
+            serde_json::to_value(fixture.result_event()).unwrap(),
+            retained
+        );
+        assert_no_restart(fixture, &claim);
+    });
+}
+
+#[test]
+fn full3_replays_a_committed_normalized_capture_after_its_reply_is_lost() {
+    RecoveryFixture::with_active_full3(Case::Full3FirstObservationTerminal, |fixture, runtime| {
+        let claim = fixture.arm_claim_snapshot();
+        assert_eq!(fixture.worker().state, WorkerStateV1::StartIssued);
+        assert!(fixture.worker().quota_held && fixture.usage().is_empty());
+        runtime.block_on(fixture.retain_full3_capture());
+        let capture = fixture.prepared_capture_events();
+        let [normalized, coverage, result] = capture.as_slice() else {
+            panic!("one normalised event and its coverage/result pair required")
+        };
+        assert_eq!(normalized["kind"], "session.declared");
+        assert_eq!(normalized["provenance"], "declared");
+        assert_eq!(coverage["kind"], "observer.coverage");
+        assert_eq!(coverage["data"]["normalized_events"], 1);
+        assert_eq!(result["kind"], "broker.batch.result");
+        for event in &capture {
+            let (local, central) = fixture.capture_publication(event);
+            assert!(local.is_empty() && central.is_empty());
+        }
+
+        let terminal = fixture.observations(RuntimeStatusV1::Exited);
+        let [(request, Some(ack))] = terminal.as_slice() else {
+            panic!("one observed terminal receipt required")
+        };
+        assert_eq!(ack.receipt.operation_id, request.operation_id);
+        assert_eq!(ack.worker.state, WorkerStateV1::Terminal);
+        assert!(!ack.worker.quota_held);
+        let usage = fixture.usage();
+        let [allocation] = usage.as_slice() else {
+            panic!("one measured allocation required")
+        };
+        assert_eq!(allocation.terminal_observation_id, request.operation_id);
+        assert!(!allocation.billable);
+
+        runtime.block_on(fixture.lose_captured_audit_reply("session.declared"));
+        let (local, central) = fixture.capture_publication(normalized);
+        assert_eq!(local, [None]);
+        let [committed_sequence] = central.as_slice() else {
+            panic!("one committed normalised event required")
+        };
+        assert!(*committed_sequence > ack.receipt.audit_seq);
+        for event in [coverage, result] {
+            let (local, central) = fixture.capture_publication(event);
+            assert!(local.is_empty() && central.is_empty());
+        }
+        assert_eq!(fixture.prepared_capture_events(), capture);
+        assert!(!fixture.result_publication_snapshot().output_acknowledged);
+
+        fixture
+            .run_sync(runtime)
+            .expect("Full3 resumes the frozen capture after the lost acknowledgement");
+        let mut previous_sequence = ack.receipt.audit_seq;
+        for event in &capture {
+            let (local, central) = fixture.capture_publication(event);
+            let ([Some(local_sequence)], [central_sequence]) =
+                (local.as_slice(), central.as_slice())
+            else {
+                panic!("one confirmed local and central receipt required per capture event")
+            };
+            assert_eq!(local_sequence, central_sequence);
+            if event["kind"] == "session.declared" {
+                assert_eq!(central_sequence, committed_sequence);
+            }
+            assert!(*central_sequence > previous_sequence);
+            previous_sequence = *central_sequence;
+        }
+        assert!(fixture.result_publication_snapshot().output_acknowledged);
+        assert_eq!(
+            serde_json::to_value(fixture.observations(RuntimeStatusV1::Exited)).unwrap(),
+            serde_json::to_value(terminal).unwrap()
+        );
+        assert_eq!(fixture.usage(), usage);
+        assert_eq!(fixture.worker().state, WorkerStateV1::Terminal);
+        assert!(!fixture.worker().quota_held);
+        assert_no_restart(fixture, &claim);
+    });
+}
 
 #[test]
 fn resumed_terminal_worker_reconciles_cleanup_only_for_its_observed_container() {

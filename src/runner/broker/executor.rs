@@ -856,6 +856,13 @@ impl<'a> Execution<'a> {
                 worker.state == WorkerStateV1::Terminal && !worker.quota_held,
                 anyhow!("runtime terminal is not centrally acknowledged").context(terminal_ack)
             );
+            if self.executor.enforcer.full3().is_some() {
+                boxed_execution_phase(|| {
+                    self.recover_missing_full3_result(&draft, &prepared.runtime.runtime)
+                })
+                .await
+                .context(diagnostics::BrokerStep::ResultAudit)?;
+            }
             self.post_worker_result()
                 .await
                 .context(diagnostics::BrokerStep::ResultAudit)?;
@@ -1010,6 +1017,40 @@ impl<'a> Execution<'a> {
         Ok(())
     }
 
+    async fn restore_claimed_worker_slot(
+        &self,
+        draft: &Draft,
+        runtime: &ManagedRuntime,
+        owned: &OwnedContainerSnapshot,
+    ) -> Result<()> {
+        let (arm, receipt) = draft
+            .operations
+            .iter()
+            .find_map(|op| match op {
+                Operation::Arm {
+                    request,
+                    response: Some(response),
+                    ..
+                } if matches!(request.subject, ArmSubjectV1::Worker) => {
+                    Some((request.clone(), response.receipt.clone()))
+                }
+                _ => None,
+            })
+            .context("historical worker arm is missing")?;
+        self.restore_assigned_slot(RegistrationV1::new(
+            hex::encode(Sha256::digest(
+                self.context.scope().gateway_origin().as_bytes(),
+            )),
+            self.context.scope().tenant_id().into(),
+            arm,
+            receipt,
+            runtime.binding().clone(),
+            owned.clone(),
+        )?)
+        .await?;
+        Ok(())
+    }
+
     async fn execute_worker(
         &self,
         runtime: &ManagedRuntime,
@@ -1066,31 +1107,8 @@ impl<'a> Execution<'a> {
             // Reconciliation therefore uses its read-only terminal observer.
             // Active/unknown remains an error with quota held until a later
             // observation; no timer or new claim is manufactured here.
-            let arm = draft
-                .operations
-                .iter()
-                .find_map(|op| match op {
-                    Operation::Arm {
-                        request,
-                        response: Some(response),
-                        ..
-                    } if matches!(request.subject, ArmSubjectV1::Worker) => {
-                        Some((request.clone(), response.receipt.clone()))
-                    }
-                    _ => None,
-                })
-                .context("historical worker arm is missing")?;
-            self.restore_assigned_slot(RegistrationV1::new(
-                hex::encode(Sha256::digest(
-                    self.context.scope().gateway_origin().as_bytes(),
-                )),
-                self.context.scope().tenant_id().into(),
-                arm.0,
-                arm.1,
-                runtime.binding().clone(),
-                owned.clone(),
-            )?)
-            .await?;
+            self.restore_claimed_worker_slot(&draft, runtime, owned)
+                .await?;
             if !held_egress && let Some(relays) = &self.executor.relays {
                 let (current, _) = self.load().await?;
                 relays
@@ -1104,12 +1122,19 @@ impl<'a> Execution<'a> {
                     .await?;
             }
             let terminal = runtime.resume_terminal(&owned.handle).await?;
-            let terminal = self.save_observed_result(&terminal).await?;
-            self.mutate(WorkerTransitionV1::Observe {
-                observation: managed::observation_dto(&worker, &terminal)?,
-            })
-            .await
-            .context(diagnostics::BrokerStep::TerminalObservationAck)?;
+            if self.executor.enforcer.full3().is_some() {
+                boxed_execution_phase(|| {
+                    self.confirm_recovered_full3_result(&draft, owned, runtime, &terminal)
+                })
+                .await?;
+            } else {
+                let terminal = self.save_observed_result(&terminal).await?;
+                self.mutate(WorkerTransitionV1::Observe {
+                    observation: managed::observation_dto(&worker, &terminal)?,
+                })
+                .await
+                .context(diagnostics::BrokerStep::TerminalObservationAck)?;
+            }
             self.post_worker_result()
                 .await
                 .context(diagnostics::BrokerStep::ResultAudit)?;
@@ -1268,15 +1293,27 @@ impl<'a> Execution<'a> {
         if let Some(session) = activity.as_mut() {
             session.begin_producer_drain();
         }
-        self.save_worker_result(&retained, activity.is_some())
+        self.save_worker_result(retained.terminal(), retained.result(), activity.is_some())
             .await?;
         let (_, draft) = self.load().await?;
         let terminal_ack = diagnostics::BrokerStep::TerminalObservationAck;
-        self.mutate(WorkerTransitionV1::Observe {
-            observation: managed::observation_dto(draft.worker()?, retained.terminal())?,
-        })
-        .await
-        .context(terminal_ack)?;
+        if self.executor.enforcer.full3().is_some() {
+            boxed_execution_phase(|| {
+                self.confirm_recovered_full3_result(
+                    &draft,
+                    retained.created(),
+                    runtime,
+                    retained.terminal(),
+                )
+            })
+            .await?;
+        } else {
+            self.mutate(WorkerTransitionV1::Observe {
+                observation: managed::observation_dto(draft.worker()?, retained.terminal())?,
+            })
+            .await
+            .context(terminal_ack)?;
+        }
         let (_, draft) = self.load().await.context(terminal_ack)?;
         let worker = draft.worker().context(terminal_ack)?;
         ensure!(

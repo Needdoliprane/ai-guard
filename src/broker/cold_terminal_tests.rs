@@ -29,6 +29,44 @@ fn facts<'a>(
     }
 }
 
+pub(crate) fn check_captured_job_for_test(
+    job: &crate::broker::journal::AcceptedJobV1,
+    worker: &WorkerV1,
+) -> JournalResult<()> {
+    let checkpoint = job.broker_checkpoint_v4().ok_or(JournalError::Conflict)?;
+    let retained = facts(job.scope(), job.intent(), checkpoint);
+    check_retained_terminal(retained, worker)?;
+    let coverage = checkpoint
+        .events()
+        .iter()
+        .find(|entry| entry.event().kind == "observer.coverage")
+        .ok_or(JournalError::Conflict)?;
+    let normalized = checkpoint
+        .events()
+        .iter()
+        .find(|entry| entry.event().kind == "session.declared")
+        .ok_or(JournalError::Conflict)?;
+    assert!(normalized.audit_seq().is_some());
+    assert_eq!(coverage.event().data["normalized_events"], 1);
+    let incomplete = changed_event_checkpoint(
+        checkpoint,
+        job.operation_id(),
+        job.intent_hash(),
+        coverage.event_id(),
+        |event| {
+            event.data["normalized_events"] = Value::Null;
+        },
+    );
+    assert_conflict(
+        "capture without measured normalized count",
+        job.scope(),
+        job.intent(),
+        &incomplete,
+        worker,
+    );
+    Ok(())
+}
+
 fn assert_conflict(
     label: &str,
     scope: &JournalScopeV1,
@@ -268,6 +306,12 @@ async fn retained_terminal_checker_matches_real_facts_and_rejects_divergent_clon
     );
 
     let mut worker_variants = Vec::new();
+    let mut early = worker.clone();
+    let observation = early.last_observation.as_mut().unwrap();
+    let finished =
+        chrono::DateTime::parse_from_rfc3339(observation.finished_at.as_deref().unwrap()).unwrap();
+    observation.observed_at = (finished - chrono::Duration::milliseconds(1)).to_rfc3339();
+    worker_variants.push(("terminal acknowledgement sampled before finish", early));
     let mut changed = worker.clone();
     changed.state = WorkerStateV1::Running;
     worker_variants.push(("nonterminal state", changed));
@@ -357,6 +401,44 @@ async fn retained_terminal_checker_matches_real_facts_and_rejects_divergent_clon
     );
 
     let intent_hash = intent.intent_hash().unwrap();
+    let acknowledged_at = chrono::DateTime::parse_from_rfc3339(
+        &worker.last_observation.as_ref().unwrap().observed_at,
+    )
+    .unwrap();
+    for (offset_ms, accepted) in [(1, true), (-1, false)] {
+        let sampled_at =
+            acknowledged_at.with_timezone(&chrono::Utc) + chrono::Duration::milliseconds(offset_ms);
+        let later = changed_event_checkpoint(
+            &checkpoint,
+            seed.operation_id(),
+            &intent_hash,
+            seed.event_id(),
+            |event| event.data["observation"]["observed_at"] = json!(sampled_at),
+        );
+        assert_eq!(
+            check_retained_terminal(facts(&scope, &intent, &later), &worker).is_ok(),
+            accepted
+        );
+    }
+    let changed_exit = changed_event_checkpoint(
+        &checkpoint,
+        seed.operation_id(),
+        &intent_hash,
+        seed.event_id(),
+        |event| {
+            event.data["observation"]["observed_at"] = json!(
+                acknowledged_at.with_timezone(&chrono::Utc) + chrono::Duration::milliseconds(1)
+            );
+            event.data["observation"]["process"]["exit_code"] = json!(42);
+        },
+    );
+    assert_conflict(
+        "later sample with a different exit",
+        &scope,
+        &intent,
+        &changed_exit,
+        &worker,
+    );
     let mut changed = changed_event_checkpoint(
         &checkpoint,
         seed.operation_id(),

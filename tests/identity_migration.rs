@@ -959,47 +959,6 @@ fn migration_preserves_consumed_legacy_start_claim_and_inactive_supervision() {
     assert!(reopened.integrity().unwrap().valid);
 }
 
-// The operator CLI must select4 explicitly and fail atomically on a second migration.
-#[test]
-fn cli_target_four_is_explicit_and_never_overwrites_a_backup() {
-    let files = support::private_tempdir();
-    let path = files.path().join("audit.sqlite");
-    let backup = files.path().join("before-v4.sqlite");
-    drop(fresh(&path, 1000));
-    let run = || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-            .arg("migrate-control")
-            .arg("--data")
-            .arg(&path)
-            .arg("--tenant-id")
-            .arg("tenant-a")
-            .arg("--backup")
-            .arg(&backup)
-            .arg("--target-version")
-            .arg("4")
-            .arg("--confirm-control-stopped")
-            .output()
-            .unwrap()
-    };
-    let first = run();
-    assert!(
-        first.status.success(),
-        "{}",
-        String::from_utf8_lossy(&first.stderr)
-    );
-    assert_eq!(version(&path), 4);
-    let bytes = std::fs::read(&backup).unwrap();
-    assert!(!run().status.success());
-    assert_eq!(std::fs::read(&backup).unwrap(), bytes);
-    assert!(
-        Store::open_for_tenant(&path, "tenant-a", Redactor::new(vec![]), 1000)
-            .unwrap()
-            .integrity()
-            .unwrap()
-            .valid
-    );
-}
-
 // Schema4 advertises the same checked broker capability, without changing a
 // viewer into a human account or a runner into an unscoped human identity.
 #[tokio::test]

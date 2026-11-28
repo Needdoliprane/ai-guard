@@ -15,10 +15,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    process::{Command, Stdio},
-    sync::Arc,
-};
+use std::sync::Arc;
 use uuid::Uuid;
 
 fn id() -> String {
@@ -42,26 +39,11 @@ fn cap(value: &str) -> HumanCapabilityV1 {
     serde_json::from_value(json!(value)).unwrap()
 }
 fn migrate7(path: &std::path::Path) {
-    let result = Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-        .args(["migrate-control", "--data"])
-        .arg(path)
-        .args(["--tenant-id", "tenant-a", "--backup"])
-        .arg(path.with_extension("v6.bak"))
-        .args([
-            "--target-version",
-            "7",
-            "--confirm-control-stopped",
-            "--max-events",
-            "10000",
-        ])
-        .stdin(Stdio::null())
-        .output()
+    let store =
+        Store::open_existing_for_tenant(path, "tenant-a", Redactor::new(vec![]), 10000).unwrap();
+    store
+        .migrate_human_brokers_v7(&path.with_extension("v6.bak"))
         .unwrap();
-    assert!(
-        result.status.success(),
-        "migration7: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
 }
 fn store(path: &std::path::Path, tenant: &str) -> Store {
     store_at(path, tenant, 6)

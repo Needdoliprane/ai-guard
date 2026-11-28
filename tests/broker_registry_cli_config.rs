@@ -89,56 +89,6 @@ fn v5(path: &Path, tenant: &str) -> Store {
 }
 
 #[tokio::test]
-async fn migration_cli_target6_requires_attestation_and_preserves_a_v5_backup() {
-    let directory = support::private_tempdir();
-    let root = directory.path();
-    let path = root.join("tenant.sqlite");
-    let store = v5(&path, "tenant-a");
-    let before = store.integrity().unwrap().head_hash;
-    drop(store);
-    let backup = root.join("v5.bak");
-    let mut denied = command(root);
-    denied
-        .args(["migrate-control", "--data"])
-        .arg(&path)
-        .args(["--tenant-id", "tenant-a", "--backup"])
-        .arg(&backup)
-        .args(["--target-version", "6", "--max-events", "64"]);
-    assert!(!finish(denied.spawn().unwrap()).await.status.success());
-    assert!(!backup.exists());
-    let mut accepted = command(root);
-    accepted
-        .args(["migrate-control", "--data"])
-        .arg(&path)
-        .args(["--tenant-id", "tenant-a", "--backup"])
-        .arg(&backup)
-        .args([
-            "--target-version",
-            "6",
-            "--max-events",
-            "64",
-            "--confirm-control-stopped",
-        ]);
-    let output = finish(accepted.spawn().unwrap()).await;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["from_version"], 5);
-    assert_eq!(report["to_version"], 6);
-    let backed =
-        Store::open_existing_for_tenant(&backup, "tenant-a", Redactor::new(vec![]), 64).unwrap();
-    assert_eq!(backed.integrity().unwrap().head_hash, before);
-    assert_eq!(backed.supervision_state().unwrap().schema_version, 5);
-    let migrated =
-        Store::open_existing_for_tenant(&path, "tenant-a", Redactor::new(vec![]), 64).unwrap();
-    assert_eq!(migrated.supervision_state().unwrap().schema_version, 6);
-    assert!(!migrated.supervision_state().unwrap().active);
-}
-
-#[tokio::test]
 async fn invalid_later_workload_policy_creates_no_database_or_backup_directory() {
     let directory = support::private_tempdir();
     let root = directory.path();

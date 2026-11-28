@@ -270,7 +270,7 @@ pub(super) fn provision(args: ProvisionArgs) -> Result<()> {
             capability.requires_human_rights_marker()
                 || capability == crate::identity::HumanCapabilityV1::ApproveLaunch
         }) || control.store.human_rights_installed()?,
-        "approve-launch, read-memberships, read-configuration, launch-session, send-session-message and approve-egress require explicit migrate-human-rights before preparing a local identity"
+        "approve-launch, read-memberships, read-configuration, launch-session, send-session-message and approve-egress require the human rights marker. Use human-sources initialize-native with a fresh --output-dir to create a new V1 installation."
     );
     let secret = generate_local_credential()
         .map_err(|_| anyhow::anyhow!("credential generation failed; no identity was activated"))?;

@@ -1,8 +1,8 @@
-//! Actual CLI migration and loopback gateway reads of both schema versions,
-//! using private synthetic tenant data and an independently restored copy.
+//! Loopback gateway reads of both schema versions, using private synthetic
+//! tenant data and an independently restored copy.
 use agentsandbox::{
     audit::{Integrity, Store},
-    control::{ControlProtocolV1, MigrationReportV1, SupervisionProtocolV1},
+    control::{ControlProtocolV1, SupervisionProtocolV1},
     redaction::Redactor,
 };
 use serde::de::DeserializeOwned;
@@ -13,8 +13,8 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
-    process::{Command, Output, Stdio},
-    time::{Duration, Instant},
+    process::Stdio,
+    time::Duration,
 };
 use tokio::{io::AsyncBufReadExt, time::timeout};
 
@@ -56,46 +56,6 @@ fn prepare_schema12(path: &Path) {
         .migrate_broker_checkpoints_v12(&path.with_extension("before12"))
         .unwrap();
     assert!(store.integrity().unwrap().valid);
-}
-
-fn migration_cli(root: &Path, database: &Path, backup: &Path) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", root)
-        .env("TMPDIR", root)
-        .args(["migrate-control", "--data"])
-        .arg(database)
-        .args(["--tenant-id", TENANT, "--backup"])
-        .arg(backup)
-        .args([
-            "--target-version",
-            "13",
-            "--confirm-control-stopped",
-            "--max-events",
-            "10000",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start the delivered CLI only on owned private fixture data");
-    let deadline = Instant::now() + Duration::from_secs(45);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().unwrap(),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "owned migration CLI did not terminate within its harness bound: {result:?}"
-                );
-            }
-        }
-    }
 }
 
 fn create_private_file(path: &Path, bytes: &[u8]) {
@@ -236,7 +196,7 @@ async fn read_gateway(
 }
 
 #[tokio::test]
-async fn cli_schema13_and_the_served_protocol_keep_the_same_inactive_namespace() {
+async fn schema13_and_the_served_protocol_keep_the_same_inactive_namespace() {
     let root = tempfile::tempdir().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     create_private_file(&root.path().join("runner"), RUNNER.as_bytes());
@@ -249,22 +209,17 @@ async fn cli_schema13_and_the_served_protocol_keep_the_same_inactive_namespace()
     let state12 = source12.supervision_state().unwrap();
     assert_eq!(state12.schema_version, 12);
     assert!(!state12.active);
-    drop(source12);
     let backup = root.path().join("before-recovery13.sqlite");
-    let output = migration_cli(root.path(), &database, &backup);
-    assert!(
-        output.status.success(),
-        "schema13 CLI migration failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let report: MigrationReportV1 = serde_json::from_slice(&output.stdout).unwrap();
+    let report = source12.migrate_kubernetes_recovery_v13(&backup).unwrap();
+    drop(source12);
     assert_eq!((report.from_version, report.to_version), (12, 13));
     let backup_bytes = fs::read(&backup).unwrap();
     let backup_identity = fs::metadata(&backup).unwrap();
     assert_eq!(backup_identity.mode() & 0o777, 0o600);
-    let repeated = migration_cli(root.path(), &database, &backup);
+    let store =
+        Store::open_existing_for_tenant(&database, TENANT, Redactor::new(vec![]), 10_000).unwrap();
     assert!(
-        !repeated.status.success(),
+        store.migrate_kubernetes_recovery_v13(&backup).is_err(),
         "explicit migration must not silently reapply"
     );
     assert_eq!(fs::read(&backup).unwrap(), backup_bytes);
@@ -274,8 +229,6 @@ async fn cli_schema13_and_the_served_protocol_keep_the_same_inactive_namespace()
         (retained.dev(), retained.ino())
     );
 
-    let store =
-        Store::open_existing_for_tenant(&database, TENANT, Redactor::new(vec![]), 10_000).unwrap();
     let integrity = store.integrity().unwrap();
     assert!(integrity.valid);
     assert_eq!(integrity.event_count, before.event_count + 1);

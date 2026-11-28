@@ -5,7 +5,12 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, process::Stdio, time::Duration};
+use std::{
+    future::Future,
+    process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -1243,6 +1248,24 @@ impl<'target> PrearmedAttach<'target> {
     }
 }
 
+#[derive(Default)]
+struct StartedCallbackProgress {
+    entered: AtomicBool,
+    acknowledged: bool,
+}
+
+impl StartedCallbackProgress {
+    fn stopped_before_ack(&self, message: &'static str) -> anyhow::Error {
+        if self.entered.load(Ordering::Relaxed) {
+            return anyhow::Error::new(
+                RuntimePrestartStageFailure::stop_before_started_callback_ack(),
+            )
+            .context(message);
+        }
+        anyhow::Error::msg(message)
+    }
+}
+
 /// This exit status belongs to the local attach CLI. Its native START response is unknown.
 struct JoinedPrearmedAttach<'target> {
     status: std::process::ExitStatus,
@@ -1251,9 +1274,9 @@ struct JoinedPrearmedAttach<'target> {
     claim: Option<Box<ConsumedStartClaim>>,
 }
 impl JoinedPrearmedAttach<'_> {
-    fn stopped(self, started_acknowledged: bool, message: &'static str) -> anyhow::Error {
-        if !started_acknowledged {
-            return anyhow::Error::msg(message);
+    fn stopped(self, started: &StartedCallbackProgress, message: &'static str) -> anyhow::Error {
+        if !started.acknowledged {
+            return started.stopped_before_ack(message);
         }
         anyhow::Error::new(JoinedPrearmedStop {
             authority: self.authority.clone(),
@@ -2566,7 +2589,7 @@ impl Runtime {
             None
         };
         let start = Instant::now();
-        let mut started_acknowledged = false;
+        let mut callback = StartedCallbackProgress::default();
         let (joined, state) = {
             // Poll inspection AND its callback as a select branch. A pending
             // writer/HTTP callback must not hide the independent stop signal.
@@ -2584,7 +2607,10 @@ impl Runtime {
                             )
                         })?;
                     if state.has_started() {
-                        on_started(state).await.with_context(|| {
+                        let acknowledgement = on_started(state);
+                        // The STOP branch can read this only after this poll yields.
+                        callback.entered.store(true, Ordering::Relaxed);
+                        acknowledgement.await.with_context(|| {
                             RuntimePrestartStageFailure::new(
                                 RuntimePrestartStage::StartedObservation,
                                 &instance.target,
@@ -2603,7 +2629,7 @@ impl Runtime {
                         let joined = attach.drain().await?;
                         stopped?;
                         return Err(joined.stopped(
-                            started_acknowledged,
+                            &callback,
                             "independent stop signalled; owned instance retained for terminal reconciliation",
                         ));
                     }
@@ -2614,9 +2640,9 @@ impl Runtime {
                         }
                         break joined;
                     }
-                    result = &mut started, if !started_acknowledged => {
+                    result = &mut started, if !callback.acknowledged => {
                         result?;
-                        started_acknowledged = true;
+                        callback.acknowledged = true;
                     }
                 }
             };
@@ -2625,7 +2651,7 @@ impl Runtime {
                 stopped = wait_prearmed_stop(&mut stop, stdout_release.as_ref()) => {
                     stopped?;
                     return Err(joined.stopped(
-                        started_acknowledged,
+                        &callback,
                         "independent stop signalled during observation; terminal reconciliation required",
                     ));
                 }
@@ -2649,7 +2675,7 @@ impl Runtime {
                     &instance.target,
                 )
             })?;
-            if !started_acknowledged {
+            if !callback.acknowledged {
                 // EOF may race a callback that has already sent its RPC. Keep
                 // that exact future alive: invoking the callback again could
                 // create a different operation instead of replaying the first.
@@ -2657,11 +2683,13 @@ impl Runtime {
                     biased;
                     stopped = wait_prearmed_stop(&mut stop, stdout_release.as_ref()) => {
                         stopped?;
-                        bail!("independent stop signalled during started acknowledgement; terminal reconciliation required");
+                        return Err(callback.stopped_before_ack(
+                            "independent stop signalled during started acknowledgement; terminal reconciliation required",
+                        ));
                     }
                     result = &mut started => {
                         result?;
-                        started_acknowledged = true;
+                        callback.acknowledged = true;
                     }
                 }
             }
@@ -2702,7 +2730,7 @@ impl Runtime {
             stopped = wait_prearmed_stop(&mut stop, stdout_release.as_ref()) => {
                 stopped?;
                 Err(joined.stopped(
-                    started_acknowledged,
+                    &callback,
                     "independent stop signalled during observation; terminal reconciliation required",
                 ))
             }

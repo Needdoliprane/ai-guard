@@ -5,7 +5,7 @@ mod support;
 use agentsandbox::{
     api::{GatewayState, TenantGateway, gateway_router},
     audit::Store,
-    control::{ControlProtocolV1, MigrationReportV1, SupervisionProtocolV1},
+    control::{ControlProtocolV1, SupervisionProtocolV1},
     policy::Policy,
     redaction::Redactor,
 };
@@ -248,52 +248,37 @@ async fn served_control_protocol_versions_match_schema_enum_and_active_constrain
     let protocol = get_protocol(&reopened_router, &runner_token).await;
     check_protocol_and_schema(&protocol, &schema, 9, false, &mut failures);
 
-    // Exercise the delivered CLI on a disposable COPY of the real schema8
-    // backup; the original backup remains available for historical readers.
-    let cli_data = directory.path().join("cli-schema8-copy.sqlite");
-    let cli_backup = directory.path().join("cli-before9.sqlite");
+    // Migrate a disposable copy while preserving the original schema8 backup.
+    let copied_data = directory.path().join("schema8-copy.sqlite");
+    let copied_backup = directory.path().join("copy-before9.sqlite");
     let source_backup = directory.path().join("tenant-before-v9.sqlite");
     let source_bytes = std::fs::read(&source_backup).unwrap();
-    std::fs::copy(&source_backup, &cli_data).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", directory.path())
-        .env("TMPDIR", directory.path())
-        .args(["migrate-control", "--data"])
-        .arg(&cli_data)
-        .args(["--tenant-id", "schema-contract-tenant", "--backup"])
-        .arg(&cli_backup)
-        .args([
-            "--target-version",
-            "9",
-            "--confirm-control-stopped",
-            "--max-events",
-            "10000",
-        ])
-        .output()
-        .expect("invoke the delivered CLI on private fixture data");
-    assert!(output.status.success(), "schema9 CLI migration failed");
-    let report: MigrationReportV1 =
-        serde_json::from_slice(&output.stdout).expect("CLI emits a typed migration report");
+    std::fs::copy(&source_backup, &copied_data).unwrap();
+    let open_copy = || {
+        Store::open_existing_for_tenant(
+            &copied_data,
+            "schema-contract-tenant",
+            Redactor::new(vec![]),
+            10_000,
+        )
+        .unwrap()
+    };
+    let copy = open_copy();
+    let report = copy.migrate_kubernetes_policy_v9(&copied_backup).unwrap();
     assert_eq!((report.from_version, report.to_version), (8, 9));
-    assert!(cli_backup.is_file());
+    assert!(copied_backup.is_file());
     assert_eq!(std::fs::read(&source_backup).unwrap(), source_bytes);
-    let cli_store = Store::open_existing_for_tenant(
-        &cli_data,
-        "schema-contract-tenant",
-        Redactor::new(vec![]),
-        10_000,
-    )
-    .unwrap();
-    let cli_integrity = cli_store.integrity().unwrap();
-    assert!(cli_integrity.valid);
-    assert_eq!(cli_integrity.head_hash, report.genesis_hash);
-    let cli_control = cli_store.supervision_state().unwrap();
-    assert_eq!(cli_control.schema_version, 9);
-    assert!(!cli_control.active);
+    drop(copy);
+
+    let reopened_copy = open_copy();
+    let copy_integrity = reopened_copy.integrity().unwrap();
+    assert!(copy_integrity.valid);
+    assert_eq!(copy_integrity.head_hash, report.genesis_hash);
+    let copy_control = reopened_copy.supervision_state().unwrap();
+    assert_eq!(copy_control.schema_version, 9);
+    assert!(!copy_control.active);
     assert_eq!(
-        cli_control.control_namespace_uuid,
+        copy_control.control_namespace_uuid,
         protocol.control_namespace_uuid
     );
 

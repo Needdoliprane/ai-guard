@@ -1728,8 +1728,8 @@ impl StopRecoveryReportV1 {
         Ok(projection.named_import().is_some().then_some(projection))
     }
 
-    /// Read the original Running attempt and claim under this report's lease,
-    /// before an admitted writer can change the verified checkpoint.
+    /// Select a Running attempt still confirmed by the latest worker change,
+    /// under this report's lease before an admitted writer can change the head.
     pub(in crate::broker) fn full3_worker_terminal_evidence(
         self: &Arc<Self>,
         scope: &JournalScopeV1,
@@ -1745,7 +1745,7 @@ impl StopRecoveryReportV1 {
             stop_command,
             expected_binding,
         )?;
-        if recovered.worker.state != WorkerStateV1::Running {
+        if recovered.reconciliation_state != Some(Full3StartWorkerStateV1::Running) {
             return Err(JournalError::Interrupted);
         }
         let evidence = Full3WorkerTerminalEvidenceV1 {

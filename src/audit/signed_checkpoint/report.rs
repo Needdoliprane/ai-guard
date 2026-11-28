@@ -217,13 +217,13 @@ impl Code {
                 "Treat the audit database as altered or damaged: preserve it and every checkpoint record, and investigate before any restore. No checkpoint was signed."
             }
             Self::AuditSchemaUnversioned => {
-                "If a checkpoint was ever signed for this database, treat this as a truncation: preserve the file and every checkpoint record, and investigate before any restore. A legacy database must first be opened once by the gateway, which records its schema version, then migrated with migrate-control --target-version 2. The database was not modified."
+                "If a checkpoint was ever signed for this database, treat this as a truncation: preserve the file and every checkpoint record, and investigate before any restore. An audit database needs a supported schema version for checkpointing. This operation left the file unchanged."
             }
             Self::RecordNameMismatch => {
                 "A record file was altered or replaced after it was written; an interrupted write cannot produce this. Preserve the checkpoint directory, compare it with an independent copy or export, and investigate. This tool never removes the file."
             }
             Self::AuditNamespaceUnavailable => {
-                "Run the explicit maintenance migrate-control --target-version 2 with the control stopped, then create the first checkpoint. The database was not modified."
+                "Preserve the database and any existing checkpoint records. To create a checkpoint, choose an audit database with a verified control namespace."
             }
             Self::ScopeMismatch => {
                 "Use the database, checkpoint log and trust anchor of the same tenant and control namespace. A recreated database is a new namespace and needs a new log and a new anchor."
