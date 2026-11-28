@@ -1,10 +1,11 @@
 use agentsandbox::{audit::Store, model::Event, redaction::Redactor};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, Error, ErrorCode, OpenFlags, TransactionBehavior};
 use std::{
     fs,
     io::ErrorKind,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
+    time::Duration,
 };
 
 fn private_directory() -> tempfile::TempDir {
@@ -33,7 +34,7 @@ fn database_cannot_be_reassigned_to_another_tenant_after_restart() {
     assert_eq!(store.tenant_id(), "tenant-a");
 }
 
-fn closed_bound_v1_audit(path: &Path) {
+fn create_empty_audit(path: &Path) {
     drop(
         fs::OpenOptions::new()
             .write(true)
@@ -42,6 +43,10 @@ fn closed_bound_v1_audit(path: &Path) {
             .open(path)
             .unwrap(),
     );
+}
+
+fn closed_bound_v1_audit(path: &Path) {
+    create_empty_audit(path);
     let db = Connection::open(path).unwrap();
     db.execute_batch(
         "CREATE TABLE events(seq INTEGER PRIMARY KEY,id TEXT UNIQUE NOT NULL,received_at TEXT NOT NULL,prev_hash TEXT NOT NULL,hash TEXT NOT NULL,payload TEXT NOT NULL,kind TEXT NOT NULL,agent_id TEXT,sandbox_id TEXT,project_id TEXT,decision TEXT);
@@ -69,16 +74,24 @@ fn closed_bound_v1_audit(path: &Path) {
     assert_eq!(mode, "delete");
 }
 
-fn sqlite_files(path: &Path) -> [Option<(u64, u64, Vec<u8>)>; 4] {
-    ["", "-wal", "-shm", "-journal"].map(|suffix| {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        match fs::symlink_metadata(&name) {
-            Ok(metadata) => Some((metadata.dev(), metadata.ino(), fs::read(&name).unwrap())),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => panic!("inspect {name:?}: {error}"),
-        }
-    })
+type FileSnapshot = Option<(u64, u64, Vec<u8>)>;
+
+fn snapshot_file(path: &Path, suffix: &str) -> FileSnapshot {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    match fs::symlink_metadata(&name) {
+        Ok(metadata) => Some((metadata.dev(), metadata.ino(), fs::read(&name).unwrap())),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => panic!("inspect {name:?}: {error}"),
+    }
+}
+
+fn sqlite_sidecars(path: &Path) -> [FileSnapshot; 3] {
+    ["-wal", "-shm", "-journal"].map(|suffix| snapshot_file(path, suffix))
+}
+
+fn sqlite_files(path: &Path) -> (FileSnapshot, [FileSnapshot; 3]) {
+    (snapshot_file(path, ""), sqlite_sidecars(path))
 }
 
 #[test]
@@ -111,8 +124,8 @@ fn v0_and_unbound_v1_audits_are_refused_without_storage_changes() {
         drop(db);
 
         let before = sqlite_files(&path);
-        assert!(before[0].is_some());
-        assert!(before[1..].iter().all(Option::is_none));
+        assert!(before.0.is_some());
+        assert!(before.1.iter().all(Option::is_none));
         let error = Store::open(&path, Redactor::new(vec![]), 100)
             .err()
             .expect("refuse an existing unversioned or unbound audit");
@@ -145,17 +158,33 @@ fn unbound_v1_audit_refusal_preserves_an_active_rollback_journal() {
     let directory = private_directory();
     let path = directory.path().join("legacy.sqlite");
     closed_bound_v1_audit(&path);
-    let mut db = Connection::open(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
     db.execute("DELETE FROM tenant_binding", []).unwrap();
+    drop(db);
+
+    let before = sqlite_files(&path);
+    let main_metadata = || {
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+        )
+    };
+    let metadata_before = main_metadata();
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA cache_spill=OFF").unwrap();
     let transaction = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
     transaction
         .execute("UPDATE quota SET bytes=bytes+1 WHERE id=1", [])
         .unwrap();
-    let before = sqlite_files(&path);
+    let pending_sidecars = sqlite_sidecars(&path);
     assert!(
-        before[3]
+        pending_sidecars[2]
             .as_ref()
             .is_some_and(|(_, _, bytes)| !bytes.is_empty())
     );
@@ -167,8 +196,116 @@ fn unbound_v1_audit_refusal_preserves_an_active_rollback_journal() {
         error.to_string(),
         "existing audit tenant binding is missing"
     );
-    assert_eq!(sqlite_files(&path), before);
+    // Closing an independent descriptor for the main file could release POSIX locks.
+    assert_eq!(main_metadata(), metadata_before);
+    assert_eq!(sqlite_sidecars(&path), pending_sidecars);
+
+    let competing = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    competing.busy_timeout(Duration::ZERO).unwrap();
+    let lock_error = competing
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect_err("the original SQLite writer must still hold its lock");
+    assert!(
+        matches!(&lock_error, Error::SqliteFailure(code, _) if code.code == ErrorCode::DatabaseBusy),
+        "{lock_error}"
+    );
+    drop(competing);
     transaction.rollback().unwrap();
+    drop(db);
+    assert_eq!(sqlite_files(&path), before);
+}
+
+#[test]
+fn bound_v1_audit_reopens_without_changing_delete_journal_or_bytes() {
+    let directory = private_directory();
+    let path = directory.path().join("legacy.sqlite");
+    closed_bound_v1_audit(&path);
+    let before = sqlite_files(&path);
+
+    let store = Store::open(&path, Redactor::new(vec![]), 100).unwrap();
+    assert_eq!(store.tenant_id(), "local");
+    assert_eq!(store.head().unwrap(), 1);
+    assert!(store.integrity().unwrap().valid);
+    drop(store);
+    assert_eq!(sqlite_files(&path), before);
+
+    let db = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let mode: String = db
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+}
+
+#[test]
+fn existing_zero_byte_private_file_initializes_format_two() {
+    let directory = private_directory();
+    let path = directory.path().join("empty.sqlite");
+    create_empty_audit(&path);
+    let metadata_before = fs::symlink_metadata(&path).unwrap();
+    assert_eq!(metadata_before.len(), 0);
+
+    let store = Store::open_for_tenant(&path, "tenant-a", Redactor::new(vec![]), 100).unwrap();
+    assert_eq!(store.tenant_id(), "tenant-a");
+    assert_eq!(store.head().unwrap(), 1);
+    drop(store);
+    let metadata_after = fs::symlink_metadata(&path).unwrap();
+    assert_eq!(
+        (metadata_after.dev(), metadata_after.ino()),
+        (metadata_before.dev(), metadata_before.ino())
+    );
+
+    let db = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    let mode: String = db
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!((version, mode.as_str()), (2, "delete"));
+}
+
+#[test]
+fn version_zero_with_residual_pages_is_refused_without_storage_changes() {
+    let directory = private_directory();
+    let path = directory.path().join("residual.sqlite");
+    create_empty_audit(&path);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE scratch(value INTEGER); DROP TABLE scratch;")
+        .unwrap();
+    let objects: i64 = db
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+        .unwrap();
+    let pages: i64 = db
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!((objects, version), (0, 0));
+    assert!(pages > 0);
+    drop(db);
+
+    let before = sqlite_files(&path);
+    let error = Store::open(&path, Redactor::new(vec![]), 100)
+        .err()
+        .expect("unversioned SQLite pages must be preserved");
+    assert_eq!(
+        error.to_string(),
+        "unversioned audit contains residual SQLite pages"
+    );
+    assert_eq!(sqlite_files(&path), before);
 }
 
 #[test]

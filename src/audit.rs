@@ -1046,8 +1046,10 @@ impl Store {
         let mut db = Connection::open_with_flags(backing.path(), flags)?;
         backing.verify(&db)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
-            PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=16777216;")?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+            PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=16777216;",
+        )?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         backing.verify(&tx)?;
         let empty = Self::validate_open_schema(&tx, tenant_id, allow_initialization)?;
@@ -1091,12 +1093,18 @@ impl Store {
         } else {
             metadata::PositiveBindings::default()
         };
+        let fresh_origin = backing.created_here() && empty && initial_valid;
         tx.commit()?;
         backing.verify(&db)?;
+        // Reopen existing databases in their persisted mode. An inode created
+        // here can select WAL after its verified empty genesis has committed.
+        if fresh_origin {
+            db.execute_batch("PRAGMA journal_mode=WAL;")?;
+            backing.verify(&db)?;
+        }
         if let Some(prefix) = capacity_prefix {
             capacity.publish(prefix);
         }
-        let fresh_origin = backing.created_here() && empty && initial_valid;
         Ok(Self::from_prepared_connection(
             backing,
             db,
@@ -2192,7 +2200,13 @@ impl Store {
             review_access::require_legacy(db)?;
         }
         let empty = validate_schema(db, allow_initialization)?;
-        if !empty {
+        if empty {
+            let pages: i64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+            anyhow::ensure!(
+                pages == 0,
+                "unversioned audit contains residual SQLite pages"
+            );
+        } else {
             Self::validate_tenant_binding(db, tenant_id)?;
         }
         Ok(empty)
@@ -2525,6 +2539,93 @@ mod incremental_integrity_tests {
         .unwrap();
         assert!(store.integrity().unwrap().valid);
         (directory, store)
+    }
+
+    #[test]
+    fn a_binding_lost_after_read_preflight_cannot_switch_journal_or_repair_catalog() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (directory, store) = fixture();
+        let path = directory.path().join("audit.sqlite");
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        let mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let mode: String = db
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        let schema_version: i64 = db
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap();
+        let catalog: i64 = db
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .unwrap();
+        drop(db);
+        let before = std::fs::metadata(&path).unwrap();
+
+        let (backing, guard) = StoreStorage::open_existing(&path).unwrap();
+        let source = path.clone();
+        let mut verifications = 0;
+        backing.test_hook.set(move || {
+            verifications += 1;
+            if verifications == 2 {
+                // The read snapshot has committed. A different SQLite
+                // connection can change the same inode without the Store guard.
+                let writer = Connection::open_with_flags(
+                    &source,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?;
+                writer.execute("DELETE FROM tenant_binding WHERE singleton=1", [])?;
+            }
+            Ok(())
+        });
+        let error = Store::open_prepared_for_tenant(
+            backing,
+            guard,
+            LOCAL_TENANT,
+            Redactor::new(vec![]),
+            100,
+            true,
+        )
+        .err()
+        .expect("the write transaction must refuse the changed binding");
+        assert_eq!(
+            error.to_string(),
+            "existing audit tenant binding is missing"
+        );
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+
+        let db = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        let mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let preserved: (i64, i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema),
+                        (SELECT count(*) FROM tenant_binding),
+                        (SELECT count(*) FROM events)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let retained_schema_version: i64 = db
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        assert_eq!(version, 2);
+        assert_eq!(retained_schema_version, schema_version);
+        assert_eq!(preserved, (catalog, 0, 1));
     }
 
     #[test]
