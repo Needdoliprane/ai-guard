@@ -172,6 +172,15 @@ moteur déclaré inconnu. La perte planifiée du broker reste
 hors de ce résultat. Reçu `3d8c5ceb…f198`, manifeste
 `7a73abbc…e93ec`, fixture retenue pour diagnostic. G09 reste FAIL.
 
+La relecture immuable des audits 16 et 17 établit le motif
+`slot_phase_mismatch` et la quarantaine du même Arm. Son délai est
+de 5 s. Le snapshot est pris 930,148 ms après son échéance. Le claim
+local en attente garde son absence d’ACK, le quota reste retenu et
+les deux champs START de la tentative centrale sont absents.
+Diagnostic scellé sous `af37a1ad…f83b`. La chaîne locale vérifiée
+atteint la révision 39. La durée entre les deux constats ne mesure
+pas à elle seule le coût d’une opération du journal.
+
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
@@ -428,6 +437,20 @@ réponse terminale après drainage. Le client revérifie le rôle privé
 avant chaque transmission du credential. Les relectures ciblées
 donnent GO statique. Les tests d’exécution de ce gel, la recette avec
 deux processus et la reprise à froid restent ouverts. G11 reste BLOCKED.
+
+La branche d’intégration `ea7ed2af` (arbre `e2f7ae60`) passe le
+contrôle ciblé du test `source16_operator_process` en 48,551 s.
+Le même gel fournit le binaire CLI ordinaire et le libtest exact.
+Le canari passe 1/1 en 21,77 s sur macOS ARM64, avec le gateway
+local et deux Stores de recette. Le CLI refuse une confirmation
+divergente, avec un registre et une destination vides et un gateway
+encore actif. La confirmation correcte du même UUID fait passer A
+et B de 15 à 16 avec leurs couples E2 distincts. À la sortie du
+gateway, le reçu CLI correspond au reçu durable et son empreinte
+se recalcule depuis l’union migrée et les deux copies autonomes 15.
+Reçu `8e455384…1684`, archive 6/6 `4a03ad0e…d552`. Auth5, la
+reprise après démarrage à froid et la qualification Kubernetes et
+PKI restent ouvertes. G11 reste BLOCKED.
 
 ### Catalogue Source16, registre et précontrôle sous writer
 
