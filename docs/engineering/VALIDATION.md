@@ -570,8 +570,13 @@ types en 112,914 s. Le registre privé recalcule le plan E2 sous la
 même époque de l’Owner avant l’acceptation. Le garde et le reçu de
 sauvegarde exigent l’empreinte de cet intent accepté. Les anciens
 enregistrements gardent un chemin de consultation. La revue statique
-est terminée. Les recettes comportementales portent sur un libtest
-distinct en cours. Reçu `68c813da…83b5`, archive `54f2af49…4958`.
+est terminée. Reçu `68c813da…83b5`, archive `54f2af49…4958`.
+
+La construction du libtest de ce gel atteint le plancher disque et
+reçoit SIGTERM en 155,251 s. Aucun artefact neuf n’est attesté et les
+cinq sélecteurs V2 sont `NOT_RUN`. Minimum observé 8 146 896 Kio
+pour un plancher de 8 400 000 Kio. Reçu `d3d5ba5d…e3a`,
+archive `0ab6eb19…7e8b`.
 
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
