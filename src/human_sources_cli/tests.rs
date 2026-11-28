@@ -1,5 +1,5 @@
 use super::*;
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 
 #[derive(Parser)]
 struct Cli {
@@ -39,76 +39,41 @@ fn activation_is_closed_and_does_not_accept_unpublished_mode() {
 }
 
 #[test]
-fn check_preserves_directory_without_recovery_and_never_opens_sqlite() {
+fn activation_loader_preserves_an_empty_directory_on_refusal() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().canonicalize().unwrap();
-    assert_eq!(check(&path), CheckStatus::Conflict);
+    assert!(load_human_sources_activation(&path.join("activation.json")).is_err());
     assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
 }
 
 #[test]
-fn cli_refuses_missing_stop_attestation_before_preparation() {
-    let args = HumanSourcesArgs {
-        command: HumanSourcesCommand::ResumePrepare(StoppedPreparationArgs {
-            preparation_dir: PathBuf::from("/private/never-created"),
-            confirm_control_stopped: false,
-        }),
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    assert!(runtime.block_on(run(args)).is_err());
-}
-
-#[test]
-fn identity_marker_cli_requires_one_complete_source_route() {
-    let activation = ["--human-sources-activation", "/private/activation.json"];
-    let explicit = [
-        "--human-sources-manifest",
-        "/private/closure.json",
-        "--human-credentials-envelope",
-        "/private/envelope.json",
-        "--tenants-file",
-        "/private/tenants.json",
-        "--human-control-config-revision",
-        "7",
+fn v1_omits_legacy_human_source_adoption_subcommands() {
+    let removed = [
+        "prepare",
+        "resume-prepare",
+        "apply",
+        "resume",
+        "check",
+        "upgrade-egress",
+        "human-rights",
     ];
-    for command in ["install", "resume"] {
-        let parse = |options: &[&str]| {
-            Cli::try_parse_from(
-                [
-                    "agentsandbox",
-                    "human-rights",
-                    command,
-                    "--tenant-id",
-                    "tenant-a",
-                    "--maintenance-dir",
-                    "/private/maintenance",
-                    "--confirm-control-stopped",
-                ]
-                .into_iter()
-                .chain(options.iter().copied()),
-            )
+    let help = Cli::command().render_long_help().to_string();
+    let lists = |name: &str| {
+        help.lines()
+            .any(|line| line.split_whitespace().next() == Some(name))
+    };
+    for command in removed {
+        let Err(error) = Cli::try_parse_from(["agentsandbox", command]) else {
+            panic!("obsolete adoption subcommand accepted: {command}");
         };
-        assert!(parse(&activation).is_ok());
-        assert!(parse(&explicit).is_ok());
-        assert!(parse(&[]).is_err());
-        assert!(parse(&explicit[..6]).is_err());
-        assert!(parse(&[activation.as_slice(), explicit.as_slice()].concat()).is_err());
-        assert!(
-            parse(
-                &[
-                    explicit.as_slice(),
-                    &["--oidc-config", "/private/oidc.json"]
-                ]
-                .concat()
-            )
-            .is_err()
-        );
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        assert!(!lists(command), "obsolete subcommand in help: {command}");
     }
+    #[cfg(unix)]
+    assert!(lists("initialize-native"));
+    assert!(lists("broker-identity"));
 }
 
 #[test]
@@ -275,38 +240,9 @@ fn identity_marker_inputs_validate_explicit_store15_without_opening_sqlite() {
     drop(loaded);
 
     fs::write(&envelope, envelope_for(1)).unwrap();
-    let maintenance_path = root.join("unused-maintenance");
-    let command = Cli::try_parse_from([
-        "agentsandbox",
-        "human-rights",
-        "install",
-        "--human-sources-manifest",
-        args.human_sources_manifest
-            .as_deref()
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "--human-credentials-envelope",
-        envelope.to_str().unwrap(),
-        "--tenants-file",
-        args.tenants_file.as_deref().unwrap().to_str().unwrap(),
-        "--human-control-config-revision",
-        "7",
-        "--tenant-id",
-        "tenant-a",
-        "--maintenance-dir",
-        maintenance_path.to_str().unwrap(),
-        "--confirm-control-stopped",
-    ])
-    .unwrap();
-    let HumanSourcesCommand::HumanRights(maintenance) = command.sources.command else {
-        panic!("expected the human-rights command");
-    };
-    let refusal = human_rights::run(maintenance).unwrap_err().to_string();
-    assert_eq!(
-        refusal,
-        "human_rights_step_refused; step=install; state=human_rights_closure_refused; action=preserve_maintenance_directory_and_sources"
-    );
+
+    assert!(load_explicit_identity_marker_inputs(&args).is_err());
+
     fs::write(&envelope, envelope_for(2)).unwrap();
     fs::write(
         &runner_file,
@@ -428,7 +364,7 @@ fn interrupted_preparation_keeps_ids_and_changed_input_refuses_before_first_enve
         std::fs::read(directory.join("technical-credentials.json")).unwrap(),
         envelope
     );
-    assert_eq!(check(&directory), CheckStatus::PreparedFilesValid);
+    assert!(preparation::load_preparation(&directory, false).is_ok());
 }
 
 #[tokio::test]
@@ -459,11 +395,101 @@ async fn activation_publication_interruptions_replay_coordinator_then_final_ack_
         before,
         "lost final ACK must not create another incarnation"
     );
-    assert_eq!(check(&directory), CheckStatus::ActivationFilesValid);
+    let loaded = load_human_sources_activation(&directory.join("activation.json")).unwrap();
+    assert_eq!(loaded.tenants.len(), 1);
+    assert_eq!(loaded.request.sources.len(), 1);
+}
+
+#[tokio::test]
+async fn activation_loader_refuses_replaced_sqlite_without_writes() {
+    use rusqlite::{Connection, OpenFlags, backup::Backup};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+
+    let (_temporary, args, data) = real_legacy_fixture();
+    let directory = args.output_dir.clone();
+    preparation::prepare(args).unwrap();
+    activation::apply(&directory, false).await.unwrap();
+    let activation_path = directory.join("activation.json");
+    let loaded = load_human_sources_activation(&activation_path).unwrap();
+    assert_eq!(loaded.request.sources.len(), 1);
+    let manifest = loaded.request.manifest.path().to_owned();
+    drop(loaded);
+
+    let copy = data.with_file_name("restored.sqlite");
+    {
+        let source = Connection::open_with_flags(
+            &data,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        assert_eq!(
+            source
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            14
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&copy)
+            .unwrap();
+        let mut restored = Connection::open_with_flags(
+            &copy,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        let backup = Backup::new(&source, &mut restored).unwrap();
+        assert_eq!(backup.step(-1).unwrap(), rusqlite::backup::StepResult::Done);
+    }
+
+    let original = data.with_file_name("retained-original.sqlite");
+    fs::rename(&data, &original).unwrap();
+    fs::rename(copy, &data).unwrap();
+    let identity = |path: &Path| {
+        let metadata = fs::metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    };
+    assert_ne!(identity(&original), identity(&data));
+    let files = [
+        data,
+        original,
+        manifest,
+        activation_path.clone(),
+        directory.join("activation-complete.json"),
+        directory.join("technical-credentials.json"),
+    ];
+    let snapshot = || {
+        files
+            .each_ref()
+            .map(|path| (identity(path), fs::read(path).unwrap()))
+    };
+    let entries = || {
+        walkdir::WalkDir::new(directory.parent().unwrap())
+            .into_iter()
+            .map(|entry| entry.unwrap().into_path())
+            .collect::<BTreeSet<_>>()
+    };
+    let before = snapshot();
+    let entries_before = entries();
+
+    let Err(error) = load_human_sources_activation(&activation_path) else {
+        panic!("activation accepted a SQLite file with a different inode");
+    };
+    assert!(
+        error
+            .to_string()
+            .starts_with("human_sources_activation_refused;")
+    );
+    assert_eq!(snapshot(), before);
+    assert_eq!(entries(), entries_before);
 }
 
 #[test]
-fn check_preserves_main_sidecars_and_all_preparation_documents() {
+fn preparation_validation_preserves_sqlite_and_all_documents() {
     use std::os::unix::fs::MetadataExt;
     let (_temporary, args, data) = real_legacy_fixture();
     let directory = args.output_dir.clone();
@@ -497,11 +523,11 @@ fn check_preserves_main_sidecars_and_all_preparation_documents() {
             .collect::<Vec<_>>()
     };
     let before = snapshot();
-    assert_eq!(check(&directory), CheckStatus::PreparedFilesValid);
+    assert!(preparation::load_preparation(&directory, false).is_ok());
     assert_eq!(
         snapshot(),
         before,
-        "check must preserve source/sidecar bytes and must not change/publish files"
+        "preparation validation must preserve source, sidecar and publication bytes"
     );
 }
 
@@ -585,6 +611,26 @@ async fn final_ack_input_resync_failure_preserves_published_ids_and_commits_then
         let root = directory.parent().unwrap().to_owned();
         preparation::prepare(args).unwrap();
         activation::apply(&directory, false).await.unwrap();
+        let activation = load_human_sources_activation(&directory.join("activation.json")).unwrap();
+        assert_eq!(activation.request.sources.len(), 1 + usize::from(oidc));
+        let authentication = activation.request.sources.values().filter(|source| {
+            matches!(
+                source,
+                agentsandbox::human_authority::startup::HumanOwnedSourceOptions::AuthenticationLedger { .. }
+            )
+        });
+        assert_eq!(authentication.count(), usize::from(oidc));
+        let manifest =
+            HumanAuthorityClosureV1::from_bytes(activation.request.manifest.bytes()).unwrap();
+        let authentication = manifest
+            .sources
+            .iter()
+            .find(|source| source.kind == HumanSourceKindV1::AuthenticationLedger);
+        assert_eq!(
+            authentication.map(|source| source.required_format),
+            oidc.then_some(5)
+        );
+        drop(activation);
         let snapshot = || {
             let mut files = walkdir::WalkDir::new(&directory)
                 .into_iter()
@@ -636,7 +682,7 @@ async fn final_ack_input_resync_failure_preserves_published_ids_and_commits_then
             before,
             "all published IDs, journal/backups and committed sources remain unchanged"
         );
-        assert_eq!(check(&directory), CheckStatus::Conflict);
+        assert!(load_human_sources_activation(&directory.join("activation.json")).is_err());
         // Explicit synthetic-fixture reconciliation preserves both original
         // and divergent artifacts; no product file is removed or overwritten.
         fs::rename(&token, &replacement_saved).unwrap();

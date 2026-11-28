@@ -15,6 +15,7 @@ pub(super) struct ResolvedInputs {
 }
 
 impl ResolvedInputs {
+    #[cfg(test)]
     pub fn load(
         registry: &Path,
         oidc: Option<&Path>,
@@ -211,6 +212,7 @@ impl ResolvedInputs {
             }
         }
     }
+    #[cfg(test)]
     pub fn legacy_inputs(
         &self,
         installation_id: Uuid,

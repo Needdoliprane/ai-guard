@@ -14,6 +14,7 @@ pub(super) struct LoadedPreparation {
     pub seal_file: PrivateFile,
 }
 
+#[cfg(test)]
 pub(super) fn prepare(args: PrepareArgs) -> Result<usize> {
     ensure!(
         args.confirm_control_stopped && !args.installation_id.is_nil(),
@@ -101,12 +102,14 @@ pub(super) fn prepare(args: PrepareArgs) -> Result<usize> {
     complete(directory, recovery, file, inputs)
 }
 
+#[cfg(test)]
 pub(super) fn resume_prepare(path: &Path) -> Result<usize> {
     let (directory, recovery, recovery_file, inputs) = load_recovery(path)?;
     operator::resync_private_file(&recovery_file)?;
     complete(directory, recovery, recovery_file, inputs)
 }
 
+#[cfg(test)]
 fn complete(
     directory: PrivatePreparationDirectory,
     recovery: HumanSourcesPreparationRecoveryV1,
