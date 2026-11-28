@@ -24,6 +24,20 @@ pub(super) const MAX_PAGE_BYTES: usize = 262_144;
 const MAX_MEMORY_LITERALS: usize = 128;
 const MAX_MEMORY_LITERAL_BYTES: usize = 1_048_576;
 
+enum ReadTimeout {
+    Standard,
+    ResourcePage,
+}
+
+impl ReadTimeout {
+    fn duration(self, origin: &Url) -> Duration {
+        match self {
+            Self::ResourcePage if is_loopback_origin(origin) => Duration::from_secs(10),
+            _ => Duration::from_secs(5),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LiteralBudget {
     entries: usize,
@@ -90,6 +104,10 @@ pub(super) fn credential_text(bytes: &[u8]) -> Result<&str> {
 
 impl Client {
     pub fn new(args: &ConnectionArgs) -> Result<Self> {
+        Self::new_with_read_timeout(args, ReadTimeout::Standard)
+    }
+
+    fn new_with_read_timeout(args: &ConnectionArgs, read_timeout: ReadTimeout) -> Result<Self> {
         let origin = validate_origin(&args.gateway)?;
         let gateway_trust = super::trust::load(&origin, args.gateway_ca_file.as_deref())?;
         let credential = PrivateFile::open(&absolute_path(&args.credential_file)?, 128)?;
@@ -102,7 +120,7 @@ impl Client {
             &gateway_trust,
             hex::encode(Sha256::digest(token.as_bytes())),
         );
-        let http = build_http(&origin, &gateway_trust)?;
+        let http = build_http_with_read_timeout(&origin, &gateway_trust, read_timeout)?;
         Ok(Self {
             http,
             gateway_trust,
@@ -454,6 +472,14 @@ pub(super) async fn confirm_legacy_session(args: LegacySessionRequestArgs) -> Re
 }
 
 pub(super) fn build_http(origin: &Url, trust: &ClientTrust) -> Result<reqwest::Client> {
+    build_http_with_read_timeout(origin, trust, ReadTimeout::Standard)
+}
+
+fn build_http_with_read_timeout(
+    origin: &Url,
+    trust: &ClientTrust,
+    read_timeout: ReadTimeout,
+) -> Result<reqwest::Client> {
     trust
         .apply_to_client(reqwest::Client::builder())
         .map_err(|_| anyhow::anyhow!("gateway CA configuration is invalid or unavailable"))?
@@ -463,11 +489,19 @@ pub(super) fn build_http(origin: &Url, trust: &ClientTrust) -> Result<reqwest::C
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(3))
-        .read_timeout(Duration::from_secs(5))
+        .read_timeout(read_timeout.duration(origin))
         .timeout(Duration::from_secs(12))
         .pool_max_idle_per_host(0)
         .build()
         .map_err(|_| anyhow::anyhow!("human HTTP client could not be initialized"))
+}
+
+fn is_loopback_origin(origin: &Url) -> bool {
+    origin.host_str().is_some_and(|host| {
+        host.trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    })
 }
 
 pub(super) fn validate_origin(value: &str) -> Result<Url> {
@@ -476,11 +510,6 @@ pub(super) fn validate_origin(value: &str) -> Result<Url> {
         "gateway origin exceeds its length bound"
     );
     let url = Url::parse(value).map_err(|_| anyhow::anyhow!("invalid gateway origin"))?;
-    let local = url.host_str().is_some_and(|host| {
-        host.trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-    });
     ensure!(
         url.host_str().is_some()
             && url.username().is_empty()
@@ -488,7 +517,7 @@ pub(super) fn validate_origin(value: &str) -> Result<Url> {
             && url.query().is_none()
             && url.fragment().is_none()
             && url.path() == "/"
-            && (url.scheme() == "https" || (url.scheme() == "http" && local)),
+            && (url.scheme() == "https" || (url.scheme() == "http" && is_loopback_origin(&url))),
         "gateway must be a verified HTTPS origin or HTTP loopback origin, without userinfo, path, query or fragment"
     );
     Ok(url)
@@ -714,7 +743,7 @@ pub(super) async fn resources(args: ResourcesArgs) -> Result<()> {
         return super::offline::print_json(&client.sanitized(&serde_json::json!({"version":1,"status":"context_selection_required","identity":identity,"next_action":"select an offered context ID with --context"}))?);
     };
     ensure!((1..=100).contains(&args.limit), "page limit must be 1..100");
-    let client = Client::new(&args.connection)?;
+    let client = Client::new_with_read_timeout(&args.connection, ReadTimeout::ResourcePage)?;
     let mut query = vec![("limit".into(), args.limit.to_string())];
     if let Some(cursor) = args.cursor {
         validate_opaque(&cursor)?;
@@ -743,4 +772,31 @@ pub(super) async fn events(args: EventsArgs) -> Result<()> {
         .await?;
     validate_event_page(&page, &args.access.context, args.selection.view)?;
     super::offline::print_json(&client.sanitized(&page)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_resource_pages_on_loopback_ips_get_the_longer_read_timeout() -> Result<()> {
+        for (gateway, resource_seconds) in [
+            ("http://127.0.0.1:18080", 10),
+            ("https://[::1]", 10),
+            ("https://localhost", 5),
+            ("https://192.0.2.1", 5),
+            ("https://gateway.example", 5),
+        ] {
+            let origin = validate_origin(gateway)?;
+            assert_eq!(
+                ReadTimeout::Standard.duration(&origin),
+                Duration::from_secs(5)
+            );
+            assert_eq!(
+                ReadTimeout::ResourcePage.duration(&origin),
+                Duration::from_secs(resource_seconds)
+            );
+        }
+        Ok(())
+    }
 }

@@ -4,7 +4,7 @@ mod support;
 
 use agentsandbox::{
     api::{GatewayState, TenantGateway, gateway_router},
-    audit::Store,
+    audit::{EventQuery, Store},
     identity::*,
     model::Event,
     policy::Policy,
@@ -24,6 +24,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -639,6 +640,58 @@ fn selection<'a>(context: &'a str, resource: &'a str, view: &'a str) -> Vec<&'a 
         "--view",
         view,
     ]
+}
+
+#[tokio::test]
+async fn loopback_resource_page_waits_for_delayed_headers_without_repeating_the_read() {
+    let fixture = HumanFixture::new(0);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&requests);
+    let router = fixture.router().layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let observed = Arc::clone(&observed);
+            async move {
+                if request.uri().path() != "/api/v1/human/resources" {
+                    return next.run(request).await;
+                }
+                observed.fetch_add(1, Ordering::SeqCst);
+                let release_at = tokio::time::Instant::now() + Duration::from_secs(6);
+                let response = next.run(request).await;
+                tokio::time::sleep_until(release_at).await;
+                response
+            }
+        },
+    ));
+    let (origin, server) = serve(router).await;
+    let selected = context(&origin, &fixture.credential_a1).await;
+    let before = fixture.store_a.head().unwrap();
+    let output = read(
+        &origin,
+        &fixture.credential_a1,
+        "resources",
+        &["--context", &selected],
+    )
+    .await;
+    let page = json_output(&output);
+    assert_eq!(page["context_id"], selected);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let events = fixture
+        .store_a
+        .events(&EventQuery {
+            after: Some(before),
+            kind: Some("control.identity.access".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let [committed] = events.as_slice() else {
+        panic!("expected one committed access event")
+    };
+    let receipt = &page["read_receipt"];
+    assert_eq!(committed.event.data["action"], "resources");
+    assert_eq!(receipt["audit_event_id"], committed.event.id);
+    assert_eq!(receipt["request_id"], committed.event.data["request_id"]);
+    assert_eq!(receipt["received_at"], committed.received_at);
+    server.abort();
 }
 
 #[tokio::test]
