@@ -17,6 +17,8 @@ pub(crate) use types::{
 };
 mod schema;
 pub(super) use schema::{AUTO_INDEX_COUNTS, SCHEMA};
+mod genesis;
+pub(super) use genesis::initialize_fresh;
 mod inspection;
 mod replay;
 pub(super) use inspection::require_inspection_format;

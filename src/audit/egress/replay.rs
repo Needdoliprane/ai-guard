@@ -36,14 +36,12 @@ pub(in crate::audit) fn marker(event: &Event) -> anyhow::Result<()> {
         GENESIS_KIND => {
             let g: Genesis = serde_json::from_value(event.data.clone())?;
             ensure(
-                g.version == 1
-                    && g.from_format == 14
-                    && g.format == 15
-                    && !g.migration_id.is_nil()
+                g.format == 15
                     && !g.source_id.is_nil()
                     && !g.namespace.is_nil()
                     && g.previous_seq > 0
-                    && event.id == g.migration_id.to_string()
+                    && event.id == g.event_id()?.to_string()
+                    && event.data == serde_json::to_value(&g)?
                     && event.session_id.is_none(),
             )?;
             g.limits.validate()?;
@@ -337,9 +335,13 @@ pub(super) fn replay(db: &Connection) -> anyhow::Result<Projection> {
         if stored.event.kind == GENESIS_KIND {
             ensure(projection.genesis.is_none())?;
             let g: Genesis = serde_json::from_value(stored.event.data.clone())?;
+            if g.first_receipt.is_some() {
+                fresh_tenant::verify_native_event_bytes(db, &stored)?;
+            }
             require_genesis_anchor_order(&g, stored.seq)?;
             ensure(
-                g.tenant_id == tenant
+                g.first_receipt == authority.anchor.first_receipt
+                    && g.tenant_id == tenant
                     && g.source_id == authority.anchor.source_id
                     && g.namespace == authority.anchor.durable_namespace_id
                     && g.source_anchor == authority.anchor_receipt

@@ -65,6 +65,8 @@ struct Genesis {
     namespace_uuid: String,
     previous_seq: i64,
     previous_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fresh_tenant: Option<super::fresh_tenant::TenantCreationV1>,
 }
 type TableRows = BTreeMap<String, Vec<rusqlite::types::Value>>;
 const TABLE_QUERIES: [(&str, &str); 6] = [
@@ -194,6 +196,15 @@ pub(super) fn initialize(
     max_events: u64,
     redactor: &Redactor,
 ) -> anyhow::Result<()> {
+    initialize_genesis(tx, max_events, redactor, None)
+}
+
+pub(super) fn initialize_genesis(
+    tx: &Transaction<'_>,
+    max_events: u64,
+    redactor: &Redactor,
+    fresh_tenant: Option<super::fresh_tenant::TenantCreationV1>,
+) -> anyhow::Result<()> {
     create_tables(tx)?;
     let (last, prev): (i64, String) = tx
         .query_row(
@@ -209,10 +220,11 @@ pub(super) fn initialize(
     );
     let mut event = Event::new("control.schema.genesis");
     let genesis = Genesis {
-        version: 2,
+        version: if fresh_tenant.is_some() { 3 } else { 2 },
         namespace_uuid: uuid::Uuid::new_v4().to_string(),
         previous_seq: last,
         previous_hash: prev.clone(),
+        fresh_tenant,
     };
     event.data = serde_json::to_value(&genesis)?;
     invalid(redactor.value(&serde_json::to_value(&event)?) == serde_json::to_value(&event)?)?;
@@ -270,8 +282,13 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
         row_event,
     )?;
     let genesis: Genesis = serde_json::from_value(genesis_event.event.data.clone())?;
+    match (genesis.version, &genesis.fresh_tenant) {
+        (2, None) => {}
+        (3, Some(creation)) => creation.validate_prefix(db, &genesis_event)?,
+        _ => anyhow::bail!("invalid control genesis origin"),
+    }
     anyhow::ensure!(
-        genesis.version == 2
+        serde_json::to_value(&genesis)? == genesis_event.event.data
             && genesis.namespace_uuid == namespace
             && genesis.previous_seq == genesis_seq - 1
             && genesis.previous_hash == genesis_event.prev_hash

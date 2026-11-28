@@ -262,7 +262,10 @@ fn real_maintenance_migration_creates_closed_format14_and_preserves_history() {
     let snapshot = review_authority::replay(&db).unwrap();
     assert_eq!(snapshot.anchor_receipt, receipt);
     assert_eq!(snapshot.anchor.source_id, fixture.source.source_id);
-    assert_eq!(snapshot.anchor.migration_id, fixture.plan.migration_id);
+    assert_eq!(
+        snapshot.anchor.migration_id,
+        Some(fixture.plan.migration_id)
+    );
     assert_eq!(
         snapshot.anchor.durable_namespace_id,
         fixture.source.durable_namespace_id
