@@ -20,7 +20,7 @@ use crate::{
             AcceptedJobV1, CancelStopProjectionV1, ControlSecrets, FsExclusions, Journal,
             JournalLimitsV1, JournalScopeV1, JournalStatusV1, RejectionCodeV1, RejectionPhaseV1,
             RejectionReceiptV1, ReservationMode, ReserveResult, StopJobSnapshotV1, canonical,
-            recovery::{StopRecoveryReaderV1, StopRecoveryReportV1},
+            recovery::{Full3StartWorkerStateV1, StopRecoveryReaderV1, StopRecoveryReportV1},
         },
         lifecycle::{LocalCommandReceiptV1, LocalCommandRequestV1},
         local_ipc::{PrivateListener, read_frame, write_frame},
@@ -1545,6 +1545,104 @@ impl Service {
         }))
     }
 
+    async fn recovery_start_status_for_profile(
+        &self,
+        profile: &ControlProfileV1,
+        scope: &JournalScopeV1,
+        operation: Uuid,
+    ) -> Result<Response, BrokerErrorCodeV1> {
+        if operation.is_nil() {
+            return Err(BrokerErrorCodeV1::InvalidInput);
+        }
+        let capacity = Arc::new(
+            Arc::clone(&self.preparation)
+                .try_acquire_owned()
+                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?,
+        );
+        let jobs = self.profile_jobs(&profile.id)?;
+        let capabilities = jobs
+            .writer
+            .get()
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        if !capabilities.is_stop_only() {
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+        let writer = capabilities.stops();
+        let expected_scope = canonical(scope).map_err(jobs::journal_error)?;
+        if canonical(writer.scope()).map_err(jobs::journal_error)? != expected_scope {
+            return Err(BrokerErrorCodeV1::Conflict);
+        }
+        let snapshot = writer
+            .recovery_status(operation)
+            .await
+            .map_err(jobs::journal_error)?
+            .ok_or(BrokerErrorCodeV1::InvalidInput)?;
+        if snapshot.operation_id() != operation
+            || canonical(snapshot.scope()).map_err(jobs::journal_error)? != expected_scope
+        {
+            return Err(BrokerErrorCodeV1::Conflict);
+        }
+        let head = snapshot.head().clone();
+        // The prefix scan may outlive a caller timeout. Its permit remains
+        // owned by the scan and it does not take a STOP filesystem slot.
+        let scan_capacity = Arc::clone(&capacity);
+        let claim = tokio::task::spawn_blocking(move || {
+            use crate::broker::journal::JournalError;
+
+            let _capacity = scan_capacity;
+            snapshot.revalidate().map_err(jobs::journal_error)?;
+            match snapshot.full3_start_reconciliation() {
+                Ok(claim) => Ok(claim),
+                Err(JournalError::Interrupted | JournalError::UnsupportedVersion) => Ok(None),
+                Err(error) => Err(jobs::journal_error(error)),
+            }
+        })
+        .await
+        .map_err(|_| BrokerErrorCodeV1::Unavailable)??;
+        let current = writer
+            .recovery_status(operation)
+            .await
+            .map_err(jobs::journal_error)?
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+        if current.operation_id() != operation
+            || canonical(current.scope()).map_err(jobs::journal_error)? != expected_scope
+            || current.head() != &head
+        {
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+        let incomplete = tokio::task::spawn_blocking(move || {
+            let _capacity = capacity;
+            current.revalidate().map_err(jobs::journal_error)?;
+            Ok::<_, BrokerErrorCodeV1>(current.incomplete())
+        })
+        .await
+        .map_err(|_| BrokerErrorCodeV1::Unavailable)??;
+        let proof = match claim {
+            Some(claim) if !incomplete => RecoveryStartProofV1::ConfirmedJournal {
+                arm_id: claim.arm_id,
+                claim_operation_id: claim.claim_operation_id,
+                stop_command_id: claim.stop_command_id,
+                worker_state: match claim.worker_state {
+                    Full3StartWorkerStateV1::StartIssued => RecoveryStartWorkerStateV1::StartIssued,
+                    Full3StartWorkerStateV1::Running => RecoveryStartWorkerStateV1::Running,
+                },
+                quota_held: true,
+            },
+            _ => RecoveryStartProofV1::Unknown,
+        };
+        Ok(Response::reply(BrokerReplyV1::RecoveryStartStatus {
+            status: RecoveryStartStatusV1 {
+                version: 1,
+                operation_id: operation,
+                tenant_id: scope.tenant_id().to_owned(),
+                head_revision: head.revision(),
+                head_hash: head.hash().to_owned(),
+                native_start: RecoveryNativeStartV1::Unknown,
+                proof,
+            },
+        }))
+    }
+
     async fn revalidate_relay_recovery_snapshot(
         &self,
         snapshot: StopJobSnapshotV1,
@@ -1859,6 +1957,7 @@ impl Service {
                 | BrokerCommandV1::RecoveryStatus { .. }
                 | BrokerCommandV1::RecoveryStatusV2 { .. }
                 | BrokerCommandV1::RecoveryRelayStatus { .. }
+                | BrokerCommandV1::RecoveryStartStatus { .. }
                 | BrokerCommandV1::RecoveryInventory { .. }
         );
         let stop_only = matches!(envelope.request, BrokerCommandV1::Cancel { .. });
@@ -1898,6 +1997,14 @@ impl Service {
             return self
                 .recovery_relay_status_for_profile(&profile, &verified.scope, *operation_id)
                 .await;
+        }
+        if let BrokerCommandV1::RecoveryStartStatus { operation_id } = &envelope.request {
+            return tokio::time::timeout(
+                WRITER_TIMEOUT,
+                self.recovery_start_status_for_profile(&profile, &verified.scope, *operation_id),
+            )
+            .await
+            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
         }
         if let BrokerCommandV1::RecoveryInventory { after, limit } = &envelope.request {
             return self
@@ -2061,6 +2168,7 @@ impl Service {
             | BrokerCommandV1::RecoveryStatus { .. }
             | BrokerCommandV1::RecoveryStatusV2 { .. }
             | BrokerCommandV1::RecoveryRelayStatus { .. }
+            | BrokerCommandV1::RecoveryStartStatus { .. }
             | BrokerCommandV1::RecoveryInventory { .. } => Err(BrokerErrorCodeV1::InvalidInput),
             BrokerCommandV1::Resume {
                 operation_id,
