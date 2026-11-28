@@ -1,8 +1,27 @@
 # Configurer et utiliser le SSO ai-guard
 
-Avec le [profil explicite de sources humaines possédées](../identity/OWNED_SOURCES.fr.md), configuration OIDC choisie et AuthLedger5 sont retenus, tandis que bearers/handlers OIDC modernes restent fermés. Pour adopter une installation existante, le [parcours de sources hors ligne](../human-sources-maintenance/README.fr.md) exige Store13/Auth4, configurationV2, son plan fini exact de capacité des tenants et son bundle public d'AC explicite avant13→14/4→5. Il publie l'activation privée utilisée par `gateway --human-sources-activation` ; il ne crée ni personne ni credential et n'active aucun handler SSO. Le profil n'annonce jamais désactivé un OIDC sélectionné. La procédure SSO legacy ci-dessous ne qualifie ni n'active cette voie moderne.
-
 [English](README.md) · [Index d’installation](../README.fr.md) · [Fournisseur Keycloak](../keycloak/README.fr.md) · [Accès local nominatif](../identity/README.fr.md)
+
+## Commencer par une installation V1 neuve
+
+La recette sur le candidat daté vérifie un gateway SQLite natif en loopback
+et une identité locale nominative. Pour commencer,
+créer une source privée neuve avec `human-sources initialize-native`.
+Le CLI `up --initialize-new` prépare séparément un projet Compose neuf
+et un volume vide. Les profils Compose Docker et Podman restent à
+qualifier. L’activation de Keycloak ou d’un autre fournisseur OIDC
+appartient à une recette distincte de la V1 native.
+[Accès local SQLite](../identity/README.fr.md#native-sqlite-v1) · [Compose](../local/README.fr.md#créer-la-configuration-de-la-pile) · [Recette datée](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
+
+## Référence SSO et procédures historiques
+
+Les exemples Keycloak/SSO ci-dessous correspondent aux binaires, images
+et formats de leurs preuves datées. La V1 native ne suit pas ces
+procédures d’adoption ou de migration. Conserver les configurations,
+les audits et les sauvegardes existants.
+[Sauvegarde et restauration V1](../human-sources-maintenance/README.fr.md#v1-backup-restore)
+
+**Périmètre de l’ancien profil.** Avec le [ancien profil de sources humaines possédées](../../engineering/evidence/2026-11-13/human-sources-operator/README.fr.md), configuration OIDC choisie et AuthLedger5 sont retenus, tandis que bearers/handlers OIDC modernes restent fermés. Pour adopter une installation existante, le [parcours de sources hors ligne](../human-sources-maintenance/README.fr.md) exige Store13/Auth4, configurationV2, son plan fini exact de capacité des tenants et son bundle public d'AC explicite avant13→14/4→5. Il publie l'activation privée utilisée par `gateway --human-sources-activation` ; il ne crée ni personne ni credential et n'active aucun handler SSO. Le profil n'annonce jamais désactivé un OIDC sélectionné. La procédure SSO legacy ci-dessous ne qualifie ni n'active cette voie moderne.
 
 Ce guide décrit la configuration OIDC Rust, la connexion Web et le CLI humain au premier plan. Utilisez-le avec le binaire ai-guard correspondant et le frontend compilé. Il ne configure pas l’authentification Codex ou Claude : choisissez séparément leur abonnement, clé API ou endpoint d’inférence approuvé dans le [guide fournisseurs](../providers/README.fr.md).
 
@@ -10,13 +29,15 @@ Déployez des versions correspondantes du gateway, du dashboard compilé et du C
 
 Les exemples activent aussi l’accusé de déconnexion fournisseur via `web_post_logout_redirect_uri` et `cli_post_logout_redirect_uri`. Installez des versions mises à jour correspondantes du gateway et du CLI natif avant d’activer ces champs : les anciens binaires refusent les champs de configuration/profil inconnus. Les configurations existantes qui omettent ces deux options conservent le comportement de déconnexion antérieur. Suivez la [procédure de mise à jour de configuration](#mettre-à-jour-la-configuration-logout-sans-remplacer-les-données) pour une installation existante.
 
-Choisissez la **DEMO locale neuve** ci-dessous pour préparer les nouvelles données du contrôle et les trois comptes applicatifs importés, ou la [procédure manuelle](#préparer-une-installation-existante-ou-dentreprise) avec un fournisseur existant. Utilisez une image de contrôle actuelle et son frontend compilé correspondants ; le [suivi d’ingénierie](../../engineering/VALIDATION.md#2-novembre--sso-web-réel-sur-la-page-de-fin-corrigée) distingue les parcours Web connexion/lecture/logout observés des trois comptes des qualifications CLI natif, refus de permissions et cycle de session restantes. Un mapping de nom propre au navigateur ne prouve pas la résolution DNS hôte nécessaire au CLI natif. Préparation et résultats historiques gardent leur périmètre daté ; le [contrat d’identité](../../sso.md) décrit la cible produit complète.
+Pour reproduire la recette historique, choisissez la **DEMO locale neuve** ci-dessous pour préparer les nouvelles données du contrôle et les trois comptes applicatifs importés, ou la [procédure manuelle](#préparer-une-installation-existante-ou-dentreprise) avec un fournisseur existant. Utilisez l’image de contrôle et le frontend compilé de la recette historique ; le [suivi d’ingénierie](../../engineering/VALIDATION.md#2-novembre--sso-web-réel-sur-la-page-de-fin-corrigée) distingue les parcours Web connexion/lecture/logout observés des trois comptes des qualifications CLI natif, refus de permissions et cycle de session restantes. Un mapping de nom propre au navigateur ne prouve pas la résolution DNS hôte nécessaire au CLI natif. Préparation et résultats historiques gardent leur périmètre daté ; le [contrat d’identité](../../sso.md) décrit la cible produit complète.
 
 ## Préparer une DEMO locale neuve
 
+**Recette historique.** Utiliser les images de la recette et leurs formats SetupV2. La V1 native part du parcours SQLite ci-dessus.
+
 Ce parcours utilise un nouveau projet Keycloak, un nouveau projet ai-guard, deux images construites localement et un nouveau volume privé de contrôle. Il crée le stockage tenant schéma5, l’audit d’authentification séparé, les credentials techniques, comptes et memberships du manifeste public [local-demo.json](examples/local-demo.json). Il ne crée ni sessions, grants de ressources, activité worker ou délégation d’exécution humaine. Une liste personnelle de ressources autorisées vide après préparation est attendue.
 
-**SetupV2 — préparation hors ligne implémentée et vérifiée en logiciel.** Le `local-demo.json` fourni est désormais un manifeste explicite version2 avec une part `ai-guard-demo`. Il exige un binaire/une image contenant SetupV2 ; les anciens binaires n’acceptent que manifeste1. Ne mettez pas à jour un manifeste privé ou une installation existante pour recopier cet exemple public. Une nouvelle préparation manifeste2 produit directement V4/configuration2 ; les préparations V1 conservées et la procédure manuelle V3→V4 ci-dessous gardent leur sens. Les tests logiciels ciblés couvrent préparation et reprise ; ils ne qualifient ni SSO/IdP ni exploitation runtime. Voir les [preuves bornées à leurs sources](../../engineering/evidence/2026-11-10/setup-authentication-v2/README.md).
+**SetupV2 — préparation hors ligne implémentée et vérifiée en logiciel.** Le `local-demo.json` fourni est désormais un manifeste explicite version2 avec une part `ai-guard-demo`. Il exige un binaire/une image contenant SetupV2 ; les anciens binaires n’acceptent que manifeste1. Ne mettez pas à jour un manifeste privé ou une installation existante pour recopier cet exemple public. Une nouvelle préparation manifeste2 produit directement V4/configuration2 ; les préparations SetupV1 conservées et la procédure manuelle V3→V4 ci-dessous gardent leur sens. Les tests logiciels ciblés couvrent préparation et reprise ; ils ne qualifient ni SSO/IdP ni exploitation runtime. Voir les [preuves bornées à leurs sources](../../engineering/evidence/2026-11-10/setup-authentication-v2/README.md).
 
 Les entrées [Docker](../../../deploy/docker/compose.sso.yaml) et [Podman](../../../deploy/podman/compose.sso.yaml) sont des piles autonomes explicitement activées. Ne les combinez pas avec l’ancien `deploy/*/compose.yaml` ou ses montages de secrets hôte. Le conteneur de préparation n’a pas de réseau ; seul le gateway rejoint ensuite le réseau interne d’identité sélectionné. Dashboard et workers ne le rejoignent pas. Aucun conteneur de préparation ou applicatif ne reçoit de socket moteur ou le projet exécuté.
 
@@ -205,6 +226,8 @@ Les sections suivantes sont le parcours manuel pour un stockage existant ou un f
 Pour une base appartenant à un conteneur, effectuez la maintenance avec l’UID/GID du contrôle existant et son volume existant, tous les autres consommateurs arrêtés. Le [guide d’accès local nominatif](../identity/README.fr.md) décrit le conteneur de maintenance isolé. Les mutations de comptes OIDC emploient la même autorité opérateur et ne nécessitent aucun credential humain local.
 
 ### Préparer un stockage neuf pour un fournisseur existant approuvé
+
+**Historique.** Ces manifests Setup et leurs formats d’audit sont distincts de l’installation native V1.
 
 `setup prepare` générique crée une installation distincte neuve depuis un manifeste fermé relu, version1 ou version2. Il n’adopte jamais une base tenant existante et ne vérifie pas l’IdP en ligne. Le manifeste setup est distinct du fichier privé d’exécution `gateway.https.json` :
 
@@ -524,6 +547,8 @@ Une capacité globale d’audit épuisée ou un échec d’écriture obligatoire
 
 ## Établir comptes, memberships et ressources
 
+**Historique.** Les mutations hors ligne ci-dessous visent les anciens schémas et les binaires associés.
+
 Dans le parcours manuel, l’opérateur doit créer un compte OIDC actif et un membership dans chaque base tenant voulue. Une connexion ne les provisionne pas. Le préparateur de DEMO neuve réalise déjà ces mutations de compte/membership pour son manifeste relu. Pour un stockage existant, utilisez ces modèles publics dans l’ordre :
 
 1. [account.json](examples/account.json) : principal `human_oidc` approuvé et nom affiché.
@@ -586,6 +611,8 @@ La page exige l'audit humain durable obligatoire, même vide, et partage les bud
 De vraies opérations d'enregistrement/heartbeat doivent déjà avoir alimenté le registre réel. Un registre vide est valide ; ne pas insérer d'observations de fixture. Cette vue ne qualifie ni déploiement réel navigateur/OIDC, ni fédération, ni inventaire runtime complet, ni release production. Les preuves d'ingénierie correspondantes indiquent ce qui a réellement été exécuté.
 
 ## Démarrer ou rouvrir les services existants
+
+**Historique.** Ces commandes s’appliquent aux services SSO déjà préparés selon la recette correspondante.
 
 Ajoutez les arguments suivants au service gateway existant, en conservant ses vrais registre, politique et réglages de moteur de décision. Il s’agit du contrat d’arguments pour un déploiement conteneurisé préparé, **pas** d’une nouvelle pile Compose complète. Les chemins privés conteneur `/control/*` sont à remplacer. Avec l’entrypoint standard de l’image, la commande du service commence à `gateway` :
 
@@ -684,6 +711,8 @@ L’export demande un parent privé existant et une destination finale **neuve**
 
 ## Migrer un audit d’authentification existant
 
+**Historique.** La commande `migrate-authentication` a quitté le CLI V1. Conserver l’audit et ses sauvegardes.
+
 Le ledger d’authentification possède son format propre, indépendant des migrations du schéma tenant. Un gateway multi-tenant exige V4 et une configuration privée version2 ; la compatibilité mono-tenant explicite accepte V3/configuration version1 sans isolation de capacité. Une initialisation neuve suit la version de configuration choisie. Ouvrir ne migre jamais la base. Préservez UUID d’installation, clients approuvés, politique globale, credentials et bases tenants existants. Conservez la configuration version1 pour les cibles2/3 ; préparez un autre fichier version2 relu pour la cible4, référençant la même base et les mêmes identité/politique.
 
 Arrêtez gateway, tous les autres consommateurs et leurs redémarrages automatiques. Exécutez le binaire Rust correspondant sous l’UID du contrôle, dans un conteneur ponctuel sans réseau ayant accès au volume privé existant. Utilisez un parent de sauvegarde privé existant (`0700`) et un chemin final neuf par étape. Pour V1, activez d’abord les preuves initiales vérifiées :
@@ -730,6 +759,8 @@ Après atteinte de la cible nécessaire, conservez sauvegardes avec configuratio
 
 ## Diagnostiquer et reprendre
 
+Les reprises d’audit décrites ici s’appliquent aux anciens formats de la recette SSO.
+
 `GET /auth/oidc/status` donne activation, issuer et libellé fournisseur ; `GET /auth/oidc/cli-profile` fournit le profil public CLI du fournisseur. Ils ne sondent pas la disponibilité IdP. Un processus sain ou un état activé ne prouve donc pas une connexion fonctionnelle. Utilisez configuration relue, métadonnées publiques de certificats et erreurs masquées ; ne collectez ni queries de callback, cookies, headers d’autorisation, réponses fournisseur brutes ou environnements complets.
 
 | Résultat ou symptôme | Action |
@@ -759,5 +790,7 @@ Pour revenir de V4, utilisez la configuration précédente de version 1 et une c
 L’audit vérifie sa chaîne et son plancher en processus vivant, mais détecter un rollback complet de base entre redémarrages demande un témoin indépendant. Cette configuration ne prouve ni anti-rollback, points de contrôle externes signés ou qualification de release. Les quotas comptent les enregistrements, genesis inclus, et les octets sérialisés ; pages SQLite, WAL/SHM, sauvegardes et usage filesystem s’y ajoutent. Un audit épuisé refuse de nouvelles opérations obligatoires ; une procédure de migration/rétention de sa politique reste à fournir avant d’atteindre cette limite en exploitation.
 
 ### Activer explicitement la lecture du registre workers
+
+**Historique.** Le prérequis de migration ci-dessous concerne les anciens schémas.
 
 `read_worker_registry` est une capacité administrative distincte acceptée ; les valeurs distribuées ne l’accordent pas et setup5 la refuse. Elle exige un membership actif explicitement approuvé par le contrôle après migration9→10 et un plafond explicite sur claims du jeton d’accès vérifié. Le [guide workers synchronisé](../identity/WORKERS.fr.md) précise fragment de règle, migration/restauration, consommateurs appariés, révocation/purge et écart obligatoire d’attribution personnelle. `read_broker_registry` et `read_tenant_metadata` n’impliquent aucun droit workers.

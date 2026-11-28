@@ -1,12 +1,79 @@
 # Accès local nominatif
 
-Le [profil sources possédées](OWNED_SOURCES.fr.md) facultatif adopte identité/ressources locales sur Stores14/15 existants avec ownership complet retenu. Le [parcours d'adoption hors ligne](../human-sources-maintenance/README.fr.md) prépare désormais une union Store13/Auth4 existante, applique13→14/4→5 et publie `gateway --human-sources-activation`. Il ne crée ni personne ni credential : provisionner comptes nominatifs et grants avec les procédures legacy ci-dessous avant conversion, dans leurs formats pris en charge. Les autres handlers modernes, dont OIDC, restent fermés. Exécution bootstrap et validation fonctionnelle W0 restent NOT_RUN pour cette source ; les procédures legacy gardent leurs propres limites de format/qualification.
-
 [English](README.md) · [Configuration](../README.fr.md) · [Poste local](../local/README.fr.md) · [OIDC](../keycloak/README.fr.md)
 
 Un compte local nominatif permet de consulter les ressources explicitement autorisées sans fournisseur d'identité. Son credential est distinct des clés techniques runner/viewer et de l'authentification Codex ou Claude. Appartenir à un tenant ne donne pas accès à toutes ses sessions. Ce guide couvre la maintenance du compte, la consultation et l'export ; le [registre d'ingénierie](../../engineering/CURRENT_STATE.md) distingue implémentation et qualification.
 
-## Préparer le stockage et l'autorité
+<a id="native-sqlite-v1"></a>
+
+## Créer un opérateur nominatif sur un Store SQLite V1 neuf
+
+Utiliser le même binaire de confiance pour l’initialisation, le gateway
+et le CLI. Choisir un répertoire parent privé existant, possédé par votre
+compte en mode `0700`, et une destination absolue encore libre sous ce
+parent. Remplacer le nom, l’organisation et les chemins d’exemple.
+Utiliser une politique approuvée pour le gateway, par exemple le fichier
+`policies/default.json` de la distribution.
+
+```sh
+AIGUARD_BIN="/absolute/path/to/agentsandbox"
+AIGUARD_PRIVATE="/absolute/private/ai-guard"
+AIGUARD_INSTALLATION="$AIGUARD_PRIVATE/v1-local"
+AIGUARD_POLICY="/absolute/path/to/policies/default.json"
+
+"$AIGUARD_BIN" human-sources initialize-native \
+  --output-dir "$AIGUARD_INSTALLATION" --tenant-id local \
+  --initial-operator-name "Alice" --initial-operator-organization "engineering"
+
+"$AIGUARD_BIN" gateway --listen 127.0.0.1:8787 --jev-backend rust-rules \
+  --human-source-mode owned_sources \
+  --tenants-file "$AIGUARD_INSTALLATION/tenants.json" \
+  --human-sources-manifest "$AIGUARD_INSTALLATION/closure/manifest.json" \
+  --human-credentials-envelope "$AIGUARD_INSTALLATION/technical-credentials.json" \
+  --human-control-config-revision 1 --policy "$AIGUARD_POLICY"
+```
+
+Après une initialisation réussie, le gateway au premier plan ouvre
+l’installation publiée. Dans un second terminal, reprendre les variables
+`AIGUARD_BIN` et `AIGUARD_INSTALLATION`, puis vérifier l’identité.
+
+```sh
+"$AIGUARD_BIN" human identity --gateway http://127.0.0.1:8787 \
+  --credential-file "$AIGUARD_INSTALLATION/closure/initial-operator/credential"
+```
+
+Après un arrêt ordinaire, redémarrer avec les mêmes arguments du gateway.
+Conserver le répertoire en cas de refus ou d’interruption. L’initialiseur
+refuse une destination existante ou partielle en préservant son contenu.
+[Sauvegarde et restauration](../human-sources-maintenance/README.fr.md#v1-backup-restore)
+
+L’initialiseur affiche des chemins et la révision du contrôle. Lire le
+credential privé via `--credential-file` ou le formulaire nominatif de
+confiance. Le compte initial reçoit une appartenance locale avec
+`read_metadata`. La liste des ressources reste vide tant qu’aucune
+ressource n’est explicitement autorisée. La recette datée couvre le
+démarrage SQLite en loopback, la connexion et la réouverture de la même
+source sur macOS ARM64. [Validation](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
+
+Pour le parcours en conteneurs, le premier démarrage utilise
+`up --initialize-new` avec le nom et l’organisation de l’opérateur,
+un projet neuf et un volume vide. Le credential privé de l’hôte se
+trouve dans `native-local/credential` sous la configuration choisie.
+Docker et Podman gardent leurs propres qualifications.
+[Guide Compose local](../local/README.fr.md#créer-la-configuration-de-la-pile)
+
+## Maintenance historique des identités
+
+Les procédures suivantes de préparation, de provisionnement hors ligne et
+de lecture des registres visaient les binaires et formats antérieurs à V1.
+Elles conservent la provenance de l’ancien profil
+[sources possédées](../../engineering/evidence/2026-11-13/human-sources-operator/README.fr.md) et de son
+[parcours d’adoption](../human-sources-maintenance/README.fr.md#adopter-les-sources-humaines-existantes).
+Pour une installation neuve, reprendre le [parcours SQLite V1](#native-sqlite-v1).
+
+### Préparer le stockage et l'autorité
+
+**Historique.** Cette préparation par migration concerne les binaires et formats antérieurs à V1. Les commandes de migration ne font plus partie du CLI V1.
 
 Utiliser le même binaire Rust de confiance que le gateway, un répertoire de contrôle privé et la base déjà liée au tenant. Ne pas copier cette base dans un worker ni monter le socket moteur dans le gateway. Arrêter gateway, brokers et redémarrages automatiques avant la maintenance. `--confirm-control-stopped` est une attestation opérateur, pas un mécanisme de fencing. Une réouverture ordinaire ne restaure pas l'autorité d'exécution.
 
@@ -56,7 +123,9 @@ docker run --name ai-guard-offline-human-alice --pull never \
 
 Contrôler chaque résultat avant de continuer ; préserver les preuves d'échec et reprendre seulement la préparation exacte correspondante. L'entrypoint de l'image standard est le CLI Rust. Pour Podman, utiliser le même compte/autorité et les commandes `podman` sur son propre volume existant, avec qualification distincte du mapping UID. Copier uniquement `/data/human-alice/credential` depuis le conteneur de provisioning conservé vers une **nouvelle destination hôte privée** de l'utilisateur avec `docker cp` sans `--archive`, puis vérifier propriétaire/mode0600. Ne pas afficher le contenu ni distribuer les reçus opérateur. Ne pas exécuter ensuite le provisioning hôte sur une autre base : les deux parcours de maintenance sont alternatifs.
 
-## Créer le compte et conserver sa reprise
+### Créer le compte et conserver sa reprise
+
+**Historique.** Ce provisionnement hors ligne concerne les anciens schémas. Le premier compte du Store V1 neuf s’inscrit avec `human-sources initialize-native`.
 
 Le parent de sortie doit déjà être privé (`0700`). Choisir un nouveau répertoire ; la commande refuse d'écraser ou d'adopter un répertoire existant.
 
@@ -81,7 +150,9 @@ Après une interruption ou un résultat ambigu, préserver exactement la prépar
 
 La reprise vérifie namespace, empreinte du credential, chemins, fichiers et identités d'opérations conservés. Elle ne remplace pas une préparation manquante et ne renouvelle pas le credential. Protéger les reçus comme des données de contrôle. Transmettre uniquement son credential à l'utilisateur par votre canal privé, sans distribuer toute la préparation opérateur. Son fichier doit rester `0600` sous un parent privé, hors du projet exécuté.
 
-## Autoriser explicitement les ressources
+### Autoriser explicitement les ressources
+
+**Historique.** Les commandes hors ligne ci-dessous concernent les anciens schémas. Sur V1, un compte initial reçoit la lecture des métadonnées, et chaque accès à une ressource exige ses propres droits.
 
 Les anciennes sessions ne sont pas automatiquement attribuées au nouveau compte. L'opérateur de confiance lie une session, sandbox, agent ou projet connu à une organisation et à un propriétaire humain. Des partages peuvent donner séparément métadonnées, contenu et export. Un nom affiché, un projet correspondant ou un membership ne prouvent ni auteur ni autorisation.
 
@@ -123,7 +194,9 @@ Pour le premier binding d'une session, enregistrer ce **modèle** dans un nouvea
 
 Désactiver compte, credential, membership ou grant par une nouvelle mutation auditée, en conservant son identité et en augmentant sa révision. Pour ce grant resté en révision1, la révocation utilise un nouvel UUID d'opération, `expected_revision:1`, grant `revision:2` et `active:false`, avec mêmes tenant, organisation, ressource et propriétaire. Un conflit de révision est un refus : examiner le record opérateur conservé plutôt que deviner. Ne pas modifier directement les projections ou réutiliser le credential d'une autre personne. Après changement de droits, reprendre un contexte actuellement proposé. Créer un compte ne lance aucun worker et ne délègue pas le rôle runner.
 
-## Autoriser la lecture nominative du registre brokers
+### Autoriser la lecture nominative du registre brokers
+
+**Historique.** Cette procédure prépare les anciens schémas. L’initialisation V1 inclut le catalogue natif.
 
 `read_broker_registry` est une capacité d'administration distincte sur les métadonnées d'infrastructure de tout le tenant authentifié. Elle n'expose ni contenus de ressources, ni grants brokers bruts, ni credentials, ni inventaire workers, ni export. `read_tenant_metadata` conserve son filtre d'organisation. Les anciens memberships, un nom d'administrateur ou un rôle IdP n'acquièrent jamais automatiquement ce nouveau droit.
 
@@ -204,14 +277,14 @@ Cette répartition porte seulement sur le registre de contextes humains en mémo
 
 ## Consulter avec le CLI
 
-Redémarrer uniquement les services concernés avec le binaire à jour et les données existantes. Indiquer l'origine du gateway, sans chemin `/api`. HTTPS est vérifié ; HTTP local exige une IP loopback littérale, par exemple `127.0.0.1`. Ce client désactive proxy ambiant, redirections et retries automatiques.
+Sur le gateway démarré, utiliser l’origine du service et le fichier du credential nominatif. Pour Compose, reprendre le fichier `native-local/credential` sous la configuration hôte. HTTPS est vérifié. En HTTP local, utiliser une adresse IP loopback littérale comme `127.0.0.1`. Le client désactive les proxies ambiants, les redirections et les reprises automatiques.
 
 Pour un gateway HTTPS signé par une AC privée approuvée, ajouter `--gateway-ca-file /chemin/absolu/approuve/gateway-ca.pem` à chaque commande `human identity`, `resources`, `events`, `export` et `resume-export`. Employer un bundle PEM public vérifié ne contenant que des certificats, au plus 65536 octets et 8 certificats, dans un répertoire protégé. Un fichier privé `0600` ou une projection en lecture seule `0444` est pris en charge ; alias modifiables, liens, propriétaires/ancêtres non fiables et ACL non prises en charge sont refusés. Ce bundle remplace les racines intégrées du seul client gateway, avec contrôle de chaîne, SAN et validité conservé. Sans l'option, la confiance WebPKI intégrée existante reste inchangée. L'option exige HTTPS et ne change ni confiance système, ni navigateur, ni fournisseur OIDC.
 
 ```sh
 AIGUARD_GATEWAY="https://approved-gateway.example.invalid"
 AIGUARD_GATEWAY_CA="/chemin/absolu/approuve/gateway-ca.pem"
-AIGUARD_CREDENTIAL="$AIGUARD_PRIVATE/human-alice/credential"
+AIGUARD_CREDENTIAL="$AIGUARD_INSTALLATION/closure/initial-operator/credential"
 "$AIGUARD_BIN" human identity \
   --gateway "$AIGUARD_GATEWAY" --gateway-ca-file "$AIGUARD_GATEWAY_CA" \
   --credential-file "$AIGUARD_CREDENTIAL"
@@ -221,7 +294,7 @@ Remplacer cette origine d'exemple non fonctionnelle et le chemin d'AC par les va
 
 ```sh
 AIGUARD_GATEWAY="http://127.0.0.1:8787"
-AIGUARD_CREDENTIAL="$AIGUARD_PRIVATE/human-alice/credential"
+AIGUARD_CREDENTIAL="$AIGUARD_INSTALLATION/closure/initial-operator/credential"
 "$AIGUARD_BIN" human identity \
   --gateway "$AIGUARD_GATEWAY" --credential-file "$AIGUARD_CREDENTIAL"
 ```
@@ -263,7 +336,7 @@ Choisir l'accès local nominatif dans le formulaire de connexion, saisir seuleme
 |401, authentification refusée | La session humaine se ferme. Vérifier état du credential/compte puis se reconnecter explicitement. |
 | Contexte expiré/révoqué | Retirer ses données et curseurs, relire l'identité puis choisir un contexte proposé. |
 | Ressource introuvable/refusée | Vérifier les droits explicites. Un identifiant inaccessible ne révèle pas son existence chez autrui. |
-|503 `migration_required` | Arrêter les contrôles, conserver une sauvegarde vérifiée et migrer explicitement ; aucun repli viewer. |
+|503 `migration_required` | Conserver la source et vérifier la correspondance du binaire, de la configuration et du format. La V1 s’installe sur une nouvelle source privée. |
 |429 `audit_read_budget_exhausted`, `contact_operator` | Arrêter les retries automatiques et faire examiner le budget durable d'audit par l'opérateur. |
 | Autre refus 429, capacité ou taille de page | Suivre l'action de retry/réduction indiquée, sans élargir les permissions. |
 | Audit ou stockage indisponible | Les lectures exigeant un audit sont refusées. Réparer capacité/stockage avant reprise. |
@@ -271,6 +344,8 @@ Choisir l'accès local nominatif dans le formulaire de connexion, saisir seuleme
 Le client SSE reprend seulement après une trame complète validée. Un retry peut dupliquer des événements ; posséder un curseur ne prouve ni réception ni téléchargement. La révocation bloque les lectures futures, pas les octets déjà reçus. Identité locale, identité OIDC, identité de workload et authentification fournisseur IA restent indépendantes.
 
 ## Budgets d'audit et capacité des flux
+
+Les commandes et chiffres propres aux anciens schémas ci-dessous conservent leur périmètre de validation d’origine.
 
 Les lectures humaines d'identité, ressources, événements et exports exigent leur
 propre reçu durable. Les lots SSE livrés aussi ; un poll SSE vide ne crée aucun
@@ -364,6 +439,8 @@ les sockets HTTP ni une éviction autonome.
 
 ## Activer les capacités des droits humains
 
+**Historique.** La V1 installe directement les marqueurs natifs du format choisi. La migration ci-dessous a quitté le CLI V1.
+
 Cinq capacités sont protégées par un marqueur d’identité explicite : `read_memberships`, `read_configuration` et `approve_egress` (contextes d’administration), `launch_session` et `send_session_message` (contextes personnels). Sur une base legacy, le marqueur admet aussi `approve_launch`, déjà accepté par les formats possédés 14 et 15. Tant que la base du tenant ne porte pas ce marqueur, un membership ou une préparation locale qui en contient une est refusé avec `migration_required` et rien n’est ajouté ; les nouvelles actions de lecture humaine (synthèse, appartenances, quota, usage, configuration et lectures du contrôle de session) sont refusées de la même façon. Le marqueur ne change pas le format de la base ; c’est un événement de la chaîne d’identité que les versions antérieures refusent de rejouer : elles ouvrent alors la base comme défaillante et refusent toute opération. Conservez donc la sauvegarde qu’il crée si un retour à une version précédente peut être nécessaire.
 
 Le marqueur exige une base qui porte déjà le marqueur du registre workers (formats 10 à 13, après la migration explicite 9→10). Arrêtez d’abord le gateway et tous les brokers, puis exécutez :
@@ -378,6 +455,8 @@ La commande refuse de démarrer sans `--confirm-control-stopped`. Elle écrit un
 Une version antérieure ne peut pas utiliser une base qui porte le marqueur : prévoyez une mise à jour, pas un retour arrière. Revenir à une version antérieure impose de restaurer la sauvegarde dans une nouvelle destination privée, ce qui **abandonne tous les événements d’audit enregistrés après le marqueur** ; la base restaurée refuse de nouveau les capacités protégées. Sur les bases des sources possédées (formats 14 et 15), ces capacités ne sont admises qu’en présence du marqueur vérifié : installez-le sur la base legacy avant son adoption dans le profil possédé, ou utilisez la maintenance journalisée possédée ci-dessous sur une base déjà adoptée. Les bases MySQL refusent le marqueur et les capacités protégées tant que le rejeu d’identité MySQL ne les prend pas en charge.
 
 ### Bases possédées déjà adoptées (formats 14 et 15)
+
+**Historique.** L’adoption et son activation privée ont quitté le parcours V1.
 
 `migrate-human-rights` refuse une base possédée. Pour un tenant déjà adopté par le [parcours des sources humaines](../human-sources-maintenance/README.fr.md), arrêtez le gateway, le dashboard, l’ingress et tous les brokers, puis installez chaque marqueur d’identité en attente à partir de l’activation publiée :
 
@@ -409,5 +488,7 @@ Après une interruption ou un acquittement perdu, conservez le répertoire et re
 Le contrôle de confiance peut introduire ou réactiver chacune de ces capacités : `human apply` sans `actor` appelant, ou `human provision --capability read-memberships` (de même `read-configuration`, `launch-session`, `send-session-message`, `approve-launch`, `approve-egress`) après le marqueur. Un administrateur d’organisation qui détient `manage_memberships` peut conserver ou retirer celles réservées au contrôle (`read_memberships`, `read_configuration`, `launch_session`, `send_session_message` et les deux lectures de registre), jamais les ajouter ni les réactiver ; `approve_egress` et `approve_launch` ne sont délégables, dans l’organisation, que par un administrateur dont l’appartenance active les détient, à un autre membre ou à lui-même ; un droit qu’il s’est retiré n’est pas réactivé par lui-même. Une capacité seule n’ouvre aucune vue ni commande : le gateway revalide à chaque requête le membership, le plafond OIDC et chaque permission de ressource.
 
 ## Autoriser la lecture nominative du registre workers
+
+**Historique.** Cet exemple s’applique aux anciens schémas et à leurs binaires correspondants.
 
 La capacité administrative distincte `read_worker_registry` exige la migration explicite9→10 et l’accord du contrôle sur le membership. Suivre la [lecture nominative des workers](WORKERS.fr.md) pour la procédure locale/OIDC, les budgets d’audit partagés, la restauration, les limites des données et l’écart obligatoire d’attribution personnelle. Aucun droit brokers/ressources existant n’accorde ce droit.

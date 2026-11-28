@@ -1,8 +1,56 @@
-# Adopter les sources humaines existantes
+# Initialiser et maintenir les sources humaines V1
 
 [English](README.md) · [Index d'installation](../README.fr.md) · [Accès local nominatif](../identity/README.fr.md) · [SSO](../sso/README.fr.md)
 
-Ce parcours opérateur adopte sur place une union locale existante : chaque
+## Installer sur un Store V1 neuf
+
+Utiliser `agentsandbox human-sources initialize-native` pour créer une
+installation SQLite privée neuve. Démarrer ensuite le gateway ordinaire
+avec le registre, le manifeste, l’enveloppe et la révision publiés.
+L’initialisation crée Store15 et peut inscrire un opérateur nominatif
+autorisé à lire les métadonnées de son tenant. Pour un projet Compose neuf
+sur volume vide, utiliser `agentsandbox up --initialize-new` avec le nom
+et l’organisation de l’opérateur.
+[Commandes SQLite natives](../identity/README.fr.md#native-sqlite-v1) · [Installation Compose](../local/README.fr.md#créer-la-configuration-de-la-pile)
+
+La recette datée sur `7e14109b` couvre le vrai gateway SQLite natif et son
+CLI sur macOS ARM64 en loopback, avec authentification après redémarrage.
+Compose sur Docker et Podman, ainsi que Keycloak et SSO avec la V1 native,
+restent à qualifier séparément. [Recette SQLite](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
+
+<a id="v1-backup-restore"></a>
+
+## Sauvegarder et restaurer la V1
+
+Avant une maintenance hors ligne, arrêter le gateway, les autres
+consommateurs du contrôle et les redémarrages automatiques. Sauvegarder
+l’installation ou le volume arrêté dans un emplacement privé. Conserver
+les données SQLite et leurs fichiers auxiliaires nécessaires à la
+cohérence, le registre, le manifeste, l’enveloppe et les fichiers de
+credentials avec leur provenance. Pour Compose, conserver aussi la
+configuration hôte correspondante et le reçu de source. Protéger les
+originaux et les sauvegardes.
+
+Examiner une copie restaurée à part et comparer son intégrité et sa tête
+d’audit au dernier état vérifié indépendamment. Le manifeste V1 lie le
+Store à l’identité physique du fichier. Le remplacer par une copie peut
+donc empêcher le démarrage, même au chemin d’origine. Préserver
+l’installation et garder la copie hors ligne jusqu’au rapprochement de
+son ownership et de son historique d’audit. La remise en service après
+restauration de la V1 reste à qualifier.
+[État de la restauration](../../engineering/PRODUCTION_READINESS.md) · [Proposition de reprise](../../engineering/G06_OWNED_SQLITE_RESTORE_PROPOSAL.md)
+
+## Adoption et migrations historiques
+
+Les procédures ci-dessous documentent des binaires antérieurs et
+conservent leurs détails de validation et de reprise. La V1 part d’un
+stockage neuf. Les commandes `human-sources prepare`, `apply`,
+`resume` et l’option `gateway --human-sources-activation` sont absentes
+du CLI V1.
+
+### Adopter les sources humaines existantes
+
+Ce parcours opérateur adoptait sur place une union locale existante : chaque
 Store client doit déjà être au format13 et le ledger d'authentification
 facultatif en Auth4. Il prépare les fichiers privés, appelle le coordinateur
 existant13→14/4→5 puis publie la configuration d'activation du gateway.
@@ -69,7 +117,7 @@ agentsandbox gateway \
   --jev-backend rust-rules
 ```
 
-Le flag d'activation est le trajet de démarrage normal. Ne pas le combiner avec
+L’option d’activation était le point d’entrée du binaire historique correspondant. Ne pas le combiner avec
 les options directes de sources, registre, credentials, révisions, capacité,
 initialisation ou OIDC. Bind HTTP, TLS serveur et réglages de processus/décision
 gardent leur configuration habituelle. Le gateway reconstruit indépendamment
@@ -128,7 +176,9 @@ peut annoncer des contextes complets. Les lectures identity/resources et leurs
 reçus durables ne qualifient ni les autres handlers, ni brokers distants, cloud,
 reprise après coupure physique ou préparation à la production.
 
-## Préparer un tenant pour le registre des politiques egress
+### Préparer un tenant pour le registre des politiques egress
+
+**Historique.** Une installation V1 installe directement le catalogue du format choisi.
 
 La commande de maintenance SQLite fait passer un Store14 d'une installation
 owned adoptée au format 15. Arrêter le gateway et tous les consommateurs.
@@ -187,7 +237,9 @@ diagnostic.
 
 L'état de disponibilité du gateway sera établi à son démarrage.
 
-## Marqueurs d'identité en place sur les bases adoptées
+### Marqueurs d'identité en place sur les bases adoptées
+
+**Historique.** Le CLI V1 ne fournit pas cette maintenance de marqueurs sur une base adoptée.
 
 Après l'adoption, les capacités protégées des droits humains exigent le marqueur
 d'identité `human_rights_v2` sur chaque Store14/15 de tenant. Tous les
@@ -282,7 +334,7 @@ mêmes arguments de source et le même répertoire de maintenance lorsque ces
 contrôles peuvent réussir. Si le plafond empêche toujours la reprise, conservez
 le répertoire entier pour examen avec le mainteneur avant toute autre maintenance.
 
-## Périmètre de validation
+### Périmètre de validation
 
 Les [preuves datées du parcours opérateur et du startup owned](../../engineering/evidence/2026-11-13/human-sources-operator/README.fr.md)
 consignent **107 fonctions nommées uniques PASS sur la même source figée**, en

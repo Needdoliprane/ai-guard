@@ -1,8 +1,52 @@
-# Adopt existing human sources
+# Initialize and maintain V1 human sources
 
 [Français](README.fr.md) · [Setup index](../README.md) · [Named local access](../identity/README.md) · [SSO](../sso/README.md)
 
-This operator workflow adopts an existing local tenant union in place: each
+## Install on a fresh V1 Store
+
+Use `agentsandbox human-sources initialize-native` for a new private
+SQLite installation, then start the normal gateway with its published
+registry, manifest, envelope and revision. The bootstrap creates Store15
+and can enroll a named operator in the tenant with metadata-read access.
+For a new Compose project and an empty volume, use
+`agentsandbox up --initialize-new` with the operator name and organization.
+[Native SQLite commands](../identity/README.md#native-sqlite-v1) · [Compose setup](../local/README.md#create-the-stack-configuration)
+
+The dated test on `7e14109b` covers a real native SQLite gateway and CLI
+on macOS ARM64 over loopback, including authentication after restart.
+Compose on Docker and on Podman, and Keycloak and SSO with native V1,
+remain to be qualified separately. [SQLite test record](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
+
+<a id="v1-backup-restore"></a>
+
+## Back up and restore V1
+
+Before offline maintenance, stop the gateway, workers' control consumers
+and automatic restarts. Make a consistent private backup of the stopped
+installation or volume. Retain the SQLite data and any companion files
+needed for consistency, the registry, manifest, envelope, and credential
+files with their provenance. For Compose, also retain the matching host
+configuration and source receipt. Keep the originals and backups private.
+
+Inspect a restored copy in an isolated location and compare its integrity
+and audit head with the last independently verified record. The V1
+manifest binds the Store to its physical file identity. Replacing the file
+with a copy can therefore prevent startup, even at the original path.
+Keep the original installation intact and keep the restored copy offline
+until its ownership and audit history are reconciled. Restoring V1 to
+service is still to be qualified.
+[Restoration status](../../engineering/PRODUCTION_READINESS.md) · [Recovery design](../../engineering/G06_OWNED_SQLITE_RESTORE_PROPOSAL.md)
+
+## Historical adoption and migrations
+
+The following procedures document earlier binaries and preserve their
+validation and recovery details. V1 starts on fresh storage. Commands
+such as `human-sources prepare`, `apply`, `resume` and
+`gateway --human-sources-activation` are absent from the V1 CLI.
+
+### Adopt existing human sources
+
+This earlier operator workflow adopted an existing local tenant union in place: each
 tenant Store must already be format13 and the optional authentication audit
 must already be Auth4. It prepares private files, runs the existing13→14/4→5
 coordinator, then publishes the activation configuration used by the gateway.
@@ -67,7 +111,7 @@ agentsandbox gateway \
   --jev-backend rust-rules
 ```
 
-The activation flag is the normal startup route. Do not combine it with direct
+The activation flag was the startup route for the matching historical binary. Do not combine it with direct
 source, registry, credential, revision, capacity, initialization or OIDC options.
 HTTP binding, server TLS and process/decision settings retain their normal
 configuration. The gateway independently reconstructs the expected union and
@@ -123,7 +167,9 @@ Available identity/resources reads and their durable receipts do not qualify
 the remaining handlers, remote brokers, cloud, restart after physical power
 loss or production readiness.
 
-## Prepare a tenant for the egress policy registry
+### Prepare a tenant for the egress policy registry
+
+**Historical.** A fresh V1 installation creates the catalog of the selected format directly.
 
 The SQLite maintenance command upgrades one Store14 in an adopted owned
 installation. Stop the gateway and every consumer first. Keep the prior
@@ -177,7 +223,9 @@ reconciliation before retrying. Preserve that copy and the journal for diagnosis
 
 The command reports publication and leaves gateway readiness to startup.
 
-## In-place identity markers on adopted stores
+### In-place identity markers on adopted stores
+
+**Historical.** The V1 CLI omits this maintenance of markers on adopted stores.
 
 After adoption, the fenced human rights capabilities need the identity marker
 `human_rights_v2` on each tenant Store14/15. With every consumer stopped, run
@@ -266,7 +314,7 @@ tenant, source arguments and maintenance directory once those checks can pass.
 If the limit still prevents resume, retain the whole directory for review with
 the maintainer before starting another maintenance.
 
-## Validation scope
+### Validation scope
 
 The [dated operator and owned-startup evidence](../../engineering/evidence/2026-11-13/human-sources-operator/README.md)
 records **107 unique named functions passing on the same frozen source**, in

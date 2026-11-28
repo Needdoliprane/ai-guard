@@ -1,8 +1,26 @@
 # Configure and use ai-guard SSO
 
-With the explicit [owned human source profile](../identity/OWNED_SOURCES.md), selected OIDC configuration and AuthLedger5 are retained, while modern OIDC bearers and handlers remain closed. To adopt an existing installation, the [offline source workflow](../human-sources-maintenance/README.md) requires Store13/Auth4, configurationV2, its exact finite tenant capacity plan and explicit public CA bundle before13→14/4→5. It publishes the private activation used by `gateway --human-sources-activation`; it creates no person or credential and enables no SSO handler. The profile never reports selected OIDC as disabled. The legacy SSO procedure below does not qualify or activate that modern path.
-
 [Français](README.fr.md) · [Setup index](../README.md) · [Keycloak provider](../keycloak/README.md) · [Named local access](../identity/README.md)
+
+## Start with a fresh V1 installation
+
+The dated V1 test covers a native SQLite gateway on loopback and a
+named local identity. Start by creating a fresh private source with
+`human-sources initialize-native`. For Compose, `up --initialize-new`
+prepares a separate new project on an empty volume. Docker and Podman
+Compose remain to be qualified. Keycloak and other OIDC providers
+require separate qualification with native V1.
+[Local SQLite identity](../identity/README.md#native-sqlite-v1) · [Compose](../local/README.md#create-the-stack-configuration) · [Dated test](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
+
+## SSO reference and historical procedures
+
+The Keycloak and SSO examples below belong to the binaries, images
+and storage formats of their dated evidence. Native V1 omits this
+adoption and migration workflow. Retain existing configuration,
+audit data and backups.
+[V1 backup and restoration](../human-sources-maintenance/README.md#v1-backup-restore)
+
+**Earlier owned profile.** With the explicit [earlier owned human source profile](../../engineering/evidence/2026-11-13/human-sources-operator/README.md), selected OIDC configuration and AuthLedger5 are retained, while modern OIDC bearers and handlers remain closed. To adopt an existing installation, the [offline source workflow](../human-sources-maintenance/README.md) requires Store13/Auth4, configurationV2, its exact finite tenant capacity plan and explicit public CA bundle before13→14/4→5. It publishes the private activation used by `gateway --human-sources-activation`; it creates no person or credential and enables no SSO handler. The profile never reports selected OIDC as disabled. The legacy SSO procedure below does not qualify or activate that modern path.
 
 This guide describes the Rust OIDC configuration, the Web sign-in and the foreground human CLI. Use it with the matching ai-guard binary and built frontend. It does not configure Codex or Claude authentication: choose their subscription, API key or approved inference endpoint separately in the [provider guide](../providers/README.md).
 
@@ -10,13 +28,15 @@ Deploy the gateway, built dashboard and native CLI from matching versions when a
 
 The examples also opt in to provider logout acknowledgements through `web_post_logout_redirect_uri` and `cli_post_logout_redirect_uri`. Install matching updated gateway and native CLI versions before activating these fields: older binaries reject unknown configuration/profile fields. Existing configurations that omit both options retain the legacy logout behaviour. Follow the [configuration upgrade procedure](#upgrade-logout-configuration-without-replacing-data) for an existing installation.
 
-Choose the **fresh local DEMO** below to prepare new control data and the three imported application accounts, or use the [manual installation procedure](#prepare-an-existing-or-enterprise-installation) with an existing provider. Use a matching current control image and built frontend; the [engineering record](../../engineering/VALIDATION.md#2-novembre--sso-web-réel-sur-la-page-de-fin-corrigée) distinguishes the three accounts' observed Web sign-in/read/logout paths from the remaining native CLI, negative permission and lifecycle qualification. Browser-specific hostname mapping does not establish the host DNS resolution required by the native CLI. Preparation and historical results retain their dated scope; the [identity contract](../../sso.md) describes the complete product target.
+To reproduce the historical test, choose the **fresh local DEMO** below to prepare new control data and the three imported application accounts, or use the [manual installation procedure](#prepare-an-existing-or-enterprise-installation) with an existing provider. Use the control image and built frontend from the selected historical recipe; the [engineering record](../../engineering/VALIDATION.md#2-novembre--sso-web-réel-sur-la-page-de-fin-corrigée) distinguishes the three accounts' observed Web sign-in/read/logout paths from the remaining native CLI, negative permission and lifecycle qualification. Browser-specific hostname mapping does not establish the host DNS resolution required by the native CLI. Preparation and historical results retain their dated scope; the [identity contract](../../sso.md) describes the complete product target.
 
 ## Prepare a fresh local DEMO
 
+**Historical recipe.** Use the images and SetupV2 formats from its evidence. Native V1 starts with the SQLite sequence above.
+
 This path uses a new Keycloak project, a new ai-guard project, two locally built images and a new private control volume. It creates schema5 tenant storage, the separate authentication audit, technical credentials, accounts and memberships from the public [local-demo.json](examples/local-demo.json). It creates no sessions, resource grants, worker activity or human execution delegation. An empty authorized resource list after preparation is expected.
 
-**SetupV2 — offline preparation implemented and checked in software.** The supplied `local-demo.json` is now an explicit version2 manifest with the `ai-guard-demo` capacity part. It requires a matching binary/image containing SetupV2; older binaries accept only manifest1. Do not update an existing private manifest or installation in place to match this public example. New manifest2 preparation produces V4/configuration2 directly; retained V1 preparations and the manual V3→V4 procedure below keep their meaning. Targeted software tests cover preparation and resume; they do not qualify SSO/IdP or runtime operation. See the [source-scoped evidence](../../engineering/evidence/2026-11-10/setup-authentication-v2/README.md).
+**SetupV2 — offline preparation implemented and checked in software.** The supplied `local-demo.json` is now an explicit version2 manifest with the `ai-guard-demo` capacity part. It requires a matching binary/image containing SetupV2; older binaries accept only manifest1. Do not update an existing private manifest or installation in place to match this public example. New manifest2 preparation produces V4/configuration2 directly; retained SetupV1 preparations and the manual V3→V4 procedure below keep their meaning. Targeted software tests cover preparation and resume; they do not qualify SSO/IdP or runtime operation. See the [source-scoped evidence](../../engineering/evidence/2026-11-10/setup-authentication-v2/README.md).
 
 The shipped [Docker](../../../deploy/docker/compose.sso.yaml) and [Podman](../../../deploy/podman/compose.sso.yaml) entry points are standalone opt-in stacks. Do not combine them with the legacy `deploy/*/compose.yaml` or its host-secret mounts. The setup container has no network; only the gateway later joins the selected internal identity network. Dashboard and workers do not join it. No preparation or application container receives an engine socket or the project being executed.
 
@@ -205,6 +225,8 @@ The following sections are the manual route for existing storage or an operator-
 For container-owned databases, perform offline maintenance with the existing control UID/GID and the existing volume, with all other consumers stopped. The [named local access guide](../identity/README.md#prepare-storage-and-authority) explains the isolated one-shot maintenance pattern. OIDC account mutations use the same operator authority and need no local human credential.
 
 ### Prepare new storage for an approved existing provider
+
+**Historical.** These Setup manifests and audit formats belong to earlier installations.
 
 Generic `setup prepare` creates a separate new installation from a reviewed closed manifest, version1 or version2. It never adopts an existing tenant database or verifies the IdP online. The setup manifest is distinct from the private runtime `gateway.https.json`:
 
@@ -516,6 +538,8 @@ Missing global audit capacity or a failed mandatory write returns `503 audit_una
 
 ## Establish accounts, memberships and resources
 
+**Historical.** The offline mutations below apply to older schemas and their matching binaries.
+
 On the manual route, the operator must create an active OIDC account and membership in each intended tenant database. Sign-in does not provision either. The fresh DEMO preparer already performs these account/membership mutations for its reviewed manifest. For existing storage use these public templates in order:
 
 1. [account.json](examples/account.json): the approved `human_oidc` principal and display name.
@@ -578,6 +602,8 @@ The page requires mandatory durable human audit, including empty results, and sh
 Actual broker registration and heartbeat operations must already have populated the real registry. Empty is valid; do not insert fixture observations. This view does not qualify a real browser/OIDC deployment, federation, complete runtime inventory or production release. Refer to the matching engineering validation for what was actually run.
 
 ## Start or reopen the existing services
+
+**Historical.** These commands apply to SSO services prepared by the matching earlier recipe.
 
 Add the following arguments to your existing gateway service, retaining its actual registry, policy and decision-engine settings. This is an argument contract for a prepared container deployment, **not** a complete new Compose stack. `/control/*` paths are replaceable private container paths. With the standard image entrypoint, the service command starts at `gateway`:
 
@@ -676,6 +702,8 @@ Export needs an existing private parent and a **new** final destination. It has 
 
 ## Migrate an existing authentication audit
 
+**Historical.** The V1 CLI omits `migrate-authentication`. Preserve the audit and its backups.
+
 The separate authentication ledger has its own format, independent of tenant schema migrations. A multi-tenant gateway requires V4 and private configuration version2; explicit mono-tenant compatibility accepts V3/configuration version1 without capacity isolation. New initialization follows the selected configuration version. Opening never migrates the database. Preserve the existing installation UUID, approved clients, global policy, credentials and tenant databases. Retain configuration version1 for targets2/3; prepare a separate reviewed version2 file for target4, referencing the same database and identity/policy.
 
 Stop the gateway, every other audit consumer and their automatic restarts. Run the matching Rust binary under the control UID in a one-off container with no network and access to the existing private control volume. Use an existing private backup parent (`0700`) and a new final backup path for each step. For V1, first enable verified initial proofs:
@@ -722,6 +750,8 @@ After the required target is reached, retain backups with matching configuration
 
 ## Diagnose and recover
 
+The audit recovery steps below apply to the earlier SSO recipe and its formats.
+
 `GET /auth/oidc/status` reports enablement, issuer and provider label; `GET /auth/oidc/cli-profile` supplies the public CLI provider profile. They do not probe IdP reachability. A healthy process or enabled status therefore does not establish a working login. Diagnose with reviewed configuration, public certificate metadata and redacted errors; do not collect callback queries, cookies, authorization headers, raw provider replies or complete environment dumps.
 
 | Result or symptom | Action |
@@ -751,5 +781,7 @@ For a rollback from V4, use the prior version 1 configuration and a fresh copy o
 The audit verifies its chain and live process floor, but a complete database rollback across restart needs an independent witness to detect it. Do not promise anti-rollback, signed external checkpoints or release qualification from this configuration. Quotas count records (including genesis) and serialized payload bytes; SQLite pages, WAL/SHM, backups and filesystem use add overhead. An exhausted audit refuses new mandatory operations; an audit-policy migration/retention procedure remains to be supplied before operating at that boundary.
 
 ### Opt in to worker registry reads
+
+**Historical.** The migration prerequisite below applies to earlier schemas.
 
 `read_worker_registry` is a separate accepted administrative capability; the distributed defaults do not grant it and setup5 rejects it. Both an explicit active control-side membership after migration9→10 and an explicit verified access-token claim ceiling are required. Follow the paired [worker registry guide](../identity/WORKERS.md) for the exact rule fragment, migration/restore boundary, matched consumers, revocation/purge and mandatory personal-attribution gap. `read_broker_registry` and `read_tenant_metadata` imply no worker read.
