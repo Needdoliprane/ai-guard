@@ -1,7 +1,7 @@
 use crate::gateway_config::{MysqlPreparationProfileRefusal, load_mysql_preparation_target};
 use agentsandbox::mysql_storage::{
     MysqlOwnedPreparationRefusal, MysqlOwnedPreparationRequest, MysqlProbeError,
-    publish_owned_fresh_source, verify_owned_fresh_source,
+    publish_owned_fresh_source, verify_owned_audit_chain, verify_owned_fresh_source,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::Args;
@@ -38,8 +38,11 @@ pub(crate) struct PrepareMysqlOwnedArgs {
     #[arg(long, value_parser = parse_uuid)]
     source_id: Uuid,
     /// Verify the exact fresh publication in read-only mode. Refuse an empty schema.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "verify_chain")]
     verify_only: bool,
+    /// Verify the exact owned audit manifest, anchor and chain without mutations.
+    #[arg(long, conflicts_with = "verify_only")]
+    verify_chain: bool,
 }
 
 fn parse_schema_version(value: &str) -> std::result::Result<u16, &'static str> {
@@ -80,26 +83,86 @@ pub(crate) async fn run(args: PrepareMysqlOwnedArgs) -> Result<()> {
     };
     let endpoint = target.endpoint();
     let credentials = target.credentials();
-    let receipt = if args.verify_only {
-        verify_owned_fresh_source(endpoint, credentials, request).await
+    let json = if args.verify_chain {
+        let receipt = verify_owned_audit_chain(endpoint, credentials, request)
+            .await
+            .map_err(chain_operation_error)?;
+        serde_json::to_string(&receipt).context("cannot encode the verified chain receipt")?
     } else {
-        publish_owned_fresh_source(endpoint, credentials, request).await
-    }
-    .map_err(|error| {
-        if let Some(refusal) = error.downcast_ref::<MysqlOwnedPreparationRefusal>() {
-            return (*refusal).into();
+        let receipt = if args.verify_only {
+            verify_owned_fresh_source(endpoint, credentials, request).await
+        } else {
+            publish_owned_fresh_source(endpoint, credentials, request).await
         }
-        if let Some(refusal) = error.downcast_ref::<MysqlProbeError>() {
-            return (*refusal).into();
-        }
-        anyhow!(
-            "MySQL owned publication could not be verified; preserve the target and check its exact configuration and state"
-        )
-    })?;
-
-    let json = serde_json::to_string(&receipt).context("cannot encode the verified receipt")?;
+        .map_err(|error| {
+            owned_operation_error(
+                error,
+                "MySQL owned publication could not be verified; preserve the target and check its exact configuration and state",
+            )
+        })?;
+        serde_json::to_string(&receipt).context("cannot encode the verified receipt")?
+    };
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{json}")
         .and_then(|()| stdout.flush())
-        .context("MySQL publication verified but the receipt could not be written")
+        .context(if args.verify_chain {
+            "MySQL audit chain verified but the receipt could not be written"
+        } else {
+            "MySQL publication verified but the receipt could not be written"
+        })
+}
+
+fn chain_operation_error(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<MysqlProbeError>() == Some(&MysqlProbeError::TimedOut) {
+        return anyhow!(
+            "MySQL owned audit chain verification timed out. Release of the MySQL target lock is unconfirmed"
+        );
+    }
+    owned_operation_error(
+        error,
+        "MySQL owned audit chain verification failed; preserve the target and check its exact configuration and state",
+    )
+}
+
+fn owned_operation_error(error: anyhow::Error, fallback: &'static str) -> anyhow::Error {
+    if let Some(refusal) = error.downcast_ref::<MysqlOwnedPreparationRefusal>() {
+        return (*refusal).into();
+    }
+    if let Some(refusal) = error.downcast_ref::<MysqlProbeError>() {
+        return (*refusal).into();
+    }
+    anyhow!(fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_operation_error_preserves_only_safe_diagnostics() {
+        let fallback = "verification failed";
+        let private_marker = "private endpoint marker";
+        let probe = anyhow!(MysqlProbeError::TimedOut).context(private_marker);
+        let preparation = anyhow!(MysqlOwnedPreparationRefusal::CatalogVisibilityUnconfirmed)
+            .context(private_marker);
+
+        for (source, expected) in [
+            (probe, MysqlProbeError::TimedOut.to_string()),
+            (
+                preparation,
+                MysqlOwnedPreparationRefusal::CatalogVisibilityUnconfirmed.to_string(),
+            ),
+            (anyhow!(private_marker), fallback.to_owned()),
+        ] {
+            assert_eq!(
+                format!("{:#}", owned_operation_error(source, fallback)),
+                expected
+            );
+        }
+        let error = anyhow!(MysqlProbeError::TimedOut).context(private_marker);
+        assert_eq!(
+            format!("{:#}", chain_operation_error(error)),
+            "MySQL owned audit chain verification timed out. Release of the MySQL target lock is unconfirmed"
+        );
+    }
 }

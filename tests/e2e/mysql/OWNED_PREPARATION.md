@@ -212,6 +212,36 @@ pouvoir référencer les tables de la cible et garder `foreign_key_checks` et
    [Descripteur actuel](../../../src/human_authority/manifest.rs) ·
    [Epoch et propriétaire](../../../src/human_authority.rs)
 
+## Vérification en lecture seule d’une chaîne existante
+
+`prepare-mysql-owned --verify-chain` vérifie une cible owned existante sans
+exécuter le chemin de préparation fraîche. Utiliser les mêmes registres,
+tenant, format et UUID que pour l’ancre attendue, puis ajouter cette option à
+la commande habituelle :
+
+```sh
+agentsandbox prepare-mysql-owned \
+  --registry "${QA_MYSQL_OPERATOR_REGISTRY:?}" \
+  --gateway-registry "${QA_MYSQL_GATEWAY_REGISTRY:?}" --tenant "${QA_MYSQL_TENANT:?}" \
+  --schema-version 15 --server-uuid "${QA_MYSQL_SERVER_UUID:?}" \
+  --operation-id "${QA_MYSQL_OPERATION_ID:?}" \
+  --installation-id "${QA_MYSQL_INSTALLATION_ID:?}" \
+  --source-id "${QA_MYSQL_SOURCE_ID:?}" --verify-chain
+```
+
+Cette lecture seule compare le manifeste owned, l’ancre exacte et la chaîne
+d’audit dans un même instantané. Coordonner les opérations d’administration
+du schéma avec le verrou de la cible. Pour les objets créés sous d’autres noms
+hors de cette coordination, le contrôle porte sur l’inventaire observé.
+Le reçu `verification_mode: owned_audit_chain` couvre uniquement ces
+vérifications. Les projections et l’admission d’écriture du gateway gardent
+leurs contrôles propres. `--verify-chain` et `--verify-only` sont exclusifs.
+Sans option, la commande conserve le mode de préparation fraîche.
+La vérification a un budget de huit secondes. Si le délai expire, aucun reçu
+n’est produit et la libération du verrou côté MySQL reste non confirmée.
+Vérifier l’état de la session avant de reprendre l’administration du schéma.
+La recette sur une instance MySQL réelle reste à exécuter.
+
 ## Recettes physiques
 
 - **Libtest `e992a5a1`.** Le sélecteur
