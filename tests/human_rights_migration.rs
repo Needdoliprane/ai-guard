@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
 };
 use uuid::Uuid;
 
@@ -146,18 +146,6 @@ fn refusal(result: anyhow::Result<impl std::fmt::Debug>) -> Option<IdentityFailu
         .downcast_ref::<IdentityFailureV1>()
         .copied()
 }
-fn migrate_cli(path: &Path, backup: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-        .args(["migrate-human-rights", "--data"])
-        .arg(path)
-        .args(["--tenant-id", "tenant-a", "--backup"])
-        .arg(backup)
-        .args(["--confirm-control-stopped", "--max-events", "1000"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
-}
-
 #[test]
 fn new_capabilities_require_the_backed_up_marker_and_survive_reopen() {
     let files = support::private_tempdir();
@@ -174,22 +162,12 @@ fn new_capabilities_require_the_backed_up_marker_and_survive_reopen() {
         );
     }
     assert_eq!(store.integrity().unwrap().head_hash, before.head_hash);
-    drop(store);
-
     let backup = files.path().join("before-rights.backup");
-    let output = migrate_cli(&path, &backup);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["from_version"], 13);
-    assert_eq!(
-        report["to_version"], 13,
-        "the marker never changes the format"
-    );
-    assert!(report["genesis_seq"].as_i64().unwrap() > before.event_count as i64);
+    let report = store.migrate_human_rights_v2(&backup).unwrap();
+    assert_eq!(report.from_version, 13);
+    assert_eq!(report.to_version, 13, "the marker never changes the format");
+    assert!(report.genesis_seq > before.event_count as i64);
+    drop(store);
 
     let upgraded =
         Store::open_existing_for_tenant(&path, "tenant-a", Redactor::new(vec![]), 1000).unwrap();
@@ -219,12 +197,15 @@ fn new_capabilities_require_the_backed_up_marker_and_survive_reopen() {
         Store::open_existing_for_tenant(&path, "tenant-a", Redactor::new(vec![]), 1000).unwrap();
     assert!(reopened.integrity().unwrap().valid);
     assert_eq!(reopened.head().unwrap(), head);
+    let repeated_backup = files.path().join("second.backup");
+    let repeated = reopened
+        .migrate_human_rights_v2(&repeated_backup)
+        .expect_err("the marker is installed once");
     assert!(
-        reopened
-            .migrate_human_rights_v2(&files.path().join("second.backup"))
-            .is_err(),
-        "the marker is installed once"
+        format!("{repeated:#}").contains("already installed"),
+        "{repeated:#}"
     );
+    assert!(!repeated_backup.exists());
     assert_eq!(reopened.head().unwrap(), head);
     drop(reopened);
 
@@ -245,11 +226,13 @@ fn marker_requires_the_worker_registry_marker_and_leaves_the_store_unchanged() {
     let path = files.path().join("tenant.sqlite");
     let store = migrated(&path, false);
     let before = store.integrity().unwrap();
+    let backup = files.path().join("schema9.backup");
+    let missing_registry = store.migrate_human_rights_v2(&backup).unwrap_err();
     assert!(
-        store
-            .migrate_human_rights_v2(&files.path().join("schema9.backup"))
-            .is_err()
+        format!("{missing_registry:#}").contains("formats 10 to 13"),
+        "{missing_registry:#}"
     );
+    assert!(!backup.exists());
     assert_eq!(store.supervision_state().unwrap().schema_version, 9);
     assert_eq!(store.integrity().unwrap().head_hash, before.head_hash);
     assert!(!store.human_rights_installed().unwrap());
@@ -273,24 +256,20 @@ fn legacy_session_prepare_capability_is_explicit_and_survives_reopen() {
         limit: Some(2),
         ..Default::default()
     };
-    let enable = |backup: &Path| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
-        command
-            .arg("enable-legacy-session-prepare")
-            .arg("--data")
-            .arg(&path)
-            .arg("--tenant-id")
-            .arg("tenant-a")
-            .arg("--backup")
-            .arg(backup)
-            .arg("--max-events")
-            .arg("1000")
-            .arg("--confirm-control-stopped");
-        command
+    let enable = |backup: &Path, physical_bytes, capacity_file: Option<&Path>| {
+        Store::open_existing_for_tenant_with_capacity(
+            &path,
+            "tenant-a",
+            Redactor::new(vec![]),
+            1000,
+            physical_bytes,
+            capacity_file,
+        )?
+        .enable_legacy_session_prepare_v1(backup)
     };
     let before_rights = store.head().unwrap();
     drop(store);
-    assert!(!enable(&backup).output().unwrap().status.success());
+    assert!(enable(&backup, DEFAULT_PHYSICAL_BYTES, None).is_err());
     assert!(!backup.exists());
     let store = open(&path);
     assert_eq!(store.head().unwrap(), before_rights);
@@ -303,27 +282,25 @@ fn legacy_session_prepare_capability_is_explicit_and_survives_reopen() {
         .unwrap();
     drop(store);
 
-    assert_cli_refusal(
-        enable(&backup)
-            .arg("--audit-capacity-file")
-            .arg(&capacity)
-            .output()
-            .unwrap(),
-        "audit capacity policy must preserve reserves",
+    let invalid_policy = enable(&backup, DEFAULT_PHYSICAL_BYTES, Some(&capacity)).unwrap_err();
+    assert!(
+        format!("{invalid_policy:#}").contains("audit capacity policy must preserve reserves"),
+        "{invalid_policy:#}"
     );
     assert!(!backup.exists());
     assert_eq!(open(&path).integrity().unwrap().head_hash, before.head_hash);
 
     let exhausted_backup = files.path().join("before-exhausted-prepare.sqlite");
-    assert_cli_refusal(
-        enable(&exhausted_backup)
-            .arg("--audit-max-bytes")
-            .arg(LEGACY_AUDIT_MAX_BYTES.to_string())
-            .arg("--audit-capacity-file")
-            .arg(exhausted_capacity)
-            .output()
-            .unwrap(),
-        "audit capacity protected by control or identity reserves",
+    let exhausted = enable(
+        &exhausted_backup,
+        LEGACY_AUDIT_MAX_BYTES,
+        Some(&exhausted_capacity),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{exhausted:#}")
+            .contains("audit capacity protected by control or identity reserves"),
+        "{exhausted:#}"
     );
     let reopened = open(&path);
     assert!(reopened.integrity().unwrap().valid);
@@ -331,19 +308,8 @@ fn legacy_session_prepare_capability_is_explicit_and_survives_reopen() {
     assert!(reopened.events(&marker).unwrap().is_empty());
     drop(reopened);
 
-    let enabled = enable(&backup)
-        .arg("--audit-max-bytes")
-        .arg(LEGACY_AUDIT_MAX_BYTES.to_string())
-        .arg("--audit-capacity-file")
-        .arg(capacity)
-        .output()
-        .unwrap();
-    assert!(
-        enabled.status.success(),
-        "the explicit Legacy capability installation failed"
-    );
-    let report: agentsandbox::control::MigrationReportV1 =
-        serde_json::from_slice(&enabled.stdout).unwrap();
+    let report = enable(&backup, LEGACY_AUDIT_MAX_BYTES, Some(&capacity))
+        .expect("install the explicit Legacy capability");
     assert_eq!((report.from_version, report.to_version), (10, 10));
     let store = open(&path);
     assert!(store.integrity().unwrap().valid);
@@ -368,7 +334,7 @@ fn legacy_session_prepare_capability_is_explicit_and_survives_reopen() {
     assert_eq!(saved.integrity().unwrap().head_hash, before.head_hash);
     assert!(saved.events(&marker).unwrap().is_empty());
     drop(saved);
-    assert!(!enable(&backup).output().unwrap().status.success());
+    assert!(enable(&backup, DEFAULT_PHYSICAL_BYTES, None).is_err());
     let store = open(&path);
     assert_eq!(store.integrity().unwrap().head_hash, head);
     store
@@ -1634,56 +1600,6 @@ fn grant_reduction_still_revokes_contexts() {
         refusal(store.authorized_resource_grant(&scope, &resource, ResourcePermissionV1::Metadata)),
         Some(IdentityFailureV1::ContextRevoked),
         "a context issued before the withdrawal no longer reads"
-    );
-}
-
-fn cli_error(output: &std::process::Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-#[test]
-fn the_operator_maintenance_requires_its_attestation_and_explains_each_refusal() {
-    let files = support::private_tempdir();
-    let path = files.path().join("tenant.sqlite");
-    let head = migrated(&path, true).head().unwrap();
-    let unattested = Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-        .args(["migrate-human-rights", "--data"])
-        .arg(&path)
-        .args(["--tenant-id", "tenant-a", "--backup"])
-        .arg(files.path().join("unattested.backup"))
-        .args(["--max-events", "1000"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!unattested.status.success());
-    assert!(!files.path().join("unattested.backup").exists());
-    let reopened =
-        Store::open_existing_for_tenant(&path, "tenant-a", Redactor::new(vec![]), 1000).unwrap();
-    assert_eq!(reopened.head().unwrap(), head);
-    assert!(!reopened.human_rights_installed().unwrap());
-    drop(reopened);
-
-    assert!(
-        migrate_cli(&path, &files.path().join("first.backup"))
-            .status
-            .success()
-    );
-    let again = migrate_cli(&path, &files.path().join("second.backup"));
-    assert!(!again.status.success());
-    assert!(
-        cli_error(&again).contains("already installed"),
-        "{}",
-        cli_error(&again)
-    );
-
-    let old_path = files.path().join("schema9.sqlite");
-    drop(migrated(&old_path, false));
-    let old = migrate_cli(&old_path, &files.path().join("schema9.backup"));
-    assert!(!old.status.success());
-    assert!(
-        cli_error(&old).contains("formats 10 to 13"),
-        "{}",
-        cli_error(&old)
     );
 }
 

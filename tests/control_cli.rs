@@ -34,23 +34,6 @@ CREATE TABLE tenant_binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1),ten
 CREATE INDEX events_agent ON events(agent_id,seq);CREATE INDEX events_sandbox ON events(sandbox_id,seq);CREATE INDEX events_project ON events(project_id,seq);CREATE INDEX events_kind ON events(kind,seq);
 INSERT INTO quota VALUES(1,0);INSERT INTO tenant_binding VALUES(1,'local',1);PRAGMA user_version=1;").unwrap();
 }
-async fn migrate(data: &Path, backup: &Path, confirmed: bool) -> std::process::Output {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
-    command
-        .args(["migrate-control", "--tenant-id", "local", "--data"])
-        .arg(data)
-        .arg("--backup")
-        .arg(backup)
-        .kill_on_drop(true);
-    if confirmed {
-        command.arg("--confirm-control-stopped");
-    }
-    tokio::time::timeout(Duration::from_secs(30), command.output())
-        .await
-        .unwrap()
-        .unwrap()
-}
-
 fn write_private(path: &Path, bytes: &[u8]) {
     let mut file = OpenOptions::new()
         .write(true)
@@ -169,7 +152,7 @@ async fn inspect_gateway(data: &Path, runner: &Path, viewer: &Path) -> (Value, S
 }
 
 #[tokio::test]
-async fn migration_cli_preserves_history_and_backup_and_requires_operator_attestation() {
+async fn gateway_reports_audit_before_after_and_from_the_control_backup() {
     let dir = support::private_tempdir();
     let data = dir.path().join("audit.sqlite");
     let backup = dir.path().join("backup.sqlite");
@@ -189,24 +172,18 @@ async fn migration_cli_preserves_history_and_backup_and_requires_operator_attest
     assert_eq!(legacy_status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(legacy_workers["code"], "migration_required");
 
-    assert!(!migrate(&data, &backup, false).await.status.success());
-    assert!(!backup.exists());
-    let result = migrate(&data, &backup, true).await;
-    assert!(
-        result.status.success(),
-        "migration failed: {}",
-        result.status
-    );
-    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(report["from_version"], 1);
-    assert_eq!(report["to_version"], 2);
-    assert_eq!(report["genesis_seq"], original.seq + 1);
+    let source =
+        Store::open_existing_for_tenant(&data, "local", Redactor::new(vec![]), 1000).unwrap();
+    let report = source.migrate_control_v2(&backup).unwrap();
+    assert_eq!((report.from_version, report.to_version), (1, 2));
+    assert_eq!(report.genesis_seq, original.seq + 1);
+    drop(source);
     let (after, migrated_status, migrated_workers) = inspect_gateway(&data, &runner, &viewer).await;
     assert_eq!(migrated_status, StatusCode::OK);
     assert_eq!(migrated_workers["items"], json!([]));
     assert_eq!(after["valid"], true);
     assert_eq!(after["event_count"], 2);
-    assert_eq!(after["head_hash"], report["genesis_hash"]);
+    assert_eq!(after["head_hash"], report.genesis_hash);
     let current = Store::open(&data, Redactor::new(vec![]), 1000).unwrap();
     assert!(current.workers().unwrap().is_empty());
     assert!(current.integrity().unwrap().valid);
@@ -231,50 +208,14 @@ async fn migration_cli_preserves_history_and_backup_and_requires_operator_attest
     assert_eq!(restored_status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(restored_workers["code"], "migration_required");
 
-    assert!(!migrate(&data, &backup, true).await.status.success());
+    let current =
+        Store::open_existing_for_tenant(&data, "local", Redactor::new(vec![]), 1000).unwrap();
+    assert!(current.migrate_control_v2(&backup).is_err());
     assert_eq!(fs::read(&backup).unwrap(), bytes);
 }
 
-#[tokio::test]
-async fn migration_cli_does_not_create_a_missing_source_database() {
-    let dir = support::private_tempdir();
-    let data = dir.path().join("missing.sqlite");
-    let backup = dir.path().join("backup.sqlite");
-    assert!(!migrate(&data, &backup, true).await.status.success());
-    assert!(
-        !data.exists(),
-        "migration must never initialize a mistyped database path"
-    );
-    assert!(!backup.exists());
-}
-
-async fn enable_effects(data: &Path, backup: &Path, confirmed: bool) -> std::process::Output {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
-    command
-        .args([
-            "enable-kubernetes-session-effects",
-            "--tenant-id",
-            "tenant-a",
-            "--data",
-        ])
-        .arg(data)
-        .arg("--backup")
-        .arg(backup)
-        .kill_on_drop(true);
-    if confirmed {
-        command.arg("--confirm-control-stopped");
-    }
-    tokio::time::timeout(Duration::from_secs(60), command.output())
-        .await
-        .unwrap()
-        .unwrap()
-}
-
-/// The offline effect capability maintenance through the real binary, on a
-/// store migrated to format 13. Qualifies no gateway, broker or cluster.
-#[tokio::test]
-async fn effect_capability_cli_requires_attestation_keeps_the_format_and_runs_once() {
-    use agentsandbox::audit::Store;
+#[test]
+fn effect_capability_keeps_the_format_and_runs_once() {
     let dir = support::private_tempdir();
     let data = dir.path().join("audit.sqlite");
     let store = Store::open_for_tenant(&data, "tenant-a", Redactor::new(vec![]), 100_000).unwrap();
@@ -297,31 +238,22 @@ async fn effect_capability_cli_requires_attestation_keeps_the_format_and_runs_on
         migrate(&store, &dir.path().join(format!("before-{}.sqlite", i + 3))).unwrap();
     }
     let head = store.head().unwrap();
-    drop(store);
     let backup = dir.path().join("before-effects.sqlite");
-    assert!(!enable_effects(&data, &backup, false).await.status.success());
-    assert!(!backup.exists(), "no backup without the attestation");
-    let result = enable_effects(&data, &backup, true).await;
-    assert!(
-        result.status.success(),
-        "maintenance failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(report["from_version"], 13);
-    assert_eq!(report["to_version"], 13, "no format change");
-    assert_eq!(report["genesis_seq"], head + 1);
+    let report = store.enable_kubernetes_session_effects_v1(&backup).unwrap();
+    assert_eq!((report.from_version, report.to_version), (13, 13));
+    assert_eq!(report.genesis_seq, head + 1);
     let archived =
         Store::open_existing_for_tenant(&backup, "tenant-a", Redactor::new(vec![]), 100_000)
             .unwrap();
     assert_eq!(archived.head().unwrap(), head);
     // A second run is refused and appends nothing.
     let again = dir.path().join("effects-again.sqlite");
-    assert!(!enable_effects(&data, &again, true).await.status.success());
+    assert!(store.enable_kubernetes_session_effects_v1(&again).is_err());
     assert!(
         !again.exists(),
         "no backup when the capability is already enabled"
     );
+    drop(store);
     let current =
         Store::open_existing_for_tenant(&data, "tenant-a", Redactor::new(vec![]), 100_000).unwrap();
     assert_eq!(current.head().unwrap(), head + 1);

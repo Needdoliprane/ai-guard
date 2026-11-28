@@ -2,10 +2,7 @@
 mod support;
 use agentsandbox::{audit::Store, identity::*, redaction::Redactor};
 use sha2::{Digest, Sha256};
-use std::{
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::path::Path;
 use uuid::Uuid;
 
 fn schema9(path: &Path, capacity: u64) -> Store {
@@ -95,7 +92,7 @@ fn preparation() -> LocalHumanProvisionV1 {
 }
 
 #[test]
-fn explicit_cli_migration_preserves_exact9_backup_and_reopen_without_activation() {
+fn schema10_migration_preserves_exact9_backup_and_reopen_without_activation() {
     let files = support::private_tempdir();
     let path = files.path().join("tenant.sqlite");
     let store = schema9(&path, 1000);
@@ -110,28 +107,9 @@ fn explicit_cli_migration_preserves_exact9_backup_and_reopen_without_activation(
         Some(&IdentityFailureV1::MigrationRequired)
     );
     assert_eq!(store.integrity().unwrap().head_hash, before.head_hash);
-    drop(store);
     let backup = files.path().join("exact9.backup");
-    let output = Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-        .args(["migrate-control", "--data"])
-        .arg(&path)
-        .args(["--tenant-id", "tenant-a", "--backup"])
-        .arg(&backup)
-        .args([
-            "--target-version",
-            "10",
-            "--confirm-control-stopped",
-            "--max-events",
-            "1000",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    store.migrate_human_workers_v10(&backup).unwrap();
+    drop(store);
     let upgraded =
         Store::open_existing_for_tenant(&path, "tenant-a", Redactor::new(vec![]), 1000).unwrap();
     let state = upgraded.supervision_state().unwrap();

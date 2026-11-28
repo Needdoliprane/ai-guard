@@ -103,94 +103,8 @@ enum Command {
     ModelTls(agentsandbox::model_tls::ModelTlsArgs),
     #[command(name = "__model-tls-import", hide = true)]
     InternalModelTlsImport,
-    /// Migrate an offline audit database, preserving a verified new backup.
-    MigrateControl {
-        #[arg(long)]
-        data: PathBuf,
-        #[arg(long)]
-        tenant_id: String,
-        #[arg(long)]
-        backup: PathBuf,
-        /// Exact next schema version: 2 (control), 3 (supervision), 4 (identity), 5 (human read audit), 6 (workloads), 7 (human broker registry reads), 8 (held Kubernetes creates), 9 (held-create policy marker), 10 (human worker registry reads), 11 (effect-free Kubernetes session reservations), 12 (broker checkpoint records), 13 (control-only held-create recovery).
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(2..=13))]
-        target_version: u32,
-        /// Operator attestation: gateway and brokers are stopped; not runtime fencing.
-        #[arg(long, required = true)]
-        confirm_control_stopped: bool,
-        #[arg(long, default_value_t = 100_000)]
-        max_events: u64,
-    },
-    /// Append the human rights marker to an offline audit database that carries
-    /// the worker registry marker (formats 10–13), preserving a verified new
-    /// backup. The format is unchanged; it admits read_memberships,
-    /// read_configuration, launch_session and send_session_message.
-    MigrateHumanRights {
-        #[arg(long)]
-        data: PathBuf,
-        #[arg(long)]
-        tenant_id: String,
-        #[arg(long)]
-        backup: PathBuf,
-        /// Operator attestation: gateway and brokers are stopped; not runtime fencing.
-        #[arg(long, required = true)]
-        confirm_control_stopped: bool,
-        #[arg(long, default_value_t = 100_000)]
-        max_events: u64,
-    },
-    /// Install the Legacy SQLite session preparation capability on a stopped
-    /// Store10–13 with human rights enabled, with a verified new backup.
-    /// The current Store13-to-owned migration refuses a marked source.
-    EnableLegacySessionPrepare {
-        #[arg(long)]
-        data: PathBuf,
-        #[arg(long)]
-        tenant_id: String,
-        #[arg(long)]
-        backup: PathBuf,
-        /// Operator attestation: gateway and brokers are stopped.
-        #[arg(long, required = true)]
-        confirm_control_stopped: bool,
-        #[arg(long, default_value = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG)]
-        max_events: u64,
-        /// Payload byte cap the gateway uses for this SQLite tenant store.
-        #[arg(long, default_value_t = agentsandbox::audit::DEFAULT_PHYSICAL_BYTES)]
-        audit_max_bytes: u64,
-        /// Private audit capacity policy matching the gateway's tenant policy.
-        #[arg(long)]
-        audit_capacity_file: Option<PathBuf>,
-    },
     /// Offline audit retention: install, plan, apply, verify and export archives.
     AuditRetention(agentsandbox::audit::retention::cli::AuditRetentionArgs),
-    /// Enable the Kubernetes session effect ledger on one offline store of
-    /// format 11 to 13, without a format change, after a verified new backup.
-    EnableKubernetesSessionEffects {
-        #[arg(long)]
-        data: PathBuf,
-        #[arg(long)]
-        tenant_id: String,
-        #[arg(long)]
-        backup: PathBuf,
-        /// Operator attestation: gateway and brokers are stopped; not runtime fencing.
-        #[arg(long, required = true)]
-        confirm_control_stopped: bool,
-        #[arg(long, default_value_t = 100_000)]
-        max_events: u64,
-    },
-    /// Migrate the existing offline SSO audit one explicit version with a new backup.
-    MigrateAuthentication {
-        /// Existing private gateway OIDC configuration; no provider contact.
-        #[arg(long)]
-        oidc_config: PathBuf,
-        /// New private backup path; existing destinations are never overwritten.
-        #[arg(long)]
-        backup: PathBuf,
-        /// Exact next format: 2 (verified initial proofs), 3 (native logout terminal reserve), 4 (tenant capacity plan).
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(2..=4))]
-        target_version: u32,
-        /// Operator attestation: all audit consumers are stopped; not runtime fencing.
-        #[arg(long, required = true)]
-        confirm_control_stopped: bool,
-    },
     /// Sonde de santé sans secret, utilisable par le runtime.
     Healthcheck {
         #[arg(long, required = true)]
@@ -1290,173 +1204,6 @@ async fn run() -> Result<()> {
                 )
                 .await?;
         }
-        Command::MigrateControl {
-            data,
-            tenant_id,
-            backup,
-            target_version,
-            confirm_control_stopped,
-            max_events,
-        } => {
-            anyhow::ensure!(
-                confirm_control_stopped,
-                "Stop the control plane and all brokers before migration"
-            );
-            anyhow::ensure!(
-                (1..=1_000_000).contains(&max_events),
-                "invalid audit capacity"
-            );
-            let metadata = std::fs::symlink_metadata(&data)
-                .context("Migration requires an existing audit database")?;
-            anyhow::ensure!(
-                metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() > 0,
-                "Migration requires an existing regular audit database"
-            );
-            let store = Store::open_existing_for_tenant(
-                &data,
-                &tenant_id,
-                Redactor::new(vec![]),
-                max_events,
-            )?;
-            let report = match target_version {
-                2 => store.migrate_control_v2(&backup)?,
-                3 => store.migrate_control_v3(&backup)?,
-                4 => store.migrate_identity_v4(&backup)?,
-                5 => store.migrate_human_access_v5(&backup)?,
-                6 => store.migrate_workload_v6(&backup)?,
-                7 => store.migrate_human_brokers_v7(&backup)?,
-                8 => store.migrate_kubernetes_create_v8(&backup)?,
-                9 => store.migrate_kubernetes_policy_v9(&backup)?,
-                10 => store.migrate_human_workers_v10(&backup)?,
-                11 => store.migrate_kubernetes_session_reservations_v11(&backup)?,
-                12 => store.migrate_broker_checkpoints_v12(&backup)?,
-                13 => store.migrate_kubernetes_recovery_v13(&backup)?,
-                _ => anyhow::bail!("unsupported migration target"),
-            };
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        Command::MigrateHumanRights {
-            data,
-            tenant_id,
-            backup,
-            confirm_control_stopped,
-            max_events,
-        } => {
-            anyhow::ensure!(
-                confirm_control_stopped,
-                "Stop the control plane and all brokers before migration"
-            );
-            anyhow::ensure!(
-                (1..=1_000_000).contains(&max_events),
-                "invalid audit capacity"
-            );
-            let metadata = std::fs::symlink_metadata(&data)
-                .context("Migration requires an existing audit database")?;
-            anyhow::ensure!(
-                metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() > 0,
-                "Migration requires an existing regular audit database"
-            );
-            let store = Store::open_existing_for_tenant(
-                &data,
-                &tenant_id,
-                Redactor::new(vec![]),
-                max_events,
-            )?;
-            let report = store.migrate_human_rights_v2(&backup)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        Command::EnableLegacySessionPrepare {
-            data,
-            tenant_id,
-            backup,
-            confirm_control_stopped,
-            max_events,
-            audit_max_bytes,
-            audit_capacity_file,
-        } => {
-            anyhow::ensure!(
-                confirm_control_stopped,
-                "Stop the control plane and all brokers before this maintenance"
-            );
-            anyhow::ensure!(
-                (1..=1_000_000).contains(&max_events),
-                "invalid audit capacity"
-            );
-            let store = Store::open_existing_for_tenant_with_capacity(
-                &data,
-                &tenant_id,
-                Redactor::new(vec![]),
-                max_events,
-                audit_max_bytes,
-                audit_capacity_file.as_deref(),
-            )?;
-            let report = store.enable_legacy_session_prepare_v1(&backup)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        Command::EnableKubernetesSessionEffects {
-            data,
-            tenant_id,
-            backup,
-            confirm_control_stopped,
-            max_events,
-        } => {
-            anyhow::ensure!(
-                confirm_control_stopped,
-                "Stop the control plane and all brokers before this maintenance"
-            );
-            anyhow::ensure!(
-                (1..=1_000_000).contains(&max_events),
-                "invalid audit capacity"
-            );
-            let metadata = std::fs::symlink_metadata(&data)
-                .context("The maintenance requires an existing audit database")?;
-            anyhow::ensure!(
-                metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() > 0,
-                "The maintenance requires an existing regular audit database"
-            );
-            let store = Store::open_existing_for_tenant(
-                &data,
-                &tenant_id,
-                Redactor::new(vec![]),
-                max_events,
-            )?;
-            let report = store.enable_kubernetes_session_effects_v1(&backup)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        Command::MigrateAuthentication {
-            oidc_config,
-            backup,
-            target_version,
-            confirm_control_stopped,
-        } => {
-            anyhow::ensure!(
-                confirm_control_stopped,
-                "Stop every authentication audit consumer before migration; --confirm-control-stopped is an operator attestation, not runtime fencing"
-            );
-            let migration = match target_version {
-                2 => "verified_initial_v2",
-                3 => "native_logout_v3",
-                4 => "tenant_capacity_v4",
-                _ => anyhow::bail!("unsupported authentication migration target"),
-            };
-            let report = gateway_config::migrate_authentication(
-                &oidc_config,
-                &backup,
-                target_version,
-                Redactor::new(vec![]),
-            )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "version": 1,
-                    "migration": migration,
-                    "namespace_id": report.namespace_id,
-                    "records": report.records,
-                    "serialized_bytes": report.serialized_bytes,
-                    "head": report.head,
-                }))?
-            );
-        }
         Command::Dashboard(args) => {
             validate_bind(args.listen, args.container_listen)?;
             anyhow::ensure!(
@@ -1778,7 +1525,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_session_maintenance_matches_gateway_audit_event_default() {
+    fn legacy_session_target_matches_gateway_audit_event_default() {
         use agentsandbox::identity_cli::{HumanArgs, HumanCommand};
 
         let gateway = Cli::try_parse_from(["agentsandbox", "gateway"]).unwrap();
@@ -1803,14 +1550,6 @@ mod tests {
             .unwrap()
             .command
         };
-        assert!(matches!(
-            parse(&["enable-legacy-session-prepare", "--backup", "before.sqlite"]),
-            Command::EnableLegacySessionPrepare {
-                max_events: 100_000,
-                ..
-            }
-        ));
-
         let target = [
             "human",
             "provision-legacy-session-target",
@@ -1966,39 +1705,27 @@ mod tests {
     }
 
     #[test]
-    fn migration_cli_accepts_12_and_preserves_default_and_upper_bound() {
-        let base = [
-            "agentsandbox",
+    fn v1_omits_legacy_database_conversion_commands() {
+        let removed = [
             "migrate-control",
-            "--data",
-            "fixture.sqlite",
-            "--tenant-id",
-            "tenant-a",
-            "--backup",
-            "fixture-backup.sqlite",
-            "--confirm-control-stopped",
+            "migrate-authentication",
+            "migrate-human-rights",
+            "enable-legacy-session-prepare",
+            "enable-kubernetes-session-effects",
         ];
-        let parsed = Cli::try_parse_from(base).unwrap();
-        assert!(matches!(
-            parsed.command,
-            Command::MigrateControl {
-                target_version: 2,
-                ..
-            }
-        ));
-        for target in ["11", "12", "13"] {
-            let parsed = Cli::try_parse_from(base.into_iter().chain(["--target-version", target]))
-                .expect("explicit supported migration target");
-            let Command::MigrateControl { target_version, .. } = parsed.command else {
-                panic!("migration command required");
+        let help = Cli::command().render_long_help().to_string();
+        for command in removed {
+            let Err(error) = Cli::try_parse_from(["agentsandbox", command]) else {
+                panic!("obsolete conversion command accepted: {command}");
             };
-            assert_eq!(target_version.to_string(), target);
-        }
-        for unknown in ["1", "14", "4294967295"] {
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
             assert!(
-                Cli::try_parse_from(base.into_iter().chain(["--target-version", unknown])).is_err()
+                !help.contains(command),
+                "obsolete command in help: {command}"
             );
         }
+        assert!(help.contains("human-sources"));
+        assert!(help.contains("audit-retention"));
     }
 
     #[test]
