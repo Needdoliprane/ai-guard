@@ -129,6 +129,62 @@ struct RecoveredFull3WorkerClaim {
     claim_receipt: MutationReceiptV1,
 }
 
+#[derive(Clone, Copy)]
+enum Full3ClaimRead {
+    StartStatus,
+    Terminal,
+}
+
+impl Full3ClaimRead {
+    fn stop_receipts(
+        self,
+        prefix: &ConfirmedCancelPrefixV1,
+        expected_last: Uuid,
+    ) -> JournalResult<(&LocalCommandReceiptV1, &LocalCommandReceiptV1)> {
+        let first = prefix.receipts().first().ok_or(JournalError::Conflict)?;
+        let last = prefix
+            .receipts()
+            .last()
+            .filter(|receipt| receipt.command_id() == expected_last)
+            .ok_or(JournalError::Conflict)?;
+        let correlation = match self {
+            Self::StartStatus => first,
+            Self::Terminal => last,
+        };
+        Ok((first, correlation))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn full3_start_and_terminal_bound_the_claim_by_the_first_applicable_stop() {
+    let receipt = |id, revision| LocalCommandReceiptV1 {
+        command_id: Uuid::from_u128(id),
+        input_hash: format!("{id:064x}"),
+        head: RevisionRefV1::new(revision, &format!("{revision:064x}")).unwrap(),
+    };
+    let first = receipt(20, 3);
+    let last = receipt(10, 5);
+    let prefix = ConfirmedCancelPrefixV1 {
+        head: last.head().clone(),
+        receipts: vec![first.clone(), last.clone()],
+    };
+    for (read, correlation) in [
+        (Full3ClaimRead::StartStatus, &first),
+        (Full3ClaimRead::Terminal, &last),
+    ] {
+        let (claim_stop, returned_stop) = read.stop_receipts(&prefix, last.command_id()).unwrap();
+        assert_eq!(claim_stop.command_id(), first.command_id());
+        assert_eq!(claim_stop.head(), first.head());
+        assert_eq!(returned_stop.command_id(), correlation.command_id());
+        assert_eq!(returned_stop.head(), correlation.head());
+    }
+    assert!(matches!(
+        Full3ClaimRead::Terminal.stop_receipts(&prefix, first.command_id()),
+        Err(JournalError::Conflict)
+    ));
+}
+
 impl Full3WorkerTerminalEvidenceV1 {
     pub(in crate::broker) fn scope(&self) -> &JournalScopeV1 {
         self.report.scope()
@@ -433,6 +489,7 @@ impl StopJobSnapshotV1 {
             &self.head,
             command,
             binding,
+            Full3ClaimRead::StartStatus,
         )?;
         self.revalidate()?;
         let Some(recovered) = recovered else {
@@ -1788,7 +1845,13 @@ impl StopRecoveryReportV1 {
         }
         let recovered = self
             .reader
-            .read_full3_worker_claim_before_stop(operation, head, stop_command, expected_binding)?
+            .read_full3_worker_claim_before_stop(
+                operation,
+                head,
+                stop_command,
+                expected_binding,
+                Full3ClaimRead::Terminal,
+            )?
             .ok_or(JournalError::Conflict)?;
         self.revalidate_full3_observation_lease()?;
         Ok(recovered)
@@ -1803,6 +1866,7 @@ impl StopRecoveryReaderV1 {
         head: &RevisionRefV1,
         stop_command: Uuid,
         expected_binding: &Full3RegistrationBindingV1,
+        read: Full3ClaimRead,
     ) -> JournalResult<Option<RecoveredFull3WorkerClaim>> {
         let (Some(job), None, false) = self.read_job(
             operation,
@@ -1837,11 +1901,7 @@ impl StopRecoveryReaderV1 {
             return Err(JournalError::Conflict);
         }
         let stop_prefix = job.cancel_prefix(target)?;
-        let stop = stop_prefix
-            .receipts()
-            .iter()
-            .find(|receipt| receipt.command_id() == stop_command)
-            .ok_or(JournalError::Conflict)?;
+        let (first_stop, stop) = read.stop_receipts(&stop_prefix, stop_command)?;
         let metadata = job.metadata.as_ref().ok_or(JournalError::Corrupt)?;
         let v5 = metadata
             .checkpoint
@@ -1880,6 +1940,13 @@ impl StopRecoveryReaderV1 {
             .ok_or(JournalError::Corrupt)?;
         let initial = prefix.first().ok_or(JournalError::Corrupt)?;
         let before_stop = prefix.last().ok_or(JournalError::Corrupt)?;
+        let before_first_stop = first_stop
+            .head()
+            .revision()
+            .checked_sub(1)
+            .and_then(|revision| usize::try_from(revision).ok())
+            .and_then(|index| prefix.get(index))
+            .ok_or(JournalError::Corrupt)?;
         let directory = fscheck(self.jobs.persistent_child(&operation.to_string(), false))?
             .ok_or(JournalError::Interrupted)?;
         let pointer = self
@@ -1897,44 +1964,45 @@ impl StopRecoveryReaderV1 {
         if canonical(&expected)? != pointer.bytes() {
             return Err(JournalError::Conflict);
         }
-        let mut verifier = confirmed::ChainVerifierV1::new_with_launch_profile(
-            &self.scope,
-            &self.control,
-            &metadata.intent,
-            &metadata.binding,
-            initial,
-            metadata.launch_binding.as_ref(),
-        )?;
+        let new_verifier = || {
+            confirmed::ChainVerifierV1::new_with_launch_profile(
+                &self.scope,
+                &self.control,
+                &metadata.intent,
+                &metadata.binding,
+                initial,
+                metadata.launch_binding.as_ref(),
+            )
+        };
+        let mut verifier = new_verifier()?;
         for reference in prefix {
             let revision = reference.revision();
             let file = self
                 .read_file(&directory, &revision_name(revision), CHECKPOINT)?
                 .ok_or(JournalError::Interrupted)?;
             verifier.push(revision, file.bytes())?;
+            // Terminal observation can name a later STOP. Its claim must
+            // already be acknowledged before this Arm's first applicable STOP.
+            if reference == before_first_stop && reference != before_stop {
+                let first_prefix = verifier.finish(before_first_stop)?;
+                let first_operations = full3_operations_at_stop(&first_prefix, binding)?;
+                let first_claim = first_operations
+                    .get(claim_index)
+                    .ok_or(JournalError::Interrupted)?;
+                if canonical(first_claim)? != canonical(claim)? {
+                    return Err(JournalError::Conflict);
+                }
+                verifier = new_verifier()?.with_verified_prefix(first_prefix);
+            }
         }
         let prefix = verifier.finish(before_stop)?;
-        let prior = prefix
-            .payload
-            .retirement()
-            .ok_or(JournalError::UnsupportedVersion)?;
-        let prior_binding = prior
-            .bindings()
-            .iter()
-            .find(|entry| entry.arm_id() == binding.arm_id())
-            .ok_or(JournalError::Interrupted)?;
-        let prior_operations = prior
-            .outbox()
-            .lifecycle()
-            .broker()
-            .supervision()
-            .operations();
+        let prior_operations = full3_operations_at_stop(&prefix, binding)?;
         let prior_claim = prior_operations
             .get(claim_index)
             .ok_or(JournalError::Interrupted)?;
         let before = prefix.payload.runner().broker_context();
         let current = metadata.checkpoint.runner().broker_context();
-        if canonical(prior_binding)? != canonical(binding)?
-            || before.binding != Some(target.authority())
+        if before.binding != Some(target.authority())
             || before.tenant_id != Some(self.scope.tenant_id())
             || current.tenant_id != before.tenant_id
             || current.binding != before.binding
@@ -2023,6 +2091,30 @@ impl StopRecoveryReaderV1 {
             claim_receipt,
         }))
     }
+}
+
+fn full3_operations_at_stop<'a>(
+    prefix: &'a confirmed::ConfirmedChainV1,
+    binding: &Full3RegistrationBindingV1,
+) -> JournalResult<&'a [SupervisionOperationV1]> {
+    let checkpoint = prefix
+        .payload
+        .retirement()
+        .ok_or(JournalError::UnsupportedVersion)?;
+    let prior_binding = checkpoint
+        .bindings()
+        .iter()
+        .find(|entry| entry.arm_id() == binding.arm_id())
+        .ok_or(JournalError::Interrupted)?;
+    if canonical(prior_binding)? != canonical(binding)? {
+        return Err(JournalError::Conflict);
+    }
+    Ok(checkpoint
+        .outbox()
+        .lifecycle()
+        .broker()
+        .supervision()
+        .operations())
 }
 
 /// Compare the claim across two verified checkpoints. An ACK can also advance
