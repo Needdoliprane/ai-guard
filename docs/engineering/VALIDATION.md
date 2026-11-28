@@ -92,6 +92,16 @@ l’issue native reste inconnue, ainsi que l’absence d’un second START.
 La confirmation terminale requiert ensuite la preuve durable de
 l’émission exacte par le moteur et sa lecture après redémarrage.
 
+Le conducteur de développement Docker Full3 `b169c431` (arbre
+`ddb95c34`) passe `cargo check --locked --offline --test broker_runtime
+--features mysql-storage` sur macOS ARM64 en 2,022 s. Son scénario
+sélectionne le même gardien en Fresh puis Existing après perte du
+broker et confronte le STOP, le claim et le quota à l’issue Unknown.
+L’interruption intervient après observation de Running. La perte
+d’une réponse START en vol et le nombre d’émissions restent hors de
+ce scénario. Exécution du conducteur moteur `NOT_RUN`. Reçu
+`d3d6d2d1…95e0`, archive `8a271180…0481`.
+
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
@@ -624,6 +634,18 @@ types avec la même commande en 111,949 s. Il propage l’échéance de
 préparation jusqu’au verrou source existant, aux ouvertures SQLite et
 aux transactions d’inspection. Les tests propres à ce gel restent
 `NOT_RUN`. Reçu `32ab9f84…1085`, archive `233fca92…cf2e`.
+
+Le gel de développement `a28961d7` (arbre `e18e267d`) construit un
+libtest neuf `121fa292…b41c` sur macOS ARM64. Les dix sélecteurs
+exacts passent sur ce binaire. Ils couvrent les trames V1, l’aperçu
+privé et son refus après changement de grant, l’expiration des
+lectures, le registre resté vide pendant l’aperçu Unix et la
+réouverture physique après COMMIT avec les limites gardées A/B.
+Minimum 8 987 784 Kio. Reçu `8320bc6a…2840`, archive
+`dad7a50b…d13c`. L’assemblage reste sur sa branche de
+développement. Le journal d’intention d’union, le démarrage
+opérateur normal et la migration des configurations existantes
+gardent leurs recettes distinctes.
 
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
