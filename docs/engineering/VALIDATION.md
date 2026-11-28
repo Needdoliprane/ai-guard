@@ -1,5 +1,29 @@
 # Validation courante
 
+## 28 novembre 2026 — lecture nominative auditée et réouverture SQLite
+
+Le gel `ac67db8270016851dd795473c7917fd94e394527` (arbre
+`2dbc516d44e332e2b9216d5305e35197c0ef1fcd`) passe le canari processus
+**1/1** en 17,63 s sur macOS ARM64. Le CLI initialise une base privée neuve,
+connecte l’opérateur au véritable gateway et lit ses ressources. Le reçu de
+cette lecture correspond à l’événement SQLite `control.identity.access`.
+Après arrêt et redémarrage du gateway, le test retrouve le même inode,
+le même opérateur et le même événement avec son empreinte et sa séquence
+d’origine. Les deux artefacts Cargo ont été construits sur ce gel.
+[Canari local](../../tests/v1_fresh_owned_gateway.rs)
+
+Docker Compose 5.7.1 a évalué les deux fichiers Compose livrés pour Docker
+et Podman sur le même gel, avec un environnement fictif. Le mode par défaut
+omet l’initialiseur. Le mode création place l’initialiseur sans réseau et
+le gateway sous le même UID/GID sur le même volume. Les ports sont publiés
+sur loopback. La qualification avec un conteneur reste ouverte sur chaque
+moteur.
+
+Le manifeste privé du canari vérifie six pièces et a pour SHA-256
+`f46b61e2576a4a2e2e11a70ebc890756e70adc354b38f581a3580857e3e03731`.
+Le manifeste des contrôles Compose vérifie sept pièces et a pour SHA-256
+`e40ffa8b19061d8985f1be3ae2c1a15d8e3205f0c276d43c38655ff85cfa548c`.
+
 ## 28 novembre 2026 — collecte Claude hors ligne et reprise Full3 logicielle
 
 Le gel `b0c34340946590fe5f1247708d2b7468f2852855` passe le contrôle
