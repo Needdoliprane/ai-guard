@@ -473,6 +473,16 @@ de la politique configurée. Reçu privé `50ce6e80…e6bc0`, archive
 `1ea05a6d…6881`. Le chemin d’append du Store16 devra encore exercer
 ces bornes dans le même snapshot que le rejeu des réservations.
 
+Sur `a47a8fca` (arbre `01570f50`), trois oracles vérifient la
+quiescence en présence d’un échec de nettoyage inscrit. Le prévol
+attend un résultat positif dans le même historique de worker ou
+pour le même Arm de helper. L’oracle worker écrit les résultats
+sur l’ancien format de fixture puis les relit au format 15.
+L’oracle helper écrit les deux résultats sur un Store15 possédé.
+Reçu privé `61b6dfe1…10e8`, archive `adf25703…3dea`. Le chemin
+produit de publication d’un résultat worker sur Source15 reste à
+raccorder, avec une autorité et un reçu exacts.
+
 Le canal CLI doit encore être branché au superviseur. Les chemins de
 publication du changement sur l’union de Stores et de reprise après
 crash restent à intégrer et qualifier. Le candidat produit conserve son
