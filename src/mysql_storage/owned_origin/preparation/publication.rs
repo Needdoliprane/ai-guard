@@ -175,8 +175,11 @@ async fn verify_snapshot(
                 let anchor = replay_anchored_chain(&mut tx, &head, draft).await?;
                 let rows: Vec<Row> = tx
                     .query(
-                        "SELECT singleton,source_id,anchor_seq,anchor_hash,incarnation_seq \
-                         FROM review_authority_meta ORDER BY singleton LIMIT 2",
+                        "SELECT r.singleton,r.source_id,r.anchor_seq,r.anchor_hash, \
+                                r.incarnation_seq,r.incarnation_hash,e.hash \
+                         FROM review_authority_meta r \
+                         LEFT JOIN ai_guard_audit_event e ON e.seq=r.incarnation_seq \
+                         ORDER BY r.singleton LIMIT 2",
                     )
                     .await
                     .map_err(driver_error)?;
@@ -244,7 +247,15 @@ async fn replay_anchored_chain(
     Ok(anchor)
 }
 
-type ReviewReferenceColumns = (u8, Vec<u8>, i64, Vec<u8>, Option<i64>);
+type ReviewReferenceColumns = (
+    u8,
+    Vec<u8>,
+    i64,
+    Vec<u8>,
+    Option<i64>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
 
 fn require_review_references(
     rows: &[ReviewReferenceColumns],
@@ -254,7 +265,7 @@ fn require_review_references(
 ) -> Result<()> {
     match rows {
         [] => Ok(()),
-        [(singleton, source, seq, hash, incarnation_seq)] => {
+        [(singleton, source, seq, hash, incarnation_seq, incarnation_hash, event_hash)] => {
             ensure!(
                 *singleton == 1
                     && source.as_slice() == source_id.to_string().as_bytes()
@@ -266,6 +277,15 @@ fn require_review_references(
             ensure!(
                 incarnation_seq.is_none_or(|seq| (1..=verified_head_seq).contains(&seq)),
                 "MySQL Review authority incarnation reference is outside the verified audit chain"
+            );
+            let matches_incarnation = match (incarnation_seq, incarnation_hash, event_hash) {
+                (None, None, None) => true,
+                (Some(_), Some(recorded), Some(verified)) => recorded == verified,
+                _ => false,
+            };
+            ensure!(
+                matches_incarnation,
+                "MySQL Review authority incarnation receipt differs from the verified audit chain"
             );
             Ok(())
         }
@@ -577,7 +597,15 @@ mod tests {
             let [genesis, published] = origin_rows(&draft)?;
             let tail = encoded_origin_row(3, published.4.clone(), Event::new("qa.mysql.history"))?;
             let source = b"00000000-0000-0000-0000-00000000abcd".to_vec();
-            let exact = (1, source.clone(), 2, published.4.as_bytes().to_vec(), None);
+            let exact = (
+                1,
+                source.clone(),
+                2,
+                published.4.as_bytes().to_vec(),
+                None,
+                None,
+                None,
+            );
             let head = AuditHead {
                 seq: 3,
                 hash: tail.4.clone(),
@@ -593,11 +621,26 @@ mod tests {
             verify(&[])?;
             verify(std::slice::from_ref(&exact))?;
 
+            let tail_hash = replayed.hash.into_bytes();
             let mut linked = exact.clone();
             linked.4 = Some(3);
+            linked.5 = Some(tail_hash.clone());
+            linked.6 = Some(tail_hash.clone());
             verify(std::slice::from_ref(&linked))?;
+
+            let mut wrong_hash = linked.clone();
+            wrong_hash.5 = Some(exact.3.clone());
+            assert!(verify(&[wrong_hash]).is_err());
+            let mut missing_hash = linked.clone();
+            missing_hash.5 = None;
+            assert!(verify(&[missing_hash]).is_err());
+            let mut missing_sequence = exact.clone();
+            missing_sequence.5 = Some(tail_hash.clone());
+            assert!(verify(&[missing_sequence]).is_err());
+
             for absent_sequence in [0, 4] {
                 linked.4 = Some(absent_sequence);
+                linked.6 = None;
                 let error = verify(std::slice::from_ref(&linked))
                     .expect_err("incarnation reference must resolve in the verified chain");
                 assert_eq!(
@@ -606,19 +649,20 @@ mod tests {
                 );
             }
 
-            let tail_hash = replayed.hash.into_bytes();
             for divergent in [
-                (1, source.clone(), 3, tail_hash.clone(), None),
-                (1, source.clone(), 3, exact.3.clone(), None),
-                (1, source.clone(), 2, tail_hash, None),
+                (1, source.clone(), 3, tail_hash.clone(), None, None, None),
+                (1, source.clone(), 3, exact.3.clone(), None, None, None),
+                (1, source.clone(), 2, tail_hash, None, None, None),
                 (
                     1,
                     b"00000000-0000-0000-0000-00000000ABCD".to_vec(),
                     2,
                     exact.3.clone(),
                     None,
+                    None,
+                    None,
                 ),
-                (2, source, 2, exact.3.clone(), None),
+                (2, source, 2, exact.3.clone(), None, None, None),
             ] {
                 assert!(verify(&[divergent]).is_err());
             }
