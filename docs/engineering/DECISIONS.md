@@ -1893,8 +1893,8 @@ restent à livrer. [R1](../../docs/setup/audit-retention/README.fr.md)
 
 ## 28 novembre 2026 — G09 Full3, règlement du START après reprise
 
-**Proposition soumise au mainteneur.** Le broker reste l’émetteur unique du
-START. L’adaptateur moteur sépare le résultat de la demande native exacte
+**Décision adoptée par le mainteneur le 28 novembre.** Le broker reste
+l’émetteur unique du START. L’adaptateur moteur sépare la réponse native exacte
 de la durée de vie du transport attaché. La preuve lie le CID, l’Arm, le
 claim, l’émetteur, la génération et le nonce. Le gardien conserve
 l’arrêt de la cible et son échéance d’origine.
