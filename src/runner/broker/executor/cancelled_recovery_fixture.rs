@@ -574,7 +574,10 @@ impl RecoveryFixture {
         case: Case,
         check: impl FnOnce(&Self, &tokio::runtime::Runtime),
     ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        // The synchronous journal assertions run on the test thread. The original
+        // guardian and its authenticated Watch need a driver between block_on calls.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
@@ -597,6 +600,18 @@ impl RecoveryFixture {
         if let Err(panic) = checked {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    pub(super) async fn assert_full3_watch_healthy(&self) {
+        // This fixture has a single assigned slot. The read-only readiness check
+        // verifies both the client's live Watch and the status of its original peer.
+        self.executor
+            .enforcer
+            .full3()
+            .expect("the fixture retains the original Full3 client")
+            .require_admission_ready()
+            .await
+            .expect("the original Full3 Watch must remain healthy across journal assertions");
     }
 
     pub(super) fn observations(
