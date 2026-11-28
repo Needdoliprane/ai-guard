@@ -29,10 +29,13 @@ Le gel de développement `ff65b61f` passe deux tests pour la réception
 Unix avec authentification locale et le refus d’une configuration
 remplacée après drainage. `44f99e7e` compose aussi le prévol des Stores
 et leurs sauvegardes exclusives. Cette composition attend ses tests
-ciblés. Le commit SQLite et la preuve de réouverture restent ouverts.
-Pour le résultat Source15, le writer versionné passe sa fixture.
-La vérification avec deux exécutables et le raccord au broker restent
-ouverts. [Preuves et plafonds](VALIDATION.md#installation-transactionnelle-phase-durable-et-trames-privées).
+ciblés. La branche de développement compose aussi le commit SQLite
+et la confirmation à la réouverture. Ces ports attendent leur
+validation et leur raccord à la reprise de toute l’union.
+Pour Source15, la recette à deux binaires vérifie que l’ancien lecteur
+refuse le premier événement V2 et que le moderne retrouve le reçu.
+Le raccord au broker reste ouvert.
+[Preuves et plafonds](VALIDATION.md#installation-transactionnelle-phase-durable-et-trames-privées).
 
 G10 est validé sur son gel, dix gates restent bloqués et G09 conserve
 l’échec de reprise sur moteur. [Grille de qualification](PRODUCTION_READINESS.md).

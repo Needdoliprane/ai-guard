@@ -519,6 +519,20 @@ du plancher de 8 400 000 Kio. Reçu `7591aac8…0afd`,
 archive `3af3deea…66c0`. La prochaine recette doit attester deux
 exécutables distincts avant d’ouvrir la fixture.
 
+La recette à deux binaires passe ensuite sur macOS ARM64, lecteur
+historique `0a218bad` et lecteur moderne `74ab7d97` (arbre
+`b2670175`). Le binaire moderne est recompilé et épinglé sous
+`c187bf49…9f76`, distinct de l’ancien `1a23e1cd…c64c`. Le
+test parent et les deux invocations historiques rendent RC0.
+Sur le même Store15 jetable, l’ancien lecteur ouvre avant V2,
+puis refuse dans son décodeur après le premier résultat attribué.
+Ses refus préservent l’inode, la tête d’audit et l’incarnation.
+Le nouveau lecteur rouvre le Store et rend le même reçu.
+Minimum disque 8 623 340 Kio. Le reçu automatique a mal classé
+la ligne `1 passed`; le log et le reçu correctif établissent
+PASS 1/1. Reçu `8aa8624d…438a`, archive `5d471506…3aba`.
+Le transport producteur depuis le broker reste à raccorder.
+
 Le même gel donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
 joignent le parcours de refus et la fermeture sur deux Stores et
