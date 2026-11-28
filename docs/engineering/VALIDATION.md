@@ -684,6 +684,15 @@ de fixture. La publication du résultat de toute l’union, l’activation
 opérateur et la réconciliation après redémarrage restent à qualifier.
 G11 conserve BLOCKED.
 
+Le témoin de confirmation d’union `bc05f098` (arbre `c8030abe`)
+passe `cargo check --locked --offline --tests --features mysql-storage`
+sur macOS ARM64 en 52,594 s. Il exige la réouverture physique de tous les
+Stores journalisés. Le premier arbre `59fcb998` échoue sur une assertion
+qui exige le formatage Debug de la génération, reçu `b0fe2f5a…8bd8`.
+Le correctif conserve l’égalité en évitant ce formatage. Reçu
+`cec79a33…a142`, archive `c9c9f703…9796`. Les canaris propres à ce
+témoin restent à exécuter.
+
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
 joignent le parcours de refus et la fermeture sur deux Stores et
