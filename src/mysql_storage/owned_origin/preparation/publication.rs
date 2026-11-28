@@ -587,6 +587,7 @@ mod tests {
             let tail_hash = replayed.hash.into_bytes();
             for divergent in [
                 (1, source.clone(), 3, tail_hash.clone()),
+                (1, source.clone(), 3, exact.3.clone()),
                 (1, source.clone(), 2, tail_hash),
                 (
                     1,
