@@ -1,5 +1,34 @@
 # Validation courante
 
+## 29 novembre 2026 — projections Compose sur Podman rootless
+
+L’image ARM64 de `6831381c` a été construite sur Docker et transférée
+vers Podman rootless. Les deux moteurs confirment l’ID
+`sha256:18ed3b1272d136810c10b0aa6b85aa3899ed238dbd90d57dd41e894e9a52015c`.
+Le premier démarrage Podman a créé un volume neuf puis l’initialiseur
+a quitté avec le code 1. Le journal du conteneur indique un refus
+d’ouverture du dossier privé. Un constat dans le conteneur confirme
+`/data` à 0700, UID 1000, et `/run/secrets` à 0755, UID 0.
+Le gateway n’a pas démarré. Le volume vérifié vide et la configuration
+de cette seule recette ont été retirés après capture des preuves.
+Manifeste du refus `9eef1c705ff2d04617e192a8a95383e5a9de4cc4c00f4d595c74ce3992ea974c`.
+
+Un probe Compose sur le même moteur avec un fichier factice a monté
+une projection en 0444 sous `/app/native-projections`. Le parent a
+conservé le mode 0700 et le propriétaire 1000:1000. Les rendus séparés
+des deux fournisseurs confirment quatre projections pour l’initialiseur
+et une pour le gateway sur `be79a9f1`.
+
+Sur le gel `be79a9f10b182e897e75f94c8135e87b079d30cb`, arbre
+`a4f672a4b0cf8e4dadb34b178e1cc0e5578175f8`, le vrai CLI et le canari
+Store15 ont été liés. **PASS 1/1** en 13,946 s pour l’opérateur et son reçu
+après redémarrage local. Reçu expurgé du verdict
+`df07a3f2cc8f81f47bb2ecf57ba734267067b68a983cc99cff50d134f97dc0b9`.
+Sur le vrai Podman, ce même CLI a aussi refusé le manifeste précédent
+avant de créer une configuration, un volume ou un conteneur.
+Le test complet doit encore démarrer sur l’image reconstruite du gel.
+[Recette Compose](LOCAL_CLOUD_TESTS.md#recette-compose-de-première-installation-sqlite-v1)
+
 ## 29 novembre 2026 — budget borné de lecture locale et reprise du Store15
 
 Le canari chronométré `83358b78` voit l’ancien CLI échouer après
