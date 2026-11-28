@@ -11,7 +11,8 @@
 //! only for a running container whose owned snapshot and authorized spec
 //! revalidate against a fresh inspection (the relay exec checks). The argv is
 //! fixed: no shell, no TTY, no detached exec, literal-empty credential
-//! overrides and the worker UID.
+//! overrides and the worker UID. A Claude session adds one literal, public
+//! capability offer to this exec only.
 #![cfg_attr(not(test), allow(dead_code))]
 use super::relay::{
     EMPTY_EXEC_ENV, RelayExecError, egress::validate_egress_helper_environment,
@@ -22,8 +23,8 @@ use crate::{
     activity_channel::{
         helper::MAX_PENDING_HOOKS,
         wire::{
-            AckV1, BrokerFrameV1, FrameReader, FrameWriter, HelperFrameV1, HelperSequence,
-            PROTOCOL_VERSION, ReadyV1, StatusV1, WireError,
+            AckV1, BrokerFrameV1, CLAUDE_PERMISSION_DENIED_ENV, ClientV1, FrameReader, FrameWriter,
+            HelperFrameV1, HelperSequence, PROTOCOL_VERSION, ReadyV1, StatusV1, WireError,
         },
     },
     egress::{bootstrap_release::HELD_CHALLENGE_ENV, proxy_env::proxy_environment},
@@ -108,6 +109,7 @@ impl ManagedRuntime {
         &self,
         snapshot: OwnedContainerSnapshot,
         authorized: &ContainerSpec,
+        client: ClientV1,
     ) -> std::result::Result<ActivityExecTransport, ActivityExecError> {
         self.validate_handle(&snapshot.handle)
             .map_err(|_| ActivityExecError::Identity)?;
@@ -146,6 +148,7 @@ impl ManagedRuntime {
             self.binding.kind,
             &snapshot.handle.id,
             held,
+            client,
         )?);
         // inspect_facts verified engine authority immediately before the exact
         // inspection; no await follows this incarnation check before spawn.
@@ -156,7 +159,7 @@ impl ManagedRuntime {
             .anchor
             .verify(self.runtime.invocation(), self.binding.kind)
             .map_err(|_| ActivityExecError::Authority)?;
-        ActivityExecTransport::spawn(command, snapshot, retained)
+        ActivityExecTransport::spawn(command, snapshot, retained, client)
     }
 }
 
@@ -193,13 +196,14 @@ fn bind_spec(
 }
 
 /// Docker's non-TTY exec installs no escape proxy; Podman explicitly disables
-/// its detach sequence. Only literal-empty overrides of fixed credential and
-/// configuration names are passed. No secret, shell, fd passing, free command,
-/// TTY or detached exec is admitted.
+/// its detach sequence. Credential and configuration overrides are empty.
+/// A fixed Claude capability offer is scoped to this helper. No secret, shell,
+/// fd passing, free command, TTY or detached exec is admitted.
 fn activity_exec_args(
     kind: RuntimeKind,
     id: &str,
     held: Option<&HeldBootstrapBinding>,
+    client: ClientV1,
 ) -> std::result::Result<Vec<String>, ActivityExecError> {
     if !valid_immutable_id(id) {
         return Err(ActivityExecError::Identity);
@@ -212,6 +216,11 @@ fn activity_exec_args(
     ];
     if kind == RuntimeKind::Podman {
         args.push("--detach-keys=".into());
+    }
+    if client == ClientV1::ClaudeCode {
+        // The checked image environment cannot supply this name. Only this
+        // helper exec receives the offer; older helpers ignore it.
+        args.push(format!("--env={CLAUDE_PERMISSION_DENIED_ENV}=1"));
     }
     args.extend(EMPTY_EXEC_ENV.iter().map(|key| format!("--env={key}=")));
     if let Some(held) = held {
@@ -327,6 +336,7 @@ pub(crate) struct ActivityExecTransport {
     sequence: HelperSequence,
     outstanding: BTreeSet<u64>,
     ready_sent: bool,
+    client: ClientV1,
     snapshot: OwnedContainerSnapshot,
     _profile: Option<RetainedDockerLaunchProfile>,
     state: ActivityExecState,
@@ -346,6 +356,7 @@ impl ActivityExecTransport {
         mut command: Command,
         snapshot: OwnedContainerSnapshot,
         profile: Option<RetainedDockerLaunchProfile>,
+        client: ClientV1,
     ) -> std::result::Result<Self, ActivityExecError> {
         command
             .stdin(Stdio::piped())
@@ -372,6 +383,7 @@ impl ActivityExecTransport {
             sequence: HelperSequence::new(),
             outstanding: BTreeSet::new(),
             ready_sent: false,
+            client,
             snapshot,
             _profile: profile,
             state: if complete {
@@ -389,8 +401,9 @@ impl ActivityExecTransport {
         Err(error)
     }
 
-    /// Read the helper's `hello` within 15 s of the call and answer `ready`.
-    pub(crate) async fn handshake(&mut self) -> std::result::Result<(), ActivityExecError> {
+    /// Read hello, answer ready, and return whether the helper confirmed the
+    /// offered PermissionDenied extension. A legacy hello keeps baseline v1.
+    pub(crate) async fn handshake(&mut self) -> std::result::Result<bool, ActivityExecError> {
         if self.state != ActivityExecState::Open || self.ready_sent {
             return Err(ActivityExecError::Closed);
         }
@@ -404,7 +417,14 @@ impl ActivityExecTransport {
             Ok(Err(error)) => return self.fail(wire(error)),
             Err(_) => return self.fail(ActivityExecError::Timeout),
         };
-        if !matches!(frame, HelperFrameV1::Hello(_)) || self.sequence.accept(&frame).is_err() {
+        let permission_denied = match &frame {
+            HelperFrameV1::Hello(_) => false,
+            HelperFrameV1::HelloWithPermissionDenied(_) if self.client == ClientV1::ClaudeCode => {
+                true
+            }
+            _ => return self.fail(ActivityExecError::Protocol),
+        };
+        if self.sequence.accept(&frame).is_err() {
             return self.fail(ActivityExecError::Protocol);
         }
         let ready = BrokerFrameV1::Ready(ReadyV1 {
@@ -412,7 +432,7 @@ impl ActivityExecTransport {
         });
         self.write(&ready).await?;
         self.ready_sent = true;
-        Ok(())
+        Ok(permission_denied)
     }
 
     /// Next `hook` or `loss` frame, or `None` once the helper ends its stdout.
@@ -729,6 +749,12 @@ mod tests {
             )
         };
         assert_eq!(validate(&facts), Ok(()));
+        let mut inherited_offer = facts.clone();
+        inherited_offer["Config"]["Env"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("AI_GUARD_ACTIVITY_CLAUDE_PERMISSION_DENIED_V1=1"));
+        assert_eq!(validate(&inherited_offer), Err(ActivityExecError::Profile));
         let env = facts["Config"]["Env"].as_array_mut().unwrap();
         env.push(json!("PRIVATE=synthetic-unknown"));
         let error = validate(&facts).unwrap_err();
@@ -744,7 +770,7 @@ mod tests {
 
         for kind in [RuntimeKind::Docker, RuntimeKind::Podman] {
             let cid = "a".repeat(64);
-            let mut expected = activity_exec_args(kind, &cid, None).unwrap();
+            let mut expected = activity_exec_args(kind, &cid, None, ClientV1::Codex).unwrap();
             let user = expected.iter().position(|arg| arg == "--user").unwrap();
             drop(
                 expected.splice(
@@ -762,7 +788,10 @@ mod tests {
                     .map(str::to_owned),
                 ),
             );
-            assert_eq!(activity_exec_args(kind, &cid, held).unwrap(), expected);
+            assert_eq!(
+                activity_exec_args(kind, &cid, held, ClientV1::Codex).unwrap(),
+                expected
+            );
         }
     }
 
@@ -778,7 +807,7 @@ mod tests {
         spec.held_bootstrap.as_mut().unwrap().runtime = RuntimeKind::Podman;
         assert_eq!(
             managed
-                .open_activity_channel(snapshot.clone(), &spec)
+                .open_activity_channel(snapshot.clone(), &spec, ClientV1::ClaudeCode)
                 .await
                 .unwrap_err(),
             ActivityExecError::Authority,
@@ -788,7 +817,7 @@ mod tests {
         held.authority_id = Uuid::from_u128(3);
         assert_eq!(
             managed
-                .open_activity_channel(snapshot.clone(), &spec)
+                .open_activity_channel(snapshot.clone(), &spec, ClientV1::ClaudeCode)
                 .await
                 .unwrap_err(),
             ActivityExecError::Authority,
@@ -797,7 +826,7 @@ mod tests {
         spec.argv.push("changed".into());
         assert_eq!(
             managed
-                .open_activity_channel(snapshot.clone(), &spec)
+                .open_activity_channel(snapshot.clone(), &spec, ClientV1::ClaudeCode)
                 .await
                 .unwrap_err(),
             ActivityExecError::Profile,
@@ -805,7 +834,7 @@ mod tests {
         spec.held_bootstrap = None;
         assert_eq!(
             managed
-                .open_activity_channel(snapshot, &spec)
+                .open_activity_channel(snapshot, &spec, ClientV1::ClaudeCode)
                 .await
                 .unwrap_err(),
             ActivityExecError::Profile,
@@ -815,7 +844,7 @@ mod tests {
     #[test]
     fn docker_and_podman_activity_exec_arguments_are_fixed_and_use_the_exact_cid() {
         let cid = "a".repeat(64);
-        let docker = activity_exec_args(RuntimeKind::Docker, &cid, None).unwrap();
+        let docker = activity_exec_args(RuntimeKind::Docker, &cid, None, ClientV1::Codex).unwrap();
         let expected = vec![
             "exec",
             "--interactive",
@@ -835,10 +864,20 @@ mod tests {
             "serve-v1",
         ];
         assert_eq!(docker, expected);
-        let podman = activity_exec_args(RuntimeKind::Podman, &cid, None).unwrap();
+        let podman = activity_exec_args(RuntimeKind::Podman, &cid, None, ClientV1::Codex).unwrap();
         let mut podman_expected = expected.clone();
         podman_expected.insert(4, "--detach-keys=");
         assert_eq!(podman, podman_expected);
+        for (kind, baseline) in [(RuntimeKind::Docker, docker), (RuntimeKind::Podman, podman)] {
+            let mut claude = activity_exec_args(kind, &cid, None, ClientV1::ClaudeCode).unwrap();
+            let index = claude
+                .iter()
+                .position(|arg| arg == "--env=AI_GUARD_ACTIVITY_CLAUDE_PERMISSION_DENIED_V1=1")
+                .expect("Claude helper offer");
+            assert!(index < claude.iter().position(|arg| arg == &cid).unwrap());
+            claude.remove(index);
+            assert_eq!(claude, baseline);
+        }
         for invalid in [
             "",
             "worker",
@@ -847,7 +886,7 @@ mod tests {
             &"g".repeat(64),
         ] {
             assert_eq!(
-                activity_exec_args(RuntimeKind::Docker, invalid, None),
+                activity_exec_args(RuntimeKind::Docker, invalid, None, ClientV1::Codex),
                 Err(ActivityExecError::Identity)
             );
         }
@@ -872,7 +911,7 @@ mod tests {
         for refused in [owned(&"c".repeat(64), true), owned(&authority, false)] {
             assert_eq!(
                 managed
-                    .open_activity_channel(refused, &authorized)
+                    .open_activity_channel(refused, &authorized, ClientV1::ClaudeCode)
                     .await
                     .unwrap_err(),
                 ActivityExecError::Identity
@@ -882,7 +921,7 @@ mod tests {
         stopped.observation.process.finished_at = Some(chrono::Utc::now().into());
         assert_eq!(
             managed
-                .open_activity_channel(stopped, &authorized)
+                .open_activity_channel(stopped, &authorized, ClientV1::ClaudeCode)
                 .await
                 .unwrap_err(),
             ActivityExecError::Identity
@@ -909,7 +948,7 @@ mod tests {
         for spec in [other_session, import] {
             assert_eq!(
                 managed
-                    .open_activity_channel(snapshot.clone(), &spec)
+                    .open_activity_channel(snapshot.clone(), &spec, ClientV1::ClaudeCode)
                     .await
                     .unwrap_err(),
                 ActivityExecError::Profile
@@ -982,7 +1021,8 @@ mod tests {
             Err(ActivityExecError::Profile)
         );
         // The network never reaches the exec argv (see the golden test above).
-        let argv = activity_exec_args(RuntimeKind::Podman, &"a".repeat(64), None).unwrap();
+        let argv = activity_exec_args(RuntimeKind::Podman, &"a".repeat(64), None, ClientV1::Codex)
+            .unwrap();
         assert!(
             !argv
                 .iter()
@@ -1023,9 +1063,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_transport_handshakes_checks_order_and_acks_only_outstanding_hooks() {
-        let mut transport =
-            ActivityExecTransport::spawn(qa_command("helper"), owned(&"c".repeat(64), true), None)
-                .unwrap();
+        let mut transport = ActivityExecTransport::spawn(
+            qa_command("helper"),
+            owned(&"c".repeat(64), true),
+            None,
+            ClientV1::ClaudeCode,
+        )
+        .unwrap();
         assert_eq!(
             transport.acknowledge(1, StatusV1::Recorded).await,
             Err(ActivityExecError::Closed)
@@ -1037,7 +1081,10 @@ mod tests {
         );
         assert_eq!(transport.snapshot().handle.id, "a".repeat(64));
         skip_to_marker(&mut transport).await;
-        transport.handshake().await.unwrap();
+        assert!(
+            !transport.handshake().await.unwrap(),
+            "legacy hello keeps baseline coverage"
+        );
         let Some(HelperFrameV1::Hook(hook)) = transport.next_frame().await.unwrap() else {
             panic!("expected the first hook");
         };
@@ -1075,11 +1122,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_sequence_gap_fails_the_stream() {
-        let mut transport =
-            ActivityExecTransport::spawn(qa_command("gap"), owned(&"c".repeat(64), true), None)
-                .unwrap();
+        let mut transport = ActivityExecTransport::spawn(
+            qa_command("gap"),
+            owned(&"c".repeat(64), true),
+            None,
+            ClientV1::ClaudeCode,
+        )
+        .unwrap();
         skip_to_marker(&mut transport).await;
-        transport.handshake().await.unwrap();
+        assert!(
+            !transport.handshake().await.unwrap(),
+            "legacy hello keeps baseline coverage"
+        );
         assert_eq!(
             transport.next_frame().await,
             Err(ActivityExecError::Protocol)
@@ -1088,6 +1142,31 @@ mod tests {
         assert_eq!(transport.next_frame().await, Err(ActivityExecError::Closed));
         let closure = transport.close_and_join().await;
         assert!(closure.local_joined);
+    }
+
+    #[tokio::test]
+    async fn the_helper_confirmation_requires_the_claude_exec_offer() {
+        for (case, client, expected) in [
+            ("confirmed", ClientV1::ClaudeCode, Ok(true)),
+            (
+                "unsolicited",
+                ClientV1::Codex,
+                Err(ActivityExecError::Protocol),
+            ),
+        ] {
+            let mut transport = ActivityExecTransport::spawn(
+                qa_command(case),
+                owned(&"c".repeat(64), true),
+                None,
+                client,
+            )
+            .unwrap();
+            skip_to_marker(&mut transport).await;
+            assert_eq!(transport.handshake().await, expected);
+            let closure = transport.close_and_join().await;
+            assert!(closure.local_joined && !closure.cli_kill_requested);
+            assert_eq!(closure.cli_exit_code, Some(0));
+        }
     }
 
     fn write_frame_sync<F: crate::activity_channel::wire::Frame>(frame: &F) {
@@ -1114,6 +1193,25 @@ mod tests {
             let mut stdout = std::io::stdout().lock();
             stdout.write_all(b"QA_READY\n").unwrap();
             stdout.flush().unwrap();
+        }
+        if matches!(case.as_str(), "confirmed" | "unsolicited") {
+            write_frame_sync(&HelperFrameV1::HelloWithPermissionDenied(HelloV1 {
+                version: 1,
+            }));
+            let mut reply = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut reply).unwrap();
+            if case == "confirmed" {
+                assert_eq!(
+                    reply,
+                    encode_framed(&BrokerFrameV1::Ready(ReadyV1 { version: 1 })).unwrap()
+                );
+            } else {
+                assert!(
+                    reply.is_empty(),
+                    "unoffered confirmation must not receive ready"
+                );
+            }
+            std::process::exit(0);
         }
         write_frame_sync(&HelperFrameV1::Hello(HelloV1 { version: 1 }));
         assert!(matches!(read_frame_sync(), BrokerFrameV1::Ready(_)));

@@ -3,7 +3,7 @@
 //! broker channel. Sockets, pipes and processes are real; no provider runs.
 use super::{
     LOSS_DIRECTORY, SOCKET_NAME,
-    helper::{HelperError, MAX_PENDING_HOOKS, serve},
+    helper::{HelperError, MAX_PENDING_HOOKS, serve_with_permission_denied},
     hook::{self, BLOCKED_LINE, EXIT_BLOCK, EXIT_CONTINUE, EXIT_USAGE, HookSettings},
     wire::*,
 };
@@ -371,6 +371,30 @@ fn the_helper_stream_needs_one_hello_then_contiguous_sequence_numbers() {
     }
 }
 
+#[test]
+fn only_the_confirming_hello_extends_the_legacy_event_vocabulary() {
+    let legacy = br#"{"type":"hello","version":1}"#;
+    let extended = br#"{"type":"hello_with_permission_denied","version":1}"#;
+    let denial = HelperFrameV1::Hook(HookV1 {
+        seq: 1,
+        submit: submit(ClientV1::ClaudeCode, EventV1::PermissionDenied, "{}"),
+    });
+    for (hello, expected) in [
+        (legacy.as_slice(), Err(WireError::Protocol)),
+        (extended.as_slice(), Ok(())),
+    ] {
+        let frame = decode_body::<HelperFrameV1>(hello).unwrap();
+        assert_eq!(encode_body(&frame).unwrap(), hello);
+        let mut sequence = HelperSequence::new();
+        sequence.accept(&frame).unwrap();
+        assert_eq!(sequence.accept(&denial), expected);
+        assert!(
+            sequence.accept(&frame).is_err(),
+            "a second hello is refused"
+        );
+    }
+}
+
 // ---------------------------------------------------------- hook submission
 
 #[test]
@@ -490,6 +514,7 @@ fn fixture_root() -> (tempfile::TempDir, Directory) {
 }
 
 struct Broker {
+    permission_denied: bool,
     reader: FrameReader<HelperFrameV1>,
     writer: FrameWriter,
     input: OwnedReadHalf,
@@ -497,12 +522,25 @@ struct Broker {
 }
 impl Broker {
     fn start(root: Directory) -> (Self, JoinHandle<Result<(), HelperError>>) {
+        Self::start_with_permission_denied(root, false)
+    }
+
+    fn start_with_permission_denied(
+        root: Directory,
+        permission_denied: bool,
+    ) -> (Self, JoinHandle<Result<(), HelperError>>) {
         let (broker, helper) = UnixStream::pair().unwrap();
         let (input, output) = helper.into_split();
-        let task = tokio::spawn(serve(root, input, output));
+        let task = tokio::spawn(serve_with_permission_denied(
+            root,
+            input,
+            output,
+            permission_denied,
+        ));
         let (input, output) = broker.into_split();
         (
             Self {
+                permission_denied,
                 reader: FrameReader::new(),
                 writer: FrameWriter::new(),
                 input,
@@ -532,8 +570,14 @@ impl Broker {
     }
 
     async fn send_ready(&mut self) -> anyhow::Result<()> {
+        let hello = HelloV1 { version: 1 };
+        let expected = if self.permission_denied {
+            HelperFrameV1::HelloWithPermissionDenied(hello)
+        } else {
+            HelperFrameV1::Hello(hello)
+        };
         anyhow::ensure!(
-            self.read_frame().await? == Some(HelperFrameV1::Hello(HelloV1 { version: 1 })),
+            self.read_frame().await? == Some(expected),
             "expected the helper hello"
         );
         self.write_frame(BrokerFrameV1::Ready(ReadyV1 { version: 1 }))
@@ -605,6 +649,39 @@ async fn hello_precedes_any_socket_and_eof_before_ready_ends_cleanly() {
     drop(broker);
     assert_eq!(join(task).await, Ok(()));
     assert!(!root.path().join(SOCKET_NAME).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_broker_reports_the_unrecorded_denial_and_still_acknowledges_the_next_gate() {
+    let (_temporary, root) = fixture_root();
+    let (mut broker, task) = Broker::start(root.clone());
+    broker.ready().await;
+    let denied = hook_process(root.path(), "claude-code PermissionDenied", b"{}").await;
+    assert_eq!(denied.code, Some(EXIT_CONTINUE));
+    assert!(denied.stderr.is_empty() && denied.stdout_after_start.is_empty());
+    // The legacy broker sees the real unrecorded marker as its first frame.
+    assert_eq!(
+        broker.next().await,
+        Some(HelperFrameV1::Loss(LossV1 {
+            seq: 1,
+            count: 1,
+            reason: LossReasonV1::ClientUnrecorded,
+        }))
+    );
+    let mut neighbor = client(&root).await;
+    let gate = submit(ClientV1::ClaudeCode, EventV1::PreToolUse, "{}");
+    send_submit(&mut neighbor, gate.clone()).await;
+    assert_eq!(
+        broker.hook().await,
+        HookV1 {
+            seq: 2,
+            submit: gate
+        }
+    );
+    broker.ack(2, StatusV1::Recorded).await;
+    assert_eq!(reply(&mut neighbor).await, Some(StatusV1::Recorded));
+    drop(broker);
+    assert_eq!(join(task).await, Ok(()));
 }
 
 #[tokio::test]
@@ -1073,7 +1150,9 @@ impl HookTransport for PumpBroker<'_> {
                 reason: format!("{:?}", loss.reason),
             })),
             None => Ok(None),
-            Some(HelperFrameV1::Hello(_)) => anyhow::bail!("duplicate helper hello"),
+            Some(HelperFrameV1::Hello(_) | HelperFrameV1::HelloWithPermissionDenied(_)) => {
+                anyhow::bail!("duplicate helper hello")
+            }
         }
     }
 
@@ -1099,7 +1178,8 @@ async fn collect_claude_hook(
     after_ready: impl FnOnce() -> anyhow::Result<()>,
     mut before_ack: impl FnMut(u64, HookAck) + Send,
 ) -> anyhow::Result<(HookPumpOutcome, ChildObservation)> {
-    let (mut broker, mut helper) = Broker::start(root.clone());
+    let (mut broker, mut helper) =
+        Broker::start_with_permission_denied(root.clone(), event == EventV1::PermissionDenied);
     // Keep the task handles outside the exchange timeout for bounded cleanup.
     let mut child = None;
     let result = timeout(WAIT, async {
@@ -1358,6 +1438,87 @@ async fn recorded_claude_session_start_is_durable_with_control_context_before_ac
     assert_eq!(child.result.code, Some(EXIT_CONTINUE));
     assert!(child.result.stderr.is_empty() && child.result.stdout_after_start.is_empty());
     assert_eq!(child.loss_entries, 0, "the wrapper must receive the ACK");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_permission_denial_is_spooled_as_declared_before_ack() -> anyhow::Result<()> {
+    let event = EventV1::PermissionDenied;
+    assert!(!event.is_gate());
+    assert!(!ClientV1::Codex.supports(event));
+    let (_helper_dir, helper) = fixture_root();
+    let (_spool_dir, spool) = fixture_root();
+    let (_snapshot_dir, snapshot) = fixture_root();
+    let session = uuid::Uuid::new_v4();
+    let collector = claude_hook_collector(&spool, session, ActivityLimits::default());
+    let name = crate::provider_activity::spool::spool_name(session);
+    let copy = snapshot.path().join(&name);
+    let mut receipts = Vec::new();
+    let (outcome, child) = collect_claude_hook(
+        &helper,
+        &collector,
+        event,
+        br#"{
+          "hook_event_name": "PermissionDenied",
+          "session_id": "fixture-provider-session",
+          "permission_mode": "auto",
+          "transcript_path": "/fixture/provider-transcript",
+          "tool_name": "Read",
+          "tool_use_id": "fixture-tool",
+          "tool_input": {"file_path": "/fixture/unrequested-read"},
+          "reason": "fixture read denied"
+        }"#,
+        || Ok(()),
+        |seq, ack| receipts.push((seq, ack, std::fs::copy(spool.path().join(&name), &copy))),
+    )
+    .await?;
+    let [(seq, ack, copied)] = receipts.as_slice() else {
+        anyhow::bail!("expected one acknowledgement, got {}", receipts.len());
+    };
+    assert_eq!((*seq, *ack), (1, HookAck::Recorded));
+    assert!(copied.as_ref().is_ok_and(|bytes| *bytes > 0));
+    assert_eq!(
+        outcome,
+        HookPumpOutcome {
+            hooks: 1,
+            recorded: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(child.ack, HookAck::Recorded);
+    assert_eq!(child.result.code, Some(EXIT_CONTINUE));
+    assert!(child.result.stderr.is_empty() && child.result.stdout_after_start.is_empty());
+    assert_eq!(child.loss_entries, 0);
+
+    let encoded = std::fs::read_to_string(copy)?;
+    assert!(!encoded.contains("/fixture/provider-transcript"));
+    assert!(!encoded.contains("/fixture/unrequested-read"));
+    let (prefix, recovery) = ActivitySpool::reopen(&snapshot, session)?;
+    assert_eq!(
+        (recovery.torn_tail_bytes, recovery.delivered_through),
+        (0, 0)
+    );
+    let pending = prefix.pending(usize::MAX, usize::MAX);
+    let [attached, denied] = pending.as_slice() else {
+        anyhow::bail!("expected attachment and declared denial before ACK");
+    };
+    assert_eq!(attached.event.kind, "activity.channel");
+    assert_eq!(attached.event.data["state"], "attached");
+    let denied = &denied.event;
+    assert_eq!(denied.kind, "tool.result");
+    assert_eq!(denied.provenance, "declared");
+    assert_eq!(denied.coverage, "native");
+    assert_eq!(denied.session_id.as_deref(), Some("fixture-session"));
+    assert_eq!(denied.data["provider_hook_event"], "PermissionDenied");
+    assert_eq!(denied.data["provider_tool_use_id"], "fixture-tool");
+    assert_eq!(denied.data["activity"]["record_seq"], 1);
+    let result = denied
+        .result
+        .as_ref()
+        .context("denial must have a result")?;
+    assert_eq!(result["reported_status"], "permission_denied");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["error"], "fixture read denied");
     Ok(())
 }
 

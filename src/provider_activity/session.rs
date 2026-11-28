@@ -326,6 +326,16 @@ impl Drop for LiveSession {
 }
 
 impl HookAttacher {
+    fn record_permission_denied_coverage(&self, confirmed: bool) {
+        if self.client == ClientV1::ClaudeCode && !confirmed {
+            let _ = self.collector.channel_state(
+                ActivityChannel::Hook,
+                "partial",
+                Some("worker helper did not confirm Claude Code PermissionDenied collection"),
+            );
+        }
+    }
+
     /// Open, handshake and pump the worker hook channel of a running worker.
     /// Never fails the caller: an unavailable channel is recorded, and the
     /// worker's gated hooks then refuse their actions on their own.
@@ -344,7 +354,10 @@ impl HookAttacher {
             }
             *slot = HookTask::Attaching;
         }
-        let mut transport = match runtime.open_activity_channel(snapshot, spec).await {
+        let mut transport = match runtime
+            .open_activity_channel(snapshot, spec, self.client)
+            .await
+        {
             Ok(transport) => transport,
             Err(error) => {
                 let _ = self.collector.channel_state(
@@ -356,15 +369,18 @@ impl HookAttacher {
                 return;
             }
         };
-        if let Err(error) = transport.handshake().await {
-            let _ = self.collector.channel_state(
-                ActivityChannel::Hook,
-                "unavailable",
-                Some(&error.to_string()),
-            );
-            let _ = transport.close_and_join().await;
-            self.mark_unavailable();
-            return;
+        match transport.handshake().await {
+            Ok(confirmed) => self.record_permission_denied_coverage(confirmed),
+            Err(error) => {
+                let _ = self.collector.channel_state(
+                    ActivityChannel::Hook,
+                    "unavailable",
+                    Some(&error.to_string()),
+                );
+                let _ = transport.close_and_join().await;
+                self.mark_unavailable();
+                return;
+            }
         }
         if let Ok(mut slot) = self.slot.lock()
             && matches!(&*slot, HookTask::Attaching)
@@ -431,7 +447,7 @@ impl ExecHooks {
                     .and_then(|value| value.as_str().map(str::to_owned))
                     .unwrap_or_else(|| "unknown".into()),
             }),
-            HelperFrameV1::Hello(_) => None,
+            HelperFrameV1::Hello(_) | HelperFrameV1::HelloWithPermissionDenied(_) => None,
         }
     }
 }

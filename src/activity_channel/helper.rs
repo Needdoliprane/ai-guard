@@ -20,9 +20,9 @@ use super::{
     LOSS_DIRECTORY, SOCKET_NAME, WORKER_ACTIVITY_ROOT,
     hook::peer_is_self,
     wire::{
-        BrokerFrameV1, ClientFrameV1, FrameReader, FrameWriter, HelloV1, HelperFrameV1, HookV1,
-        LossReasonV1, LossV1, PROTOCOL_VERSION, ReplyFrameV1, ReplyV1, StatusV1, SubmitV1,
-        WireError, encode_framed, write_frame,
+        BrokerFrameV1, CLAUDE_PERMISSION_DENIED_ENV, ClientFrameV1, EventV1, FrameReader,
+        FrameWriter, HelloV1, HelperFrameV1, HookV1, LossReasonV1, LossV1, PROTOCOL_VERSION,
+        ReplyFrameV1, ReplyV1, StatusV1, SubmitV1, WireError, encode_framed, write_frame,
     },
 };
 use crate::control_fs::Directory;
@@ -331,6 +331,7 @@ impl Losses {
 
 /// Broker-side state of the single owner task.
 struct Stream {
+    permission_denied: bool,
     seq: u64,
     pending: HashMap<u64, oneshot::Sender<StatusV1>>,
     losses: Losses,
@@ -348,6 +349,12 @@ impl Stream {
         submit: SubmitV1,
         reply: oneshot::Sender<StatusV1>,
     ) -> Result<(), HelperError> {
+        if submit.event == EventV1::PermissionDenied && !self.permission_denied {
+            // Legacy brokers cannot decode this event. The non-gate client
+            // reports the refusal through its ordinary loss marker.
+            let _ = reply.send(StatusV1::Refused);
+            return Ok(());
+        }
         let seq = self.next_seq()?;
         self.writer
             .write(output, &HelperFrameV1::Hook(HookV1 { seq, submit }))
@@ -427,7 +434,20 @@ async fn connection(
 /// Returns `Ok` when the broker closes its side, before or after `ready`.
 /// Every error ends the channel: no frame is resynchronized and no waiting
 /// hook is reported recorded. Dropping this future aborts every connection.
-pub async fn serve<R, W>(root: Directory, mut input: R, mut output: W) -> Result<(), HelperError>
+pub async fn serve<R, W>(root: Directory, input: R, output: W) -> Result<(), HelperError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    serve_with_permission_denied(root, input, output, false).await
+}
+
+pub(crate) async fn serve_with_permission_denied<R, W>(
+    root: Directory,
+    mut input: R,
+    mut output: W,
+    permission_denied: bool,
+) -> Result<(), HelperError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -435,15 +455,21 @@ where
     let _lease = exclusive(&root)?;
     let mut reader = FrameReader::<BrokerFrameV1>::new();
     let mut stream = Stream {
+        permission_denied,
         seq: 0,
         pending: HashMap::new(),
         losses: Losses::default(),
         writer: FrameWriter::new(),
     };
     let handshake = Instant::now() + HANDSHAKE_TIME;
-    let hello = HelperFrameV1::Hello(HelloV1 {
+    let hello = HelloV1 {
         version: PROTOCOL_VERSION,
-    });
+    };
+    let hello = if permission_denied {
+        HelperFrameV1::HelloWithPermissionDenied(hello)
+    } else {
+        HelperFrameV1::Hello(hello)
+    };
     timeout_at(handshake, stream.writer.write(&mut output, &hello))
         .await
         .map_err(|_| HelperError::Timeout)?
@@ -601,7 +627,10 @@ pub async fn serve_stdio() -> Result<(), HelperError> {
     let output = duplicate(1)?;
     let root = Directory::open_or_create(Path::new(WORKER_ACTIVITY_ROOT))
         .map_err(|_| HelperError::UnsafeFilesystem)?;
-    serve(root, input, output).await
+    let permission_denied = std::env::var_os(CLAUDE_PERMISSION_DENIED_ENV).as_deref()
+        == Some(OsStr::new("1"))
+        && crate::provider::bootstrap::claude_permission_denied_hook_installed();
+    serve_with_permission_denied(root, input, output, permission_denied).await
 }
 
 /// Emit one fixed code (at most 32 bytes), best effort and nonblocking.
