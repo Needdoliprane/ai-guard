@@ -1,5 +1,13 @@
 # Validation courante
 
+## 28 novembre 2026 — plan nominatif et Arm de vérification de l’Import
+
+[Le test Writer Linux](https://github.com/Needdoliprane/ai-guard/actions/runs/46084512671) passe sur `a7b20fbe` (arbre `73f700bf`). Il inscrit le plan à partir du Terminal Import réussi et acquitté. Une seule première inscription est reconnue sous concurrence. Le rejeu depuis une ancienne tête et l’ajout d’un plan après STOP sont refusés. La réouverture retrouve le même plan. Les cinq fichiers vérifiés correspondent à `6434c138`.
+
+[Le test Store SQLite](https://github.com/Needdoliprane/ai-guard/actions/runs/46084584462) passe sur `2c54cd63` (arbre `ff1f18b9`). L’Arm du second helper exige le reçu Terminal nominatif exact et une instance distincte sur la même autorité. L’écriture fraîche revérifie les droits au commit. Le broker d’origine encore autorisé retrouve le même reçu après révocation humaine. L’Arm et son audit sont atomiques. Les neuf fichiers modifiés correspondent à `a0452202`, qui passe le contrôle natif des sources et tests.
+
+Le périmètre G04 couvre la révision du plan et l’autorisation privée dans le Store. La création gardée du second helper, son claim, STOP, l’observation du résultat et la validation du manifeste sur moteur restent à qualifier.
+
 ## 28 novembre 2026 — acquittement SessionStart dans l’image worker
 
 [La recette Docker Linux](https://github.com/Needdoliprane/ai-guard/actions/runs/46081977300) réussit sur `c47a7ea8` (arbre `201e2248`). Le test `production_image_session_start_is_spooled_before_recorded_ack` isole le binaire de l’image worker avec un système racine en lecture seule, un tmpfs et un réseau désactivé. Le helper reçoit un événement Claude Code synthétique, l’inscrit dans le spool puis confirme un seul ACK `Recorded`. L’arrêt du helper est observé et les compteurs de perte restent à zéro.
@@ -10,7 +18,9 @@ L’image construite porte l’ID `sha256:6182e9cb375f65a717e75f2219c7972b598e4b
 
 [Le diagnostic Linux](https://github.com/Needdoliprane/ai-guard/actions/runs/46081910159) compile `07f8ba44` (arbre `940c7aea`). Les deux recettes de refus d’assignation franchissent le refus Resume, la relecture confirmée du journal et l’acquittement STOP après redémarrage. Chacune atteint la borne de 15 s en attendant le constat terminal. Les deux fixtures sont fermées. Le statut G09 reste FAIL.
 
-La source contient déjà l’équivalent de `990e04dc`, qui réussit dans le témoin Handoff avec transport initial encore détenu. La recette Full3 redémarre le broker avant STOP. Le diagnostic suivant distinguera état du témoin d’exécution et état publié dans le Store. Reçu privé, SHA-256 `41b8aad8cc06c891442f20202e0afd2c2445fa2a34c977e3a5289547009ba192`.
+La source contient déjà l’équivalent de `990e04dc`, qui réussit dans le témoin Handoff avec transport initial encore détenu. La recette Full3 redémarre le broker avant STOP. Reçu privé, SHA-256 `41b8aad8cc06c891442f20202e0afd2c2445fa2a34c977e3a5289547009ba192`.
+
+Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
