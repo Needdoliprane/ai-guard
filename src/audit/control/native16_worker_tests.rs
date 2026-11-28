@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 /// Build a single supervised admission from the actual policy decision and
 /// receipt on this native database. No broker session or runtime is started.
-fn append_admission(
+pub(super) fn append_admission(
     tx: &Transaction<'_>,
     namespace: &str,
     prepare_record: impl FnOnce(&mut ControlRecord) -> anyhow::Result<()>,

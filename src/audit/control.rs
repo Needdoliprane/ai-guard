@@ -6,6 +6,8 @@ use super::*;
 use crate::control::egress_flow::{IdV1, SourceFactsV1, ValidateV1};
 use crate::control::*;
 
+#[path = "control16_catalog/suffix/channel_origin.rs"]
+pub(in crate::audit) mod channel_origin;
 #[cfg(all(test, unix))]
 mod native16_worker_tests;
 mod owned_cleanup;
@@ -789,8 +791,11 @@ impl<'view, 'db> Native16WorkerHistory<'view, 'db> {
         worker: &IdV1,
         before_seq: i64,
     ) -> anyhow::Result<Option<WorkerV1>> {
-        // This lookup binds the immutable source identity. The channel must
-        // separately verify the configuration and execution facts at its phase.
+        self.require_source_before(source, before_seq)?;
+        worker_snapshot_before(self.tx, worker.as_str(), before_seq)
+    }
+
+    fn require_source_before(&self, source: &SourceFactsV1, before_seq: i64) -> anyhow::Result<()> {
         source.validate()?;
         invalid(
             self.tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Read
@@ -800,8 +805,7 @@ impl<'view, 'db> Native16WorkerHistory<'view, 'db> {
                 && source.source_id == self.source_id
                 && source.control_namespace_uuid == self.namespace
                 && source.selected_storage_profile_id == "local_posix_flock_v1",
-        )?;
-        worker_snapshot_before(self.tx, worker.as_str(), before_seq)
+        )
     }
 }
 
