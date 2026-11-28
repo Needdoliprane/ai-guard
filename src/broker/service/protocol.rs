@@ -55,6 +55,10 @@ pub enum BrokerCommandV1 {
     RecoveryRelayStatus {
         operation_id: Uuid,
     },
+    /// Read confirmed journal evidence about the original START and STOP.
+    RecoveryStartStatus {
+        operation_id: Uuid,
+    },
     /// Discover accepted job UUIDs from confirmed STOP metadata only.
     RecoveryInventory {
         after: Option<Uuid>,
@@ -437,6 +441,45 @@ pub struct RecoveryRelayStatusV1 {
     pub source_head_hash: Option<String>,
 }
 
+/// Journal evidence for START recovery and the native outcome known so far.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryStartStatusV1 {
+    pub version: u32,
+    pub operation_id: Uuid,
+    pub tenant_id: String,
+    pub head_revision: u64,
+    pub head_hash: String,
+    pub native_start: RecoveryNativeStartV1,
+    pub proof: RecoveryStartProofV1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryNativeStartV1 {
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryStartWorkerStateV1 {
+    StartIssued,
+    Running,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RecoveryStartProofV1 {
+    Unknown,
+    ConfirmedJournal {
+        arm_id: Uuid,
+        claim_operation_id: Uuid,
+        stop_command_id: Uuid,
+        worker_state: RecoveryStartWorkerStateV1,
+        quota_held: bool,
+    },
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryPreclaimTargetV2 {
@@ -504,6 +547,9 @@ pub enum BrokerReplyV1 {
     },
     RecoveryRelayStatus {
         status: RecoveryRelayStatusV1,
+    },
+    RecoveryStartStatus {
+        status: RecoveryStartStatusV1,
     },
     RecoveryInventory {
         inventory: RecoveryInventoryV1,
