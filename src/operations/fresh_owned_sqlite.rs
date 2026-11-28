@@ -2,13 +2,16 @@
 
 use crate::{
     api::{EnvelopeExpectationsV1, TechnicalCredentialInput, TechnicalCredentialRoleV1},
-    audit::{AuditCapacityPolicyV1, Store},
+    audit::{AuditCapacityPolicyV1, Store, WorkloadAuditPolicyV1},
     control_fs::{Directory, PrivateFile, publication::PublicationFailure},
     human_authority::{
         HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanConfigurationFileKindV1,
-        HumanConfigurationFileV1, HumanSourceKindV1, HumanStorageProfileV1,
+        HumanConfigurationFileV1, HumanSourceKindV1, HumanSourcesConfigurationV1,
+        HumanStorageProfileV1,
         migration::operator::{observe_private_file_binding, validate_absolute_path},
-        startup::observe_human_storage_binding,
+        startup::{
+            HumanOwnedSourceOptions, HumanOwnedStartupRequest, observe_human_storage_binding,
+        },
     },
     redaction::Redactor,
 };
@@ -17,7 +20,21 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+mod initial_operator;
+
 const INITIAL_REVISION: u64 = 1;
+
+/// An explicit local identity for the initial tenant's metadata reads.
+pub struct InitialOwnedOperator<'a> {
+    pub name: &'a str,
+    pub organization: &'a str,
+}
+
+/// Only paths are returned. The bearer remains in the private file.
+pub struct InitialOwnedOperatorFiles {
+    pub credential_file: PathBuf,
+    pub receipt_file: PathBuf,
+}
 
 /// The committed private paths and revision for ordinary owned gateway startup.
 pub struct FreshOwnedSqliteInstallation {
@@ -25,6 +42,22 @@ pub struct FreshOwnedSqliteInstallation {
     pub manifest: PathBuf,
     pub envelope: PathBuf,
     pub control_revision: u64,
+    pub initial_operator: Option<InitialOwnedOperatorFiles>,
+}
+
+/// This handle exists only for the invocation that created the directory.
+struct FreshDirectory(Directory);
+
+impl FreshDirectory {
+    fn create(output: &Path) -> Result<Self> {
+        let parent =
+            Directory::open_existing(output.parent().context("missing bootstrap parent")?)?;
+        let name = output
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            .context("missing bootstrap destination name")?;
+        Ok(Self(parent.exclusive_child(name)?))
+    }
 }
 
 /// Initialize one SQLite tenant under an absent absolute path below a private
@@ -34,19 +67,18 @@ pub fn initialize_fresh_owned_sqlite(
     output: &Path,
     tenant_id: &str,
     max_events: u64,
+    initial_operator: Option<InitialOwnedOperator<'_>>,
     resolve_public_digest: impl FnOnce(&PrivateFile, u64) -> Result<String>,
 ) -> Result<FreshOwnedSqliteInstallation> {
     crate::tenancy::validate_tenant_id(tenant_id)?;
     validate_absolute_path(output)?;
     let capacity = AuditCapacityPolicyV1::resolved(max_events);
     capacity.validate(max_events)?;
-    let parent = Directory::open_existing(output.parent().context("missing bootstrap parent")?)?;
-    let root = parent.exclusive_child(
-        output
-            .file_name()
-            .and_then(|leaf| leaf.to_str())
-            .context("missing bootstrap destination name")?,
-    )?;
+    if let Some(operator) = &initial_operator {
+        operator.validate()?;
+    }
+    let fresh = FreshDirectory::create(output)?;
+    let root = &fresh.0;
 
     let runner = hex::encode(crate::identity::random_bytes()?);
     let viewer = hex::encode(crate::identity::random_bytes()?);
@@ -96,13 +128,14 @@ pub fn initialize_fresh_owned_sqlite(
         file.persistent_revalidate()?;
     }
     root.sync()?;
+    let redactor = Redactor::new(vec![runner, viewer]);
     let descriptor = Store::create_fresh_owned_tenant(
         &database,
         tenant_id,
         installation_id,
-        Redactor::new(vec![runner, viewer]),
+        redactor.clone(),
         max_events,
-        capacity,
+        capacity.clone(),
     )?;
     ensure!(
         descriptor.installation_id == installation_id
@@ -152,6 +185,39 @@ pub fn initialize_fresh_owned_sqlite(
     let manifest = stage.persistent_create("manifest.json", &serde_json::to_vec(&closure)?)?;
     manifest.persistent_sync()?;
     manifest.persistent_revalidate()?;
+    let operator_publication = if let Some(operator) = initial_operator {
+        let request = HumanOwnedStartupRequest {
+            manifest: manifest.clone(),
+            configuration: HumanSourcesConfigurationV1::new(
+                closure.sources.clone(),
+                closure.configuration.clone(),
+                vec![
+                    (
+                        HumanConfigurationFileKindV1::ControlConfiguration,
+                        registry.clone(),
+                    ),
+                    (
+                        HumanConfigurationFileKindV1::TechnicalCredentials,
+                        envelope.clone(),
+                    ),
+                ],
+            )?,
+            sources: [(
+                closure.sources[0].source_id,
+                HumanOwnedSourceOptions::TenantStore {
+                    redactor,
+                    max_events,
+                    workload: WorkloadAuditPolicyV1::resolved(max_events, &capacity),
+                    capacity,
+                    retention: Default::default(),
+                },
+            )]
+            .into(),
+        };
+        Some(fresh.prepare_initial_operator(&stage, operator, &closure, request)?)
+    } else {
+        None
+    };
     for file in [&runner_file, &viewer_file, &registry, &envelope] {
         file.persistent_revalidate()?;
     }
@@ -160,6 +226,9 @@ pub fn initialize_fresh_owned_sqlite(
         closure.sources[0].storage_binding == observe_human_storage_binding(&database)?,
         "native Store changed before manifest publication"
     );
+    if let Some(operator) = &operator_publication {
+        operator.revalidate()?;
+    }
     match root.publish_child_exclusive(&stage, "closure") {
         Ok(()) => {}
         Err(PublicationFailure::NotPublished) => bail!("native manifest was not published"),
@@ -167,10 +236,20 @@ pub fn initialize_fresh_owned_sqlite(
             bail!("native manifest publication durability is unknown")
         }
     }
+    let published = Directory::open_existing(&root.path().join("closure"))?;
+    let final_manifest =
+        published.read_private_file("manifest.json", manifest.bytes().len() as u64)?;
+    ensure!(
+        final_manifest.bytes() == manifest.bytes(),
+        "published native manifest changed"
+    );
     Ok(FreshOwnedSqliteInstallation {
         registry: registry.path().to_owned(),
         envelope: envelope.path().to_owned(),
-        manifest: root.path().join("closure/manifest.json"),
+        manifest: final_manifest.path().to_owned(),
         control_revision: INITIAL_REVISION,
+        initial_operator: operator_publication
+            .map(|operator| operator.verify_publication(&published))
+            .transpose()?,
     })
 }

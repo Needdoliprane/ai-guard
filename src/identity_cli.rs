@@ -14,6 +14,8 @@ mod oidc_callback;
 mod oidc_session;
 mod trust;
 
+pub(crate) use offline::{LocalProvisionInput, prepare_local_provision};
+
 #[derive(Args)]
 pub struct HumanArgs {
     #[command(subcommand)]
