@@ -464,6 +464,15 @@ Les oracles voisins vérifient la restitution de la même inscription
 en cas de refus certain et le rejeu en lecture seule. Reçu
 `3ae7b34c…8513`, archive `ad744b32…f70b`.
 
+Le calcul de capacité E2 sur `6c389a74` (arbre `dace7eec`) passe
+trois sélecteurs. Il exige une écriture détenue sur `main` et protège
+les réserves E1 et E2 dans la limite physique, puis celles du locataire
+et du broker financeur dans leurs limites respectives. Le résultat
+transporte les plafonds restants après réserves. L’activation relève
+de la politique configurée. Reçu privé `50ce6e80…e6bc0`, archive
+`1ea05a6d…6881`. Le chemin d’append du Store16 devra encore exercer
+ces bornes dans le même snapshot que le rejeu des réservations.
+
 Le canal CLI doit encore être branché au superviseur. Les chemins de
 publication du changement sur l’union de Stores et de reprise après
 crash restent à intégrer et qualifier. Le candidat produit conserve son
