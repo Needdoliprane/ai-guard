@@ -12,6 +12,7 @@ mod confirmation;
 mod control_recovery;
 pub(crate) mod effects;
 mod migration;
+pub(super) use migration::initialize_fresh;
 mod model;
 mod mutations;
 mod replay;

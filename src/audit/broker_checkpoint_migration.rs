@@ -1,10 +1,14 @@
-//! Explicit logical schema12 gate for the new broker checkpoint record kind.
-//! Existing SQL projections and historical records keep their exact formats.
+//! Audited origin of the broker checkpoint record kind.
 use super::*;
+use crate::audit::fresh_tenant::{
+    FreshTenantOrigin,
+    catalog_origin::{CatalogOrigin, read_markers},
+};
 use crate::broker_registry::{format_time, parse_time};
 use crate::control::{hash, uuid};
 
 pub(super) const GENESIS_KIND: &str = "control.broker_checkpoints.genesis";
+type Origin = CatalogOrigin<11>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,13 +17,17 @@ struct Genesis {
     protocol: String,
     tenant_id: String,
     control_namespace_uuid: String,
-    from_schema: u32,
     previous_seq: i64,
     previous_hash: String,
 }
 
 pub(super) fn marker(event: &Event) -> anyhow::Result<()> {
-    let value: Genesis = serde_json::from_value(event.data.clone())?;
+    checked_marker(event).map(|_| ())
+}
+
+fn checked_marker(event: &Event) -> anyhow::Result<(Genesis, Origin)> {
+    let (value, origin) = Origin::decode::<Genesis>(&event.data)
+        .context("invalid broker checkpoint migration marker")?;
     validate_tenant_id(&value.tenant_id)?;
     uuid(&value.control_namespace_uuid)?;
     uuid(&event.id)?;
@@ -27,7 +35,6 @@ pub(super) fn marker(event: &Event) -> anyhow::Result<()> {
     anyhow::ensure!(
         value.version == 12
             && value.protocol == "broker_checkpoints_v1"
-            && value.from_schema == 11
             && value.previous_seq > 0
             && event.kind == GENESIS_KIND
             && event.source == "gateway"
@@ -46,17 +53,12 @@ pub(super) fn marker(event: &Event) -> anyhow::Result<()> {
             && format_time(parse_time(&event.timestamp)?) == event.timestamp,
         "invalid broker checkpoint migration marker"
     );
-    Ok(())
+    Ok((value, origin))
 }
 
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     let schema: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let mut statement = db.prepare(
-        "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind=?1 ORDER BY seq LIMIT 2",
-    )?;
-    let rows = statement
-        .query_map([GENESIS_KIND], row_event)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = read_markers(db, GENESIS_KIND)?;
     if schema < 12 {
         anyhow::ensure!(
             rows.is_empty(),
@@ -69,8 +71,8 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
         "invalid schema12 genesis count"
     );
     let stored = &rows[0];
-    marker(&stored.event)?;
-    let value: Genesis = serde_json::from_value(stored.event.data.clone())?;
+    let (value, origin) = checked_marker(&stored.event)?;
+    origin.verify(db)?;
     let tenant: String = db.query_row(
         "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
         [],
@@ -105,6 +107,20 @@ pub(super) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<
         "broker checkpoint migration requires exact schema11"
     );
     validate(tx)?;
+    write_genesis(store, tx, Origin::migrated())
+}
+
+pub(super) fn initialize_fresh(
+    store: &Store,
+    tx: &Transaction<'_>,
+    origin: &FreshTenantOrigin,
+) -> anyhow::Result<()> {
+    let origin = Origin::fresh(tx, origin, GENESIS_KIND)?;
+    write_genesis(store, tx, origin)?;
+    validate(tx)
+}
+
+fn write_genesis(store: &Store, tx: &Transaction<'_>, origin: Origin) -> anyhow::Result<()> {
     let (previous_seq, previous_hash) = audit_head(tx)?;
     let namespace = tx.query_row(
         "SELECT namespace_uuid FROM control_meta WHERE singleton=1",
@@ -112,12 +128,11 @@ pub(super) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<
         |row| row.get(0),
     )?;
     let mut event = Event::new(GENESIS_KIND);
-    event.data = serde_json::to_value(Genesis {
+    event.data = origin.encode(Genesis {
         version: 12,
         protocol: "broker_checkpoints_v1".into(),
         tenant_id: store.tenant_id.clone(),
         control_namespace_uuid: namespace,
-        from_schema: 11,
         previous_seq,
         previous_hash,
     })?;
@@ -128,8 +143,7 @@ pub(super) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<
         serde_json::to_value(&event)? == original,
         "migration marker was redacted"
     );
-    // The existing backed-up maintenance transaction owns this exact marker;
-    // this does not create a broker workload or use a worker audit identity.
+    // The control transaction owns the marker and its audit capacity.
     store.append_in_transaction(tx, event, payload)?;
     Ok(())
 }
