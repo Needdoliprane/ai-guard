@@ -80,6 +80,8 @@ La publication authentifiée sur SQLite loopback passe sur `f8e3fbb2` (arbre `b4
 
 La lecture de reprise StopsOnly passe sur `ae734841` (arbre `608c4a22`). Une lecture du journal distingue le reçu confirmé, la demande retenue et l’absence de demande démontrée. Elle vérifie sous le même bail la portée, l’ancêtre exact et le préfixe complet. Les deux sélecteurs à 8 Mio couvrent un STOP ultérieur, la réouverture, le reçu synthétique déjà inscrit et les refus d’un périmètre divergent ou d’une lecture incomplète. Les fichiers journal et tests sont exacts dans `badefc9`. Le Writer garde le contexte G04 de l’intégration. La boucle périodique et l’observation runtime restent à qualifier. [Lecture de reprise des trois états](https://github.com/Needdoliprane/ai-guard/actions/runs/46105122138)
 
+Le Service privé compose les trois états avec le même Writer. Sur `ff8ee695` (arbre `b1f4113c`), le test de nouvelle observation refuse le chemin sans latch, puis produit sous fixture IPC et moteur synthétique un seul effet SQLite. Le test concurrent vérifie `Busy` sans I/O supplémentaire et l’inscription locale de STOP pendant la reprise. Après coupure de réponse, une nouvelle lease rejoue le même corps et retrouve le reçu, avec une seule mesure d’usage. La recette passe 2/2 à 8 Mio et les quatre fichiers sont exacts dans `0583920`. La livraison de STOP au gardien lors de la contention, le raccord périodique, la reprise Full3 et un vrai moteur gardent leurs propres recettes. [Reprise Legacy et concurrence de STOP](https://github.com/Needdoliprane/ai-guard/actions/runs/46108830291)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
