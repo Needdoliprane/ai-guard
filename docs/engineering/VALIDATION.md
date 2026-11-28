@@ -578,6 +578,17 @@ cinq sélecteurs V2 sont `NOT_RUN`. Minimum observé 8 146 896 Kio
 pour un plancher de 8 400 000 Kio. Reçu `d3d5ba5d…e3a`,
 archive `0ab6eb19…7e8b`.
 
+Le rejeu après récupération vérifiée de l’espace compile le même arbre
+en 159,302 s et atteste un libtest neuf `007593bc…60e6`. Les cinq
+sélecteurs passent sur macOS ARM64. Ils couvrent la consultation V1
+sans promotion, le refus de plafonds obsolètes et du remplacement de
+configuration avant acceptation, la garde de la carte A/B, l’inscription
+sur le socket Unix de fixture et le reçu de sauvegarde V2 après perte
+d’acquittement. Minimum 8 623 500 Kio. Reçu `20b376e0…e29f`,
+archive `7659ad1c…00f3`. Le listener et la commande opérateur de
+production, la mise à niveau de la configuration historique et le
+redémarrage après le commit SQLite gardent leurs recettes distinctes.
+
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
 joignent le parcours de refus et la fermeture sur deux Stores et
