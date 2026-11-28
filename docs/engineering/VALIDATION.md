@@ -1,5 +1,34 @@
 # Validation courante
 
+## 28 novembre 2026 — protections de la genèse SQLite et du manifeste Compose
+
+Le gel `985b702f6421de5a4a1ba85fc068702ba2580800` (arbre
+`cfc7e4db64306bb4ea5e6f6f559298175a79dd94`) a produit un libtest neuf
+`93f8fbc38a7489ceb36ec0f0937240daab805c8f93b2b6d7b05eb2895d76bf68` sur
+macOS ARM64 et Rust 1.99.1. Après passage au cache commun, Cargo a
+réutilisé 300 artefacts de dépendances. Le build s’est achevé en 575,63 s.
+
+- **PASS 1/1.** Le mode par ID vérifie les manifestes Docker et Podman
+  livrés et réutilise la même copie après changement de l’original.
+- **PASS 2/2** sous un répertoire temporaire privé et canonique. Après
+  disparition du binding entre prévol et transaction, l’ouverture
+  conserve le journal et le catalogue. Face au writer concurrent,
+  l’ouverture refuse de créer une genèse. Les premiers runs ont échoué
+  avant les assertions prévues, car les connexions concurrentes des
+  fixtures utilisaient `SQLITE_OPEN_NOFOLLOW` sur le chemin macOS
+  `/var`. Les deux reprises ont utilisé le même binaire attesté.
+
+Le merge `6b287e06` a conservé exactement les fichiers Rust, tests,
+manifestes et images du gel. Le provisionnement Review a aussi passé
+le contrôle des cibles tests sur `2f908e46`. Sa recette et les preuves
+physiques de Compose sur Docker et Podman restent ouvertes.
+[Recette sur moteur](LOCAL_CLOUD_TESTS.md#recette-compose-de-première-installation-sqlite-v1)
+
+Manifeste privé du build et des trois premiers runs, 10 pièces,
+`876feb3c46e48f6eda06360bfa7fae810aec28734fb9cc799ee2b540367bfd89`.
+Manifeste des deux reprises SQLite, 5 pièces,
+`1b5fd7c9ce6083a0488400d83ebdfc48ab56e2d4e9b5918225d88a046f47bbc6`.
+
 ## 28 novembre 2026 — lecture nominative auditée et réouverture SQLite
 
 Le gel `ac67db8270016851dd795473c7917fd94e394527` (arbre
