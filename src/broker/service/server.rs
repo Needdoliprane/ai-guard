@@ -1554,6 +1554,11 @@ impl Service {
         if operation.is_nil() {
             return Err(BrokerErrorCodeV1::InvalidInput);
         }
+        let capacity = Arc::new(
+            Arc::clone(&self.preparation)
+                .try_acquire_owned()
+                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?,
+        );
         let capabilities = self.profile_writers(&profile.id, scope, false).await?;
         if !capabilities.is_stop_only() {
             return Err(BrokerErrorCodeV1::NeedsReconciliation);
@@ -1571,25 +1576,26 @@ impl Service {
             return Err(BrokerErrorCodeV1::Conflict);
         }
         let head = snapshot.head().clone();
-        let claim = tokio::time::timeout(
-            WRITER_TIMEOUT,
-            self.filesystem(move || {
-                use crate::broker::journal::JournalError;
+        // The prefix scan may outlive a caller timeout. Its permit remains
+        // owned by the scan and it does not take a STOP filesystem slot.
+        let scan_capacity = Arc::clone(&capacity);
+        let claim = tokio::task::spawn_blocking(move || {
+            use crate::broker::journal::JournalError;
 
-                snapshot.revalidate().map_err(jobs::journal_error)?;
-                match snapshot.full3_start_reconciliation() {
-                    Ok(claim) => Ok(claim),
-                    Err(
-                        JournalError::Interrupted
-                        | JournalError::UnsupportedVersion
-                        | JournalError::Conflict,
-                    ) => Ok(None),
-                    Err(error) => Err(jobs::journal_error(error).into()),
-                }
-            }),
-        )
+            let _capacity = scan_capacity;
+            snapshot.revalidate().map_err(jobs::journal_error)?;
+            match snapshot.full3_start_reconciliation() {
+                Ok(claim) => Ok(claim),
+                Err(
+                    JournalError::Interrupted
+                    | JournalError::UnsupportedVersion
+                    | JournalError::Conflict,
+                ) => Ok(None),
+                Err(error) => Err(jobs::journal_error(error)),
+            }
+        })
         .await
-        .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)??;
+        .map_err(|_| BrokerErrorCodeV1::Unavailable)??;
         let current = capabilities
             .stops()
             .recovery_status(operation)
@@ -1985,9 +1991,12 @@ impl Service {
                 .await;
         }
         if let BrokerCommandV1::RecoveryStartStatus { operation_id } = &envelope.request {
-            return self
-                .recovery_start_status_for_profile(&profile, &verified.scope, *operation_id)
-                .await;
+            return tokio::time::timeout(
+                WRITER_TIMEOUT,
+                self.recovery_start_status_for_profile(&profile, &verified.scope, *operation_id),
+            )
+            .await
+            .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
         }
         if let BrokerCommandV1::RecoveryInventory { after, limit } = &envelope.request {
             return self

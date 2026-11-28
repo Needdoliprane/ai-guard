@@ -197,6 +197,7 @@ fn closed_status_reply(reply: &BrokerReplyV1) -> String {
                 BrokerReplyV1::RecoveryStatus { .. } => "recovery_status",
                 BrokerReplyV1::RecoveryStatusV2 { .. } => "recovery_status_v2",
                 BrokerReplyV1::RecoveryRelayStatus { .. } => "recovery_relay_status",
+                BrokerReplyV1::RecoveryStartStatus { .. } => "recovery_start_status",
                 BrokerReplyV1::RecoveryInventory { .. } => "recovery_inventory",
                 BrokerReplyV1::Page { .. } => "page",
                 BrokerReplyV1::CommandAcknowledged { .. } => "command_acknowledged",
