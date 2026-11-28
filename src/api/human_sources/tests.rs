@@ -688,6 +688,15 @@ async fn owned_admin_reads_refuse_head_before_authentication() {
 #[tokio::test]
 async fn server_drop_before_serve_keeps_real_accepted_usage_until_completion() {
     let (_fixture, state) = fixture();
+    let stores = ["A", "B"].map(|id| {
+        let tenant = state
+            .tenants
+            .iter()
+            .find(|tenant| tenant.tenant_id == id)
+            .unwrap();
+        Arc::downgrade(tenant.store.sqlite().unwrap())
+    });
+    assert!(stores.iter().all(|store| store.strong_count() == 1));
     let inner = state.owned_human.as_ref().unwrap().clone();
     let weak = Arc::downgrade(&inner);
     let usage = inner.admit().unwrap();
@@ -702,6 +711,7 @@ async fn server_drop_before_serve_keeps_real_accepted_usage_until_completion() {
     tokio::task::yield_now().await;
     assert!(weak.upgrade().is_some());
     assert!(usage.bundle.admit().is_err());
+    assert!(stores.iter().all(|store| store.strong_count() == 1));
     drop(usage);
     tokio::time::timeout(Duration::from_secs(5), async {
         while weak.upgrade().is_some() {
@@ -710,6 +720,7 @@ async fn server_drop_before_serve_keeps_real_accepted_usage_until_completion() {
     })
     .await
     .unwrap();
+    assert!(stores.iter().all(|store| store.upgrade().is_none()));
 }
 
 #[test]

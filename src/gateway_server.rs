@@ -45,10 +45,11 @@ impl GatewayServer {
     /// listener. No runtime means a fallible refusal before task transfer.
     pub fn new_owned(
         retirement: GatewayControlRecoveryRetirementV2,
-        human: GatewayHumanRetirement,
+        mut human: GatewayHumanRetirement,
     ) -> Result<Self> {
         let runtime =
             tokio::runtime::Handle::try_current().context("human cleanup runtime unavailable")?;
+        let stores = human.take_stores_for_drain();
         let retirement = Arc::new(retirement);
         let human = Arc::new(human);
         let (stop, _) = watch::channel(false);
@@ -66,13 +67,21 @@ impl GatewayServer {
             cleanup_stop.send_replace(true);
             wait_for_usage_drain(&cleanup_retirement).await;
             let drained = cleanup_human.drain().await;
-            match (result, drained) {
+            let result = match (result, drained) {
                 (Err(primary), Err(error)) => {
                     Err(primary.context(format!("human source drain not established: {error:#}")))
                 }
                 (Ok(()), Err(error)) => Err(error.context("human source drain not established")),
                 (result, Ok(())) => result,
-            }
+            };
+            // SQLite can perform file I/O when its last Store reference drops.
+            let released = tokio::task::spawn_blocking(move || {
+                drop(stores);
+                drop(cleanup_human);
+            })
+            .await
+            .context("tenant store cleanup task did not finish");
+            result.and(released)
         });
         Ok(Self {
             retirement,

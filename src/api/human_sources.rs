@@ -93,9 +93,13 @@ pub(super) struct OwnedHumanGateway {
 
 /// Retains the actual bundle from construction until accepted work drains.
 pub struct GatewayHumanRetirement {
+    stores: Box<[TenantStore]>,
     inner: Arc<OwnedHumanGateway>,
 }
 impl GatewayHumanRetirement {
+    pub(crate) fn take_stores_for_drain(&mut self) -> Box<[TenantStore]> {
+        std::mem::take(&mut self.stores)
+    }
     pub fn retire(&self) {
         self.inner.begin_close();
     }
@@ -624,6 +628,11 @@ impl GatewayState {
         self.owned_human
             .as_ref()
             .map(|inner| GatewayHumanRetirement {
+                stores: self
+                    .tenants
+                    .iter()
+                    .map(|tenant| tenant.store.clone())
+                    .collect(),
                 inner: inner.clone(),
             })
     }
