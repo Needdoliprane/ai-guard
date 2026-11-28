@@ -394,6 +394,23 @@ La composition reste sur son worktree de développement. L’autorisation
 opérateur de production, le registre durable, le port privé du CLI, le
 writer et la transition SQLite 15→16 restent à intégrer et à qualifier.
 
+### Activation privée du gateway et CLI Source16
+
+Le gel de développement `226cbf96` (arbre `195456dc`) passe
+`cargo check --locked --offline --tests --features mysql-storage`
+sur macOS ARM64 en 114,095 s. Le checkout est complet et propre.
+Le minimum disque atteint 9 306 924 Kio. Reçu
+`20ba8fab…1d6a`, archive vérifiée `3aade427…90ba`.
+
+Le lot ajoute le démarrage explicite du port Unix Source16 et les
+commandes d’aperçu et d’installation. Le plan lie les plafonds E2
+privés de chaque tenant à l’empreinte confirmée par l’opérateur.
+Le gateway attend la fin du travail d’aperçu et l’écriture de la
+réponse terminale après drainage. Le client revérifie le rôle privé
+avant chaque transmission du credential. Les relectures ciblées
+donnent GO statique. Les tests d’exécution de ce gel, la recette avec
+deux processus et la reprise à froid restent ouverts. G11 reste BLOCKED.
+
 ### Catalogue Source16, registre et précontrôle sous writer
 
 Le composé de développement `3a4ebe5f` (arbre `5a331bdc`) passe
