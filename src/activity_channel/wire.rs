@@ -10,8 +10,9 @@
 //! Hops and directions:
 //! - hook client → helper: [`ClientFrameV1`] (`submit`), answered by one
 //!   [`ReplyFrameV1`] (`reply`);
-//! - helper → broker (helper stdout): [`HelperFrameV1`], `hello` first, then
-//!   `hook` and `loss` frames whose `seq` is 1, 2, 3, … without gap;
+//! - helper → broker (helper stdout): [`HelperFrameV1`], `hello` first
+//!   (`hello_with_permission_denied` for the explicitly offered extension),
+//!   then `hook` and `loss` frames whose `seq` is 1, 2, 3, … without gap;
 //! - broker → helper (helper stdin): [`BrokerFrameV1`], `ready` once after
 //!   `hello`, then one `ack` per `hook` seq. A `loss` frame is not acked.
 //!
@@ -26,6 +27,9 @@ use tokio::{
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// Literal offer passed only to the activity helper's exec environment.
+pub(crate) const CLAUDE_PERMISSION_DENIED_ENV: &str =
+    "AI_GUARD_ACTIVITY_CLAUDE_PERMISSION_DENIED_V1";
 /// Stdin bytes a hook client keeps, and also the budget of their JSON string
 /// encoding: a payload that escapes beyond it is cut and flagged truncated.
 pub const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
@@ -109,15 +113,15 @@ pub enum EventV1 {
     PreToolUse,
     PostToolUse,
     PostToolUseFailure,
+    PermissionDenied,
     SubagentStart,
     SubagentStop,
     Stop,
     Notification,
     PreCompact,
 }
-/// Codex CLI hook events configured by the managed requirements file. Codex
-/// has no `PostToolUseFailure` or `Notification` event; its `PreCompact` and
-/// other events are not collected by this protocol version.
+/// Codex CLI hook events configured by the managed requirements file.
+/// `PermissionDenied` is collected only for Claude Code.
 pub const CODEX_EVENTS: [EventV1; 8] = [
     EventV1::SessionStart,
     EventV1::SessionEnd,
@@ -129,13 +133,14 @@ pub const CODEX_EVENTS: [EventV1; 8] = [
     EventV1::Stop,
 ];
 impl EventV1 {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::SessionStart,
         Self::SessionEnd,
         Self::UserPromptSubmit,
         Self::PreToolUse,
         Self::PostToolUse,
         Self::PostToolUseFailure,
+        Self::PermissionDenied,
         Self::SubagentStart,
         Self::SubagentStop,
         Self::Stop,
@@ -151,6 +156,7 @@ impl EventV1 {
             Self::PreToolUse => "PreToolUse",
             Self::PostToolUse => "PostToolUse",
             Self::PostToolUseFailure => "PostToolUseFailure",
+            Self::PermissionDenied => "PermissionDenied",
             Self::SubagentStart => "SubagentStart",
             Self::SubagentStop => "SubagentStop",
             Self::Stop => "Stop",
@@ -295,6 +301,9 @@ pub enum ReplyFrameV1 {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HelperFrameV1 {
     Hello(HelloV1),
+    /// Sent in place of the legacy hello only after the broker offered this
+    /// extension and the helper verified the installed managed Claude profile.
+    HelloWithPermissionDenied(HelloV1),
     Hook(HookV1),
     Loss(LossV1),
 }
@@ -345,7 +354,7 @@ impl Frame for HelperFrameV1 {
     const MAX_BYTES: usize = MAX_HELPER_FRAME_BYTES;
     fn validate(&self) -> Result<(), WireError> {
         match self {
-            Self::Hello(hello) => version(hello.version),
+            Self::Hello(hello) | Self::HelloWithPermissionDenied(hello) => version(hello.version),
             Self::Hook(hook) => positive(hook.seq).and_then(|()| hook.submit.validate()),
             Self::Loss(loss) => positive(loss.seq).and_then(|()| positive(loss.count)),
         }
@@ -661,7 +670,8 @@ pub async fn write_frame<F: Frame, W: AsyncWrite + Unpin>(
 /// would hide a frame; any violation is a protocol error for the whole stream.
 #[derive(Debug, Default)]
 pub struct HelperSequence {
-    hello: bool,
+    /// None before hello, then whether the helper confirmed PermissionDenied.
+    permission_denied: Option<bool>,
     last: u64,
 }
 impl HelperSequence {
@@ -671,12 +681,21 @@ impl HelperSequence {
 
     pub fn accept(&mut self, frame: &HelperFrameV1) -> Result<(), WireError> {
         match frame {
-            HelperFrameV1::Hello(_) if !self.hello => {
-                self.hello = true;
+            HelperFrameV1::Hello(_) | HelperFrameV1::HelloWithPermissionDenied(_)
+                if self.permission_denied.is_none() =>
+            {
+                self.permission_denied =
+                    Some(matches!(frame, HelperFrameV1::HelloWithPermissionDenied(_)));
                 Ok(())
             }
+            HelperFrameV1::Hook(hook)
+                if hook.submit.event == EventV1::PermissionDenied
+                    && self.permission_denied != Some(true) =>
+            {
+                Err(WireError::Protocol)
+            }
             HelperFrameV1::Hook(HookV1 { seq, .. }) | HelperFrameV1::Loss(LossV1 { seq, .. })
-                if self.hello && Some(*seq) == self.last.checked_add(1) =>
+                if self.permission_denied.is_some() && Some(*seq) == self.last.checked_add(1) =>
             {
                 self.last = *seq;
                 Ok(())
