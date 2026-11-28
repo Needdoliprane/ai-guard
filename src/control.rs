@@ -4,6 +4,8 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub(crate) mod egress_channel;
+pub(crate) mod egress_clock;
 pub mod egress_decision;
 pub(crate) mod egress_flow;
 pub use egress_flow::Source16EgressLimitsV1;
