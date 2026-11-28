@@ -124,6 +124,15 @@ Une nouvelle préparation demande un ID distinct, une provenance
 attestée et une sélection explicite. Aucun conteneur créé ni
 conducteur moteur exécuté. G09 conserve son résultat FAIL.
 
+Une autre image de fixture, `sha256:50e2db50…cac6`, est retrouvée
+dans une archive Debian Linux ARM64 de 100 285 440 octets, SHA-256
+`20decb3f…3d7b`. La vérification hors ligne confirme les deux
+couches, le profil `1000:1000`, les exécutables et dépendances
+du scénario générique `Command`. Le manifest contient une
+seule image sans tag. L’ID diffère de celui de l’image historique.
+Preuve `563c8044…5962`, manifeste `4d12474e…2f40` 9/9.
+Sélection dans le moteur et Full3 `NOT_RUN` à ce point.
+
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
