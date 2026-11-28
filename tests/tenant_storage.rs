@@ -245,6 +245,48 @@ fn bound_v1_audit_reopens_without_changing_delete_journal_or_bytes() {
 }
 
 #[test]
+fn absent_file_initializes_format_two_in_wal_and_reopens_for_same_tenant() {
+    let directory = private_directory();
+    let path = directory.path().join("new.sqlite");
+    assert!(!path.exists());
+
+    let open = || Store::open_for_tenant(&path, "tenant-a", Redactor::new(vec![]), 100).unwrap();
+    let store = open();
+    assert_eq!(store.tenant_id(), "tenant-a");
+    assert_eq!(store.head().unwrap(), 1);
+    drop(store);
+
+    let db = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    let mode: String = db
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    let tenant: String = db
+        .query_row(
+            "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        (version, mode.as_str(), tenant.as_str()),
+        (2, "wal", "tenant-a")
+    );
+    drop(db);
+
+    let reopened = open();
+    assert_eq!(reopened.tenant_id(), "tenant-a");
+    assert_eq!(reopened.head().unwrap(), 1);
+    assert!(reopened.integrity().unwrap().valid);
+}
+
+#[test]
 fn existing_zero_byte_private_file_initializes_format_two() {
     let directory = private_directory();
     let path = directory.path().join("empty.sqlite");

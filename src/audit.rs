@@ -1026,8 +1026,9 @@ impl Store {
         probe.busy_timeout(std::time::Duration::from_secs(5))?;
         probe.execute_batch("PRAGMA trusted_schema=OFF;")?;
         let snapshot = probe.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-        if !Self::validate_open_schema(&snapshot, tenant_id, allow_initialization)? {
-            // Legacy readers refuse reserved Source16 history before enabling WAL.
+        let initialize = Self::validate_open_schema(&snapshot, tenant_id, allow_initialization)?;
+        if !initialize {
+            // Legacy readers refuse reserved Source16 history before opening a writer.
             let reserved: bool = snapshot.query_row(
                 "SELECT EXISTS(SELECT 1 FROM events
                  WHERE lower(kind) GLOB (?1 || '*') OR lower(kind) GLOB (?2 || '*')
@@ -1050,10 +1051,21 @@ impl Store {
             "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
             PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=16777216;",
         )?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let behavior = if initialize {
+            // BEGIN IMMEDIATE can allocate page one in the pager before
+            // inspecting an empty file. Take a read snapshot, then let
+            // SQLite promote it atomically for the first schema write.
+            rusqlite::TransactionBehavior::Deferred
+        } else {
+            rusqlite::TransactionBehavior::Immediate
+        };
+        let tx = db.transaction_with_behavior(behavior)?;
         backing.verify(&tx)?;
-        let empty = Self::validate_open_schema(&tx, tenant_id, allow_initialization)?;
-        if empty {
+        anyhow::ensure!(
+            Self::validate_open_schema(&tx, tenant_id, initialize)? == initialize,
+            "audit initialization state changed during startup"
+        );
+        if initialize {
             for (_, _, sql) in SCHEMA {
                 tx.execute_batch(sql)?;
             }
@@ -1093,7 +1105,7 @@ impl Store {
         } else {
             metadata::PositiveBindings::default()
         };
-        let fresh_origin = backing.created_here() && empty && initial_valid;
+        let fresh_origin = backing.created_here() && initialize && initial_valid;
         tx.commit()?;
         backing.verify(&db)?;
         // Reopen existing databases in their persisted mode. An inode created
@@ -2626,6 +2638,73 @@ mod incremental_integrity_tests {
         assert_eq!(version, 2);
         assert_eq!(retained_schema_version, schema_version);
         assert_eq!(preserved, (catalog, 0, 1));
+    }
+
+    #[test]
+    fn empty_startup_refuses_a_competing_sqlite_writer_before_genesis() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = directory.path().join("audit.sqlite");
+        let (backing, guard) = StoreStorage::open(&path).unwrap();
+        assert!(backing.created_here());
+        let before = std::fs::metadata(&path).unwrap();
+        assert_eq!(before.len(), 0);
+
+        let writer = Arc::new(Mutex::new(None::<Connection>));
+        let competing_writer = Arc::clone(&writer);
+        let source = path.clone();
+        let mut verifications = 0;
+        backing.test_hook.set(move || {
+            verifications += 1;
+            if verifications == 4 {
+                // The opener has started its deferred transaction. An
+                // independent SQLite connection now reserves the write lock.
+                let connection = Connection::open_with_flags(
+                    &source,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?;
+                connection.busy_timeout(std::time::Duration::ZERO)?;
+                connection.execute_batch("BEGIN IMMEDIATE")?;
+                *competing_writer.lock().unwrap() = Some(connection);
+            }
+            Ok(())
+        });
+        let error = Store::open_prepared_for_tenant(
+            backing,
+            guard,
+            LOCAL_TENANT,
+            Redactor::new(vec![]),
+            100,
+            true,
+        )
+        .err()
+        .expect("the empty read snapshot must not bypass SQLite's write lock");
+        assert!(
+            error.chain().any(|cause| matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(code, _))
+                    if code.code == rusqlite::ErrorCode::DatabaseBusy
+            )),
+            "{error:#}"
+        );
+        let connection = writer.lock().unwrap().take().expect("competing writer");
+        connection.execute_batch("ROLLBACK").unwrap();
+        drop(connection);
+
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(after.len(), 0);
+        for name in [
+            "audit.sqlite-journal",
+            "audit.sqlite-wal",
+            "audit.sqlite-shm",
+        ] {
+            assert!(!directory.path().join(name).exists());
+        }
     }
 
     #[test]
