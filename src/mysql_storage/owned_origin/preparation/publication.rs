@@ -126,9 +126,9 @@ pub(super) async fn verify_published(
     verify_snapshot(conn, lock, draft, AuditRange::Fresh).await
 }
 
-/// Inspect the anchored audit chain through its durable head and check any
-/// stored Review authority reference to the creation anchor. The Review
-/// snapshot and the current writer epoch require separate verification.
+/// Inspect the anchored audit chain through its durable head and verify that
+/// stored Review authority references resolve in the chain. The Review
+/// snapshot, incarnation semantics and writer epoch require separate checks.
 pub(super) async fn verify_anchored_chain(
     conn: &mut Conn,
     lock: &OwnedAuditLock,
@@ -175,16 +175,16 @@ async fn verify_snapshot(
                 let anchor = replay_anchored_chain(&mut tx, &head, draft).await?;
                 let rows: Vec<Row> = tx
                     .query(
-                        "SELECT singleton,source_id,anchor_seq,anchor_hash \
+                        "SELECT singleton,source_id,anchor_seq,anchor_hash,incarnation_seq \
                          FROM review_authority_meta ORDER BY singleton LIMIT 2",
                     )
                     .await
                     .map_err(driver_error)?;
                 let references = rows
                     .into_iter()
-                    .map(decode_row::<ReviewAnchorColumns>)
+                    .map(decode_row::<ReviewReferenceColumns>)
                     .collect::<Result<Vec<_>>>()?;
-                require_review_anchor(&references, request.source_id, &anchor)?;
+                require_review_references(&references, request.source_id, &anchor, head.seq)?;
             }
         }
         lock.verify(&mut tx).await?;
@@ -244,22 +244,28 @@ async fn replay_anchored_chain(
     Ok(anchor)
 }
 
-type ReviewAnchorColumns = (u8, Vec<u8>, i64, Vec<u8>);
+type ReviewReferenceColumns = (u8, Vec<u8>, i64, Vec<u8>, Option<i64>);
 
-fn require_review_anchor(
-    rows: &[ReviewAnchorColumns],
+fn require_review_references(
+    rows: &[ReviewReferenceColumns],
     source_id: Uuid,
     anchor: &AuditHead,
+    verified_head_seq: i64,
 ) -> Result<()> {
     match rows {
         [] => Ok(()),
-        [(singleton, source, seq, hash)] => {
+        [(singleton, source, seq, hash, incarnation_seq)] => {
             ensure!(
                 *singleton == 1
                     && source.as_slice() == source_id.to_string().as_bytes()
                     && *seq == anchor.seq
                     && hash.as_slice() == anchor.hash.as_bytes(),
                 "MySQL Review authority reference differs from the creation anchor"
+            );
+            // Replay established every sequence from 1 through this head.
+            ensure!(
+                incarnation_seq.is_none_or(|seq| (1..=verified_head_seq).contains(&seq)),
+                "MySQL Review authority incarnation reference is outside the verified audit chain"
             );
             Ok(())
         }
@@ -571,7 +577,7 @@ mod tests {
             let [genesis, published] = origin_rows(&draft)?;
             let tail = encoded_origin_row(3, published.4.clone(), Event::new("qa.mysql.history"))?;
             let source = b"00000000-0000-0000-0000-00000000abcd".to_vec();
-            let exact = (1, source.clone(), 2, published.4.as_bytes().to_vec());
+            let exact = (1, source.clone(), 2, published.4.as_bytes().to_vec(), None);
             let head = AuditHead {
                 seq: 3,
                 hash: tail.4.clone(),
@@ -581,27 +587,42 @@ mod tests {
             let anchor = verify_owned_origin_prefix([genesis, published], &draft)?;
             let replayed = verify_owned_tail_row(anchor.clone(), tail, &head)?;
             require_owned_head(&replayed, &head)?;
-            require_review_anchor(&[], request.source_id, &anchor)?;
-            require_review_anchor(std::slice::from_ref(&exact), request.source_id, &anchor)?;
+            let verify = |rows: &[ReviewReferenceColumns]| {
+                require_review_references(rows, request.source_id, &anchor, head.seq)
+            };
+            verify(&[])?;
+            verify(std::slice::from_ref(&exact))?;
+
+            let mut linked = exact.clone();
+            linked.4 = Some(3);
+            verify(std::slice::from_ref(&linked))?;
+            for absent_sequence in [0, 4] {
+                linked.4 = Some(absent_sequence);
+                let error = verify(std::slice::from_ref(&linked))
+                    .expect_err("incarnation reference must resolve in the verified chain");
+                assert_eq!(
+                    error.to_string(),
+                    "MySQL Review authority incarnation reference is outside the verified audit chain"
+                );
+            }
 
             let tail_hash = replayed.hash.into_bytes();
             for divergent in [
-                (1, source.clone(), 3, tail_hash.clone()),
-                (1, source.clone(), 3, exact.3.clone()),
-                (1, source.clone(), 2, tail_hash),
+                (1, source.clone(), 3, tail_hash.clone(), None),
+                (1, source.clone(), 3, exact.3.clone(), None),
+                (1, source.clone(), 2, tail_hash, None),
                 (
                     1,
                     b"00000000-0000-0000-0000-00000000ABCD".to_vec(),
                     2,
                     exact.3.clone(),
+                    None,
                 ),
-                (2, source, 2, exact.3.clone()),
+                (2, source, 2, exact.3.clone(), None),
             ] {
-                assert!(require_review_anchor(&[divergent], request.source_id, &anchor).is_err());
+                assert!(verify(&[divergent]).is_err());
             }
-            assert!(
-                require_review_anchor(&[exact.clone(), exact], request.source_id, &anchor).is_err()
-            );
+            assert!(verify(&[exact.clone(), exact]).is_err());
         }
         Ok(())
     }
