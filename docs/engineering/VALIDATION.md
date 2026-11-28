@@ -133,6 +133,12 @@ seule image sans tag. L’ID diffère de celui de l’image historique.
 Preuve `563c8044…5962`, manifeste `4d12474e…2f40` 9/9.
 Sélection dans le moteur et Full3 `NOT_RUN` à ce point.
 
+La même archive est chargée avec RC0 sur le socket Docker local,
+moteur 29.9.3, API 1.56. L’inspection après chargement confirme
+le même ID Linux ARM64, `1000:1000` et l’absence de tag.
+Le témoin moteur `176d4cd0…261a` établit la présence de l’image.
+Le scénario Full3 reste `NOT_RUN`.
+
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
@@ -739,6 +745,15 @@ Minimum 8 564 672 Kio, reçu `8674cd7f…d94c`, manifeste
 `68600727…a3d3` vérifié 17/17. Le raccord de la connexion
 d’admission au superviseur a son propre gel et sa propre
 qualification. Le CLI normal et la reprise froide restent ouverts.
+
+Le raccord de la vraie connexion privée `1f595f26` (arbre
+`20622893`) passe `cargo check --locked --offline --tests
+--features mysql-storage` sur macOS ARM64 en 112,036 s. La
+revue confirme que seule l’acceptation durable produit la
+première réponse `Accepted` et que la tâche de réponse ne
+possède pas les Stores. Reçu `d6612a67…becca`, archive
+`48bc543b…694d`. Le canari avec déconnexion et le parcours CLI
+demandent encore une exécution propre à ce raccord.
 
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
