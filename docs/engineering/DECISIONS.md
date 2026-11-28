@@ -1934,3 +1934,25 @@ ou générations divergentes et les règlements inachevés. La preuve du
 drain logiciel existe. Le port privé authentifié, la fermeture exclusive
 et la migration 15→16 restent à intégrer et à qualifier.
 [Raccord Source16](G11_SOURCE17_KUBERNETES_PROPOSAL.md#fermeture-du-propriétaire-sqlite-avant-source16)
+
+## 28 novembre 2026 — Source15, résultat de nettoyage attribué
+
+**Décision adoptée par le mainteneur.** La reprise d’un nettoyage worker
+sur Source15 peut publier un événement d’audit versionné réservé à ce
+résultat. Le même commit SQLite engage le résultat, son auteur
+technique vérifié, la source, l’incarnation et le binding de contrôle,
+ainsi que les projections de la transition.
+
+Le rejeu conserve les événements V1 et le hash d’entrée historique
+attendu par le broker. Le hash du nouvel événement engage aussi
+l’attribution. La réconciliation du même identifiant et du même résultat
+retrouve le reçu retenu. Le lecteur vérifie le binding à la séquence
+de l’événement. À partir du premier nouvel événement, les anciens
+binaires refusent l’ouverture de cette source. Le chemin de retour
+vers un ancien lecteur passe par une sauvegarde antérieure compatible.
+
+L’opération publie un résultat déjà observé. Le chemin moteur et sa
+preuve restent distincts. Si l’effet ne peut pas être rapproché d’un
+résultat durable, le prévol garde l’obligation ouverte. Le scellement
+de cette décision autorise l’implémentation et la recette du format.
+[Validation Source16](VALIDATION.md#installation-transactionnelle-phase-durable-et-trames-privées)
