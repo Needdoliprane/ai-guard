@@ -32,6 +32,8 @@ Le raccord du permis au moteur, le transport et le Start du helper, son traiteme
 
 L’image construite porte l’ID `sha256:6182e9cb375f65a717e75f2219c7972b598e4b895488e18c18fe4c787304882c`. Ses profils et versions de clients fournisseurs sont vides. Le test repris dans `504141b1` a le blob exact `750d37b2235ab3ffb59ad9e57bdb6606fb14b1e8`. Reçu conservé, SHA-256 `3e82234c89c2d7cfa2aa2ddbebf99766e827561ba6368fd31a05be400e014490`. Les parcours réels Claude Code en API et abonnement conservent leurs propres critères.
 
+Deux tests d’intégration passent sur `11376cf0` (arbre `03ab1dbe`). La fixture vérifie que `PermissionDenied` et `PostToolUseFailure` restent des résultats déclarés en erreur, que la sortie `SubagentStop` est liée au sous-agent et que le contexte d’origine est préservé. Les deux blobs correspondent à `8cc5bd83`. Les événements proviennent des fixtures, sans processus Claude ou requête fournisseur. [Recette hors ligne des hooks](https://github.com/Needdoliprane/ai-guard/actions/runs/46095207760)
+
 ## 28 novembre 2026 — arrêt après redémarrage Full3
 
 [Le diagnostic Linux](https://github.com/Needdoliprane/ai-guard/actions/runs/46081910159) compile `07f8ba44` (arbre `940c7aea`). Les deux recettes de refus d’assignation franchissent le refus Resume, la relecture confirmée du journal et l’acquittement STOP après redémarrage. Chacune atteint la borne de 15 s en attendant le constat terminal. Les deux fixtures sont fermées. Le statut G09 reste FAIL.
