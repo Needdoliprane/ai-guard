@@ -2,8 +2,11 @@
 //! outlive the configuration, grant or runtime of the original emission.
 use super::*;
 use crate::audit::supervision_admission;
-use crate::control::egress_channel::EgressBootstrapContextV1;
-use crate::control::egress_flow::{DigestV1, commitment};
+use crate::control::egress_channel::{
+    CHANNEL_EVENT_BYTES, ChannelClaimRequestV1, ChannelObservationRequestV1,
+    EgressBootstrapContextV1,
+};
+use crate::control::egress_flow::{DigestV1, EventRefV1, UtcTimeV1, commitment};
 
 #[cfg(all(test, unix))]
 #[path = "channel_origin/tests.rs"]
@@ -11,7 +14,131 @@ mod tests;
 #[cfg(all(test, unix))]
 pub(in crate::audit) use tests::assert_owned_configuration_prefix;
 
+/// Only this module constructs the prefix, after matching the phase to its
+/// stored request in the same native transaction that verified the E1 ledger.
+pub(in crate::audit) struct EmissionPolicyPrefix<'view, 'db> {
+    tx: &'view Transaction<'db>,
+    context: &'view EgressBootstrapContextV1,
+    at: chrono::DateTime<chrono::Utc>,
+    before: i64,
+}
+impl<'db> EmissionPolicyPrefix<'_, 'db> {
+    pub(in crate::audit) fn transaction(&self) -> &Transaction<'db> {
+        self.tx
+    }
+    pub(in crate::audit) fn context(&self) -> &EgressBootstrapContextV1 {
+        self.context
+    }
+    pub(in crate::audit) fn boundary(&self) -> (chrono::DateTime<chrono::Utc>, i64) {
+        (self.at, self.before)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum EmittingChange {
+    Claim {
+        request: Box<ChannelClaimRequestV1>,
+    },
+    Observe {
+        request: Box<ChannelObservationRequestV1>,
+    },
+}
+
+fn verify_policy_request(
+    event: &Event,
+    context: &EgressBootstrapContextV1,
+    phase: &EventRefV1,
+) -> anyhow::Result<()> {
+    let change: EmittingChange = serde_json::from_value(event.data["change"].clone())?;
+    invalid(serde_json::to_value(&change)? == event.data["change"])?;
+    let hash = match change {
+        EmittingChange::Claim { request } => {
+            invalid(
+                event.kind == "control.egress_channel.claimed"
+                    && request.operation_id == phase.event_id
+                    && request.context == *context,
+            )?;
+            request.input_hash()?
+        }
+        EmittingChange::Observe { request } => {
+            invalid(
+                event.kind == "control.egress_channel.observed"
+                    && request.operation_id == phase.event_id
+                    && request.context_digest == context.digest()?
+                    && request.claim.event_id == request.claim_operation_id
+                    && request.claim.seq < phase.seq,
+            )?;
+            request.input_hash()?
+        }
+    };
+    invalid(event.data["input_hash"].as_str() == Some(hash.as_str()))
+}
+
 impl Native16WorkerHistory<'_, '_> {
+    /// E1 replacements active at this recorded channel emission, in tenant,
+    /// session order. Channel attribution and native delivery need their own
+    /// replay. A reduction can follow a policy change or expiry.
+    pub(in crate::audit) fn emission_policy_receipts_at(
+        &self,
+        context: &EgressBootstrapContextV1,
+        phase: &EventRefV1,
+    ) -> anyhow::Result<(egress::EgressPolicyReceiptV1, egress::EgressPolicyReceiptV1)> {
+        context.validate()?;
+        phase.validate()?;
+        let seq = i64::try_from(phase.seq)?;
+        self.require_source_before(&context.source, seq)?;
+        let stored = self
+            .tx
+            .query_row(
+                "SELECT seq,received_at,prev_hash,hash,payload FROM events
+                 WHERE seq=?1 AND id=?2 AND hash=?3 AND length(CAST(payload AS BLOB))<=?4",
+                params![
+                    seq,
+                    phase.event_id.as_str(),
+                    phase.hash.as_str(),
+                    i64::try_from(CHANNEL_EVENT_BYTES)?
+                ],
+                row_event,
+            )
+            .optional()?
+            .context("missing referenced channel emission")?;
+        fresh_tenant::verify_native_event_bytes(self.tx, &stored)?;
+        let event = &stored.event;
+        let data = &event.data;
+        event.validate()?;
+        invalid(
+            event.id == phase.event_id.as_str()
+                && event.session_id.as_deref() == Some(context.session_id.as_str())
+                && event.source == "gateway"
+                && event.provenance == "observed"
+                && event.coverage == "native"
+                && event.agent_id.is_none()
+                && event.parent_agent_id.is_none()
+                && event.project_id.is_none()
+                && event.sandbox_id.is_none()
+                && event.correlation_id.is_none()
+                && event.trace_id.is_none()
+                && event.command.is_none()
+                && event.decision.is_none()
+                && event.result.is_none()
+                && data["version"].as_u64() == Some(1)
+                && data["route"].as_str() == Some("emission")
+                && data["context"] == serde_json::to_value(context)?
+                && data["observed_at"].as_str() == Some(event.timestamp.as_str()),
+        )?;
+        verify_policy_request(event, context, phase)?;
+        let at = UtcTimeV1::parse(&event.timestamp)?.datetime()?;
+        invalid(at <= crate::broker_registry::parse_time(&stored.received_at)?)?;
+        workload::validate_control_time_floor(self.tx, at, Some(seq))?;
+        egress::emission_policy_receipts_at(EmissionPolicyPrefix {
+            tx: self.tx,
+            context,
+            at,
+            before: seq,
+        })
+    }
+
     /// Receipt of the last retained Review incarnation preceding this phase.
     /// Its public configuration digest and the private resolver profile have
     /// separate commitments.

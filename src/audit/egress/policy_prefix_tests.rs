@@ -237,6 +237,32 @@ fn source16_policy_and_session_revisions_use_only_the_prefix_before_the_refusal(
     assert!(check(disabled + 1)?);
     assert!(journal.unavailable(&Uuid::new_v4().to_string(), at, disabled)?);
     assert!(!journal.unavailable(&session_id, at - chrono::Duration::milliseconds(1), renewed)?);
+
+    // This fixture supplied policy events, without publishing either E1
+    // operation receipt. It cannot prove an emission even for matching heads.
+    use crate::control::egress_flow::{DigestV1, PolicyHeadV1, PolicyPairV1};
+    let head = |revision, end| -> anyhow::Result<PolicyHeadV1> {
+        Ok(PolicyHeadV1 {
+            revision,
+            epoch: revision,
+            digest: DigestV1::parse(&hex::encode(policy(revision, end)?.digest()))?,
+        })
+    };
+    let expected = PolicyPairV1 {
+        tenant: head(1, time + 60_000)?,
+        session: head(2, time + 30_000)?,
+    };
+    let mut reader = Connection::open_with_flags(
+        journal.directory.path().join("tenant.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let tx = reader.transaction()?;
+    let err = published_policy_receipts_at(&tx, &session_id, &expected, at, revoked).unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&EgressStoreFailure::Integrity));
+    let err =
+        published_policy_receipts_at(&tx, &session_id, &expected, at, revoked + 1).unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&EgressStoreFailure::Permission));
+    assert_eq!(tx.total_changes(), 0);
     Ok(())
 }
 

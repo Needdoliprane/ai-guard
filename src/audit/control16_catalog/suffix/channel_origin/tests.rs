@@ -216,6 +216,26 @@ fn native_channel_rejects_a_helper_arm_and_missing_configuration_at_its_prefix()
         },
     };
     context.validate()?;
+    let ordinary = tx.query_row(
+        "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE seq=?1",
+        [phase],
+        row_event,
+    )?;
+    let mut reference = EventRefV1 {
+        event_id: IdV1::parse(&ordinary.event.id)?,
+        seq: u64::try_from(ordinary.seq)?,
+        hash: DigestV1::parse(&ordinary.hash)?,
+    };
+    assert_foreign_policy_requests(&context, &reference, &stored)?;
+    let error = history
+        .emission_policy_receipts_at(&context, &reference)
+        .unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&ControlFailure::InvalidRequest));
+    reference.hash = DigestV1::of(b"different channel receipt");
+    let error = history
+        .emission_policy_receipts_at(&context, &reference)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "missing referenced channel emission");
     assert!(history.emission_worker_arm_at(&context, phase).is_err());
     let missing = history
         .emission_configuration_at(&context.source, phase)
@@ -227,5 +247,56 @@ fn native_channel_rejects_a_helper_arm_and_missing_configuration_at_its_prefix()
     let mut foreign = context.source.clone();
     foreign.tenant_id = "B".into();
     assert!(history.emission_configuration_at(&foreign, phase).is_err());
+    Ok(())
+}
+
+// Inner request checks only. The SQLite native fixture has no channel writer.
+fn assert_foreign_policy_requests(
+    context: &EgressBootstrapContextV1,
+    phase: &EventRefV1,
+    prior: &StoredEvent,
+) -> anyhow::Result<()> {
+    let mut foreign = context.clone();
+    foreign.policy.session.epoch += 1;
+    let mut claim = ChannelClaimRequestV1 {
+        version: 1,
+        operation_id: phase.event_id.clone(),
+        exchange_id: IdV1::random(),
+        expected_transport_epoch: 0,
+        context: foreign.clone(),
+    };
+    let mut event = Event::new("control.egress_channel.claimed");
+    event.id = phase.event_id.as_str().to_owned();
+    event.data =
+        json!({"change": {"action":"claim","request":claim}, "input_hash":claim.input_hash()?});
+    let refused = |event: &Event| {
+        let error = verify_policy_request(event, context, phase).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&ControlFailure::InvalidRequest));
+    };
+    refused(&event);
+    claim.context = context.clone();
+    event.data["change"]["request"] = serde_json::to_value(&claim)?;
+    // The old hash commits to the other context.
+    refused(&event);
+
+    let previous = EventRefV1 {
+        event_id: IdV1::parse(&prior.event.id)?,
+        seq: u64::try_from(prior.seq)?,
+        hash: DigestV1::parse(&prior.hash)?,
+    };
+    let observation = ChannelObservationRequestV1 {
+        version: 1,
+        operation_id: phase.event_id.clone(),
+        exchange_id: IdV1::random(),
+        claim_operation_id: previous.event_id.clone(),
+        claim: previous,
+        context_digest: foreign.digest()?,
+        expected_phase_revision: 1,
+        observation: crate::control::egress_channel::ChannelObservationV1::Unknown {},
+    };
+    let mut event = Event::new("control.egress_channel.observed");
+    event.id = phase.event_id.as_str().to_owned();
+    event.data = json!({"change": {"action":"observe","request":observation}, "input_hash":observation.input_hash()?});
+    refused(&event);
     Ok(())
 }

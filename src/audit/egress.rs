@@ -23,7 +23,9 @@ mod inspection;
 mod replay;
 pub(super) use inspection::require_inspection_format;
 use replay::*;
-pub(super) use replay::{marker, policy_context_unavailable_at, validate};
+pub(super) use replay::{
+    emission_policy_receipts_at, marker, policy_context_unavailable_at, validate,
+};
 mod mutation;
 pub(super) use mutation::TerminalReservation;
 mod migration;
