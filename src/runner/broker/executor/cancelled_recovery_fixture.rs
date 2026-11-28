@@ -1189,8 +1189,10 @@ pub(crate) async fn running_seed_for_cold_terminal_test() -> RunningColdRecovery
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full3_worker_claim_and_stop_survive_journal_reopen() {
     use crate::broker::{
-        journal::canonical, retirement::RetirementDigestV1,
-        retirement_checkpoint::Full3RegistrationBindingV1, writer::ProfileWriterCapabilities,
+        journal::{canonical, recovery::full3_claim_acknowledged_before_stop},
+        retirement::RetirementDigestV1,
+        retirement_checkpoint::Full3RegistrationBindingV1,
+        writer::ProfileWriterCapabilities,
     };
 
     let driver = tokio::runtime::Handle::current();
@@ -1302,18 +1304,57 @@ async fn full3_worker_claim_and_stop_survive_journal_reopen() {
             .expect("the writer confirmed the exact STOP");
         let binding_bytes = canonical(binding).unwrap();
         let arm_receipt_bytes = canonical(&claim.arm_receipt).unwrap();
-        let (arm, owned) = operations
+        let (arm_operation, parent, arm, owned) = operations
             .iter()
             .find_map(|operation| match operation {
                 Operation::Arm {
+                    parent,
                     request,
                     owned,
                     response: Some(_),
-                    ..
-                } if request.operation_id == claim.arm_receipt.arm_id => Some((request, owned)),
+                } if request.operation_id == claim.arm_receipt.arm_id => {
+                    Some((operation, parent, request, owned))
+                }
                 _ => None,
             })
             .expect("acknowledged Arm for the confirmed claim");
+        if !running {
+            // Pure comparisons of typed records. The journal under test keeps
+            // its original acknowledged claim and STOP in their original order.
+            let classify = |request: &ArmedStartClaimV1, before: &WorkerV1, current: &WorkerV1| {
+                full3_claim_acknowledged_before_stop(
+                    &Operation::WorkerClaim {
+                        request: request.clone(),
+                        response: None,
+                    },
+                    claim,
+                    acknowledged,
+                    Some(arm_operation),
+                    Some(before),
+                    Some(current),
+                )
+            };
+            assert_eq!(classify(claim, parent, parent), Ok(false));
+            assert_eq!(classify(claim, parent, &acknowledged.worker), Ok(false));
+            assert_eq!(
+                classify(claim, &acknowledged.worker, &acknowledged.worker),
+                Err(JournalError::Conflict)
+            );
+            let mut different_request = claim.clone();
+            different_request.emitter_id = operation.to_string();
+            assert_ne!(different_request.emitter_id, claim.emitter_id);
+            assert_eq!(
+                classify(&different_request, parent, &acknowledged.worker),
+                Err(JournalError::Conflict)
+            );
+            let mut different_worker = acknowledged.worker.clone();
+            different_worker.attempt.attempt_id = operation.to_string();
+            assert_ne!(different_worker.attempt.attempt_id, claim.attempt_id);
+            assert_eq!(
+                classify(claim, parent, &different_worker),
+                Err(JournalError::Conflict)
+            );
+        }
         let target_bytes = canonical(&(arm, owned)).unwrap();
         drop(job);
         let calls = fixture.runtime_calls();

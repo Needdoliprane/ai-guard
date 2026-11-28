@@ -4,7 +4,7 @@
 //! fresh-start permission, credential handoff or enforcer registration.
 use super::*;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-use crate::control::{ArmedStartClaimV1, MutationReceiptV1};
+use crate::control::MutationReceiptV1;
 use crate::{
     audit::legacy_session_prepare::LegacyNamedCancelReservationV1,
     broker::{
@@ -13,8 +13,9 @@ use crate::{
         retirement_checkpoint::Full3RegistrationBindingV1,
     },
     control::{
-        ArmReceiptV1, ArmSubjectV1, ArmV1, RuntimeStatusV1, WorkerMutationV1, WorkerStateV1,
-        WorkerTransitionV1, WorkerV1, session_control::LegacyNamedAdmissionReceiptV1,
+        ArmReceiptV1, ArmSubjectV1, ArmV1, ArmedStartClaimV1, MutationResultV1, RuntimeStatusV1,
+        WorkerMutationV1, WorkerStateV1, WorkerTransitionV1, WorkerV1,
+        session_control::LegacyNamedAdmissionReceiptV1,
     },
     runtime::{OwnedContainerSnapshot, RuntimeAuthority},
 };
@@ -434,6 +435,9 @@ impl StopJobSnapshotV1 {
             binding,
         )?;
         self.revalidate()?;
+        let Some(recovered) = recovered else {
+            return Ok(None);
+        };
         let Some(worker_state) = recovered.reconciliation_state else {
             return Ok(None);
         };
@@ -1782,25 +1786,24 @@ impl StopRecoveryReportV1 {
         {
             return Err(JournalError::Conflict);
         }
-        let recovered = self.reader.read_full3_worker_claim_before_stop(
-            operation,
-            head,
-            stop_command,
-            expected_binding,
-        )?;
+        let recovered = self
+            .reader
+            .read_full3_worker_claim_before_stop(operation, head, stop_command, expected_binding)?
+            .ok_or(JournalError::Conflict)?;
         self.revalidate_full3_observation_lease()?;
         Ok(recovered)
     }
 }
 
 impl StopRecoveryReaderV1 {
+    /// A matching claim still pending in the checkpoint preceding STOP has no pre-STOP ACK.
     fn read_full3_worker_claim_before_stop(
         &self,
         operation: Uuid,
         head: &RevisionRefV1,
         stop_command: Uuid,
         expected_binding: &Full3RegistrationBindingV1,
-    ) -> JournalResult<RecoveredFull3WorkerClaim> {
+    ) -> JournalResult<Option<RecoveredFull3WorkerClaim>> {
         let (Some(job), None, false) = self.read_job(
             operation,
             &mut Usage::default(),
@@ -1929,20 +1932,31 @@ impl StopRecoveryReaderV1 {
             .get(claim_index)
             .ok_or(JournalError::Interrupted)?;
         let before = prefix.payload.runner().broker_context();
-        if canonical(prior_binding)? != canonical(binding)?
-            || canonical(prior_claim)? != canonical(claim)?
-            || before.binding != Some(target.authority())
-        {
-            return Err(JournalError::Conflict);
-        }
         let current = metadata.checkpoint.runner().broker_context();
-        let worker = before.worker.ok_or(JournalError::Interrupted)?;
-        if before.tenant_id != Some(self.scope.tenant_id())
+        if canonical(prior_binding)? != canonical(binding)?
+            || before.binding != Some(target.authority())
+            || before.tenant_id != Some(self.scope.tenant_id())
             || current.tenant_id != before.tenant_id
             || current.binding != before.binding
             || canonical(&before.owned)? != canonical(&Some(target.owned()))?
             || canonical(&current.owned)? != canonical(&before.owned)?
-            || !worker.quota_held
+        {
+            return Err(JournalError::Conflict);
+        }
+        if !full3_claim_acknowledged_before_stop(
+            prior_claim,
+            request,
+            response,
+            prior_operations.get(target.birth_index()),
+            before.worker,
+            current.worker,
+        )? {
+            fscheck(pointer.persistent_revalidate())?;
+            fscheck(directory.revalidate())?;
+            return Ok(None);
+        }
+        let worker = before.worker.ok_or(JournalError::Interrupted)?;
+        if !worker.quota_held
             || worker.allocation_inconsistent
             || worker.admission_operation_id != operation.to_string()
             || worker.worker_id != target.arm().worker_id
@@ -1996,7 +2010,7 @@ impl StopRecoveryReaderV1 {
             .into_iter()
             .nth(target_index)
             .ok_or(JournalError::Corrupt)?;
-        Ok(RecoveredFull3WorkerClaim {
+        Ok(Some(RecoveredFull3WorkerClaim {
             directory,
             target,
             binding,
@@ -2007,8 +2021,43 @@ impl StopRecoveryReaderV1 {
             claim,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             claim_receipt,
-        })
+        }))
     }
+}
+
+/// Compare the claim across two verified checkpoints. An ACK can also advance
+/// the runner's worker projection from the Arm's exact parent to its result.
+pub(crate) fn full3_claim_acknowledged_before_stop(
+    prior_claim: &SupervisionOperationV1,
+    confirmed_request: &ArmedStartClaimV1,
+    confirmed_response: &MutationResultV1,
+    arm: Option<&SupervisionOperationV1>,
+    before: Option<&WorkerV1>,
+    current: Option<&WorkerV1>,
+) -> JournalResult<bool> {
+    let SupervisionOperationV1::WorkerClaim { request, response } = prior_claim else {
+        return Err(JournalError::Conflict);
+    };
+    if canonical(request)? != canonical(confirmed_request)? {
+        return Err(JournalError::Conflict);
+    }
+    if let Some(prior_response) = response {
+        if canonical(prior_response)? != canonical(confirmed_response)? {
+            return Err(JournalError::Conflict);
+        }
+        return Ok(true);
+    }
+    let Some(SupervisionOperationV1::Arm { parent, .. }) = arm else {
+        return Err(JournalError::Conflict);
+    };
+    let parent = canonical(&Some(parent))?;
+    let retained = canonical(&current)?;
+    if canonical(&before)? != parent
+        || (retained != parent && retained != canonical(&Some(&confirmed_response.worker))?)
+    {
+        return Err(JournalError::Conflict);
+    }
+    Ok(false)
 }
 
 // A runner checkpoint can cite a past acknowledged Worker revision. Reporting
