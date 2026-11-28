@@ -1,6 +1,7 @@
+pub(super) use super::broker_identity::ExplicitOwnedSourcesArgs;
+use super::broker_identity::{DEFAULT_MAX_EVENTS, technical_tokens};
 use super::*;
 use crate::gateway_config::{
-    ConfiguredTenant,
     human_sources::{ResolvedOwnedSources, resolve_owned_sources},
     load_owned_tenants,
 };
@@ -9,49 +10,6 @@ use agentsandbox::human_authority::{
     startup::{HumanOwnedSourceOptions, HumanOwnedStartupRequest},
 };
 use preparation::LoadedPreparation;
-
-pub(super) const DEFAULT_MAX_EVENTS: u64 = 100_000;
-
-/// Explicit references of an already published owned-source closure.
-#[derive(Args)]
-pub(super) struct ExplicitOwnedSourcesArgs {
-    /// Existing private closure manifest.
-    #[arg(
-        long,
-        requires_all = [
-            "human_credentials_envelope",
-            "tenants_file",
-            "human_control_config_revision",
-        ]
-    )]
-    pub(super) human_sources_manifest: Option<PathBuf>,
-    /// Existing private technical credential envelope of that manifest.
-    #[arg(long, requires = "human_sources_manifest")]
-    pub(super) human_credentials_envelope: Option<PathBuf>,
-    /// Owned tenant registry of that manifest.
-    #[arg(long, requires = "human_sources_manifest")]
-    pub(super) tenants_file: Option<PathBuf>,
-    /// Explicit positive revision of the retained public control configuration.
-    #[arg(long, requires = "human_sources_manifest")]
-    pub(super) human_control_config_revision: Option<u64>,
-    /// Private OIDC configuration of that manifest, when OIDC is selected.
-    #[arg(long, requires_all = ["human_sources_manifest", "human_oidc_mapping_revision"])]
-    pub(super) oidc_config: Option<PathBuf>,
-    /// Explicit positive OIDC mapping closure revision.
-    #[arg(long, requires = "oidc_config")]
-    pub(super) human_oidc_mapping_revision: Option<u64>,
-    /// Audit event bound of the explicit route (default 100000).
-    #[arg(long, requires = "human_sources_manifest")]
-    pub(super) max_events: Option<u64>,
-}
-
-/// Configured technical tokens used by the redaction dictionary and bearer checks.
-pub(super) fn technical_tokens(tenants: &[ConfiguredTenant]) -> Vec<String> {
-    tenants
-        .iter()
-        .flat_map(|tenant| [tenant.runner_token.clone(), tenant.viewer_token.clone()])
-        .collect()
-}
 
 impl ExplicitOwnedSourcesArgs {
     /// Resolve and check the explicit files without acquiring a startup owner.
@@ -414,56 +372,6 @@ pub(super) struct LoadedIdentityMarkerInputs {
     pub excluded_directories: Vec<PathBuf>,
     pub redactor: Redactor,
     pub max_events: u64,
-}
-
-pub(super) fn load_identity_marker_inputs(
-    path: &Path,
-    tenant_id: &str,
-) -> Result<LoadedIdentityMarkerInputs> {
-    validate_absolute_path(path)?;
-    ensure!(
-        path.file_name().and_then(|n| n.to_str()) == Some("activation.json"),
-        "human_sources_activation_leaf_invalid"
-    );
-    let directory = path
-        .parent()
-        .context("human_sources_activation_parent_missing")?;
-    let mut loaded = preparation::load_preparation(directory, false)
-        .map_err(|_| anyhow::anyhow!("human_sources_preparation_invalid"))?;
-    let (_, _, manifest) =
-        validate_activation(&mut loaded)?.context("human_sources_activation_incomplete")?;
-    validate_manifest(&mut loaded, &manifest)?;
-    let (configuration, files) = loaded
-        .inputs
-        .configuration(&loaded.recovery, &loaded.envelope)?;
-    let source = loaded
-        .recovery
-        .target_sources
-        .iter()
-        .find(|source| {
-            source.kind == HumanSourceKindV1::TenantStore
-                && source.tenant_id.as_deref() == Some(tenant_id)
-        })
-        .context("human_rights_source_unknown")?;
-    let OperatorSourceOptions::TenantStore {
-        redactor,
-        max_events,
-        ..
-    } = loaded
-        .inputs
-        .options_for(source, loaded.recovery.max_events)?
-    else {
-        bail!("human_rights_source_unknown");
-    };
-    loaded.inputs.budget.revalidate()?;
-    Ok(LoadedIdentityMarkerInputs {
-        manifest,
-        configuration,
-        files,
-        excluded_directories: vec![loaded.directory.path().to_owned()],
-        redactor,
-        max_events,
-    })
 }
 
 pub(super) fn load_explicit_identity_marker_inputs(

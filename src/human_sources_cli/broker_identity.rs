@@ -3,19 +3,13 @@
 //! Proposal submitted to Root: not admitted, activated or qualified.
 //!
 //! Every subcommand opens the real owned union exactly as the gateway does,
-//! either from the published activation or from the explicit owned-source
-//! options, which takes the physical owner locks: a running gateway makes the
-//! command refuse. Opening the union records a control incarnation in every
-//! source, like any gateway start, so even `status` is not a read-only
-//! diagnostic. No secret is read from or written to an argument, standard
+//! from explicit owned-source options. A running gateway holds the physical
+//! owner locks and makes the command refuse. Opening the union records a
+//! control incarnation in every source, including for `status`. No secret is read from or written to an argument, standard
 //! output or a log: the generated bearer exists only in the new private plan
 //! directory. Standard output is one closed JSON report; a refusal is one
 //! closed, secret-free line on standard error.
-use super::{
-    activation::{DEFAULT_MAX_EVENTS, ExplicitOwnedSourcesArgs, technical_tokens},
-    load_human_sources_activation,
-};
-use crate::gateway_config::{load_owned_sources, load_owned_tenants};
+use crate::gateway_config::{ConfiguredTenant, load_owned_sources, load_owned_tenants};
 use agentsandbox::{
     broker_registry::BrokerRuntimeKindV1,
     human_authority::{
@@ -26,7 +20,6 @@ use agentsandbox::{
             BrokerRevocationRequestV1, BrokerRevocationScopeV1, BrokerRotationRequestV1,
             BrokerSelectionV1,
         },
-        startup::HumanOwnedStartupBundle,
     },
     redaction::Redactor,
 };
@@ -56,24 +49,52 @@ enum BrokerIdentityCommand {
     Status(StatusArgs),
 }
 
-/// The owned union, opened like the gateway: published activation (normal
-/// route) or the explicit owned-source options.
+pub(super) const DEFAULT_MAX_EVENTS: u64 = 100_000;
+
+/// Explicit references of an already published owned-source closure.
 #[derive(Args)]
-struct UnionArgs {
-    /// Published private owned-source activation (normal route).
+pub(super) struct ExplicitOwnedSourcesArgs {
+    /// Existing private closure manifest.
     #[arg(
         long,
-        conflicts_with_all = [
-            "human_sources_manifest",
+        requires_all = [
             "human_credentials_envelope",
             "tenants_file",
             "human_control_config_revision",
-            "oidc_config",
-            "human_oidc_mapping_revision",
-            "max_events",
         ]
     )]
-    human_sources_activation: Option<PathBuf>,
+    pub(super) human_sources_manifest: Option<PathBuf>,
+    /// Existing private technical credential envelope of that manifest.
+    #[arg(long, requires = "human_sources_manifest")]
+    pub(super) human_credentials_envelope: Option<PathBuf>,
+    /// Owned tenant registry of that manifest.
+    #[arg(long, requires = "human_sources_manifest")]
+    pub(super) tenants_file: Option<PathBuf>,
+    /// Explicit positive revision of the retained public control configuration.
+    #[arg(long, requires = "human_sources_manifest")]
+    pub(super) human_control_config_revision: Option<u64>,
+    /// Private OIDC configuration of that manifest, when OIDC is selected.
+    #[arg(long, requires_all = ["human_sources_manifest", "human_oidc_mapping_revision"])]
+    pub(super) oidc_config: Option<PathBuf>,
+    /// Explicit positive OIDC mapping closure revision.
+    #[arg(long, requires = "oidc_config")]
+    pub(super) human_oidc_mapping_revision: Option<u64>,
+    /// Audit event bound of the explicit route (default 100000).
+    #[arg(long, requires = "human_sources_manifest")]
+    pub(super) max_events: Option<u64>,
+}
+
+/// Configured technical tokens used by the redaction dictionary and bearer checks.
+pub(super) fn technical_tokens(tenants: &[ConfiguredTenant]) -> Vec<String> {
+    tenants
+        .iter()
+        .flat_map(|tenant| [tenant.runner_token.clone(), tenant.viewer_token.clone()])
+        .collect()
+}
+
+/// The owned union, opened like the gateway from explicit private files.
+#[derive(Args)]
+struct UnionArgs {
     #[command(flatten)]
     explicit: ExplicitOwnedSourcesArgs,
     /// Operator attestation: gateway, dashboard, ingress and brokers are stopped.
@@ -269,51 +290,36 @@ fn open_union(args: UnionArgs) -> Result<BrokerIdentityMaintenance, Refused> {
     if !args.confirm_control_stopped {
         return Err(Refused::Union("control_stop_attestation_required"));
     }
-    let (bundle, tokens): (HumanOwnedStartupBundle, Vec<String>) = match (
-        &args.human_sources_activation,
-        &args.explicit.human_sources_manifest,
-    ) {
-        (Some(activation), None) => {
-            let loaded = load_human_sources_activation(activation)
-                .map_err(|_| Refused::Union("owned_union_activation_refused"))?;
-            let tokens = technical_tokens(&loaded.tenants);
-            let bundle = HumanOwnedStartupBundle::open(loaded.request)
-                .map_err(|error| union_refusal(&error))?;
-            (bundle, tokens)
-        }
-        (None, Some(manifest)) => {
-            let selection = Refused::Union("owned_union_options_incomplete");
-            let (Some(envelope), Some(tenants_file), Some(revision)) = (
-                args.explicit.human_credentials_envelope.as_deref(),
-                args.explicit.tenants_file.as_deref(),
-                args.explicit.human_control_config_revision,
-            ) else {
-                return Err(selection);
-            };
-            let tenants = load_owned_tenants(tenants_file)
-                .map_err(|_| Refused::Union("owned_union_tenants_refused"))?;
-            let tokens = technical_tokens(&tenants);
-            let prepared = load_owned_sources(
-                manifest,
-                envelope,
-                tenants_file,
-                args.explicit.oidc_config.as_deref(),
-                &tenants,
-                args.explicit.max_events.unwrap_or(DEFAULT_MAX_EVENTS),
-                revision,
-                args.explicit.human_oidc_mapping_revision,
-                Redactor::new(tokens.clone()),
-            )
-            .map_err(|error| union_refusal(&error))?;
-            (prepared.bundle, tokens)
-        }
-        _ => return Err(Refused::Union("owned_union_selection_required")),
+    let Some(manifest) = args.explicit.human_sources_manifest.as_deref() else {
+        return Err(Refused::Union("owned_union_selection_required"));
     };
+    let (Some(envelope), Some(tenants_file), Some(revision)) = (
+        args.explicit.human_credentials_envelope.as_deref(),
+        args.explicit.tenants_file.as_deref(),
+        args.explicit.human_control_config_revision,
+    ) else {
+        return Err(Refused::Union("owned_union_options_incomplete"));
+    };
+    let tenants = load_owned_tenants(tenants_file)
+        .map_err(|_| Refused::Union("owned_union_tenants_refused"))?;
+    let tokens = technical_tokens(&tenants);
+    let prepared = load_owned_sources(
+        manifest,
+        envelope,
+        tenants_file,
+        args.explicit.oidc_config.as_deref(),
+        &tenants,
+        args.explicit.max_events.unwrap_or(DEFAULT_MAX_EVENTS),
+        revision,
+        args.explicit.human_oidc_mapping_revision,
+        Redactor::new(tokens.clone()),
+    )
+    .map_err(|error| union_refusal(&error))?;
     let digests: Vec<[u8; 32]> = tokens
         .iter()
         .map(|token| Sha256::digest(token.as_bytes()).into())
         .collect();
-    BrokerIdentityMaintenance::open(bundle, digests).map_err(Refused::Maintenance)
+    BrokerIdentityMaintenance::open(prepared.bundle, digests).map_err(Refused::Maintenance)
 }
 
 fn backup(args: BackupArgs) -> BrokerIdentityBackupV1 {

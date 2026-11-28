@@ -1,6 +1,7 @@
 //! Private initialization and broker identity maintenance for owned human sources.
 #[cfg(test)]
 use agentsandbox::human_authority::migration::operator::LegacySourceInput;
+#[cfg(test)]
 use agentsandbox::{
     api::{
         EnvelopeExpectationsV1, TechnicalCredentialInput, TechnicalCredentialRoleV1,
@@ -19,22 +20,33 @@ use agentsandbox::{
     },
     redaction::Redactor,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
+#[cfg(test)]
+use anyhow::{bail, ensure};
 use clap::{Args, Subcommand};
+#[cfg(test)]
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+#[cfg(test)]
 use uuid::Uuid;
+#[cfg(test)]
 mod activation;
 mod broker_identity;
 #[cfg(unix)]
 mod fresh;
+#[cfg(test)]
 mod inputs;
+#[cfg(test)]
 mod preparation;
+#[cfg(test)]
 mod schema;
-pub(crate) use activation::{LoadedHumanSourcesActivation, load_human_sources_activation};
+#[cfg(test)]
+use activation::load_human_sources_activation;
+#[cfg(test)]
 use inputs::*;
+#[cfg(test)]
 use schema::*;
 
 #[derive(Args)]

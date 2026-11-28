@@ -1,30 +1,32 @@
 # Sources humaines possédées : identité locale et ressources
 
-Ce mode explicite du gateway rouvre une union possédée complète déjà existante. Le défaut reste `legacy`. La [validation logicielle datée](../../engineering/evidence/2026-11-13/human-sources-operator/README.fr.md) couvre l'adoption locale et les deux lectures adoptées sur une source Linux ARM64 identifiée ; elle ne qualifie ni production, ni runtime de worker, ni OIDC.
+Initialiser une nouvelle installation SQLite locale dans l’environnement où le gateway s’exécutera. Choisir une destination absolue et encore inexistante sous un répertoire privé existant. Pour Compose, suivre le [guide d’installation locale](../local/README.fr.md) pour initialiser son volume.
 
-Suivre la [procédure d'adoption hors ligne des sources](../human-sources-maintenance/README.fr.md) pour préparer métadonnées/enveloppe privées, migrer l'union et publier le vrai manifeste de fermeture et l'activation du gateway. Ses cinq commandes sont `human-sources prepare`, `resume-prepare`, `apply`, `resume` et `check`. L'adoption exige un registre de tenants et des Stores13 existants, plus Auth4, configuration OIDCV2 et bundle public de confiance explicite si OIDC est choisi. Le coordinateur convertit l'union complète de Store13 à14 et d'Auth4 à5 ; les migrations monobases ordinaires s'arrêtent toujours à Store13/Auth4. Provisionner personnes, credentials et grants avant conversion avec la [procédure d'identité legacy](README.fr.md) ; l'adoption n'en crée aucun. Ne pas fabriquer de reçus, initialiser des bases de remplacement, relever les versions acceptées ou employer les fixtures comme procédure d'installation.
-
-Après publication de l'activation complète par `apply` ou `resume`, l'utiliser pour la réouverture normale dans le lancement conteneurisé existant du gateway :
-
-```text
-gateway --human-sources-activation /control/human-preparation/activation.json
+```sh
+agentsandbox human-sources initialize-native \
+  --output-dir /absolu/prive/controle \
+  --tenant-id tenant-a \
+  --initial-operator-name 'Alice Exemple' \
+  --initial-operator-organization 'Organisation Exemple'
 ```
 
-Conserver bind HTTP, TLS serveur et réglages de décision réels de l'installation. Ne pas combiner activation avec les options directes de sources, registre, credentials, révisions, capacité, initialisation ou OIDC. Le gateway reconstruit et rejoue la vraie union à chaque démarrage ; les fichiers d'activation seuls ne prouvent pas la disponibilité des sources. Arrêter tous les consommateurs avant préparation ou migration : `--confirm-control-stopped` est une attestation manuelle, sans fencing des anciens processus. Après interruption, conserver sur place sources, préparation privée, journal, sauvegardes et configuration concordante, puis employer l'étape de reprise correspondante du guide. `check` valide seulement fichiers/métadonnées, sans vérifier SQLite, authentification ou disponibilité.
+La commande crée un Store15 et publie un registre privé de tenants, un manifeste de fermeture et une enveloppe de credentials techniques. Les deux options d’opérateur initial, renseignées ensemble, donnent accès aux métadonnées de ce tenant. Pour le CLI humain, fournir le chemin renvoyé dans `initial_operator.credential_file` à `--credential-file`.
 
-En cas de restauration, garder la copie SQLite isolée et conserver l’activation originale, le journal et les preuves de sauvegarde. Les commandes de maintenance actuelles ne publient pas d’activation pour une copie restaurée de Store14 ou Store15. L’activation du fichier original reste liée à ce fichier. Garder la copie hors service jusqu’à ce qu’une procédure opérateur permette de réconcilier sa liaison de stockage et les claims en attente.
+Utiliser les chemins et la révision de contrôle renvoyés par l’initialiseur pour démarrer ou rouvrir la même installation. Conserver ses données à ces emplacements et utiliser ses paramètres HTTP, TLS serveur et de décision réels.
 
-Les options directes ci-dessous restent disponibles pour une installation dont manifeste/enveloppe retenus proviennent du vrai protocole de migration owned. Les employer comme alternative à l'activation, en conservant politique, montages, plafond d'événements et autres options réels :
-
-```text
-gateway --human-source-mode owned_sources
-  --tenants-file /control/tenants.json
-  --human-sources-manifest /control/existing-closure.json
-  --human-credentials-envelope /control/existing-technical-credentials.json
-  --human-control-config-revision <révision-contrôle-positive-réelle>
+```sh
+agentsandbox gateway --human-source-mode owned_sources \
+  --tenants-file /absolu/prive/controle/tenants.json \
+  --human-sources-manifest /absolu/prive/controle/closure/manifest.json \
+  --human-credentials-envelope /absolu/prive/controle/technical-credentials.json \
+  --human-control-config-revision 1
 ```
 
-Ce sont des références vers des fichiers privés existants, jamais des tokens en arguments. Le démarrage ne génère ni manifeste ni enveloppe. Le registre donne les quotas et politiques effectifs. Le loader résout indépendamment les défauts et recalcule le digest public version1, sans credentials, digests de credentials ni chemins privés ; les physiques sont comparés séparément. Employer la révision conservée par l'opérateur, sans la deviner depuis une erreur. Avec OIDC, conserver `--oidc-config` et fournir `--human-oidc-mapping-revision` ; cette révision positive de fermeture est distincte de la chaîne `mapping.revision`. Fichier, limite, révision, format ou union absent/divergent refuse le démarrage. Les flags d'initialisation sont incompatibles. Conserver fichiers et commits connus après échec ; aucune migration, remise à zéro ou bascule legacy n'a lieu.
+Au démarrage, le gateway résout les quotas et politiques du registre privé, recalcule l’empreinte publique de configuration et vérifie séparément les liaisons physiques. Si le manifeste sélectionne OIDC, fournir ses options existantes `--oidc-config` et `--human-oidc-mapping-revision`. La révision positive de fermeture OIDC est distincte de la chaîne `mapping.revision`. Si le démarrage refuse la configuration ou les sources, préserver les fichiers et les commits connus.
+
+Isoler toute copie SQLite restaurée et conserver le manifeste original, le journal et les preuves de sauvegarde. Le manifeste original reste lié à la source d’origine. Garder la copie hors service jusqu’à réconciliation de sa liaison physique et des claims en attente.
+
+La [validation logicielle datée](../../engineering/evidence/2026-11-13/human-sources-operator/README.fr.md) couvre l’adoption historique et les deux lectures locales sur la source Linux ARM64 identifiée.
 
 Employer le profil de présentation de confiance concordant :
 
@@ -75,7 +77,7 @@ La couverture est l’index W0 complet au démarrage et la génération de la pr
 
 Le serveur réserve son superviseur de cleanup avant builders/binds faillibles. Arrêt et Drop ferment admission humaine/contextes, arrêtent HTTP, observent les vrais joins HTTP, puis attendent usages blocking acceptés/en queue et epochs. Une erreur de drain reste un échec, avec l'erreur primaire de bind/serve éventuelle. Un drain non établi n'est jamais un succès ; les vrais handles d'usage/epoch restants retiennent owner et descripteurs. Terminaison du runtime/processus et panne d'hôte restent hors de cette garantie in-process.
 
-Le `HumanApiClient.close()` local efface le token, annule les requêtes et écarte les réponses tardives. Il ne révoque pas le credential durable. Mutation moderne des credentials, découverte fraîche des memberships des autres sources et sessions/révocation SSO restent des exigences ouvertes. Le parcours d'adoption consigne ses résultats logiciels et ses [limites de qualification restantes](../human-sources-maintenance/README.fr.md#périmètre-de-validation). Arrêter les consommateurs et conserver configuration, bases, backups et preuves avant réconciliation ; ne jamais supprimer l'historique pour obtenir un démarrage vert.
+Le `HumanApiClient.close()` local efface le token, annule les requêtes et écarte les réponses tardives. Il ne révoque pas le credential durable. Mutation moderne des credentials, découverte fraîche des memberships des autres sources et sessions/révocation SSO restent des exigences ouvertes. Arrêter les consommateurs et conserver configuration, bases, backups et preuves avant réconciliation ; ne jamais supprimer l'historique pour obtenir un démarrage vert.
 
 <a id="owned-policy-a1-operator"></a>
 
@@ -87,7 +89,7 @@ Utiliser `broker policy inspect` pour conserver le scope réel et les métadonn�
 
 ### Prérequis que ces commandes ne créent pas
 
-Utiliser une installation owned déjà adoptée, avec **vrai Store15**, union complète retenue et credential technique runner déjà présent dans son registre privé **avec un binding actif vers ces source/tenant/namespace exacts**. Un bearer humain nominatif, viewer, token workload ou rôle SSO ne fournit pas ce credential. Ces commandes ne provisionnent ni compte, credential, binding, Session ou worker et ne migrent rien. Le parcours d’adoption précédent convertit 13→14, pas 15 ; le [contrat de maintenance E1](../../engineering/EGRESS_POLICY_STORE.fr.md#format15-exact-et-maintenance) décrit le protocole de confiance existant, distinct. Ne pas fabriquer enveloppes, reçus ou lignes SQLite, ni utiliser les fixtures comme procédure d’installation. Sans ces vrais prérequis, s’arrêter ici et conserver les fichiers de l’installation.
+Utiliser une installation owned initialisée, avec **vrai Store15**, union complète retenue et credential technique runner déjà présent dans son registre privé **avec un binding actif vers ces source/tenant/namespace exacts**. Un bearer humain nominatif, viewer, token workload ou rôle SSO ne fournit pas ce credential. Ces commandes ne provisionnent ni compte, credential, binding, Session ou worker et ne migrent rien. Ne pas fabriquer enveloppes, reçus ou lignes SQLite, ni utiliser les fixtures comme procédure d’installation. Sans ces vrais prérequis, s’arrêter ici et conserver les fichiers de l’installation.
 
 Conserver le token runner et les inputs draft/enveloppe complète privés (0600), hors workspace utilisateur, frontend et artefacts publics. Chaque sortie exige un parent privé (0700) déjà présent et une **destination neuve absente**. Séparer rapport et opération ; aucune opération ne peut être préparée dans son rapport, y compris via un alias physique de casse/Unicode. Les noms finaux sont bornés à 128 caractères ASCII alphanumériques/point/tiret/underscore, hors `.` et `..`. Chemins et ancêtres sont contrôlés sans suivre de liens arbitraires ; aucun fichier, mode ou répertoire existant n’est réparé silencieusement.
 
@@ -158,7 +160,7 @@ agentsandbox broker policy status --operation-dir "$NEW_OPERATION_DIR"
 agentsandbox broker policy resume --operation-dir "$NEW_OPERATION_DIR" --token-file "$PRIVATE_RUNNER_TOKEN"
 ```
 
-apply exige l’état initial préparé. Il retient le verrou local, revalide fichiers/token, compare un vrai diagnostic réservé au scope préparé, rend l’intention durable puis tente l’action préparée une fois. La transaction A1 finale revérifie scope authentifié et CAS courant, ainsi que le plafond pour un remplacement Session. Aucune inspection cachée, surcharge origine/scope/CAS, relance automatique, nouvel UUID, redirect/proxy ou repli public/legacy. Le SDK garde ses bornes 15 s/requête et 3 s/connexion. Le format 14 exige une maintenance explicite.
+apply exige l’état initial préparé. Il retient le verrou local, revalide fichiers/token, compare un vrai diagnostic réservé au scope préparé, rend l’intention durable puis tente l’action préparée une fois. La transaction A1 finale revérifie scope authentifié et CAS courant, ainsi que le plafond pour un remplacement Session. Aucune inspection cachée, surcharge origine/scope/CAS, relance automatique, nouvel UUID, redirect/proxy ou repli public/legacy. Le SDK garde ses bornes 15 s/requête et 3 s/connexion.
 
 status est une preuve historique locale, pas une lecture du head serveur. Son JSON conserve operation_id, action, phase, attempts, last_error, receipt_present, pending_state et résumé receipt, avec historical:true et coverage:policy_registry_only. Phases : prepared, remote_outcome_unresolved et receipt_recorded ; attempts compte les intentions locales, pas les effets distants. Aucun token, vrai scope, origine, DNS, chemin privé ou champ runtime_applied n’est affiché. Un record incomplet/unsafe reste une erreur, jamais un historique vide.
 
@@ -171,7 +173,7 @@ resume conserve exactement UUID et octets de requête. Il peut publier une trans
 | Credential absent/invalide, non-runner ou mauvais binding/source | Vérifier le credential technique et l’installation owned existants. Connexion humaine/rôle SSO ne s’y substitue pas. |
 | `egress_policy_session_resource_unavailable`, `egress_policy_tenant_ceiling_unavailable`, `egress_policy_revoke_requires_active_head` | Examiner l’observation retenue et l’action demandée. La préparation n’invente ni ressource, plafond ou head. |
 | `egress_policy_scope_conflict` / `egress_policy_conflict` (409 A1 final) | Conserver rapport et opération inchangés. Aucune réparation, nouvelle lecture ou relance automatique d’une observation périmée. |
-| `egress_policy_migration_required` | S’arrêter et suivre la maintenance de confiance distincte ; aucune migration automatique. |
+| `egress_policy_migration_required` | Préserver la source et utiliser l’initialisation native Store15 pour une nouvelle installation V1. |
 | Busy/capacité/horloge/source/audit indisponible | Conserver les preuves et diagnostiquer le vrai refus. Busy local peut signifier un verrou détenu sur rapport/opération, jamais une absence. |
 | Records locaux unsafe/modifiés/incomplets, sortie dans le rapport ou publication/affichage unresolved | Préserver les fichiers et éventuelles preuves de staging. Ne pas éditer les records, relâcher les contrôles de modes, supprimer un reçu ou réutiliser une destination pour forcer un succès. |
 

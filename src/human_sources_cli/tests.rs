@@ -72,8 +72,39 @@ fn v1_omits_legacy_human_source_adoption_subcommands() {
         assert!(!lists(command), "obsolete subcommand in help: {command}");
     }
     #[cfg(unix)]
-    assert!(lists("initialize-native"));
+    {
+        assert!(lists("initialize-native"));
+        assert!(!lists("initialize-local-volume"));
+        assert!(Cli::try_parse_from(["agentsandbox", "initialize-local-volume"]).is_ok());
+    }
     assert!(lists("broker-identity"));
+}
+
+#[test]
+fn broker_identity_accepts_explicit_owned_source_options() {
+    let parsed = Cli::try_parse_from([
+        "agentsandbox",
+        "broker-identity",
+        "status",
+        "--tenant-id",
+        "tenant-a",
+        "--broker-id",
+        "22ccb16d-39a4-4d38-a2fc-3dc23c7370ed",
+        "--human-sources-manifest",
+        "manifest.json",
+        "--human-credentials-envelope",
+        "credentials.json",
+        "--tenants-file",
+        "tenants.json",
+        "--human-control-config-revision",
+        "1",
+        "--confirm-control-stopped",
+    ])
+    .expect("explicit broker identity options must parse");
+    assert!(matches!(
+        parsed.sources.command,
+        HumanSourcesCommand::BrokerIdentity(_)
+    ));
 }
 
 #[test]
@@ -398,6 +429,10 @@ async fn activation_publication_interruptions_replay_coordinator_then_final_ack_
     let loaded = load_human_sources_activation(&directory.join("activation.json")).unwrap();
     assert_eq!(loaded.tenants.len(), 1);
     assert_eq!(loaded.request.sources.len(), 1);
+    assert_eq!(
+        loaded.credentials.path(),
+        directory.join("technical-credentials.json")
+    );
 }
 
 #[tokio::test]

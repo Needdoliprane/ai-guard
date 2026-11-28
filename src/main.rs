@@ -53,7 +53,7 @@ enum Command {
     Broker(broker_cli::BrokerArgs),
     /// Named local accounts, authorized human reads and filtered audit export.
     Human(agentsandbox::identity_cli::HumanArgs),
-    /// Explicit private preparation, migration and activation of owned human sources.
+    /// Initialize private owned human sources and maintain broker identity.
     HumanSources(human_sources_cli::HumanSourcesArgs),
     /// Publish or verify the same fresh owned MySQL audit format.
     ///
@@ -121,9 +121,6 @@ struct GatewayArgs {
     /// Require the exact native volume identity retained by the local Compose operator.
     #[arg(long, requires = "human_sources_manifest")]
     require_native_compose_binding: bool,
-    /// Published private owned-source activation; reconstruct and replay at every startup.
-    #[arg(long, conflicts_with_all=["human_source_mode","human_sources_manifest","human_credentials_envelope","human_control_config_revision","human_oidc_mapping_revision","tenants_file","audit_capacity_file","workload_audit_file","relay_retention_file","oidc_config","initialize_oidc_audit","data","runner_token_file","viewer_token_file","max_events","audit_max_bytes","initialize_supervised_stores","worker_limit","worker_cpu_millis","worker_memory_bytes","worker_max_seconds"])]
-    human_sources_activation: Option<PathBuf>,
     /// Explicit human source protocol; legacy preserves the existing gateway.
     #[arg(long,value_parser=["legacy","owned_sources"])]
     human_source_mode: Option<String>,
@@ -160,7 +157,7 @@ struct GatewayArgs {
     relay_retention_file: Option<PathBuf>,
     /// Private operator egress policy of the local tenant (exact name:port
     /// destinations, grantable class, grant ceiling). Absent means deny all.
-    #[arg(long, conflicts_with_all = ["tenants_file", "human_sources_activation"])]
+    #[arg(long, conflicts_with = "tenants_file")]
     egress_policy_file: Option<PathBuf>,
     /// Explicit private OIDC gateway configuration; absent means no SSO/IdP calls.
     #[arg(long)]
@@ -826,38 +823,17 @@ async fn run() -> Result<()> {
             };
             let selected_jev = select_jev(&args, backend_environment.as_deref())?;
             let jev_trust = preflight_jev(&args, selected_jev)?;
-            let activation = args
-                .human_sources_activation
-                .as_deref()
-                .map(human_sources_cli::load_human_sources_activation)
-                .transpose()?;
-            let (tenants, activation_request) =
-                if let Some(human_sources_cli::LoadedHumanSourcesActivation {
-                    tenants,
-                    request,
-                    credentials,
-                }) = activation
-                {
-                    (tenants, Some((request, credentials)))
+            let owned_sources = args.human_source_mode.as_deref() == Some("owned_sources");
+            let tenants = if let Some(path) = &args.tenants_file {
+                if owned_sources {
+                    gateway_config::load_owned_tenants(path)?
                 } else {
-                    (
-                        if let Some(path) = &args.tenants_file {
-                            if args.human_source_mode.as_deref() == Some("owned_sources") {
-                                gateway_config::load_owned_tenants(path)?
-                            } else {
-                                gateway_config::load(path)?
-                            }
-                        } else {
-                            vec![configured_local_tenant(&args)?]
-                        },
-                        None,
-                    )
-                };
-            gateway_config::refuse_owned_sources_on_mysql(
-                &tenants,
-                args.human_source_mode.as_deref() == Some("owned_sources")
-                    || activation_request.is_some(),
-            )?;
+                    gateway_config::load(path)?
+                }
+            } else {
+                vec![configured_local_tenant(&args)?]
+            };
+            gateway_config::refuse_owned_sources_on_mysql(&tenants, owned_sources)?;
             #[cfg(feature = "mysql-storage")]
             if tenants.iter().any(|tenant| {
                 matches!(&tenant.storage, gateway_config::ConfiguredStorage::Mysql(_))
@@ -942,39 +918,10 @@ async fn run() -> Result<()> {
                 &std::fs::read(&args.policy).context("Politique locale manquante")?,
             )
             .context("Politique locale invalide")?;
-            if let Some((mut request, credentials)) = activation_request {
-                // Apply the same complete redactor as the direct owned path;
-                // public configuration digests exclude private redaction data.
-                for options in request.sources.values_mut() {
-                    use agentsandbox::human_authority::startup::HumanOwnedSourceOptions;
-                    match options {
-                        HumanOwnedSourceOptions::TenantStore {
-                            redactor: source, ..
-                        }
-                        | HumanOwnedSourceOptions::AuthenticationLedger {
-                            redactor: source, ..
-                        } => *source = source.union(&redactor),
-                    }
-                }
-                let bundle =
-                    agentsandbox::human_authority::startup::HumanOwnedStartupBundle::open(request)?;
-                return serve_prepared_owned_human_gateway(
-                    &args,
-                    tenants,
-                    gateway_config::human_sources::PreparedOwnedSources {
-                        bundle,
-                        credentials,
-                    },
-                    policy,
-                    jev,
-                    redactor,
-                )
-                .await;
-            }
             // Validate the complete registry before preparing backups or any
             // fresh origin: a later tenant must not strand an earlier one.
             gateway_config::validate_policies_for(&tenants, args.max_events, args.audit_max_bytes)?;
-            if args.human_source_mode.as_deref() == Some("owned_sources") {
+            if owned_sources {
                 return serve_owned_human_gateway(&args, tenants, policy, jev, redactor).await;
             }
             let session_policies = GatewaySessionPolicies::from_tenants(&tenants);
@@ -1757,23 +1704,45 @@ mod tests {
     }
 
     #[test]
-    fn gateway_local_egress_policy_refuses_owned_activation_and_tenant_registry() {
+    fn gateway_local_egress_policy_refuses_tenant_registry() {
         let policy = ["--egress-policy-file", "egress.json"];
         assert_eq!(
             gateway_arguments(&policy).egress_policy_file.as_deref(),
             Some(Path::new("egress.json"))
         );
-        for source in [
-            ["--human-sources-activation", "activation.json"],
-            ["--tenants-file", "tenants.json"],
-        ] {
-            let options = ["agentsandbox", "gateway"].into_iter().chain(source);
-            assert!(Cli::try_parse_from(options.clone()).is_ok());
-            let error = Cli::try_parse_from(options.chain(policy))
-                .err()
-                .expect("local egress policy must conflict with the selected configuration source");
-            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
-        }
+        let options = ["agentsandbox", "gateway", "--tenants-file", "tenants.json"];
+        assert!(Cli::try_parse_from(options).is_ok());
+        let error = Cli::try_parse_from(options.into_iter().chain(policy))
+            .err()
+            .expect("local egress policy must conflict with the tenant registry");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn owned_gateway_accepts_manifest_options_with_compose_binding() {
+        let args = gateway_arguments(&[
+            "--human-source-mode",
+            "owned_sources",
+            "--tenants-file",
+            "tenants.json",
+            "--human-sources-manifest",
+            "manifest.json",
+            "--human-credentials-envelope",
+            "credentials.json",
+            "--human-control-config-revision",
+            "1",
+            "--require-native-compose-binding",
+        ]);
+        assert_eq!(args.human_source_mode.as_deref(), Some("owned_sources"));
+        assert_eq!(
+            args.human_sources_manifest.as_deref(),
+            Some(Path::new("manifest.json"))
+        );
+        assert_eq!(
+            args.human_credentials_envelope.as_deref(),
+            Some(Path::new("credentials.json"))
+        );
+        assert!(args.require_native_compose_binding);
     }
 
     fn gateway_arguments(arguments: &[&str]) -> GatewayArgs {
