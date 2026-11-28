@@ -2853,7 +2853,8 @@ impl EnforcedSlot {
             self.local.stop.subscribe(),
             registration.authority.docker_launch_profile.clone(),
             native_release,
-        ))
+        )
+        .with_generation_fence(&self.local.generation, expected_generation))
     }
 
     /// The caller first invalidates memory, then persists CancelRequested, and
@@ -3067,6 +3068,7 @@ struct SpawnGuard {
     clock: Arc<NativeHostClock>,
 }
 impl SpawnGuard {
+    /// The runtime holds the original generation gate through the actual spawn.
     fn check_before_spawn(
         self,
         authority: &RuntimeAuthority,
@@ -3079,13 +3081,6 @@ impl SpawnGuard {
         if self.local.latch.revoked() {
             return Err(failure(EnforcerFailureReason::StopSignalled, None).into());
         }
-        let _gate = self
-            .local
-            .generation
-            .0
-            .gate
-            .lock()
-            .map_err(|_| failure(EnforcerFailureReason::LockPoisoned, None))?;
         self.client
             .0
             .check_health()
