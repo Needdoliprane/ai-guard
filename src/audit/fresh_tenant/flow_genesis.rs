@@ -29,10 +29,10 @@ impl Genesis {
         db: &Connection,
         first: &AuthorityReceiptV1,
         limits: Source16EgressLimitsV1,
+        authority: review_authority::AuthoritySnapshot,
     ) -> anyhow::Result<Self> {
         limits.validate()?;
         let (creation, initial) = read_creation(db)?.context("missing native tenant origin")?;
-        let authority = review_authority::replay(db)?;
         anyhow::ensure!(
             db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? == 16
                 && &initial == first
@@ -41,8 +41,7 @@ impl Genesis {
                 && authority.anchor.first_receipt.as_ref() == Some(first)
                 && authority.anchor.installation_id == creation.installation_id
                 && authority.anchor.tenant_id == creation.tenant_id
-                && authority.anchor.source_id == creation.source_id
-                && authority.incarnation_revision() == 0,
+                && authority.anchor.source_id == creation.source_id,
             "E2 genesis differs from the initial tenant authority"
         );
         let policy_id = genesis_event_id(POLICY_KIND, 2, 14, None, None, Some(first))?;
@@ -118,6 +117,15 @@ impl Genesis {
     }
 }
 
+fn initial_authority(db: &Connection) -> anyhow::Result<review_authority::AuthoritySnapshot> {
+    let authority = review_authority::replay(db)?;
+    anyhow::ensure!(
+        authority.incarnation_revision() == 0,
+        "native E2 installation already has an Owner incarnation"
+    );
+    Ok(authority)
+}
+
 pub(super) fn initialize(
     store: &Store,
     tx: &Transaction<'_>,
@@ -126,7 +134,7 @@ pub(super) fn initialize(
     clock: &workload::AuthorizedControlTimeV1,
 ) -> anyhow::Result<AuthorityReceiptV1> {
     let first = origin.first_receipt();
-    let genesis = Genesis::expected(tx, first, limits)?;
+    let genesis = Genesis::expected(tx, first, limits, initial_authority(tx)?)?;
     anyhow::ensure!(
         tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Write
             && genesis.tenant_id == store.tenant_id()
@@ -154,24 +162,35 @@ pub(super) fn initialize(
     verify_initial(tx, first, limits)
 }
 
-/// Check the still-unused installation. A later Owner or flow requires replay
-/// of its subsequent records under the corresponding service protocol.
-pub(super) fn verify_initial(
+/// Return the immutable E2 receipt at its original sequence. The caller must
+/// separately replay the later flow, channel and context records.
+pub(in crate::audit) fn verify_prefix(
     db: &Connection,
     first: &AuthorityReceiptV1,
     limits: Source16EgressLimitsV1,
 ) -> anyhow::Result<AuthorityReceiptV1> {
-    let genesis = Genesis::expected(db, first, limits)?;
+    let genesis = Genesis::expected(db, first, limits, review_authority::replay(db)?)?;
+    verify_genesis(db, &genesis)
+}
+
+fn verify_genesis(db: &Connection, genesis: &Genesis) -> anyhow::Result<AuthorityReceiptV1> {
+    let seq = genesis
+        .previous_seq
+        .checked_add(1)
+        .context("native E2 genesis sequence exhausted")?;
     let mut query = db.prepare(
         "SELECT seq,received_at,prev_hash,hash,payload,id,kind FROM events
-         WHERE lower(kind) GLOB 'control.egress_flow.*'
-            OR lower(kind) GLOB 'control.egress_channel.*'
-            OR lower(kind) GLOB 'control.egress_context.*'
-            OR lower(kind) IN ('control.egress_flow','control.egress_channel','control.egress_context')
-         LIMIT 2",
+         WHERE seq=?1 AND kind=?2 AND NOT EXISTS(
+             SELECT 1 FROM events WHERE (seq<>?1 AND lower(kind)=?2)
+                OR (seq<?1 AND (lower(kind) GLOB 'control.egress_flow.*'
+                             OR lower(kind) GLOB 'control.egress_channel.*'
+                             OR lower(kind) GLOB 'control.egress_context.*'
+                             OR lower(kind) IN ('control.egress_flow','control.egress_channel','control.egress_context'))))",
     )?;
-    let mut rows = query.query([])?;
-    let row = rows.next()?.context("missing native E2 genesis")?;
+    let mut rows = query.query(params![seq, KIND])?;
+    let row = rows
+        .next()?
+        .context("missing or misplaced native E2 genesis")?;
     let payload = row.get_ref(4)?.as_str()?;
     anyhow::ensure!(payload.len() <= EVENT_BYTES, "oversized native E2 genesis");
     let stored = row_event(row)?;
@@ -183,10 +202,9 @@ pub(super) fn verify_initial(
             && row.get_ref(6)?.as_str()? == KIND
             && payload == serde_json::to_string(&expected)?
             && timestamp <= parse_time(&stored.received_at)?
-            && genesis.previous_seq.checked_add(1) == Some(stored.seq)
+            && stored.seq == seq
             && stored.prev_hash == genesis.previous_hash
             && stored.hash == digest(stored.seq, &stored.received_at, &stored.prev_hash, payload)
-            && audit_head(db)? == (stored.seq, stored.hash.clone())
             && rows.next()?.is_none(),
         "native E2 genesis differs from its expected audit prefix"
     );
@@ -206,23 +224,30 @@ pub(super) fn verify_initial(
             CONTRACT,
             receipt.seq,
             receipt.hash,
-            serde_json::to_string(&limits)?
+            serde_json::to_string(&genesis.limits)?
         ],
         |row| row.get(0),
     )?;
     anyhow::ensure!(exact, "native E2 metadata differs from its genesis");
-    for (kind, table, _) in crate::audit::control16_catalog::SCHEMA {
-        if kind == "table" && !matches!(table, "egress_flow_meta" | "egress_channel_meta") {
-            let occupied: bool = db.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
-                [],
-                |row| row.get(0),
-            )?;
-            anyhow::ensure!(
-                !occupied,
-                "native E2 installation already contains flow data"
-            );
-        }
-    }
+    Ok(receipt)
+}
+
+/// The completed installation still ends at this receipt, before its first
+/// Owner incarnation or any flow or channel activity.
+pub(super) fn verify_initial(
+    db: &Connection,
+    first: &AuthorityReceiptV1,
+    limits: Source16EgressLimitsV1,
+) -> anyhow::Result<AuthorityReceiptV1> {
+    let genesis = Genesis::expected(db, first, limits, initial_authority(db)?)?;
+    let receipt = verify_genesis(db, &genesis)?;
+    anyhow::ensure!(
+        audit_head(db)? == (receipt.seq, receipt.hash.clone()),
+        "native E2 installation no longer ends at its genesis"
+    );
+    anyhow::ensure!(
+        !control16_catalog::has_projected_activity(db)?,
+        "native E2 installation already contains flow data"
+    );
     Ok(receipt)
 }

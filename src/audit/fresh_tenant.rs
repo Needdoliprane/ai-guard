@@ -9,7 +9,7 @@ use crate::human_authority::{
 use uuid::Uuid;
 
 pub(in crate::audit) mod catalog_origin;
-mod flow_genesis;
+pub(in crate::audit) mod flow_genesis;
 #[cfg(test)]
 mod tests;
 
