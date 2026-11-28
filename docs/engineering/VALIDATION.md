@@ -229,6 +229,14 @@ Le blob `33eb6e70` est identique dans `e42ded51`. Reçu privé
 La signification de l’événement, le snapshot Review, son empreinte et
 la recette sur MySQL restent ouverts.
 
+La recette Rust opt-in de `24582e40` (arbre `218cd127`) passe le contrôle
+`cargo check --lib --tests` avec `mysql-storage`. Le scénario appelle
+l’opération History sur les profils 14/TLS et 15/mTLS et vérifie le
+reçu, l’état durable avant et après la lecture et la reprise du verrou
+par une connexion indépendante. Reçu privé
+`c7c6deda1f1f89545efaeb4e7e0d6f89024c2e33102b2efa8348c65e3ab08685`.
+L’exécution de la recette SQL et du processus CLI reste à réaliser.
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
