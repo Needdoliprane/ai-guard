@@ -1917,3 +1917,20 @@ son échéance et n’émet aucun nouveau START. La variante d’exclusion
 irréversible reste soumise au contrat D5 et à sa preuve par moteur.
 [Contrat D5 et complétion Docker](BROKER_SUPERVISION.md#deux-preuves-initiales-fermées)
 [Résultat actuel Full3](VALIDATION.md#28-novembre-2026--arrêt-après-redémarrage-full3)
+
+## 28 novembre 2026 — G11, remise de la migration SQLite au superviseur
+
+**Décision adoptée par le mainteneur.** Pour la migration SQLite 15→16,
+le gateway draine ses propres usages, établit la fermeture exclusive
+des Stores et de l’autorité qu’il détenait, puis exécute la migration
+sur demande privée authentifiée du CLI. La fermeture et la migration
+sont coordonnées dans le superviseur propriétaire, sur les mêmes
+sources et la même génération. Le CLI reçoit les preuves durables.
+
+La transition attend la fin des usages admis et vérifie les règlements
+Kubernetes V2 avant sauvegarde et modification du schéma. L’acceptation
+exige des refus confirmés pour les références persistantes, les sources
+ou générations divergentes et les règlements inachevés. La preuve du
+drain logiciel existe. Le port privé authentifié, la fermeture exclusive
+et la migration 15→16 restent à intégrer et à qualifier.
+[Raccord Source16](G11_SOURCE17_KUBERNETES_PROPOSAL.md#fermeture-du-propriétaire-sqlite-avant-source16)

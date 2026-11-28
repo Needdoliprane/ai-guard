@@ -16,31 +16,22 @@ Le passage sur un cluster réel est une validation distincte, avec identité de 
 
 ## Fermeture du propriétaire SQLite avant Source16
 
-Proposition à arbitrer à partir de `e19f154a`. Le superviseur du gateway
-attend les usages admis puis relâche ses références SQLite, y compris
-après une panique de `serve`. La preuve à construire doit porter sur
-l’autorité exclusive et l’ensemble exact des Stores réellement utilisés.
-Le processus actuel de maintenance acquiert ses propres verrous. Il ne
-reçoit aucune preuve du propriétaire qui servait ces Stores.
+Le mainteneur a validé la remise par le superviseur le 28 novembre.
+Le CLI transmet la demande de transition sur un canal privé authentifié.
+Le superviseur vérifie la génération et l’ensemble exact des sources,
+ferme les admissions, attend les usages en cours et consomme les
+références exclusives aux Stores et à l’autorité réellement détenus.
+Il conserve la capacité de fermeture en mémoire et exécute la transition.
+Le CLI reçoit son issue et ses preuves durables.
+[Décision Source16](DECISIONS.md#28-novembre-2026--g11-remise-de-la-migration-sqlite-au-superviseur)
 
-**Remise dans le superviseur, proposition recommandée.** Le CLI transmet
-la demande de transition sur un canal privé authentifié. Le superviseur
-établit la génération et les sources attendues, ferme les admissions,
-attend les usages et consomme les références exclusives aux Stores et à
-l’autorité réellement détenus. La capacité de fermeture reste en mémoire
-dans le superviseur. La transition relit les règlements Kubernetes V2
-depuis l’audit et leurs projections avant la sauvegarde et la migration.
-Le CLI reçoit l’issue et les preuves durables de la transition.
+Sur `e19f154a`, le superviseur attend les usages puis relâche ses
+références SQLite, y compris après une panique de `serve`. Il reste à
+vérifier la fermeture exclusive et à raccorder le port privé au
+propriétaire. Avant sauvegarde et changement de schéma, il doit relire
+les règlements Kubernetes V2 dans l’audit et leurs projections.
 
-Une procédure hors ligne est possible si le contrat admet une preuve
-différente. Le processus de maintenance doit alors prouver l’arrêt des
-consommateurs, obtenir l’exclusion physique de chaque source et conserver
-une barrière au redémarrage jusqu’à la publication de la nouvelle
-génération. L’exclusion et la barrière doivent couvrir toutes les
-sources pendant la sauvegarde et la migration.
-
-La recette de décision doit couvrir un usage encore admis, un Store
-encore référencé, une génération remplacée, un règlement Kubernetes
-inachevé, puis le passage 15→16 sur l’ensemble des sources fermées.
-L’option hors ligne exige en plus une recette du refus d’un redémarrage
-concurrent. Les deux topologies restent à arbitrer.
+La recette doit retenir successivement un usage admis, un alias de Store
+ou d’autorité, une génération divergente et un règlement Kubernetes
+inachevé. Après résolution des obligations, la même demande doit pouvoir
+reprendre et laisser une preuve du passage 15→16 sur les sources exactes.
