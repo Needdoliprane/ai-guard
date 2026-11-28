@@ -159,6 +159,14 @@ identiques dans `5608a8f8`. Le test de parsing CLI passe 1/1 sur
 Les essais de reprise sur Docker et Podman restent à exécuter.
 Le diagnostic indique toujours un résultat START natif inconnu.
 
+Sur `e19f154a` (arbre `4fdacd0a`), deux oracles passent.
+Le sélecteur pur confirme le premier STOP applicable comme borne de
+preuve, avec le reçu terminal toujours corrélé au dernier STOP attendu.
+Le libtest de réouverture vérifie la chaîne V5 ainsi que les projections
+synthétiques d’un ACK arrivé plus tard. Un ACK tardif exact ne fournit
+aucune preuve positive. Le diagnostic reste inconnu et la voie terminale
+refuse ce cas. L’intégration ne règle pas l’issue native du START.
+
 ## 28 novembre 2026 — compatibilité SQLite avant Source16
 
 Le libtest ciblé passe sur le candidat exact `d51f4a31` (arbre
@@ -174,6 +182,21 @@ Libtest `85d88542…e4dc`, reçu privé
 `357419a2b1448f2375e1b9e3abd65b067241a7584e42a1f23d04380f2e620cc5`.
 Les migrations 15→16 et 16→17 et le raccordement Source17 au lancement
 Kubernetes restent ouverts.
+
+### Drain des usages et des références SQLite
+
+Le même libtest sur `e19f154a` passe les deux cas de cycle de vie
+gateway. Le premier abandonne le serveur avant `serve`. Le second
+déclenche une panique dans le callback de bind sur un port loopback
+jetable. Tant qu’un usage admis est retenu, le superviseur conserve les
+deux Stores. Il attend le drain, libère les références et propage
+ensuite la panique originale. Ces oracles couvrent la durée de vie des
+références avec Tokio actif. La fermeture physique exclusive pour
+15→16 exige encore une preuve dédiée.
+
+Les quatre sélecteurs G09 et G11 passent sur le libtest
+`3265a8ea…d107`, reçu privé
+`fb0cb4f06b300e385c93df3c9c0c61302eb13824238c7752497e91c2ed6891ba`.
 
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
