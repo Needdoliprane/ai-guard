@@ -52,6 +52,8 @@ Le test de lecture STOP passe sur `f8c81c84` (arbre `f7dc021e`) via une fixture 
 
 Le test Writer passe sur `3abeca95` (arbre `c0c74a6d`). Après STOP durable, le même acteur et sa lease relisent la preuve historique du worker exact. La révision, le Store et les appels moteur de la fixture restent inchangés. Le delta correspond à `6cfbbf41`, avec un réexport G04 différent hors du lot. La réinspection native et la publication restent à vérifier séparément. [Lecture par le Writer STOP](https://github.com/Needdoliprane/ai-guard/actions/runs/46093048228)
 
+La réinspection sous admission fermée passe sur `09cfb5b1` (arbre `3395ec00`). Le Service garde le même Writer STOP, relit le préfixe et réauthentifie le Worker exact autour de l’inspection. La fixture associe un vrai enfant IPC Stops2, SQLite et un CLI de moteur synthétique. Le test vérifie le latch obligatoire, le CID terminal et la conservation du quota, des têtes et de l’usage. Les deux fichiers sont identiques dans `9a8d2094`. Chaque lecture du latch confirme sa propre époque. La publication terminale et le retrait restent ouverts. [Réinspection terminale Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46094126228)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
