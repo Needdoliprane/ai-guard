@@ -28,6 +28,8 @@ Le raccord privé du Service et de son Writer lie le permis Create en lecture se
 
 Le port `8fe0b594` reprend le Service compilé sur `f6356800` et la correction de fixture `53d6dd7d`. Les sept fichiers épinglés communs sont identiques au gel Linux. Le Writer et le runtime conservent en plus leurs chemins G09 déjà intégrés. Le test utilise un CLI de moteur synthétique. Le garde dédié, l’Arm et le claim du vérificateur, leur gestion par STOP, l’IPC de bout en bout et la recette sur moteur restent ouverts.
 
+La projection des faits et la validation de l’Arm proposé passent sur `1751f6a8` (arbre `7ca2c921`) à 8 Mio. Après réouverture, l’oracle accepte la requête V2 exacte et refuse une invocation runtime divergente ainsi qu’un reçu Terminal différent qui reste valide selon le DTO. Le fichier reprend le blob exact dans `3ce55f41`. La vérification porte sur les faits retenus. L’époque native, l’échéance et la garde sous STOP restent à vérifier chez le propriétaire. [Identité de l’Arm de vérification](https://github.com/Needdoliprane/ai-guard/actions/runs/46100169577)
+
 ## 28 novembre 2026 — acquittement SessionStart dans l’image worker
 
 [La recette Docker Linux](https://github.com/Needdoliprane/ai-guard/actions/runs/46081977300) réussit sur `c47a7ea8` (arbre `201e2248`). Le test `production_image_session_start_is_spooled_before_recorded_ack` isole le binaire de l’image worker avec un système racine en lecture seule, un tmpfs et un réseau désactivé. Le helper reçoit un événement Claude Code synthétique, l’inscrit dans le spool puis confirme un seul ACK `Recorded`. L’arrêt du helper est observé et les compteurs de perte restent à zéro.
