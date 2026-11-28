@@ -12,6 +12,13 @@ le même opérateur et le même événement avec son empreinte et sa séquence
 d’origine. Les deux artefacts Cargo ont été construits sur ce gel.
 [Canari local](../../tests/v1_fresh_owned_gateway.rs)
 
+Le même binaire CLI refuse les douze sous-commandes historiques et
+l’option `--human-sources-activation` aux deux points d’entrée. Les
+14 refus ont lieu au parsing avec le code 2. L’aide de `human-sources`
+expose la genèse native et la gestion des identités broker. Le manifeste
+privé des 18 pièces a pour SHA-256
+`5cd519e55628e5046d5261b1f13a203fd9f5e2182fcc2ba49db3b591410a11a9`.
+
 Docker Compose 5.7.1 a évalué les deux fichiers Compose livrés pour Docker
 et Podman sur le même gel, avec un environnement fictif. Le mode par défaut
 omet l’initialiseur. Le mode création place l’initialiseur sans réseau et
