@@ -658,6 +658,7 @@ fn configured_local_tenant(args: &GatewayArgs) -> Result<gateway_config::Configu
             .as_deref()
             .map(Store::load_relay_retention_policy)
             .transpose()?,
+        source16_egress_limits: None,
         egress_policy: args
             .egress_policy_file
             .as_deref()

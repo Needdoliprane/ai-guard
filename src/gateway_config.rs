@@ -1,4 +1,5 @@
 //! Trusted operator configuration. Request data never selects these scopes.
+use agentsandbox::control::Source16EgressLimitsV1;
 use agentsandbox::control::kubernetes_session::{
     KubernetesSessionControlRecoveryPolicyV2, KubernetesSessionRecoveryPolicyV2,
     KubernetesSessionReservationPolicyV2,
@@ -34,6 +35,7 @@ pub struct ConfiguredTenant {
     pub workload_audit_policy: Option<agentsandbox::audit::WorkloadAuditPolicyV1>,
     pub relay_retention_policy: Option<agentsandbox::relay::RelayRetentionPolicyV1>,
     pub egress_policy: Option<agentsandbox::control::egress_decision::EgressTenantPolicyV1>,
+    pub source16_egress_limits: Option<Source16EgressLimitsV1>,
     pub held_create_policy:
         Option<agentsandbox::control::kubernetes_admission::KubernetesHeldCreatePolicyV1>,
     pub session_reservation_policy: Option<KubernetesSessionReservationPolicyV2>,
@@ -405,7 +407,7 @@ pub fn migrate_authentication(
 
 pub fn load(path: &Path) -> Result<Vec<ConfiguredTenant>> {
     let bytes = read_tenant_registry_file(path)?;
-    load_registry_bytes(path, &bytes, crate::read_token)
+    load_registry_bytes(path, &bytes, false, crate::read_token)
 }
 
 #[cfg(feature = "mysql-storage")]
@@ -545,8 +547,16 @@ pub(crate) fn load_from_retained_registry(
     file: &agentsandbox::control_fs::PrivateFile,
     load_token: impl FnMut(&Path) -> Result<String>,
 ) -> Result<Vec<ConfiguredTenant>> {
+    load_retained_registry_for_profile(file, false, load_token)
+}
+
+fn load_retained_registry_for_profile(
+    file: &agentsandbox::control_fs::PrivateFile,
+    owned_sources: bool,
+    load_token: impl FnMut(&Path) -> Result<String>,
+) -> Result<Vec<ConfiguredTenant>> {
     file.revalidate()?;
-    let result = load_registry_bytes(file.path(), file.bytes(), load_token)?;
+    let result = load_registry_bytes(file.path(), file.bytes(), owned_sources, load_token)?;
     file.revalidate()?;
     Ok(result)
 }
@@ -554,6 +564,7 @@ pub(crate) fn load_from_retained_registry(
 fn load_registry_bytes(
     path: &Path,
     bytes: &[u8],
+    owned_sources: bool,
     mut load_token: impl FnMut(&Path) -> Result<String>,
 ) -> Result<Vec<ConfiguredTenant>> {
     let registry = decode_tenant_registry(bytes)?;
@@ -586,6 +597,11 @@ fn load_registry_bytes(
         .into_iter()
         .map(|tenant| {
             let selected = storage_for_gateway(tenant.data.as_deref(), tenant.storage.as_ref())?;
+            anyhow::ensure!(
+                tenant.source16_egress_limits.is_none()
+                    || (owned_sources && matches!(&selected, SelectedTenantStorage::Sqlite(_))),
+                "Source16 tenant limits require a private owned SQLite profile"
+            );
             let data = match selected {
                 SelectedTenantStorage::Sqlite(path) => {
                     ConfiguredStorage::Sqlite(resolve(path.to_owned())?)
@@ -661,6 +677,7 @@ fn load_registry_bytes(
             workload_audit_policy: tenant.workload_audit_policy,
             relay_retention_policy: tenant.relay_retention_policy,
             egress_policy: tenant.egress_policy,
+            source16_egress_limits: tenant.source16_egress_limits,
             held_create_policy,
             session_reservation_policy,
             session_recovery_policy,
@@ -1447,7 +1464,7 @@ mod tests {
             }
             let bytes = serde_json::to_vec(&registry).unwrap();
             let mut credentials_read = 0;
-            let result = load_registry_bytes(&path, &bytes, |_| {
+            let result = load_registry_bytes(&path, &bytes, false, |_| {
                 credentials_read += 1;
                 anyhow::bail!("fixture credential reader called");
             });
@@ -1505,7 +1522,7 @@ mod tests {
             tenant.insert("storage".into(), storage);
             let bytes = serde_json::to_vec(&registry).unwrap();
             let mut credentials_read = 0;
-            let refusal = load_registry_bytes(&path, &bytes, |_| {
+            let refusal = load_registry_bytes(&path, &bytes, false, |_| {
                 credentials_read += 1;
                 anyhow::bail!("fixture credential reader called");
             })

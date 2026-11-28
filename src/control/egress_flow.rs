@@ -2,7 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 /// Explicit limits from the private configuration of one tenant Store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Source16EgressLimitsV1 {
+pub struct Source16EgressLimitsV1 {
     pub(crate) max_open_flows: u32,
     pub(crate) max_retained_flows: u32,
 }
