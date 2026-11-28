@@ -727,6 +727,19 @@ la vérification de l’inode laisse passer une modification en place
 ou l’apparition d’un fichier compagnon. Le refus dans ces deux cas
 reste à démontrer sur le correctif.
 
+Le gel `f1f85499` (arbre `472b8a44`) compile un libtest neuf
+`ee069e70…f906` sur macOS ARM64 avec `mysql-storage`.
+Les sept sélecteurs exacts passent chacun 1/1. Ils couvrent
+l’installation de deux Stores, le refus avant installation,
+la revalidation après synchronisation réelle du reçu, la
+modification en place et les compagnons, le rejeu sous garde,
+et les trames terminales bornées. Le succès de fixture envoie
+au client Unix les octets du reçu créé par le registre.
+Minimum 8 564 672 Kio, reçu `8674cd7f…d94c`, manifeste
+`68600727…a3d3` vérifié 17/17. Le raccord de la connexion
+d’admission au superviseur a son propre gel et sa propre
+qualification. Le CLI normal et la reprise froide restent ouverts.
+
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
 joignent le parcours de refus et la fermeture sur deux Stores et
