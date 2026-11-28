@@ -313,6 +313,25 @@ La composition reste sur son worktree de développement. L’autorisation
 opérateur de production, le registre durable, le port privé du CLI, le
 writer et la transition SQLite 15→16 restent à intégrer et à qualifier.
 
+### Catalogue Source16, registre et précontrôle sous writer
+
+Le composé de développement `3a4ebe5f` (arbre `5a331bdc`) passe
+sept sélecteurs en 16,08 s sur macOS ARM64 avec `mysql-storage`.
+SQLite crée 11 tables, l’index partiel et les 21 index automatiques
+attendus dans la fixture. L’oracle d’index laisse l’ancienne époque
+active tant que le canal reste indéterminé. Le précontrôle compare la
+tête d’audit dans la même transaction qui détient le writer et vérifie
+la fermeture du Store15. Le registre éprouve inscription, rejeu
+séquentiel, conflit, génération différente et durabilité incertaine.
+
+Libtest `ca02cbf7…4f1f`, reçu
+`18d5ee6c1837179186eca21a38834de73679c0bdc8ca1d0c337178012cdd2228`
+et archive `8d3ac97e…0764`. La revue maintient le registre hors du
+candidat. Un rejeu peut acquérir le verrou après publication, avant
+la première remise au créateur. L’oracle séquentiel ne tranche pas
+cette concurrence. L’ouverture sous la garde cible16, l’arbitrage
+du superviseur et la migration réelle restent à qualifier.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
