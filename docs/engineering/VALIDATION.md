@@ -526,14 +526,14 @@ historique `0a218bad` et lecteur moderne `74ab7d97` (arbre
 test parent et les deux invocations historiques rendent RC0.
 Sur le même Store15 jetable, l’ancien lecteur ouvre avant V2,
 puis refuse dans son décodeur après le premier résultat attribué.
-Ses refus préservent l’inode, la tête d’audit et l’incarnation.
+Ce refus préserve l’inode, la tête d’audit et l’incarnation.
 Le nouveau lecteur rouvre le Store et rend le même reçu.
 Minimum disque 8 623 340 Kio. Le reçu automatique a mal classé
 la ligne `1 passed`; le log et le reçu correctif établissent
 PASS 1/1. Reçu `8aa8624d…438a`, archive `5d471506…3aba`.
 Le transport producteur depuis le broker reste à raccorder.
 
-Le même gel donne au garde les vues dérivées de la configuration
+Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
 joignent le parcours de refus et la fermeture sur deux Stores et
 vérifient séparément le plan avec Auth5. La revue demande de
