@@ -1,5 +1,7 @@
 //! SQLite objects for the native tenant's E2 flow and channel ledgers.
 
+pub(in crate::audit) mod suffix;
+
 const ACTIVE_WORKER_INDEX: &str = "egress_channel_active_worker";
 
 pub(super) const SCHEMA: [(&str, &str, &str); 12] = [
@@ -81,4 +83,22 @@ pub(super) const AUTO_INDEX_COUNTS: [(&str, u32); 11] = [
 
 pub(super) fn index_table(name: &str) -> Option<&'static str> {
     (name == ACTIVE_WORKER_INDEX).then_some("egress_channel_heads")
+}
+
+/// The two singleton projections belong to the immutable origin. Any row in
+/// one of the nine other E2 tables requires a matching post-genesis history.
+pub(in crate::audit) fn has_projected_activity(db: &rusqlite::Connection) -> anyhow::Result<bool> {
+    for (kind, table, _) in SCHEMA {
+        if kind == "table" && !matches!(table, "egress_flow_meta" | "egress_channel_meta") {
+            let occupied: bool = db.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                [],
+                |row| row.get(0),
+            )?;
+            if occupied {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
