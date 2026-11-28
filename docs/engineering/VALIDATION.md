@@ -139,6 +139,13 @@ le même ID Linux ARM64, `1000:1000` et l’absence de tag.
 Le témoin moteur `176d4cd0…261a` établit la présence de l’image.
 Le scénario Full3 reste `NOT_RUN`.
 
+Le conducteur `48fdc70c` / `5f4d3ad8` passe
+`cargo check --locked --offline --test broker_runtime --features mysql-storage`
+en 31,310 s avec les entrées de compilation du checkout sparse.
+Reçu `672fe0b9…30d2`, archive `a7bd92bd…3e62`.
+Le contrôle ne démarre aucun worker. Le gel doit encore être
+construit en exécutable pour la recette Docker native.
+
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
