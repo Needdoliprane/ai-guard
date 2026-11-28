@@ -74,6 +74,113 @@ fn cli() -> Command {
     command
 }
 
+// Match the complete messages from identity_cli::http. Only the parsed status
+// and labels selected from constants may reach the test log.
+fn http_refusal_class(stderr: &[u8]) -> Option<String> {
+    let message = std::str::from_utf8(stderr)
+        .ok()?
+        .strip_prefix("Error: human access refused: HTTP ")?
+        .strip_suffix('\n')?;
+    let (digits, detail) = message.split_once(", ")?;
+    let status = digits.parse::<u16>().ok()?;
+    if digits.len() != 3 || !(400..=599).contains(&status) {
+        return None;
+    }
+    let (code, advice) = detail.split_once(", retry_action=")?;
+    let code = [
+        "authentication_required",
+        "credential_invalid",
+        "credential_expired",
+        "identity_revoked",
+        "context_required",
+        "context_invalid",
+        "context_expired",
+        "context_revoked",
+        "permission_denied",
+        "not_found",
+        "invalid_request",
+        "invalid_cursor",
+        "capacity_exhausted",
+        "identity_unavailable",
+        "audit_unavailable",
+        "migration_required",
+        "session_conflict",
+        "provider_unavailable",
+        "oidc_not_configured",
+        "protocol_error",
+        "audit_read_budget_exhausted",
+    ]
+    .into_iter()
+    .find(|&known| known == code)?;
+    let action = match code {
+        "audit_read_budget_exhausted"
+            if status == 429
+                && advice
+                    == "contact_operator; preserve the existing audit and contact the operator to review the durable read budget" =>
+        {
+            "contact_operator"
+        }
+        "migration_required"
+            if advice
+                == "contact_operator; contact the operator to stop the controls and run the explicit schema4 to schema5 migration with a new verified backup" =>
+        {
+            "contact_operator"
+        }
+        "audit_read_budget_exhausted" | "migration_required" => return None,
+        _ => match advice {
+            "authenticate; check the private human credential with the operator" => "authenticate",
+            "select_context; run human identity, then explicitly select a currently offered context" => {
+                "select_context"
+            }
+            "review_permissions; review the selected context and resource permissions with the operator" => {
+                "review_permissions"
+            }
+            "reduce_page; reduce the page size or review the explicit selection" => "reduce_page",
+            "retry; retry explicitly after control availability is restored" => "retry",
+            "contact_operator; contact the operator; preserve existing credentials and data" => {
+                "contact_operator"
+            }
+            _ => return None,
+        },
+    };
+    Some(format!("HTTP {status}, {code}, retry_action={action}"))
+}
+
+fn cli_failure_class(stderr: &[u8]) -> String {
+    match stderr {
+        b"Error: human request failed: connection, TLS or timeout; retain the selected context and retry explicitly\n" => "transport_or_timeout".into(),
+        b"Error: human response was interrupted; retry explicitly\n" => "interrupted_response".into(),
+        _ => http_refusal_class(stderr).unwrap_or_else(|| "unclassified".into()),
+    }
+}
+
+#[test]
+fn cli_failure_class_only_reports_recognized_diagnostics() {
+    let refusal = "Error: human access refused: HTTP 503, identity_unavailable, retry_action=retry; retry explicitly after control availability is restored\n";
+    let budget = "Error: human access refused: HTTP 429, audit_read_budget_exhausted, retry_action=contact_operator; preserve the existing audit and contact the operator to review the durable read budget\n";
+    let transport = b"Error: human request failed: connection, TLS or timeout; retain the selected context and retry explicitly\n";
+    assert_eq!(
+        cli_failure_class(refusal.as_bytes()),
+        "HTTP 503, identity_unavailable, retry_action=retry"
+    );
+    assert_eq!(
+        cli_failure_class(budget.as_bytes()),
+        "HTTP 429, audit_read_budget_exhausted, retry_action=contact_operator"
+    );
+    assert_eq!(cli_failure_class(transport), "transport_or_timeout");
+    for unexpected in [
+        refusal.replace("503", "200"),
+        refusal.replace("503", "0503"),
+        refusal.replace("identity_unavailable", "private-value"),
+        refusal.replace("retry_action=retry", "retry_action=private-value"),
+        refusal.replace("control availability is restored", "private-value"),
+        format!("{refusal}private-value\n"),
+        budget.replace("429", "503"),
+    ] {
+        assert_eq!(cli_failure_class(unexpected.as_bytes()), "unclassified");
+    }
+}
+
 async fn run(command: &mut Command, step: &str) -> Result<Vec<u8>> {
     let output = timeout(Duration::from_secs(40), command.output())
         .await
@@ -81,8 +188,9 @@ async fn run(command: &mut Command, step: &str) -> Result<Vec<u8>> {
         .with_context(|| format!("start {step}"))?;
     ensure!(
         output.status.success(),
-        "{step} exited with {}",
-        output.status
+        "{step} exited with {} ({})",
+        output.status,
+        cli_failure_class(&output.stderr)
     );
     Ok(output.stdout)
 }
