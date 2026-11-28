@@ -483,6 +483,13 @@ Reçu privé `61b6dfe1…10e8`, archive `adf25703…3dea`. Le chemin
 produit de publication d’un résultat worker sur Source15 reste à
 raccorder, avec une autorité et un reçu exacts.
 
+Le cadrage commun sur `7beb059a` (arbre `59157e64`) efface les
+octets du tampon retenu quand il est libéré. Les deux tests Source16
+passent et la borne Stop3 est confirmée séparément avec le même
+binaire, après correction du nom du sélecteur. Reçus privés
+`bea193d2…022b` et `75c645d1…6c55`, archive `a6aafb76…dbfc`.
+Cette implémentation concerne les octets détenus par le cadrage.
+
 Le canal CLI doit encore être branché au superviseur. Les chemins de
 publication du changement sur l’union de Stores et de reprise après
 crash restent à intégrer et qualifier. Le candidat produit conserve son
