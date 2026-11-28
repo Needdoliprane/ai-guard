@@ -273,6 +273,23 @@ impl std::fmt::Display for EventIdConflict {
 
 impl std::error::Error for EventIdConflict {}
 
+const SOURCE16_EGRESS_PREFIXES: [&str; 3] = [
+    "control.egress_flow.",
+    "control.egress_channel.",
+    "control.egress_context.",
+];
+
+#[derive(Debug)]
+struct ReservedSource16Event;
+
+impl std::fmt::Display for ReservedSource16Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("audit contains an egress event reserved for format 16")
+    }
+}
+
+impl std::error::Error for ReservedSource16Event {}
+
 #[derive(Debug, Serialize)]
 pub struct Integrity {
     pub valid: bool,
@@ -868,20 +885,6 @@ fn validate_schema_for(
     if version != 15 {
         egress::validate(db)?;
     }
-    if version < 16 {
-        let reserved: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events
-             WHERE lower(kind) GLOB 'control.egress_flow.*'
-                OR lower(kind) GLOB 'control.egress_channel.*'
-                OR lower(kind) GLOB 'control.egress_context.*')",
-            [],
-            |row| row.get(0),
-        )?;
-        anyhow::ensure!(
-            !reserved,
-            "audit contains an egress event reserved for format 16"
-        );
-    }
     Ok((false, historical_prepare))
 }
 
@@ -1037,7 +1040,18 @@ impl Store {
         }
         // Unknown schemas are inspected without even changing journal mode.
         // Revalidate below while holding the write transaction to close races.
-        validate_schema(&db, allow_initialization)?;
+        if !validate_schema(&db, allow_initialization)? && prepared_format < 16 {
+            // Refuse an incompatible history before enabling WAL on a Legacy source.
+            // The full integrity read below checks the same prefixes under the writer.
+            let reserved: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events
+                 WHERE lower(kind) GLOB (?1 || '*') OR lower(kind) GLOB (?2 || '*')
+                    OR lower(kind) GLOB (?3 || '*'))",
+                SOURCE16_EGRESS_PREFIXES,
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(!reserved, ReservedSource16Event);
+        }
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
             PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=16777216;")?;
         // A transaction serializes first-open binding across concurrent processes.
@@ -2244,6 +2258,8 @@ impl Store {
         Ok(())
     }
     fn check_integrity(db: &Connection) -> anyhow::Result<Integrity> {
+        use rusqlite::types::ValueRef;
+
         let schema: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         let query = if [6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&schema) {
             "SELECT e.seq,e.received_at,e.prev_hash,e.hash,e.payload,e.id,e.kind,e.agent_id,e.sandbox_id,e.project_id,e.decision,f.max_received_at FROM events e LEFT JOIN audit_time_floors f ON f.event_seq=e.seq ORDER BY e.seq"
@@ -2280,6 +2296,15 @@ impl Store {
             let previous: String = row.get(2)?;
             let hash: String = row.get(3)?;
             let payload: String = row.get(4)?;
+            if schema < 16
+                && let ValueRef::Text(kind) | ValueRef::Blob(kind) = row.get_ref(6)?
+                && SOURCE16_EGRESS_PREFIXES.iter().any(|prefix| {
+                    kind.get(..prefix.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+                })
+            {
+                return Err(ReservedSource16Event.into());
+            }
             let parsed = serde_json::from_str::<Event>(&payload);
             let projection_valid = if let Ok(e) = parsed {
                 let decision = e.decision.map(|d| d.outcome.as_str().to_string());

@@ -546,7 +546,7 @@ fn historical_schemas_reject_source16_egress_families_and_preserve_policy15() {
     let expected = "audit contains an egress event reserved for format 16";
     for store in [store14, policy15.stores[0].as_ref()] {
         let mut db = store.db.lock().unwrap();
-        assert!(!validate_schema(&db, false).unwrap());
+        assert!(Store::check_integrity(&db).unwrap().valid);
         for kind in [
             "control.egress_flow.genesis",
             "Control.EgReSs_FlOw.Genesis",
@@ -560,8 +560,9 @@ fn historical_schemas_reject_source16_egress_families_and_preserve_policy15() {
             let (event, payload) = store.prepare_event(Event::new(kind)).unwrap();
             store.append_in_transaction(&tx, event, payload).unwrap();
             let changes = tx.total_changes();
+            assert!(!validate_schema(&tx, false).unwrap());
             assert_eq!(
-                validate_schema(&tx, false).unwrap_err().to_string(),
+                Store::check_integrity(&tx).unwrap_err().to_string(),
                 expected,
                 "{kind}"
             );
@@ -569,15 +570,18 @@ fn historical_schemas_reject_source16_egress_families_and_preserve_policy15() {
             tx.rollback().unwrap();
         }
     }
-    assert_eq!(policy15.rows_for(&policy15.reopen(0)), retained);
+    let reopened = policy15.reopen(0);
+    assert_eq!(policy15.rows_for(&reopened), retained);
     policy15
-        .append_history_event("Control.Egress_Context.Refused")
+        .append_history_event("control.egress_context.refused")
         .unwrap();
     let before_refusal = policy15.rows(0);
     let error = policy15
         .try_reopen(0)
         .err()
         .expect("reserved history must refuse source reopen");
+    assert_eq!(error.to_string(), expected);
+    let error = policy15.install_on(&reopened, &request).unwrap_err();
     assert_eq!(error.to_string(), expected);
     assert_eq!(policy15.rows(0), before_refusal);
 }
