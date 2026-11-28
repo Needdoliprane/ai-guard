@@ -56,6 +56,8 @@ Le test Writer passe sur `3abeca95` (arbre `c0c74a6d`). Après STOP durable, le 
 
 La réinspection sous admission fermée passe sur `09cfb5b1` (arbre `3395ec00`). Le Service garde le même Writer STOP, relit le préfixe et réauthentifie le Worker exact autour de l’inspection. La fixture associe un vrai enfant IPC Stops2, SQLite et un CLI de moteur synthétique. Le test vérifie le latch obligatoire, le CID terminal et la conservation du quota, des têtes et de l’usage. Les deux fichiers sont identiques dans `9a8d2094`. Chaque lecture du latch confirme sa propre époque. La publication terminale et le retrait restent ouverts. [Réinspection terminale Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46094126228)
 
+La projection de la mutation centrale passe sur `2ecf8aa1` (arbre `aefd52ce`). Elle dérive son identité du claim exact et utilise la révision du Worker observé. Le test exige un état Terminal projeté et refuse un compteur de redémarrages absent ou non nul. Le quota réel de la fixture ne change pas. Les trois fichiers sont identiques dans `5442348`. La première écriture du corps durable et sa publication gardent leurs validations propres. [Projection de la mutation terminale](https://github.com/Needdoliprane/ai-guard/actions/runs/46096099389)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
