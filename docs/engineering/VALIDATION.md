@@ -529,7 +529,7 @@ puis refuse dans son décodeur après le premier résultat attribué.
 Ce refus préserve l’inode, la tête d’audit et l’incarnation.
 Le nouveau lecteur rouvre le Store et rend le même reçu.
 Minimum disque 8 623 340 Kio. Le reçu automatique a mal classé
-la ligne `1 passed`; le log et le reçu correctif établissent
+la ligne `1 passed`. Le log et le reçu correctif établissent
 PASS 1/1. Reçu `8aa8624d…438a`, archive `5d471506…3aba`.
 Le transport producteur depuis le broker reste à raccorder.
 
@@ -554,6 +554,15 @@ La revue relève que l’époque d’authentification s’achève avant
 la publication du registre. Ce raccord reste sur la branche de
 développement jusqu’à une nouvelle preuve. L’essai n’a exécuté
 aucune migration SQLite.
+
+Le composé de développement `fb2d4e9a` (arbre `e2e25f51`)
+passe le contrôle de type des cibles de test avec `mysql-storage`
+sur macOS ARM64. Il réunit la confirmation Source16 à la
+réouverture, les preuves de sauvegarde retenues et le filtre G09
+qui exige un `Running` confirmé au dernier acquittement. Le
+premier contrôle `cd69259d` avait signalé quatre erreurs dans
+trois fichiers d’oracle. Reçu `c0b159d6…29fa`, archive
+`2aa86965…565e`. Aucun test Rust ni moteur exécuté sur ce composé.
 
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
