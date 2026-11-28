@@ -39,6 +39,23 @@ superviseur retient la demande authentifiée et son identité stable après
 acceptation. Le canal de réponse reste disponible pendant le drain et
 ne conserve pas de référence aux Stores.
 
+La demande privée porte un UUID d’opération, l’installation, la
+génération et l’empreinte du plan attendu. Le contrôle calcule la portée
+et l’empreinte à partir de l’union et du plan qu’il détient. Il retire
+des données de réponse tout détail d’authentification. Le contrôle du
+pair Unix, le rôle Runner et les rôles de l’IdP ne constituent pas
+l’autorisation d’installation.
+
+L’acceptation durable lie le principal authentifié et le contenu exact
+de la demande avant le retrait des admissions. Une nouvelle
+présentation de la même opération et du même contenu, après validation
+de l’autorité de lecture, retrouve son état ou son reçu. Le réemploi de
+l’UUID avec un contenu différent produit un conflit. La disparition du
+client ne libère pas les sources que le superviseur détient pour
+terminer l’opération. Un échec après acceptation donne une issue
+explicite, sans capacité de migration tant que le drain et la fermeture
+exacte n’ont pas été prouvés.
+
 La recette doit retenir successivement un usage admis, un alias de Store
 ou d’autorité, une génération divergente et un règlement Kubernetes
 inachevé. Après résolution des obligations, la même demande doit pouvoir
