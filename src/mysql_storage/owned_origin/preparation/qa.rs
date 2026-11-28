@@ -421,21 +421,24 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             "Review fixture differs from the published audit head"
         );
 
-        let history = verify_owned_audit_chain(
-            endpoint(),
-            credentials(),
-            MysqlOwnedPreparationRequest {
-                tenant_id: &anchor.tenant_id,
-                namespace_id: anchor.namespace_id,
-                schema_version: version,
-                server_uuid: server,
-                operation_id: anchor.operation_id,
-                installation_id: anchor.installation_id,
-                source_id: anchor.source_id,
-            },
-        )
-        .await
-        .context("owned audit chain verification failed on the linked Review fixture")?;
+        let verify_history = || {
+            verify_owned_audit_chain(
+                endpoint(),
+                credentials(),
+                MysqlOwnedPreparationRequest {
+                    tenant_id: &anchor.tenant_id,
+                    namespace_id: anchor.namespace_id,
+                    schema_version: version,
+                    server_uuid: server,
+                    operation_id: anchor.operation_id,
+                    installation_id: anchor.installation_id,
+                    source_id: anchor.source_id,
+                },
+            )
+        };
+        let history = verify_history()
+            .await
+            .context("owned audit chain verification failed on the linked Review fixture")?;
         ensure!(
             history.verification_mode == "owned_audit_chain"
                 && history.target_schema_version == version
@@ -482,6 +485,45 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
         ensure!(
             unchanged.as_ref() == Some(&before),
             "refusing a divergent projection changed the retained state"
+        );
+
+        // Keep the SQL reference valid while changing only the projected hash.
+        let mut divergent_hash = receipt.head_hash.as_bytes().to_vec();
+        divergent_hash[0] = if divergent_hash[0] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
+        let changed = witness
+            .exec_drop(
+                "UPDATE review_authority_meta SET incarnation_hash=? WHERE singleton=1",
+                (divergent_hash.as_slice(),),
+            )
+            .await
+            .map_err(driver_error);
+        witness_lock.release(&mut witness).await?;
+        changed?;
+        ensure!(
+            verify_history()
+                .await
+                .err()
+                .context("history accepted a divergent incarnation hash")?
+                .to_string()
+                == "MySQL Review authority incarnation receipt differs from the verified audit chain",
+            "expected refusal of the divergent incarnation hash"
+        );
+        let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
+        let after_refusal = witness
+            .query_first::<ReviewFixtureState, _>(read_fixture)
+            .await
+            .map_err(driver_error);
+        witness_lock.release(&mut witness).await?;
+        let mut expected = before;
+        expected.8 = Some(divergent_hash);
+        ensure!(
+            after_refusal?.as_ref() == Some(&expected),
+            "refusing a divergent incarnation hash changed the retained state"
         );
         witness.disconnect().await.map_err(driver_error)?;
     }

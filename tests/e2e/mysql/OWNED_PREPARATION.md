@@ -232,10 +232,12 @@ agentsandbox prepare-mysql-owned \
 Cette lecture seule compare le manifeste owned, l’ancre exacte et la chaîne
 d’audit dans un même instantané. La table d’autorité Review peut être vide.
 Si elle contient une ligne, le contrôle exige que sa source, sa séquence et son
-hash correspondent à l’ancre de création, en séquence 2. Toute séquence
-d’incarnation renseignée doit se résoudre dans la chaîne vérifiée. La
-structure du snapshot Review, le sens de l’événement référencé, les liaisons
-et l’époque du propriétaire exigent des vérifications distinctes.
+hash correspondent à l’ancre de création, en séquence 2. La séquence et
+l’empreinte d’incarnation peuvent être toutes deux absentes. Si elles sont
+renseignées, l’empreinte doit correspondre exactement à celle de l’événement
+à cette séquence dans la chaîne vérifiée. La structure du snapshot Review,
+le sens de l’événement référencé, les liaisons et l’époque du propriétaire
+exigent des vérifications distinctes.
 
 Coordonner les opérations d’administration du schéma avec le verrou de la
 cible. Pour les objets créés sous d’autres noms
@@ -248,8 +250,9 @@ La vérification a un budget de huit secondes. Si le délai expire, aucun reçu
 n’est produit et la libération du verrou côté MySQL reste non confirmée.
 Vérifier l’état de la session avant de reprendre l’administration du schéma.
 Sur `981a2eac`, l’opération Rust et le processus CLI passent sur MySQL
-8.4.13 avec 14/TLS et 15/mTLS. Une connexion témoin vérifie la tête,
-la projection Review et la libération du verrou après les appels.
+8.4.13 avec 14/TLS et 15/mTLS pour le contrôle de la séquence. Une connexion
+témoin vérifie la tête, la projection Review et la libération du verrou
+après les appels. La recette physique du contrôle d’empreinte reste à jouer.
 [Validation physique History](../../../docs/engineering/VALIDATION.md#vérification-physique-de-lhistorique-mysql)
 
 ## Recettes physiques
@@ -334,12 +337,13 @@ une opération de l’opérateur lors d’un changement de stockage.
   serveur attendu que dans le reste de la recette. L’oracle vérifie la
   publication initiale, le retour de la même tête après perte simulée du
   reçu et les refus sur demande divergente. Sur la projection Review de
-  fixture dont la séquence d’incarnation référence la chaîne, l’appel Rust
-  à `verify_owned_audit_chain` vérifie le reçu et la conservation de la tête
-  et de la ligne. Une connexion indépendante reprend le verrou de la cible
-  après le retour du vérificateur. La vérification Fresh refuse toujours
-  cette projection renseignée. Exécuter le format 14 avec mot de passe et
-  TLS, puis le format 15 avec mot de passe et mTLS. Le libtest appelle
-  l’opération Rust utilisée par `--verify-chain`. Le lancement du CLI,
-  la résolution de ses registres et la concurrence gardent leurs propres
-  recettes. [Recettes physiques](#recettes-physiques)
+  fixture dont la séquence et l’empreinte d’incarnation référencent la
+  chaîne, l’appel Rust à `verify_owned_audit_chain` vérifie le reçu et la
+  conservation de la tête et de la ligne. Il refuse aussi une empreinte
+  modifiée à séquence constante. Une connexion indépendante reprend le
+  verrou après chaque appel et vérifie l’état durable. La vérification Fresh
+  refuse toujours cette projection renseignée. Exécuter le format 14 avec
+  mot de passe et TLS, puis le format 15 avec mot de passe et mTLS. Le
+  libtest appelle l’opération Rust utilisée par `--verify-chain`. Le lancement
+  du CLI, la résolution de ses registres et la concurrence gardent leurs
+  propres recettes. [Recettes physiques](#recettes-physiques)
