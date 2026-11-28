@@ -1362,6 +1362,87 @@ async fn recorded_claude_session_start_is_durable_with_control_context_before_ac
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_permission_denial_is_spooled_as_declared_before_ack() -> anyhow::Result<()> {
+    let event = EventV1::PermissionDenied;
+    assert!(!event.is_gate());
+    assert!(!ClientV1::Codex.supports(event));
+    let (_helper_dir, helper) = fixture_root();
+    let (_spool_dir, spool) = fixture_root();
+    let (_snapshot_dir, snapshot) = fixture_root();
+    let session = uuid::Uuid::new_v4();
+    let collector = claude_hook_collector(&spool, session, ActivityLimits::default());
+    let name = crate::provider_activity::spool::spool_name(session);
+    let copy = snapshot.path().join(&name);
+    let mut receipts = Vec::new();
+    let (outcome, child) = collect_claude_hook(
+        &helper,
+        &collector,
+        event,
+        br#"{
+          "hook_event_name": "PermissionDenied",
+          "session_id": "fixture-provider-session",
+          "permission_mode": "auto",
+          "transcript_path": "/fixture/provider-transcript",
+          "tool_name": "Read",
+          "tool_use_id": "fixture-tool",
+          "tool_input": {"file_path": "/fixture/unrequested-read"},
+          "reason": "fixture read denied"
+        }"#,
+        || Ok(()),
+        |seq, ack| receipts.push((seq, ack, std::fs::copy(spool.path().join(&name), &copy))),
+    )
+    .await?;
+    let [(seq, ack, copied)] = receipts.as_slice() else {
+        anyhow::bail!("expected one acknowledgement, got {}", receipts.len());
+    };
+    assert_eq!((*seq, *ack), (1, HookAck::Recorded));
+    assert!(copied.as_ref().is_ok_and(|bytes| *bytes > 0));
+    assert_eq!(
+        outcome,
+        HookPumpOutcome {
+            hooks: 1,
+            recorded: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(child.ack, HookAck::Recorded);
+    assert_eq!(child.result.code, Some(EXIT_CONTINUE));
+    assert!(child.result.stderr.is_empty() && child.result.stdout_after_start.is_empty());
+    assert_eq!(child.loss_entries, 0);
+
+    let encoded = std::fs::read_to_string(copy)?;
+    assert!(!encoded.contains("/fixture/provider-transcript"));
+    assert!(!encoded.contains("/fixture/unrequested-read"));
+    let (prefix, recovery) = ActivitySpool::reopen(&snapshot, session)?;
+    assert_eq!(
+        (recovery.torn_tail_bytes, recovery.delivered_through),
+        (0, 0)
+    );
+    let pending = prefix.pending(usize::MAX, usize::MAX);
+    let [attached, denied] = pending.as_slice() else {
+        anyhow::bail!("expected attachment and declared denial before ACK");
+    };
+    assert_eq!(attached.event.kind, "activity.channel");
+    assert_eq!(attached.event.data["state"], "attached");
+    let denied = &denied.event;
+    assert_eq!(denied.kind, "tool.result");
+    assert_eq!(denied.provenance, "declared");
+    assert_eq!(denied.coverage, "native");
+    assert_eq!(denied.session_id.as_deref(), Some("fixture-session"));
+    assert_eq!(denied.data["provider_hook_event"], "PermissionDenied");
+    assert_eq!(denied.data["provider_tool_use_id"], "fixture-tool");
+    assert_eq!(denied.data["activity"]["record_seq"], 1);
+    let result = denied
+        .result
+        .as_ref()
+        .context("denial must have a result")?;
+    assert_eq!(result["reported_status"], "permission_denied");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["error"], "fixture read denied");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_pre_tool_use_is_refused_when_spool_backlog_is_full() -> anyhow::Result<()> {
     let (_temporary, root) = fixture_root();
     let (_spool_temporary, spool_root) = fixture_root();

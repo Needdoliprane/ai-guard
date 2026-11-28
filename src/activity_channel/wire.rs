@@ -109,15 +109,15 @@ pub enum EventV1 {
     PreToolUse,
     PostToolUse,
     PostToolUseFailure,
+    PermissionDenied,
     SubagentStart,
     SubagentStop,
     Stop,
     Notification,
     PreCompact,
 }
-/// Codex CLI hook events configured by the managed requirements file. Codex
-/// has no `PostToolUseFailure` or `Notification` event; its `PreCompact` and
-/// other events are not collected by this protocol version.
+/// Codex CLI hook events configured by the managed requirements file.
+/// `PermissionDenied` is collected only for Claude Code.
 pub const CODEX_EVENTS: [EventV1; 8] = [
     EventV1::SessionStart,
     EventV1::SessionEnd,
@@ -129,13 +129,14 @@ pub const CODEX_EVENTS: [EventV1; 8] = [
     EventV1::Stop,
 ];
 impl EventV1 {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::SessionStart,
         Self::SessionEnd,
         Self::UserPromptSubmit,
         Self::PreToolUse,
         Self::PostToolUse,
         Self::PostToolUseFailure,
+        Self::PermissionDenied,
         Self::SubagentStart,
         Self::SubagentStop,
         Self::Stop,
@@ -151,6 +152,7 @@ impl EventV1 {
             Self::PreToolUse => "PreToolUse",
             Self::PostToolUse => "PostToolUse",
             Self::PostToolUseFailure => "PostToolUseFailure",
+            Self::PermissionDenied => "PermissionDenied",
             Self::SubagentStart => "SubagentStart",
             Self::SubagentStop => "SubagentStop",
             Self::Stop => "Stop",

@@ -325,7 +325,7 @@ fn help_facts(client: ClientKind, transport: ClientTransport, help: &str) -> Res
 const CLAUDE_ACTIVITY_V1_SHA256: &str =
     "d48e956269d67e48d3fab8bf3cc9f9310353230a85e7db8ff2189ed93d0ac7f3";
 const CLAUDE_ACTIVITY_V1_ONFAILURE_SHA256: &str =
-    "5cbd734bbac216717bf8a6afcf3a899207ee890dcc33e15ceb52ceabf8f3b308";
+    "8fee2b25c8ad5d478b111d652384a95c0d464a7dc7ede964e9ad65c511adead1";
 const CODEX_ACTIVITY_V1_SHA256: &str =
     "4522907b33691f430fe5cca3cc16547acb9bf4a7cbe1a286db43e9425714b1a7";
 const CLAUDE_MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
@@ -1176,12 +1176,25 @@ mod tests {
     #[test]
     fn shipped_hook_configs_call_the_fixed_client_for_every_allowlisted_event() {
         use crate::activity_channel::wire::{CODEX_EVENTS, EventV1};
-        for (relative, on_failure) in [(CLAUDE_V1, None), (CLAUDE_V1_ONFAILURE, Some("block"))] {
+        // The modern profile already requires Claude Code 2.1.295, beyond the
+        // introduction of PermissionDenied in 2.1.89. The baseline can be older.
+        for (relative, on_failure, captures_denials) in [
+            (CLAUDE_V1, None, false),
+            (CLAUDE_V1_ONFAILURE, Some("block"), true),
+        ] {
             let settings: serde_json::Value = serde_json::from_slice(&shipped(relative)).unwrap();
             assert_eq!(settings["allowManagedHooksOnly"], serde_json::json!(true));
             let hooks = settings["hooks"].as_object().unwrap();
-            assert_eq!(hooks.len(), EventV1::ALL.len());
+            assert_eq!(
+                hooks.len(),
+                EventV1::ALL.len() - usize::from(!captures_denials)
+            );
             for event in EventV1::ALL {
+                let is_denial = event == EventV1::PermissionDenied;
+                if is_denial && !captures_denials {
+                    assert!(!hooks.contains_key(event.as_str()));
+                    continue;
+                }
                 let groups = hooks[event.as_str()].as_array().unwrap();
                 assert_eq!(groups.len(), 1);
                 let commands = groups[0]["hooks"].as_array().unwrap();
@@ -1195,7 +1208,9 @@ mod tests {
                     )
                 );
                 assert_eq!(commands[0]["timeout"], 30);
-                assert_eq!(commands[0]["onFailure"].as_str(), on_failure);
+                // PermissionDenied records the denial without deciding whether to retry.
+                let expected_failure = if is_denial { None } else { on_failure };
+                assert_eq!(commands[0]["onFailure"].as_str(), expected_failure);
             }
         }
         let codex = String::from_utf8(shipped(CODEX_V1)).unwrap();
