@@ -15,10 +15,13 @@ reste inconnu après crash, avec STOP maintenu et quota retenu.
 
 Le candidat contient le drainage du gateway et la fermeture exclusive
 de l’autorité utilisée par Store15. Le mainteneur a retenu la remise
-de Source16 par le superviseur sur demande privée du CLI. Il reste à
-livrer et qualifier la fermeture de toutes les connexions de l’union,
-le précontrôle des règlements Kubernetes et la transition SQLite 15→16.
-[Raccord Source16](G11_SOURCE17_KUBERNETES_PROPOSAL.md#fermeture-du-propriétaire-sqlite-avant-source16).
+de Source16 par le superviseur sur demande privée du CLI. Le composé
+de développement `4a2c76fc` passe neuf tests sur la fermeture des
+sources, la demande et le précontrôle Kubernetes. L’autorisation
+opérateur, le registre durable et la transition 15→16 restent à
+raccorder.
+[Raccord Source16](G11_SOURCE17_KUBERNETES_PROPOSAL.md#fermeture-du-propriétaire-sqlite-avant-source16)
+· [Tests ciblés](VALIDATION.md#issue-après-acceptation-et-précontrôles-source16).
 
 G10 est validé sur son gel, dix gates restent bloqués et G09 conserve
 l’échec de reprise sur moteur. [Grille de qualification](PRODUCTION_READINESS.md).

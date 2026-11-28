@@ -283,6 +283,36 @@ l’issue de la demande. L’attente effective du drain mérite un oracle
 synchronisé distinct. Le CLI privé et la transition SQLite 15→16 ne
 sont pas exercés.
 
+### Issue après acceptation et précontrôles Source16
+
+Le gel `37d8fb43` s’arrête en compilation sur trois sites de typage,
+avec reçu privé `23bee1de…210d`. Le composé corrigé `4a2c76fc`
+(arbre `9dacec32`) passe les neuf sélecteurs macOS ARM64 avec
+`mysql-storage`, en 61,04 s sur le même libtest `cfa14745…cb1f`.
+Reçu
+`06f2ca9a53aed603e035c03e5d9919448525f4d8d83312564752032e4b40f368`
+et archive `7900b952…5ae0`.
+
+- Le superviseur rend une issue structurée à une demande acceptée
+  quand le drainage échoue. Il préserve l’erreur ou la panique
+  d’origine. L’oracle nominal observe le drain réel en attente et
+  les reprises après abandon du canal de réponse. Une découverte
+  périmée tardive conserve l’état de fermeture. Un écart physique
+  conserve son refus.
+- La demande se lie à l’opérateur attesté, à l’incarnation et au
+  manifeste de l’installation. Les oracles exercent le rejeu du
+  digest, les variantes d’identité et de génération, le refus d’un
+  Store14 dans l’union et les bornes 2 048 et 2 049 octets.
+- Le précontrôle Kubernetes sous transaction exige le règlement de
+  chaque réservation V2. Il refuse une divergence de projection et
+  accepte le règlement exact même si un nettoyage ultérieur avance
+  la tête. Le règlement d’une autre réservation conserve la charge
+  de la réservation examinée.
+
+La composition reste sur son worktree de développement. L’autorisation
+opérateur de production, le registre durable, le port privé du CLI, le
+writer et la transition SQLite 15→16 restent à intégrer et à qualifier.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
