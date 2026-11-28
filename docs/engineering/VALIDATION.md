@@ -6,6 +6,8 @@
 
 [Le test Store SQLite](https://github.com/Needdoliprane/ai-guard/actions/runs/46084584462) passe sur `2c54cd63` (arbre `ff1f18b9`). L’Arm du second helper exige le reçu Terminal nominatif exact et une instance distincte sur la même autorité. L’écriture fraîche revérifie les droits au commit. Le broker d’origine encore autorisé retrouve le même reçu après révocation humaine. L’Arm et son audit sont atomiques. Les neuf fichiers modifiés correspondent à `a0452202`, qui passe le contrôle natif des sources et tests.
 
+Les quatre oracles du spec de vérification passent sur `d1dd72e6` (arbre `e57733fe`). Ils couvrent la configuration exacte du helper, les arguments de montage en lecture seule pour Docker et Podman, le refus d’un montage writable ou supplémentaire et le refus des chemins génériques d’effet. Les inspections utilisent des faits synthétiques. Le code est intégré dans `6ed87084`. [Tests du spec runtime](https://github.com/Needdoliprane/ai-guard/actions/runs/46085290277)
+
 Le périmètre G04 couvre la révision du plan et l’autorisation privée dans le Store. La création gardée du second helper, son claim, STOP, l’observation du résultat et la validation du manifeste sur moteur restent à qualifier.
 
 ## 28 novembre 2026 — acquittement SessionStart dans l’image worker
@@ -21,6 +23,8 @@ L’image construite porte l’ID `sha256:6182e9cb375f65a717e75f2219c7972b598e4b
 La source contient déjà l’équivalent de `990e04dc`, qui réussit dans le témoin Handoff avec transport initial encore détenu. La recette Full3 redémarre le broker avant STOP. Reçu privé, SHA-256 `41b8aad8cc06c891442f20202e0afd2c2445fa2a34c977e3a5289547009ba192`.
 
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
+
+[Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
 
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
