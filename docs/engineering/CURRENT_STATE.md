@@ -25,6 +25,15 @@ l’autorisation opérateur et la transition 15→16 restent à raccorder.
 [Raccord Source16](G11_SOURCE17_KUBERNETES_PROPOSAL.md#fermeture-du-propriétaire-sqlite-avant-source16)
 · [Tests ciblés](VALIDATION.md#ouverture-de-la-source-sqlite-15-avec-une-garde-cible16).
 
+Le gel de développement `ff65b61f` passe deux tests pour la réception
+Unix avec authentification locale et le refus d’une configuration
+remplacée après drainage. `44f99e7e` compose aussi le prévol des Stores
+et leurs sauvegardes exclusives. Cette composition attend ses tests
+ciblés. Le commit SQLite et la preuve de réouverture restent ouverts.
+Pour le résultat Source15, le writer versionné passe sa fixture.
+La vérification avec deux exécutables et le raccord au broker restent
+ouverts. [Preuves et plafonds](VALIDATION.md#installation-transactionnelle-phase-durable-et-trames-privées).
+
 G10 est validé sur son gel, dix gates restent bloqués et G09 conserve
 l’échec de reprise sur moteur. [Grille de qualification](PRODUCTION_READINESS.md).
 
