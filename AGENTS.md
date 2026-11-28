@@ -240,6 +240,8 @@ Mettre à jour les preuves et les écarts après chaque lot. Si une dépendance 
 
 ### Demandes, délégations bornées et refus d'outillage
 
+**Escalade des blocages techniques.** Dès qu’un blocage technique est établi, confier systématiquement son déblocage à un sous-agent GPT-6.2 Astra avec effort `max` et un mandat borné. Lancer les mandats indépendants en parallèle et poursuivre le développement disponible. Exiger un correctif vérifiable ou la dépendance précise qui le rend impossible, avec la preuve et la décision attendue. Les essais ciblés restent confiés à Luna.
+
 Avant une action sensible ou une délégation, distinguer lecture/remédiation ciblée
 et reproduction ou intégration nécessitant des effets réels déjà autorisés. Choisir
 le travail minimal utile au besoin ; ne pas ouvrir un audit complet par réflexe
