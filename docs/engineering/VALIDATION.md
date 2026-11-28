@@ -693,6 +693,15 @@ Le correctif conserve l’égalité en évitant ce formatage. Reçu
 `cec79a33…a142`, archive `c9c9f703…9796`. Les canaris propres à ce
 témoin restent à exécuter.
 
+Le gel de développement `c345c994` (arbre `4d8a6cc4`) compose
+le témoin d’union, la publication du reçu terminal sous le verrou
+de l’opération et le prévol des registres privés de plafonds E2.
+Il passe `cargo check --locked --offline --tests --features mysql-storage`
+sur macOS ARM64 en 113,112 s. Les canaris de publication du reçu
+et de comparaison des registres sont compilés. Leur exécution et
+le parcours normal du CLI restent ouverts. Reçu `ced54e62…0071`,
+archive `3b075330…8398`.
+
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
 joignent le parcours de refus et la fermeture sur deux Stores et
