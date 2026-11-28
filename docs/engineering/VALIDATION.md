@@ -519,6 +519,19 @@ de la feuille après fermeture. Le port CLI privé, le commit de
 migration et sa reprise restent à intégrer et qualifier. Le
 candidat produit conserve son état de qualification.
 
+Sur le composé de développement `ff65b61f` (arbre `92a9c6ff`),
+deux sélecteurs passent sur macOS ARM64 avec `mysql-storage`.
+La fixture reçoit la demande par le vrai canal Unix contrôlé,
+authentifie le credential local, vérifie le droit d’installation et
+inscrit l’opération dans son registre privé. Le second oracle
+remplace un fichier de configuration après drainage et vérifie
+le refus avant la première publication de la feuille du plan.
+Reçu privé `d85813b8…9609`, archive `cd40b780…7f14`.
+La revue relève que l’époque d’authentification s’achève avant
+la publication du registre. Ce raccord reste sur la branche de
+développement jusqu’à une nouvelle preuve. L’essai n’a exécuté
+aucune migration SQLite.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
