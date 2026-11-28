@@ -700,7 +700,11 @@ Il passe `cargo check --locked --offline --tests --features mysql-storage`
 sur macOS ARM64 en 113,112 s. Les canaris de publication du reçu
 et de comparaison des registres sont compilés. Leur exécution et
 le parcours normal du CLI restent ouverts. Reçu `ced54e62…0071`,
-archive `3b075330…8398`.
+archive `3b075330…8398`. La revue retient un écart avant
+qualification du reçu. Entre l’observation SQLite et la publication,
+la vérification de l’inode laisse passer une modification en place
+ou l’apparition d’un fichier compagnon. Le refus dans ces deux cas
+reste à démontrer sur le correctif.
 
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
