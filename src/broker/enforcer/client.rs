@@ -1449,6 +1449,7 @@ impl Client {
             | Request::NegotiateReservationMotif {}
             | Request::ReserveProspective { .. }
             | Request::ReserveNamedProspective { .. }
+            | Request::CheckNamedVerificationProspective { .. }
             | Request::BeginProspectiveArmExchange { .. }
             | Request::BeginNamedProspectiveArmExchange { .. }
             | Request::BindProspective { .. }
