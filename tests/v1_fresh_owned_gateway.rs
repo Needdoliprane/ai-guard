@@ -12,7 +12,8 @@ use agentsandbox::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, Permissions},
     net::SocketAddr,
@@ -28,6 +29,9 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
+
+#[path = "v1_fresh_owned_gateway/compose_snapshot.rs"]
+mod compose_snapshot;
 
 const TENANT: &str = "tenant-a";
 const OPERATOR: &str = "V1 local operator";
@@ -217,17 +221,26 @@ async fn operator_identity(gateway: &Gateway, credential: &Path) -> Result<Human
         "read the authenticated operator identity",
     )
     .await?;
-    let identity: HumanIdentityV1 = serde_json::from_slice(&output)?;
+    checked_identity(&output, TENANT, OPERATOR, ORGANIZATION)
+}
+
+fn checked_identity(
+    output: &[u8],
+    tenant: &str,
+    operator: &str,
+    organization: &str,
+) -> Result<HumanIdentityV1> {
+    let identity: HumanIdentityV1 = serde_json::from_slice(output)?;
     let [context] = identity.contexts.as_slice() else {
         anyhow::bail!("expected one tenant context for the initial operator");
     };
     ensure!(
         identity.version == 1
-            && identity.display_name == OPERATOR
+            && identity.display_name == operator
             && identity.authentication.method == "local_credential"
             && identity.contexts_complete
-            && context.tenant_id == TENANT
-            && context.organization_scope == ORGANIZATION
+            && context.tenant_id == tenant
+            && context.organization_scope == organization
             && context.capabilities == [HumanCapabilityV1::ReadMetadata],
         "initial operator lacks the expected local identity or exact read scope"
     );
@@ -254,7 +267,14 @@ async fn operator_resources(
         "read the local operator's authorized resources",
     )
     .await?;
-    let page: HumanPageV1<HumanResourceItemV1> = serde_json::from_slice(&output)?;
+    checked_resources_receipt(&output, context)
+}
+
+fn checked_resources_receipt(
+    output: &[u8],
+    context: &HumanContextV1,
+) -> Result<HumanReadReceiptV1> {
+    let page: HumanPageV1<HumanResourceItemV1> = serde_json::from_slice(output)?;
     ensure!(
         page.version == 1
             && page.context_id == context.id
@@ -268,21 +288,38 @@ async fn operator_resources(
     Ok(page.read_receipt)
 }
 
+#[derive(PartialEq, Eq, Serialize)]
+struct CommittedRead {
+    seq: i64,
+    hash: String,
+}
+
 fn durable_resources_read(
-    database: &Path,
+    database: &Connection,
     receipt: &HumanReadReceiptV1,
     membership: &MembershipV1,
     context: &HumanContextV1,
-) -> Result<(i64, String)> {
-    let (sequence, hash, received, payload): (i64, String, String, String) = readonly(database)?
+) -> Result<CommittedRead> {
+    let (sequence, hash, received, previous, payload): (i64, String, String, String, String) = database
         .query_row(
-            "SELECT seq,hash,received_at,payload FROM events WHERE id=?1",
+            "SELECT seq,hash,received_at,prev_hash,payload FROM events WHERE id=?1 AND kind='control.identity.access'",
             [&receipt.audit_event_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?;
+    let mut digest = Sha256::new();
+    digest.update(agentsandbox::audit::signed_checkpoint::CHAIN_ALGORITHM.as_bytes());
+    digest.update([0]);
+    digest.update(sequence.to_be_bytes());
+    for field in [&received, &previous, &payload] {
+        digest.update(field.as_bytes());
+        digest.update([0]);
+    }
     let event: Event = serde_json::from_str(&payload)?;
     ensure!(
         sequence > 0
+            && hash == hex::encode(digest.finalize())
+            && !Uuid::parse_str(&receipt.audit_event_id)?.is_nil()
+            && !Uuid::parse_str(&receipt.request_id)?.is_nil()
             && event.id == receipt.audit_event_id
             && received == receipt.received_at
             && event.kind == "control.identity.access"
@@ -295,7 +332,10 @@ fn durable_resources_read(
             && event.data["result_count"] == 0,
         "resource read receipt differs from the enrolled operator's committed event"
     );
-    Ok((sequence, hash))
+    Ok(CommittedRead {
+        seq: sequence,
+        hash,
+    })
 }
 
 #[tokio::test]
@@ -382,12 +422,20 @@ async fn fresh_owned_gateway_reopens_the_audited_local_operator() -> Result<()> 
         .first()
         .context("missing initial operator context")?;
     let receipt = operator_resources(&gateway, &operator.credential_file, context).await?;
-    let committed = durable_resources_read(&database, &receipt, membership, context)?;
+    let committed = durable_resources_read(&readonly(&database)?, &receipt, membership, context)?;
+    let missing = HumanReadReceiptV1 {
+        audit_event_id: Uuid::new_v4().to_string(),
+        ..receipt.clone()
+    };
+    ensure!(
+        durable_resources_read(&readonly(&database)?, &missing, membership, context).is_err(),
+        "a receipt without a committed access event was accepted"
+    );
     gateway.stop().await?;
     let gateway = Gateway::start(&installation, &policy).await?;
     let reopened = operator_identity(&gateway, &operator.credential_file).await?;
     ensure!(
-        durable_resources_read(&database, &receipt, membership, context)? == committed,
+        durable_resources_read(&readonly(&database)?, &receipt, membership, context)? == committed,
         "gateway restart changed the original resource audit sequence or hash"
     );
     gateway.stop().await?;

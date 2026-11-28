@@ -6,7 +6,7 @@ Observer les trois workers actifs pendant une même période, avec leur identifi
 
 ## Recette Compose de première installation SQLite V1
 
-Cette recette porte sur une pile de contrôle et un seul moteur. Elle ne lance aucun worker, fournisseur IA ou service SSO. Sur le gel logiciel `985b702f` / `cfc7e4db`, le parcours Compose physique reste **NOT_RUN**. Le CLI fournit le reçu de lecture et la liaison du Store. La preuve indépendante de l’événement durable reste **BLOCKED** quand le poste de recette n’a pas de lecture SQLite en place dans l’espace de montage du moteur.
+Cette recette porte sur une pile de contrôle et un seul moteur. Elle ne lance aucun worker, fournisseur IA ou service SSO. Sur le gel logiciel `985b702f` / `cfc7e4db`, le parcours Compose physique reste **NOT_RUN**. Le CLI fournit le reçu de lecture et la liaison du Store. La preuve indépendante demande deux captures du volume arrêté et leur lecture par le témoin Rust.
 
 ### Prévol en lecture seule
 
@@ -58,7 +58,29 @@ Vérifier le même principal, la même portée, le même descripteur et le même
 
 `human resources` renvoie `audit_event_id`, `request_id` et `received_at`. Le mode `owned_sources` ferme `/api/v1/events` et `/api/v1/integrity`. Les vues humaines excluent les événements `control.identity.*`. Un HTTP 200, la présence du descripteur ou deux reçus différents ne permettent donc pas, seuls, de confronter le premier reçu à son événement durable après réouverture. [Filtre des routes owned](../../src/api/human_sources.rs) · [Sélection humaine](../../src/audit/human.rs)
 
-Prévoir un témoin Rust de recette SQLite dans l’espace de montage du moteur, ou un accès local en lecture seule au montage exact avec `sqlite3 -readonly -batch`. Après chaque `down`, vérifier l’absence d’autre monteur. Ouvrir uniquement `/data/installation/events.sqlite` et ses compagnons SQLite nécessaires, avec le volume déjà identifié et monté en lecture seule. Un témoin conteneurisé doit être épinglé localement, sans réseau, socket moteur ni credential monté. Refuser si le snapshot ne peut être lu de façon cohérente. N’utiliser ni copie à chaud du fichier principal seul, ni option SQLite `immutable` pour ignorer un WAL. L’observateur ne publie que le verdict et les champs de preuve ci-dessous. [Oracle SQLite du canari natif](../../tests/v1_fresh_owned_gateway.rs)
+Après chaque `down`, confirmer sur le même moteur que le volume identifié appartient au projet et qu’aucun autre conteneur ne le monte. Pour la collecte physique, employer une image utilitaire Debian avec `tar`, disponible et vérifiée par son ID local complet, sur ce même endpoint. Imposer le refus de pull, le réseau coupé, un système racine en lecture seule et le seul volume de recette monté sur `/data` en lecture seule. Laisser les credentials et le socket du moteur hors du conteneur. L’archive privée contient exclusivement `installation/events.sqlite` et `installation/events.sqlite-wal` quand ce dernier existe. En présence d’un journal de rollback, d’un lien ou d’une erreur d’inspection, suspendre la collecte. Ne jamais extraire le répertoire d’installation au complet.
+
+Préparer `$QA_EVIDENCE/$QA_STACK/before` pour le premier arrêt et `after` pour le second. Utiliser des chemins absolus sans lien symbolique, des dossiers privés de mode 0700 et des fichiers réguliers de mode 0600. Dans chaque dossier, placer les deux réponses CLI correspondantes sous `identity.json` et `resources.json`, la copie contemporaine de `$QA_CONFIG/native-local/source.json` sous `source.json` et les fichiers SQLite extraits sous leur seul nom. Conserver les captures hors Git et hors des traces publiques.
+
+Écrire également un `capture.json` par arrêt avec les champs suivants. Relever le nom de volume par inspection du montage et les valeurs numériques `[st_dev, st_ino]` du dossier `/data/installation` et du fichier principal par `stat` sur le volume. Calculer sur ce volume le SHA-256 de chaque fichier présent avant extraction. La chaîne obligatoire `absent` désigne un WAL dont l’absence a été constatée. Chaque fichier SQLite admis par le témoin est borné à 32 Mio.
+
+```json
+{
+  "volume": "<QA_STACK>_audit_data",
+  "parent_dev_ino": [123, 456],
+  "main_dev_ino": [123, 789],
+  "main_sha256": "<sha256 du fichier principal>",
+  "wal_sha256": "absent"
+}
+```
+
+```sh
+AI_GUARD_QA_COMPOSE_SNAPSHOT="$QA_EVIDENCE/$QA_STACK" \
+  cargo test --locked --test v1_fresh_owned_gateway compose_snapshot::stopped_volume_receipts \
+  -- --exact --ignored --nocapture
+```
+
+Le témoin ouvre avec SQLite une nouvelle copie privée par phase. SQLite peut y reconstruire son index partagé à partir du WAL vérifié. La sortie du témoin contient le verdict de lecture et, en cas de succès, la séquence et le hash de chaque reçu. Un fichier requis manquant donne **BLOCKED**. Une discordance de contenu, d’identité ou de reçu donne **FAIL**. Les deux cas retournent une erreur. L’identité de l’image et les constats de montage restent des preuves distinctes à conserver pour le verdict du parcours physique. [Témoin des captures Compose](../../tests/v1_fresh_owned_gateway/compose_snapshot.rs) · [Vérification commune du reçu](../../tests/v1_fresh_owned_gateway.rs)
 
 ```sql
 PRAGMA user_version;
