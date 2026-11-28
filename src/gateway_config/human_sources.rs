@@ -296,7 +296,8 @@ impl ResolvedOwnedSources {
             agentsandbox::operations::native_compose::verify_expected_local_source(&self.manifest)?;
         }
         let (request, credentials) = self.into_startup_request().map_err(owned_startup_refused)?;
-        let bundle = HumanOwnedStartupBundle::open(request).map_err(owned_startup_refused)?;
+        let bundle =
+            HumanOwnedStartupBundle::open_native_sqlite(request).map_err(owned_startup_refused)?;
         Ok(PreparedOwnedSources {
             bundle,
             credentials,
@@ -391,7 +392,7 @@ pub(crate) fn resolved_oidc(
 
 fn owned_startup_refused(_: anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!(
-        "Owned human startup refused; preserve sources, manifests and credentials; verify exact configuration, explicit revisions, formats14/15/Auth5, private files, durable clocks and offline migration status"
+        "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks."
     )
 }
 
@@ -575,7 +576,7 @@ pub(crate) fn resolve_owned_sources(
                     anyhow::ensure!(
                         matches!(expected.required_format, 14 | 15)
                             && seen.insert(tenant.tenant_id.clone()),
-                        "human source format/union differs; offline migration required"
+                        "human source format or union differs"
                     );
                     descriptor.storage_binding =
                         observe_human_storage_binding(tenant.storage.sqlite_path()?)?;

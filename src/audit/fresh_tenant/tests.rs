@@ -91,7 +91,7 @@ impl Configuration {
             capacity,
             retention: Default::default(),
         };
-        HumanOwnedStartupBundle::open(HumanOwnedStartupRequest {
+        HumanOwnedStartupBundle::open_native_sqlite(HumanOwnedStartupRequest {
             manifest: self.manifest.clone(),
             configuration: HumanSourcesConfigurationV1::new(
                 self.closure.sources.clone(),

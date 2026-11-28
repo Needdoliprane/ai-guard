@@ -38,13 +38,16 @@ pub(super) fn verify_store_contents(
 
 enum OpeningAuthority<'a> {
     Maintenance(&'a HumanMaintenanceSourceToken),
-    Startup(&'a OwnedSourceToken),
+    Startup {
+        source: &'a OwnedSourceToken,
+        require_native: bool,
+    },
 }
 impl OpeningAuthority<'_> {
     fn check(&self) -> anyhow::Result<()> {
         match self {
             Self::Maintenance(token) => token.check().map_err(Into::into),
-            Self::Startup(source) => source.revalidate_authority().map_err(Into::into),
+            Self::Startup { source, .. } => source.revalidate_authority().map_err(Into::into),
         }
     }
 
@@ -67,7 +70,7 @@ impl OpeningAuthority<'_> {
                     &d.storage_binding,
                 )
             }
-            Self::Startup(source) => {
+            Self::Startup { source, .. } => {
                 let d = source.descriptor();
                 (
                     d.kind,
@@ -99,14 +102,14 @@ impl OpeningAuthority<'_> {
                 15 => matches!(format, 14 | 15),
                 _ => false,
             },
-            Self::Startup(source) => {
+            Self::Startup { source, .. } => {
                 matches!(format, 14 | 15)
                     && u32::try_from(format).ok() == Some(source.descriptor().required_format)
             }
         })?;
         let in_place_anchor = match self {
             Self::Maintenance(token) => token.in_place_anchor()?,
-            Self::Startup(_) => None,
+            Self::Startup { .. } => None,
         };
         verify_store_contents(db, tenant, in_place_anchor.is_some())?;
         let namespace = authority::namespace(db)?;
@@ -153,10 +156,17 @@ impl OpeningAuthority<'_> {
                     }
                 }
             }
-            Self::Startup(source) => {
+            Self::Startup {
+                source,
+                require_native,
+            } => {
                 let d = source.descriptor();
                 let snapshot = authority::replay(db)?;
-                fresh_tenant::verify_backing(db, backing)?;
+                let native = fresh_tenant::native_backing_is_proven(db, backing)?;
+                anyhow::ensure!(
+                    native || !*require_native,
+                    "native SQLite tenant genesis required"
+                );
                 require(
                     namespace == d.durable_namespace_id
                         && snapshot.anchor.installation_id == d.installation_id
@@ -175,6 +185,29 @@ impl OpeningAuthority<'_> {
     }
 }
 
+fn probe_review(
+    backing: &StoreStorage,
+    tenant: &str,
+    authority: &OpeningAuthority<'_>,
+) -> anyhow::Result<()> {
+    // Inspect the exact real source read-only before the first SQLite open
+    // capable of changing journal state. There is no creation/adoption path.
+    let probe = Connection::open_with_flags(
+        backing.path(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    probe.busy_timeout(std::time::Duration::ZERO)?;
+    probe.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    {
+        let tx = Transaction::new_unchecked(&probe, rusqlite::TransactionBehavior::Deferred)?;
+        authority.verify(backing, &tx, tenant)?;
+        tx.commit()?;
+    }
+    authority.physical(backing, &probe, tenant)?;
+    probe.close().map_err(|(_, error)| error)?;
+    authority.check()
+}
+
 fn open_review(
     path: &Path,
     tenant: &str,
@@ -186,22 +219,7 @@ fn open_review(
     anyhow::ensure!(max_events <= i64::MAX as u64, "invalid audit capacity");
     authority.check()?;
     let (backing, _initialization) = StoreStorage::open_existing(path)?;
-    // Inspect the exact real source read-only before the first SQLite open
-    // capable of changing journal state. There is no creation/adoption path.
-    let probe = Connection::open_with_flags(
-        backing.path(),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    probe.busy_timeout(std::time::Duration::ZERO)?;
-    probe.execute_batch("PRAGMA trusted_schema=OFF;")?;
-    {
-        let tx = Transaction::new_unchecked(&probe, rusqlite::TransactionBehavior::Deferred)?;
-        authority.verify(&backing, &tx, tenant)?;
-        tx.commit()?;
-    }
-    authority.physical(&backing, &probe, tenant)?;
-    probe.close().map_err(|(_, error)| error)?;
-    authority.check()?;
+    probe_review(&backing, tenant, &authority)?;
     let mut db = Connection::open_with_flags(
         backing.path(),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -546,6 +564,7 @@ impl<'a, 'db> ReviewStoreMaintenanceWriter<'a, 'db> {
 pub(crate) struct ReviewStoreStartup {
     store: Store,
     source: OwnedSourceToken,
+    require_native: bool,
 }
 
 fn durable_wall_floor(db: &Connection) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
@@ -562,6 +581,13 @@ fn require_current_incarnation(db: &Connection, source: &OwnedSourceToken) -> an
 }
 
 impl ReviewStoreStartup {
+    fn authority(&self) -> OpeningAuthority<'_> {
+        OpeningAuthority::Startup {
+            source: &self.source,
+            require_native: self.require_native,
+        }
+    }
+
     pub(crate) fn configure_owned_read_policies(
         &mut self,
         capacity: AuditCapacityPolicyV1,
@@ -602,11 +628,8 @@ impl ReviewStoreStartup {
             .try_lock()
             .map_err(|_| review_access::ReviewAccessFailure::Busy)?;
         let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)?;
-        OpeningAuthority::Startup(&self.source).verify(
-            &self.store.backing,
-            &tx,
-            self.store.tenant_id(),
-        )?;
+        self.authority()
+            .verify(&self.store.backing, &tx, self.store.tenant_id())?;
         lease.verify(&self.store.backing, &tx)?;
         let floor = durable_wall_floor(&tx)?;
         let head = audit_head(&tx)?;
@@ -642,11 +665,8 @@ impl ReviewStoreStartup {
         epoch.validate_source(&self.source)?;
         let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)?;
         epoch.validate_source(&self.source)?;
-        OpeningAuthority::Startup(&self.source).verify(
-            &self.store.backing,
-            &tx,
-            self.store.tenant_id(),
-        )?;
+        self.authority()
+            .verify(&self.store.backing, &tx, self.store.tenant_id())?;
         lease.verify(&self.store.backing, &tx)?;
         let revision = authority::replay(&tx)?.incarnation_revision();
         let head = audit_head(&tx)?;
@@ -703,11 +723,8 @@ impl ReviewStoreStartup {
         db.busy_timeout(std::time::Duration::ZERO)?;
         self.same_source(epoch, source)?;
         let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
-        OpeningAuthority::Startup(source).verify(
-            &self.store.backing,
-            &tx,
-            self.store.tenant_id(),
-        )?;
+        self.authority()
+            .verify(&self.store.backing, &tx, self.store.tenant_id())?;
         lease.verify(&self.store.backing, &tx)?;
         let receipt = authority::append_incarnation_in_transaction(
             &self.store,
@@ -717,11 +734,8 @@ impl ReviewStoreStartup {
             operation_id,
             expected_revision,
         )?;
-        OpeningAuthority::Startup(source).verify(
-            &self.store.backing,
-            &tx,
-            self.store.tenant_id(),
-        )?;
+        self.authority()
+            .verify(&self.store.backing, &tx, self.store.tenant_id())?;
         let head = audit_head(&tx)?;
         // append_incarnation uses the actual Store append/capacity APIs, so
         // acquire their cache only after that append has released it.
@@ -742,11 +756,8 @@ impl ReviewStoreStartup {
         // A fresh, real read transaction checks this owner's incarnation after
         // the known commit. No synthetic Transaction/DTO installs authority.
         let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)?;
-        OpeningAuthority::Startup(source).verify(
-            &self.store.backing,
-            &tx,
-            self.store.tenant_id(),
-        )?;
+        self.authority()
+            .verify(&self.store.backing, &tx, self.store.tenant_id())?;
         lease.verify(&self.store.backing, &tx)?;
         require_current_incarnation(&tx, source)?;
         authority::RetainedReviewAuthority::retain_in_transaction(&self.store, &tx, epoch, source)?;
@@ -778,11 +789,8 @@ impl ReviewStoreStartup {
                 .try_lock()
                 .map_err(|_| review_access::ReviewAccessFailure::Busy)?;
             let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)?;
-            OpeningAuthority::Startup(source).verify(
-                &self.store.backing,
-                &tx,
-                self.store.tenant_id(),
-            )?;
+            self.authority()
+                .verify(&self.store.backing, &tx, self.store.tenant_id())?;
             lease.verify(&self.store.backing, &tx)?;
             require_current_incarnation(&tx, source)?;
             let retained = authority::RetainedReviewAuthority::retain_in_transaction(
@@ -797,11 +805,8 @@ impl ReviewStoreStartup {
             tx.commit()?;
             lease.floor = head;
             self.same_source(epoch, source)?;
-            OpeningAuthority::Startup(source).physical(
-                &self.store.backing,
-                &db,
-                self.store.tenant_id(),
-            )?;
+            self.authority()
+                .physical(&self.store.backing, &db, self.store.tenant_id())?;
             retained
         };
         self.store.review_authority = Some(retained);
@@ -932,6 +937,23 @@ impl Store {
         })
     }
 
+    pub(crate) fn preflight_native_review_startup(source: &OwnedSourceToken) -> anyhow::Result<()> {
+        let authority = OpeningAuthority::Startup {
+            source,
+            require_native: true,
+        };
+        authority.check()?;
+        let descriptor = source.descriptor();
+        let tenant = descriptor
+            .tenant_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("source tenant absent"))?;
+        validate_tenant_id(tenant)?;
+        let (backing, _initialization) =
+            StoreStorage::open_existing(&descriptor.storage_binding.path())?;
+        probe_review(&backing, tenant, &authority)
+    }
+
     pub(crate) fn open_review_startup_for_tenant(
         path: &Path,
         tenant_id: &str,
@@ -939,17 +961,32 @@ impl Store {
         max_events: u64,
         source: &OwnedSourceToken,
     ) -> anyhow::Result<ReviewStoreStartup> {
+        Self::open_review_startup_with_origin(path, tenant_id, redactor, max_events, source, false)
+    }
+
+    pub(crate) fn open_review_startup_with_origin(
+        path: &Path,
+        tenant_id: &str,
+        redactor: Redactor,
+        max_events: u64,
+        source: &OwnedSourceToken,
+        require_native: bool,
+    ) -> anyhow::Result<ReviewStoreStartup> {
         let store = open_review(
             path,
             tenant_id,
             redactor,
             max_events,
-            OpeningAuthority::Startup(source),
+            OpeningAuthority::Startup {
+                source,
+                require_native,
+            },
         )?;
         source.revalidate_authority()?;
         Ok(ReviewStoreStartup {
             store,
             source: source.clone(),
+            require_native,
         })
     }
 

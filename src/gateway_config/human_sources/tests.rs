@@ -93,6 +93,109 @@ fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Resu
 }
 
 #[cfg(unix)]
+#[test]
+fn owned_gateway_and_broker_loader_refuse_a_native_copy_at_another_inode() -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    };
+
+    let temporary = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let root = temporary.path().canonicalize()?;
+    let output = root.join("native");
+    let installation = initialize_native_owned_sqlite(&output, "tenant-a", None)?;
+    let original = fs::read(output.join("events.sqlite"))?;
+    let alternate = root.join("alternate");
+    fs::DirBuilder::new().mode(0o700).create(&alternate)?;
+    let write_private = |path: &Path, bytes: &[u8]| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    };
+    let copy = alternate.join("events.sqlite");
+    write_private(&copy, &original)?;
+
+    // A writer would switch the copy to WAL even before appending an incarnation.
+    let copied = Connection::open_with_flags(
+        &copy,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let mode: String = copied.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+    assert_eq!(mode, "delete");
+    drop(copied);
+    let before = fs::read(&copy)?;
+
+    let mut registry_document: Value = serde_json::from_slice(&fs::read(&installation.registry)?)?;
+    registry_document["tenants"][0]["data"] = json!(&copy);
+    let registry = alternate.join("tenants.json");
+    write_private(&registry, &serde_json::to_vec(&registry_document)?)?;
+    let mut manifest = HumanAuthorityClosureV1::from_bytes(&fs::read(&installation.manifest)?)?;
+    let binding = observe_human_storage_binding(&copy)?;
+    let original_binding = &manifest.sources[0].storage_binding;
+    assert_ne!(
+        (
+            original_binding.source_device,
+            original_binding.source_inode
+        ),
+        (binding.source_device, binding.source_inode)
+    );
+    manifest.sources[0].storage_binding = binding;
+    let control = manifest
+        .configuration
+        .files
+        .iter_mut()
+        .find(|file| file.kind == HumanConfigurationFileKindV1::ControlConfiguration)
+        .context("missing control configuration")?;
+    control.storage_binding = observe_human_storage_binding(&registry)?;
+    manifest.closure_digest = manifest.compute_digest()?;
+    let manifest_path = alternate.join("manifest.json");
+    write_private(&manifest_path, &serde_json::to_vec(&manifest)?)?;
+    let tenants = load_owned_tenants(&registry)?;
+    let max_events = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG.parse()?;
+
+    // The prepared manifest and registry agree. Admission inspects the Store
+    // itself and discovers that its native genesis binds the original inode.
+    let resolved = resolve_owned_sources(
+        &manifest_path,
+        &installation.envelope,
+        &registry,
+        None,
+        &tenants,
+        max_events,
+        installation.control_revision,
+        None,
+        Redactor::new(vec![]),
+    )?;
+    assert!(resolved.open_gateway(false).is_err());
+    assert!(
+        load_owned_sources(
+            &manifest_path,
+            &installation.envelope,
+            &registry,
+            None,
+            &tenants,
+            max_events,
+            installation.control_revision,
+            None,
+            Redactor::new(vec![]),
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&copy)?, before);
+    assert_eq!(fs::read(output.join("events.sqlite"))?, original);
+    Ok(())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn initial_operator_authenticates_after_native_bootstrap_without_runner_authority()
 -> Result<()> {
