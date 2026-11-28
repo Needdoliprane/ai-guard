@@ -13,6 +13,9 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 
+mod review_binding;
+pub use review_binding::provision_first_native_review_binding;
+
 /// A metadata snapshot for expected configuration only. It owns no lock or
 /// SQLite connection and cannot authenticate a source across this TOCTOU gap.
 /// acquire/startup must revalidate the real retained filesystem and source.
