@@ -73,6 +73,15 @@ réels et la persistance après coupure physique gardent leurs propres recettes.
 
 La source contient déjà l’équivalent de `990e04dc`, qui réussit dans le témoin Handoff avec transport initial encore détenu. La recette Full3 redémarre le broker avant STOP. Reçu privé, SHA-256 `41b8aad8cc06c891442f20202e0afd2c2445fa2a34c977e3a5289547009ba192`.
 
+Sur le gel de développement `cc38dcaa` (arbre `3fd2ed60`), le premier
+passage de l’oracle Full3 a expiré à 90,753 s. Le rejeu unique sous le
+budget de 300 s passe en 134,23 s sur macOS ARM64. Le même libtest
+`70fd31ca…e70e` montre les trois préparations et les trois
+réouvertures du lecteur de STOP après fermeture des propriétaires du
+journal. La fixture emploie un moteur synthétique et un délai Writer
+de 60 s. Docker, Podman et le budget Writer produit restent à vérifier.
+Reçu privé `e4c3d9da…fb4b`, archive `28196c0e…f9bf`.
+
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
@@ -532,6 +541,19 @@ Minimum disque 8 623 340 Kio. Le reçu automatique a mal classé
 la ligne `1 passed`. Le log et le reçu correctif établissent
 PASS 1/1. Reçu `8aa8624d…438a`, archive `5d471506…3aba`.
 Le transport producteur depuis le broker reste à raccorder.
+
+Sur `cc38dcaa` (arbre `3fd2ed60`), le sélecteur du transport dédié
+passe en 6,54 s. Les deux Stores SQLite réels de la fixture vérifient
+le refus sur les routes publiques et le rejeu du reçu sur le routeur
+privé. Reçu `7e99bc27…3bf3`, archive `141159d4…66f2`.
+
+La composition de développement `d7fd8927` (arbre `50f650c3`) passe
+`cargo check --locked --offline --tests --features mysql-storage`
+sur macOS ARM64 en 114,915 s. Elle compose le décodage privé des
+plafonds par tenant, leur conservation par le propriétaire et le
+calcul de l’empreinte V2 du plan. Ce contrôle ne lance aucun test.
+La liaison à une acceptation durable et la migration gardent leurs
+recettes distinctes. Reçu `c1a92b02…addc`, archive `c7039361…3f1f`.
 
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
