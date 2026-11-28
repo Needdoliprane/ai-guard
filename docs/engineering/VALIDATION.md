@@ -146,6 +146,14 @@ Reçu `672fe0b9…30d2`, archive `a7bd92bd…3e62`.
 Le contrôle ne démarre aucun worker. Le gel doit encore être
 construit en exécutable pour la recette Docker native.
 
+Une tentative sur ce même arbre commence à 9 528 712 Kio et
+s’arrête après 107,874 s sur le plancher de 8 400 000 Kio.
+Le minimum mesuré est de 8 376 652 Kio. Le garde-fou termine
+le seul groupe Cargo, sans diagnostic Rust ni exécutable
+reconnu. Reçu `00b97698…64af`, archive `7f6d4b9e…de8c`.
+Le sélecteur logiciel et le scénario Docker restent
+`NOT_RUN` sur cette tentative.
+
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
