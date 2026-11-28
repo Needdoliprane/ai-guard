@@ -20,7 +20,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{self, AsyncBufReadExt, BufReader},
@@ -182,13 +182,15 @@ fn cli_failure_class_only_reports_recognized_diagnostics() {
 }
 
 async fn run(command: &mut Command, step: &str) -> Result<Vec<u8>> {
-    let output = timeout(Duration::from_secs(40), command.output())
-        .await
-        .with_context(|| format!("{step} timed out"))?
-        .with_context(|| format!("start {step}"))?;
+    let started = Instant::now();
+    let result = timeout(Duration::from_secs(40), command.output()).await;
+    let elapsed_ms = started.elapsed().as_millis();
+    let output = result
+        .with_context(|| format!("{step} timed out after {elapsed_ms} ms"))?
+        .with_context(|| format!("start {step} failed after {elapsed_ms} ms"))?;
     ensure!(
         output.status.success(),
-        "{step} exited with {} ({})",
+        "{step} exited with {} after {elapsed_ms} ms ({})",
         output.status,
         cli_failure_class(&output.stderr)
     );
