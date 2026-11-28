@@ -109,6 +109,16 @@ pub async fn request(
         }
         _ => None,
     };
+    let expected_start_operation = match &command {
+        BrokerCommandV1::RecoveryStartStatus { operation_id } => {
+            ensure!(
+                !operation_id.is_nil(),
+                "invalid recovery-start-status operation identity"
+            );
+            Some(*operation_id)
+        }
+        _ => None,
+    };
     if let BrokerCommandV1::RecoveryInventory { after, limit } = &command {
         ensure!(
             (1..=100).contains(limit) && after.is_none_or(|id| !id.is_nil()),
@@ -195,6 +205,16 @@ pub async fn request(
             // scope denial from a missing, malformed or uncorrelated reply.
             BrokerReplyV1::Error { .. } => {}
             _ => anyhow::bail!("incompatible broker reply to recovery-relay-status"),
+        }
+    }
+    if let Some(operation) = expected_start_operation {
+        match &answer.reply {
+            BrokerReplyV1::RecoveryStartStatus { status } => ensure!(
+                status.version == 1 && status.operation_id == operation,
+                "incompatible or uncorrelated recovery-start-status reply"
+            ),
+            BrokerReplyV1::Error { .. } => {}
+            _ => anyhow::bail!("incompatible broker reply to recovery-start-status"),
         }
     }
     Ok(answer.reply)
