@@ -1457,7 +1457,7 @@ impl Service {
         {
             return Err(BrokerErrorCodeV1::Conflict);
         }
-        let snapshot = self.revalidate_stop_recovery_snapshot(snapshot).await?;
+        let snapshot = self.revalidate_relay_recovery_snapshot(snapshot).await?;
         if snapshot.incomplete() {
             return Ok(recovery_relay_unknown(
                 operation,
@@ -1473,7 +1473,7 @@ impl Service {
         let read = relays.read_retained_channel(scope, operation).await;
         // STOP's retained reader remains open across the relay read. A changed
         // head or lease invalidates the join rather than returning a stale link.
-        let snapshot = self.revalidate_stop_recovery_snapshot(snapshot).await?;
+        let snapshot = self.revalidate_relay_recovery_snapshot(snapshot).await?;
         let current = capabilities
             .stops()
             .recovery_status(operation)
@@ -1487,7 +1487,7 @@ impl Service {
         {
             return Err(BrokerErrorCodeV1::NeedsReconciliation);
         }
-        let current = self.revalidate_stop_recovery_snapshot(current).await?;
+        let current = self.revalidate_relay_recovery_snapshot(current).await?;
         if current.incomplete() {
             return Ok(recovery_relay_unknown(
                 operation,
@@ -1559,9 +1559,17 @@ impl Service {
                 .try_acquire_owned()
                 .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?,
         );
-        let capabilities = self.profile_writers(&profile.id, scope, false).await?;
+        let jobs = self.profile_jobs(&profile.id)?;
+        let capabilities = jobs
+            .writer
+            .get()
+            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
         if !capabilities.is_stop_only() {
             return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+        let expected_scope = canonical(scope).map_err(jobs::journal_error)?;
+        if canonical(capabilities.scope()).map_err(jobs::journal_error)? != expected_scope {
+            return Err(BrokerErrorCodeV1::Conflict);
         }
         let snapshot = capabilities
             .stops()
@@ -1569,7 +1577,6 @@ impl Service {
             .await
             .map_err(jobs::journal_error)?
             .ok_or(BrokerErrorCodeV1::InvalidInput)?;
-        let expected_scope = canonical(scope).map_err(jobs::journal_error)?;
         if snapshot.operation_id() != operation
             || canonical(snapshot.scope()).map_err(jobs::journal_error)? != expected_scope
         {
@@ -1604,9 +1611,15 @@ impl Service {
         {
             return Err(BrokerErrorCodeV1::NeedsReconciliation);
         }
-        let current = self.revalidate_stop_recovery_snapshot(current).await?;
+        let incomplete = tokio::task::spawn_blocking(move || {
+            let _capacity = capacity;
+            current.revalidate().map_err(jobs::journal_error)?;
+            Ok::<_, BrokerErrorCodeV1>(current.incomplete())
+        })
+        .await
+        .map_err(|_| BrokerErrorCodeV1::Unavailable)??;
         let proof = match claim {
-            Some(claim) if !current.incomplete() => RecoveryStartProofV1::ConfirmedJournal {
+            Some(claim) if !incomplete => RecoveryStartProofV1::ConfirmedJournal {
                 arm_id: claim.arm_id,
                 claim_operation_id: claim.claim_operation_id,
                 stop_command_id: claim.stop_command_id,
@@ -1631,7 +1644,7 @@ impl Service {
         }))
     }
 
-    async fn revalidate_stop_recovery_snapshot(
+    async fn revalidate_relay_recovery_snapshot(
         &self,
         snapshot: StopJobSnapshotV1,
     ) -> Result<StopJobSnapshotV1, BrokerErrorCodeV1> {

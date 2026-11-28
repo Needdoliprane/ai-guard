@@ -435,6 +435,10 @@ head. `proof.state: unknown` leaves those facts unconfirmed. The native
 START result remains `unknown`. The read queries the journal only and
 grants no permission to resume or release quota.
 
+If the STOP-only journal reader is not retained, the command returns
+`needs_reconciliation`. In recovery-only mode, `recovery-status` can open
+an existing journal before you request the START facts.
+
 For explicit reconciliation of the same accepted job, once the required control and runtime are available:
 
 ```sh

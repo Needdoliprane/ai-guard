@@ -443,6 +443,10 @@ acquitté avant STOP et la commande STOP. La réponse précise l’état
 du START reste `unknown`. La commande consulte le journal en lecture
 seule et ne donne aucun droit de reprise ni de libération du quota.
 
+Si le lecteur STOP du journal n’est pas retenu, la commande renvoie
+`needs_reconciliation`. En mode récupération seule, `recovery-status`
+peut ouvrir le journal existant avant la lecture des faits du START.
+
 Pour une réconciliation explicite du même job accepté, quand contrôle et runtime requis sont disponibles :
 
 ```sh
