@@ -20,6 +20,8 @@ Le POST privé de rapprochement du Claim V2 restitue le reçu déjà consommé a
 
 Le client Presence accepte le reçu Arm historique exact ou l’absence qualifiée du Store. L’oracle de décodage passe sur `f0ad03da` (arbre `3c60d37a`). Le port `43396929` garde les fonctions d’échange, de lecture et de décodage exécutées sur la base Linux. Le contexte historique du fichier diffère et le client reste sans raccord à un effet moteur. [Client de rapprochement Arm](https://github.com/Needdoliprane/ai-guard/actions/runs/46091122835)
 
+Les deux sélecteurs du client Presence passent sur `f8326734` (arbre `487211e5`). Ils vérifient le décodage des reçus exacts Arm et Claim, ainsi que les réponses divergentes et l’absence qualifiée. Les méthodes et les deux oracles correspondent à `757f38b6`. Le contexte de la fixture lean diffère dans ce fichier. [Client de rapprochement du Claim](https://github.com/Needdoliprane/ai-guard/actions/runs/46092511055)
+
 Le checkpoint `Created` lie l’identité du second helper à une intention Create retenue dans une révision précédente. Il conserve le premier constat exact après STOP, puis le relit à froid. Le test refuse le remplacement, la suppression, le CID de l’Import et l’autorité divergente. L’oracle passe sur `3d95566b` (arbre `b861a385`) et le fichier est identique dans `5e2cbe42`. Le raccord au constat issu de l’inspection native relève de la tranche runtime séparée du Writer. [Constat Created et réouverture](https://github.com/Needdoliprane/ai-guard/actions/runs/46091621705)
 
 Le raccord du permis au moteur, le transport et le Start du helper, son traitement par STOP, le constat du résultat et la vérification du manifeste sur moteur restent ouverts.
@@ -47,6 +49,8 @@ Le test positif `9e4d56f8` (arbre `939a17fd`) retrouve un Worker SQLite `Running
 Le validateur intégré en `383289e5` exige une observation terminale avec le même CID, la même configuration et allocation, et l’instant de démarrage exact du Worker du claim. Le test `28b6b722` (arbre `4e47cde7`) rapproche ces faits sur un Worker SQLite authentifié, avec des réponses moteur synthétiques. Le test vérifie les divergences et préserve la tête, le quota et les appels existants. [Validation de l’observation](https://github.com/Needdoliprane/ai-guard/actions/runs/46090928310)
 
 Le test de lecture STOP passe sur `f8c81c84` (arbre `f7dc021e`) via une fixture IPC. Il confirme le préfixe STOP déjà retenu par le gardien Legacy dans la même époque et refuse un successeur. Les trois blobs correspondent à `cda73c3c`. La lecture garde sa portée de constat du STOP. La réinspection de l’instance moteur et la publication durable du terminal gardent leurs propres contrôles. [Lecture STOP du gardien](https://github.com/Needdoliprane/ai-guard/actions/runs/46091547236)
+
+Le test Writer passe sur `3abeca95` (arbre `c0c74a6d`). Après STOP durable, le même acteur et sa lease relisent la preuve historique du worker exact. La révision, le Store et les appels moteur de la fixture restent inchangés. Le delta correspond à `6cfbbf41`, avec un réexport G04 différent hors du lot. La réinspection native et la publication restent à vérifier séparément. [Lecture par le Writer STOP](https://github.com/Needdoliprane/ai-guard/actions/runs/46093048228)
 
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
