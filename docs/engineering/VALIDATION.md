@@ -211,6 +211,22 @@ Sources et tests identiques dans `6c0a97f5`, libtest `3600a919…513f`,
 reçu privé `16dcd5f73773f0b54c70802b40c674519db2c614fc3c01bc72b3d81181f5e7f5`.
 Le vrai cluster et la migration 15→16 restent à qualifier.
 
+### Fermeture exclusive de l’autorité de préparation Store15
+
+Sur `479456d4` (arbre `2f0b721c`), l’oracle d’autorité refuse la
+fermeture avant le retrait des admissions et tant qu’un usage ou un
+alias fort subsiste. Le refus restitue la même autorité, avec ses
+verrous. Une fois la dernière référence forte consommée, les verrous
+sont réacquis malgré la présence d’un observateur faible. L’autre
+oracle exerce la reprise Store15 après confirmation durable de la
+genèse et avant la publication de la fermeture.
+
+Deux sélecteurs passent sur le libtest `d19c24c8…e7e1`, reçu privé
+`c273c42d2081e342ce7451088a1fe8526beaf91d528c36b97638f423772a0b2f`.
+Cette preuve porte sur le propriétaire de préparation et la reprise
+14→15. La fermeture physique des Stores servis et la remise de la
+migration 15→16 au superviseur restent à vérifier.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
