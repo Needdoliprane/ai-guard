@@ -44,6 +44,11 @@ pub(crate) struct HumanSourcesArgs {
 }
 #[derive(Subcommand)]
 pub(crate) enum HumanSourcesCommand {
+    /// Execute the shipped offline local Compose initializer using its fixed private mounts.
+    #[cfg(unix)]
+    #[command(name = "initialize-local-volume")]
+    #[command(hide = true)]
+    InitializeLocalVolume,
     /// Initialize a new private owned SQLite control for one tenant.
     #[cfg(unix)]
     #[command(name = "initialize-native")]
@@ -68,6 +73,15 @@ pub(crate) async fn run(args: HumanSourcesArgs) -> Result<()> {
     match args.command {
         #[cfg(unix)]
         HumanSourcesCommand::InitializeNative(args) => fresh::run(args),
+        #[cfg(unix)]
+        HumanSourcesCommand::InitializeLocalVolume => {
+            let source = agentsandbox::operations::native_compose::prepare_local_volume(
+                crate::gateway_config::human_sources::native_public_digest,
+            )
+            .context("local native volume refused; preserve the configuration and volume")?;
+            println!("{}", serde_json::to_string(&source)?);
+            Ok(())
+        }
         HumanSourcesCommand::BrokerIdentity(args) => broker_identity::run(args),
     }
 }

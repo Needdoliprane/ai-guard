@@ -28,8 +28,9 @@ use super::{OperatorCommand, OperatorRuntime};
 use crate::runtime::{
     Capture, ManagedRuntime, Runtime, RuntimeKind,
     retained_cli::{
-        COMPOSE_UP_ACTION, Collected, Interruption, InvocationEnd, InvocationFailure,
-        RetainedInput, STOP_OBSERVATION, Stop, StopReason, UnknownEnd, signal_name,
+        COMPOSE_NATIVE_INIT_ACTION, COMPOSE_UP_ACTION, Collected, Interruption, InvocationEnd,
+        InvocationFailure, RetainedInput, STOP_OBSERVATION, Stop, StopReason, UnknownEnd,
+        signal_name,
     },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -231,7 +232,7 @@ impl PreparedSource {
     }
 
     /// `options` starts with `["compose", "--project-name", <stack>]`, followed
-    /// by `up --detach --force-recreate` or by `down`.
+    /// by the exact native initializer, `up --detach --force-recreate`, or `down`.
     ///
     /// Result: `compose --project-name <stack> --env-file <empty prepared
     /// file> --file <copy>/deploy/<kind>/compose.yaml <action…>`, where the stack
@@ -254,7 +255,9 @@ impl PreparedSource {
             verb == "compose"
                 && flag == "--project-name"
                 && super::parse_stack_name(project).is_ok()
-                && (action == COMPOSE_UP_ACTION || action == ["down"]),
+                && (action == COMPOSE_UP_ACTION
+                    || action == COMPOSE_NATIVE_INIT_ACTION
+                    || action == ["down"]),
             "unsupported engine Compose options"
         );
         let mut arguments = vec![

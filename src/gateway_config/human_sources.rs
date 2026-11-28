@@ -40,11 +40,15 @@ pub(crate) fn initialize_native_owned_sqlite(
         tenant_id,
         max_events,
         initial_operator,
-        |registry, revision| {
-            let (tenants, _) = load_owned_tenants_from_registry(registry)?;
-            public_control_digest_v1(&resolved_control(revision, max_events, &tenants, None)?)
-        },
+        native_public_digest,
     )
+}
+
+#[cfg(unix)]
+pub(crate) fn native_public_digest(registry: &PrivateFile, revision: u64) -> Result<String> {
+    let max_events = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG.parse()?;
+    let (tenants, _) = load_owned_tenants_from_registry(registry)?;
+    public_control_digest_v1(&resolved_control(revision, max_events, &tenants, None)?)
 }
 
 #[derive(Clone, Serialize)]
@@ -284,6 +288,21 @@ pub(crate) struct ResolvedOwnedSources {
 }
 
 impl ResolvedOwnedSources {
+    pub(crate) fn open_gateway(
+        self,
+        require_compose_binding: bool,
+    ) -> Result<PreparedOwnedSources> {
+        if require_compose_binding {
+            agentsandbox::operations::native_compose::verify_expected_local_source(&self.manifest)?;
+        }
+        let (request, credentials) = self.into_startup_request().map_err(owned_startup_refused)?;
+        let bundle = HumanOwnedStartupBundle::open(request).map_err(owned_startup_refused)?;
+        Ok(PreparedOwnedSources {
+            bundle,
+            credentials,
+        })
+    }
+
     pub(crate) fn into_startup_request(self) -> Result<(HumanOwnedStartupRequest, PrivateFile)> {
         for file in &self.token_files {
             file.revalidate()?;
@@ -370,6 +389,12 @@ pub(crate) fn resolved_oidc(
     Ok(public)
 }
 
+fn owned_startup_refused(_: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Owned human startup refused; preserve sources, manifests and credentials; verify exact configuration, explicit revisions, formats14/15/Auth5, private files, durable clocks and offline migration status"
+    )
+}
+
 /// No ordinary Store/AuthLedger opener occurs here. Expected binding snapshots
 /// are rechecked by acquire and the actual floor/CAS/retain source protocol.
 #[allow(clippy::too_many_arguments)]
@@ -385,7 +410,7 @@ pub fn load_owned_sources(
     redactor: Redactor,
 ) -> Result<PreparedOwnedSources> {
     let result = (|| -> Result<_> {
-        let (request, credentials) = resolve_owned_sources(
+        resolve_owned_sources(
             manifest_path,
             envelope_path,
             control_path,
@@ -396,14 +421,9 @@ pub fn load_owned_sources(
             mapping_revision,
             redactor,
         )?
-        .into_startup_request()?;
-        let bundle = HumanOwnedStartupBundle::open(request)?;
-        Ok(PreparedOwnedSources {
-            bundle,
-            credentials,
-        })
+        .open_gateway(false)
     })();
-    result.map_err(|_:anyhow::Error|anyhow::anyhow!("Owned human startup refused; preserve sources, manifests and credentials; verify exact configuration, explicit revisions, formats14/15/Auth5, private files, durable clocks and offline migration status"))
+    result.map_err(owned_startup_refused)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -620,7 +640,7 @@ pub(crate) fn resolve_owned_sources(
             token_files,
         })
     })();
-    result.map_err(|_:anyhow::Error|anyhow::anyhow!("Owned human startup refused; preserve sources, manifests and credentials; verify exact configuration, explicit revisions, formats14/15/Auth5, private files, durable clocks and offline migration status"))
+    result.map_err(owned_startup_refused)
 }
 
 #[cfg(test)]

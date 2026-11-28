@@ -48,6 +48,8 @@ pub const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
 pub const REPEAT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Time collection is given after SIGKILL before the end is announced unknown.
 pub const STOP_OBSERVATION: Duration = Duration::from_secs(2);
+pub(crate) const COMPOSE_NATIVE_INIT_ACTION: [&str; 5] =
+    ["run", "--rm", "--no-deps", "-T", "native-init"];
 pub(crate) const COMPOSE_UP_ACTION: [&str; 3] = ["up", "--detach", "--force-recreate"];
 pub(crate) const COMPOSE_GATEWAY_PORT_ENV: &str = "AI_GUARD_GATEWAY_PORT";
 pub(crate) const COMPOSE_DASHBOARD_PORT_ENV: &str = "AI_GUARD_DASHBOARD_PORT";

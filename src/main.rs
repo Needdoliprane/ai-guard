@@ -118,6 +118,9 @@ enum Command {
 }
 #[derive(Args)]
 struct GatewayArgs {
+    /// Require the exact native volume identity retained by the local Compose operator.
+    #[arg(long, requires = "human_sources_manifest")]
+    require_native_compose_binding: bool,
     /// Published private owned-source activation; reconstruct and replay at every startup.
     #[arg(long, conflicts_with_all=["human_source_mode","human_sources_manifest","human_credentials_envelope","human_control_config_revision","human_oidc_mapping_revision","tenants_file","audit_capacity_file","workload_audit_file","relay_retention_file","oidc_config","initialize_oidc_audit","data","runner_token_file","viewer_token_file","max_events","audit_max_bytes","initialize_supervised_stores","worker_limit","worker_cpu_millis","worker_memory_bytes","worker_max_seconds"])]
     human_sources_activation: Option<PathBuf>,
@@ -612,7 +615,7 @@ async fn serve_owned_human_gateway(
     jev: Option<JevBackend>,
     redactor: Redactor,
 ) -> Result<()> {
-    let prepared = gateway_config::load_owned_sources(
+    let prepared = gateway_config::human_sources::resolve_owned_sources(
         args.human_sources_manifest
             .as_deref()
             .context("owned human manifest required")?,
@@ -629,7 +632,8 @@ async fn serve_owned_human_gateway(
             .context("explicit owned human control configuration revision required")?,
         args.human_oidc_mapping_revision,
         redactor.clone(),
-    )?;
+    )?
+    .open_gateway(args.require_native_compose_binding)?;
     serve_prepared_owned_human_gateway(args, tenants, prepared, policy, jev, redactor).await
 }
 

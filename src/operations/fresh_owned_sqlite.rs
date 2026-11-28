@@ -30,6 +30,14 @@ pub struct InitialOwnedOperator<'a> {
     pub organization: &'a str,
 }
 
+impl<'a> InitialOwnedOperator<'a> {
+    pub(super) fn for_compose(name: &'a str, organization: &'a str) -> Result<Self> {
+        let operator = Self { name, organization };
+        operator.validate()?;
+        Ok(operator)
+    }
+}
+
 /// Only paths are returned. The bearer remains in the private file.
 pub struct InitialOwnedOperatorFiles {
     pub credential_file: PathBuf,
@@ -46,17 +54,23 @@ pub struct FreshOwnedSqliteInstallation {
 }
 
 /// This handle exists only for the invocation that created the directory.
-struct FreshDirectory(Directory);
+struct FreshDirectory(Directory, Option<String>);
 
 impl FreshDirectory {
-    fn create(output: &Path) -> Result<Self> {
+    fn create(output: &Path, operator_credential: Option<String>) -> Result<Self> {
         let parent =
             Directory::open_existing(output.parent().context("missing bootstrap parent")?)?;
         let name = output
             .file_name()
             .and_then(|leaf| leaf.to_str())
             .context("missing bootstrap destination name")?;
-        Ok(Self(parent.exclusive_child(name)?))
+        Ok(Self(parent.exclusive_child(name)?, operator_credential))
+    }
+
+    fn initial_operator_secret(&self) -> Result<String> {
+        self.1
+            .clone()
+            .map_or_else(crate::identity::generate_local_credential, Ok)
     }
 }
 
@@ -70,6 +84,31 @@ pub fn initialize_fresh_owned_sqlite(
     initial_operator: Option<InitialOwnedOperator<'_>>,
     resolve_public_digest: impl FnOnce(&PrivateFile, u64) -> Result<String>,
 ) -> Result<FreshOwnedSqliteInstallation> {
+    initialize_native(
+        output,
+        tenant_id,
+        max_events,
+        initial_operator,
+        None,
+        resolve_public_digest,
+    )
+}
+
+pub(super) struct ComposeCredentials {
+    pub installation_id: Uuid,
+    pub runner: String,
+    pub viewer: String,
+    pub operator: String,
+}
+
+pub(super) fn initialize_native(
+    output: &Path,
+    tenant_id: &str,
+    max_events: u64,
+    initial_operator: Option<InitialOwnedOperator<'_>>,
+    compose: Option<ComposeCredentials>,
+    resolve_public_digest: impl FnOnce(&PrivateFile, u64) -> Result<String>,
+) -> Result<FreshOwnedSqliteInstallation> {
     crate::tenancy::validate_tenant_id(tenant_id)?;
     validate_absolute_path(output)?;
     let capacity = AuditCapacityPolicyV1::resolved(max_events);
@@ -77,11 +116,23 @@ pub fn initialize_fresh_owned_sqlite(
     if let Some(operator) = &initial_operator {
         operator.validate()?;
     }
-    let fresh = FreshDirectory::create(output)?;
+    let compose_installation = compose.is_some();
+    let (installation_id, runner, viewer, operator_credential) = match compose {
+        Some(material) => (
+            material.installation_id,
+            material.runner,
+            material.viewer,
+            Some(material.operator),
+        ),
+        None => (
+            Uuid::new_v4(),
+            hex::encode(crate::identity::random_bytes()?),
+            hex::encode(crate::identity::random_bytes()?),
+            None,
+        ),
+    };
+    let fresh = FreshDirectory::create(output, operator_credential)?;
     let root = &fresh.0;
-
-    let runner = hex::encode(crate::identity::random_bytes()?);
-    let viewer = hex::encode(crate::identity::random_bytes()?);
     let runner_file = root.persistent_create("runner.token", runner.as_bytes())?;
     let viewer_file = root.persistent_create("viewer.token", viewer.as_bytes())?;
     let database = root.path().join("events.sqlite");
@@ -98,7 +149,6 @@ pub fn initialize_fresh_owned_sqlite(
         }))?,
     )?;
     let public_config_digest = resolve_public_digest(&registry, INITIAL_REVISION)?;
-    let installation_id = Uuid::new_v4();
     let closure_id = Uuid::new_v4();
     let inputs = [
         (TechnicalCredentialRoleV1::Runner, runner.as_str()),
@@ -218,6 +268,17 @@ pub fn initialize_fresh_owned_sqlite(
     } else {
         None
     };
+    // This native-only record makes a lost host acknowledgement recoverable
+    // from a fully published closure without adopting another Store15 origin.
+    if compose_installation {
+        stage
+            .persistent_create(
+                super::native_compose::SOURCE_RECEIPT,
+                &serde_json::to_vec(&closure.sources[0])?,
+            )?
+            .persistent_sync()?;
+        stage.sync()?;
+    }
     for file in [&runner_file, &viewer_file, &registry, &envelope] {
         file.persistent_revalidate()?;
     }

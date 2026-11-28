@@ -518,6 +518,10 @@ async fn retained_cli_limits_port_overrides_to_canonical_compose_up() {
     let up = || compose(&["up", "--detach", "--force-recreate"]);
     let mut refused = vec![
         (compose(&["down"]), vec![(gateway, "9001")]),
+        (
+            compose(&["run", "--rm", "--no-deps", "-T", "native-init"]),
+            vec![(gateway, "9001")],
+        ),
         (vec!["build".into()], vec![(dashboard, "9002")]),
         (compose(&["up"]), vec![(gateway, "9001")]),
         (up(), vec![("AGENTSANDBOX_GATEWAY_PORT", "9001")]),

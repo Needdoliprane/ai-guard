@@ -922,6 +922,18 @@ fn build_and_compose_commands_accept_only_their_closed_grammar() {
         up.arguments[7..],
         strings(&["up", "--detach", "--force-recreate"])
     );
+    let mut initialize = strings(&["compose", "--project-name", "qa"]);
+    initialize.extend(strings(&["run", "--rm", "--no-deps", "-T", "native-init"]));
+    assert_eq!(
+        compose.compose_command(&initialize).unwrap().arguments[7..],
+        initialize[3..]
+    );
+    let mut different_service = initialize.clone();
+    *different_service.last_mut().unwrap() = "gateway".into();
+    assert!(compose.compose_command(&different_service).is_err());
+    initialize.push("sh".into());
+    assert!(compose.compose_command(&initialize).is_err());
+
     // Another valid stack name is carried to Compose as the project name, nothing else changes.
     let named = compose
         .compose_command(&strings(&["compose", "--project-name", "qa-other", "down"]))
