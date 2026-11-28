@@ -82,6 +82,16 @@ journal. La fixture emploie un moteur synthétique et un délai Writer
 de 60 s. Docker, Podman et le budget Writer produit restent à vérifier.
 Reçu privé `e4c3d9da…fb4b`, archive `28196c0e…f9bf`.
 
+La lecture du conducteur natif conservé sur `1016b6dd` confirme que
+`tests/broker_runtime.rs` exerce Docker en profil Legacy et attend
+déjà Running avant l’arrêt du broker. Le support refuse Podman en
+entrée. Le parcours Full3 demande donc son propre conducteur Fresh
+puis Existing, avec reçus séparés Docker et Podman. La première
+recette doit vérifier le maintien du STOP et du quota tant que
+l’issue native reste inconnue, ainsi que l’absence d’un second START.
+La confirmation terminale requiert ensuite la preuve durable de
+l’émission exacte par le moteur et sa lecture après redémarrage.
+
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
@@ -550,9 +560,15 @@ privé. Reçu `7e99bc27…3bf3`, archive `141159d4…66f2`.
 Le candidat serveur Source15 `abfe7e09` (arbre `1434f23c`) passe
 `cargo check --locked --offline --tests --features mysql-storage`
 sur macOS ARM64 en 110,928 s. Le contrôle de types porte sur le
-port exact. Ses deux tests de publication et de transport restent
-`NOT_RUN` sur ce gel. Minimum 9 263 840 Kio. Reçu `0511f37d…26b6`,
-archive `73ecad12…f9f4`.
+port exact. Minimum 9 263 840 Kio. Reçu `0511f37d…26b6`, archive
+`73ecad12…f9f4`.
+
+Le libtest neuf `2dc5ec0a…1852` du même arbre passe les deux
+sélecteurs. La publication Legacy et attribuée se rejoue sans nouvel
+événement en 10,71 s. Le test de transport refuse les routes
+publiques et rejoue le reçu privé en 6,80 s. Minimum 9 209 800 Kio.
+Le producteur du broker garde sa validation distincte. Reçu
+`ec48f6b7…bd79`, archive `fc1ccd73…aed5`.
 
 La composition de développement `d7fd8927` (arbre `50f650c3`) passe
 `cargo check --locked --offline --tests --features mysql-storage`
@@ -595,6 +611,13 @@ d’acquittement. Minimum 8 623 500 Kio. Reçu `20b376e0…e29f`,
 archive `7659ad1c…00f3`. Le listener et la commande opérateur de
 production, la mise à niveau de la configuration historique et le
 redémarrage après le commit SQLite gardent leurs recettes distinctes.
+
+Deux sélecteurs supplémentaires passent sur le libtest épinglé
+de `6610e148`. Le décodeur commun lit les limites E2 explicites et
+identifie le tenant refusé. L’Owner vérifie les Store UUID configurés
+et refuse Auth5 pour ces limites. Reçu `529c0d33…dcd2`, archive
+`21b1952e…fb96`. Le sélecteur du chargeur du binaire CLI reste
+`NOT_RUN`.
 
 Le gel de délai `9cd6abd4` (arbre `c973a70e`) passe le contrôle des
 types avec la même commande en 111,949 s. Il propage l’échéance de
