@@ -12,6 +12,8 @@ use std::os::unix::fs::PermissionsExt;
 
 const MAX_EVENTS: u64 = 10_000;
 
+mod flow;
+
 fn private_directory() -> anyhow::Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))

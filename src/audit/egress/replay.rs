@@ -36,7 +36,7 @@ pub(in crate::audit) fn marker(event: &Event) -> anyhow::Result<()> {
         GENESIS_KIND => {
             let g: Genesis = serde_json::from_value(event.data.clone())?;
             ensure(
-                g.format == 15
+                (g.format == 15 || (g.format == 16 && g.first_receipt.is_some()))
                     && !g.source_id.is_nil()
                     && !g.namespace.is_nil()
                     && g.previous_seq > 0
@@ -317,7 +317,9 @@ fn verify_historical_actor(
 }
 
 pub(super) fn replay(db: &Connection) -> anyhow::Result<Projection> {
-    require15(db)?;
+    if fresh_tenant::inherited_format(db)? != 15 {
+        return Err(EgressStoreFailure::MigrationRequired.into());
+    }
     let tenant: String = db.query_row(
         "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
         [],
@@ -341,6 +343,7 @@ pub(super) fn replay(db: &Connection) -> anyhow::Result<Projection> {
             require_genesis_anchor_order(&g, stored.seq)?;
             ensure(
                 g.first_receipt == authority.anchor.first_receipt
+                    && (g.first_receipt.is_none() || g.format == authority.anchor.format)
                     && g.tenant_id == tenant
                     && g.source_id == authority.anchor.source_id
                     && g.namespace == authority.anchor.durable_namespace_id
@@ -372,7 +375,7 @@ pub(super) fn require_genesis_anchor_order(
     )
 }
 pub(in crate::audit) fn validate(db: &Connection) -> anyhow::Result<()> {
-    let format: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let format = fresh_tenant::inherited_format(db)?;
     if format == 15 {
         replay(db).map(|_| ())
     } else {

@@ -2,10 +2,10 @@
 //!
 //! The marker is an identity-chain event, not a store format number: identity
 //! replay refuses every unknown `control.identity.*` kind, so a binary that
-//! predates the marker fails closed on a store that carries it. The marker is
-//! appended only by the explicit, backed-up offline maintenance, and only on a
-//! store whose identity chain already carries the worker-access marker. It
-//! admits the capabilities of `HumanCapabilityV1::requires_human_rights_marker`
+//! predates the marker fails closed on a store that carries it. Native
+//! initialization and backed-up maintenance append the marker after verifying
+//! the worker-access marker. It admits the capabilities of
+//! `HumanCapabilityV1::requires_human_rights_marker`
 //! and the human read actions of `read_action_requires_marker`; it grants no
 //! permission, context, read or mutation by itself.
 use super::*;
@@ -198,7 +198,20 @@ impl Store {
         installed(&db)
     }
     pub(super) fn initialize_human_rights(&self, tx: &Transaction<'_>) -> anyhow::Result<()> {
-        let event = marker_event(tx)?;
+        self.append_human_rights_marker(tx, marker_event(tx)?)
+    }
+
+    pub(super) fn initialize_fresh_human_rights(
+        &self,
+        tx: &Transaction<'_>,
+        origin: &fresh_tenant::FreshTenantOrigin,
+    ) -> anyhow::Result<()> {
+        fresh_tenant::verify_first_receipt(tx, origin.first_receipt())?;
+        let event = marker_for_format(tx, fresh_tenant::inherited_format(tx)?)?;
+        self.append_human_rights_marker(tx, event)
+    }
+
+    fn append_human_rights_marker(&self, tx: &Transaction<'_>, event: Event) -> anyhow::Result<()> {
         let original = serde_json::to_value(&event)?;
         let (event, payload) = self.prepare_event(event)?;
         anyhow::ensure!(
@@ -214,7 +227,11 @@ impl Store {
 /// owned in-place maintenance. Refuses a second marker or a missing worker
 /// access marker; the caller chooses the event id and the appender.
 pub(super) fn marker_event(tx: &Transaction<'_>) -> anyhow::Result<Event> {
-    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let physical = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    marker_for_format(tx, physical)
+}
+
+fn marker_for_format(tx: &Transaction<'_>, version: i64) -> anyhow::Result<Event> {
     anyhow::ensure!(
         format_admits_marker(version),
         "human rights marker requires the worker access marker"

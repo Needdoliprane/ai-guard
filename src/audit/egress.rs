@@ -46,7 +46,7 @@ pub(super) fn protected_capacity(
     physical: AuditCapacityV1,
 ) -> anyhow::Result<AuditCapacityV1> {
     let format: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if format != 15 {
+    if !matches!(format, 15 | 16) {
         return Ok(physical);
     }
     let (events, bytes): (i64, i64) = db.query_row(

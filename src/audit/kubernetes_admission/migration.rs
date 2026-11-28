@@ -89,7 +89,7 @@ fn unique_marker(db: &Connection, kind: &str) -> anyhow::Result<StoredEvent> {
 }
 
 pub(super) fn validate_recovery_marker(db: &Connection) -> anyhow::Result<()> {
-    let schema: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let schema = crate::audit::fresh_tenant::inherited_format(db)?;
     let markers = read_markers(db, RECOVERY_GENESIS_KIND)?;
     if schema < 13 {
         anyhow::ensure!(

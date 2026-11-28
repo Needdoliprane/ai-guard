@@ -167,7 +167,7 @@ pub(super) fn validate_control_time_floor(
     at: DateTime<Utc>,
     before_seq: Option<i64>,
 ) -> anyhow::Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let version = crate::audit::fresh_tenant::inherited_format(db)?;
     if ![6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version) {
         return Ok(());
     }
@@ -981,7 +981,7 @@ impl From<ProjectionCell> for rusqlite::types::Value {
 }
 
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let version = crate::audit::fresh_tenant::inherited_format(db)?;
     if ![6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version) {
         return Ok(());
     }

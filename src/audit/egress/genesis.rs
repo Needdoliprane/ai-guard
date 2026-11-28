@@ -43,7 +43,7 @@ pub(in crate::audit) fn initialize_fresh(
     let genesis = Genesis {
         version: 2,
         from_format: None,
-        format: 15,
+        format: source.anchor.format,
         migration_id: None,
         first_receipt: Some(origin.first_receipt().clone()),
         tenant_id: store.tenant_id().into(),

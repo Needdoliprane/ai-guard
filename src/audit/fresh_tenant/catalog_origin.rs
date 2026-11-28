@@ -68,8 +68,11 @@ impl<const PREVIOUS_SCHEMA: u32> CatalogOrigin<PREVIOUS_SCHEMA> {
 
     pub(in crate::audit) fn verify(&self, db: &Connection) -> anyhow::Result<()> {
         if self.first_receipt.is_some() {
-            let schema: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            anyhow::ensure!(schema == 15, "native catalog requires tenant schema15");
+            let schema = super::inherited_format(db)?;
+            anyhow::ensure!(
+                schema == 15,
+                "native catalog requires the owned tenant profile"
+            );
         }
         verify_genesis_origin(db, self.first_receipt.as_ref())
             .context("catalog origin differs from the durable tenant origin")

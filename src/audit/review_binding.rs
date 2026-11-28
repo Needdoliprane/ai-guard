@@ -36,6 +36,10 @@ pub(crate) const MAX_REVIEW_BINDING_RECORD_BYTES: usize = 120 * 1024;
 
 fn require_modern(db: &Connection) -> anyhow::Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    require_modern_format(version)
+}
+
+fn require_modern_format(version: i64) -> anyhow::Result<()> {
     if matches!(version, 14 | 15) {
         Ok(())
     } else {
@@ -442,8 +446,8 @@ fn replay(db: &Connection, tenant: &str) -> anyhow::Result<Projection> {
 }
 /// Called by the parent schema verifier. Replay is a descriptive integrity
 /// check, not readiness or authority to accept modern writes.
-pub(super) fn validate(db: &Connection, tenant: &str) -> anyhow::Result<()> {
-    require_modern(db)?;
+pub(super) fn validate(db: &Connection, tenant: &str, format: i64) -> anyhow::Result<()> {
+    require_modern_format(format)?;
     replay(db, tenant).map(|_| ())
 }
 

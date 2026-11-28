@@ -29,9 +29,7 @@ fn exact(value: bool) -> anyhow::Result<()> {
 /// Validate the new histories and their shared source, namespace and tenant.
 /// Exact SQLite DDL and every inherited replay remain the parent's job.
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
-    let format: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    // Exact15 inherits these unchanged14 source/binding facts; its additional
-    // five objects and replay are separately closed by the parent and egress.
+    let format = crate::audit::fresh_tenant::inherited_format(db)?;
     exact(matches!(format, 14 | 15))?;
     let tenant: String = db.query_row(
         "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
@@ -41,7 +39,7 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     crate::tenancy::validate_tenant_id(&tenant)?;
     let authority = review_authority::replay(db)?;
     exact(authority.anchor.tenant_id == tenant)?;
-    review_binding::validate(db, &tenant)?;
+    review_binding::validate(db, &tenant, format)?;
     validate_binding_source_history(db, &authority)
 }
 

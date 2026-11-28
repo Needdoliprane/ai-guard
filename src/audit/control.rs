@@ -249,6 +249,19 @@ pub(super) fn initialize_genesis(
 /// Reconstruct every column and row from the authenticated audit, never repair it.
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    validate_projections(db, version)
+}
+
+/// The constructor replays the inherited ledger before the first flow event.
+pub(super) fn validate_fresh_inherited_prefix(
+    tx: &Transaction<'_>,
+    origin: &fresh_tenant::FreshTenantOrigin,
+) -> anyhow::Result<()> {
+    fresh_tenant::verify_first_receipt(tx, origin.first_receipt())?;
+    validate_projections(tx, fresh_tenant::inherited_format(tx)?)
+}
+
+fn validate_projections(db: &Connection, version: i64) -> anyhow::Result<()> {
     if version == 1 {
         return Ok(());
     }
