@@ -44,6 +44,8 @@ L’envoi IPC ordonne le premier octet accepté avec l’invalidation de génér
 
 L’image construite porte l’ID `sha256:6182e9cb375f65a717e75f2219c7972b598e4b895488e18c18fe4c787304882c`. Ses profils et versions de clients fournisseurs sont vides. Le test repris dans `504141b1` a le blob exact `750d37b2235ab3ffb59ad9e57bdb6606fb14b1e8`. Reçu conservé, SHA-256 `3e82234c89c2d7cfa2aa2ddbebf99766e827561ba6368fd31a05be400e014490`. Les parcours réels Claude Code en API et abonnement conservent leurs propres critères.
 
+La recette du collecteur parent passe à 8 Mio sur `ff0561db` (arbre `5850affb`). Un processus de test soumet un `SessionStart` synthétique par le socket du helper. Le collecteur écrit l’événement, émet un seul ACK `Recorded`, puis le helper se ferme sans perte déclarée. Le blob `d805668f` est identique dans `8953ca1a` et `e0d24ae2`. Le lanceur séparé `d4bb650e` garde sa propre recette. [Collecteur parent et ACK](https://github.com/Needdoliprane/ai-guard/actions/runs/46077141269)
+
 Deux tests d’intégration passent sur `11376cf0` (arbre `03ab1dbe`). La fixture vérifie que `PermissionDenied` et `PostToolUseFailure` restent des résultats déclarés en erreur, que la sortie `SubagentStop` est liée au sous-agent et que le contexte d’origine est préservé. Les deux blobs correspondent à `8cc5bd83`. Les événements proviennent des fixtures, sans processus Claude ou requête fournisseur. [Recette hors ligne des hooks](https://github.com/Needdoliprane/ai-guard/actions/runs/46095207760)
 
 ## 28 novembre 2026 — arrêt après redémarrage Full3
