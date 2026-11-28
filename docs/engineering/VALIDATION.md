@@ -179,6 +179,16 @@ Le verrou, la lecture de la projection sur MySQL, la vérification de
 son snapshot et des incarnations restent à qualifier.
 [Recette logicielle de l’ancre Review](https://github.com/Needdoliprane/ai-guard/actions/runs/46128807286)
 
+Le test ciblé de `c322af3f` (arbre `5b4f27ac`) passe pour les formats
+14 et 15. Dans History, `incarnation_seq` peut rester nulle. Une
+référence renseignée doit désigner une séquence de la chaîne contiguë
+déjà vérifiée dans le même instantané. L’oracle en mémoire accepte la
+séquence de tête et refuse zéro et la première séquence hors chaîne.
+Le blob `33eb6e70` est identique dans `e42ded51`. Reçu privé
+`af02d3e4f570124a3aaff9337cc1b56a3ba693dbd9c85f414a05d32f20106aa5`.
+La signification de l’événement, le snapshot Review, son empreinte et
+la recette sur MySQL restent ouverts.
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
