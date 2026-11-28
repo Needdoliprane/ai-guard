@@ -208,7 +208,7 @@ Open that new file in your editor. Keep `AGENTSANDBOX_CONFIG_DIR` identical to t
 
 `AI_GUARD_GATEWAY_PORT` and `AI_GUARD_DASHBOARD_PORT` change the host ports, still bound to `127.0.0.1`. Published container ports remain `8787` and `4000`; control port `8788` stays internal as described below. If you change host ports, update `AIGUARD_GATEWAY` and `AIGUARD_DASHBOARD` in your shell too. The Rust CLI does not read this dotenv file. Never `source` it; pass it explicitly to Compose. Shell environment values can override Compose interpolation, so check for an inherited setting when a value appears wrong.
 
-Choose the initial operator’s name and organization. First creation requires a new Compose project and an empty local volume. The example uses Docker. For Podman, select `podman` and provide the explicit VM endpoint when required.
+Choose the initial operator’s name and organization. First creation requires a new Compose project and an empty local volume. The example uses Docker. For Podman, select the intended connection in the approved Podman program, then use `--runtime podman` for `build`, `up` and `down`.
 
 ```sh
 "$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG" \
