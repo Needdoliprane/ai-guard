@@ -11,7 +11,8 @@ use crate::{
             DecisionAnswerV1, HelperPreparationV1, LegacyNamedAdmissionCheckpoint,
             LegacyNamedImportVerificationPlanV1, SupervisionCheckpointV1, SupervisionOperationV1,
         },
-        journal::{AcceptedJobV1, RevisionRefV1, canonical, digest},
+        enforcer::CancelGeneration,
+        journal::{AcceptedJobV1, RevisionRefV1, canonical},
         lifecycle::LocalCommandRequestV1,
     },
     control::{
@@ -24,7 +25,7 @@ use crate::{
             LegacyNamedSupervisedAdmissionV1,
         },
     },
-    runtime::{OwnedContainerSnapshot, RuntimeAuthority},
+    runtime::{NamedImportVerificationCreated, OwnedContainerSnapshot, RuntimeAuthority},
 };
 use uuid::Uuid;
 
@@ -106,22 +107,107 @@ impl RecordedLegacyNamedImportVerificationPlan {
 /// One-shot authority for the caller's immediate local Create effect. It is
 /// deliberately non-Clone and cannot be reconstructed from retained journal
 /// state; the caller must keep its generation local to the effect path.
-pub(in crate::broker) struct AuthorizedLegacyNamedImportCreate {
+pub(crate) struct AuthorizedLegacyNamedImportCreate {
     operation_id: Uuid,
+    helper_id: Uuid,
+    policy_hash: String,
+    readonly_spec_hash: String,
+    import_policy: crate::control::HelperExecutionPolicyV1,
+    import_snapshot: OwnedContainerSnapshot,
+    authority: RuntimeAuthority,
+    generation: CancelGeneration,
+    expected_generation: u64,
     confirmed_head: RevisionRefV1,
     facts_hash: String,
 }
 
 impl AuthorizedLegacyNamedImportCreate {
-    pub(in crate::broker) fn operation_id(&self) -> Uuid {
+    pub(crate) fn operation_id(&self) -> Uuid {
         self.operation_id
+    }
+
+    pub(crate) fn import_policy(&self) -> &crate::control::HelperExecutionPolicyV1 {
+        &self.import_policy
+    }
+
+    pub(crate) fn import_snapshot(&self) -> &OwnedContainerSnapshot {
+        &self.import_snapshot
+    }
+
+    pub(crate) fn generation(&self) -> (&CancelGeneration, u64) {
+        (&self.generation, self.expected_generation)
+    }
+
+    pub(crate) fn validate_runtime_request(
+        &self,
+        parent_operation: Uuid,
+        policy: &crate::control::HelperExecutionPolicyV1,
+        spec: &crate::runtime::ContainerSpec,
+        authority: &RuntimeAuthority,
+    ) -> anyhow::Result<()> {
+        policy.validate()?;
+        self.import_policy.validate()?;
+        anyhow::ensure!(
+            policy.purpose == crate::control::HelperPurposeV1::ImportVerification
+                && policy.helper_id.parse::<Uuid>()? == self.helper_id
+                && policy.spec_hash()? == self.policy_hash
+                && crate::broker::checkpoint::import_verification_spec_hash(policy)?
+                    == self.readonly_spec_hash
+                && self.import_policy.purpose == crate::control::HelperPurposeV1::Import
+                && self.import_policy.helper_id.parse::<Uuid>()?
+                    == self.import_snapshot.handle.operation_id()
+                && self.import_policy.helper_id.parse::<Uuid>()? != self.helper_id
+                && self.import_policy.session_id == policy.session_id
+                && self.import_policy.volume_name == policy.volume_name
+                && self.import_policy.parent_worker_id == policy.parent_worker_id
+                && self.import_policy.parent_attempt_id == policy.parent_attempt_id
+                && self.import_policy.parent_spec_hash == policy.parent_spec_hash
+                && self.import_policy.workspace_manifest_digest == policy.workspace_manifest_digest
+                && self.import_policy.authority_id == policy.authority_id
+                && self.import_snapshot.handle.session_id()
+                    == self.import_policy.session_id.parse::<Uuid>()?
+                && self.import_snapshot.handle.authority_fingerprint() == authority.fingerprint()
+                && parent_operation == self.operation_id
+                && parent_operation != self.helper_id
+                && spec.operation_id() == self.helper_id
+                && spec.session == policy.session_id.parse::<Uuid>()?
+                && matches!(
+                    spec.purpose,
+                    crate::runtime::ContainerPurpose::ImportVerification
+                )
+                && spec.network == crate::runtime::NetworkMode::None
+                && spec.image == policy.image_id
+                && spec.argv == policy.command.argv
+                && spec.is_read_only_workspace()
+                && spec.has_managed_names(&policy.stable_name, &policy.volume_name)
+                && spec.has_no_runtime_credentials_or_egress()
+                && spec.security_preset() == policy.security_preset
+                && self.authority == *authority
+                && authority.authority_id.to_string() == policy.authority_id
+                && matches!(
+                    (authority.kind, policy.runtime_kind),
+                    (
+                        crate::runtime::RuntimeKind::Docker,
+                        crate::control::RuntimeKindV1::Docker
+                    ) | (
+                        crate::runtime::RuntimeKind::Podman,
+                        crate::control::RuntimeKindV1::Podman
+                    )
+                ),
+            "named ImportVerification Create capability does not match its durable plan"
+        );
+        anyhow::ensure!(
+            self.confirmed_head.revision() > 0 && self.facts_hash.len() == 64,
+            "named ImportVerification Create capability is malformed"
+        );
+        Ok(())
     }
 
     pub(in crate::broker) fn confirmed_head(&self) -> &RevisionRefV1 {
         &self.confirmed_head
     }
 
-    pub(in crate::broker) fn facts_hash(&self) -> &str {
+    pub(crate) fn facts_hash(&self) -> &str {
         &self.facts_hash
     }
 }
@@ -636,6 +722,8 @@ impl WriterClient {
         plan: &LegacyConfirmedPlanV1,
         terminal_receipt: &MutationReceiptV1,
         binding: &RuntimeAuthority,
+        generation: &CancelGeneration,
+        expected_generation: u64,
     ) -> JournalResult<Option<AuthorizedLegacyNamedImportCreate>> {
         for _ in 0..ACK_CAS_ATTEMPTS {
             let job = self.load_named_job(plan).await?;
@@ -651,6 +739,9 @@ impl WriterClient {
                 return Ok(None);
             }
 
+            generation
+                .with_current_generation(expected_generation, || ())
+                .map_err(|_| JournalError::Interrupted)?;
             require_open(&current)?;
             let pending = retained
                 .clone()
@@ -677,16 +768,100 @@ impl WriterClient {
                     {
                         return Err(JournalError::Conflict);
                     }
-                    let facts_hash = digest(
-                        "legacy-named-import-verification-create-token-v1",
-                        &canonical(saved)?,
-                    );
-                    return Ok(Some(AuthorizedLegacyNamedImportCreate {
-                        operation_id: plan.operation_id,
-                        confirmed_head: receipt.head().clone(),
-                        facts_hash,
-                    }));
+                    let policy = retained
+                        .import_verification_plan()
+                        .ok_or(JournalError::Corrupt)?
+                        .preparation()
+                        .policy();
+                    let helper_id =
+                        Uuid::parse_str(&policy.helper_id).map_err(|_| JournalError::Corrupt)?;
+                    let facts_hash = saved.facts_hash()?;
+                    let policy_hash = policy.spec_hash().map_err(|_| JournalError::Corrupt)?;
+                    let readonly_spec_hash =
+                        super::super::checkpoint::import_verification_spec_hash(policy)?;
+                    let import_policy = retained
+                        .import_creation()
+                        .ok_or(JournalError::Corrupt)?
+                        .policy()
+                        .clone();
+                    let import_snapshot = retained
+                        .import_creation()
+                        .and_then(HelperPreparationV1::owned)
+                        .ok_or(JournalError::Corrupt)?
+                        .clone();
+                    let confirmed_head = receipt.head().clone();
+                    let authorization = generation
+                        .with_current_generation(expected_generation, || {
+                            AuthorizedLegacyNamedImportCreate {
+                                operation_id: plan.operation_id,
+                                helper_id,
+                                policy_hash,
+                                readonly_spec_hash,
+                                import_policy,
+                                import_snapshot,
+                                authority: binding.clone(),
+                                generation: generation.clone(),
+                                expected_generation,
+                                confirmed_head,
+                                facts_hash,
+                            }
+                        })
+                        .map_err(|_| JournalError::Interrupted)?;
+                    return Ok(Some(authorization));
                 }
+                Err(LifecycleWriteFailure::BeforePublication(JournalError::Conflict)) => continue,
+                Err(failure) => return Err(failure.journal_error()),
+            }
+        }
+        Err(JournalError::Conflict)
+    }
+
+    /// Retain the exact runtime observation in the original accepted job's
+    /// scope. A concurrent STOP can advance the head while the observation
+    /// remains eligible for retention. Success confirms the snapshot only.
+    #[allow(
+        dead_code,
+        reason = "the named verification Service caller is composed separately"
+    )]
+    pub(in crate::broker) async fn acknowledge_legacy_named_import_verification_created(
+        &self,
+        admitted: &AcceptedJobV1,
+        created: NamedImportVerificationCreated,
+    ) -> JournalResult<()> {
+        let (operation, create_facts_hash, binding, owned) = created.into_writer_parts();
+        let plan = admitted
+            .intent()
+            .legacy_named_plan()
+            .ok_or(JournalError::Conflict)?;
+        let scope = canonical(admitted.scope())?;
+        if operation != admitted.operation_id()
+            || operation != plan.operation_id
+            || canonical(self.scope())? != scope
+        {
+            return Err(JournalError::Conflict);
+        }
+
+        for _ in 0..ACK_CAS_ATTEMPTS {
+            let job = self.load_named_job(plan).await?;
+            if job.intent_hash() != admitted.intent_hash() || canonical(job.scope())? != scope {
+                return Err(JournalError::Conflict);
+            }
+            let current = super::lifecycle(&job)?;
+            let retained = retained_admission(&job)?;
+            let acknowledged = retained.clone().with_import_verification_created(
+                &create_facts_hash,
+                &binding,
+                owned.clone(),
+            )?;
+            if retained.import_verification_created().is_some() {
+                return Ok(());
+            }
+            let next = with_admission(&current, acknowledged)?;
+            match self
+                .advance_lifecycle_with_publication(operation, job.head().clone(), next)
+                .await
+            {
+                Ok(_) => return Ok(()),
                 Err(LifecycleWriteFailure::BeforePublication(JournalError::Conflict)) => continue,
                 Err(failure) => return Err(failure.journal_error()),
             }

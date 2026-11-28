@@ -7,6 +7,7 @@ use crate::{
         ExecutionEnforcerV1, LegacyNamedImportPrepared, LegacyNamedProspectiveBind,
         LegacyNamedProspectiveBindAck, SlotPhaseV1,
     },
+    broker::journal::JournalError,
     broker::presence::{LegacyNamedAdmissionOutcome, LegacyNamedControl},
     broker::writer::RecordedLegacyNamedImportVerificationPlan,
     control::{
@@ -23,8 +24,8 @@ use crate::{
     model::Outcome,
     runner::broker::{
         LegacyNamedWorkspaceArchiveV1, PreparedSubmission, broker_helper_spec,
-        create_import_volume, reopen_legacy_named_archive, reopen_legacy_named_runtime,
-        retain_legacy_named_archive,
+        broker_named_import_verification_spec, create_import_volume, reopen_legacy_named_archive,
+        reopen_legacy_named_runtime, retain_legacy_named_archive,
     },
     runtime::{
         ContainerObservation, ManagedPrearmedExecution, ManagedPrearmedOutcome, ManagedRuntime,
@@ -190,6 +191,16 @@ pub(super) struct ObservedLegacyNamedImport {
     terminal_receipt: MutationReceiptV1,
     // A failed preparation does not discard the acknowledged Import or its owner.
     verification: Result<Option<RecordedLegacyNamedImportVerificationPlan>, BrokerErrorCodeV1>,
+}
+
+/// The exact Created observation and the live Import owner needed by a later Arm.
+#[allow(
+    dead_code,
+    reason = "named ImportVerification Arm is composed separately"
+)]
+pub(super) struct CreatedLegacyNamedImportVerification<'a> {
+    import: &'a ObservedLegacyNamedImport,
+    owned: OwnedContainerSnapshot,
 }
 
 struct LegacyNamedImportPublication<'a> {
@@ -1377,6 +1388,94 @@ impl Service {
                 Ok(recorded)
             })
             .map_err(|_| BrokerErrorCodeV1::Interrupted)?
+    }
+
+    /// Create a verifier for a successful Import under the original owner and generation.
+    /// A retained Create intent without the first permit requires reconciliation.
+    #[allow(
+        dead_code,
+        reason = "named ImportVerification Arm is composed separately"
+    )]
+    pub(super) async fn create_legacy_named_import_verification<'a>(
+        &self,
+        import: &'a ObservedLegacyNamedImport,
+    ) -> Result<Option<CreatedLegacyNamedImportVerification<'a>>, BrokerErrorCodeV1> {
+        let admission = &import.admission;
+        let job = &admission.job;
+        let generation = admission.running.generation();
+        let result = async {
+            let Some(verification) = import.verification.as_ref().map_err(|error| *error)? else {
+                return Ok(None);
+            };
+            require_generation(&job.cancel, generation)?;
+            self.require_starts().await?;
+            self.validate_control().await?;
+
+            let plan = &admission.material.plan;
+            let writer = &admission.request.writer;
+            let runtime = &import.runtime;
+            let policy = verification.preparation().policy();
+            let spec = broker_named_import_verification_spec(policy)
+                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+            let permit = writer
+                .record_legacy_named_import_verification_create(
+                    plan,
+                    &import.terminal_receipt,
+                    runtime.binding(),
+                    &job.cancel,
+                    generation,
+                )
+                .await
+                .map_err(|error| match error {
+                    JournalError::Io => BrokerErrorCodeV1::NeedsReconciliation,
+                    other => jobs::journal_error(other),
+                })?
+                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+            self.require_starts()
+                .await
+                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+            let stopping = Arc::clone(&self.stopping);
+            let fenced = Arc::clone(&self.fenced);
+            let created = runtime
+                .create_owned_named_import_verification_for_generation(
+                    &spec,
+                    plan.operation_id,
+                    policy,
+                    permit,
+                    move || {
+                        anyhow::ensure!(
+                            !stopping.load(Ordering::SeqCst) && !fenced.load(Ordering::SeqCst),
+                            "broker named admission is fenced"
+                        );
+                        Ok(())
+                    },
+                )
+                .await
+                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+
+            // Preserve an observed effect even if STOP advances the generation now.
+            writer
+                .acknowledge_legacy_named_import_verification_created(&admission.accepted, created)
+                .await
+                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
+            let retained = writer
+                .load(plan.operation_id)
+                .await
+                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?
+                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+            require_named_intent(&retained, plan, admission.accepted.intent_hash())?;
+            let owned = retained
+                .broker_checkpoint_v3()
+                .and_then(|checkpoint| checkpoint.broker().supervision().legacy_named_admission())
+                .and_then(|named| named.import_verification_created())
+                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?
+                .clone();
+            require_generation(&job.cancel, generation)?;
+            Ok(Some(CreatedLegacyNamedImportVerification { import, owned }))
+        }
+        .await;
+        job.result(result.as_ref().err().copied());
+        result
     }
 
     /// Reconcile the original Import claim's observations after losing the

@@ -28,8 +28,8 @@ use uuid::Uuid;
 )]
 pub(crate) use super::managed::reopen_legacy_named_archive;
 pub(crate) use super::managed::{
-    LegacyNamedWorkspaceArchiveV1, broker_helper_spec, reopen_legacy_named_runtime,
-    retain_legacy_named_archive,
+    LegacyNamedWorkspaceArchiveV1, broker_helper_spec, broker_named_import_verification_spec,
+    reopen_legacy_named_runtime, retain_legacy_named_archive,
 };
 
 mod executor;
