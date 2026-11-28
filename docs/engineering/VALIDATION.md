@@ -589,6 +589,12 @@ archive `7659ad1c…00f3`. Le listener et la commande opérateur de
 production, la mise à niveau de la configuration historique et le
 redémarrage après le commit SQLite gardent leurs recettes distinctes.
 
+Le gel de délai `9cd6abd4` (arbre `c973a70e`) passe le contrôle des
+types avec la même commande en 111,949 s. Il propage l’échéance de
+préparation jusqu’au verrou source existant, aux ouvertures SQLite et
+aux transactions d’inspection. Les tests propres à ce gel restent
+`NOT_RUN`. Reçu `32ab9f84…1085`, archive `233fca92…cf2e`.
+
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
 joignent le parcours de refus et la fermeture sur deux Stores et
