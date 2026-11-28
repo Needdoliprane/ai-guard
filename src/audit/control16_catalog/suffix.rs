@@ -8,7 +8,7 @@ use rusqlite::{Connection, Transaction, params};
 mod clock;
 mod runner_reduction;
 #[cfg(test)]
-mod tests;
+pub(in crate::audit) mod tests;
 
 // The historical native floor replay includes the genesis. Pre-context
 // refusals have their own bounded ledger and do not advance a native floor.
@@ -95,6 +95,18 @@ pub(in crate::audit) fn verify_inactive_suffix(
     first: &AuthorityReceiptV1,
     limits: Source16EgressLimitsV1,
 ) -> anyhow::Result<()> {
+    let genesis = verified_audit_prefix(tx, first, limits)?;
+    egress::validate(tx)?;
+    verify_activity(tx, &genesis, limits)
+}
+
+/// Establish the native E2 origin and its complete audit on this snapshot.
+/// Descriptive readers must still validate the projections they consume.
+pub(in crate::audit) fn verified_audit_prefix(
+    tx: &Transaction<'_>,
+    first: &AuthorityReceiptV1,
+    limits: Source16EgressLimitsV1,
+) -> anyhow::Result<AuthorityReceiptV1> {
     validate_native16_catalog(tx)?;
     // A retained chain may verify cryptographically with archived gaps. Until
     // archived records are replayed, such a chain cannot establish inactivity.
@@ -108,7 +120,28 @@ pub(in crate::audit) fn verify_inactive_suffix(
     anyhow::ensure!(complete, SuffixFailure::IncompleteHistory);
     let genesis = fresh_tenant::flow_genesis::verify_prefix(tx, first, limits)?;
     exact(Store::check_integrity(tx)?.valid)?;
-    egress::validate(tx)?;
+    Ok(genesis)
+}
+
+/// E2 records belong to their own ledger during inherited worker replay.
+pub(in crate::audit) fn check_separate_event(
+    event: &crate::model::StoredEvent,
+    genesis: &AuthorityReceiptV1,
+) -> anyhow::Result<()> {
+    if event.seq == genesis.seq {
+        return exact(
+            event.event.kind == "control.egress_flow.genesis" && event.hash == genesis.hash,
+        );
+    }
+    exact(event.seq > genesis.seq)?;
+    Allocation::for_kind(&event.event.kind).map(drop)
+}
+
+fn verify_activity(
+    tx: &Transaction<'_>,
+    genesis: &AuthorityReceiptV1,
+    limits: Source16EgressLimitsV1,
+) -> anyhow::Result<()> {
     let mut query = tx.prepare(
         "SELECT e.kind, f.event_seq IS NOT NULL, fs.slot, c.event_seq IS NOT NULL, cs.slot
          FROM events e
@@ -172,8 +205,8 @@ pub(in crate::audit) fn verify_inactive_suffix(
         "$.operation_id",
         &channel,
     )?;
-    clock::verify_projected_samples(tx, &genesis)?;
-    runner_reduction::verify(tx, &genesis)?;
+    clock::verify_projected_samples(tx, genesis)?;
+    runner_reduction::verify(tx, genesis)?;
     let within_limits: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM egress_flow_heads LIMIT 1 OFFSET ?1)
           AND NOT EXISTS(SELECT 1 FROM egress_flow_heads h JOIN events e ON e.seq=h.event_seq

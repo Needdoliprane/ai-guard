@@ -7,15 +7,15 @@ use rusqlite::OpenFlags;
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 use uuid::Uuid;
 
-pub(super) struct Ledger {
+pub(in crate::audit) struct Ledger {
     _directory: tempfile::TempDir,
     path: PathBuf,
-    pub(super) first: AuthorityReceiptV1,
-    pub(super) limits: Source16EgressLimitsV1,
+    pub(in crate::audit) first: AuthorityReceiptV1,
+    pub(in crate::audit) limits: Source16EgressLimitsV1,
 }
 
 impl Ledger {
-    pub(super) fn create() -> anyhow::Result<Self> {
+    pub(in crate::audit) fn create() -> anyhow::Result<Self> {
         let directory = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(fs::canonicalize(std::env::temp_dir())?)?;
@@ -51,7 +51,7 @@ impl Ledger {
         })
     }
 
-    pub(super) fn open(&self, mode: OpenFlags) -> anyhow::Result<Connection> {
+    pub(in crate::audit) fn open(&self, mode: OpenFlags) -> anyhow::Result<Connection> {
         Ok(Connection::open_with_flags(
             &self.path,
             mode | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -61,14 +61,16 @@ impl Ledger {
 
 // The native gateway has no E2 writer in this checkout. Install a synthetic
 // journal row only in this private fixture using the real hash and floor.
-pub(super) fn append_fixture(tx: &Transaction<'_>, event: Event) -> anyhow::Result<i64> {
+pub(in crate::audit) fn append_fixture(tx: &Transaction<'_>, event: Event) -> anyhow::Result<i64> {
     let (event, payload) = event_codec::prepare_event(&Redactor::new(vec![]), event)?;
     let (previous_seq, previous_hash) = audit_head(tx)?;
     let seq = previous_seq + 1;
     let received = &event.timestamp;
     let hash = event_codec::digest(seq, received, &previous_hash, &payload);
-    tx.execute("INSERT INTO events(seq,id,received_at,prev_hash,hash,payload,kind) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![seq,event.id,received,previous_hash,hash,payload,event.kind])?;
+    tx.execute("INSERT INTO events(seq,id,received_at,prev_hash,hash,payload,kind,agent_id,sandbox_id,project_id,decision)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![seq,event.id,received,previous_hash,hash,payload,event.kind,event.agent_id,
+                event.sandbox_id,event.project_id,event.decision.as_ref().map(|d| d.outcome.as_str())])?;
     tx.execute(
         "UPDATE quota SET bytes=bytes+?1 WHERE id=1",
         [i64::try_from(payload.len())?],
