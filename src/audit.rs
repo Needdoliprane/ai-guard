@@ -868,6 +868,20 @@ fn validate_schema_for(
     if version != 15 {
         egress::validate(db)?;
     }
+    if version < 16 {
+        let reserved: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events
+             WHERE lower(kind) GLOB 'control.egress_flow.*'
+                OR lower(kind) GLOB 'control.egress_channel.*'
+                OR lower(kind) GLOB 'control.egress_context.*')",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !reserved,
+            "audit contains an egress event reserved for format 16"
+        );
+    }
     Ok((false, historical_prepare))
 }
 

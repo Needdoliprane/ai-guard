@@ -529,6 +529,60 @@ fn format15_replay_refuses_noncanonical_reserved_family_without_projection_mutat
 }
 
 #[test]
+fn historical_schemas_reject_source16_egress_families_and_preserve_policy15() {
+    let policy15 = Fixture::new(EgressStoreLimitsV1::default());
+    let request = policy15.replace(EgressPolicySelectorV1::Tenant, 0, 0, &[]);
+    let receipt = policy15.install(&request).unwrap();
+    assert_eq!(receipt.state(), EgressPolicyStateV1::Active);
+    let retained = policy15.rows(0);
+
+    let mut files14 = Store::owned_control_fixture_for_test(14);
+    let (bundle14, _, _) = files14.take_startup();
+    let store14 = bundle14
+        .stores
+        .values()
+        .find(|s| s.tenant_id() == "A")
+        .unwrap();
+    let expected = "audit contains an egress event reserved for format 16";
+    for store in [store14, policy15.stores[0].as_ref()] {
+        let mut db = store.db.lock().unwrap();
+        assert!(!validate_schema(&db, false).unwrap());
+        for kind in [
+            "control.egress_flow.genesis",
+            "Control.EgReSs_FlOw.Genesis",
+            "control.egress_channel.claimed",
+            "Control.EgReSs_ChAnNeL.Claimed",
+            "control.egress_context.refused",
+            "Control.EgReSs_CoNtExT.Refused",
+        ] {
+            // Each synthetic history is visible only to this transaction.
+            let tx = db.transaction().unwrap();
+            let (event, payload) = store.prepare_event(Event::new(kind)).unwrap();
+            store.append_in_transaction(&tx, event, payload).unwrap();
+            let changes = tx.total_changes();
+            assert_eq!(
+                validate_schema(&tx, false).unwrap_err().to_string(),
+                expected,
+                "{kind}"
+            );
+            assert_eq!(tx.total_changes(), changes);
+            tx.rollback().unwrap();
+        }
+    }
+    assert_eq!(policy15.rows_for(&policy15.reopen(0)), retained);
+    policy15
+        .append_history_event("Control.Egress_Context.Refused")
+        .unwrap();
+    let before_refusal = policy15.rows(0);
+    let error = policy15
+        .try_reopen(0)
+        .err()
+        .expect("reserved history must refuse source reopen");
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(policy15.rows(0), before_refusal);
+}
+
+#[test]
 fn inherited_noncanonical_ordinary_history_stays_ordinary_in_format15() {
     let fixture = Fixture::new(EgressStoreLimitsV1::default());
     fixture
