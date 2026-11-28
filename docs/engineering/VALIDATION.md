@@ -67,6 +67,18 @@ versionné Claude Code 2.1.329 et le wrapper Rust local. Les profils Claude
 réels et la persistance après coupure physique gardent leurs propres recettes.
 [Relecture du spool avant ACK](https://github.com/Needdoliprane/ai-guard/actions/runs/46125620587)
 
+Le gel de développement `96d0106c` (arbre `45ec2601`) passe
+`cargo check --locked --offline --tests --features mysql-storage`
+sur macOS ARM64 en 117,228 s. Le nouveau helper transmet
+`PermissionDenied` après l’offre du broker et le contrôle de la
+version épinglée et du profil protégé. Une paire mixte garde le
+canal historique et le broker récent rend la couverture partielle.
+Le build direct et le constructeur du produit utilisent la même
+règle de sélection du profil. Revue de compatibilité GO statique.
+Reçu `b20c9acf…a59f`, archive `39583012…5c83`.
+Exécution des canaris propres à ce gel, image et Claude réel
+`NOT_RUN`.
+
 ## 28 novembre 2026 — arrêt après redémarrage Full3
 
 [Le diagnostic Linux](https://github.com/Needdoliprane/ai-guard/actions/runs/46081910159) compile `07f8ba44` (arbre `940c7aea`). Les deux recettes de refus d’assignation franchissent le refus Resume, la relecture confirmée du journal et l’acquittement STOP après redémarrage. Chacune atteint la borne de 15 s en attendant le constat terminal. Les deux fixtures sont fermées. Le statut G09 reste FAIL.
