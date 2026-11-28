@@ -555,6 +555,16 @@ calcul de l’empreinte V2 du plan. Ce contrôle ne lance aucun test.
 La liaison à une acceptation durable et la migration gardent leurs
 recettes distinctes. Reçu `c1a92b02…addc`, archive `c7039361…3f1f`.
 
+L’exécution ciblée épingle un libtest de ce même gel
+(`e69e13ea…c9d5`). Les deux fixtures corrigées passent. La sauvegarde
+quiescente A/B conserve les fichiers et retrouve le reçu après perte
+d’acquittement. La confirmation WAL distingue le retour IOERR du hook
+de l’erreur signalée au pilote, puis vérifie le commit à la réouverture.
+Le test d’empreinte lie les deux couples au bon Store et garde Auth5
+distinct. Le sélecteur du chargeur est `NOT_RUN`. Il appartient au
+binaire CLI et ne figure pas dans ce libtest. Reçu
+`6263ff1d…185d`, archive `28128786…b259`.
+
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
 joignent le parcours de refus et la fermeture sur deux Stores et
