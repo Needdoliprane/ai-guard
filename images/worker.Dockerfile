@@ -43,7 +43,7 @@ COPY --from=provider-build /build/target/release/ai-guard-provider /usr/local/bi
 # receives no workload proof, provider credential or control-network access.
 COPY --from=provider-build --chown=0:0 --chmod=0555 /build/target/release/ai-guard-relay /usr/local/bin/ai-guard-relay
 # The activity client/helper is immutable product code on the readonly root.
-# Provider hooks call it with fixed arguments; it reads no environment value.
+# Hooks use fixed arguments. Only the helper reads the broker's capability offer.
 COPY --from=provider-build --chown=0:0 --chmod=0555 /build/target/release/ai-guard-activity /usr/local/bin/ai-guard-activity
 COPY --chown=0:0 --chmod=0444 images/provider-activity/claude-code/managed-settings.v1.json images/provider-activity/claude-code/managed-settings.v1-onfailure.json /usr/share/ai-guard/provider-activity/claude-code/
 COPY --chown=0:0 --chmod=0444 images/provider-activity/codex/requirements.toml /usr/share/ai-guard/provider-activity/codex/

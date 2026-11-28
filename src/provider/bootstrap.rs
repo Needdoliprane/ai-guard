@@ -346,6 +346,16 @@ fn managed_activity_config(client: ClientKind) -> (&'static Path, &'static [&'st
     }
 }
 
+/// The activity helper confirms this extension only for the protected file
+/// whose exact bytes install the PermissionDenied hook.
+pub(crate) fn claude_permission_denied_hook_installed() -> bool {
+    claude_permission_denied_profile(Path::new(CLAUDE_MANAGED_SETTINGS), 0)
+}
+
+fn claude_permission_denied_profile(path: &Path, owner: u32) -> bool {
+    verify_managed_activity_config(path, &[CLAUDE_ACTIVITY_V1_ONFAILURE_SHA256], owner).is_ok()
+}
+
 fn activity_check(condition: bool) -> Result<()> {
     if condition {
         Ok(())
@@ -1136,13 +1146,17 @@ mod tests {
             shipped(CLAUDE_V1_ONFAILURE),
             shipped(CODEX_V1),
         );
-        for (bytes, expected) in [
-            (claude_v1.as_slice(), claude),
-            (claude_onfailure.as_slice(), claude),
-            (codex_v1.as_slice(), codex),
+        for (bytes, expected, has_denial_hook) in [
+            (claude_v1.as_slice(), claude, false),
+            (claude_onfailure.as_slice(), claude, true),
+            (codex_v1.as_slice(), codex, false),
         ] {
             let path = installed(directory.path(), bytes, 0o444);
             verify_managed_activity_config(&path, expected, own_uid()).unwrap();
+            assert_eq!(
+                claude_permission_denied_profile(&path, own_uid()),
+                has_denial_hook
+            );
             std::fs::remove_file(&path).unwrap();
         }
         // Changed bytes, another client's file, a writable file, another owner.

@@ -1,7 +1,7 @@
 //! Worker-side provider activity channel. Two fixed modes only:
 //! `hook-v1 <client> <event>` (run by the provider's managed hooks) and
-//! `serve-v1` (started by the broker's fixed exec). Nothing is read from the
-//! environment and nothing is written to stdout outside the broker channel.
+//! `serve-v1` (started by the broker's fixed exec). Only the helper reads
+//! the fixed PermissionDenied capability offer. Stdout carries protocol frames.
 use agentsandbox::{
     activity_channel::{helper, hook},
     build_identity::{Component, early_exit},

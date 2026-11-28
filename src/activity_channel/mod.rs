@@ -20,8 +20,9 @@
 //!   submission. It is not a permission decision and the client never prints
 //!   one.
 //!
-//! No credential, environment value, network address, tenant, audit or
-//! runtime invocation is read or produced here.
+//! The helper reads one fixed, public capability offer from its exec
+//! environment. The hook client reads no environment. Neither receives audit
+//! authority, a tenant, a credential or a network destination from this protocol.
 pub mod helper;
 pub mod hook;
 pub mod wire;

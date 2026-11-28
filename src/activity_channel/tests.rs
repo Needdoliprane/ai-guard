@@ -3,7 +3,7 @@
 //! broker channel. Sockets, pipes and processes are real; no provider runs.
 use super::{
     LOSS_DIRECTORY, SOCKET_NAME,
-    helper::{HelperError, MAX_PENDING_HOOKS, serve},
+    helper::{HelperError, MAX_PENDING_HOOKS, serve_with_permission_denied},
     hook::{self, BLOCKED_LINE, EXIT_BLOCK, EXIT_CONTINUE, EXIT_USAGE, HookSettings},
     wire::*,
 };
@@ -371,6 +371,30 @@ fn the_helper_stream_needs_one_hello_then_contiguous_sequence_numbers() {
     }
 }
 
+#[test]
+fn only_the_confirming_hello_extends_the_legacy_event_vocabulary() {
+    let legacy = br#"{"type":"hello","version":1}"#;
+    let extended = br#"{"type":"hello_with_permission_denied","version":1}"#;
+    let denial = HelperFrameV1::Hook(HookV1 {
+        seq: 1,
+        submit: submit(ClientV1::ClaudeCode, EventV1::PermissionDenied, "{}"),
+    });
+    for (hello, expected) in [
+        (legacy.as_slice(), Err(WireError::Protocol)),
+        (extended.as_slice(), Ok(())),
+    ] {
+        let frame = decode_body::<HelperFrameV1>(hello).unwrap();
+        assert_eq!(encode_body(&frame).unwrap(), hello);
+        let mut sequence = HelperSequence::new();
+        sequence.accept(&frame).unwrap();
+        assert_eq!(sequence.accept(&denial), expected);
+        assert!(
+            sequence.accept(&frame).is_err(),
+            "a second hello is refused"
+        );
+    }
+}
+
 // ---------------------------------------------------------- hook submission
 
 #[test]
@@ -490,6 +514,7 @@ fn fixture_root() -> (tempfile::TempDir, Directory) {
 }
 
 struct Broker {
+    permission_denied: bool,
     reader: FrameReader<HelperFrameV1>,
     writer: FrameWriter,
     input: OwnedReadHalf,
@@ -497,12 +522,25 @@ struct Broker {
 }
 impl Broker {
     fn start(root: Directory) -> (Self, JoinHandle<Result<(), HelperError>>) {
+        Self::start_with_permission_denied(root, false)
+    }
+
+    fn start_with_permission_denied(
+        root: Directory,
+        permission_denied: bool,
+    ) -> (Self, JoinHandle<Result<(), HelperError>>) {
         let (broker, helper) = UnixStream::pair().unwrap();
         let (input, output) = helper.into_split();
-        let task = tokio::spawn(serve(root, input, output));
+        let task = tokio::spawn(serve_with_permission_denied(
+            root,
+            input,
+            output,
+            permission_denied,
+        ));
         let (input, output) = broker.into_split();
         (
             Self {
+                permission_denied,
                 reader: FrameReader::new(),
                 writer: FrameWriter::new(),
                 input,
@@ -532,8 +570,14 @@ impl Broker {
     }
 
     async fn send_ready(&mut self) -> anyhow::Result<()> {
+        let hello = HelloV1 { version: 1 };
+        let expected = if self.permission_denied {
+            HelperFrameV1::HelloWithPermissionDenied(hello)
+        } else {
+            HelperFrameV1::Hello(hello)
+        };
         anyhow::ensure!(
-            self.read_frame().await? == Some(HelperFrameV1::Hello(HelloV1 { version: 1 })),
+            self.read_frame().await? == Some(expected),
             "expected the helper hello"
         );
         self.write_frame(BrokerFrameV1::Ready(ReadyV1 { version: 1 }))
@@ -605,6 +649,39 @@ async fn hello_precedes_any_socket_and_eof_before_ready_ends_cleanly() {
     drop(broker);
     assert_eq!(join(task).await, Ok(()));
     assert!(!root.path().join(SOCKET_NAME).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_broker_reports_the_unrecorded_denial_and_still_acknowledges_the_next_gate() {
+    let (_temporary, root) = fixture_root();
+    let (mut broker, task) = Broker::start(root.clone());
+    broker.ready().await;
+    let denied = hook_process(root.path(), "claude-code PermissionDenied", b"{}").await;
+    assert_eq!(denied.code, Some(EXIT_CONTINUE));
+    assert!(denied.stderr.is_empty() && denied.stdout_after_start.is_empty());
+    // The legacy broker sees the real unrecorded marker as its first frame.
+    assert_eq!(
+        broker.next().await,
+        Some(HelperFrameV1::Loss(LossV1 {
+            seq: 1,
+            count: 1,
+            reason: LossReasonV1::ClientUnrecorded,
+        }))
+    );
+    let mut neighbor = client(&root).await;
+    let gate = submit(ClientV1::ClaudeCode, EventV1::PreToolUse, "{}");
+    send_submit(&mut neighbor, gate.clone()).await;
+    assert_eq!(
+        broker.hook().await,
+        HookV1 {
+            seq: 2,
+            submit: gate
+        }
+    );
+    broker.ack(2, StatusV1::Recorded).await;
+    assert_eq!(reply(&mut neighbor).await, Some(StatusV1::Recorded));
+    drop(broker);
+    assert_eq!(join(task).await, Ok(()));
 }
 
 #[tokio::test]
@@ -1073,7 +1150,9 @@ impl HookTransport for PumpBroker<'_> {
                 reason: format!("{:?}", loss.reason),
             })),
             None => Ok(None),
-            Some(HelperFrameV1::Hello(_)) => anyhow::bail!("duplicate helper hello"),
+            Some(HelperFrameV1::Hello(_) | HelperFrameV1::HelloWithPermissionDenied(_)) => {
+                anyhow::bail!("duplicate helper hello")
+            }
         }
     }
 
@@ -1099,7 +1178,8 @@ async fn collect_claude_hook(
     after_ready: impl FnOnce() -> anyhow::Result<()>,
     mut before_ack: impl FnMut(u64, HookAck) + Send,
 ) -> anyhow::Result<(HookPumpOutcome, ChildObservation)> {
-    let (mut broker, mut helper) = Broker::start(root.clone());
+    let (mut broker, mut helper) =
+        Broker::start_with_permission_denied(root.clone(), event == EventV1::PermissionDenied);
     // Keep the task handles outside the exchange timeout for bounded cleanup.
     let mut child = None;
     let result = timeout(WAIT, async {
