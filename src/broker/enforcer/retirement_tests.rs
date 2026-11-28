@@ -713,6 +713,163 @@ async fn full_retire_waiters_and_eof_do_not_exhaust_independent_stop_admission()
     fixture.finish().await;
 }
 
+#[tokio::test]
+async fn full3_terminal_query_requires_more_than_an_acknowledged_stop() -> EnforcerResult<()> {
+    use super::super::recovery::recovery_v3;
+    let mut fixture = OriginalIpcFixture::start().await;
+    let client = fixture.client().await;
+    let registration = registration(fixture.root.path());
+    let mut terminal = registration.owned.observation.clone();
+    terminal.process.status = Some("exited".into());
+    terminal.process.running = Some(false);
+    terminal.process.finished_at = terminal.process.started_at;
+    terminal.process.exit_code = Some(0);
+    terminal.process.oom_killed = Some(false);
+    fixture.install(&registration, false);
+    let observed = async {
+        let _slot = fixture
+            .register_new(&client, registration.clone(), CancelGeneration::new())
+            .await?;
+        let actor = fixture
+            .full
+            .actor(registration.arm_id(), &registration.digest()?)?;
+        let stop =
+            recovery_v3::deliver_synthetic_stop_only_for_test(&fixture.root, registration.clone())
+                .await?;
+        let original_cancel = actor.state.lock().unwrap().durable_stop.clone();
+        let acknowledged_only =
+            recovery_v3::query_full3_terminal_for_fixture(&fixture.root, client.epoch(), &stop)
+                .await;
+        actor.state.lock().unwrap().retain_terminal_candidate(
+            original_cancel.as_ref(),
+            &terminal,
+            &actor.registration,
+        );
+        let mut later = terminal.clone();
+        later.observed_at += chrono::Duration::seconds(1);
+        actor.state.lock().unwrap().retain_terminal_candidate(
+            original_cancel.as_ref(),
+            &later,
+            &actor.registration,
+        );
+        let original_observation =
+            recovery_v3::query_full3_terminal_for_fixture(&fixture.root, client.epoch(), &stop)
+                .await;
+        let restored = recovery_v3::replay_full3_restore_before_cancel_for_fixture(
+            &fixture.root,
+            registration.clone(),
+            stop.generation() + 1,
+        )
+        .await?;
+        let new_cancel = actor.state.lock().unwrap().durable_stop.clone();
+        let retained_cancel = matches!(
+            (original_cancel.as_ref(), new_cancel.as_ref()),
+            (Some((old_generation, old)), Some((new_generation, new)))
+                if old == new
+                && *old_generation == stop.generation()
+                && *new_generation == restored.generation()
+                && new_generation > old_generation
+                && restored.cancel_command_id() == stop.cancel_command_id()
+        );
+        let wrong_epoch =
+            recovery_v3::query_full3_terminal_for_fixture(&fixture.root, Uuid::new_v4(), &restored)
+                .await;
+        // The synthetic fixture exercises routing and retention only. An
+        // observation completing in the previous generation is ineligible.
+        actor.state.lock().unwrap().retain_terminal_candidate(
+            original_cancel.as_ref(),
+            &terminal,
+            &actor.registration,
+        );
+        let no_observation =
+            recovery_v3::query_full3_terminal_for_fixture(&fixture.root, client.epoch(), &restored)
+                .await;
+        let mut partial = terminal.clone();
+        partial.process.oom_killed = None;
+        actor.state.lock().unwrap().retain_terminal_candidate(
+            new_cancel.as_ref(),
+            &partial,
+            &actor.registration,
+        );
+        let exact_observation =
+            recovery_v3::query_full3_terminal_for_fixture(&fixture.root, client.epoch(), &restored)
+                .await;
+        let next = recovery_v3::replay_full3_restore_before_cancel_for_fixture(
+            &fixture.root,
+            registration.clone(),
+            restored.generation() + 1,
+        )
+        .await?;
+        let mut contradictory = terminal.clone();
+        contradictory.process.oom_killed = Some(true);
+        {
+            let mut state = actor.state.lock().unwrap();
+            let next_cancel = state.durable_stop.clone();
+            state.retain_terminal_candidate(
+                next_cancel.as_ref(),
+                &contradictory,
+                &actor.registration,
+            );
+        }
+        let conflict =
+            recovery_v3::query_full3_terminal_for_fixture(&fixture.root, client.epoch(), &next)
+                .await;
+        let replayed = recovery_v3::replay_full3_restore_before_cancel_for_fixture(
+            &fixture.root,
+            registration,
+            next.generation() + 1,
+        )
+        .await?;
+        {
+            let mut state = actor.state.lock().unwrap();
+            let replayed_cancel = state.durable_stop.clone();
+            state.retain_terminal_candidate(
+                replayed_cancel.as_ref(),
+                &terminal,
+                &actor.registration,
+            );
+        }
+        let persistent_conflict =
+            recovery_v3::query_full3_terminal_for_fixture(&fixture.root, client.epoch(), &replayed)
+                .await;
+        Ok::<_, EnforcerError>((
+            retained_cancel,
+            acknowledged_only,
+            original_observation,
+            wrong_epoch,
+            no_observation,
+            exact_observation,
+            conflict,
+            persistent_conflict,
+        ))
+    }
+    .await;
+    fixture.finish().await;
+    let (
+        retained_cancel,
+        acknowledged_only,
+        original_observation,
+        wrong_epoch,
+        no_observation,
+        exact_observation,
+        conflict,
+        persistent_conflict,
+    ) = observed?;
+    assert!(retained_cancel);
+    assert!(matches!(acknowledged_only, Err(EnforcerError::NotReady)));
+    let original = original_observation?;
+    assert_eq!(original.observed_at, terminal.observed_at);
+    assert_eq!(original.process.oom_killed, Some(false));
+    assert!(matches!(wrong_epoch, Err(EnforcerError::Conflict)));
+    assert!(matches!(no_observation, Err(EnforcerError::NotReady)));
+    let current = exact_observation?;
+    assert_eq!(current.process.exit_code, Some(0));
+    assert_eq!(current.process.oom_killed, None);
+    assert!(matches!(conflict, Err(EnforcerError::Conflict)));
+    assert!(matches!(persistent_conflict, Err(EnforcerError::Conflict)));
+    Ok(())
+}
+
 fn registration(root: &Path) -> RegistrationV1 {
     let authority: RuntimeAuthority = serde_json::from_value(json!({
         "authority_id":Uuid::new_v4(),"kind":"docker","endpoint":format!("unix://{}",root.join("absent.sock").display()),
@@ -854,6 +1011,8 @@ async fn tombstone_retains_capacity_until_real_handle_returns_then_q_is_replayab
                 stop_failures: 0,
             },
             gate,
+            durable_stop: None,
+            retained_terminal: RetainedTerminalObservation::default(),
         }),
         wake: Condvar::new(),
         exit: AtomicBool::new(false),

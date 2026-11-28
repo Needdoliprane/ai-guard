@@ -4,7 +4,7 @@ use super::native_stop_failure::{CauseTarget, FailureFacts, NativeStopFailures};
 use super::*;
 use super::{
     ledger::{ClosingCommitted, LedgerCoverageV1, RetirementLedger, TombstoneCommitted},
-    recovery::RecoveryAttemptOwner,
+    recovery::{CancelReferenceV1, RecoveryAttemptOwner},
     server::lifetime::{ActorKey, NativeOwners},
 };
 use crate::{
@@ -104,6 +104,70 @@ fn data<T>(result: crate::broker::journal::JournalResult<T>) -> EnforcerResult<T
 struct ActorState {
     status: EnforcerSlotStatusV1,
     gate: OriginalGate,
+    durable_stop: Option<(u64, CancelReferenceV1)>,
+    retained_terminal: RetainedTerminalObservation,
+}
+
+#[derive(Default)]
+enum RetainedTerminalObservation {
+    #[default]
+    Pending,
+    Observed {
+        observation: Box<ContainerObservation>,
+        observed_for_current_stop: bool,
+        known_oom_killed: Option<bool>,
+    },
+    Conflicting,
+}
+
+impl ActorState {
+    fn retain_terminal_candidate(
+        &mut self,
+        captured_stop: Option<&(u64, CancelReferenceV1)>,
+        observation: &ContainerObservation,
+        registration: &RegistrationV1,
+    ) {
+        if !captured_stop.is_some_and(|captured| {
+            captured.0 == self.status.generation && self.durable_stop.as_ref() == Some(captured)
+        }) {
+            return;
+        }
+        let terminal = observation
+            .validate_terminal(registration.authority.kind, &registration.owned.observation)
+            .is_ok();
+        match &mut self.retained_terminal {
+            RetainedTerminalObservation::Pending if terminal => {
+                self.retained_terminal = RetainedTerminalObservation::Observed {
+                    observation: Box::new(observation.clone()),
+                    observed_for_current_stop: true,
+                    known_oom_killed: observation.process.oom_killed,
+                };
+            }
+            RetainedTerminalObservation::Observed {
+                observation: previous,
+                observed_for_current_stop,
+                known_oom_killed,
+            } => {
+                if !terminal
+                    || previous.process.started_at != observation.process.started_at
+                    || previous.process.finished_at != observation.process.finished_at
+                    || previous.process.exit_code != observation.process.exit_code
+                    || known_oom_killed
+                        .zip(observation.process.oom_killed)
+                        .is_some_and(|(previous, current)| previous != current)
+                {
+                    self.retained_terminal = RetainedTerminalObservation::Conflicting;
+                } else {
+                    if !*observed_for_current_stop {
+                        **previous = observation.clone();
+                        *observed_for_current_stop = true;
+                    }
+                    *known_oom_killed = known_oom_killed.or(observation.process.oom_killed);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 struct FullActor {
     registration: RegistrationV1,
@@ -591,6 +655,53 @@ impl FullState {
         let actor = self.actor(arm_id, digest)?;
         let state = actor.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
         Ok(state.status.clone())
+    }
+
+    /// Return a native observation only if the actor began that inspection
+    /// after taking ownership of this exact durable STOP.
+    pub(super) fn terminal_after_durable_stop(
+        &self,
+        arm_id: &str,
+        digest: &str,
+        cancel: &CancelReferenceV1,
+    ) -> EnforcerResult<EnforcerSlotStatusV1> {
+        if self.admitted.recovery_generation().is_none() {
+            return Err(EnforcerError::NotReady);
+        }
+        let actor = self.actor(arm_id, digest)?;
+        if actor.key.epoch != self.epoch
+            || !matches!(&actor.registration.arm.subject, ArmSubjectV1::Worker)
+        {
+            return Err(EnforcerError::Conflict);
+        }
+        let state = actor.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
+        if state.gate.is_closing()
+            || !state.gate.stop_reserved
+            || self.owners.failed()
+            || !actor.runtime_installed.load(Ordering::SeqCst)
+            || state
+                .durable_stop
+                .as_ref()
+                .is_none_or(|(generation, retained)| {
+                    *generation != state.status.generation || retained != cancel
+                })
+        {
+            return Err(EnforcerError::NotReady);
+        }
+        let observation = match &state.retained_terminal {
+            RetainedTerminalObservation::Observed {
+                observation,
+                observed_for_current_stop: true,
+                ..
+            } => observation.as_ref(),
+            RetainedTerminalObservation::Pending | RetainedTerminalObservation::Observed { .. } => {
+                return Err(EnforcerError::NotReady);
+            }
+            RetainedTerminalObservation::Conflicting => return Err(EnforcerError::Conflict),
+        };
+        let mut value = state.status.clone();
+        value.observation = Some(observation.clone());
+        Ok(value)
     }
 
     /// Positive installation evidence comes from the retained native worker,
@@ -1210,12 +1321,55 @@ impl FullState {
     }
 
     pub(super) fn cancel(&self, arm_id: &str, digest: &str, generation: u64) -> EnforcerResult<()> {
+        self.reserve_cancel(arm_id, digest, generation, None)
+    }
+
+    pub(super) fn cancel_for_durable_stop(
+        &self,
+        arm_id: &str,
+        digest: &str,
+        generation: u64,
+        cancel: &CancelReferenceV1,
+    ) -> EnforcerResult<()> {
+        self.reserve_cancel(arm_id, digest, generation, Some(cancel))
+    }
+
+    fn reserve_cancel(
+        &self,
+        arm_id: &str,
+        digest: &str,
+        generation: u64,
+        cancel: Option<&CancelReferenceV1>,
+    ) -> EnforcerResult<()> {
         let actor = self.actor(arm_id, digest)?;
         let mut state = actor.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
         if generation < state.status.generation {
             return Err(EnforcerError::Conflict);
         }
         state.gate.reserve_stop()?;
+        if cancel.is_some_and(|cancel| {
+            state
+                .durable_stop
+                .as_ref()
+                .is_some_and(|(retained_generation, retained)| {
+                    *retained_generation == generation && retained == cancel
+                })
+        }) && generation == state.status.generation
+        {
+            return Ok(());
+        }
+        if generation != state.status.generation || cancel.is_some() {
+            state.durable_stop = cancel.cloned().map(|cancel| (generation, cancel));
+            // Preserve the earlier facts for comparison, but require a new
+            // observation captured after the current STOP was installed.
+            if let RetainedTerminalObservation::Observed {
+                observed_for_current_stop,
+                ..
+            } = &mut state.retained_terminal
+            {
+                *observed_for_current_stop = false;
+            }
+        }
         state.status.generation = generation;
         state.status.phase = SlotPhaseV1::Stopping;
         actor.wake.notify_all();
@@ -1380,6 +1534,11 @@ impl FullActor {
             } else {
                 SlotPhaseV1::Ready
             };
+            let durable_stop = state
+                .durable_stop
+                .as_ref()
+                .filter(|(generation, _)| *generation == state.status.generation)
+                .cloned();
             drop(state);
             if stopping {
                 // The irreversible reservation happened under exactly the
@@ -1392,6 +1551,14 @@ impl FullActor {
                 let mut state = self.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
                 match result {
                     Some(settled) => {
+                        // A result can update diagnostics even if a new STOP
+                        // arrived during IO. Only a matching capture may
+                        // contribute to the retained terminal candidate.
+                        state.retain_terminal_candidate(
+                            durable_stop.as_ref(),
+                            &settled.value.observation,
+                            &self.registration,
+                        );
                         self.failures
                             .observed_stop(self.cause_target(), settled.value.observation.clone());
                         state.status.observation = Some(settled.value.observation);
