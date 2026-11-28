@@ -85,7 +85,7 @@ impl FreshDirectory {
             credential_id: format!("native-initial-operator:uid:{uid}:namespace:{namespace}"),
             role: LegacyControlRoleV1::Runner,
         };
-        let secret = crate::identity::generate_local_credential()?;
+        let secret = self.initial_operator_secret()?;
         let input = prepare_local_provision(LocalProvisionInput {
             namespace: &namespace,
             tenant_id,

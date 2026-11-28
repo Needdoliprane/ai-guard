@@ -91,6 +91,7 @@ The engine CLI then receives only paths inside that copy as arguments; with Dock
 
 ```text
 build --file <copy>/context/images/<name>.Dockerfile --tag <tag> [--build-arg <NAME>=<public-value>]… <copy>/context
+compose --project-name <stack-name> --env-file <copy>/compose-empty.env --file <copy>/context/deploy/<engine>/compose.yaml run --rm --no-deps -T native-init
 compose --project-name <stack-name> --env-file <copy>/compose-empty.env --file <copy>/context/deploy/<engine>/compose.yaml up --detach --force-recreate
 compose --project-name <stack-name> --env-file <copy>/compose-empty.env --file <copy>/context/deploy/<engine>/compose.yaml down
 ```
@@ -207,31 +208,25 @@ Open that new file in your editor. Keep `AGENTSANDBOX_CONFIG_DIR` identical to t
 
 `AI_GUARD_GATEWAY_PORT` and `AI_GUARD_DASHBOARD_PORT` change the host ports, still bound to `127.0.0.1`. Published container ports remain `8787` and `4000`; control port `8788` stays internal as described below. If you change host ports, update `AIGUARD_GATEWAY` and `AIGUARD_DASHBOARD` in your shell too. The Rust CLI does not read this dotenv file. Never `source` it; pass it explicitly to Compose. Shell environment values can override Compose interpolation, so check for an inherited setting when a value appears wrong.
 
-Start Docker services:
+Choose the initial operator’s name and organization. First creation requires a new Compose project and an empty local volume. The example uses Docker. For Podman, select `podman` and provide the explicit VM endpoint when required.
 
 ```sh
-docker compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/docker/compose.yaml up -d
-docker compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/docker/compose.yaml ps
-"$AIGUARD_BIN" healthcheck --url "$AIGUARD_GATEWAY/healthz" --url "$AIGUARD_DASHBOARD/healthz"
+"$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG" \
+  --initialize-new --initial-operator-name "$AIGUARD_OPERATOR_NAME" \
+  --initial-operator-organization "$AIGUARD_ORGANIZATION"
+"$AIGUARD_BIN" down --runtime docker --source . --config-dir "$AIGUARD_CONFIG"
+"$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG"
 ```
 
-Or start the Podman variant:
-
-```sh
-podman compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/podman/compose.yaml up -d
-podman compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/podman/compose.yaml ps
-"$AIGUARD_BIN" healthcheck --url "$AIGUARD_GATEWAY/healthz" --url "$AIGUARD_DASHBOARD/healthz"
-```
-
-Use the same engine account, context or endpoint, env file and Compose file throughout this direct workflow. It supports a custom Compose file and explicit env file. The CLI `up` selects the stack name and host ports from its options and defaults. [Run a second stack](#named-stack)
+The offline initializer runs as UID/GID 1000 on `audit_data:/data` and publishes the manifest under `/data/installation` last. The CLI retains the Store descriptor, namespace, physical binding and anchor receipt in the private configuration. Reopening checks that descriptor. After an interruption, use `up` with the same project, configuration and engine to recover a completed publication. Preserve a partial or different volume for diagnosis. If the initializer wrote nothing and the volume is empty, retry the explicit creation command with the same values. Qualification of this workflow on Docker and on Podman remains open.
 
 <a id="cli-up-stack"></a>
 
 ### Follow a stack started by the CLI `up`
 
-The CLI calls Compose with the name given to `--stack-name`, or `agentsandbox` by default. Each `up` and `down` prepares a private copy of the selected `deploy/<engine>/compose.yaml` and an empty `--env-file`. A normally collected Compose command releases this copy before `up` checks viewer access. The CLI takes `AGENTSANDBOX_CONFIG_DIR` from `--config-dir`. For each nondefault port, `up` sets `AI_GUARD_GATEWAY_PORT` or `AI_GUARD_DASHBOARD_PORT` in the environment passed to Compose. The CLI selects ports from its options and defaults, independently of ambient Compose variables and the checkout's `.env`. To configure these variables yourself, use the env file in the direct Compose workflow. [Prepared build and Compose sources](#prepared-source)
+The CLI calls Compose with the name given to `--stack-name`, or `agentsandbox` by default. Each `up` and `down` prepares a private copy of the selected `deploy/<engine>/compose.yaml` and an empty `--env-file`. A normally collected Compose command releases this copy before `up` checks named operator access. The CLI takes `AGENTSANDBOX_CONFIG_DIR` from `--config-dir`. For each nondefault port, `up` sets `AI_GUARD_GATEWAY_PORT` or `AI_GUARD_DASHBOARD_PORT` in the environment passed to Compose. The CLI selects ports from its options and defaults, independently of ambient Compose variables and the checkout's `.env`. To configure these variables yourself, use the env file in the direct Compose workflow. [Prepared build and Compose sources](#prepared-source)
 
-After Compose succeeds, `up` waits up to 45 seconds for authenticated `GET /api/v1/identity` requests to the gateway and dashboard. Both must accept the configured viewer key, identify it as a viewer and return the same tenant before the CLI prints the stack addresses. A `healthcheck` measures public HTTP reachability. If the viewer check fails, `up` returns an error and leaves the stack started. Inspect the named project's status and logs below. To stop it, run `down` with the same name, configuration, source and engine options.
+After startup, `up` waits up to 45 seconds for `GET /api/v1/human/identity` on the gateway and dashboard to authenticate the same local account in the recorded namespace. The public health check covers HTTP availability. If authentication fails, the services stay running and the CLI returns an error. Use `down` with the same settings to stop them.
 
 - **Project.** Set `AIGUARD_STACK_NAME` to the name used by `up` (`agentsandbox` in the examples below) and pass it as `--project-name`. When the provider requires a Compose file, use the checkout's file as shown below. The provider's project labels may still name the removed prepared copy. [Prepared build and Compose sources](#prepared-source)
 - **Engine.** With Docker the CLI targets one endpoint, `--host <endpoint>`: the value of `--runtime-endpoint` when it was given, otherwise the Docker host of the account's current context, which the CLI reads with `docker context inspect --format '{{json .Endpoints.docker.Host}}'` in a rebuilt environment that carries the account's home directory and `DOCKER_CONFIG=<home>/.docker`, and neither `DOCKER_HOST` nor `DOCKER_CONTEXT` from your shell. `doctor` does not print that endpoint. A direct `docker` command run in a shell where these variables are set can address another engine: pass the endpoint explicitly. With Podman the CLI adds no engine-global option, and `--runtime-endpoint` is refused for these commands.
@@ -277,12 +272,14 @@ AIGUARD_BIN="$PWD/target/release/agentsandbox"
 AIGUARD_QA_STACK="ai-guard-qa"
 AIGUARD_QA_CONFIG="$HOME/.ai-guard-qa"
 "$AIGUARD_BIN" up --runtime docker --source . --stack-name "$AIGUARD_QA_STACK" \
-  --config-dir "$AIGUARD_QA_CONFIG" --gateway-port 28787 --dashboard-port 24000
+  --config-dir "$AIGUARD_QA_CONFIG" --gateway-port 28787 --dashboard-port 24000 \
+  --initialize-new --initial-operator-name "$AIGUARD_OPERATOR_NAME" \
+  --initial-operator-organization "$AIGUARD_ORGANIZATION"
 ```
 
 The supplied Docker and Podman Compose files publish the ports through `ingress` on `127.0.0.1`. If you pass an adapted distribution with `--source`, its Compose file must keep that binding and use `AI_GUARD_GATEWAY_PORT` and `AI_GUARD_DASHBOARD_PORT` for the host ports, with defaults of `8787` and `4000`. The container listeners stay on `8787` and `4000`. If another process occupies either host port, Compose can fail to bind it after starting some services. Inspect the named project, then choose free ports and retry with the same name and configuration or stop that project with `down`. [Inspect the named project](#cli-up-stack)
 
-Use `--gateway http://127.0.0.1:28787` and `--config-dir "$AIGUARD_QA_CONFIG"` for commands targeting this stack. Open `http://127.0.0.1:24000` and use this stack's viewer key. Confirm active sessions have stopped before shutting down the named control stack. Repeat any explicit `--runtime-program` and `--runtime-endpoint` selections used at startup. In the supplied Compose files, each project has its own `audit_data` volume. Reusing a name on the same engine reopens that project's audit volume. `down` keeps audit and session volumes. [Stop sessions and preserve data](#stop-preserve-data-and-restart)
+Use `--gateway http://127.0.0.1:28787` and `--config-dir "$AIGUARD_QA_CONFIG"` for commands targeting this stack. Open `http://127.0.0.1:24000` and sign in with the local human credential from `$AIGUARD_QA_CONFIG/native-local/credential`. Confirm active sessions have stopped before shutting down the named control stack. Repeat any explicit `--runtime-program` and `--runtime-endpoint` selections used at startup. In the supplied Compose files, each project has its own `audit_data` volume. Reusing a name on the same engine reopens that project's audit volume. `down` keeps audit and session volumes. [Stop sessions and preserve data](#stop-preserve-data-and-restart)
 
 ```sh
 "$AIGUARD_BIN" down --runtime docker --source . --stack-name "$AIGUARD_QA_STACK" \
@@ -325,9 +322,7 @@ Runner control identity, admission, decisions, typed control reads/writes and tr
 
 Open `AIGUARD_DASHBOARD` in your browser. The gateway URL is for CLI/API access; `/healthz` reports service availability, not permission to run a worker or proof that an AI provider is authenticated.
 
-The `init` and base Compose commands above prepare technical runner/viewer access, not a named account. For a personal view without an IdP, follow [named local access](../identity/README.md): migrate the existing tenant store explicitly, provision an account and grant its real resources before signing in. Select an offered administrative context only when authorized. Personal resources require an explicit owner or share grant; tenant membership and a matching session name give no access or authorship. [Keycloak/OIDC](../sso/README.md) is a separate identity choice and does not select your AI provider.
-
-Keep technical credentials separate from that identity: `viewer` grants its configured read scope and `runner` belongs to trusted control. For a viewer-key connection, obtain the viewer value from the private source file in a private editor and enter it only in the trusted connection form. Never paste the runner credential into a browser, worker or chat. Older events identified only by a shared key remain shared-key history; a later login does not establish their human author.
+Native creation enrolls the named account with metadata-read access for the local tenant. In the dashboard’s human sign-in form, use the credential from `$AIGUARD_CONFIG/native-local/credential`, opened in a private editor. Keep technical runner and viewer keys in the trusted control plane. The [identity guide](../identity/README.md) covers resource permissions and the OIDC choice.
 
 The dashboard presents session provenance, decisions, runtime observations and changes. A stale connection, partial coverage, denied request and empty result are different states. Use the displayed last observation and scope when deciding whether to refresh, reconnect or request access.
 
@@ -416,7 +411,7 @@ The copy excludes known sensitive names and dependency/cache directories, but it
 | `build`, `up` or `down` refuses to start with `SIGCHLD is ignored in this process` | The program that started the CLI ignores `SIGCHLD`; nothing was prepared and no engine command was started. Start the command with the default disposition: see [interrupt or time out a build or Compose command](#interrupt-build-or-compose). |
 | `build`, `up` or `down` interrupted or past its bound | The message states what was observed about the local engine CLI process; see [interrupt or time out a build or Compose command](#interrupt-build-or-compose). Check the engine's own state, then rerun the same command. An interrupted `up` may leave a partial stack: rerun `up` or run `down`. |
 | `termination is unknown`, a `was not removed` or `could not be removed` warning, or an `ai-guard-distribution-*` directory left in the temporary directory | Follow [recover a retained prepared source](#prepared-source-retained) before removing anything. ai-guard does not remove that directory. |
-| Stack unavailable, or `viewer access was not confirmed within 45 seconds` | Inspect `ps` and bounded logs for the selected Compose project. Check both host ports and the viewer identity returned by each service. To stop the stack after a failed start, run `down` with the same name, configuration, source and engine options. [Inspect a CLI stack](#cli-up-stack) |
+| Stack unavailable, or `named operator access was not confirmed within 45 seconds` | Inspect `ps` and bounded logs for the selected Compose project. Check both host ports and the named identity returned by each service. To stop the stack after a failed start, run `down` with the same name, configuration, source and engine options. [Inspect a CLI stack](#cli-up-stack) |
 | HTTP 429 through ingress | Distinguish the [upload/exchange budgets](#http-ingress-limits) from upstream quotas using the returned message. Reduce parallel requests and retry a read after capacity is available. Check the recorded session before repeating a launch. |
 | HTTP 408 or 413 while sending a body | Check the 5-second total/2-second idle deadlines and 256-KiB body limit. Reduce the payload or fix a stalled sender; changing the dotenv file does not extend these bounds. |
 | HTTP 503 with audit descriptor exhaustion (`EMFILE`/`ENFILE`) | Preserve the session and operation identity. Once descriptors are available, retry an authorized read that reaches Store validation; see [audit descriptor recovery](#audit-descriptor-recovery) before replaying a mutation. |

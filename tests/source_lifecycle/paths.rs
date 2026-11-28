@@ -73,21 +73,61 @@ fn prepared_path(scenario: &Operator, path: &str) -> bool {
 /// and the dashboard.
 const READINESS_PORTS: [u16; 2] = [8787, 4000];
 
-/// The viewer identity request `up` waits for on both origins.
-const READINESS_REQUEST: &str = "GET /api/v1/identity HTTP/1.1";
+/// The human identity request `up` waits for on both origins.
+const READINESS_REQUEST: &str = "GET /api/v1/human/identity HTTP/1.1";
+
+const NAMESPACE: &str = "d6ec83ba-9bfc-4e54-8aa8-18353c7b8401";
+
+// The engine fixture does not run a gateway. Give these Compose lifecycle
+// cases a previously recorded host binding and an independent named bearer.
+fn published_local_config(scenario: &Operator, project: &str) {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::OpenOptionsExt;
+    scenario.initialize_config();
+    let native = scenario.config.join("native-local");
+    fs::create_dir(&native).unwrap();
+    fs::set_permissions(&native, fs::Permissions::from_mode(0o700)).unwrap();
+    let key_hash = |role| {
+        let key = fs::read_to_string(scenario.config.join("secrets").join(role)).unwrap();
+        hex::encode(Sha256::digest(key.trim().as_bytes()))
+    };
+    let install = "c96866a0-2f92-4834-b699-d0cb71da325f";
+    let request = serde_json::json!({"version":1,"project":project,"installation_id":install,
+        "operator_name":"Fixture Operator","organization":"fixture","runner_digest":key_hash("runner"),
+        "viewer_digest":key_hash("viewer")});
+    let source = serde_json::json!({"source_id":"c8c03e92-0763-49be-b430-3326bb74c739",
+        "kind":"tenant_store","installation_id":install,"durable_namespace_id":NAMESPACE,
+        "tenant_id":"local","required_format":15,"storage_binding":{"parent_path":"/data/installation",
+        "file_name":"events.sqlite","parent_device":1,"parent_inode":2,"source_device":1,"source_inode":3},
+        "authority_marker_receipt":{"seq":12,"hash":"a".repeat(64)}});
+    let credential = agentsandbox::identity::generate_local_credential().unwrap();
+    for (name, bytes) in [
+        ("request.json", request.to_string()),
+        ("source.json", source.to_string()),
+        ("credential", credential),
+    ] {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(native.join(name))
+            .unwrap();
+        file.write_all(bytes.as_bytes()).unwrap();
+    }
+}
 
 /// One readiness request: where it arrived, its request line, and what the
 /// test's private temporary directory held at that moment.
 struct Asked {
     port: u16,
     request: String,
-    /// Whether the request carried the viewer key of the control configuration.
+    /// Whether the request carried the local human credential of the control configuration.
     authorized: bool,
     temporary: Vec<String>,
 }
 
-/// Answers the viewer identity request on the readiness ports for the time of one test: `200`
-/// with a viewer identity when the request carries the key stored in the control configuration
+/// Answers the human identity request on the readiness ports for the time of one test: `200`
+/// with a human identity when the request carries the key stored in the control configuration
 /// (read when the request arrives, because `up` may create it), `401` otherwise. It stands for
 /// the gateway and the dashboard a real Compose provider would have started; it is neither.
 struct Readiness {
@@ -98,7 +138,7 @@ struct Readiness {
 }
 
 impl Readiness {
-    fn listen(ports: [u16; 2], temporary: &Path, viewer_file: &Path) -> Self {
+    fn listen(ports: [u16; 2], temporary: &Path, credential_file: &Path) -> Self {
         let listeners = ports.map(|port| {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap_or_else(|error| {
                 panic!("SETUP: cannot bind readiness port {port}: {error}")
@@ -115,16 +155,18 @@ impl Readiness {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let mut servers = Vec::new();
         for (listener, port) in listeners.into_iter().zip(ports) {
-            let (stop, asked, temporary, viewer_file) = (
+            let (stop, asked, temporary, credential_file) = (
                 Arc::clone(&stop),
                 Arc::clone(&asked),
                 temporary.to_owned(),
-                viewer_file.to_owned(),
+                credential_file.to_owned(),
             );
             servers.push(std::thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((stream, _)) => answer(stream, port, &temporary, &viewer_file, &asked),
+                        Ok((stream, _)) => {
+                            answer(stream, port, &temporary, &credential_file, &asked)
+                        }
                         Err(_) => std::thread::sleep(TICK),
                     }
                 }
@@ -162,7 +204,7 @@ fn answer(
     mut stream: TcpStream,
     port: u16,
     temporary: &Path,
-    viewer_file: &Path,
+    credential_file: &Path,
     asked: &Mutex<Vec<Asked>>,
 ) {
     // An accepted socket may inherit the listener's non-blocking mode.
@@ -185,12 +227,12 @@ fn answer(
     names.sort();
     let text = String::from_utf8_lossy(&request).into_owned();
     let request = text.lines().next().unwrap_or_default();
-    let viewer = fs::read_to_string(viewer_file).unwrap_or_default();
-    let authorized = !viewer.trim().is_empty()
+    let credential = fs::read_to_string(credential_file).unwrap_or_default();
+    let authorized = !credential.trim().is_empty()
         && text.lines().any(|line| {
             let prefix = "authorization: bearer ";
             line.to_ascii_lowercase().starts_with(prefix)
-                && line[prefix.len()..].trim() == viewer.trim()
+                && line[prefix.len()..].trim() == credential.trim()
         });
     asked
         .lock()
@@ -201,7 +243,12 @@ fn answer(
             authorized,
             temporary: names,
         });
-    let body = "{\"tenant_id\":\"local\",\"role\":\"viewer\"}";
+    let body = serde_json::json!({"version":1,
+        "principal":{"kind":"human_local","installation_id":NAMESPACE,"account_id":"71f47399-686b-4706-9a4f-57fc413e880d"},
+        "display_name":"Fixture Operator", "authentication":{"method":"local_credential","credential_id":"193525de-9877-4339-a6fb-57475053b493","expires_at":null},
+        "contexts_complete":true,"contexts":[{"id":"fixture","tenant_id":"local","organization_scope":"fixture","mode":"personal",
+            "capabilities":["read_metadata"],"membership_revision":"1","authorization_version":"1","expires_at":"2099-01-01T00:00:00Z"}],
+        "read_profiles":{"broker_registry":"human_broker_registry_owned_v1","worker_registry":"human_worker_registry_owned_v1","federation_registry":"unavailable"}}).to_string();
     let reply = if request != READINESS_REQUEST {
         "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
     } else if authorized {
@@ -220,10 +267,11 @@ fn r9_up_hands_the_prepared_compose_file_to_the_engine_and_ends_when_the_stack_a
     let scenario = Operator::prepare();
     let original = tree_manifest(&scenario.source);
     let compose_bytes = scenario.source_file(COMPOSE_FILE);
+    published_local_config(&scenario, "agentsandbox");
     let readiness = Readiness::listen(
         READINESS_PORTS,
         &scenario.tmp,
-        &scenario.config.join("secrets/viewer"),
+        &scenario.config.join("native-local/credential"),
     );
 
     let config = scenario.config.to_string_lossy().into_owned();
@@ -322,14 +370,14 @@ fn r9_up_hands_the_prepared_compose_file_to_the_engine_and_ends_when_the_stack_a
         "FAIL: unexpected Compose environment"
     );
 
-    // Readiness was really asked of both endpoints with the viewer key, and only once the
+    // Readiness was really asked of both endpoints with the local human credential, and only once the
     // Compose command was collected: its prepared copy was already gone.
     for port in READINESS_PORTS {
         assert!(
             asked.iter().any(|asked| asked.port == port
                 && asked.request == READINESS_REQUEST
                 && asked.authorized),
-            "FAIL: up succeeded without asking 127.0.0.1:{port} for viewer access"
+            "FAIL: up succeeded without asking 127.0.0.1:{port} for operator access"
         );
     }
     for asked in &asked {
@@ -1331,12 +1379,12 @@ fn r18_a_build_log_beyond_its_bound_is_printed_up_to_256_kib_and_the_cut_is_anno
 #[test]
 fn r19_named_stack_uses_the_selected_ports_and_stops_the_same_project() {
     let scenario = Operator::prepare();
-    scenario.initialize_config();
+    published_local_config(&scenario, "qa-second");
     let mut original_config = tree_manifest(&scenario.config);
     let readiness = Readiness::listen(
         [0, 0],
         &scenario.tmp,
-        &scenario.config.join("secrets/viewer"),
+        &scenario.config.join("native-local/credential"),
     );
     let [gateway_port, dashboard_port] = readiness.ports;
     let config = scenario.config.to_string_lossy().into_owned();
@@ -1366,17 +1414,14 @@ fn r19_named_stack_uses_the_selected_ports_and_stops_the_same_project() {
     let asked = readiness.finish();
     succeed("up", &started);
     let started_config = tree_manifest(&scenario.config);
-    // Up refreshes the mounted copies, while the private sources keep their metadata.
-    for projection in [
-        "mounted-secrets",
-        "mounted-secrets/runner",
-        "mounted-secrets/viewer",
-    ] {
-        original_config.get_mut(projection).unwrap().modified = started_config[projection].modified;
-    }
+    // Every private source and the host binding are retained. Only the
+    // separate projected files are published again for the new containers.
+    original_config.retain(|name, _| !name.starts_with("mounted-secrets"));
+    let mut private_after = started_config.clone();
+    private_after.retain(|name, _| !name.starts_with("mounted-secrets"));
     assert!(
-        started_config == original_config,
-        "FAIL: up changed the control configuration beyond refreshing the mounted projections"
+        private_after == original_config,
+        "up changed a private credential or its source binding"
     );
     for line in [
         "Stack: qa-second".to_owned(),
@@ -1407,7 +1452,7 @@ fn r19_named_stack_uses_the_selected_ports_and_stops_the_same_project() {
             asked.iter().any(|asked| asked.port == port
                 && asked.request == READINESS_REQUEST
                 && asked.authorized),
-            "FAIL: up did not ask 127.0.0.1:{port} for viewer access"
+            "FAIL: up did not ask 127.0.0.1:{port} for operator access"
         );
     }
 

@@ -46,6 +46,9 @@ pub(crate) struct HumanSourcesArgs {
 }
 #[derive(Subcommand)]
 pub(crate) enum HumanSourcesCommand {
+    /// Execute the shipped offline local Compose initializer using its fixed private mounts.
+    #[cfg(unix)]
+    InitializeLocalVolume,
     /// Initialize a new private owned SQLite control for one tenant.
     #[cfg(unix)]
     #[command(name = "initialize-native")]
@@ -121,6 +124,10 @@ pub(crate) async fn run(args: HumanSourcesArgs) -> Result<()> {
     let (step, recovery_action) = match &args.command {
         #[cfg(unix)]
         HumanSourcesCommand::InitializeNative(_) => ("initialize-native", "preserve_destination"),
+        #[cfg(unix)]
+        HumanSourcesCommand::InitializeLocalVolume => {
+            ("initialize-local-volume", "preserve_volume")
+        }
         HumanSourcesCommand::Prepare(_) => (
             "prepare",
             "preserve_and_reconcile; never_reuse_conflicting_output",
@@ -148,6 +155,15 @@ pub(crate) async fn run(args: HumanSourcesArgs) -> Result<()> {
     let result = match args.command {
         #[cfg(unix)]
         HumanSourcesCommand::InitializeNative(args) => return fresh::run(args),
+        #[cfg(unix)]
+        HumanSourcesCommand::InitializeLocalVolume => {
+            let source = agentsandbox::operations::native_compose::prepare_local_volume(
+                crate::gateway_config::human_sources::native_public_digest,
+            )
+            .context("local native volume refused; preserve the configuration and volume")?;
+            println!("{}", serde_json::to_string(&source)?);
+            return Ok(());
+        }
         HumanSourcesCommand::Prepare(args) => {
             preparation::prepare(args).map(|count| ("prepared_files_valid", count))
         }

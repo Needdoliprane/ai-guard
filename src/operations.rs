@@ -7,8 +7,8 @@ use crate::{
     runtime::{
         RuntimeKind,
         retained_cli::{
-            COMPOSE_DASHBOARD_PORT_ENV, COMPOSE_GATEWAY_PORT_ENV, COMPOSE_UP_ACTION,
-            DEFAULT_DASHBOARD_PORT, DEFAULT_GATEWAY_PORT,
+            COMPOSE_DASHBOARD_PORT_ENV, COMPOSE_GATEWAY_PORT_ENV, COMPOSE_NATIVE_INIT_ACTION,
+            COMPOSE_UP_ACTION, DEFAULT_DASHBOARD_PORT, DEFAULT_GATEWAY_PORT,
         },
     },
 };
@@ -24,6 +24,8 @@ use std::{
 mod broker_run;
 #[cfg(unix)]
 mod fresh_owned_sqlite;
+#[cfg(unix)]
+pub mod native_compose;
 mod source_snapshot;
 pub use broker_run::RunCommand;
 #[cfg(unix)]
@@ -100,6 +102,14 @@ pub enum OperatorCommand {
     },
     /// Start the gateway and the separately containerized dashboard.
     Up {
+        /// Explicitly create a new local Store on an empty project volume.
+        #[arg(long, requires_all = ["initial_operator_name", "initial_operator_organization"])]
+        initialize_new: bool,
+        /// Nominative local operator for first creation, with metadata-read access.
+        #[arg(long, requires = "initialize_new")]
+        initial_operator_name: Option<String>,
+        #[arg(long, requires = "initialize_new")]
+        initial_operator_organization: Option<String>,
         #[arg(long, value_enum, default_value = "docker")]
         runtime: RuntimeKind,
         #[arg(long)]
@@ -536,58 +546,70 @@ fn require_successful_resume(result: &serde_json::Value) -> Result<()> {
     require_successful_run(&summary)
 }
 
-/// Waits until the gateway and the dashboard both accept the viewer key and name the same tenant.
-/// A health answer only says that a process listens; the key is what the operator will use next.
-async fn wait_for_viewer_access(
+/// Both participants must authenticate the same named operator on the pinned Store.
+async fn wait_for_operator_access(
     gateway: &str,
     dashboard: &str,
-    viewer: &str,
+    token: &str,
+    namespace: uuid::Uuid,
     wait: Duration,
 ) -> Result<()> {
-    let gateway = runner::AuditClient::new(gateway, viewer)?;
-    let dashboard = runner::AuditClient::new(dashboard, viewer)?;
+    let gateway = runner::AuditClient::new(gateway, token)?;
+    let dashboard = runner::AuditClient::new(dashboard, token)?;
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let attempt_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+        let attempt = deadline.min(tokio::time::Instant::now() + Duration::from_secs(4));
         let (gateway, dashboard) = tokio::join!(
-            viewer_tenant(&gateway, attempt_deadline),
-            viewer_tenant(&dashboard, attempt_deadline)
+            operator_identity(&gateway, namespace, attempt),
+            operator_identity(&dashboard, namespace, attempt)
         );
-        let error = match (gateway, dashboard) {
-            (Ok(gateway), Ok(dashboard)) if gateway == dashboard => return Ok(()),
+        let failure = match (gateway, dashboard) {
+            (Ok(a), Ok(b)) if a == b => return Ok(()),
             (Ok(_), Ok(_)) => {
-                anyhow::anyhow!("gateway and dashboard returned different viewer tenants")
+                anyhow::anyhow!("gateway and dashboard returned different human identities")
             }
-            (Err(error), Ok(_)) => anyhow::anyhow!("gateway viewer access failed ({error})"),
-            (Ok(_), Err(error)) => anyhow::anyhow!("dashboard viewer access failed ({error})"),
-            (Err(gateway), Err(dashboard)) => anyhow::anyhow!(
-                "gateway viewer access failed ({gateway}); dashboard viewer access failed ({dashboard})"
-            ),
+            (Err(error), _) => error.context("gateway operator access failed"),
+            (_, Err(error)) => error.context("dashboard operator access failed"),
         };
-        let retry = tokio::time::Instant::now() + Duration::from_millis(500);
-        tokio::time::sleep_until(deadline.min(retry)).await;
         if tokio::time::Instant::now() >= deadline {
-            return Err(error);
+            return Err(failure);
         }
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(500)),
+        )
+        .await;
     }
 }
 
-async fn viewer_tenant(
+async fn operator_identity(
     client: &runner::AuditClient,
+    namespace: uuid::Uuid,
     deadline: tokio::time::Instant,
-) -> Result<String> {
-    let identity = tokio::time::timeout_at(deadline, client.get_json("api/v1/identity"))
+) -> Result<(crate::identity::PrincipalRefV1, uuid::Uuid)> {
+    use crate::identity::{ContextModeV1, HumanIdentityV1, PrincipalRefV1};
+    let value = tokio::time::timeout_at(deadline, client.get_json("api/v1/human/identity"))
         .await
-        .context("identity request timed out")??;
+        .context("human identity request timed out")??;
+    let identity: HumanIdentityV1 =
+        serde_json::from_value(value).context("invalid human identity response")?;
+    identity.principal.validate()?;
     anyhow::ensure!(
-        identity["role"] == "viewer",
-        "identity did not have the viewer role"
+        identity.version == 1
+            && identity.contexts_complete
+            && identity.authentication.method == "local_credential"
+            && identity.read_profiles.is_some()
+            && matches!(&identity.principal, PrincipalRefV1::HumanLocal { installation_id, .. }
+                    if *installation_id == namespace.to_string())
+            && identity
+                .contexts
+                .iter()
+                .any(|context| context.tenant_id == crate::tenancy::LOCAL_TENANT
+                    && context.mode == ContextModeV1::Personal),
+        "identity does not match the local owned tenant"
     );
-    let tenant = identity["tenant_id"]
-        .as_str()
-        .context("viewer identity is missing a tenant")?;
-    crate::tenancy::validate_tenant_id(tenant)?;
-    Ok(tenant.to_owned())
+    let credential = uuid::Uuid::parse_str(&identity.authentication.credential_id)?;
+    anyhow::ensure!(!credential.is_nil(), "invalid local credential identity");
+    Ok((identity.principal, credential))
 }
 
 pub async fn execute(command: OperatorCommand) -> Result<()> {
@@ -775,6 +797,9 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             }
         }
         OperatorCommand::Up {
+            initialize_new,
+            initial_operator_name,
+            initial_operator_organization,
             runtime,
             runtime_program,
             runtime_endpoint,
@@ -794,7 +819,29 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 gateway_port != dashboard_port,
                 "gateway and dashboard ports must be distinct"
             );
+            if !initialize_new {
+                let existing = crate::control_fs::Directory::open_existing(&crate::control_fs::absolute_path(&config_dir)?)
+                    .context("native configuration unavailable; choose an existing installation or explicitly initialize a new one")?;
+                let secrets = existing.open_existing_child("secrets")?;
+                for role in ["runner", "viewer"] {
+                    secrets.read_private_file(role, 514)?;
+                }
+            }
             let config = initialize_config_directory(&config_dir)?;
+            let create = if initialize_new {
+                Some((
+                    initial_operator_name
+                        .as_deref()
+                        .context("missing initial operator name")?,
+                    initial_operator_organization
+                        .as_deref()
+                        .context("missing initial operator organization")?,
+                ))
+            } else {
+                None
+            };
+            let mut local = native_compose::LocalInstallation::open(&config, &stack_name, create)?;
+
             let source = source.canonicalize()?;
             let runtime = selected_runtime(
                 runtime,
@@ -809,33 +856,40 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                     "WARNING: explicitly using a runtime that does not report rootless mode."
                 );
             }
-            // Atomic projection refresh changes file inodes. Recreate services
-            // so both the bind mounts and startup-loaded keys are refreshed.
-            compose(
-                &runtime,
-                &source,
-                &config,
-                &stack_name,
-                (gateway_port, dashboard_port),
-                &COMPOSE_UP_ACTION,
-            )
-            .await?;
+            {
+                let prepared = source_snapshot::prepare_compose(&source, runtime.kind).await?;
+                if local.needs_source() {
+                    let result = compose(&runtime, &prepared, &config, &stack_name,
+                        (DEFAULT_GATEWAY_PORT, DEFAULT_DASHBOARD_PORT), &COMPOSE_NATIVE_INIT_ACTION)
+                        .await.context("local initialization or recovery failed; preserve the volume and configuration")?;
+                    anyhow::ensure!(
+                        !result.truncated,
+                        "local installation receipt exceeded its bound"
+                    );
+                    local.record_source(&result.bytes)?;
+                }
+                // Both commands see the same frozen distribution. Recreating
+                // services refreshes the named file projections atomically replaced on the host.
+                let output = compose(
+                    &runtime,
+                    &prepared,
+                    &config,
+                    &stack_name,
+                    (gateway_port, dashboard_port),
+                    &COMPOSE_UP_ACTION,
+                )
+                .await?;
+                println!("{}", String::from_utf8_lossy(&output.bytes));
+            }
             let gateway = format!("http://127.0.0.1:{gateway_port}");
             let dashboard = format!("http://127.0.0.1:{dashboard_port}");
-            let viewer_path = config.path().join("secrets/viewer");
-            config.revalidate()?;
-            let viewer = runner::read_token(&viewer_path)?;
-            wait_for_viewer_access(&gateway, &dashboard, &viewer, Duration::from_secs(45))
-                .await
-                .with_context(|| {
-                    format!(
-                        "control-plane stack {stack_name} was started, but viewer access was not confirmed within 45 seconds; inspect the {} compose logs of this stack",
-                        runtime.kind
-                    )
-                })?;
+            let namespace = local.source()?.durable_namespace_id;
+            wait_for_operator_access(&gateway, &dashboard, local.credential()?, namespace, Duration::from_secs(45))
+                .await.with_context(|| format!(
+                    "stack {stack_name} was started, but named operator access was not confirmed within 45 seconds; inspect the {} compose logs", runtime.kind))?;
             println!(
-                "Stack: {stack_name}\nGateway: {gateway}\nDashboard: {dashboard}\nUse the viewer key from {} to sign into the dashboard.",
-                viewer_path.display()
+                "Stack: {stack_name}\nGateway: {gateway}\nDashboard: {dashboard}\nLocal human credential file: {}",
+                local.credential_path().display()
             );
         }
         OperatorCommand::Down {
@@ -858,15 +912,17 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 Some(&source),
             )
             .await?;
-            compose(
+            let prepared = source_snapshot::prepare_compose(&source, runtime.kind).await?;
+            let output = compose(
                 &runtime,
-                &source,
+                &prepared,
                 &config,
                 &stack_name,
                 (DEFAULT_GATEWAY_PORT, DEFAULT_DASHBOARD_PORT),
                 &["down"],
             )
             .await?;
+            println!("{}", String::from_utf8_lossy(&output.bytes));
             println!(
                 "Control-plane stack {stack_name} stopped. Audit and session volumes retained."
             );
@@ -1278,7 +1334,7 @@ mod secret_projections {
         check_directory(&file)?;
         Ok(file)
     }
-    fn open_existing(directory: &fs::File, name: &str) -> Result<Option<fs::File>> {
+    fn open_existing(directory: &fs::File, name: &str, limit: u64) -> Result<Option<fs::File>> {
         let name = CString::new(name)?;
         let fd = unsafe {
             libc::openat(
@@ -1299,7 +1355,7 @@ mod secret_projections {
         if !metadata.is_file()
             || metadata.nlink() != 1
             || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.len() > 514
+            || metadata.len() > limit
         {
             bail!(
                 "secret entry must be a small regular file owned by the current user, without hard links"
@@ -1308,7 +1364,7 @@ mod secret_projections {
         Ok(Some(file))
     }
     pub(super) fn source(directory: &fs::File, role: &str, create: bool) -> Result<Option<String>> {
-        let existing = open_existing(directory, role)?;
+        let existing = open_existing(directory, role, 514)?;
         let mut file = if let Some(file) = existing {
             file
         } else {
@@ -1360,7 +1416,14 @@ mod secret_projections {
         Ok(Some(token.to_owned()))
     }
     pub(super) fn validate_existing(directory: &fs::File, role: &str) -> Result<()> {
-        if let Some(file) = open_existing(directory, role)? {
+        validate_existing_bounded(directory, role, 514)
+    }
+    pub(super) fn validate_existing_bounded(
+        directory: &fs::File,
+        role: &str,
+        limit: u64,
+    ) -> Result<()> {
+        if let Some(file) = open_existing(directory, role, limit)? {
             let mode = file.metadata()?.permissions().mode() & 0o7777;
             if ![0o444, 0o600].contains(&mode) {
                 bail!("mounted secret projection has unexpected permissions");
@@ -1492,24 +1555,15 @@ pub fn validate_provider_version(version: &str) -> Result<()> {
 }
 async fn compose(
     runtime: &OperatorRuntime,
-    source: &Path,
+    prepared: &source_snapshot::PreparedSource,
     config: &crate::control_fs::Directory,
     stack_name: &str,
     (gateway_port, dashboard_port): (u16, u16),
     action: &[&str],
-) -> Result<()> {
-    let source = source.canonicalize()?;
+) -> Result<crate::runtime::Capture> {
     config.revalidate()?;
-    let file = source
-        .join("deploy")
-        .join(runtime.kind.program())
-        .join("compose.yaml");
-    if !file.is_file() {
-        bail!("compose file is missing: {}", file.display());
-    }
     let mut args = vec!["compose".into(), "--project-name".into(), stack_name.into()];
     args.extend(action.iter().map(|s| s.to_string()));
-    let prepared = source_snapshot::prepare_compose(&source, runtime.kind).await?;
     let command = prepared.compose_command(&args)?;
     let config_path = config
         .path()
@@ -1526,16 +1580,14 @@ async fn compose(
     if dashboard_port != DEFAULT_DASHBOARD_PORT {
         environment.push((COMPOSE_DASHBOARD_PORT_ENV, dashboard_port_text.as_str()));
     }
-    let output = runtime
+    runtime
         .consume_prepared(
             command,
             Duration::from_secs(180),
             &environment,
             Some(config),
         )
-        .await?;
-    println!("{}", String::from_utf8_lossy(&output.bytes));
-    Ok(())
+        .await
 }
 
 #[cfg(test)]
@@ -1587,7 +1639,7 @@ mod tests {
     mod readiness {
         use super::*;
         use crate::{
-            api::{GatewayState, TenantGateway, dashboard_router, gateway_router},
+            api::{GatewayState, dashboard_router, gateway_router},
             audit::Store,
             policy::Policy,
             redaction::Redactor,
@@ -1605,89 +1657,40 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn control_readiness_requires_viewer_access_even_when_health_checks_pass() {
+        async fn technical_viewer_and_healthy_legacy_services_cannot_confirm_native_startup() {
             let temp = tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir()
                 .unwrap();
             let viewer = "test-viewer-credential-only-for-readiness";
             let runner = "test-runner-credential-only-for-readiness";
-            let wrong_viewer = "test-different-viewer-credential";
-            let redactor = Redactor::new(vec![runner.into(), viewer.into(), wrong_viewer.into()]);
+            let redactor = Redactor::new(vec![runner.into(), viewer.into()]);
             let store = Arc::new(
                 Store::open(&temp.path().join("audit.sqlite"), redactor.clone(), 100).unwrap(),
             );
-            let gateway_for = |token: &str| {
+            let mut servers = tokio::task::JoinSet::new();
+            let gateway = local_server(
+                &mut servers,
                 gateway_router(GatewayState::new(
-                    store.clone(),
+                    store,
                     runner.into(),
-                    token.into(),
+                    viewer.into(),
                     Policy::default(),
                     None,
-                    redactor.clone(),
-                ))
-            };
-            let mut servers = tokio::task::JoinSet::new();
-            let gateway = local_server(&mut servers, gateway_for(viewer)).await;
-            let unavailable_gateway = local_server(&mut servers, gateway_for(wrong_viewer)).await;
-            let front = temp.path().join("front");
+                    redactor,
+                )),
+            )
+            .await;
             let dashboard = local_server(
                 &mut servers,
-                dashboard_router(&gateway, viewer.into(), front.clone()).unwrap(),
+                dashboard_router(&gateway, viewer.into(), temp.path().join("front")).unwrap(),
             )
             .await;
-            let unavailable_dashboard = local_server(
-                &mut servers,
-                dashboard_router(&gateway, wrong_viewer.into(), front.clone()).unwrap(),
-            )
-            .await;
-            let other_tenant = TenantGateway {
-                tenant_id: "other-tenant".into(),
-                store: Arc::new(
-                    Store::open_for_tenant(
-                        &temp.path().join("other-audit.sqlite"),
-                        "other-tenant",
-                        redactor.clone(),
-                        100,
-                    )
-                    .unwrap(),
-                ),
-                runner_token: runner.into(),
-                viewer_token: viewer.into(),
-            };
-            let other_gateway = local_server(
-                &mut servers,
-                gateway_router(
-                    GatewayState::for_tenants(
-                        vec![other_tenant],
-                        Policy::default(),
-                        None,
-                        redactor.clone(),
-                    )
-                    .unwrap(),
-                ),
-            )
-            .await;
-            let other_dashboard = local_server(
-                &mut servers,
-                dashboard_router(&other_gateway, viewer.into(), front).unwrap(),
-            )
-            .await;
-
-            let http = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(2))
-                .build()
-                .unwrap();
-            for origin in [
-                &gateway,
-                &dashboard,
-                &unavailable_gateway,
-                &unavailable_dashboard,
-                &other_dashboard,
-            ] {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            for origin in [&gateway, &dashboard] {
                 assert!(
-                    http.get(format!("{origin}/healthz"))
+                    client
+                        .get(format!("{origin}/healthz"))
                         .send()
                         .await
                         .unwrap()
@@ -1695,38 +1698,16 @@ mod tests {
                         .is_success()
                 );
             }
-            wait_for_viewer_access(&gateway, &dashboard, viewer, Duration::from_secs(2))
-                .await
-                .unwrap();
-
-            for (gateway, dashboard, blocked) in [
-                (&gateway, &unavailable_dashboard, "dashboard"),
-                (&unavailable_gateway, &dashboard, "gateway"),
-            ] {
-                let error =
-                    wait_for_viewer_access(gateway, dashboard, viewer, Duration::from_millis(500))
-                        .await
-                        .expect_err("public liveness must not imply viewer readiness");
-                let message = error.to_string();
-                assert!(
-                    message.starts_with(&format!("{blocked} viewer access failed")),
-                    "{message}"
-                );
-                assert!(message.contains("401"), "{message}");
-                assert!(!message.contains(viewer));
-            }
-            let error = wait_for_viewer_access(
+            let failure = wait_for_operator_access(
                 &gateway,
-                &other_dashboard,
+                &dashboard,
                 viewer,
+                uuid::Uuid::new_v4(),
                 Duration::from_millis(500),
             )
             .await
-            .expect_err("an accepted viewer must resolve to the same tenant at both origins");
-            assert_eq!(
-                error.to_string(),
-                "gateway and dashboard returned different viewer tenants"
-            );
+            .unwrap_err();
+            assert!(!format!("{failure:#}").contains(viewer));
             servers.shutdown().await;
         }
     }

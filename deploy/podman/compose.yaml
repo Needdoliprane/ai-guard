@@ -1,8 +1,9 @@
 name: agentsandbox
 services:
-  gateway:
+  native-init:
+    profiles: [native-create]
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
-    command: ["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788", "--container-listen", "--data", "/data/audit.sqlite", "--runner-token-file", "/run/secrets/runner", "--viewer-token-file", "/run/secrets/viewer", "--policy", "/app/policies/default.json"]
+    command: ["human-sources", "initialize-local-volume"]
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -12,7 +13,22 @@ services:
     cpus: "1.0"
     tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
     volumes: ["audit_data:/data"]
-    secrets: [runner, viewer]
+    secrets: [runner, viewer, native-request, native-operator]
+    network_mode: none
+    restart: "no"
+  gateway:
+    image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
+    command: ["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788", "--container-listen", "--human-source-mode", "owned_sources", "--tenants-file", "/data/installation/tenants.json", "--human-sources-manifest", "/data/installation/closure/manifest.json", "--human-credentials-envelope", "/data/installation/technical-credentials.json", "--human-control-config-revision", "1", "--require-native-compose-binding", "--policy", "/app/policies/default.json"]
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 384m
+    cpus: "1.0"
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
+    volumes: ["audit_data:/data"]
+    secrets: [native-binding]
     networks: [control]
     restart: unless-stopped
     healthcheck:
@@ -23,7 +39,7 @@ services:
       start_period: 10s
   dashboard:
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
-    command: ["dashboard", "--listen", "0.0.0.0:4000", "--container-listen", "--upstream", "http://gateway:8787", "--viewer-token-file", "/run/secrets/viewer", "--front-dir", "/app/front"]
+    command: ["dashboard", "--listen", "0.0.0.0:4000", "--container-listen", "--upstream", "http://gateway:8787", "--human-source-mode", "owned_sources", "--shared-tenants", "--front-dir", "/app/front"]
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -32,7 +48,6 @@ services:
     mem_limit: 192m
     cpus: "0.5"
     tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
-    secrets: [viewer]
     networks: [control]
     depends_on:
       gateway:
@@ -80,3 +95,9 @@ secrets:
     file: ${AGENTSANDBOX_CONFIG_DIR:?Run agentsandbox init first}/mounted-secrets/runner
   viewer:
     file: ${AGENTSANDBOX_CONFIG_DIR:?Run agentsandbox init first}/mounted-secrets/viewer
+  native-request:
+    file: ${AGENTSANDBOX_CONFIG_DIR:?Run agentsandbox init first}/mounted-secrets/native-request
+  native-operator:
+    file: ${AGENTSANDBOX_CONFIG_DIR:?Run agentsandbox init first}/mounted-secrets/native-operator
+  native-binding:
+    file: ${AGENTSANDBOX_CONFIG_DIR:?Run agentsandbox init first}/mounted-secrets/native-binding

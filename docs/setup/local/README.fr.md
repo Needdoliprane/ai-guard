@@ -94,6 +94,7 @@ Le CLI du moteur ne reçoit ensuite en arguments que des chemins situés dans ce
 
 ```text
 build --file <copy>/context/images/<name>.Dockerfile --tag <tag> [--build-arg <NAME>=<public-value>]… <copy>/context
+compose --project-name <stack-name> --env-file <copy>/compose-empty.env --file <copy>/context/deploy/<engine>/compose.yaml run --rm --no-deps -T native-init
 compose --project-name <stack-name> --env-file <copy>/compose-empty.env --file <copy>/context/deploy/<engine>/compose.yaml up --detach --force-recreate
 compose --project-name <stack-name> --env-file <copy>/compose-empty.env --file <copy>/context/deploy/<engine>/compose.yaml down
 ```
@@ -210,31 +211,25 @@ Ouvrir ce nouveau fichier dans un éditeur. Garder `AGENTSANDBOX_CONFIG_DIR` ide
 
 `AI_GUARD_GATEWAY_PORT` et `AI_GUARD_DASHBOARD_PORT` modifient les ports hôte, toujours liés à `127.0.0.1`. Les ports conteneur publiés restent `8787` et `4000` ; le port de contrôle `8788` reste interne comme décrit ci-dessous. Après un changement, adapter aussi `AIGUARD_GATEWAY` et `AIGUARD_DASHBOARD` dans le shell. Le CLI Rust ne lit pas ce fichier dotenv. Ne jamais le charger par `source` ; le passer explicitement à Compose. Les variables du shell peuvent prendre priorité sur l'interpolation Compose : chercher une valeur héritée lorsqu'un réglage paraît incorrect.
 
-Lancer les services Docker :
+Choisir le nom réel de l’opérateur initial et son organisation. Pour la première installation, utiliser un projet Compose neuf et un volume local vide. L’exemple utilise Docker. Avec Podman, remplacer `docker` par `podman` et reprendre l’endpoint explicite de la VM si nécessaire.
 
 ```sh
-docker compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/docker/compose.yaml up -d
-docker compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/docker/compose.yaml ps
-"$AIGUARD_BIN" healthcheck --url "$AIGUARD_GATEWAY/healthz" --url "$AIGUARD_DASHBOARD/healthz"
+"$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG" \
+  --initialize-new --initial-operator-name "$AIGUARD_OPERATOR_NAME" \
+  --initial-operator-organization "$AIGUARD_ORGANIZATION"
+"$AIGUARD_BIN" down --runtime docker --source . --config-dir "$AIGUARD_CONFIG"
+"$AIGUARD_BIN" up --runtime docker --source . --config-dir "$AIGUARD_CONFIG"
 ```
 
-Ou la variante Podman :
-
-```sh
-podman compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/podman/compose.yaml up -d
-podman compose --env-file "$AIGUARD_CONFIG/local.env" -f deploy/podman/compose.yaml ps
-"$AIGUARD_BIN" healthcheck --url "$AIGUARD_GATEWAY/healthz" --url "$AIGUARD_DASHBOARD/healthz"
-```
-
-Conserver le même compte moteur, contexte ou endpoint, fichier env et fichier Compose tout au long de ce parcours direct. Celui-ci permet d’utiliser un fichier Compose personnalisé et un fichier env explicite. Le CLI `up` choisit son nom de pile et ses ports hôte avec ses options et leurs valeurs par défaut. [Lancer une seconde pile](#named-stack)
+L’initialiseur hors ligne opère sous UID/GID 1000 sur `audit_data:/data` et publie le manifeste de `/data/installation` en dernier. Le CLI conserve dans la configuration privée le descripteur du Store, son namespace, sa liaison physique et son reçu d’ancre. La reprise vérifie ce descripteur. Après une interruption, relancer `up` avec le même projet, la même configuration et le même moteur pour retrouver une publication complète. Un volume partiel ou différent exige de conserver les fichiers pour diagnostic. Si l’initialiseur n’a effectué aucune écriture et que le volume est vide, reprendre la commande de création explicite avec les mêmes valeurs. La qualification de ce parcours sur Docker et Podman reste ouverte.
 
 <a id="cli-up-stack"></a>
 
 ### Suivre une pile démarrée par `up` du CLI
 
-Le CLI appelle Compose avec le nom fourni par `--stack-name`, ou `agentsandbox` par défaut. Chaque `up` et `down` prépare une copie privée du fichier `deploy/<engine>/compose.yaml` sélectionné et un `--env-file` vide. Lorsque la commande Compose se termine et que son résultat est récolté normalement, cette copie est libérée avant la vérification de l’accès viewer par `up`. Le CLI tire `AGENTSANDBOX_CONFIG_DIR` de `--config-dir`. Pour chaque port non standard, `up` définit `AI_GUARD_GATEWAY_PORT` ou `AI_GUARD_DASHBOARD_PORT` dans l’environnement transmis à Compose. Le CLI choisit les ports à partir de ses options et valeurs par défaut, indépendamment des variables Compose du shell et du `.env` du checkout. Pour configurer ces variables vous-même, utiliser le fichier env du parcours Compose direct. [Sources préparées de build et Compose](#prepared-source)
+Le CLI appelle Compose avec le nom fourni par `--stack-name`, ou `agentsandbox` par défaut. Chaque `up` et `down` prépare une copie privée du fichier `deploy/<engine>/compose.yaml` sélectionné et un `--env-file` vide. Lorsque la commande Compose se termine et que son résultat est récolté normalement, cette copie est libérée avant la vérification de l’accès de l’opérateur nominatif par `up`. Le CLI tire `AGENTSANDBOX_CONFIG_DIR` de `--config-dir`. Pour chaque port non standard, `up` définit `AI_GUARD_GATEWAY_PORT` ou `AI_GUARD_DASHBOARD_PORT` dans l’environnement transmis à Compose. Le CLI choisit les ports à partir de ses options et valeurs par défaut, indépendamment des variables Compose du shell et du `.env` du checkout. Pour configurer ces variables vous-même, utiliser le fichier env du parcours Compose direct. [Sources préparées de build et Compose](#prepared-source)
 
-Après le succès de Compose, `up` attend jusqu’à 45 secondes le résultat de requêtes authentifiées `GET /api/v1/identity` auprès du gateway et du dashboard. Les deux doivent accepter la clé configurée, identifier le rôle viewer et retourner le même tenant avant que le CLI affiche les adresses de la pile. `healthcheck` mesure l’accessibilité HTTP publique. Si la vérification viewer échoue, `up` renvoie une erreur et la pile reste démarrée. Consulter le statut et les journaux du projet nommé ci-dessous. Pour l’arrêter, exécuter `down` avec le même nom, la même configuration, la même source et les mêmes options moteur.
+Après le démarrage, `up` attend jusqu’à 45 secondes que `GET /api/v1/human/identity` authentifie le même compte local sur le gateway et le dashboard dans le namespace enregistré. Une réponse de santé seule indique la disponibilité HTTP. Si l’authentification échoue, les services restent démarrés et le CLI renvoie une erreur. Reprendre `down` avec les mêmes paramètres pour les arrêter.
 
 - **Projet.** Définir `AIGUARD_STACK_NAME` avec le nom utilisé par `up` (`agentsandbox` dans les exemples) et le passer à `--project-name`. Si le fournisseur demande un fichier Compose, utiliser celui du checkout comme ci-dessous. Les labels du projet peuvent encore désigner la copie préparée supprimée. [Sources préparées de build et Compose](#prepared-source)
 - **Moteur.** Avec Docker, le CLI vise un seul endpoint, `--host <endpoint>` : la valeur de `--runtime-endpoint` lorsqu'elle a été fournie, sinon l'hôte Docker du contexte courant du compte, que le CLI lit par `docker context inspect --format '{{json .Endpoints.docker.Host}}'` dans un environnement reconstruit qui porte le répertoire personnel du compte et `DOCKER_CONFIG=<home>/.docker`, sans le `DOCKER_HOST` ni le `DOCKER_CONTEXT` de votre shell. `doctor` n'affiche pas cet endpoint. Une commande `docker` directe lancée dans un shell où ces variables sont définies peut s'adresser à un autre moteur : passer l'endpoint explicitement. Avec Podman, le CLI n'ajoute aucune option globale du moteur, et `--runtime-endpoint` est refusé pour ces commandes.
@@ -280,12 +275,14 @@ AIGUARD_BIN="$PWD/target/release/agentsandbox"
 AIGUARD_QA_STACK="ai-guard-qa"
 AIGUARD_QA_CONFIG="$HOME/.ai-guard-qa"
 "$AIGUARD_BIN" up --runtime docker --source . --stack-name "$AIGUARD_QA_STACK" \
-  --config-dir "$AIGUARD_QA_CONFIG" --gateway-port 28787 --dashboard-port 24000
+  --config-dir "$AIGUARD_QA_CONFIG" --gateway-port 28787 --dashboard-port 24000 \
+  --initialize-new --initial-operator-name "$AIGUARD_OPERATOR_NAME" \
+  --initial-operator-organization "$AIGUARD_ORGANIZATION"
 ```
 
 Les fichiers Compose Docker et Podman livrés publient les ports via `ingress` sur `127.0.0.1`. Si vous passez une distribution adaptée avec `--source`, son fichier Compose doit conserver cette adresse et utiliser `AI_GUARD_GATEWAY_PORT` et `AI_GUARD_DASHBOARD_PORT` pour les ports hôte, avec `8787` et `4000` par défaut. Les ports du conteneur `ingress` restent `8787` et `4000`. Si un autre processus occupe l’un des ports hôte, Compose peut échouer à le publier après avoir démarré certains services. Examiner le projet nommé, puis choisir des ports libres et reprendre avec le même nom et la même configuration, ou arrêter ce projet avec `down`. [Consulter le projet nommé](#cli-up-stack)
 
-Utiliser `--gateway http://127.0.0.1:28787` et `--config-dir "$AIGUARD_QA_CONFIG"` pour les commandes visant cette pile. Ouvrir `http://127.0.0.1:24000` avec la clé viewer de cette pile. Vérifier l’arrêt des sessions actives avant d’arrêter la pile de contrôle nommée. Reprendre les options explicites `--runtime-program` et `--runtime-endpoint` du démarrage. Dans les fichiers Compose livrés, chaque projet a son propre volume `audit_data`. Réutiliser un nom sur le même moteur rouvre le volume d’audit de ce projet. `down` conserve les volumes d’audit et de session. [Arrêter les sessions et conserver les données](#arrêter-conserver-les-données-et-redémarrer)
+Utiliser `--gateway http://127.0.0.1:28787` et `--config-dir "$AIGUARD_QA_CONFIG"` pour les commandes visant cette pile. Ouvrir `http://127.0.0.1:24000` avec le credential humain local de `$AIGUARD_QA_CONFIG/native-local/credential`. Vérifier l’arrêt des sessions actives avant d’arrêter la pile de contrôle nommée. Reprendre les options explicites `--runtime-program` et `--runtime-endpoint` du démarrage. Dans les fichiers Compose livrés, chaque projet a son propre volume `audit_data`. Réutiliser un nom sur le même moteur rouvre le volume d’audit de ce projet. `down` conserve les volumes d’audit et de session. [Arrêter les sessions et conserver les données](#arrêter-conserver-les-données-et-redémarrer)
 
 ```sh
 "$AIGUARD_BIN" down --runtime docker --source . --stack-name "$AIGUARD_QA_STACK" \
@@ -328,9 +325,7 @@ Identité de contrôle runner, admission, décisions, lectures/écritures de con
 
 Ouvrir `AIGUARD_DASHBOARD` dans le navigateur. L'URL gateway sert au CLI et aux API ; `/healthz` indique la disponibilité du service, pas l'autorisation de lancer un worker ni l'authentification auprès d'un fournisseur IA.
 
-Les commandes `init` et Compose de base ci-dessus préparent l'accès technique runner/viewer, pas un compte nominatif. Pour une vue personnelle sans IdP, suivre l'[accès local nominatif](../identity/README.fr.md) : migrer explicitement la base tenant existante, créer un compte puis lui attribuer des ressources réelles avant connexion. Sélectionner un contexte d'administration proposé seulement lorsqu'on y est autorisé. Les ressources personnelles exigent un grant explicite de propriété ou de partage ; l'appartenance au tenant et un nom de session identique ne donnent ni accès ni attribution d'auteur. [Keycloak/OIDC](../sso/README.fr.md) est un choix d'identité distinct, indépendant du fournisseur IA.
-
-Séparer les credentials techniques de cette identité : `viewer` donne son périmètre de lecture configuré et `runner` appartient au contrôle de confiance. Pour une connexion par clé viewer, consulter sa source dans un éditeur privé et saisir la valeur uniquement dans le formulaire de connexion de confiance. Ne jamais placer le credential runner dans un navigateur, un worker ou une conversation. Les événements anciens identifiés seulement par une clé partagée conservent cette provenance ; une connexion ultérieure ne prouve pas leur auteur humain.
+La création native inscrit le compte nominatif avec le droit de lecture des métadonnées du tenant local. Dans le formulaire de connexion humaine du dashboard, saisir le credential de `$AIGUARD_CONFIG/native-local/credential` obtenu dans un éditeur privé. Conserver les clés techniques runner et viewer dans le contrôle. Le choix OIDC et les permissions des ressources sont documentés dans le [guide d’identité](../identity/README.fr.md).
 
 Le dashboard présente provenance des sessions, décisions, observations runtime et changements. Connexion périmée, couverture partielle, refus et résultat vide sont des états distincts. Utiliser la dernière observation et le périmètre affichés pour choisir entre actualisation, reconnexion et demande d'accès.
 
@@ -419,7 +414,7 @@ La copie exclut des noms sensibles connus et des répertoires de dépendances/ca
 | `build`, `up` ou `down` refuse de démarrer avec `SIGCHLD is ignored in this process` | Le programme qui a lancé le CLI ignore `SIGCHLD` ; rien n'a été préparé et aucune commande du moteur n'a été lancée. Lancer la commande avec la disposition par défaut : voir [interrompre un build ou une commande Compose, ou dépasser son délai](#interrupt-build-or-compose). |
 | `build`, `up` ou `down` interrompu ou au-delà de son délai | Le message dit ce qui a été observé du processus CLI local du moteur ; voir [interrompre un build ou une commande Compose, ou dépasser son délai](#interrupt-build-or-compose). Vérifier l'état propre du moteur, puis relancer la même commande. Un `up` interrompu peut laisser une pile partielle : relancer `up` ou lancer `down`. |
 | `termination is unknown`, un avertissement `was not removed` ou `could not be removed`, ou un répertoire `ai-guard-distribution-*` resté dans le répertoire temporaire | Suivre [reprendre après une source préparée conservée](#prepared-source-retained) avant de supprimer quoi que ce soit. ai-guard ne supprime pas ce répertoire. |
-| Pile indisponible, ou `viewer access was not confirmed within 45 seconds` | Consulter `ps` et les journaux bornés du projet Compose choisi. Vérifier les deux ports hôte et l’identité viewer retournée par chaque service. Pour arrêter la pile après un démarrage en erreur, utiliser `down` avec le même nom, la même configuration, la même source et les mêmes options moteur. [Consulter une pile CLI](#cli-up-stack) |
+| Pile indisponible, ou `named operator access was not confirmed within 45 seconds` | Consulter `ps` et les journaux bornés du projet Compose choisi. Vérifier les deux ports hôte et l’identité nominative retournée par chaque service. Pour arrêter la pile après un démarrage en erreur, utiliser `down` avec le même nom, la même configuration, la même source et les mêmes options moteur. [Consulter une pile CLI](#cli-up-stack) |
 | HTTP 429 via l'ingress | Distinguer les [budgets de lecture/échange](#bornes-du-relais-http) des quotas amont à l'aide du message retourné. Réduire les requêtes parallèles et réessayer une lecture lorsque la capacité est disponible. Vérifier la session enregistrée avant de répéter un lancement. |
 | HTTP 408 ou 413 pendant l'envoi d'un corps | Vérifier les délais de 5 secondes au total/2 secondes sans fragment et la limite de 256 Kio. Réduire le contenu ou corriger l'émetteur bloqué ; modifier le fichier dotenv ne relève pas ces bornes. |
 | HTTP 503 avec pénurie de descripteurs d'audit (`EMFILE`/`ENFILE`) | Conserver la session et l'identité de l'opération. Une fois les descripteurs disponibles, reprendre une lecture autorisée qui atteint la validation du Store ; consulter la [reprise des descripteurs d'audit](#reprise-des-descripteurs-daudit) avant de rejouer une mutation. |
