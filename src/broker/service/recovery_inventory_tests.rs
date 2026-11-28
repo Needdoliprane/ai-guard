@@ -115,9 +115,29 @@ async fn recovery_inventory_cold_profile_requires_explicit_recovery_without_fenc
     )
     .await
     .unwrap();
-    assert!(
-        matches!(second.reply, BrokerReplyV1::RecoveryStatus { status } if status.journal_mode == JournalModeV1::StopOnly)
-    );
+    let BrokerReplyV1::RecoveryStatus { status } = second.reply else {
+        panic!("recovery status");
+    };
+    assert_eq!(status.journal_mode, JournalModeV1::StopOnly);
+
+    let start = dispatch(
+        &service,
+        &gateway,
+        A_RUNNER,
+        BrokerCommandV1::RecoveryStartStatus {
+            operation_id: operation,
+        },
+    )
+    .await
+    .unwrap();
+    let BrokerReplyV1::RecoveryStartStatus { status: start } = start.reply else {
+        panic!("recovery START status");
+    };
+    assert_eq!(start.operation_id, operation);
+    assert_eq!(start.head_revision, status.head_revision);
+    assert_eq!(start.head_hash, status.head_hash);
+    assert_eq!(start.native_start, RecoveryNativeStartV1::Unknown);
+    assert!(matches!(start.proof, RecoveryStartProofV1::Unknown));
     assert!(
         capabilities.full().is_none(),
         "later reads cannot promote the retained actor"
