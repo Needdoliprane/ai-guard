@@ -6,15 +6,17 @@ use super::{
     prepare_local_provision,
 };
 use crate::{
+    audit::Store,
     control_fs::{Directory, PrivateFile},
     human_authority::{
         HumanAuthorityClosureV1, HumanSourceKindV1,
-        startup::{HumanOwnedStartupBundle, HumanOwnedStartupRequest},
+        startup::{HumanOwnedSourceOptions, HumanOwnedStartupRequest, OwnedStartupPreparation},
     },
     identity::{
         HumanCapabilityV1, IdentityChangeV1, IdentityReceiptV1, LegacyControlRoleV1,
         LocalHumanProvisionV1, PrincipalRefV1, generate_local_credential,
     },
+    redaction::Redactor,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -87,12 +89,25 @@ pub fn provision_native_local_reader(
                 && source.tenant_id.as_deref() == Some(tenant_id)
         })
         .context("selected tenant is absent from the owned closure")?;
-    let bundle = HumanOwnedStartupBundle::open_native_sqlite(request)?;
-    let source = bundle.owner.source_token(descriptor.source_id)?;
-    let store = bundle
-        .stores
-        .get(&source.source_id())
-        .context("native tenant Store is unavailable")?;
+    let Some(HumanOwnedSourceOptions::TenantStore { redactor, .. }) =
+        request.sources.get(&descriptor.source_id)
+    else {
+        anyhow::bail!("native tenant Store options are unavailable");
+    };
+    let redactor = redactor.clone();
+    ensure!(
+        [
+            name,
+            organization,
+            tenant_id,
+            output_path.to_str().context("invalid reader destination")?
+        ]
+        .into_iter()
+        .all(|value| redactor.text(value) == value),
+        "reader selection contains protected material"
+    );
+    let (startup, source) =
+        OwnedStartupPreparation::for_local_reader(request, descriptor.source_id)?;
     let (parent, leaf) = destination(output_path)?;
     let output = if resume {
         parent
@@ -145,11 +160,13 @@ pub fn provision_native_local_reader(
             secret: &secret,
             actor: &actor,
         })?;
-        let plan = serde_json::to_vec(&ReaderPlan {
+        let plan = ReaderPlan {
             version: 1,
             scope: scope.clone(),
             provision,
-        })?;
+        };
+        check_plan_redaction(&plan, &redactor)?;
+        let plan = serde_json::to_vec(&plan)?;
         ensure!(
             plan.len() as u64 <= PLAN_BYTES,
             "reader preparation exceeds its bound"
@@ -157,10 +174,20 @@ pub fn provision_native_local_reader(
         let credential = save(&output, "credential", secret.as_bytes())?;
         (save(&output, "plan.json", &plan)?, credential)
     };
+    ensure!(
+        plan_file.persistent_try_lock()?,
+        "private reader plan is in use"
+    );
     let prepared: ReaderPlan = serde_json::from_slice(plan_file.bytes())
         .map_err(|_| anyhow::anyhow!("invalid private reader plan"))?;
+    check_plan_redaction(&prepared, &redactor)?;
     let principal = validate_plan(&prepared, &scope, &actor, name, organization, &credential)?;
-    if let Some((_, existing)) = read_receipt(&output)? {
+    let check_files = || -> Result<()> {
+        credential.persistent_revalidate()?;
+        plan_file.persistent_revalidate()?;
+        output.revalidate()
+    };
+    if let Some((completed, existing)) = read_receipt(&output)? {
         let retained: ReaderReceipt = serde_json::from_slice(existing.bytes())
             .map_err(|_| anyhow::anyhow!("invalid private reader receipt"))?;
         ensure!(
@@ -177,15 +204,48 @@ pub fn provision_native_local_reader(
                 "reader receipt differs from the prepared identity operations"
             );
         }
+        check_files()?;
+        existing.persistent_revalidate()?;
+        let epoch = startup.local_reader_read_epoch(&source)?;
+        Store::confirm_native_local_reader_receipts(
+            &epoch,
+            &source,
+            &prepared.provision,
+            &retained.receipts,
+        )
+        .context("published reader receipts differ from the native tenant history")?;
+        ensure!(
+            existing.bytes() == serde_json::to_vec(&retained)?.as_slice(),
+            "reader receipt differs from its committed representation"
+        );
+        existing.persistent_sync()?;
+        completed.durable_bootstrap()?;
+        existing.persistent_revalidate()?;
+        check_files()?;
+        epoch.validate_source(&source)?;
+        return Ok(existing.path().to_owned());
     }
     credential.persistent_sync()?;
     plan_file.persistent_sync()?;
     output.durable_bootstrap()?;
+    let check_unpublished = || -> Result<()> {
+        check_files()?;
+        output.require_absent_child("completed")
+    };
+    check_unpublished()?;
+    let bundle = startup.open_for_local_reader(&check_unpublished)?;
+    let store = bundle
+        .stores
+        .get(&source.source_id())
+        .context("native tenant Store is unavailable")?;
     let epoch = bundle.owner.try_write_epoch()?;
-    credential.persistent_revalidate()?;
-    plan_file.persistent_revalidate()?;
     let receipts = store
-        .provision_local_human_scoped(&epoch, &source, &prepared.provision)
+        .provision_prepared_local_reader_scoped(
+            &epoch,
+            &source,
+            &prepared.provision,
+            check_unpublished,
+        )
         .context("reader enrollment is unconfirmed. Use --resume with the exact preparation")?;
     drop(epoch);
     let receipt = serde_json::to_vec(&ReaderReceipt {
@@ -197,9 +257,17 @@ pub fn provision_native_local_reader(
     let published = publish_receipt(&output, &receipt).context(
         "reader enrollment committed. Use --resume with the exact preparation to recover its receipt",
     )?;
-    credential.persistent_revalidate()?;
-    plan_file.persistent_revalidate()?;
+    check_files()?;
     Ok(published)
+}
+
+fn check_plan_redaction(plan: &ReaderPlan, redactor: &Redactor) -> Result<()> {
+    let value = serde_json::to_value(plan)?;
+    ensure!(
+        redactor.value(&value) == value,
+        "reader preparation contains protected material"
+    );
+    Ok(())
 }
 
 fn validate_plan<'a>(

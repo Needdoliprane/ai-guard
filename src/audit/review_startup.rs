@@ -189,6 +189,7 @@ fn probe_review(
     backing: &StoreStorage,
     tenant: &str,
     authority: &OpeningAuthority<'_>,
+    observe: impl FnOnce(&Transaction<'_>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     // Inspect the exact real source read-only before the first SQLite open
     // capable of changing journal state. There is no creation/adoption path.
@@ -201,6 +202,7 @@ fn probe_review(
     {
         let tx = Transaction::new_unchecked(&probe, rusqlite::TransactionBehavior::Deferred)?;
         authority.verify(backing, &tx, tenant)?;
+        observe(&tx)?;
         tx.commit()?;
     }
     authority.physical(backing, &probe, tenant)?;
@@ -219,7 +221,7 @@ fn open_review(
     anyhow::ensure!(max_events <= i64::MAX as u64, "invalid audit capacity");
     authority.check()?;
     let (backing, _initialization) = StoreStorage::open_existing(path)?;
-    probe_review(&backing, tenant, &authority)?;
+    probe_review(&backing, tenant, &authority, |_| Ok(()))?;
     let mut db = Connection::open_with_flags(
         backing.path(),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -938,6 +940,38 @@ impl Store {
     }
 
     pub(crate) fn preflight_native_review_startup(source: &OwnedSourceToken) -> anyhow::Result<()> {
+        Self::probe_native_review(source, |_| Ok(()))
+    }
+
+    /// Confirm exactly the three already published receipts in the same
+    /// read-only native snapshot as the source authority and audit checks.
+    pub(crate) fn confirm_native_local_reader_receipts(
+        epoch: &crate::human_authority::HumanSourcesReadEpoch,
+        source: &OwnedSourceToken,
+        provision: &crate::identity::LocalHumanProvisionV1,
+        receipts: &[crate::identity::IdentityReceiptV1],
+    ) -> anyhow::Result<()> {
+        epoch.validate_source(source)?;
+        provision.validate()?;
+        anyhow::ensure!(
+            receipts.len() == provision.mutations.len(),
+            "incomplete reader receipts"
+        );
+        Self::probe_native_review(source, |tx| {
+            for (mutation, receipt) in provision.mutations.iter().zip(receipts) {
+                identity::require_recorded_mutation(tx, mutation, receipt)?;
+            }
+            epoch.validate_source(source)?;
+            Ok(())
+        })?;
+        epoch.validate_source(source)?;
+        Ok(())
+    }
+
+    fn probe_native_review(
+        source: &OwnedSourceToken,
+        observe: impl FnOnce(&Transaction<'_>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let authority = OpeningAuthority::Startup {
             source,
             require_native: true,
@@ -951,7 +985,7 @@ impl Store {
         validate_tenant_id(tenant)?;
         let (backing, _initialization) =
             StoreStorage::open_existing(&descriptor.storage_binding.path())?;
-        probe_review(&backing, tenant, &authority)
+        probe_review(&backing, tenant, &authority, observe)
     }
 
     pub(crate) fn open_review_startup_for_tenant(
