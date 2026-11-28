@@ -1,15 +1,20 @@
 #![cfg(unix)]
 
-use agentsandbox::{audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG, policy::Policy};
+use agentsandbox::{
+    audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG,
+    identity::{
+        HumanCapabilityV1, HumanIdentityV1, IdentityChangeV1, IdentityReceiptV1,
+        LocalHumanProvisionV1,
+    },
+    policy::Policy,
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions, Permissions},
-    io::Write,
+    fs::{self, Permissions},
     net::SocketAddr,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -23,6 +28,8 @@ use tokio::{
 use uuid::Uuid;
 
 const TENANT: &str = "tenant-a";
+const OPERATOR: &str = "V1 local operator";
+const ORGANIZATION: &str = "fixture";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +41,25 @@ struct Installation {
     human_sources_manifest: PathBuf,
     human_credentials_envelope: PathBuf,
     human_control_config_revision: u64,
+    initial_operator: InitialOperator,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialOperator {
+    credential_file: PathBuf,
+    receipt_file: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Enrollment {
+    version: u32,
+    installation_id: Uuid,
+    closure_id: Uuid,
+    source_id: Uuid,
+    tenant_id: String,
+    receipts: Vec<IdentityReceiptV1>,
 }
 
 fn cli() -> Command {
@@ -53,17 +79,6 @@ async fn run(command: &mut Command, step: &str) -> Result<Vec<u8>> {
         output.status
     );
     Ok(output.stdout)
-}
-
-fn private_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(&serde_json::to_vec(value)?)?;
-    file.sync_all()?;
-    Ok(())
 }
 
 struct Gateway {
@@ -156,77 +171,69 @@ fn readonly(database: &Path) -> Result<Connection> {
     )?)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct AuditedReceipt {
-    canonical: String,
-    sequence: i64,
-    hash: String,
-}
-
-fn durable_receipt(database: &Path, operation: Uuid) -> Result<AuditedReceipt> {
+fn durable_enrollment(
+    database: &Path,
+    path: &Path,
+    provision: &LocalHumanProvisionV1,
+) -> Result<Enrollment> {
+    let enrollment: Enrollment = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(enrollment.version == 1 && enrollment.tenant_id == TENANT);
+    ensure!(enrollment.receipts.len() == 3);
     let db = readonly(database)?;
     let integrity: String = db.pragma_query_value(None, "quick_check", |row| row.get(0))?;
     ensure!(integrity == "ok", "SQLite integrity check failed");
-    let count: i64 = db.query_row("SELECT COUNT(*) FROM egress_policy_operations", [], |row| {
+    let count: i64 = db.query_row("SELECT COUNT(*) FROM identity_operations", [], |row| {
         row.get(0)
     })?;
-    ensure!(count == 1, "replay changed the number of policy operations");
-    Ok(db.query_row(
-        "SELECT o.receipt_json,e.seq,e.hash
-         FROM egress_policy_operations o JOIN events e ON e.seq=o.event_seq
-         WHERE o.operation_id=?1 AND o.action='replace' AND e.kind='control.egress_policy.replaced'",
-        [operation.to_string()],
-        |row| {
-            Ok(AuditedReceipt {
-                canonical: row.get(0)?,
-                sequence: row.get(1)?,
-                hash: row.get(2)?,
-            })
-        },
-    )?)
+    ensure!(count == 3, "expected exactly three enrollment operations");
+    for (receipt, mutation) in enrollment.receipts.iter().zip(&provision.mutations) {
+        let (input_hash, sequence, hash): (String, i64, String) = db.query_row(
+            "SELECT o.input_hash,e.seq,e.hash
+             FROM identity_operations o JOIN events e ON e.seq=o.event_seq
+             WHERE o.operation_id=?1",
+            [&receipt.operation_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        ensure!(
+            receipt.operation_id == mutation.operation_id
+                && input_hash == mutation.input_hash()?
+                && input_hash == receipt.input_hash
+                && sequence == receipt.audit_seq
+                && hash == receipt.audit_hash,
+            "enrollment receipt differs from the committed audit event"
+        );
+    }
+    Ok(enrollment)
 }
 
-async fn apply_policy(
-    gateway: &Gateway,
-    input: &Path,
-    preparation: &Path,
-    runner: &Path,
-) -> Result<Vec<u8>> {
-    run(
-        cli()
-            .args([
-                "broker",
-                "policy",
-                "prepare",
-                "--gateway",
-                &gateway.origin,
-                "--input",
-            ])
-            .arg(input)
-            .arg("--output-dir")
-            .arg(preparation),
-        "prepare policy operation",
-    )
-    .await?;
+async fn operator_identity(gateway: &Gateway, credential: &Path) -> Result<HumanIdentityV1> {
     let output = run(
         cli()
-            .args(["broker", "policy", "apply", "--operation-dir"])
-            .arg(preparation)
-            .arg("--token-file")
-            .arg(runner),
-        "apply policy operation",
+            .args(["human", "identity", "--gateway", &gateway.origin])
+            .arg("--credential-file")
+            .arg(credential),
+        "read the authenticated operator identity",
     )
     .await?;
-    let result: Value = serde_json::from_slice(&output)?;
+    let identity: HumanIdentityV1 = serde_json::from_slice(&output)?;
+    let [context] = identity.contexts.as_slice() else {
+        anyhow::bail!("expected one tenant context for the initial operator");
+    };
     ensure!(
-        result["phase"] == "receipt_recorded" && result["receipt_present"] == true,
-        "gateway operation lacks a recorded receipt"
+        identity.version == 1
+            && identity.display_name == OPERATOR
+            && identity.authentication.method == "local_credential"
+            && identity.contexts_complete
+            && context.tenant_id == TENANT
+            && context.organization_scope == ORGANIZATION
+            && context.capabilities == [HumanCapabilityV1::ReadMetadata],
+        "initial operator lacks the expected local identity or exact read scope"
     );
-    Ok(fs::read(preparation.join("receipt.json"))?)
+    Ok(identity)
 }
 
 #[tokio::test]
-async fn fresh_owned_gateway_preserves_the_first_audited_operation_on_restart() -> Result<()> {
+async fn fresh_owned_gateway_reopens_the_audited_local_operator() -> Result<()> {
     let fixture = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
         .tempdir_in(std::env::temp_dir().canonicalize()?)?;
@@ -238,6 +245,10 @@ async fn fresh_owned_gateway_preserves_the_first_audited_operation_on_restart() 
                 "initialize-native",
                 "--tenant-id",
                 TENANT,
+                "--initial-operator-name",
+                OPERATOR,
+                "--initial-operator-organization",
+                ORGANIZATION,
                 "--output-dir",
             ])
             .arg(&directory),
@@ -252,9 +263,21 @@ async fn fresh_owned_gateway_preserves_the_first_audited_operation_on_restart() 
         installation.human_credentials_envelope == directory.join("technical-credentials.json")
     );
     ensure!(installation.human_sources_manifest == directory.join("closure/manifest.json"));
+    let operator = &installation.initial_operator;
+    let operator_dir = directory.join("closure/initial-operator");
+    ensure!(operator.credential_file == operator_dir.join("credential"));
+    ensure!(operator.receipt_file == operator_dir.join("receipt.json"));
+    for path in [&operator.credential_file, &operator.receipt_file] {
+        let facts = fs::symlink_metadata(path)?;
+        ensure!(facts.is_file() && facts.mode() & 0o7777 == 0o600 && facts.nlink() == 1);
+    }
+    let provision: LocalHumanProvisionV1 =
+        serde_json::from_slice(&fs::read(operator_dir.join("provision.json"))?)?;
+    let IdentityChangeV1::Credential { binding, .. } = &provision.mutations[1].change else {
+        anyhow::bail!("expected the second mutation to enroll the local credential");
+    };
 
     let database = directory.join("events.sqlite");
-    let runner = directory.join("runner.token");
     let namespace: Uuid = {
         let db = readonly(&database)?;
         let schema: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -272,49 +295,30 @@ async fn fresh_owned_gateway_preserves_the_first_audited_operation_on_restart() 
     };
     ensure!(!namespace.is_nil());
     let physical = fs::metadata(&database)?;
+    let enrollment = durable_enrollment(&database, &operator.receipt_file, &provision)?;
 
     let policy = fixture.path().join("gateway-policy.json");
-    private_json(&policy, &Policy::default())?;
-    let operation = Uuid::new_v4();
-    let at = u64::try_from(chrono::Utc::now().timestamp_millis())?;
-    let input = fixture.path().join("policy-input.json");
-    private_json(
-        &input,
-        &json!({"version":1,"action":"replace","request":{
-            "version":1,"expected_scope":{"tenant_id":TENANT,"control_namespace_uuid":namespace},
-            "operation_id":operation,"selector":{"kind":"tenant"},"expected_revision":0,"expected_epoch":0,
-            "policy":{"not_before_ms":at.saturating_sub(60_000),"expires_at_ms":at + 600_000,
-                      "destinations":[{"name":"example.com","port":443,"transport":"connect_tcp_opaque"}],
-                      "max_destinations":1,"max_resolution_ips":1},"tenant_ceiling":null
-        }}),
-    )?;
+    fs::write(&policy, serde_json::to_vec(&Policy::default())?)?;
 
     let gateway = Gateway::start(&installation, &policy).await?;
-    let first = apply_policy(&gateway, &input, &fixture.path().join("first"), &runner).await?;
+    let first = operator_identity(&gateway, &operator.credential_file).await?;
+    ensure!(
+        first.principal == binding.principal
+            && first.authentication.credential_id == binding.credential_id,
+        "gateway identity does not come from the audited enrollment"
+    );
     gateway.stop().await?;
-    let audited = durable_receipt(&database, operation)?;
-    ensure!(
-        audited.canonical.as_bytes() == first,
-        "CLI receipt differs from SQLite"
-    );
-    let receipt: Value = serde_json::from_slice(&first)?;
-    ensure!(
-        receipt["operation_id"] == json!(operation)
-            && receipt["action"] == "replace"
-            && receipt["event_seq"] == audited.sequence
-            && receipt["event_hash"] == audited.hash
-            && receipt["after_epoch"] == 1,
-        "receipt does not identify the committed operation and audit event"
-    );
-
-    // Use a new CLI operation directory so the same request reaches the reopened gateway.
     let gateway = Gateway::start(&installation, &policy).await?;
-    let replay = apply_policy(&gateway, &input, &fixture.path().join("replay"), &runner).await?;
+    let reopened = operator_identity(&gateway, &operator.credential_file).await?;
     gateway.stop().await?;
-    ensure!(replay == first, "gateway restart changed the receipt");
     ensure!(
-        durable_receipt(&database, operation)? == audited,
-        "gateway restart changed the audit event"
+        reopened.principal == first.principal
+            && reopened.authentication.credential_id == first.authentication.credential_id,
+        "gateway restart changed the durable local identity"
+    );
+    ensure!(
+        durable_enrollment(&database, &operator.receipt_file, &provision)? == enrollment,
+        "gateway restart changed the enrollment or its audit events"
     );
     let reopened = fs::metadata(&database)?;
     ensure!((reopened.dev(), reopened.ino()) == (physical.dev(), physical.ino()));
