@@ -1150,6 +1150,11 @@ fn project_batch_failure_event(event: &Value) -> Result<Value> {
         "phase":phase,"broker_step":broker_step,"enforcer_stage":enforcer_stage,
         "runtime_stage":runtime_stage,"runtime_effect":"unknown"
     });
+    if runtime_stage == Some("started_observation")
+        && data["runtime"]["reason"] == "stop_before_started_callback_ack"
+    {
+        marker["runtime_reason"] = json!("stop_before_started_callback_ack");
+    }
     if let Some(binding) = full3_binding {
         marker["full3_binding"] = binding;
     }

@@ -4,7 +4,193 @@ use super::*;
 use crate::broker::terminal_facts::{
     BatchResultFactsV1, CaptureFactsV1, CoverageFactsV1, TransportFactsV1,
 };
+use crate::runtime::RuntimeAuthority;
 use futures_util::FutureExt;
+
+enum EventDelivery {
+    Ready,
+    AwaitTerminal,
+    AfterTerminal(i64),
+}
+
+/// Broker-private Full3 preparation. Nothing in this record is eligible for
+/// delivery until the original Worker Observe has a confirmed terminal receipt.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedCaptureV1 {
+    full3_capture_v1: Vec<crate::model::Event>,
+}
+
+impl PreparedCaptureV1 {
+    fn validate(&self, job: &AcceptedJobV1, draft: &Draft) -> Result<()> {
+        use crate::broker::outbox::{BrokerCheckpointV4, OutboxEventV1};
+        let (result, before) = self
+            .full3_capture_v1
+            .split_last()
+            .context("missing prepared result")?;
+        let (coverage_event, normalized) =
+            before.split_last().context("missing prepared coverage")?;
+        validate_result_scope(draft, result)?;
+        let facts: BatchResultFactsV1 = serde_json::from_value(result.data.clone())?;
+        let transport = facts.transport.context("missing prepared capture")?;
+        let coverage: CoverageFactsV1 = serde_json::from_value(coverage_event.data.clone())?;
+        let worker = draft.worker()?;
+        ensure!(
+            facts.version == 1
+                && facts.worker_id == worker.worker_id
+                && facts.attempt_id == worker.attempt.attempt_id
+                && result.command.as_ref() == Some(&draft.run.plan.request.command)
+                && coverage_event.kind == "observer.coverage"
+                && coverage_event.coverage == "partial"
+                && coverage_event.source == "runner"
+                && coverage_event.provenance == "observed"
+                && coverage_event.agent_id == draft.run.plan.request.agent_id
+                && coverage_event.parent_agent_id.is_none()
+                && coverage_event.decision.is_none()
+                && coverage_event.command.is_none()
+                && coverage_event.result.is_none()
+                && coverage.version == 1
+                && coverage.normalized_events == Some(normalized.len())
+                && !coverage.nested_authorization
+                && coverage.raw_output_capture == worker.launch.capture_output
+                && transport.stdout.text.is_some() == coverage.raw_output_capture
+                && transport.stdout.text_clipped.is_some() == coverage.raw_output_capture
+                && transport.stderr.text.is_some() == coverage.raw_output_capture
+                && transport.stderr.text_clipped.is_some() == coverage.raw_output_capture
+                && coverage.maximum_events == crate::adapters::MAX_EVENTS_PER_CAPTURE
+                && normalized.len() <= coverage.maximum_events
+                && coverage.event_limit_reached
+                    == Some(normalized.len() == coverage.maximum_events)
+                && coverage.stdout_truncated == Some(transport.stdout.truncated)
+                && coverage.unterminated_final_line_omitted.is_some()
+                && normalized.iter().all(|event| !matches!(
+                    event.kind.as_str(),
+                    "broker.batch.result" | "observer.coverage"
+                )),
+            "prepared capture coverage differs from its recorded events"
+        );
+        // Use the outbox's original item/count/byte and scope checks before
+        // admitting this bounded, already-redacted batch to the private checkpoint.
+        let entries = self
+            .full3_capture_v1
+            .iter()
+            .cloned()
+            .map(|event| OutboxEventV1::new(job.operation_id(), job.intent_hash(), event))
+            .collect::<crate::broker::journal::JournalResult<_>>()?;
+        BrokerCheckpointV4::new(
+            draft.checkpoint(job.scope().control_namespace_uuid())?,
+            entries,
+        )?
+        .validate_context(job.intent())?;
+        Ok(())
+    }
+}
+
+fn retained_result(value: &serde_json::Value) -> Result<&serde_json::Value> {
+    if let Some(batch) = value.get("full3_capture_v1") {
+        ensure!(
+            value.as_object().is_some_and(|object| object.len() == 1),
+            "unexpected fields on the prepared capture"
+        );
+        return batch
+            .as_array()
+            .and_then(|events| events.last())
+            .filter(|event| event["kind"] == "broker.batch.result")
+            .context("prepared result event is missing");
+    }
+    Ok(value)
+}
+
+fn full3_recovered_observation(
+    worker: &WorkerV1,
+    owned: &OwnedContainerSnapshot,
+    binding: &RuntimeAuthority,
+    terminal: &ContainerObservation,
+) -> Result<RuntimeObservationV1> {
+    terminal.validate_terminal(binding.kind, &owned.observation)?;
+    let observed = managed::observation_dto(worker, terminal)?;
+    let started = chrono::DateTime::parse_from_rfc3339(
+        worker
+            .observed_started_at
+            .as_deref()
+            .context("acknowledged worker start is missing")?,
+    )?;
+    ensure!(
+        started.timestamp() > 0
+            && terminal.process.started_at == Some(started)
+            && owned.handle.authority_fingerprint() == binding.fingerprint()
+            && owned.handle.operation_id().to_string() == worker.admission_operation_id
+            && owned.handle.session_id().to_string() == worker.launch.session_id
+            && worker.launch.authority_id == binding.authority_id.to_string()
+            && worker.attempt.container_id.as_deref() == Some(owned.handle.id())
+            && worker.attempt.created_inspection.as_ref() == Some(&observed.inspection)
+            && terminal.configuration_fingerprint == owned.observation.configuration_fingerprint,
+        "recovered terminal differs from the acknowledged worker or its original start"
+    );
+    Ok(observed)
+}
+
+/// An acknowledged Running on the original claim remains evidence after the terminal ACK.
+fn has_acknowledged_running(draft: &Draft, worker: &WorkerV1) -> bool {
+    draft.operations.iter().any(|operation| {
+        let Operation::WorkerMutation {
+            request,
+            response: Some(response),
+        } = operation
+        else {
+            return false;
+        };
+        let WorkerTransitionV1::Observe { observation } = &request.transition else {
+            return false;
+        };
+        request.worker_id == worker.worker_id
+            && request.attempt_id == worker.attempt.attempt_id
+            && response.receipt.operation_id == request.operation_id
+            && matches!(
+                response.worker.state,
+                WorkerStateV1::Running | WorkerStateV1::Stopping
+            )
+            && response.worker.quota_held
+            && response.worker.worker_id == worker.worker_id
+            && response.worker.attempt == worker.attempt
+            && response.worker.last_observation.as_ref() == Some(observation)
+            && response.worker.observed_started_at == worker.observed_started_at
+            && worker.observed_started_at.is_some()
+            && worker.attempt.start_operation_id.is_some()
+            && observation.status == RuntimeStatusV1::Running
+            && observation.running == Some(true)
+            && worker.attempt.created_inspection.as_ref() == Some(&observation.inspection)
+    })
+}
+
+fn matches_terminal_ack(worker: &WorkerV1, observed: RuntimeObservationV1) -> bool {
+    worker.state == WorkerStateV1::Terminal
+        && !worker.quota_held
+        && crate::broker::cold_terminal::corroborates_terminal_sample(
+            worker.last_observation.as_ref(),
+            &observed,
+        )
+}
+
+fn observation_only_coverage(draft: &Draft) -> Result<crate::model::Event> {
+    let coverage = CoverageFactsV1 {
+        version: 1,
+        normalized_events: None,
+        maximum_events: crate::adapters::MAX_EVENTS_PER_CAPTURE,
+        event_limit_reached: None,
+        stdout_truncated: None,
+        unterminated_final_line_omitted: None,
+        nested_authorization: false,
+        raw_output_capture: draft.run.options().capture_output,
+    };
+    let mut event: crate::model::Event = serde_json::from_value(crate::runner::event(
+        &draft.run.plan,
+        "observer.coverage",
+        serde_json::to_value(coverage)?,
+    ))?;
+    event.coverage = "partial".into();
+    Ok(event)
+}
 
 fn confirmed_result_observation(
     data: &serde_json::Value,
@@ -38,13 +224,140 @@ fn confirmed_result_observation(
     Ok(observed)
 }
 
+fn validate_result_scope(draft: &Draft, event: &crate::model::Event) -> Result<()> {
+    event.validate()?;
+    let request = &draft.run.plan.request;
+    ensure!(
+        event.kind == "broker.batch.result"
+            && event.source == "runner"
+            && event.provenance == "observed"
+            && event.coverage == "observed"
+            && event.session_id == request.session_id
+            && event.project_id == request.project_id
+            && event.sandbox_id == request.sandbox_id
+            && event.agent_id == request.agent_id
+            && event.correlation_id == request.correlation_id
+            && event.trace_id == request.trace_id,
+        "batch result differs from the retained request"
+    );
+    Ok(())
+}
+
 impl Execution<'_> {
+    pub(super) async fn confirm_recovered_full3_result(
+        &self,
+        draft: &Draft,
+        owned: &OwnedContainerSnapshot,
+        runtime: &ManagedRuntime,
+        terminal: &ContainerObservation,
+    ) -> Result<()> {
+        let worker = draft.worker()?;
+        if worker.state == WorkerStateV1::Terminal {
+            // The first Started callback can already observe a finished short worker.
+            let observed = full3_recovered_observation(worker, owned, runtime.binding(), terminal)?;
+            ensure!(
+                matches_terminal_ack(worker, observed),
+                "capture differs from the acknowledged terminal"
+            );
+            return Ok(());
+        }
+        ensure!(
+            matches!(
+                worker.state,
+                WorkerStateV1::Running | WorkerStateV1::Stopping | WorkerStateV1::InDoubt
+            ) && worker.quota_held
+                && !worker.allocation_inconsistent
+                && has_acknowledged_running(draft, worker),
+            "recovered worker lacks an acknowledged running allocation"
+        );
+        // A capture prepared before the terminal exchange supplies the original
+        // sample time. Reinspect the same outcome before submitting that sample.
+        let retained = draft
+            .run
+            .plan
+            .managed
+            .as_ref()
+            .and_then(|managed| managed.output_event.as_ref())
+            .map(|event| {
+                confirmed_result_observation(
+                    &retained_result(event)?["data"],
+                    &worker.worker_id,
+                    &worker.attempt.attempt_id,
+                    owned.handle.id(),
+                    terminal,
+                )
+            })
+            .transpose()?;
+        let observation = full3_recovered_observation(
+            worker,
+            owned,
+            runtime.binding(),
+            retained.as_ref().unwrap_or(terminal),
+        )?;
+        self.generation_current()?;
+        let acknowledged = self
+            .mutate(WorkerTransitionV1::Observe {
+                observation: observation.clone(),
+            })
+            .await
+            .context(diagnostics::BrokerStep::TerminalObservationAck)?;
+        ensure!(
+            acknowledged.worker_id == worker.worker_id
+                && acknowledged.attempt == worker.attempt
+                && acknowledged.state == WorkerStateV1::Terminal
+                && !acknowledged.quota_held
+                && acknowledged.last_observation.as_ref() == Some(&observation),
+            anyhow!("recovered worker terminal is not centrally acknowledged")
+                .context(diagnostics::BrokerStep::TerminalObservationAck)
+        );
+        self.save_observed_result(terminal).await?;
+        Ok(())
+    }
+
+    /// A lost terminal reply can be replayed by the Full writer before a result exists.
+    /// Corroborate the retained observation before publishing fresh, observation-only evidence.
+    pub(super) async fn recover_missing_full3_result(
+        &self,
+        draft: &Draft,
+        runtime: &ManagedRuntime,
+    ) -> Result<()> {
+        let managed = draft
+            .run
+            .plan
+            .managed
+            .as_ref()
+            .context("managed state is missing")?;
+        let worker = draft.worker()?;
+        if managed.output_event.is_some() || worker.cleanup_removed == Some(true) {
+            return Ok(());
+        }
+        if !has_acknowledged_running(draft, worker) {
+            return Ok(());
+        }
+        let owned = managed
+            .owned
+            .as_ref()
+            .context("retained worker ownership is missing")?;
+        self.restore_claimed_worker_slot(draft, runtime, owned)
+            .await?;
+        let terminal = runtime.resume_terminal(&owned.handle).await?;
+        let observed = full3_recovered_observation(worker, owned, runtime.binding(), &terminal)?;
+        ensure!(
+            matches_terminal_ack(worker, observed),
+            "runtime differs from the acknowledged terminal observation"
+        );
+        self.generation_current()?;
+        self.save_observed_result(&terminal).await?;
+        Ok(())
+    }
+
     pub(super) async fn save_worker_result(
         &self,
-        retained: &ManagedPrearmedExecution,
+        terminal: &ContainerObservation,
+        transport: &crate::runtime::PrearmedExecutionResult,
         live_activity: bool,
     ) -> Result<()> {
-        let (_, draft) = self.load().await?;
+        let (job, draft) = self.load().await?;
         if draft
             .run
             .plan
@@ -72,12 +385,12 @@ impl Execution<'_> {
             version: 1,
             worker_id: worker.worker_id.clone(),
             attempt_id: worker.attempt.attempt_id.clone(),
-            observation: retained.terminal().clone(),
+            observation: terminal.clone(),
             transport: Some(TransportFactsV1 {
-                exit_code: retained.result().transport_exit_code,
-                duration_ms_decimal: retained.result().duration_ms.to_string(),
-                stdout: capture(&retained.result().stdout),
-                stderr: capture(&retained.result().stderr),
+                exit_code: transport.transport_exit_code,
+                duration_ms_decimal: transport.duration_ms.to_string(),
+                stdout: capture(&transport.stdout),
+                stderr: capture(&transport.stderr),
             }),
         };
         let mut event = crate::runner::event(
@@ -105,8 +418,8 @@ impl Execution<'_> {
         // byte and truncation facts.
         let mut normalized = crate::adapters::parse_redacted_capture(
             &draft.run.options().provider,
-            &retained.result().stdout.bytes,
-            retained.result().stdout.truncated,
+            &transport.stdout.bytes,
+            transport.stdout.truncated,
             &adapter_context,
             &self.client.redactor,
         );
@@ -130,7 +443,7 @@ impl Execution<'_> {
             normalized_events: Some(events.len()),
             maximum_events: crate::adapters::MAX_EVENTS_PER_CAPTURE,
             event_limit_reached: Some(events.len() == crate::adapters::MAX_EVENTS_PER_CAPTURE),
-            stdout_truncated: Some(retained.result().stdout.truncated),
+            stdout_truncated: Some(transport.stdout.truncated),
             unterminated_final_line_omitted: Some(normalized.unterminated_final_line_omitted),
             nested_authorization: false,
             raw_output_capture: draft.run.options().capture_output,
@@ -142,6 +455,7 @@ impl Execution<'_> {
         ))?;
         coverage.coverage = "partial".into();
         events.push(coverage);
+        let full3 = self.executor.enforcer.full3().is_some();
         events.push(typed);
         let events = events
             .into_iter()
@@ -151,12 +465,19 @@ impl Execution<'_> {
                 )?)
             })
             .collect::<Result<Vec<crate::model::Event>>>()?;
-        // One durable revision freezes the whole bounded capture batch before
-        // its first POST. A crash cannot leave a falsely complete partial batch.
-        self.executor
-            .writer
-            .enqueue_events(self.operation, events)
-            .await?;
+        let private = if full3 {
+            let prepared = PreparedCaptureV1 {
+                full3_capture_v1: events,
+            };
+            prepared.validate(&job, &draft)?;
+            serde_json::to_value(prepared)?
+        } else {
+            self.executor
+                .writer
+                .enqueue_events(self.operation, events)
+                .await?;
+            event
+        };
         self.patch(|draft| {
             let managed = draft
                 .run
@@ -165,9 +486,9 @@ impl Execution<'_> {
                 .as_mut()
                 .context("managed result disappeared")?;
             if let Some(previous) = &managed.output_event {
-                ensure!(same(previous, &event)?, "terminal result already differs");
+                ensure!(same(previous, &private)?, "terminal result already differs");
             }
-            managed.output_event = Some(event.clone());
+            managed.output_event = Some(private.clone());
             managed.output_acknowledged = false;
             managed.result = None;
             Ok(())
@@ -186,22 +507,8 @@ impl Execution<'_> {
             .container_id
             .as_deref()
             .context("worker has no retained container")?;
-        let request = &draft.run.plan.request;
         let confirm = |event: &crate::model::Event| {
-            event.validate()?;
-            ensure!(
-                event.kind == "broker.batch.result"
-                    && event.source == "runner"
-                    && event.provenance == "observed"
-                    && event.coverage == "observed"
-                    && event.session_id == request.session_id
-                    && event.project_id == request.project_id
-                    && event.sandbox_id == request.sandbox_id
-                    && event.agent_id == request.agent_id
-                    && event.correlation_id == request.correlation_id
-                    && event.trace_id == request.trace_id,
-                "batch result differs from the retained request"
-            );
+            validate_result_scope(&draft, event)?;
             confirmed_result_observation(
                 &event.data,
                 &worker.worker_id,
@@ -225,7 +532,7 @@ impl Execution<'_> {
             .as_ref()
             .and_then(|managed| managed.output_event.as_ref())
         {
-            let event = serde_json::from_value(event.clone())?;
+            let event = serde_json::from_value(retained_result(event)?.clone())?;
             let observed = confirm(&event)?;
             if let Some(outbox) = outbox_result {
                 ensure!(
@@ -252,26 +559,13 @@ impl Execution<'_> {
                     serde_json::to_value(facts)?,
                 )))?;
             let observed = confirm(&event)?;
-            let coverage = CoverageFactsV1 {
-                version: 1,
-                normalized_events: None,
-                maximum_events: crate::adapters::MAX_EVENTS_PER_CAPTURE,
-                event_limit_reached: None,
-                stdout_truncated: None,
-                unterminated_final_line_omitted: None,
-                nested_authorization: false,
-                raw_output_capture: draft.run.options().capture_output,
-            };
-            let mut coverage: crate::model::Event = serde_json::from_value(crate::runner::event(
-                &draft.run.plan,
-                "observer.coverage",
-                serde_json::to_value(coverage)?,
-            ))?;
-            coverage.coverage = "partial".into();
-            self.executor
-                .writer
-                .enqueue_events(self.operation, vec![coverage, event.clone()])
-                .await?;
+            if self.executor.enforcer.full3().is_none() {
+                let coverage = observation_only_coverage(&draft)?;
+                self.executor
+                    .writer
+                    .enqueue_events(self.operation, vec![coverage, event.clone()])
+                    .await?;
+            }
             (event, observed)
         };
         let event = serde_json::to_value(event)?;
@@ -294,8 +588,79 @@ impl Execution<'_> {
         Ok(observed)
     }
 
+    fn full3_result_deliverable(
+        &self,
+        draft: &Draft,
+        event: &crate::model::Event,
+    ) -> Result<EventDelivery> {
+        if event.kind != "broker.batch.result" || self.executor.enforcer.full3().is_none() {
+            return Ok(EventDelivery::Ready);
+        }
+        validate_result_scope(draft, event)?;
+        let worker = draft.worker()?;
+        if worker.state != WorkerStateV1::Terminal || worker.quota_held {
+            return Ok(EventDelivery::AwaitTerminal);
+        }
+        let managed = draft
+            .run
+            .plan
+            .managed
+            .as_ref()
+            .context("managed result is missing")?;
+        if let Some(private) = &managed.output_event {
+            ensure!(
+                same(retained_result(private)?, event)?,
+                "private and pending worker results differ"
+            );
+        }
+        let facts: BatchResultFactsV1 = serde_json::from_value(event.data.clone())?;
+        let owned = managed
+            .owned
+            .as_ref()
+            .context("retained worker ownership is missing")?;
+        let binding = managed
+            .binding
+            .as_ref()
+            .context("retained worker binding is missing")?;
+        let observed = full3_recovered_observation(worker, owned, binding, &facts.observation)?;
+        let retained = worker
+            .last_observation
+            .as_ref()
+            .context("terminal observation is missing")?;
+        ensure!(
+            facts.version == 1
+                && facts.worker_id == worker.worker_id
+                && facts.attempt_id == worker.attempt.attempt_id
+                && matches_terminal_ack(worker, observed),
+            "worker result differs from the terminal observation"
+        );
+        // The strict checkpoint read has already verified each receipt's input hash,
+        // operation, revision and exact projected worker. Select the matching Observe.
+        for operation in draft.operations.iter().rev() {
+            let Operation::WorkerMutation {
+                request,
+                response: Some(ack),
+            } = operation
+            else {
+                continue;
+            };
+            if let WorkerTransitionV1::Observe { observation } = &request.transition
+                && observation == retained
+                && ack.worker.worker_id == worker.worker_id
+                && ack.worker.attempt == worker.attempt
+                && ack.worker.state == WorkerStateV1::Terminal
+                && !ack.worker.quota_held
+            {
+                return Ok(EventDelivery::AfterTerminal(ack.receipt.audit_seq));
+            }
+        }
+        Err(anyhow!(
+            "worker result lacks its exact terminal acknowledgement"
+        ))
+    }
+
     pub(super) async fn post_worker_result(&self) -> Result<()> {
-        let (_, draft) = self.load().await?;
+        let (job, draft) = self.load().await?;
         let managed = draft
             .run
             .plan
@@ -305,16 +670,81 @@ impl Execution<'_> {
         if managed.output_acknowledged {
             return Ok(());
         }
-        let Some(event) = managed.output_event.clone() else {
+        let Some(private) = managed.output_event.as_ref() else {
             // Attach output lost across a process crash is unknown. A later
             // terminal observation cannot reconstruct historical captures.
             return Ok(());
         };
-        self.executor
-            .writer
-            .enqueue_event(self.operation, serde_json::from_value(event.clone())?)
-            .await?;
+        let event = retained_result(private)?;
+        let typed: crate::model::Event = serde_json::from_value(event.clone())?;
+        ensure!(
+            typed.kind == "broker.batch.result",
+            "private worker result has a different event kind"
+        );
+        let delivery = self.full3_result_deliverable(&draft, &typed)?;
+        ensure!(
+            !matches!(delivery, EventDelivery::AwaitTerminal),
+            "worker result awaits its terminal acknowledgement"
+        );
+        let coverage_missing = self.executor.enforcer.full3().is_some()
+            && !job
+                .broker_checkpoint_v4()
+                .into_iter()
+                .flat_map(|v4| v4.events())
+                .any(|entry| entry.event().kind == "observer.coverage");
+        let event_id = Uuid::parse_str(&typed.id)?;
+        if private.get("full3_capture_v1").is_some() {
+            ensure!(
+                self.executor.enforcer.full3().is_some(),
+                "prepared Full3 capture requires its Full writer"
+            );
+            let prepared: PreparedCaptureV1 = serde_json::from_value(private.clone())?;
+            prepared.validate(&job, &draft)?;
+            let mut records = prepared.full3_capture_v1;
+            let pair = records.split_off(records.len() - 2);
+            // The restricted cold owner can acknowledge only the coverage/result pair.
+            // Finish any normalized records first; replay uses their frozen IDs/bodies.
+            if !records.is_empty() {
+                self.executor
+                    .writer
+                    .enqueue_events(self.operation, records)
+                    .await?;
+                self.replay_events().await?;
+            }
+            self.executor
+                .writer
+                .enqueue_events(self.operation, pair)
+                .await?;
+        } else if coverage_missing {
+            let facts: BatchResultFactsV1 = serde_json::from_value(typed.data.clone())?;
+            ensure!(
+                facts.transport.is_none(),
+                "captured result is missing its measured coverage"
+            );
+            let coverage = observation_only_coverage(&draft)?;
+            self.executor
+                .writer
+                .enqueue_events(self.operation, vec![coverage, typed])
+                .await?;
+        } else {
+            self.executor
+                .writer
+                .enqueue_event(self.operation, typed)
+                .await?;
+        }
         self.replay_events().await?;
+        if let EventDelivery::AfterTerminal(terminal_seq) = delivery {
+            let (confirmed, _) = self.load().await?;
+            ensure!(
+                confirmed
+                    .broker_checkpoint_v4()
+                    .into_iter()
+                    .flat_map(|v4| v4.events())
+                    .any(|entry| entry.event_id() == event_id
+                        && entry.audit_seq().is_some_and(|seq| seq > terminal_seq)),
+                "worker result delivery acknowledgement is missing"
+            );
+        }
         self.patch(|draft| {
             let managed = draft
                 .run
@@ -326,9 +756,11 @@ impl Execution<'_> {
                 managed
                     .output_event
                     .as_ref()
-                    .is_some_and(|current| same(current, &event).unwrap_or(false)),
+                    .is_some_and(|current| current == private
+                        || current == event && managed.output_acknowledged),
                 "pending event changed"
             );
+            managed.output_event = Some(event.clone());
             managed.output_acknowledged = true;
             Ok(())
         })
@@ -336,7 +768,7 @@ impl Execution<'_> {
     }
 
     pub(super) async fn replay_events(&self) -> Result<()> {
-        let (job, _) = self.load().await?;
+        let (job, draft) = self.load().await?;
         let pending = job
             .broker_checkpoint_v4()
             .map(|cp| {
@@ -349,12 +781,22 @@ impl Execution<'_> {
             .unwrap_or_default();
         let mut acknowledgements = Vec::with_capacity(pending.len());
         for entry in pending {
+            let delivery = self.full3_result_deliverable(&draft, entry.event())?;
+            if matches!(delivery, EventDelivery::AwaitTerminal) {
+                continue;
+            }
             let event = serde_json::to_value(entry.event())?;
             let seq = if self.retirement_control_delivery(&job, &entry)? {
                 self.client.post_control_event(event).await?
             } else {
                 self.client.post_event(event).await?
             };
+            if let EventDelivery::AfterTerminal(terminal_seq) = delivery {
+                ensure!(
+                    seq > terminal_seq,
+                    "worker result audit entry precedes its terminal acknowledgement"
+                );
+            }
             acknowledgements.push((entry.event_id(), seq));
         }
         if !acknowledgements.is_empty() {
