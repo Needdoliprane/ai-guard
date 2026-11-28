@@ -438,7 +438,17 @@ après disparition du destinataire de l’issue. Les régressions couvrent
 l’échec avant ou pendant le drain et le refus d’une union divergente.
 Reçu privé `b8c4654a…bb33`, archive `614e32e0…67b8`. La revue de
 ce gel identifie une perte de la garde créatrice si l’émission est
-certainement refusée. Cette reprise reste à éprouver sur le correctif.
+certainement refusée.
+
+`65fdbdc1` (arbre `42ce7a0e`) passe cinq sélecteurs. Après un refus
+de destination, le même UUID et la même inscription sont représentés
+au superviseur. La fixture observe sa fermeture et le passage durable
+à Accepted malgré la perte des notifications. Le prévol exige
+l’acquittement SQLite du rollback avant de confirmer son résultat,
+et la trame privée refuse un champ imprévu dans la demande imbriquée.
+Reçu privé `293a9b55…b13cf`, archive `75a186e1…e4e4`. L’annulation
+avant transfert de la boucle HTTP exige un oracle distinct avec une
+époque conservée pendant le nettoyage.
 
 Le canal CLI doit encore être branché au superviseur. Les chemins de
 publication du changement sur l’union de Stores et de reprise après
