@@ -112,6 +112,8 @@ Sur `ee12975f` (arbre `eec4c9e2`), le test du rejeu pur passe à 8 Mio. Il accep
 
 Le port `59426fff` lit le préfixe frais avec un curseur dans le même snapshot SQL. Il exige deux lignes brutes et vérifie l’absence d’une troisième. Le curseur est vidé avant le décodage, les contrôles de projections et la sortie de la transaction. Le blob `35113a21` est exact dans le composé compilé `36c3e42b` avec `mysql-storage`. Revue statique indépendante et compilation uniquement. Le comportement du curseur sur une instance MySQL reste à qualifier.
 
+Les lecteurs Legacy et Fresh partagent le décodage du singleton sans partager leur politique de format. Legacy demande le format 1. Fresh demande le format 14 ou 15 choisi, le tenant et le namespace attendus. L’oracle de liaison passe sur `8fcd6444` (arbre `44107802`) avec `mysql-storage`. Il vérifie en mémoire les refus croisés, les diagnostics, le cas non lié Legacy et la tête complète. Les deux blobs sont identiques dans `a262ac0d`. La compilation inclut le curseur Fresh. La vérification de l’ancre et des projections d’un historique alimenté à l’ouverture du gateway reste à livrer et qualifier sur MySQL. [Oracles de format et de périmètre](https://github.com/Needdoliprane/ai-guard/actions/runs/46119667627)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
