@@ -247,23 +247,33 @@ ni ajouter des scénarios offensifs inutiles. Réutiliser le mandat et les autor
 déjà établis ; les préciser quand la cible, les effets ou les limites changent,
 sans demander une réapprobation systématique.
 
-Le mandat reste bref et factuel ; chaque délégation en transmet la partie utile
-au sous-agent. Réutiliser ce mini-gabarit, sans inventer les champs manquants :
+**Mandat obligatoire avant chaque affectation ou réaffectation.** L’agent
+principal renseigne ces éléments avec les faits du lot et les transmet au
+sous-agent avant son premier outil.
 
-- **Autorisation et finalité** : demande réelle du mainteneur et sa référence,
-  résultat attendu, comportement à vérifier et critère d'acceptation ;
-- **Checkout** : dépôt, branche/base, fichiers possédés et contrats à lire ;
-- **Surface et données** : cible et périmètre effectivement autorisés, chemins,
-  provenance des fixtures synthétiques ou des données réelles autorisées,
-  sandbox et adresse loopback si utilisées, réseau absent ou destinations autorisées ;
-- **Droits disponibles** : identité, rôles, outils et permissions réellement constatés,
-  distincts des droits demandés ou supposés, avec les inconnues explicites ;
-- **Opérations** : commandes ciblées et effets permis, exclusions réelles
-  (services externes, credentials, mutations de runtime ou suppressions) ;
-- **Validation et limites** : test pertinent, régression minimale, preuve attendue,
-  budgets CPU/RAM/disque/délai, données accessibles et volumes permis,
-  arrêt de la reproduction dès le premier oracle
-  discriminant, au plafond ou au refus. Ne pas inventer un budget non établi.
+- Expliquer l’**objectif et sa raison**. Citer la demande du mainteneur, le
+  comportement à obtenir et la raison du périmètre choisi.
+- Fixer le **périmètre de travail**. Indiquer le dépôt, le commit de départ, la
+  branche ou le worktree, les contrats à lire et les chemins exacts autorisés
+  en lecture et en écriture. Nommer le propriétaire des fichiers partagés.
+- Décrire les **données et l’environnement**. Identifier les fixtures ou données
+  autorisées, la sandbox, l’adresse loopback utilisée et les destinations
+  réseau effectivement autorisées, selon le lot.
+- Borner les **opérations**. Préciser les commandes ou effets permis, les
+  restrictions applicables et les ressources partagées à coordonner.
+- Fixer le **livrable et son acceptation**. Donner le comportement à vérifier,
+  le test ou contrôle ciblé, la preuve à remettre et les limites établies.
+
+Indiquer les rôles, outils et permissions constatés ainsi que les inconnues
+qui affectent le lot. Pour une reproduction, préciser les limites établies de
+temps et de ressources. Arrêter l’essai au premier résultat qui tranche, au
+plafond ou au refus.
+
+Si un fichier, une dépendance ou un effet hors mandat devient nécessaire,
+signaler le besoin précis au coordinateur. Poursuivre les travaux indépendants
+autorisés. Donner en retour les fichiers touchés, les vérifications réellement
+exécutées et les points ouverts. Le coordinateur décide de l’intégration et du
+nettoyage.
 
 Ne qualifier une cible de « locale », « en développement » ou « isolée » que si
 c'est vérifié ; ces mentions ne donnent aucun droit supplémentaire. Une revue
