@@ -198,8 +198,17 @@ en 282,707 s sur macOS ARM64. Le nouveau motif V1 signale un STOP
 après l’entrée du callback Started et avant l’acquittement
 observé côté broker. La revue statique confirme que le témoin
 fort reste lié à l’acquittement et à l’attach d’origine.
-Manifeste `00989f46…b724`. L’oracle ciblé et la qualification
-sur moteur pour ce gel restent à exécuter.
+Manifeste `00989f46…b724`.
+
+Le libtest du même gel `f5c24f40` lie en 468,574 s sur
+macOS ARM64. Le sélecteur exact
+`runtime::managed::preclaim_outcome_tests::joined_stop_requires_acknowledged_started_and_the_original_attach_target`
+passe 1/1 en 1,02 s. La fixture distingue le motif borné après
+entrée du callback du témoin fort après acquittement et sur la
+cible d’origine. Minimum disque 8 548 200 Kio. Reçu
+`f53a8e09…fea0`, archive 5/5 `52e0747f…0be6`.
+Le nouvel essai Docker/Podman et la cause exacte de la
+publication Running sans acquittement restent ouverts.
 
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
