@@ -1,10 +1,11 @@
 use super::*;
 use crate::{
-    api::authenticate_review_runner_fixture,
+    api::{AuthenticatedReviewRunnerCredential, authenticate_review_runner_fixture},
     audit::control16_obligations::legacy_obligations_settled,
     control::review_binding::{
         ReviewBindingRevocationReasonV1, ReviewBindingSnapshotV1, RevokeRunnerReviewBindingV1,
     },
+    human_authority::{HumanAuthorityFailure, OwnedSourceToken},
 };
 use rusqlite::TransactionBehavior;
 use uuid::Uuid;
@@ -97,18 +98,35 @@ fn source15_replays_legacy_and_attributed_cleanup_without_republishing() {
     let runner = authenticate("synthetic-A-runner");
     let other_runner = authenticate("synthetic-B-runner");
     let success = cleanup(&original.worker, None);
-    let (published, generation) = {
+    let discover = |store: &Store, token: &OwnedSourceToken| {
         let epoch = bundle.owner.try_read_epoch().unwrap();
-        let generation = store
-            .modern_discovery_generation(&HumanSourceAccess::read(&epoch, &source).unwrap())
-            .unwrap();
-        let other_generation = other_store
-            .modern_discovery_generation(&HumanSourceAccess::read(&epoch, &other_source).unwrap())
-            .unwrap();
-        let publish = |request: &WorkerMutationV1| {
-            store
-                .publish_worker_cleanup_result_scoped(&epoch, &source, &runner, generation, request)
-        };
+        let access = HumanSourceAccess::read(&epoch, token).unwrap();
+        store.modern_discovery_generation(&access).unwrap()
+    };
+    let generation = discover(store, &source);
+    let other_generation = discover(other_store, &other_source);
+    // Each invocation receives the real epoch of that request. Journal and
+    // preflight assertions run outside its lifetime.
+    let publish_as = |token: &OwnedSourceToken,
+                      credential: &AuthenticatedReviewRunnerCredential,
+                      expected: HumanDiscoveryGeneration,
+                      request: &WorkerMutationV1| {
+        let epoch = bundle.owner.try_read_epoch().unwrap();
+        let result = store
+            .publish_worker_cleanup_result_scoped(&epoch, token, credential, expected, request);
+        if let Err(error) = &result {
+            assert!(
+                !matches!(
+                    error.downcast_ref::<HumanAuthorityFailure>(),
+                    Some(HumanAuthorityFailure::EpochExpired)
+                ),
+                "one cleanup publication exhausted its fresh epoch"
+            );
+        }
+        result
+    };
+    let publish = |request: &WorkerMutationV1| publish_as(&source, &runner, generation, request);
+    let published = {
         assert!(!settled(store));
         let before = head(store);
         assert_eq!(publish(&failure).unwrap().receipt, original.receipt);
@@ -118,41 +136,14 @@ fn source15_replays_legacy_and_attributed_cleanup_without_republishing() {
         assert_eq!(legacy_event.event.data["version"], 1);
         assert!(legacy_event.event.data.get("reporting_runner").is_none());
         assert!(store.mutate_worker(&success).is_err());
-        assert!(
-            store
-                .publish_worker_cleanup_result_scoped(
-                    &epoch,
-                    &other_source,
-                    &runner,
-                    generation,
-                    &failure
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .publish_worker_cleanup_result_scoped(
-                    &epoch,
-                    &source,
-                    &other_runner,
-                    generation,
-                    &failure
-                )
-                .is_err()
-        );
+        assert!(publish_as(&other_source, &runner, generation, &failure).is_err());
+        assert!(publish_as(&source, &other_runner, generation, &failure).is_err());
         assert!(
             generation != other_generation,
             "fixture source B must have different discovery history"
         );
         assert!(
-            store
-                .publish_worker_cleanup_result_scoped(
-                    &epoch,
-                    &source,
-                    &runner,
-                    other_generation,
-                    &success
-                )
+            publish_as(&source, &runner, other_generation, &success)
                 .unwrap_err()
                 .is::<HumanDiscoveryStale>()
         );
@@ -192,16 +183,11 @@ fn source15_replays_legacy_and_attributed_cleanup_without_republishing() {
         );
         assert_eq!(result.worker.cleanup_removed, Some(true));
         assert_eq!(result.worker.revision, original.worker.revision + 1);
-        (result, generation)
+        result
     };
 
     // Lost reply. Recover from the persisted event in a fresh owned epoch.
     let stored = {
-        let epoch = bundle.owner.try_read_epoch().unwrap();
-        let publish = |request: &WorkerMutationV1| {
-            store
-                .publish_worker_cleanup_result_scoped(&epoch, &source, &runner, generation, request)
-        };
         let after = head(store);
         let replayed = publish(&success).unwrap();
         assert_eq!(replayed.receipt, published.receipt);
@@ -311,12 +297,7 @@ fn source15_replays_legacy_and_attributed_cleanup_without_republishing() {
             .unwrap();
     }
     let after_revoke = head(store);
-    let epoch = bundle.owner.try_read_epoch().unwrap();
-    assert!(
-        store
-            .publish_worker_cleanup_result_scoped(&epoch, &source, &runner, generation, &success)
-            .is_err()
-    );
+    assert!(publish(&success).is_err());
     assert_eq!(head(store), after_revoke);
     assert!(settled(store));
 }
