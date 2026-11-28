@@ -64,6 +64,8 @@ La projection de la mutation centrale passe sur `2ecf8aa1` (arbre `aefd52ce`). E
 
 Le Writer StopsOnly conserve le premier corps terminal dans le journal local. Le test `bef88d16` (arbre `a32658d5`) exige une seule écriture lors de deux demandes concurrentes, puis le rejeu exact après un STOP ultérieur et une réouverture. Un corps divergent et une preuve d’une ancienne lease sont refusés. L’outbox, les appels moteur et le quota réel de la fixture sont vérifiés. Le patch correspond à `ffd8f022` avec un réexport G04 différent dans le contexte du gel. Le lot prépare la publication. L’envoi au Core, la validation du reçu et le retrait restent à raccorder. [Rétention de la première observation](https://github.com/Needdoliprane/ai-guard/actions/runs/46099538848)
 
+Le contrôle de la réponse Core passe sur `ddf8bff6` (arbre `15005bed`). Il compare le corps retenu, l’identité de l’opération, la révision, le Worker projeté et la séquence d’audit par rapport au parent exact. Le test de rétention est rejoué sur le même binaire. Les deux fichiers sont identiques dans `8b4f6d4c`. La réponse référence l’événement d’audit. La preuve indépendante de cet événement et de l’allocation, l’envoi et l’acquittement local restent à vérifier. [Reçu terminal exact](https://github.com/Needdoliprane/ai-guard/actions/runs/46100445123)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
