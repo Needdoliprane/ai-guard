@@ -1567,12 +1567,12 @@ impl Service {
         if !capabilities.is_stop_only() {
             return Err(BrokerErrorCodeV1::NeedsReconciliation);
         }
+        let writer = capabilities.stops();
         let expected_scope = canonical(scope).map_err(jobs::journal_error)?;
-        if canonical(capabilities.scope()).map_err(jobs::journal_error)? != expected_scope {
+        if canonical(writer.scope()).map_err(jobs::journal_error)? != expected_scope {
             return Err(BrokerErrorCodeV1::Conflict);
         }
-        let snapshot = capabilities
-            .stops()
+        let snapshot = writer
             .recovery_status(operation)
             .await
             .map_err(jobs::journal_error)?
@@ -1599,8 +1599,7 @@ impl Service {
         })
         .await
         .map_err(|_| BrokerErrorCodeV1::Unavailable)??;
-        let current = capabilities
-            .stops()
+        let current = writer
             .recovery_status(operation)
             .await
             .map_err(jobs::journal_error)?
