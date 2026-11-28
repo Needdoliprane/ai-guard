@@ -1245,6 +1245,8 @@ impl JoinedPrearmedStop {
     ) -> bool {
         &self.authority == authority
             && self.created.handle == owned.handle
+            && self.created.observation.configuration_fingerprint
+                == owned.observation.configuration_fingerprint
             && self
                 .created
                 .observation

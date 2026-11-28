@@ -268,6 +268,15 @@ mod preclaim_outcome_tests {
             let joined = joined.context("missing original joined attach")?;
             let mut owned = original.context("missing original Created")?;
             assert!(joined.matches_target(managed.binding(), &owned));
+            let mut missing_configuration = owned.clone();
+            assert!(
+                missing_configuration
+                    .observation
+                    .configuration_fingerprint
+                    .take()
+                    .is_some()
+            );
+            assert!(!joined.matches_target(managed.binding(), &missing_configuration));
             let mut other_authority = managed.binding().clone();
             other_authority.invocation = None;
             assert_eq!(
