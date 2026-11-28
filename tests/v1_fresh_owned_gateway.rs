@@ -3,9 +3,11 @@
 use agentsandbox::{
     audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG,
     identity::{
-        HumanCapabilityV1, HumanIdentityV1, IdentityChangeV1, IdentityReceiptV1,
-        LocalHumanProvisionV1,
+        HumanCapabilityV1, HumanContextV1, HumanIdentityV1, HumanPageV1, HumanReadReceiptV1,
+        HumanResourceItemV1, IdentityChangeV1, IdentityReceiptV1, LocalHumanProvisionV1,
+        MembershipV1,
     },
+    model::Event,
     policy::Policy,
 };
 use anyhow::{Context, Result, ensure};
@@ -232,6 +234,70 @@ async fn operator_identity(gateway: &Gateway, credential: &Path) -> Result<Human
     Ok(identity)
 }
 
+async fn operator_resources(
+    gateway: &Gateway,
+    credential: &Path,
+    context: &HumanContextV1,
+) -> Result<HumanReadReceiptV1> {
+    let output = run(
+        cli()
+            .args([
+                "human",
+                "resources",
+                "--gateway",
+                &gateway.origin,
+                "--context",
+                &context.id,
+            ])
+            .arg("--credential-file")
+            .arg(credential),
+        "read the local operator's authorized resources",
+    )
+    .await?;
+    let page: HumanPageV1<HumanResourceItemV1> = serde_json::from_slice(&output)?;
+    ensure!(
+        page.version == 1
+            && page.context_id == context.id
+            && page.authorization_version == context.authorization_version
+            && page.coverage == "authorized_selection"
+            && page.items.is_empty()
+            && !page.has_more
+            && page.next_cursor.is_none(),
+        "expected the empty authorized resource page for the fresh enrollment"
+    );
+    Ok(page.read_receipt)
+}
+
+fn durable_resources_read(
+    database: &Path,
+    receipt: &HumanReadReceiptV1,
+    membership: &MembershipV1,
+    context: &HumanContextV1,
+) -> Result<(i64, String)> {
+    let (sequence, hash, received, payload): (i64, String, String, String) = readonly(database)?
+        .query_row(
+            "SELECT seq,hash,received_at,payload FROM events WHERE id=?1",
+            [&receipt.audit_event_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    let event: Event = serde_json::from_str(&payload)?;
+    ensure!(
+        sequence > 0
+            && event.id == receipt.audit_event_id
+            && received == receipt.received_at
+            && event.kind == "control.identity.access"
+            && event.data["request_id"] == receipt.request_id
+            && event.data["action"] == "resources"
+            && event.data["principal"] == serde_json::to_value(&membership.principal)?
+            && event.data["membership_id"] == membership.membership_id
+            && event.data["membership_revision"] == membership.revision
+            && event.data["mode"] == serde_json::to_value(context.mode)?
+            && event.data["result_count"] == 0,
+        "resource read receipt differs from the enrolled operator's committed event"
+    );
+    Ok((sequence, hash))
+}
+
 #[tokio::test]
 async fn fresh_owned_gateway_reopens_the_audited_local_operator() -> Result<()> {
     let fixture = tempfile::Builder::new()
@@ -276,6 +342,9 @@ async fn fresh_owned_gateway_reopens_the_audited_local_operator() -> Result<()> 
     let IdentityChangeV1::Credential { binding, .. } = &provision.mutations[1].change else {
         anyhow::bail!("expected the second mutation to enroll the local credential");
     };
+    let IdentityChangeV1::Membership { membership, .. } = &provision.mutations[2].change else {
+        anyhow::bail!("expected the third mutation to enroll the local membership");
+    };
 
     let database = directory.join("events.sqlite");
     let namespace: Uuid = {
@@ -304,12 +373,23 @@ async fn fresh_owned_gateway_reopens_the_audited_local_operator() -> Result<()> 
     let first = operator_identity(&gateway, &operator.credential_file).await?;
     ensure!(
         first.principal == binding.principal
+            && first.principal == membership.principal
             && first.authentication.credential_id == binding.credential_id,
         "gateway identity does not come from the audited enrollment"
     );
+    let context = first
+        .contexts
+        .first()
+        .context("missing initial operator context")?;
+    let receipt = operator_resources(&gateway, &operator.credential_file, context).await?;
+    let committed = durable_resources_read(&database, &receipt, membership, context)?;
     gateway.stop().await?;
     let gateway = Gateway::start(&installation, &policy).await?;
     let reopened = operator_identity(&gateway, &operator.credential_file).await?;
+    ensure!(
+        durable_resources_read(&database, &receipt, membership, context)? == committed,
+        "gateway restart changed the original resource audit sequence or hash"
+    );
     gateway.stop().await?;
     ensure!(
         reopened.principal == first.principal
