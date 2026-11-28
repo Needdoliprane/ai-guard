@@ -102,6 +102,16 @@ d’une réponse START en vol et le nombre d’émissions restent hors de
 ce scénario. Exécution du conducteur moteur `NOT_RUN`. Reçu
 `d3d6d2d1…95e0`, archive `8a271180…0481`.
 
+Le prévol local du 28 novembre interroge le socket Unix Docker
+sélectionné en lecture seule. Docker répond en version 29.9.3,
+API 1.56, Linux ARM64. L’inspection du pin prévu
+`sha256:fce88d6373b2dcc30e2612b44a9e508371796120c1bc4c58cd1912f5834549bc`
+retourne `No such image`. L’archive historique référencée par le
+registre n’a pas été retrouvée dans les archives locales vérifiées.
+Une nouvelle préparation demande un ID distinct, une provenance
+attestée et une sélection explicite. Aucun conteneur créé ni
+conducteur moteur exécuté. G09 conserve son résultat FAIL.
+
 Sur `6e8b64de` (arbre `c796293c`), les deux scénarios prouvent la réception de STOP et la sortie du témoin exact. Le Store conserve pourtant le worker `Running` et le quota retenu. Les deux fermetures sont confirmées et les deux tests restent en échec. Reçu privé, SHA-256 `5d50567a97be169d40171be5a4c4e65f8201493af5faa28b996351703ffc6879`. [Diagnostic de convergence](https://github.com/Needdoliprane/ai-guard/actions/runs/46083957762)
 
 [Les deux oracles de lecture Legacy](https://github.com/Needdoliprane/ai-guard/actions/runs/46085384792) passent sur `5561d833` (arbre `789b2b97`). Le journal rouvert associe le STOP confirmé au claim exact du worker Legacy. Un Arm d’Import seul est refusé. Le port `008275a7` compile avec le reste du candidat. Le diagnostic Full3 demeure FAIL. La vérification de l’instance courante et la publication durable de son observation terminale restent à mettre en œuvre.
@@ -646,6 +656,14 @@ Minimum 8 987 784 Kio. Reçu `8320bc6a…2840`, archive
 développement. Le journal d’intention d’union, le démarrage
 opérateur normal et la migration des configurations existantes
 gardent leurs recettes distinctes.
+
+Deux sélecteurs supplémentaires passent sur le même libtest archivé
+`121fa292…b41c`, chacun 1/1. Le premier vérifie que seule l’acceptation
+initiale donne la garde de l’opération. Le second exige l’état
+Accepted canonique pour restituer la sortie retenue et refuse les
+états portant une publication en attente ou un reçu. Reçu privé
+`722f1862…bc5`, archive `976aa859…88cf`. Ces deux résultats
+restent attachés à `a28961d7`.
 
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests

@@ -1943,8 +1943,8 @@ La configuration privée du tenant fixe explicitement
 Ce choix permet d’adapter la capacité au tenant. Le gateway
 conserve les bornes du contrat, de 1 à 4 096 flux ouverts et des
 flux ouverts à 100 000 flux conservés. La migration exige le
-couple complet pour chaque Store de l’union. Auth5 garde son
-traitement distinct.
+couple complet pour chaque Store de l’union, sans valeur par
+défaut ni profil commun. Auth5 garde son traitement distinct.
 
 Le contrôle résout les valeurs depuis les fichiers privés
 retenus et les lie à la génération et à l’empreinte versionnée
