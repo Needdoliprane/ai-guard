@@ -4,7 +4,7 @@ Les exigences détaillées G01–G12 sont conservées dans le [document racine](
 
 La [reprise de l’audit fonctionnel du 18 novembre](VALIDATION.md#18-novembre-2026--reprise-de-laudit-fonctionnel) consigne les résultats du checkout principal et les écarts encore ouverts. Les états de qualification ci-dessous restent ouverts.
 
-Pour le stockage V1, appliquer la [décision d'initialisation native](DECISIONS.md#28-novembre-2026--initialisation-native-du-stockage-v1). Le démarrage et la réouverture sur une base V1 neuve restent à valider. Les résultats de migration ci-dessous conservent leur portée historique.
+Pour le stockage V1, appliquer la [décision d'initialisation native](DECISIONS.md#28-novembre-2026--initialisation-native-du-stockage-v1). Le démarrage SQLite Store15 et la connexion nominative après réouverture ont un premier résultat processus sur `7e14109b`. Les profils de distribution et E2 gardent leurs recettes propres. Les résultats de migration ci-dessous conservent leur portée historique. [Validation du démarrage](VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
 
 | Gate | Exigence | État de qualification courant |
 |---|---|---|
