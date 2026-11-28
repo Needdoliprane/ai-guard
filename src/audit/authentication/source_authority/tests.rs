@@ -8,9 +8,9 @@ fn anchor_rejects_sqlite_version_in_the_logical_format_field() {
         anchor: SourceAnchor {
             version: 1,
             protocol: PROTOCOL.into(),
-            from_format: 4,
+            from_format: Some(4),
             format: 1_000_005,
-            migration_id: Uuid::new_v4(),
+            migration_id: Some(Uuid::new_v4()),
             installation_id: Uuid::new_v4(),
             source_id: Uuid::new_v4(),
             durable_namespace_id: Uuid::new_v4(),

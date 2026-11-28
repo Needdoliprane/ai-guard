@@ -6,10 +6,10 @@ use super::source_authority::{
 };
 use super::*;
 use crate::{
-    audit::storage::{StoreStorage, verify_connection_main},
+    audit::storage::{InitializationGuard, StoreStorage, verify_connection_main},
     control_fs::Directory,
     human_authority::{
-        HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedSourceToken,
+        HumanSourceDescriptorV1, HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedSourceToken,
         maintenance::HumanMaintenanceSourceToken,
     },
 };
@@ -70,7 +70,7 @@ fn match_maintenance(checked: &format::Replay, token: &HumanMaintenanceSourceTok
     authority::exact(checked.verified.namespace_id == d.durable_namespace_id)?;
     if let Some(snapshot) = &checked.authority {
         authority::exact(
-            snapshot.anchor.migration_id == token.migration_id()
+            snapshot.anchor.migration_id == Some(token.migration_id())
                 && snapshot.anchor.source_id == d.source_id
                 && snapshot.anchor.installation_id == d.installation_id
                 && snapshot.anchor.durable_namespace_id == d.durable_namespace_id,
@@ -132,7 +132,27 @@ fn open_review(
     modern_only: bool,
 ) -> Result<DurableAuthenticationAudit> {
     format::validate_policy(installation, &policy, &redactor)?;
-    let (backing, _initialization) = StoreStorage::open_existing(path)?;
+    let (backing, initialization) = StoreStorage::open_existing(path)?;
+    open_review_prepared(
+        backing,
+        &initialization,
+        installation,
+        policy,
+        redactor,
+        check,
+        modern_only,
+    )
+}
+
+fn open_review_prepared(
+    backing: StoreStorage,
+    _initialization: &InitializationGuard,
+    installation: Uuid,
+    policy: AuthenticationAuditPolicyV1,
+    redactor: Redactor,
+    check: impl Fn(&StoreStorage, &Connection) -> Result<()>,
+    modern_only: bool,
+) -> Result<DurableAuthenticationAudit> {
     let mut probe = modern_connection(&backing, true, Duration::ZERO)?;
     check(&backing, &probe)?;
     let probe_tx = probe.transaction_with_behavior(TransactionBehavior::Deferred)?;
@@ -194,6 +214,75 @@ fn open_review(
         redactor,
         checked.verified,
     ))
+}
+
+fn replay_descriptor(
+    audit: &DurableAuthenticationAudit,
+    descriptor: &HumanSourceDescriptorV1,
+) -> Result<format::Replay> {
+    let state = audit
+        .state
+        .try_lock()
+        .map_err(|_| AuthenticationSourceFailure::Busy)?;
+    let tx = Transaction::new_unchecked(&state.db, TransactionBehavior::Deferred)?;
+    verify_connection_main(&audit.backing, &tx)?;
+    let checked = format::replay_review(
+        &tx,
+        audit.installation_id,
+        &audit.policy,
+        &audit.redactor,
+        Some(&state.floor),
+    )?;
+    authority::exact(checked.verified.namespace_id == descriptor.durable_namespace_id)?;
+    checked
+        .authority
+        .as_ref()
+        .ok_or(AuthenticationSourceFailure::Required)?
+        .match_descriptor(descriptor)?;
+    verify_connection_main(&audit.backing, &tx)?;
+    tx.commit()?;
+    Ok(checked)
+}
+
+pub(super) fn confirm_fresh(
+    backing: StoreStorage,
+    initialization: &InitializationGuard,
+    descriptor: &HumanSourceDescriptorV1,
+    policy: AuthenticationAuditPolicyV1,
+    capacity: &AuthenticationCapacityPlanV1,
+    redactor: Redactor,
+) -> Result<()> {
+    // Reopen the closed creation inode through the modern startup VFS path
+    // while the same initialization lock still excludes cooperating opens.
+    let audit = open_review_prepared(
+        backing,
+        initialization,
+        descriptor.installation_id,
+        policy,
+        redactor,
+        |backing, db| {
+            authority::exact(backing.retained_binding()? == descriptor.storage_binding)?;
+            verify_connection_main(backing, db)
+        },
+        true,
+    )?;
+    let checked = replay_descriptor(&audit, descriptor)?;
+    let snapshot = checked
+        .authority
+        .ok_or(AuthenticationSourceFailure::Required)?;
+    authority::exact(
+        snapshot.anchor.version == 2
+            && snapshot.incarnation.is_none()
+            && checked.verified.records == 3
+            && checked.verified.head == snapshot.anchor_receipt
+            && checked.budget.plan.as_ref() == Some(capacity),
+    )?;
+    let state = audit
+        .state
+        .into_inner()
+        .map_err(|_| AuthenticationSourceFailure::Busy)?;
+    state.db.close().map_err(|(_, error)| error)?;
+    authority::exact(audit.backing.retained_binding()? == descriptor.storage_binding)
 }
 
 pub(crate) struct AuthenticationReviewMaintenance {
@@ -531,9 +620,9 @@ impl AuthenticationMaintenanceWriter<'_, '_> {
             anchor: SourceAnchor {
                 version: 1,
                 protocol: authority::PROTOCOL.into(),
-                from_format: 4,
+                from_format: Some(4),
                 format: 5,
-                migration_id: self.token.migration_id(),
+                migration_id: Some(self.token.migration_id()),
                 installation_id: d.installation_id,
                 source_id: d.source_id,
                 durable_namespace_id: d.durable_namespace_id,
@@ -961,27 +1050,7 @@ impl AuthenticationAudit {
             |backing, db| authority::physical(backing, db, source),
             true,
         )?;
-        {
-            let state = audit
-                .state
-                .try_lock()
-                .map_err(|_| AuthenticationSourceFailure::Busy)?;
-            let checked = format::replay_review(
-                &state.db,
-                installation_id,
-                &audit.policy,
-                &audit.redactor,
-                Some(&state.floor),
-            )?;
-            authority::exact(
-                checked.verified.namespace_id == source.descriptor().durable_namespace_id,
-            )?;
-            checked
-                .authority
-                .as_ref()
-                .ok_or(AuthenticationSourceFailure::Required)?
-                .match_anchor(source)?;
-        }
+        replay_descriptor(&audit, source.descriptor())?;
         source.revalidate_authority()?;
         Ok(AuthenticationReviewStartup {
             audit,

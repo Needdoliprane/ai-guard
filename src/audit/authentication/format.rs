@@ -13,7 +13,8 @@ pub(super) const HUMAN_AUTHORITY_VERSION: i64 = 1_000_005;
 pub(super) const APPLICATION_ID: i64 = 0x4149_4741; // AIGA
 const PURPOSE: &str = "authentication_audit_v1";
 const MAX_PAYLOAD_BYTES: usize = 32_768;
-const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+pub(super) const ZERO_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
 const SCHEMA: [(&str, &str); 3] = [
     (
@@ -473,7 +474,7 @@ fn validate_schema_mode(db: &Connection, modern: bool) -> Result<()> {
     Ok(())
 }
 
-fn genesis_payload(
+pub(super) fn genesis_payload(
     installation_id: Uuid,
     namespace_id: Uuid,
     policy: &AuthenticationAuditPolicyV1,
@@ -503,8 +504,18 @@ pub(super) fn validate_new_v4(
     validate_policy(installation_id, policy, redactor)?;
     let genesis = genesis_payload(installation_id, Uuid::from_u128(1), policy, redactor)?;
     let plan_payload = checked_json(&Entry::CapacityPlan { plan: plan.clone() }, redactor)?;
-    // Reuse the actual plan funding transition, not a second setup formula.
-    budget::BudgetReplay::default().install(
+    fund_new_plan(policy, plan, &genesis, &plan_payload)?;
+    Ok(())
+}
+
+pub(super) fn fund_new_plan(
+    policy: &AuthenticationAuditPolicyV1,
+    plan: &AuthenticationCapacityPlanV1,
+    genesis: &str,
+    plan_payload: &str,
+) -> Result<budget::BudgetReplay> {
+    let mut budget = budget::BudgetReplay::default();
+    budget.install(
         plan.clone(),
         std::iter::empty(),
         2,
@@ -512,7 +523,8 @@ pub(super) fn validate_new_v4(
             .checked_add(plan_payload.len() as u64)
             .ok_or(AuthenticationAuditFailureV1::Capacity)?,
         policy,
-    )
+    )?;
+    Ok(budget)
 }
 
 pub(super) fn initialize(
@@ -523,8 +535,20 @@ pub(super) fn initialize(
     redactor: &Redactor,
 ) -> Result<()> {
     let payload = genesis_payload(installation_id, namespace_id, policy, redactor)?;
-    let received = timestamp();
-    let hash = digest(1, &received, ZERO_HASH, &payload);
+    write_genesis(db, installation_id, namespace_id, &timestamp(), &payload)?;
+    db.pragma_update(None, "user_version", VERSION)?;
+    Ok(())
+}
+
+/// Install the common ledger prefix. The caller owns the physical generation.
+pub(super) fn write_genesis(
+    db: &Connection,
+    installation_id: Uuid,
+    namespace_id: Uuid,
+    received: &str,
+    payload: &str,
+) -> Result<AuthenticationVerificationV1> {
+    let hash = digest(1, received, ZERO_HASH, payload);
     for (_, sql) in SCHEMA {
         db.execute_batch(sql)?;
     }
@@ -535,8 +559,48 @@ pub(super) fn initialize(
         [payload.len() as i64],
     )?;
     db.pragma_update(None, "application_id", APPLICATION_ID)?;
-    db.pragma_update(None, "user_version", VERSION)?;
-    Ok(())
+    Ok(AuthenticationVerificationV1 {
+        namespace_id,
+        records: 1,
+        serialized_bytes: payload.len() as u64,
+        head: AuthenticationReceiptV1 {
+            namespace_id,
+            sequence: 1,
+            hash,
+        },
+    })
+}
+
+/// Append a ledger fact without an authentication operation or phase. Its
+/// caller admits the typed payload against the relevant capacity policy.
+pub(super) fn append_fact(
+    db: &Connection,
+    prior: &AuthenticationVerificationV1,
+    received: &str,
+    payload: &str,
+) -> Result<AuthenticationVerificationV1> {
+    let namespace_id = prior.namespace_id;
+    let records = prior
+        .records
+        .checked_add(1)
+        .ok_or(AuthenticationAuditFailureV1::Capacity)?;
+    let bytes = prior
+        .serialized_bytes
+        .checked_add(payload.len() as u64)
+        .ok_or(AuthenticationAuditFailureV1::Capacity)?;
+    let hash = digest(records, received, &prior.head.hash, payload);
+    ensure!(db.execute("INSERT INTO authentication_entries(seq,received_at,prev_hash,hash,payload) VALUES(?1,?2,?3,?4,?5)", params![i64::try_from(records)?, received, prior.head.hash, hash, payload])? == 1, AuthenticationAuditFailureV1::Integrity);
+    ensure!(db.execute("UPDATE authentication_quota SET records=?1,bytes=?2 WHERE singleton=1 AND records=?3 AND bytes=?4", params![i64::try_from(records)?, i64::try_from(bytes)?, i64::try_from(prior.records)?, i64::try_from(prior.serialized_bytes)?])? == 1, AuthenticationAuditFailureV1::Integrity);
+    Ok(AuthenticationVerificationV1 {
+        namespace_id,
+        records,
+        serialized_bytes: bytes,
+        head: AuthenticationReceiptV1 {
+            namespace_id,
+            sequence: records,
+            hash,
+        },
+    })
 }
 
 pub(super) fn timestamp() -> String {

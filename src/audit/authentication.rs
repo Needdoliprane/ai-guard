@@ -12,12 +12,14 @@ use uuid::Uuid;
 mod budget;
 mod durable;
 mod format;
+mod fresh;
 mod source_authority;
 mod source_authority_migration;
 pub(crate) use budget::AuthenticationTenantCandidatesV1;
 pub use budget::{
     AuthenticationCapacityPlanV1, AuthenticationCapacityV1, AuthenticationTenantCapacityV1,
 };
+pub use fresh::FreshAuthenticationSource;
 pub(crate) use source_authority::AuthenticationSourceAccess;
 pub(crate) use source_authority_migration::{
     AuthenticationMaintenanceWriter, AuthenticationReviewMaintenance, AuthenticationReviewStartup,

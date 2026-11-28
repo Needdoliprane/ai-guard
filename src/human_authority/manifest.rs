@@ -53,9 +53,7 @@ impl SourceStorageBindingV1 {
             .map_err(|_| HumanAuthorityFailure::InvalidManifest)?;
         if normalized != self.parent_path
             || self.parent_path.as_os_str().len() > 4096
-            || !valid_leaf(&self.file_name)
-            || self.file_name == OWNER_LOCK_NAME
-            || self.file_name == ".ai-guard-sqlite-open.lock"
+            || !valid_source_filename(&self.file_name)
             || self.parent_inode == 0
             || self.source_inode == 0
         {
@@ -294,11 +292,13 @@ pub(crate) fn valid_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn valid_leaf(name: &str) -> bool {
+pub(crate) fn valid_source_filename(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name != "."
         && name != ".."
+        && name != OWNER_LOCK_NAME
+        && name != ".ai-guard-sqlite-open.lock"
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))

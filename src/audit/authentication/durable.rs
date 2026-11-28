@@ -738,31 +738,9 @@ impl DurableAuthenticationAudit {
         )?;
         replay.version = format::TENANT_CAPACITY_VERSION;
         replay.install_plan(plan, payload.len() as u64, policy)?;
-        let records = replay
-            .verified
-            .records
-            .checked_add(1)
-            .ok_or(AuthenticationAuditFailureV1::Capacity)?;
-        let bytes = replay
-            .verified
-            .serialized_bytes
-            .checked_add(payload.len() as u64)
-            .ok_or(AuthenticationAuditFailureV1::Capacity)?;
-        let received = format::timestamp();
-        let hash = format::digest(records, &received, &replay.verified.head.hash, &payload);
-        ensure!(db.execute("INSERT INTO authentication_entries(seq,received_at,prev_hash,hash,payload) VALUES(?1,?2,?3,?4,?5)", params![records as i64, received, replay.verified.head.hash, hash, payload])? == 1, AuthenticationAuditFailureV1::Integrity);
-        ensure!(db.execute("UPDATE authentication_quota SET records=?1,bytes=?2 WHERE singleton=1 AND records=?3 AND bytes=?4", params![records as i64, bytes as i64, replay.verified.records as i64, replay.verified.serialized_bytes as i64])? == 1, AuthenticationAuditFailureV1::Integrity);
+        let verified = format::append_fact(db, &replay.verified, &format::timestamp(), &payload)?;
         db.pragma_update(None, "user_version", format::TENANT_CAPACITY_VERSION)?;
-        Ok(AuthenticationVerificationV1 {
-            namespace_id: replay.verified.namespace_id,
-            records,
-            serialized_bytes: bytes,
-            head: AuthenticationReceiptV1 {
-                namespace_id: replay.verified.namespace_id,
-                sequence: records,
-                hash,
-            },
-        })
+        Ok(verified)
     }
 
     pub fn migrate_tenant_capacity_v4(

@@ -37,6 +37,72 @@ fn storage_binding(parent: &Directory, name: &str) -> SourceStorageBindingV1 {
         source_inode,
     }
 }
+fn policy_and_capacity(
+    unscoped_records: u64,
+) -> (AuthenticationAuditPolicyV1, AuthenticationCapacityPlanV1) {
+    let policy = AuthenticationAuditPolicyV1 {
+        max_records: 128,
+        max_serialized_bytes: 2_000_000,
+        approved_clients: vec![ApprovedAuthenticationClientV1 {
+            issuer: "https://identity.example.test/realm".into(),
+            client_id: "public-client".into(),
+        }],
+    };
+    let plan = AuthenticationCapacityPlanV1 {
+        version: 1,
+        unscoped: AuthenticationCapacityV1 {
+            max_records: unscoped_records,
+            max_serialized_bytes: 200_000,
+        },
+        tenants: vec![AuthenticationTenantCapacityV1 {
+            tenant_id: "A".into(),
+            capacity: AuthenticationCapacityV1 {
+                max_records: 32,
+                max_serialized_bytes: 1_000_000,
+            },
+        }],
+    };
+    (policy, plan)
+}
+
+type PrivateConfigurationFiles =
+    Vec<(HumanConfigurationFileKindV1, crate::control_fs::PrivateFile)>;
+
+fn private_configuration(
+    configuration: &Directory,
+) -> (HumanAuthorityConfigurationV1, PrivateConfigurationFiles) {
+    let kinds = [
+        HumanConfigurationFileKindV1::ControlConfiguration,
+        HumanConfigurationFileKindV1::TechnicalCredentials,
+        HumanConfigurationFileKindV1::OidcConfiguration,
+        HumanConfigurationFileKindV1::OidcTrustBundle,
+    ];
+    let mut files = Vec::new();
+    let mut descriptors = Vec::new();
+    for (index, kind) in kinds.into_iter().enumerate() {
+        let name = format!("config-{index}.json");
+        files.push((
+            kind,
+            configuration
+                .persistent_create(&name, b"private synthetic configuration")
+                .unwrap(),
+        ));
+        descriptors.push(HumanConfigurationFileV1 {
+            kind,
+            storage_binding: storage_binding(configuration, &name),
+        });
+    }
+    let configuration = HumanAuthorityConfigurationV1 {
+        control_config_revision: 1,
+        public_config_digest: "ab".repeat(32),
+        oidc: Some(HumanOidcConfigurationV1 {
+            public_config_digest: "cd".repeat(32),
+            mapping_revision: 1,
+        }),
+        files: descriptors,
+    };
+    (configuration, files)
+}
 impl Fixture {
     pub(super) fn new(unscoped_records: u64) -> Self {
         let temporary = tempfile::Builder::new()
@@ -50,28 +116,7 @@ impl Fixture {
             .unwrap()
             .unwrap();
         let installation = Uuid::new_v4();
-        let policy = AuthenticationAuditPolicyV1 {
-            max_records: 128,
-            max_serialized_bytes: 2_000_000,
-            approved_clients: vec![ApprovedAuthenticationClientV1 {
-                issuer: "https://identity.example.test/realm".into(),
-                client_id: "public-client".into(),
-            }],
-        };
-        let plan = AuthenticationCapacityPlanV1 {
-            version: 1,
-            unscoped: AuthenticationCapacityV1 {
-                max_records: unscoped_records,
-                max_serialized_bytes: 200_000,
-            },
-            tenants: vec![AuthenticationTenantCapacityV1 {
-                tenant_id: "A".into(),
-                capacity: AuthenticationCapacityV1 {
-                    max_records: 32,
-                    max_serialized_bytes: 1_000_000,
-                },
-            }],
-        };
+        let (policy, plan) = policy_and_capacity(unscoped_records);
         let path = source.path().join("authentication.sqlite");
         let audit = AuthenticationAudit::init_new_v4(
             &path,
@@ -82,36 +127,7 @@ impl Fixture {
         )
         .unwrap();
         let namespace = audit.verify().unwrap().namespace_id;
-        let kinds = [
-            HumanConfigurationFileKindV1::ControlConfiguration,
-            HumanConfigurationFileKindV1::TechnicalCredentials,
-            HumanConfigurationFileKindV1::OidcConfiguration,
-            HumanConfigurationFileKindV1::OidcTrustBundle,
-        ];
-        let mut files = Vec::new();
-        let mut descriptors = Vec::new();
-        for (index, kind) in kinds.into_iter().enumerate() {
-            let name = format!("config-{index}.json");
-            files.push((
-                kind,
-                configuration
-                    .persistent_create(&name, b"private synthetic configuration")
-                    .unwrap(),
-            ));
-            descriptors.push(HumanConfigurationFileV1 {
-                kind,
-                storage_binding: storage_binding(&configuration, &name),
-            });
-        }
-        let configuration = HumanAuthorityConfigurationV1 {
-            control_config_revision: 1,
-            public_config_digest: "ab".repeat(32),
-            oidc: Some(HumanOidcConfigurationV1 {
-                public_config_digest: "cd".repeat(32),
-                mapping_revision: 1,
-            }),
-            files: descriptors,
-        };
+        let (configuration, files) = private_configuration(&configuration);
         let source_id = Uuid::new_v4();
         let view = HumanMaintenanceViewV1 {
             sources: vec![
@@ -965,3 +981,6 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
 
 #[path = "tests/review_regressions.rs"]
 mod review_regressions;
+
+#[path = "tests/fresh_genesis.rs"]
+mod fresh_genesis;
