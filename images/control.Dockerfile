@@ -36,9 +36,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 agent \
     && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin agent \
-    && mkdir -p /app/front /app/policies /data /run/secrets \
-    && chown 1000:1000 /data /run/secrets \
-    && chmod 0700 /data /run/secrets
+    && mkdir -p /app/front /app/policies /data /run/secrets /app/native-projections \
+    && chown 1000:1000 /data /run/secrets /app/native-projections \
+    && chmod 0700 /data /run/secrets /app/native-projections
 COPY --from=rust-build /build/target/release/agentsandbox /usr/local/bin/agentsandbox
 COPY --from=rust-build /build/target/release/ai-guard-audit-checkpoint /usr/local/bin/ai-guard-audit-checkpoint
 COPY --from=rust-build /build/target/release/ai-guard-diagnose /usr/local/bin/ai-guard-diagnose

@@ -163,11 +163,11 @@ impl PreparedSource {
         let (file, sha256) = match self.snapshot.scope() {
             Scope::Compose(RuntimeKind::Docker) => (
                 "deploy/docker/compose.yaml",
-                "753dcaf4b87fe4015a7b405ed52931a9c8454473bc507910d8f97a867d8622e3",
+                "476fb9840001921a4a6a2f519f284289f78aeefd7e328f2d2e82596e22233346",
             ),
             Scope::Compose(RuntimeKind::Podman) => (
                 "deploy/podman/compose.yaml",
-                "fd6186dcedc4c02e48b6841342634e5eb452e464ad262135331897cf49234f86",
+                "67ff8dbdf6e1e1c1041df231634fcd16a5d86c3b10906cf2fde478bbc14aaed4",
             ),
             Scope::Build => bail!("this prepared source holds no Compose file"),
         };

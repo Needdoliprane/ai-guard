@@ -26,6 +26,8 @@ pub(super) use host::LocalInstallation;
 
 const MAX_PLAN: usize = 4096;
 const MAX_BINDING: usize = 8192;
+// The image keeps this directory private even when the runtime mounts its own /run/secrets.
+const PROJECTION_DIRECTORY: &str = "/app/native-projections";
 const INPUT: &str = "native-request";
 const BINDING: &str = "native-binding";
 const OPERATOR: &str = "native-operator";
@@ -157,7 +159,7 @@ pub fn prepare_local_volume(
     resolve: impl FnOnce(&PrivateFile, u64) -> Result<String>,
 ) -> Result<HumanSourceDescriptorV1> {
     let volume = Directory::open_existing(Path::new("/data"))?;
-    let projections = Directory::open_existing(Path::new("/run/secrets"))?;
+    let projections = Directory::open_existing(Path::new(PROJECTION_DIRECTORY))?;
     let request: BootstrapRequest =
         decode_closed(&projected(&projections, INPUT, MAX_PLAN)?, MAX_PLAN, 16)?;
     let runner = parse_private_token_file(&projected(&projections, "runner", 514)?)?;
@@ -261,7 +263,7 @@ fn prepare_at(
 /// Validate the host's retained descriptor against the exact manifest used by
 /// the ordinary owned opener, before SQLite or a listener is opened.
 pub fn verify_expected_local_source(manifest: &PrivateFile) -> Result<()> {
-    let projections = Directory::open_existing(Path::new("/run/secrets"))?;
+    let projections = Directory::open_existing(Path::new(PROJECTION_DIRECTORY))?;
     let expected: HumanSourceDescriptorV1 = decode_closed(
         &projected(&projections, BINDING, MAX_BINDING)?,
         MAX_BINDING,

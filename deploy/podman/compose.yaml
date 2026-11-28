@@ -14,7 +14,15 @@ services:
     cpus: "1.0"
     tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
     volumes: ["audit_data:/data"]
-    secrets: [runner, viewer, native-request, native-operator]
+    secrets:
+      - source: runner
+        target: /app/native-projections/runner
+      - source: viewer
+        target: /app/native-projections/viewer
+      - source: native-request
+        target: /app/native-projections/native-request
+      - source: native-operator
+        target: /app/native-projections/native-operator
     network_mode: none
     restart: "no"
   gateway:
@@ -30,7 +38,9 @@ services:
     cpus: "1.0"
     tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
     volumes: ["audit_data:/data"]
-    secrets: [native-binding]
+    secrets:
+      - source: native-binding
+        target: /app/native-projections/native-binding
     networks: [control]
     restart: unless-stopped
     healthcheck:
