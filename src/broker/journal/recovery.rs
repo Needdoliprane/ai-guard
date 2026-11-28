@@ -121,7 +121,7 @@ struct RecoveredFull3WorkerClaim {
     binding: Full3RegistrationBindingV1,
     stop: LocalCommandReceiptV1,
     worker: WorkerV1,
-    reconciliation: Option<Full3StartReconciliationV1>,
+    reconciliation_state: Option<Full3StartWorkerStateV1>,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     claim: ArmedStartClaimV1,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -434,7 +434,22 @@ impl StopJobSnapshotV1 {
             binding,
         )?;
         self.revalidate()?;
-        Ok(recovered.reconciliation)
+        let Some(worker_state) = recovered.reconciliation_state else {
+            return Ok(None);
+        };
+        let claim_operation_id = recovered
+            .worker
+            .attempt
+            .start_operation_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or(JournalError::Corrupt)?;
+        Ok(Some(Full3StartReconciliationV1 {
+            arm_id: recovered.binding.arm_id(),
+            claim_operation_id,
+            stop_command_id: recovered.stop.command_id(),
+            worker_state,
+        }))
     }
 
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -1963,20 +1978,12 @@ impl StopRecoveryReaderV1 {
                 return Err(JournalError::Conflict);
             }
         }
-        let worker_state = confirmed_full3_start_worker_state(
+        let reconciliation_state = confirmed_full3_start_worker_state(
             prior_operations,
             operations,
             worker,
             response.receipt.audit_seq,
         )?;
-        let claim_operation_id =
-            Uuid::parse_str(&request.operation_id).map_err(|_| JournalError::Corrupt)?;
-        let reconciliation = worker_state.map(|worker_state| Full3StartReconciliationV1 {
-            arm_id: binding.arm_id(),
-            claim_operation_id,
-            stop_command_id: stop.command_id(),
-            worker_state,
-        });
         fscheck(pointer.persistent_revalidate())?;
         fscheck(directory.revalidate())?;
         let worker = worker.clone();
@@ -1995,7 +2002,7 @@ impl StopRecoveryReaderV1 {
             binding,
             stop,
             worker,
-            reconciliation,
+            reconciliation_state,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             claim,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
