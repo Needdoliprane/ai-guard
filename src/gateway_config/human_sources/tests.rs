@@ -1,6 +1,96 @@
 use super::*;
 use serde_json::json;
 
+#[cfg(unix)]
+#[test]
+fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Result<()> {
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+
+    let temporary = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let output = temporary.path().canonicalize()?.join("native");
+    let installation = initialize_native_owned_sqlite(&output, "tenant-a")?;
+    assert_eq!(installation.registry, output.join("tenants.json"));
+    assert_eq!(
+        installation.envelope,
+        output.join("technical-credentials.json")
+    );
+    assert_eq!(installation.manifest, output.join("closure/manifest.json"));
+    let bytes = fs::read(&installation.manifest)?;
+    let manifest = HumanAuthorityClosureV1::from_bytes(&bytes)?;
+    assert_eq!(manifest.closure_revision, 1);
+    assert_eq!(manifest.sources.len(), 1);
+    let source = &manifest.sources[0];
+    assert_eq!(source.tenant_id.as_deref(), Some("tenant-a"));
+    assert_eq!(source.required_format, 15);
+    let database = output.join("events.sqlite");
+    assert_eq!(source.storage_binding.path(), database);
+    assert!(source.storage_binding == observe_human_storage_binding(&database)?);
+
+    let tenants = load_owned_tenants(&installation.registry)?;
+    assert_eq!(tenants.len(), 1);
+    assert!(tenants[0].runner_token != tenants[0].viewer_token);
+    for path in [
+        &database,
+        &installation.registry,
+        &installation.envelope,
+        &installation.manifest,
+        &tenants[0].runner_token_file,
+        &tenants[0].viewer_token_file,
+    ] {
+        let facts = fs::symlink_metadata(path)?;
+        assert!(facts.is_file());
+        assert_eq!(facts.mode() & 0o7777, 0o600);
+        assert_eq!(facts.nlink(), 1);
+    }
+    let observations = || -> Result<(u32, i64)> {
+        let db = rusqlite::Connection::open_with_flags(
+            &database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let format = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let incarnations = db.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'control.review_authority.incarnation'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((format, incarnations))
+    };
+    let max_events = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG.parse()?;
+    let (format, initial) = observations()?;
+    assert_eq!(format, 15);
+    for expected in [initial + 1, initial + 2] {
+        let startup = load_owned_sources(
+            &installation.manifest,
+            &installation.envelope,
+            &installation.registry,
+            None,
+            &tenants,
+            max_events,
+            installation.control_revision,
+            None,
+            Redactor::new(vec![]),
+        )?;
+        drop(startup);
+        assert_eq!(observations()?, (15, expected));
+        assert_eq!(fs::read(&installation.manifest)?, bytes);
+        assert!(source.storage_binding == observe_human_storage_binding(&database)?);
+    }
+    assert!(initialize_native_owned_sqlite(&output, "tenant-b").is_err());
+    assert_eq!(fs::read(&installation.manifest)?, bytes);
+    assert_eq!(observations()?, (15, initial + 2));
+
+    let partial = temporary.path().canonicalize()?.join("partial");
+    let private = agentsandbox::control_fs::Directory::open_or_create(&partial)?;
+    assert!(initialize_native_owned_sqlite(private.path(), "tenant-a").is_err());
+    assert!(fs::read_dir(private.path())?.next().is_none());
+    Ok(())
+}
+
 #[test]
 fn canonical_bytes_are_compact_sorted_utf8_with_explicit_null() {
     let value: Value = serde_json::from_str(" { \"é\": \"u\", \"a\": [null, 2] } ").unwrap();

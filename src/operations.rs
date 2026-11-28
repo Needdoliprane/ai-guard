@@ -22,8 +22,13 @@ use std::{
 };
 
 mod broker_run;
+#[cfg(unix)]
+mod fresh_owned_sqlite;
 mod source_snapshot;
 pub use broker_run::RunCommand;
+#[cfg(unix)]
+#[doc(hidden)]
+pub use fresh_owned_sqlite::{FreshOwnedSqliteInstallation, initialize_fresh_owned_sqlite};
 
 const DEFAULT_STACK_NAME: &str = "agentsandbox";
 

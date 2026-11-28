@@ -28,6 +28,23 @@ use std::collections::BTreeMap;
 const CONTROL_DOMAIN: &[u8] = b"ai-guard/human-control-public/v1\0";
 const OIDC_DOMAIN: &[u8] = b"ai-guard/human-oidc-public/v1\0";
 
+#[cfg(unix)]
+pub(crate) fn initialize_native_owned_sqlite(
+    output: &Path,
+    tenant_id: &str,
+) -> Result<agentsandbox::operations::FreshOwnedSqliteInstallation> {
+    let max_events = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG.parse()?;
+    agentsandbox::operations::initialize_fresh_owned_sqlite(
+        output,
+        tenant_id,
+        max_events,
+        |registry, revision| {
+            let (tenants, _) = load_owned_tenants_from_registry(registry)?;
+            public_control_digest_v1(&resolved_control(revision, max_events, &tenants, None)?)
+        },
+    )
+}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct ResolvedHumanTenantPublicV1 {
     pub(crate) tenant_id: String,
