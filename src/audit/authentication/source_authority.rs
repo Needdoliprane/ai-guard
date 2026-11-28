@@ -57,9 +57,11 @@ fn receipt(value: &AuthenticationReceiptV1, namespace: Uuid) -> Result<()> {
 pub(super) struct SourceAnchor {
     pub version: u32,
     pub protocol: String,
-    pub from_format: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_format: Option<u32>,
     pub format: u32,
-    pub migration_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_id: Option<Uuid>,
     pub installation_id: Uuid,
     pub source_id: Uuid,
     pub durable_namespace_id: Uuid,
@@ -101,11 +103,16 @@ impl Snapshot {
     ) -> Result<()> {
         match entry {
             format::Entry::SourceAnchor { anchor } => {
+                // V1 identifies the exact 4→5 migration. V2 is native at
+                // receipt three, immediately after the funded capacity plan.
+                match (anchor.version, anchor.from_format, anchor.migration_id) {
+                    (1, Some(4), Some(migration)) => id(migration)?,
+                    (2, None, None) => exact(got.sequence == 3)?,
+                    _ => return Err(AuthenticationSourceFailure::Mismatch.into()),
+                }
                 exact(
                     current.is_none()
-                        && anchor.version == 1
                         && anchor.protocol == PROTOCOL
-                        && anchor.from_format == 4
                         && anchor.format == 5
                         && anchor.kind == HumanSourceKindV1::AuthenticationLedger
                         && anchor.installation_id == installation
@@ -114,7 +121,6 @@ impl Snapshot {
                         && anchor.previous_hash == previous,
                 )?;
                 for value in [
-                    anchor.migration_id,
                     anchor.installation_id,
                     anchor.source_id,
                     anchor.durable_namespace_id,
@@ -199,9 +205,14 @@ impl Snapshot {
         )
     }
     pub fn match_anchor(&self, source: &OwnedSourceToken) -> Result<()> {
-        let d = source.descriptor();
+        self.match_descriptor(source.descriptor())
+    }
+    pub(super) fn match_descriptor(
+        &self,
+        d: &crate::human_authority::HumanSourceDescriptorV1,
+    ) -> Result<()> {
         exact(
-            self.anchor.source_id == source.source_id()
+            self.anchor.source_id == d.source_id
                 && self.anchor.installation_id == d.installation_id
                 && self.anchor.durable_namespace_id == d.durable_namespace_id
                 && self.anchor.kind == d.kind
