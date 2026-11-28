@@ -318,6 +318,42 @@ fn help_facts(client: ClientKind, transport: ClientTransport, help: &str) -> Res
     })
 }
 
+/// First Claude Code release whose command hooks accept `"onFailure":"block"`.
+const CLAUDE_ON_FAILURE_RELEASE: (u64, u64, u64) = (2, 1, 295);
+// The worker recipe uses this same build argument for the exact npm install.
+// An ordinary host binary has no worker pin and cannot confirm this hook.
+const WORKER_CLAUDE_VERSION: Option<&str> = option_env!("AI_GUARD_WORKER_CLAUDE_VERSION");
+const CLAUDE_IMAGE_PROFILE_ERROR: &str =
+    "version_incompatible: the Claude Code image version and managed hook profile do not match";
+
+/// Managed activity hook profile installed for an exact Claude Code version:
+/// `v1-onfailure` from 2.1.295, `v1` before it. A pre-release of 2.1.295
+/// orders before that release (SemVer), so it keeps `v1`; build metadata is
+/// ignored. The worker recipe refuses any other value.
+pub(crate) fn claude_activity_profile(version: &str) -> Result<&'static str> {
+    crate::operations::validate_provider_version(version)?;
+    let (core, pre_release) = match version.split_once(['-', '+']) {
+        Some((core, _)) => (core, version.as_bytes()[core.len()] == b'-'),
+        None => (version, false),
+    };
+    let mut parts = core.split('.').map(str::parse::<u64>);
+    let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        bail!("--claude-code-version must be an exact MAJOR.MINOR.PATCH version");
+    };
+    let release = (major, minor, patch);
+    Ok(
+        if release > CLAUDE_ON_FAILURE_RELEASE
+            || release == CLAUDE_ON_FAILURE_RELEASE && !pre_release
+        {
+            "v1-onfailure"
+        } else {
+            "v1"
+        },
+    )
+}
+
 /// SHA-256 of the managed hook configurations shipped in
 /// `images/provider-activity/`; the worker image installs exactly one of them
 /// per client, read-only. A unit test recomputes them from those files, so the
@@ -346,14 +382,28 @@ fn managed_activity_config(client: ClientKind) -> (&'static Path, &'static [&'st
     }
 }
 
-/// The activity helper confirms this extension only for the protected file
+/// The helper requires the selected worker version and the protected file
 /// whose exact bytes install the PermissionDenied hook.
 pub(crate) fn claude_permission_denied_hook_installed() -> bool {
-    claude_permission_denied_profile(Path::new(CLAUDE_MANAGED_SETTINGS), 0)
+    claude_permission_denied_profile(Path::new(CLAUDE_MANAGED_SETTINGS), 0, WORKER_CLAUDE_VERSION)
 }
 
-fn claude_permission_denied_profile(path: &Path, owner: u32) -> bool {
-    verify_managed_activity_config(path, &[CLAUDE_ACTIVITY_V1_ONFAILURE_SHA256], owner).is_ok()
+fn claude_permission_denied_profile(path: &Path, owner: u32, version: Option<&str>) -> bool {
+    version.and_then(|version| claude_activity_profile(version).ok()) == Some("v1-onfailure")
+        && verify_managed_activity_config(path, &[CLAUDE_ACTIVITY_V1_ONFAILURE_SHA256], owner)
+            .is_ok()
+}
+
+fn check_claude_image_profile(
+    compiled: Option<&str>,
+    requested: &str,
+    profile: &str,
+) -> Result<()> {
+    ensure!(
+        compiled == Some(requested) && claude_activity_profile(requested).ok() == Some(profile),
+        "{CLAUDE_IMAGE_PROFILE_ERROR}"
+    );
+    Ok(())
 }
 
 fn activity_check(condition: bool) -> Result<()> {
@@ -658,6 +708,16 @@ impl BootstrapExecution {
 /// The inherited entry remains in this process until replacement; no memory or
 /// `/proc` scrubbing guarantee is implied.
 pub fn run_from_environment(args: &[String]) -> Result<i32> {
+    if let [mode, inputs @ ..] = args
+        && mode == "check-claude-image-profile"
+    {
+        // Image recipe only: two public inputs, no credential or provider process.
+        let [version, profile] = inputs else {
+            bail!("{CLAUDE_IMAGE_PROFILE_ERROR}");
+        };
+        check_claude_image_profile(WORKER_CLAUDE_VERSION, version, profile)?;
+        return Ok(0);
+    }
     let mut argv = vec![BOOTSTRAP_PROGRAM.into()];
     argv.extend_from_slice(args);
     let (payload, proxy_port) = standalone_handoff(
@@ -843,6 +903,8 @@ pub fn public_error(error: &anyhow::Error) -> &'static str {
     let text = error.to_string();
     if text.starts_with("client_missing:") {
         "client_missing: install the configured provider CLI in the selected worker image"
+    } else if text == CLAUDE_IMAGE_PROFILE_ERROR {
+        CLAUDE_IMAGE_PROFILE_ERROR
     } else if text.starts_with("version_incompatible:") {
         "version_incompatible: installed provider lacks a required capability; select a compatible image"
     } else if text.starts_with("login_required:") {
@@ -1137,6 +1199,40 @@ mod tests {
     }
 
     #[test]
+    fn direct_worker_build_rejects_a_claude_profile_that_disagrees_with_its_pin() {
+        for (version, expected, incompatible) in [
+            ("2.1.140", "v1", "v1-onfailure"),
+            ("2.1.295-rc.1+build.3", "v1", "v1-onfailure"),
+            ("2.1.295", "v1-onfailure", "v1"),
+            ("2.1.295+build.3", "v1-onfailure", "v1"),
+            ("2.2.0", "v1-onfailure", "v1"),
+        ] {
+            assert!(check_claude_image_profile(Some(version), version, expected).is_ok());
+            let refused =
+                check_claude_image_profile(Some(version), version, incompatible).unwrap_err();
+            assert_eq!(public_error(&refused), CLAUDE_IMAGE_PROFILE_ERROR);
+        }
+        for compiled in [None, Some(""), Some("2.1.330")] {
+            assert!(check_claude_image_profile(compiled, "2.1.329", "v1-onfailure").is_err());
+        }
+        assert!(check_claude_image_profile(Some("latest"), "latest", "v1-onfailure").is_err());
+        assert!(check_claude_image_profile(Some("2.1.329"), "2.1.329", "").is_err());
+        for arguments in [
+            vec!["check-claude-image-profile".into()],
+            vec![
+                "check-claude-image-profile".into(),
+                "2.1.140".into(),
+                "v1-onfailure".into(),
+            ],
+        ] {
+            assert_eq!(
+                public_error(&run_from_environment(&arguments).unwrap_err()),
+                CLAUDE_IMAGE_PROFILE_ERROR
+            );
+        }
+    }
+
+    #[test]
     fn managed_hooks_must_be_an_owned_read_only_expected_version() {
         let (_, claude) = managed_activity_config(ClientKind::ClaudeCode);
         let (_, codex) = managed_activity_config(ClientKind::Codex);
@@ -1154,9 +1250,18 @@ mod tests {
             let path = installed(directory.path(), bytes, 0o444);
             verify_managed_activity_config(&path, expected, own_uid()).unwrap();
             assert_eq!(
-                claude_permission_denied_profile(&path, own_uid()),
+                claude_permission_denied_profile(&path, own_uid(), Some("2.1.295")),
                 has_denial_hook
             );
+            for pin in [
+                None,
+                Some(""),
+                Some("2.1.140"),
+                Some("2.1.295-rc.1"),
+                Some("latest"),
+            ] {
+                assert!(!claude_permission_denied_profile(&path, own_uid(), pin));
+            }
             std::fs::remove_file(&path).unwrap();
         }
         // Changed bytes, another client's file, a writable file, another owner.
