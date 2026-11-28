@@ -69,6 +69,12 @@ pub(crate) fn owned_protocol_route(method: &Method, path: &str) -> bool {
     *method == Method::GET && path == "/api/v1/control/protocol"
 }
 
+pub(crate) const SOURCE15_CLEANUP_ROUTE: &str = "/api/v1/control/source15/cleanup-results";
+
+pub(crate) fn source15_cleanup_route(method: &Method, path: &str) -> bool {
+    *method == Method::POST && path == SOURCE15_CLEANUP_ROUTE
+}
+
 /// The only query accepted by the control transport. Values are parsed without
 /// URL decoding; forwarding reconstructs this object rather than its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

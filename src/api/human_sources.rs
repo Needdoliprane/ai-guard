@@ -775,6 +775,10 @@ mod journal_tests;
 #[cfg(all(test, unix))]
 mod owned_control_tests;
 #[cfg(all(test, unix))]
+pub(super) fn provision_runner_b_for_test(bundle: &HumanOwnedStartupBundle) {
+    owned_control_tests::negative::provision_b(bundle);
+}
+#[cfg(all(test, unix))]
 mod owned_policy_inspection_cli_tests;
 #[cfg(all(test, unix))]
 mod owned_policy_inspection_regression_tests;

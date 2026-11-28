@@ -76,6 +76,139 @@ async fn request(router: Router, path: &str, token: Option<&str>, body: Body) ->
 }
 
 #[tokio::test]
+async fn source15_cleanup_keeps_public_routes_closed_and_replays_the_private_receipt() {
+    use crate::control::WorkerTransitionV1;
+
+    let mut report = None;
+    let mut files = Store::owned_control_fixture_with_legacy_setup_for_test(15, |legacy| {
+        let terminal = legacy.finish_usage_worker_for_test(Some(0)).worker;
+        let mut mutation = WorkerMutationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            worker_id: terminal.worker_id,
+            attempt_id: terminal.attempt.attempt_id,
+            expected_revision: terminal.revision,
+            transition: WorkerTransitionV1::CleanupResult {
+                removed: false,
+                error: Some("fixture cleanup unconfirmed".into()),
+            },
+        };
+        let prior = legacy.mutate_worker(&mutation).unwrap();
+        mutation.operation_id = uuid::Uuid::new_v4().to_string();
+        mutation.expected_revision = prior.worker.revision;
+        mutation.transition = WorkerTransitionV1::CleanupResult {
+            removed: true,
+            error: None,
+        };
+        report = Some(mutation);
+    });
+    let mutation = report.unwrap();
+    let (bundle, private, tokens) = files.take_startup();
+    human_sources::provision_runner_b_for_test(&bundle);
+    let journals = ["A", "B"].map(|tenant| {
+        let source = bundle
+            .owner
+            .closure()
+            .sources
+            .iter()
+            .find(|source| source.tenant_id.as_deref() == Some(tenant))
+            .unwrap();
+        rusqlite::Connection::open_with_flags(
+            source.storage_binding.path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap()
+    });
+    let heads = || {
+        journals.each_ref().map(|db| -> (i64, String) {
+            db.query_row(
+                "SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        })
+    };
+    let state = GatewayState::for_owned_human_sources(
+        bundle,
+        private,
+        tokens,
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap();
+    let public = gateway_router(state.clone());
+    let reserved = gateway_control_router(state);
+    let publish = |runner: &'static str| {
+        request(
+            reserved.clone(),
+            SOURCE15_CLEANUP_ROUTE,
+            Some(runner),
+            Body::from(serde_json::to_vec(&mutation).unwrap()),
+        )
+    };
+    let before = heads();
+    assert_eq!(control_route(&Method::POST, SOURCE15_CLEANUP_ROUTE), None);
+    let nested = format!("/control{SOURCE15_CLEANUP_ROUTE}");
+    for path in [SOURCE15_CLEANUP_ROUTE, nested.as_str()] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let denied = request(
+            public.clone(),
+            path,
+            Some("synthetic-A-runner"),
+            counted_body(polls.clone()),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(polls.load(Ordering::SeqCst), 0, "{path}");
+        if path == nested.as_str() {
+            let bytes = axum::body::to_bytes(denied.into_body(), 4096)
+                .await
+                .unwrap();
+            let refusal: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(refusal["error"]["code"], "unknown_control_route");
+            assert_eq!(refusal["error"]["phase"], "control_admission");
+        }
+    }
+    let polls = Arc::new(AtomicUsize::new(0));
+    let denied = request(
+        reserved.clone(),
+        SOURCE15_CLEANUP_ROUTE,
+        None,
+        counted_body(polls.clone()),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    let denied = publish("synthetic-B-runner").await;
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    assert_eq!(heads(), before);
+
+    let first = cleanup_receipt(publish("synthetic-A-runner").await).await;
+    assert!(first.disposition.is_none());
+    assert_eq!(first.worker.cleanup_removed, Some(true));
+    let published = heads();
+    assert_eq!(published[0].0, before[0].0 + 1);
+    assert_eq!(published[1], before[1]);
+    assert_eq!(first.receipt.operation_id, mutation.operation_id);
+    assert_eq!(first.receipt.audit_seq, published[0].0);
+    assert_eq!(first.receipt.audit_hash, published[0].1);
+    let replay = cleanup_receipt(publish("synthetic-A-runner").await).await;
+    assert!(replay.disposition.is_none());
+    assert_eq!(replay.receipt, first.receipt);
+    assert_eq!(heads(), published);
+}
+
+async fn cleanup_receipt(response: Response) -> MutationResultV1 {
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
 async fn anonymous_and_viewer_refuse_before_body_even_when_runner_capacity_is_full() {
     let (_directory, state) = fixture();
     let app = super::router(state.clone());
