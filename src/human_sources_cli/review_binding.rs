@@ -78,7 +78,7 @@ fn provision(args: ProvisionReviewBindingArgs) -> Result<String> {
 pub(super) fn run(args: ProvisionReviewBindingArgs) -> Result<()> {
     let receipt = provision(args)?;
     writeln!(std::io::stdout().lock(), "{receipt}").context(
-        "Review binding recorded. Repeat the same private instruction to recover its receipt",
+        "Review binding receipt delivery is unconfirmed. Repeat the identical private instruction to recover its receipt",
     )
 }
 

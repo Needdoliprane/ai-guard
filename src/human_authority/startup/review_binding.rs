@@ -3,6 +3,7 @@
 use super::{HumanOwnedSourceOptions, HumanOwnedStartupRequest, OwnedStartupPreparation};
 use crate::{
     api::TechnicalCredentialIdentityV1,
+    audit::Store,
     control::review_binding::{
         ProvisionRunnerReviewBindingV1, ReviewSessionBindingPolicyV1, RunnerReviewBindingV1,
     },
@@ -150,6 +151,48 @@ fn open_instruction(path: &Path, owner: &OwnedHumanSources) -> Result<PrivateFil
     Ok(file)
 }
 
+fn open_binding_store(
+    preparation: &OwnedStartupPreparation,
+    source: &OwnedSourceToken,
+    check: &impl Fn() -> Result<()>,
+) -> Result<Store> {
+    let descriptor = source.descriptor();
+    let Some(HumanOwnedSourceOptions::TenantStore {
+        redactor,
+        max_events,
+        capacity,
+        workload,
+        retention,
+    }) = preparation.sources.get(&source.source_id())
+    else {
+        anyhow::bail!("native tenant Store options are unavailable");
+    };
+    check()?;
+    let mut opening = Store::open_review_startup_with_origin(
+        &descriptor.storage_binding.path(),
+        descriptor
+            .tenant_id
+            .as_deref()
+            .context("native tenant is absent")?,
+        redactor.clone(),
+        *max_events,
+        source,
+        true,
+    )?;
+    opening.configure_owned_read_policies(capacity.clone(), workload.clone(), retention.clone())?;
+    ensure!(
+        chrono::Utc::now() >= opening.durable_wall_floor()?,
+        "native tenant clock below durable floor"
+    );
+    let epoch = preparation.owner.try_write_epoch()?;
+    let revision = opening.current_incarnation_revision(&epoch)?;
+    check()?;
+    opening.append_incarnation(&epoch, source, Uuid::new_v4(), revision)?;
+    let store = opening.retain(&epoch, source)?;
+    epoch.validate_source(source)?;
+    Ok(store)
+}
+
 /// Provision the first binding under the exclusive native installation. The
 /// returned JSON is the receipt of the committed SQLite event and can be
 /// recovered by repeating the same private instruction after a lost response.
@@ -196,24 +239,40 @@ pub fn provision_first_native_review_binding(
         configured,
         tenant_id,
     )?;
-    let command = selection.command(&source, runner)?;
+    let command = selection.command(&source, runner.clone())?;
     let check = || -> Result<()> {
-        instruction.persistent_revalidate()?;
         envelope.persistent_revalidate()?;
+        ensure!(
+            TechnicalCredentialIdentityV1::configured_review_runner(
+                envelope.bytes(),
+                source.closure(),
+                configured,
+                tenant_id
+            )? == runner,
+            "configured Review runner changed"
+        );
         source.revalidate_authority()?;
+        instruction.persistent_revalidate()?;
         Ok(())
     };
     check()?;
-    let bundle = preparation.open(&check)?;
-    let store = bundle
-        .stores
-        .get(&source.source_id())
-        .context("native tenant Store is unavailable")?;
-    let epoch = bundle.owner.try_write_epoch()?;
-    check()?;
-    let result = store.provision_review_binding(&epoch, &source, &command)?;
-    check()?;
-    epoch.validate_source(&source)?;
-    result.receipt.validate()?;
-    Ok(serde_json::to_string(&result.receipt)?)
+    {
+        let epoch = preparation.owner.try_read_epoch()?;
+        if let Some(receipt) = Store::preflight_native_review_binding(&epoch, &source, &command)? {
+            check()?;
+            epoch.validate_source(&source)?;
+            receipt.validate()?;
+            return Ok(serde_json::to_string(&receipt)?);
+        }
+    }
+    let store = open_binding_store(&preparation, &source, &check)?;
+    let epoch = preparation.owner.try_write_epoch()?;
+    let confirm = || -> Result<String> {
+        let result = store.provision_review_binding_guarded(&epoch, &source, &command, &check)?;
+        check()?;
+        epoch.validate_source(&source)?;
+        result.receipt.validate()?;
+        Ok(serde_json::to_string(&result.receipt)?)
+    };
+    confirm().context("Review binding outcome is unconfirmed. Repeat the identical private instruction to recover its receipt")
 }

@@ -185,12 +185,12 @@ impl OpeningAuthority<'_> {
     }
 }
 
-fn probe_review(
+fn probe_review<T>(
     backing: &StoreStorage,
     tenant: &str,
     authority: &OpeningAuthority<'_>,
-    observe: impl FnOnce(&Transaction<'_>) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    observe: impl FnOnce(&Transaction<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     // Inspect the exact real source read-only before the first SQLite open
     // capable of changing journal state. There is no creation/adoption path.
     let probe = Connection::open_with_flags(
@@ -199,15 +199,17 @@ fn probe_review(
     )?;
     probe.busy_timeout(std::time::Duration::ZERO)?;
     probe.execute_batch("PRAGMA trusted_schema=OFF;")?;
-    {
+    let result = {
         let tx = Transaction::new_unchecked(&probe, rusqlite::TransactionBehavior::Deferred)?;
         authority.verify(backing, &tx, tenant)?;
-        observe(&tx)?;
+        let result = observe(&tx)?;
         tx.commit()?;
-    }
+        result
+    };
     authority.physical(backing, &probe, tenant)?;
     probe.close().map_err(|(_, error)| error)?;
-    authority.check()
+    authority.check()?;
+    Ok(result)
 }
 
 fn open_review(
@@ -968,10 +970,10 @@ impl Store {
         Ok(())
     }
 
-    fn probe_native_review(
+    pub(super) fn probe_native_review<T>(
         source: &OwnedSourceToken,
-        observe: impl FnOnce(&Transaction<'_>) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
+        observe: impl FnOnce(&Transaction<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let authority = OpeningAuthority::Startup {
             source,
             require_native: true,

@@ -1,7 +1,10 @@
 use super::*;
 use crate::human_sources_cli::{HumanSourcesArgs, HumanSourcesCommand, fresh};
 use agentsandbox::{
+    audit::{AuditCapacityPolicyV1, Store},
+    control_fs::PrivateFile,
     human_authority::HumanAuthorityClosureV1,
+    human_authority::{HumanConfigurationFileKindV1, startup::observe_human_storage_binding},
     operations::{FreshOwnedSqliteInstallation, InitialOwnedOperator},
 };
 use clap::Parser;
@@ -18,6 +21,92 @@ use uuid::Uuid;
 
 const TENANT: &str = "review-tenant";
 const ORG: &str = "local-org";
+
+fn new_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+// Compose an actual second native Store in this test's installation. The
+// registry, envelope and manifest are newly written fixture files; the first
+// tenant's database, tokens and runner identities are kept intact.
+fn include_peer(installation: &mut FreshOwnedSqliteInstallation, root: &Path) -> Result<PathBuf> {
+    const PEER: &str = "peer-tenant";
+    let mut closure = HumanAuthorityClosureV1::from_bytes(&fs::read(&installation.manifest)?)?;
+    let database = root.join("peer.sqlite");
+    let max_events = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG.parse()?;
+    let peer = Store::create_fresh_owned_tenant(
+        &database,
+        PEER,
+        closure.installation_id,
+        Redactor::new(Vec::new()),
+        max_events,
+        AuditCapacityPolicyV1::resolved(max_events),
+    )?;
+    let mut registry: Value = serde_json::from_slice(&fs::read(&installation.registry)?)?;
+    let mut envelope: Value = serde_json::from_slice(&fs::read(&installation.envelope)?)?;
+    let mut entry = json!({"tenant_id": PEER, "data":database});
+    for (role, field) in [
+        ("runner", "runner_token_file"),
+        ("viewer", "viewer_token_file"),
+    ] {
+        let token = Uuid::new_v4().simple().to_string();
+        let path = root.join(format!("peer-{role}.token"));
+        new_private(&path, token.as_bytes())?;
+        entry[field] = json!(path);
+        envelope["entries"].as_array_mut().context("technical fixture entries absent")?.push(
+            json!({"tenant_id":PEER, "role":role, "credential_id":Uuid::new_v4(), "generation":1, "token":token}));
+    }
+    registry["tenants"]
+        .as_array_mut()
+        .context("fixture tenant registry absent")?
+        .push(entry);
+    installation.registry = root.join("union-tenants.json");
+    installation.envelope = root.join("union-envelope.json");
+    installation.manifest = root.join("union-manifest.json");
+    installation.control_revision += 1;
+    new_private(&installation.registry, &serde_json::to_vec(&registry)?)?;
+    let digest = crate::gateway_config::human_sources::native_public_digest(
+        &PrivateFile::open(&installation.registry, 1_048_576)?,
+        installation.control_revision,
+    )?;
+    closure.sources.push(peer);
+    closure.sources.sort_by_key(|source| source.source_id);
+    closure.closure_revision += 1;
+    envelope["closure_revision"] = json!(closure.closure_revision);
+    envelope["control_config_public_digest"] = json!(digest);
+    new_private(&installation.envelope, &serde_json::to_vec(&envelope)?)?;
+    closure.configuration.control_config_revision = installation.control_revision;
+    closure.configuration.public_config_digest = digest;
+    for file in &mut closure.configuration.files {
+        file.storage_binding = observe_human_storage_binding(match file.kind {
+            HumanConfigurationFileKindV1::ControlConfiguration => &installation.registry,
+            HumanConfigurationFileKindV1::TechnicalCredentials => &installation.envelope,
+            _ => anyhow::bail!("unexpected configuration in the native fixture"),
+        })?;
+    }
+    closure.closure_digest = closure.compute_digest()?;
+    new_private(&installation.manifest, &serde_json::to_vec(&closure)?)?;
+    Ok(database)
+}
+
+fn head(database: &Path) -> Result<(i64, String)> {
+    let db = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    Ok(db.query_row(
+        "SELECT seq,hash FROM events ORDER BY seq DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
 
 fn command(
     installation: &FreshOwnedSqliteInstallation,
@@ -120,7 +209,7 @@ fn native_first_review_binding_checks_the_named_recipients_and_replays_the_recor
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(fs::canonicalize(std::env::temp_dir())?)?;
     let native = root.path().join("installation");
-    let installation = crate::gateway_config::human_sources::initialize_native_owned_sqlite(
+    let mut installation = crate::gateway_config::human_sources::initialize_native_owned_sqlite(
         &native,
         TENANT,
         Some(InitialOwnedOperator {
@@ -137,6 +226,8 @@ fn native_first_review_binding_checks_the_named_recipients_and_replays_the_recor
     let first: Value = serde_json::from_slice(&fs::read(
         native.join("closure/initial-operator/provision.json"),
     )?)?;
+    let peer = include_peer(&mut installation, root.path())?;
+    let peer_before = (state(&peer)?, head(&peer)?);
     let closure = HumanAuthorityClosureV1::from_bytes(&fs::read(&installation.manifest)?)?;
     let source = closure
         .sources
@@ -161,6 +252,7 @@ fn native_first_review_binding_checks_the_named_recipients_and_replays_the_recor
             "owner":owner,"owner_permissions":["content"],"shares":[{"principal":recipient,"permissions":["content"]}]}
     });
     let initial = state(&database)?;
+    let initial_head = head(&database)?;
     fs::write(&instruction, serde_json::to_vec(&request)?)?;
     fs::set_permissions(&instruction, fs::Permissions::from_mode(0o644))?;
     ensure!(apply(&installation, &instruction).is_err());
@@ -184,12 +276,17 @@ fn native_first_review_binding_checks_the_named_recipients_and_replays_the_recor
     for denied in [unqualified, no_approval] {
         fs::write(&instruction, serde_json::to_vec(&denied)?)?;
         ensure!(apply(&installation, &instruction).is_err());
-        let (_, rows, identities) = state(&database)?;
-        assert_eq!((rows, identities), (0, initial.2));
+        assert_eq!(state(&database)?, initial);
+        assert_eq!(head(&database)?, initial_head);
     }
     fs::write(&instruction, serde_json::to_vec(&request)?)?;
     let receipt = apply(&installation, &instruction)?;
+    let committed = state(&database)?;
+    assert_eq!(committed, (initial.0 + 1, 1, initial.2));
+    let committed_head = head(&database)?;
     assert_eq!(apply(&installation, &instruction)?, receipt);
+    assert_eq!(state(&database)?, committed);
+    assert_eq!(head(&database)?, committed_head);
     let mut divergent = request.clone();
     divergent["instruction_id"] = json!(Uuid::new_v4());
     fs::write(&instruction, serde_json::to_vec(&divergent)?)?;
@@ -200,8 +297,9 @@ fn native_first_review_binding_checks_the_named_recipients_and_replays_the_recor
     second["policy"]["policy_id"] = json!(Uuid::new_v4());
     fs::write(&instruction, serde_json::to_vec(&second)?)?;
     ensure!(apply(&installation, &instruction).is_err());
-    let (_, rows, identities) = state(&database)?;
-    assert_eq!((rows, identities), (1, initial.2));
+    assert_eq!(state(&database)?, committed);
+    assert_eq!(head(&database)?, committed_head);
+    assert_eq!((state(&peer)?, head(&peer)?), peer_before);
     let receipt: Value = serde_json::from_str(&receipt)?;
     let db = Connection::open_with_flags(
         &database,
