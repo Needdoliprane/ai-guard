@@ -119,6 +119,22 @@ Le garde de lancement préarmé conserve le verrou de génération du dernier co
 
 La lecture Full3 de `6d54a376` exige le claim acquitté et le Worker `Running` déjà présents avant le STOP, ainsi que le même Worker à la tête relue. Le sélecteur sur `5ce07208` (arbre `8b111f93`) couvre à froid les cas `StartIssued` et `Running` avec des ACK SQLite et une observation moteur synthétique. Il conserve le quota et ne crée aucune ligne d’usage. La fixture et le corps du lecteur sont identiques au candidat, qui garde en plus les accesseurs Legacy du journal. Le client Stop3 et le raccord Service compilent sur l’arbre exact `66868eea` avec `mysql-storage`. La lecture facultative s’exécute sur son propre pool et sa réponse, reçue dans le budget du profil, peut marquer le résultat local `NeedsReconciliation`. Le transport START et la publication Core restent à vérifier dans un scénario moteur. [Claim Full3 et STOP après réouverture](https://github.com/Needdoliprane/ai-guard/actions/runs/46123230173)
 
+### Liaison du transport START attaché
+
+Le libtest macOS ARM64 de `864b2912` (arbre `c07d514e`) passe 1/1
+hors ligne avec `mysql-storage`. Le paquet testé est compilé avec
+`debug=0`, assertions de test conservées. Le processus synthétique quitte
+le transport dans les deux cas. Le courtier ne peut réutiliser la liaison
+que si le retour Started a été acquitté et que la cible d’origine
+correspond exactement. L’oracle refuse une empreinte de configuration
+absente, une autorité différente et une autre opération.
+
+Les quatre blobs sont identiques dans `5d461584`. Le libtest neuf porte le
+SHA-256 `de3049eb1fb6fcb57725943e4e814bf3c61c8bc120cae81425afd5c52331f9d5`.
+Reçu privé `629d1cb050e440a4f78b30fc6730497c49f69bd1e659dd8b68cb74acbee370df`.
+La preuve se limite au transport synthétique. Le résultat natif du
+START après crash reste inconnu. Docker et Podman restent à qualifier.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
