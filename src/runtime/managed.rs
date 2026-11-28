@@ -213,6 +213,17 @@ mod preclaim_outcome_tests {
     #[tokio::test]
     async fn joined_stop_requires_acknowledged_started_and_the_original_attach_target() -> Result<()>
     {
+        let before_callback = StartedCallbackProgress::default().stopped_before_ack("fixture STOP");
+        assert!(
+            before_callback
+                .downcast_ref::<RuntimePrestartStageFailure>()
+                .is_none()
+        );
+        assert!(
+            before_callback
+                .downcast_ref::<JoinedPrearmedStop>()
+                .is_none()
+        );
         let (temp, managed) = managed_cli_fixture("timeout").await;
         let state = temp.path().join("state");
         for (operation, acknowledge) in [(5, false), (6, true)] {
@@ -258,13 +269,24 @@ mod preclaim_outcome_tests {
                 .await?
                 .unwrap_err();
             let joined = error.downcast_ref::<JoinedPrearmedStop>();
+            let diagnostic = error.downcast_ref::<RuntimePrestartStageFailure>();
             assert_eq!(fs::read_to_string(&state)?, "exited");
             if !acknowledge {
                 assert!(joined.is_none());
+                assert_eq!(
+                    serde_json::to_value(
+                        diagnostic.context("missing pending callback diagnostic")?
+                    )?,
+                    serde_json::json!({
+                        "stage":"started_observation","container_id":null,
+                        "reason":"stop_before_started_callback_ack"
+                    })
+                );
                 assert!(error.chain().any(|cause| cause.to_string()
                     == "independent stop signalled; owned instance retained for terminal reconciliation"));
                 continue;
             }
+            assert!(diagnostic.is_none());
             let joined = joined.context("missing original joined attach")?;
             let mut owned = original.context("missing original Created")?;
             assert!(joined.matches_target(managed.binding(), &owned));

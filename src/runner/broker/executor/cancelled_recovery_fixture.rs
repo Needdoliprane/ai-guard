@@ -6,7 +6,7 @@ mod egress_ack_tests;
 use super::super::*;
 use crate::{
     broker::{
-        enforcer::retirement::test_support::OriginalUnusedFixture,
+        enforcer::{EnforcerFullClientV3, retirement::test_support::OriginalUnusedFixture},
         journal::{JournalLimitsV1, recovery::StopRecoveryReaderV1},
     },
     control::*,
@@ -27,19 +27,23 @@ pub(super) enum Case {
     TerminalCleanupWithoutScan,
     StillRunning,
     Full3WorkerClaim,
-    Full3WorkerRunning,
+    Full3WorkerRunning { pending_stop: bool },
+    Full3PendingRunning { core_committed: bool },
+    Full3FirstObservationTerminal,
     UnknownContainer,
     ChangedCid,
     ChangedImage,
     ChangedConfiguration,
     Restarted,
     ChangedStartedAt,
+    UnrepresentableDuration,
     MissingStartedAt,
 }
 
 pub(super) struct RecoveryFixture {
     _peer: NativePeer,
     executor: BatchExecutor,
+    full3_owner: Option<(OriginalUnusedFixture, AuthenticatedBatchContext)>,
     runtime: Runtime,
     operation: Uuid,
     cancel: Uuid,
@@ -92,7 +96,15 @@ impl RecoveryFixture {
         service_layout: bool,
         scope_override: Option<(Uuid, String)>,
     ) -> Self {
-        let full3_worker_claim = matches!(case, Case::Full3WorkerClaim | Case::Full3WorkerRunning);
+        let active_full3_worker = matches!(
+            case,
+            Case::Full3PendingRunning { .. } | Case::Full3FirstObservationTerminal
+        );
+        let full3_worker_claim = active_full3_worker
+            || matches!(
+                case,
+                Case::Full3WorkerClaim | Case::Full3WorkerRunning { .. }
+            );
         eprintln!("cancelled_recovery_fixture phase=seed_begin");
         // Domain proof with writer_timeout=60s; production writer_timeout=10s is NOT qualified.
         eprintln!("cancelled_recovery_fixture budget writer_timeout_seconds=60 domain_only=true");
@@ -322,7 +334,9 @@ impl RecoveryFixture {
                 | Case::TerminalCleanupRecovery
                 | Case::TerminalCleanupWithoutScan
                 | Case::Full3WorkerClaim
-                | Case::Full3WorkerRunning
+                | Case::Full3WorkerRunning { .. }
+                | Case::Full3PendingRunning { .. }
+                | Case::Full3FirstObservationTerminal
         ) {
             // The initial snapshot is Created. Cases continuing past claim
             // record their synthetic Running observation separately.
@@ -375,12 +389,19 @@ impl RecoveryFixture {
             arm_receipt: armed.receipt,
             clock_check: arm.clock.clone(),
         };
-        if full3_worker_claim {
-            handle
+        let active_full3 = if full3_worker_claim {
+            let (native, client) = handle
                 .block_on(boxed_execution_phase(|| {
                     seed_full3_worker_claim(&execution, &arm, &owned, &authority, claim)
                 }))
                 .expect("Full3 Worker binding and claim setup");
+            if active_full3_worker {
+                Some((native, client))
+            } else {
+                drop(client);
+                handle.block_on(native.finish());
+                None
+            }
         } else {
             handle
                 .block_on(execution.rpc(Operation::WorkerClaim {
@@ -388,39 +409,91 @@ impl RecoveryFixture {
                     response: None,
                 }))
                 .unwrap();
-        }
+            None
+        };
         eprintln!("cancelled_recovery_fixture phase=arm_claim_ready");
-        let running = if matches!(case, Case::Full3WorkerClaim) {
+        let observation = RuntimeObservationV1 {
+            inspection,
+            observed_at: STARTED.into(),
+            status: RuntimeStatusV1::Running,
+            running: Some(true),
+            started_at: Some(STARTED.into()),
+            finished_at: None,
+            exit_code: None,
+            oom_killed: Some(false),
+            restart_count: Some(0),
+        };
+        let running = if let Case::Full3PendingRunning { core_committed } = case {
+            let (_, draft) = handle.block_on(execution.load()).unwrap();
+            let claimed = draft.worker().unwrap();
+            assert_eq!(claimed.state, WorkerStateV1::StartIssued);
+            let pending = WorkerMutationV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                worker_id: claimed.worker_id.clone(),
+                attempt_id: claimed.attempt.attempt_id.clone(),
+                expected_revision: claimed.revision,
+                transition: WorkerTransitionV1::Observe { observation },
+            };
+            handle
+                .block_on(execution.patch(|draft| {
+                    draft.operations.push(Operation::WorkerMutation {
+                        request: pending.clone(),
+                        response: None,
+                    });
+                    Ok(())
+                }))
+                .unwrap();
+            if core_committed {
+                let committed = base.store.mutate_worker(&pending).unwrap();
+                assert_eq!(committed.worker.state, WorkerStateV1::Running);
+                assert!(committed.worker.quota_held);
+            }
+            None
+        } else if matches!(
+            case,
+            Case::Full3WorkerClaim | Case::Full3FirstObservationTerminal
+        ) {
             None
         } else {
             let running = handle
-                .block_on(execution.mutate(WorkerTransitionV1::Observe {
-                    observation: RuntimeObservationV1 {
-                        inspection,
-                        observed_at: STARTED.into(),
-                        status: RuntimeStatusV1::Running,
-                        running: Some(true),
-                        started_at: Some(STARTED.into()),
-                        finished_at: None,
-                        exit_code: None,
-                        oom_killed: Some(false),
-                        restart_count: Some(0),
-                    },
-                }))
+                .block_on(execution.mutate(WorkerTransitionV1::Observe { observation }))
                 .unwrap();
             assert_eq!(running.state, WorkerStateV1::Running);
             assert!(running.quota_held);
+            if matches!(case, Case::Full3WorkerRunning { pending_stop: true }) {
+                // Commit the same pre-Core request as rpc_checked_at_head.
+                // The actual Worker in SQLite still has its Running ACK.
+                let stop = WorkerMutationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    worker_id: running.worker_id.clone(),
+                    attempt_id: running.attempt.attempt_id.clone(),
+                    expected_revision: running.revision,
+                    transition: WorkerTransitionV1::Stop,
+                };
+                handle
+                    .block_on(execution.patch(|draft| {
+                        draft.operations.push(Operation::WorkerMutation {
+                            request: stop.clone(),
+                            response: None,
+                        });
+                        Ok(())
+                    }))
+                    .unwrap();
+            }
             eprintln!("cancelled_recovery_fixture phase=running_ready");
             Some(running)
         };
         let cancel = Uuid::new_v4();
-        if !full3_worker_claim {
+        if !full3_worker_claim || active_full3_worker {
             write_observation_fixture(base.root.path(), &inspect, case);
         }
-        if matches!(
+        let terminal_cleanup = matches!(
             case,
             Case::TerminalCleanupRecovery | Case::TerminalCleanupWithoutScan
-        ) {
+        );
+        if terminal_cleanup {
             let terminal = handle
                 .block_on(boxed_execution_phase(|| {
                     managed_runtime.resume_terminal(&owned.handle)
@@ -441,22 +514,7 @@ impl RecoveryFixture {
             handle
                 .block_on(boxed_execution_phase(|| execution.post_worker_result()))
                 .unwrap();
-            if matches!(case, Case::TerminalCleanupRecovery) {
-                // Represent a previously published scan to isolate recovery of
-                // the worker cleanup without starting a scan helper.
-                handle
-                    .block_on(execution.fact_event(
-                        "broker.batch.scan",
-                        &json!({
-                            "version": 1, "worker_id": running.worker_id,
-                            "helper_id": Uuid::new_v4(), "manifest_digest": "a".repeat(64),
-                            "changed_files": 0, "truncated": false, "changes": []
-                        }),
-                    ))
-                    .unwrap();
-            }
-            fs::write(base.root.path().join("allow-fixture-cleanup"), b"").unwrap();
-        } else {
+        } else if !active_full3_worker {
             handle
                 .block_on(base.writer().append_command(
                     operation,
@@ -467,20 +525,305 @@ impl RecoveryFixture {
             eprintln!("cancelled_recovery_fixture phase=cancel_ready");
             assert!(base.store.worker_usage().unwrap().is_empty());
         }
+        if matches!(case, Case::TerminalCleanupRecovery) || active_full3_worker {
+            // Isolate worker convergence and cleanup from launching a new final-scan helper.
+            handle.block_on(execution.fact_event("broker.batch.scan", &json!({
+                "version": 1, "worker_id": worker.worker_id, "helper_id": Uuid::new_v4(),
+                "manifest_digest": "a".repeat(64), "changed_files": 0, "truncated": false, "changes": []
+            }))).unwrap();
+        }
+        if terminal_cleanup || active_full3_worker {
+            fs::write(base.root.path().join("allow-fixture-cleanup"), b"").unwrap();
+        }
         drop(execution);
-        if !full3_worker_claim {
+        if !full3_worker_claim || active_full3_worker {
             fs::write(base.root.path().join("calls"), b"").unwrap();
         }
+        let (executor, full3_owner) = match active_full3 {
+            Some((owner, client)) => (
+                BatchExecutor::new(
+                    base.writer().clone(),
+                    ExecutionEnforcerV1::Full3(client),
+                    Arc::new(NativeHostClock::new().unwrap()),
+                ),
+                Some((owner, context)),
+            ),
+            None => (executor, None),
+        };
         Self {
             base,
             _peer: peer,
             executor,
+            full3_owner,
             runtime,
             operation,
             cancel,
             worker_id: worker.worker_id,
             inspect,
         }
+    }
+
+    pub(super) fn with_full3_pending_running(
+        core_committed: bool,
+        check: impl FnOnce(&Self, &tokio::runtime::Runtime),
+    ) {
+        Self::with_active_full3(Case::Full3PendingRunning { core_committed }, check);
+    }
+
+    pub(super) fn with_active_full3(
+        case: Case,
+        check: impl FnOnce(&Self, &tokio::runtime::Runtime),
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut fixture = runtime.block_on(Self::new(case));
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check(&fixture, &runtime);
+            let job = fixture.job();
+            assert!(
+                job.broker_checkpoint_v3()
+                    .unwrap()
+                    .commands()
+                    .iter()
+                    .all(|command| {
+                        !matches!(command.request(), LocalCommandRequestV1::CancelRequested)
+                    })
+            );
+        }));
+        let (owner, _context) = fixture.full3_owner.take().expect("original Full3 owner");
+        runtime.block_on(owner.finish());
+        if let Err(panic) = checked {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    pub(super) fn observations(
+        &self,
+        status: RuntimeStatusV1,
+    ) -> Vec<(WorkerMutationV1, Option<MutationResultV1>)> {
+        let job = self.job();
+        job.broker_checkpoint_v2().unwrap().supervision().operations().iter().filter_map(|op| {
+            let Operation::WorkerMutation { request, response } = op else { return None };
+            matches!(&request.transition, WorkerTransitionV1::Observe { observation } if observation.status == status)
+                .then(|| (request.clone(), response.clone()))
+        }).collect()
+    }
+
+    pub(super) async fn reconcile_pending(&self) {
+        let (_, context) = self.full3_owner.as_ref().expect("original Full3 owner");
+        let execution = Execution::open(&self.executor, self.operation, context)
+            .await
+            .unwrap();
+        boxed_execution_phase(|| execution.reconcile_pending())
+            .await
+            .unwrap();
+    }
+
+    pub(super) async fn retain_full3_capture(&self) -> Value {
+        let (_, context) = self.full3_owner.as_ref().expect("original Full3 owner");
+        let execution = Execution::open(&self.executor, self.operation, context)
+            .await
+            .unwrap();
+        let (_, draft) = execution.load().await.unwrap();
+        let managed = draft.run.plan.managed.as_ref().unwrap();
+        let runtime = ManagedRuntime::reopen_with_runtime(
+            managed.binding.clone().unwrap(),
+            self.runtime.clone(),
+        )
+        .await
+        .unwrap();
+        let mut terminal = runtime
+            .resume_terminal(&managed.owned.as_ref().unwrap().handle)
+            .await
+            .unwrap();
+        let first_terminal = draft.worker().unwrap().state == WorkerStateV1::StartIssued;
+        if first_terminal {
+            let observation = managed::observation_dto(draft.worker().unwrap(), &terminal).unwrap();
+            boxed_execution_phase(|| execution.mutate(WorkerTransitionV1::Observe { observation }))
+                .await
+                .unwrap();
+            terminal = runtime
+                .resume_terminal(&managed.owned.as_ref().unwrap().handle)
+                .await
+                .unwrap();
+        }
+        let capture = |bytes: &[u8]| crate::runtime::Capture {
+            bytes: bytes.to_vec(),
+            total_bytes: bytes.len() as u64,
+            truncated: false,
+        };
+        let transport = crate::runtime::PrearmedExecutionResult {
+            stdout: capture(if first_terminal {
+                b"{\"type\":\"agentsandbox.telemetry\",\"version\":1,\"kind\":\"session.declared\"}\n"
+            } else {
+                b"fixture output\n"
+            }),
+            stderr: capture(b""),
+            transport_exit_code: Some(137),
+            duration_ms: 2000,
+        };
+        boxed_execution_phase(|| execution.save_worker_result(&terminal, &transport, false))
+            .await
+            .unwrap();
+        let (_, draft) = execution.load().await.unwrap();
+        if first_terminal {
+            boxed_execution_phase(|| {
+                execution.confirm_recovered_full3_result(
+                    &draft,
+                    managed.owned.as_ref().unwrap(),
+                    &runtime,
+                    &terminal,
+                )
+            })
+            .await
+            .unwrap();
+        }
+        let private = draft.run.plan.managed.unwrap().output_event.unwrap();
+        let captured = private["full3_capture_v1"]
+            .as_array()
+            .expect("complete private capture");
+        let (result, before) = captured.split_last().unwrap();
+        let (coverage, normalized) = before.split_last().unwrap();
+        assert_eq!(coverage["kind"], "observer.coverage");
+        assert_eq!(normalized.len(), usize::from(first_terminal));
+        assert_eq!(coverage["data"]["normalized_events"], normalized.len());
+        assert_eq!(result["kind"], "broker.batch.result");
+        result.clone()
+    }
+
+    pub(super) async fn retain_pending_terminal_and_result(&self, event: &Value) {
+        let (_, context) = self.full3_owner.as_ref().expect("original Full3 owner");
+        let execution = Execution::open(&self.executor, self.operation, context)
+            .await
+            .unwrap();
+        let (_, draft) = execution.load().await.unwrap();
+        let worker = draft.worker().unwrap();
+        let observed: crate::broker::terminal_facts::BatchResultFactsV1 =
+            serde_json::from_value(event["data"].clone()).unwrap();
+        let pending = WorkerMutationV1 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            worker_id: worker.worker_id.clone(),
+            attempt_id: worker.attempt.attempt_id.clone(),
+            expected_revision: worker.revision,
+            transition: WorkerTransitionV1::Observe {
+                observation: managed::observation_dto(worker, &observed.observation).unwrap(),
+            },
+        };
+        execution
+            .patch(|draft| {
+                draft.operations.push(Operation::WorkerMutation {
+                    request: pending.clone(),
+                    response: None,
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let private = draft
+            .run
+            .plan
+            .managed
+            .as_ref()
+            .unwrap()
+            .output_event
+            .as_ref()
+            .unwrap();
+        let prepared: Vec<crate::model::Event> =
+            serde_json::from_value(private["full3_capture_v1"].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(prepared.last().unwrap()).unwrap(),
+            *event
+        );
+        self.executor
+            .writer
+            .enqueue_events(self.operation, prepared)
+            .await
+            .unwrap();
+    }
+
+    pub(super) fn prepared_capture_events(&self) -> Vec<Value> {
+        let private = serde_json::to_value(self.job().checkpoint()).unwrap();
+        private["managed"]["output_event"]["full3_capture_v1"]
+            .as_array()
+            .expect("complete private capture")
+            .clone()
+    }
+
+    pub(super) fn capture_publication(&self, expected: &Value) -> (Vec<Option<i64>>, Vec<i64>) {
+        let kind = expected["kind"].as_str().unwrap();
+        let job = self.job();
+        let local = job
+            .broker_checkpoint_v4()
+            .into_iter()
+            .flat_map(|checkpoint| checkpoint.events())
+            .filter(|entry| entry.event().kind == kind)
+            .map(|entry| {
+                assert_eq!(&serde_json::to_value(entry.event()).unwrap(), expected);
+                entry.audit_seq()
+            })
+            .collect();
+        let central = self
+            .base
+            .store
+            .events(&crate::audit::EventQuery {
+                kind: Some(kind.into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|stored| {
+                assert_eq!(&serde_json::to_value(&stored.event).unwrap(), expected);
+                stored.seq
+            })
+            .collect();
+        (local, central)
+    }
+
+    pub(super) async fn lose_captured_audit_reply(&self, kind: &str) {
+        let records = self.prepared_capture_events();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut gate = self.base.pause_next_audit_response_for_test();
+        let mut run = Box::pin(self.run_fresh());
+        for expected in &records {
+            let (committed, release) = gate;
+            tokio::select! {
+                result = &mut run => panic!("worker finished before audit response: {result:?}"),
+                entered = committed => entered.expect("event committed"),
+                () = tokio::time::sleep_until(deadline) => panic!("timed out awaiting committed capture event"),
+            }
+            let (local, central) = self.capture_publication(expected);
+            assert_eq!(local, [None]);
+            assert_eq!(central.len(), 1);
+            if expected["kind"] == kind {
+                drop(run);
+                let _ = release.send(());
+                return;
+            }
+            gate = self.base.pause_next_audit_response_for_test();
+            release.send(()).unwrap();
+        }
+        panic!("prepared capture did not contain {kind}");
+    }
+
+    pub(super) async fn lose_captured_result_audit_reply(&self) {
+        self.lose_captured_audit_reply("broker.batch.result").await;
+        let job = self.job();
+        let pending: Vec<_> = job
+            .broker_checkpoint_v4()
+            .unwrap()
+            .events()
+            .iter()
+            .filter(|entry| entry.audit_seq().is_none())
+            .map(|entry| entry.event().kind.as_str())
+            .collect();
+        assert_eq!(pending, ["observer.coverage", "broker.batch.result"]);
+        assert_eq!(
+            crate::broker::cold_terminal::check_captured_job_for_test(&job, &self.worker()),
+            Ok(())
+        );
     }
 
     pub(super) fn run_sync(
@@ -500,11 +843,17 @@ impl RecoveryFixture {
     }
 
     async fn run_fresh(&self) -> std::result::Result<(), BatchFailure> {
-        // A new authenticated context and Execution; no old execution survives.
-        let context = self.context().await.map_err(|_| BatchFailure)?;
+        // A new Execution opens the journal. Full3 retains the original guardian's generation.
+        let fresh;
+        let context = if let Some((_, context)) = &self.full3_owner {
+            context
+        } else {
+            fresh = self.context().await.map_err(|_| BatchFailure)?;
+            &fresh
+        };
         eprintln!("cancelled_recovery_run phase=context_ready");
         eprintln!("cancelled_recovery_run phase=executor_enter");
-        let result = Box::pin(self.executor.run(self.operation, &context))
+        let result = Box::pin(self.executor.run(self.operation, context))
             .await
             .map(|_| ());
         eprintln!("cancelled_recovery_run phase=executor_complete");
@@ -568,6 +917,23 @@ impl RecoveryFixture {
     }
     pub(super) fn usage(&self) -> Vec<AllocationV1> {
         self.base.store.worker_usage().unwrap()
+    }
+    pub(super) fn observed_result(&self) -> crate::broker::terminal_facts::BatchResultFactsV1 {
+        serde_json::from_value(self.result_event().data).unwrap()
+    }
+    pub(super) fn result_event(&self) -> crate::model::Event {
+        let stored = self
+            .base
+            .store
+            .events(&crate::audit::EventQuery {
+                kind: Some("broker.batch.result".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let [result] = stored.as_slice() else {
+            panic!("one observed worker result required")
+        };
+        result.event.clone()
     }
     pub(super) fn runtime_calls(&self) -> Vec<String> {
         fs::read_to_string(self.base.root.path().join("calls"))
@@ -792,6 +1158,12 @@ fn write_observation_fixture(root: &Path, initial: &Value, case: Case) {
         inspect["State"]["FinishedAt"] = json!(FINISHED);
         inspect["State"]["ExitCode"] = json!(0);
     }
+    if matches!(
+        case,
+        Case::Full3PendingRunning { .. } | Case::Full3FirstObservationTerminal
+    ) {
+        inspect["State"]["ExitCode"] = json!(137);
+    }
     if matches!(case, Case::ChangedCid) {
         inspect["Id"] = json!("f".repeat(64));
     }
@@ -806,6 +1178,9 @@ fn write_observation_fixture(root: &Path, initial: &Value, case: Case) {
     }
     if matches!(case, Case::ChangedStartedAt) {
         inspect["State"]["StartedAt"] = json!("2026-10-30T12:00:01Z");
+    }
+    if matches!(case, Case::UnrepresentableDuration) {
+        inspect["State"]["FinishedAt"] = json!("2350-10-30T12:00:02Z");
     }
     if matches!(case, Case::MissingStartedAt) {
         inspect["State"]
@@ -1198,7 +1573,8 @@ async fn full3_worker_claim_and_stop_survive_journal_reopen() {
     let driver = tokio::runtime::Handle::current();
     let verify_case = move |case| {
         let fixture = RecoveryFixture::seed(case, &driver, true, None);
-        let running = matches!(case, Case::Full3WorkerRunning);
+        let running = matches!(case, Case::Full3WorkerRunning { .. });
+        let pending_stop = matches!(case, Case::Full3WorkerRunning { pending_stop: true });
         let job = fixture.job();
         let checkpoint = job.broker_checkpoint_v5().expect("confirmed V5 checkpoint");
         let [binding] = checkpoint.bindings() else {
@@ -1243,12 +1619,31 @@ async fn full3_worker_claim_and_stop_survive_journal_reopen() {
         );
         assert_eq!(before.attempt.container_id.as_deref(), Some(CID));
         if running {
+            let acknowledged_operations = if pending_stop {
+                let Some((
+                    Operation::WorkerMutation {
+                        request,
+                        response: None,
+                    },
+                    prefix,
+                )) = operations.split_last()
+                else {
+                    panic!("expected the subsequent worker mutation awaiting its Core response");
+                };
+                assert!(matches!(request.transition, WorkerTransitionV1::Stop));
+                assert_eq!(request.worker_id, before.worker_id);
+                assert_eq!(request.attempt_id, before.attempt.attempt_id);
+                assert_eq!(request.expected_revision, before.revision);
+                prefix
+            } else {
+                operations
+            };
             let Some(Operation::WorkerMutation {
                 request,
                 response: Some(observed),
-            }) = operations.last()
+            }) = acknowledged_operations.last()
             else {
-                panic!("the last operation is an acknowledged Running observation");
+                panic!("the last acknowledged operation must be the Running observation");
             };
             let WorkerTransitionV1::Observe { observation } = &request.transition else {
                 panic!("the Running acknowledgement is for Observe");
@@ -1355,6 +1750,7 @@ async fn full3_worker_claim_and_stop_survive_journal_reopen() {
                 Err(JournalError::Conflict)
             );
         }
+        let original_deadline = arm.deadline_ns_decimal.clone();
         let target_bytes = canonical(&(arm, owned)).unwrap();
         drop(job);
         let calls = fixture.runtime_calls();
@@ -1400,6 +1796,7 @@ async fn full3_worker_claim_and_stop_survive_journal_reopen() {
         let target = worker_stops.next().expect("recovered Worker Arm");
         assert!(worker_stops.next().is_none());
         assert_eq!(target.cancel_after_arm(), Some(cancel));
+        assert_eq!(target.arm().deadline_ns_decimal, original_deadline);
         assert!(canonical(target.receipt()).unwrap() == arm_receipt_bytes);
         assert!(canonical(target.full3_registration_binding().unwrap()).unwrap() == binding_bytes);
         assert!(canonical(&(target.arm(), target.owned())).unwrap() == target_bytes);
@@ -1438,7 +1835,7 @@ async fn full3_worker_claim_and_stop_survive_journal_reopen() {
             cancel,
             &original_binding,
         );
-        if running {
+        if running && !pending_stop {
             let (worker, projected_stop, arm, projected_head, binding) =
                 evidence.expect("cold STOP retains the acknowledged Running Worker");
             assert!(canonical(&worker).unwrap() == canonical(&before).unwrap());
@@ -1460,12 +1857,12 @@ async fn full3_worker_claim_and_stop_survive_journal_reopen() {
         .unwrap();
         assert!(capabilities.is_stop_only());
         let stops = capabilities.stops();
-        let expected_start = (
+        let expected_start = (!pending_stop).then_some((
             original_binding.arm_id(),
             Uuid::parse_str(&claim.operation_id).unwrap(),
             stop.command_id(),
             before.state,
-        );
+        ));
         let read = || {
             let mut retained = driver
                 .block_on(stops.recovery_status(operation))
@@ -1474,7 +1871,7 @@ async fn full3_worker_claim_and_stop_survive_journal_reopen() {
             assert_eq!(retained.head(), &head);
             assert_eq!(
                 retained.full3_start_reconciliation_for_test(None).unwrap(),
-                Some(expected_start),
+                expected_start,
             );
             retained
         };
@@ -1492,7 +1889,10 @@ async fn full3_worker_claim_and_stop_survive_journal_reopen() {
     };
     tokio::task::spawn_blocking(move || {
         verify_case(Case::Full3WorkerClaim);
-        verify_case(Case::Full3WorkerRunning);
+        verify_case(Case::Full3WorkerRunning {
+            pending_stop: false,
+        });
+        verify_case(Case::Full3WorkerRunning { pending_stop: true });
     })
     .await
     .expect("Full3 claim seed and cold journal read must join");
@@ -1504,7 +1904,7 @@ async fn seed_full3_worker_claim(
     owned: &OwnedContainerSnapshot,
     authority: &RuntimeAuthority,
     mut claim: ArmedStartClaimV1,
-) -> Result<()> {
+) -> Result<(OriginalUnusedFixture, EnforcerFullClientV3)> {
     let scope = execution.context.scope();
     let registration = RegistrationV1::new(
         hex::encode(Sha256::digest(scope.gateway_origin().as_bytes())),
@@ -1556,9 +1956,14 @@ async fn seed_full3_worker_claim(
     })
     .await;
     drop(slot);
-    drop(client);
-    native.finish().await;
-    claimed
+    match claimed {
+        Ok(()) => Ok((native, client)),
+        Err(error) => {
+            drop(client);
+            native.finish().await;
+            Err(error)
+        }
+    }
 }
 
 fn close_cold_seed_owners(

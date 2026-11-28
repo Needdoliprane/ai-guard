@@ -9,8 +9,8 @@ use super::{
 };
 use crate::{
     control::{
-        ArmSubjectV1, NetworkV1, RuntimeKindV1, WorkerMutationV1, WorkerStateV1,
-        WorkerTransitionV1, WorkerV1,
+        ArmSubjectV1, NetworkV1, RuntimeKindV1, RuntimeObservationV1, WorkerMutationV1,
+        WorkerStateV1, WorkerTransitionV1, WorkerV1,
     },
     model::{DecisionRequest, Event},
     runner::broker_observation_data,
@@ -284,7 +284,10 @@ fn check(facts: RetainedTerminalFacts<'_>, worker: &WorkerV1) -> anyhow::Result<
         .observation
         .validate_terminal(binding.kind, &owned.observation)?;
     let projection = broker_observation_data(retained, &result.observation)?;
-    ensure!(worker.last_observation.as_ref() == Some(&projection));
+    ensure!(corroborates_terminal_sample(
+        worker.last_observation.as_ref(),
+        &projection
+    ));
     let started = result
         .observation
         .process
@@ -301,7 +304,10 @@ fn check(facts: RetainedTerminalFacts<'_>, worker: &WorkerV1) -> anyhow::Result<
         ensure!(chrono::DateTime::parse_from_rfc3339(value)? == started);
     }
     if retained.state == WorkerStateV1::Terminal {
-        ensure!(retained.last_observation.as_ref() == Some(&projection));
+        ensure!(corroborates_terminal_sample(
+            retained.last_observation.as_ref(),
+            &projection
+        ));
     }
     ensure!(
         coverage.version == 1
@@ -336,6 +342,30 @@ fn check(facts: RetainedTerminalFacts<'_>, worker: &WorkerV1) -> anyhow::Result<
         );
     }
     Ok(())
+}
+
+/// A second terminal inspection may follow the acknowledged sample of a short-lived
+/// worker. Every field describing the allocation and process must still be identical.
+pub(crate) fn corroborates_terminal_sample(
+    acknowledged: Option<&RuntimeObservationV1>,
+    observed: &RuntimeObservationV1,
+) -> bool {
+    let Some(acknowledged) = acknowledged else {
+        return false;
+    };
+    let parse = |value: &str| chrono::DateTime::parse_from_rfc3339(value).ok();
+    let Some(finished) = acknowledged.finished_at.as_deref().and_then(parse) else {
+        return false;
+    };
+    let Some(original_sample) = parse(&acknowledged.observed_at) else {
+        return false;
+    };
+    let Some(later_sample) = parse(&observed.observed_at) else {
+        return false;
+    };
+    let mut comparison = observed.clone();
+    comparison.observed_at.clone_from(&acknowledged.observed_at);
+    finished <= original_sample && original_sample <= later_sample && &comparison == acknowledged
 }
 
 fn immutable_worker(left: &WorkerV1, right: &WorkerV1) -> anyhow::Result<()> {
@@ -435,3 +465,6 @@ fn result_pair<'a>(
 #[cfg(test)]
 #[path = "cold_terminal_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::check_captured_job_for_test;

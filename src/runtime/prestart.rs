@@ -15,10 +15,19 @@ pub(crate) enum RuntimePrestartStage {
     StartedObservation,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RuntimePrestartReason {
+    /// STOP won after callback entry and before the attach loop observed its ACK.
+    StopBeforeStartedCallbackAck,
+}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct RuntimePrestartStageFailure {
     stage: RuntimePrestartStage,
     container_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<RuntimePrestartReason>,
 }
 
 impl RuntimePrestartStageFailure {
@@ -26,6 +35,15 @@ impl RuntimePrestartStageFailure {
         Self {
             stage: RuntimePrestartStage::ObserveOnly,
             container_id: None,
+            reason: None,
+        }
+    }
+
+    pub(super) fn stop_before_started_callback_ack() -> Self {
+        Self {
+            stage: RuntimePrestartStage::StartedObservation,
+            container_id: None,
+            reason: Some(RuntimePrestartReason::StopBeforeStartedCallbackAck),
         }
     }
 
@@ -37,6 +55,7 @@ impl RuntimePrestartStageFailure {
         Self {
             stage,
             container_id: valid.then(|| container_id.to_owned()),
+            reason: None,
         }
     }
     #[cfg(test)]
