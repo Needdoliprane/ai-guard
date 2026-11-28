@@ -297,6 +297,15 @@ async fn fresh_owned_gateway_preserves_the_first_audited_operation_on_restart() 
         audited.canonical.as_bytes() == first,
         "CLI receipt differs from SQLite"
     );
+    let receipt: Value = serde_json::from_slice(&first)?;
+    ensure!(
+        receipt["operation_id"] == json!(operation)
+            && receipt["action"] == "replace"
+            && receipt["event_seq"] == audited.sequence
+            && receipt["event_hash"] == audited.hash
+            && receipt["after_epoch"] == 1,
+        "receipt does not identify the committed operation and audit event"
+    );
 
     // Use a new CLI operation directory so the same request reaches the reopened gateway.
     let gateway = Gateway::start(&installation, &policy).await?;
