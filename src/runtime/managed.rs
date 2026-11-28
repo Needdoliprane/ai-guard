@@ -26,11 +26,7 @@ mod preclaim_outcome_tests {
         sync::{Arc, Mutex},
     };
 
-    /// Uses the existing native CLI fixture, not a Docker/Podman engine. This
-    /// checks only runtime dispatch after a crate-internal retirement result;
-    /// it does not establish durable Final, actor join or real confinement.
-    #[tokio::test]
-    async fn abandoned_prearmed_ports_retain_created_without_start_construction_or_later_cli() {
+    async fn managed_cli_fixture(case: &str) -> (tempfile::TempDir, ManagedRuntime) {
         let temp = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -73,7 +69,7 @@ mod preclaim_outcome_tests {
             root.as_os_str().as_encoded_bytes(),
         )
         .unwrap();
-        fs::write(metadata.join("AI_GUARD_MANAGED_CHILD"), b"success").unwrap();
+        fs::write(metadata.join("AI_GUARD_MANAGED_CHILD"), case).unwrap();
         let runtime = Runtime::with_program(RuntimeKind::Docker, &program).unwrap();
         let managed = ManagedRuntime::connect_docker_with_runtime(
             Uuid::from_u128(3),
@@ -82,6 +78,16 @@ mod preclaim_outcome_tests {
         )
         .await
         .unwrap();
+        (temp, managed)
+    }
+
+    /// Uses the existing native CLI fixture, not a Docker/Podman engine. This
+    /// checks only runtime dispatch after a crate-internal retirement result;
+    /// it does not establish durable Final, actor join or real confinement.
+    #[tokio::test]
+    async fn abandoned_prearmed_ports_retain_created_without_start_construction_or_later_cli() {
+        let (temp, managed) = managed_cli_fixture("success").await;
+        let root = temp.path().canonicalize().unwrap();
         let profile_binding = DockerLaunchProfileBindingV1::new(
             &"1".repeat(64),
             Uuid::from_u128(1),
@@ -202,6 +208,93 @@ mod preclaim_outcome_tests {
             assert!(!log.lines().any(|line| line.starts_with(forbidden)));
         }
         assert_eq!(fs::read_to_string(root.join("state")).unwrap(), "created");
+    }
+
+    #[tokio::test]
+    async fn joined_stop_requires_acknowledged_started_and_the_original_attach_target() -> Result<()>
+    {
+        let (temp, managed) = managed_cli_fixture("timeout").await;
+        let state = temp.path().join("state");
+        for (operation, acknowledge) in [(5, false), (6, true)] {
+            let spec = ContainerSpec::with_operation(
+                Uuid::from_u128(4),
+                ContainerPurpose::Run,
+                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                vec!["/usr/bin/id".into()],
+                NetworkMode::None,
+                Uuid::from_u128(operation),
+            )?
+            .with_managed_names("aig-fixture-worker", "aig-fixture-worker-work")?;
+            let (stop, stop_rx) = tokio::sync::watch::channel(false);
+            let mut original = None;
+            let execution = managed.execute_prearmed_retained(
+                &spec,
+                None,
+                1024,
+                |created| {
+                    original = Some(created);
+                    let control = PrearmedStartControl::with_owned_spawn_check(
+                        |_, _| Ok(()),
+                        stop_rx,
+                        None,
+                        None,
+                    );
+                    std::future::ready(Ok(PrearmedStartDirective::EmitOnce(control)))
+                },
+                |_| {
+                    stop.send_replace(true);
+                    // Let the same fixture child return from its attach in both cases.
+                    let released = fs::write(&state, "exited");
+                    async move {
+                        released?;
+                        if !acknowledge {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(())
+                    }
+                },
+            );
+            let error = timeout(Duration::from_secs(15), execution)
+                .await?
+                .unwrap_err();
+            let joined = error.downcast_ref::<JoinedPrearmedStop>();
+            assert_eq!(fs::read_to_string(&state)?, "exited");
+            if !acknowledge {
+                assert!(joined.is_none());
+                assert!(error.chain().any(|cause| cause.to_string()
+                    == "independent stop signalled; owned instance retained for terminal reconciliation"));
+                continue;
+            }
+            let joined = joined.context("missing original joined attach")?;
+            let mut owned = original.context("missing original Created")?;
+            assert!(joined.matches_target(managed.binding(), &owned));
+            let mut missing_configuration = owned.clone();
+            assert!(
+                missing_configuration
+                    .observation
+                    .configuration_fingerprint
+                    .take()
+                    .is_some()
+            );
+            assert!(!joined.matches_target(managed.binding(), &missing_configuration));
+            let mut other_authority = managed.binding().clone();
+            other_authority.invocation = None;
+            assert_eq!(
+                other_authority.fingerprint(),
+                managed.binding().fingerprint()
+            );
+            assert!(!joined.matches_target(&other_authority, &owned));
+            owned.handle.operation = Uuid::from_u128(42);
+            assert!(!joined.matches_target(managed.binding(), &owned));
+        }
+        let log = fs::read_to_string(temp.path().join("log"))?;
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("start "))
+                .count(),
+            2
+        );
+        Ok(())
     }
 }
 
@@ -399,7 +492,7 @@ impl std::fmt::Display for ManagedRuntimeError {
 }
 impl std::error::Error for ManagedRuntimeError {}
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContainerHandle {
     authority_fingerprint: String,

@@ -113,7 +113,7 @@ fn bootstrap_child() -> (Child, PrearmedBootstrapStdin) {
     let fixture = live_fixture();
     let target = fixture.registration.prospective().unwrap();
     let cid = target.owned().handle.id();
-    let (child, input) = spawn_prearmed_cli(
+    let (attach, input) = spawn_prearmed_cli(
         inert_cli(&format!("start --attach --interactive {cid}")),
         target.authority(),
         target.owned(),
@@ -133,6 +133,7 @@ fn bootstrap_child() -> (Child, PrearmedBootstrapStdin) {
         None,
     )
     .unwrap();
+    let child = attach.child;
     assert!(child.stdin.is_none(), "only the bootstrap owner can write");
     let SpawnedPrearmedInput::Bootstrap { stdin, .. } = input else {
         panic!("bootstrap spawn returned the historical input");
@@ -241,7 +242,7 @@ async fn prearmed_spawn_preserves_historical_stdin_and_rejects_wrong_engine_flag
             format!("start --attach {cid}")
         };
         let has_archive = archive.is_some();
-        let (child, input) = spawn_prearmed_cli(
+        let (attach, input) = spawn_prearmed_cli(
             inert_cli(&expected_args),
             target.authority(),
             target.owned(),
@@ -261,6 +262,7 @@ async fn prearmed_spawn_preserves_historical_stdin_and_rejects_wrong_engine_flag
         let SpawnedPrearmedInput::Historical(archive) = input else {
             panic!("historical spawn returned a bootstrap pipe");
         };
+        let child = attach.child;
         assert_eq!(child.stdin.is_some(), has_archive);
         let mut io = OwnedBatchIo::own(child, archive, 256);
         let result = timeout(Duration::from_secs(5), io.collect())

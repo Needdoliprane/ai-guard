@@ -153,8 +153,7 @@ impl Execution<'_> {
                 interruption,
             } => {
                 ensure!(
-                    runtime.binding() == binding
-                        && interruption.container_id() == owned.handle.id(),
+                    runtime.binding() == binding && interruption.matches_target(binding, owned),
                     "joined transport differs from the retained worker"
                 );
                 runtime
