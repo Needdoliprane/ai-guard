@@ -324,7 +324,8 @@ async fn verify_review_bindings(
     .await;
     let drained = result.drop_result().await.map_err(driver_error);
     verified?;
-    drained
+    drained?;
+    Ok(())
 }
 
 type ReviewReferenceColumns = (
