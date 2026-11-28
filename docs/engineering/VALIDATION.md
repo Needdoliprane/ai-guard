@@ -665,6 +665,25 @@ Accepted canonique pour restituer la sortie retenue et refuse les
 `722f1862…bc5`, archive `976aa859…88cf`. Ces deux résultats
 restent attachés à `a28961d7`.
 
+Le composé de développement `80db0f7b` (arbre `77b4fc42`)
+construit un libtest neuf sur macOS ARM64 avec
+`cargo test --locked --offline --lib --no-run --features mysql-storage`.
+Le binaire archivé porte le SHA-256 `825b044c…7427`. Quatre
+sélecteurs exacts passent, chacun 1/1. Ils vérifient la reprise A16/B15
+avec le même journal et le refus d’une intention remplacée par des octets
+identiques. Ils vérifient aussi la conservation de l’acquittement SQLite
+après interruption de l’observation, le rejeu du même genesis, la relecture
+de la sauvegarde publiée après perte d’acquittement et le rollback lorsque
+le contrôle du journal refuse le dernier COMMIT.
+
+Deux revues indépendantes confirment statiquement le contrôle sous writer
+et la liaison de l’issue native à la copie d’origine. Le minimum disque
+observé est de 8 620 704 Kio. Reçu `9e384f04…2170`, archive
+`50d67802…303d`. Ces recettes emploient des Stores SQLite A/B privés
+de fixture. La publication du résultat de toute l’union, l’activation
+opérateur et la réconciliation après redémarrage restent à qualifier.
+G11 conserve BLOCKED.
+
 Le gel `2608bca4` donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
 joignent le parcours de refus et la fermeture sur deux Stores et
