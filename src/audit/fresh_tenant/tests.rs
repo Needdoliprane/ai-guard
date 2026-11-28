@@ -1,4 +1,8 @@
 use super::*;
+use crate::control::{
+    AdmissionV1, ControlFailure, QuotaPolicyV1, SecurityPresetV1, SupervisedAdmissionV1,
+    SupervisionProtocolV1,
+};
 use crate::control_fs::{Directory, PrivateFile};
 use crate::human_authority::{
     HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanConfigurationFileKindV1,
@@ -105,6 +109,66 @@ impl Configuration {
     }
 }
 
+fn assert_inactive_supervision_refuses_reservation(
+    store: &Store,
+    access: &HumanSourceAccess<'_>,
+    namespace: &str,
+) -> anyhow::Result<()> {
+    let quota = QuotaPolicyV1::default();
+    let unreserved_head = || {
+        store.with_modern_read(access, |tx| {
+            let state = store.supervision_state_checked(tx)?;
+            assert_eq!(state.schema_version, 15);
+            assert_eq!(state.control_namespace_uuid.as_deref(), Some(namespace));
+            assert_eq!(
+                state.protocols,
+                [SupervisionProtocolV1::BrokerSupervisionV1]
+            );
+            assert!(!state.active);
+            let usage = control::quota_usage(tx, &quota)?;
+            assert_eq!(usage.held_workers, 0);
+            assert_eq!(usage.held_cpu_millis, 0);
+            assert_eq!(usage.held_memory_bytes, 0);
+            let rows: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT COUNT(*) FROM workers), (SELECT COUNT(*) FROM worker_mutations),
+                        (SELECT COUNT(*) FROM worker_supervision)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(rows, (0, 0, 0));
+            audit_head(tx)
+        })
+    };
+    let before = unreserved_head()?;
+    // The fixture receipt is deliberately unissued here. The lease must refuse
+    // a well-formed new operation before the Store looks up a decision receipt.
+    let mut admission: AdmissionV1 = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/control/admission-fixed-sandbox-v1.json"
+    ))?;
+    admission.operation_id = Uuid::new_v4().to_string();
+    admission.launch.authority_id = Uuid::new_v4().to_string();
+    admission.launch.security_preset = SecurityPresetV1::FixedSandboxV2;
+    let request = SupervisedAdmissionV1 {
+        version: 1,
+        protocol: SupervisionProtocolV1::BrokerSupervisionV1,
+        intent_hash: "ab".repeat(32),
+        admission,
+    };
+    request.validate()?;
+    let policy = policy::Policy::default();
+    let decision = policy::evaluate(&policy, &request.admission.decision_request);
+    assert_eq!(decision.outcome, Outcome::Allow);
+    let error = store
+        .admit_supervised_scoped(access, &request, &policy, decision, Value::Null, &quota)
+        .expect_err("inactive native supervision accepted a new reservation");
+    assert_eq!(
+        error.downcast_ref::<ControlFailure>(),
+        Some(&ControlFailure::SupervisionInactive)
+    );
+    assert_eq!(unreserved_head()?, before);
+    Ok(())
+}
+
 #[test]
 fn native_store15_reopens_twice_through_owned_startup() -> anyhow::Result<()> {
     let temporary = private_directory()?;
@@ -118,13 +182,15 @@ fn native_store15_reopens_twice_through_owned_startup() -> anyhow::Result<()> {
     assert_eq!(descriptor.required_format, 15);
     let config = Configuration::for_source(&directory, &descriptor)?;
     let mut previous_incarnation = None;
+    let namespace = descriptor.durable_namespace_id.to_string();
+    let mut first_supervision = None;
     for revision in 1..=2 {
         let opened = config.open()?;
         let token = opened.owner.source_token(descriptor.source_id)?;
         let epoch = opened.owner.try_read_epoch()?;
         let access = HumanSourceAccess::read(&epoch, &token)?;
         let store = &opened.stores[&descriptor.source_id];
-        store.with_modern_read(&access, |tx| {
+        let supervision = store.with_modern_read(&access, |tx| {
             let (creation, first) = read_creation(tx)?.context("native control genesis missing")?;
             assert_eq!(first.seq, 1);
             assert_eq!(creation.source_id, descriptor.source_id);
@@ -166,8 +232,23 @@ fn native_store15_reopens_twice_through_owned_startup() -> anyhow::Result<()> {
             }
             assert!(human_rights::installed(tx)? && session_prepare::installed(tx)?);
             egress::validate(tx)?;
-            Ok(())
+            let marker = tx.query_row(
+                "SELECT e.seq,e.received_at,e.prev_hash,e.hash,e.payload
+                 FROM supervision_meta m JOIN events e ON e.seq=m.genesis_seq AND e.hash=m.genesis_hash
+                 WHERE m.singleton=1 AND m.protocol=?1",
+                [supervision_genesis::PROTOCOL],
+                row_event,
+            )?;
+            supervision_genesis::validate(&marker, &namespace)?;
+            verify_native_event_bytes(tx, &marker)?;
+            assert!(first.seq < marker.seq && marker.seq < source.anchor_receipt.seq);
+            Ok((marker.seq, marker.hash))
         })?;
+        match &first_supervision {
+            Some(first) => assert_eq!(&supervision, first),
+            None => first_supervision = Some(supervision),
+        }
+        assert_inactive_supervision_refuses_reservation(store, &access, &namespace)?;
     }
     Ok(())
 }
