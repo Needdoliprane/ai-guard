@@ -235,7 +235,7 @@ struct Owner {
     manifest_identity: PrivateEntryIdentity,
     configuration_files: Vec<RetainedConfigurationFile>,
     gate: Arc<RwLock<()>>,
-    state: Mutex<OwnerState>,
+    state: Arc<Mutex<OwnerState>>,
     drained: Notify,
 }
 
@@ -397,11 +397,11 @@ impl OwnedHumanSources {
             manifest_identity,
             configuration_files,
             gate: Arc::new(RwLock::new(())),
-            state: Mutex::new(OwnerState {
+            state: Arc::new(Mutex::new(OwnerState {
                 invalid: false,
                 closing: false,
                 active: 0,
-            }),
+            })),
             drained: Notify::new(),
         });
         owner.revalidate()?;
@@ -572,6 +572,23 @@ impl OwnedHumanSources {
             }
             notification.await;
         }
+    }
+
+    /// Release this owner's filesystem locks after admission closes and accepted work ends.
+    /// A refusal returns the same owner with its retained descriptors.
+    pub(crate) fn try_close_owned_exclusive(self) -> Result<(), Self> {
+        // Serialize the last-owner transfer with invalidation by another handle.
+        let state = Arc::clone(&self.owner.state);
+        let Ok(guard) = state.lock() else {
+            return Err(self);
+        };
+        if !guard.closing || guard.active != 0 || guard.invalid {
+            return Err(self);
+        }
+        let owner = Arc::try_unwrap(self.owner).map_err(|owner| Self { owner })?;
+        drop(guard);
+        drop(owner);
+        Ok(())
     }
 }
 

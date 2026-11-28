@@ -163,6 +163,48 @@ fn independent_owners_exclude_and_tokens_retain_actual_flocks() {
 }
 
 #[test]
+fn exclusive_close_requires_the_last_valid_owner_after_admitted_work_finishes() {
+    let fixture = Fixture::new(1);
+    let owner = fixture.acquire().unwrap();
+    let observed = Arc::downgrade(&owner.owner);
+    let incarnation = owner.incarnation();
+    let owner = owner.try_close_owned_exclusive().unwrap_err();
+    let epoch = owner.try_read_epoch().unwrap();
+
+    owner.begin_close();
+    let owner = owner.try_close_owned_exclusive().unwrap_err();
+    epoch.check().unwrap();
+    let alias = owner.clone();
+    drop(epoch);
+
+    let owner = owner.try_close_owned_exclusive().unwrap_err();
+    assert!(Arc::ptr_eq(&owner.owner, &alias.owner));
+    assert!(matches!(
+        fixture.acquire(),
+        Err(HumanAuthorityFailure::OwnerContended)
+    ));
+    drop(alias);
+
+    assert!(observed.ptr_eq(&Arc::downgrade(&owner.owner)));
+    owner.try_close_owned_exclusive().unwrap();
+    assert!(observed.upgrade().is_none());
+    let successor = fixture.acquire().unwrap();
+    assert_ne!(successor.incarnation(), incarnation);
+
+    successor.begin_close();
+    successor.invalidate_authority(HumanAuthorityInvalidationReason::DurableAuthorityMismatch);
+    let retained = successor.try_close_owned_exclusive().unwrap_err();
+    assert!(matches!(
+        retained.try_read_epoch(),
+        Err(HumanAuthorityFailure::OwnerInvalid)
+    ));
+    assert!(matches!(
+        fixture.acquire(),
+        Err(HumanAuthorityFailure::OwnerContended)
+    ));
+}
+
+#[test]
 fn canonical_acquisition_releases_earlier_parents_on_contention() {
     // A failed later parent must not strand a partial owner's earlier lock.
     let mut fixture = Fixture::new(2);

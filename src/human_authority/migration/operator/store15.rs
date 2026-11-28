@@ -57,6 +57,7 @@ pub enum Store15UpgradeRefusal {
     OutputProtected,
     OutputNotFresh,
     PreparationPublicationUnconfirmed,
+    PriorOwnerCloseUnconfirmed,
     TransitionUnconfirmed,
 }
 
@@ -69,6 +70,9 @@ impl fmt::Display for Store15UpgradeRefusal {
             }
             Self::PreparationPublicationUnconfirmed => {
                 "store15_preparation_publication_unconfirmed preserve_output check_before_resume"
+            }
+            Self::PriorOwnerCloseUnconfirmed => {
+                "store15_prior_owner_close_unconfirmed preserve_output resume_same_operation_after_owner_release"
             }
             Self::TransitionUnconfirmed => {
                 "store15_transition_unconfirmed preserve_output reconcile_and_resume_same_operation"
@@ -232,7 +236,10 @@ pub fn upgrade_store15(request: Store15UpgradeRequest<'_>) -> Result<Store15Upgr
         parent
             .publish_child_exclusive(&stage, name)
             .map_err(|_| Refusal::PreparationPublicationUnconfirmed)?;
-        drop(prior_owner);
+        prior_owner.begin_close();
+        prior_owner
+            .try_close_owned_exclusive()
+            .map_err(|_| Refusal::PriorOwnerCloseUnconfirmed)?;
     }
     let output = parent.open_existing_child(name)?;
     parent.require_same_mount_child(&output)?;
