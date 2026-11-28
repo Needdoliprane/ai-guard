@@ -151,12 +151,48 @@ fn full3_running_observation_replay_retains_quota_and_withholds_unconfirmed_resu
                 fixture.set_case(Case::Full3PendingRunning {
                     core_committed: false,
                 });
+                runtime.block_on(fixture.assert_full3_watch_healthy());
                 fixture
                     .run_sync(runtime)
                     .expect("a later exact terminal resolves the uncertain interval");
+                let terminals = fixture.observations(RuntimeStatusV1::Exited);
+                let [(_, Some(uncertain)), (corrected, Some(confirmed))] = terminals.as_slice()
+                else {
+                    panic!("expected the uncertain receipt followed by the corrected terminal")
+                };
+                let WorkerTransitionV1::Observe { observation } = &corrected.transition else {
+                    unreachable!()
+                };
+                assert_eq!(uncertain.worker.state, WorkerStateV1::InDoubt);
+                assert_eq!(corrected.expected_revision, uncertain.worker.revision);
+                assert_eq!(confirmed.receipt.operation_id, corrected.operation_id);
+                assert_eq!(
+                    confirmed.worker.last_observation.as_ref(),
+                    Some(observation)
+                );
+                assert_eq!(confirmed.worker.state, WorkerStateV1::Terminal);
+                assert!(confirmed.receipt.audit_seq > uncertain.receipt.audit_seq);
                 assert_eq!(fixture.worker().state, WorkerStateV1::Terminal);
-                assert!(!fixture.worker().quota_held && fixture.usage().len() == 1);
-                assert!(fixture.result_publication_snapshot().output_acknowledged);
+                assert!(!confirmed.worker.quota_held && !fixture.worker().quota_held);
+                let usage = fixture.usage();
+                let [allocation] = usage.as_slice() else {
+                    panic!("one allocation for the corrected terminal required")
+                };
+                assert_eq!(allocation.terminal_observation_id, corrected.operation_id);
+                assert!(!allocation.billable);
+                let published = fixture.result_publication_snapshot();
+                let [(event, Some(sequence))] = published.result_outbox.as_slice() else {
+                    panic!("one acknowledged result for the corrected terminal required")
+                };
+                assert!(published.output_acknowledged && *sequence > confirmed.receipt.audit_seq);
+                assert_eq!(
+                    published.stored_result_events,
+                    [(event.to_string(), *sequence)]
+                );
+                assert_eq!(
+                    fixture.observed_result().observation.process.exit_code,
+                    Some(137)
+                );
                 assert_no_restart(fixture, &arm_claim);
             }
         });
