@@ -60,6 +60,8 @@ La réinspection sous admission fermée passe sur `09cfb5b1` (arbre `3395ec00`).
 
 La projection de la mutation centrale passe sur `2ecf8aa1` (arbre `aefd52ce`). Elle dérive son identité du claim exact et utilise la révision du Worker observé. Le test exige un état Terminal projeté et refuse un compteur de redémarrages absent ou non nul. Le quota réel de la fixture ne change pas. Les trois fichiers sont identiques dans `5442348`. La première écriture du corps durable et sa publication gardent leurs validations propres. [Projection de la mutation terminale](https://github.com/Needdoliprane/ai-guard/actions/runs/46096099389)
 
+Le Writer StopsOnly conserve le premier corps terminal dans le journal local. Le test `bef88d16` (arbre `a32658d5`) exige une seule écriture lors de deux demandes concurrentes, puis le rejeu exact après un STOP ultérieur et une réouverture. Un corps divergent et une preuve d’une ancienne lease sont refusés. L’outbox, les appels moteur et le quota réel de la fixture sont vérifiés. Le patch correspond à `ffd8f022` avec un réexport G04 différent dans le contexte du gel. Le lot prépare la publication. L’envoi au Core, la validation du reçu et le retrait restent à raccorder. [Rétention de la première observation](https://github.com/Needdoliprane/ai-guard/actions/runs/46099538848)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
