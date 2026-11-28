@@ -76,6 +76,99 @@ async fn request(router: Router, path: &str, token: Option<&str>, body: Body) ->
 }
 
 #[tokio::test]
+async fn source15_cleanup_keeps_public_routes_closed_and_replays_the_private_receipt() {
+    use crate::control::WorkerTransitionV1;
+
+    let mut report = None;
+    let mut files = Store::owned_control_fixture_with_legacy_setup_for_test(15, |legacy| {
+        let terminal = legacy.finish_usage_worker_for_test(Some(0)).worker;
+        let mut mutation = WorkerMutationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            worker_id: terminal.worker_id,
+            attempt_id: terminal.attempt.attempt_id,
+            expected_revision: terminal.revision,
+            transition: WorkerTransitionV1::CleanupResult {
+                removed: false,
+                error: Some("fixture cleanup unconfirmed".into()),
+            },
+        };
+        let prior = legacy.mutate_worker(&mutation).unwrap();
+        mutation.operation_id = uuid::Uuid::new_v4().to_string();
+        mutation.expected_revision = prior.worker.revision;
+        mutation.transition = WorkerTransitionV1::CleanupResult {
+            removed: true,
+            error: None,
+        };
+        report = Some(mutation);
+    });
+    let mutation = report.unwrap();
+    let (bundle, private, tokens) = files.take_startup();
+    let state = GatewayState::for_owned_human_sources(
+        bundle,
+        private,
+        tokens,
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap();
+    let body = || Body::from(serde_json::to_vec(&mutation).unwrap());
+    let app = gateway_router(state.clone());
+    let reserved = format!("/control{SOURCE15_CLEANUP_ROUTE}");
+    let heads = || {
+        state
+            .tenants
+            .iter()
+            .map(|tenant| tenant.store.head().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = heads();
+    let denied = request(
+        app.clone(),
+        SOURCE15_CLEANUP_ROUTE,
+        Some("synthetic-A-runner"),
+        body(),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let denied = request(app.clone(), &reserved, None, counted_body(polls.clone())).await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    let denied = request(app.clone(), &reserved, Some("synthetic-B-runner"), body()).await;
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    assert_eq!(heads(), before);
+
+    let first = request(app.clone(), &reserved, Some("synthetic-A-runner"), body()).await;
+    let first = cleanup_receipt(first).await;
+    assert!(first.disposition.is_none());
+    assert_eq!(first.worker.cleanup_removed, Some(true));
+    let published = heads();
+    let index = state
+        .tenants
+        .iter()
+        .position(|tenant| tenant.tenant_id == "A")
+        .unwrap();
+    for (i, (start, end)) in before.iter().zip(&published).enumerate() {
+        assert_eq!(*end, *start + i64::from(i == index));
+    }
+    let replay = request(app, &reserved, Some("synthetic-A-runner"), body()).await;
+    let replay = cleanup_receipt(replay).await;
+    assert!(replay.disposition.is_none());
+    assert_eq!(replay.receipt, first.receipt);
+    assert_eq!(heads(), published);
+}
+
+async fn cleanup_receipt(response: Response) -> MutationResultV1 {
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
 async fn anonymous_and_viewer_refuse_before_body_even_when_runner_capacity_is_full() {
     let (_directory, state) = fixture();
     let app = super::router(state.clone());

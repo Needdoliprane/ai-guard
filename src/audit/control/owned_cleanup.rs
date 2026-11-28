@@ -220,7 +220,6 @@ fn require_failed_cleanup(worker: &WorkerV1) -> anyhow::Result<()> {
 impl Store {
     /// Publish a result already observed by the retained runner. The caller
     /// holds its admitted gateway usage through the blocking transaction.
-    #[allow(dead_code)] // The dedicated broker transport is a separate consumer.
     pub(crate) fn publish_worker_cleanup_result_scoped(
         &self,
         epoch: &HumanSourcesReadEpoch,
