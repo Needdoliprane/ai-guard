@@ -13,7 +13,8 @@ fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Resu
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
     let output = temporary.path().canonicalize()?.join("native");
-    let installation = initialize_native_owned_sqlite(&output, "tenant-a")?;
+    let installation = initialize_native_owned_sqlite(&output, "tenant-a", None)?;
+    assert!(installation.initial_operator.is_none());
     assert_eq!(installation.registry, output.join("tenants.json"));
     assert_eq!(
         installation.envelope,
@@ -80,14 +81,138 @@ fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Resu
         assert_eq!(fs::read(&installation.manifest)?, bytes);
         assert!(source.storage_binding == observe_human_storage_binding(&database)?);
     }
-    assert!(initialize_native_owned_sqlite(&output, "tenant-b").is_err());
+    assert!(initialize_native_owned_sqlite(&output, "tenant-b", None).is_err());
     assert_eq!(fs::read(&installation.manifest)?, bytes);
     assert_eq!(observations()?, (15, initial + 2));
 
     let partial = temporary.path().canonicalize()?.join("partial");
     let private = agentsandbox::control_fs::Directory::open_or_create(&partial)?;
-    assert!(initialize_native_owned_sqlite(private.path(), "tenant-a").is_err());
+    assert!(initialize_native_owned_sqlite(private.path(), "tenant-a", None).is_err());
     assert!(fs::read_dir(private.path())?.next().is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn initial_operator_authenticates_after_native_bootstrap_without_runner_authority()
+-> Result<()> {
+    use agentsandbox::{
+        api::{GatewayState, gateway_router},
+        identity::{HumanCapabilityV1, HumanIdentityV1, IdentityChangeV1, LocalHumanProvisionV1},
+        operations::InitialOwnedOperator,
+        policy::Policy,
+    };
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+    use tower::ServiceExt;
+
+    let temporary = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let output = temporary.path().canonicalize()?.join("native");
+    let operator = || {
+        Some(InitialOwnedOperator {
+            name: "Local Operator",
+            organization: "fixture",
+        })
+    };
+    let ready = initialize_native_owned_sqlite(&output, "tenant-a", operator())?;
+    let files = ready
+        .initial_operator
+        .as_ref()
+        .context("missing initial operator")?;
+    let directory = output.join("closure/initial-operator");
+    assert_eq!(files.credential_file, directory.join("credential"));
+    assert_eq!(files.receipt_file, directory.join("receipt.json"));
+    for path in [&files.credential_file, &files.receipt_file] {
+        let facts = fs::symlink_metadata(path)?;
+        assert!(facts.is_file());
+        assert_eq!(facts.mode() & 0o7777, 0o600);
+        assert_eq!(facts.nlink(), 1);
+    }
+    let credential = fs::read_to_string(&files.credential_file)?;
+    let receipt_bytes = fs::read(&files.receipt_file)?;
+    let receipt: Value = serde_json::from_slice(&receipt_bytes)?;
+    let request: LocalHumanProvisionV1 =
+        serde_json::from_slice(&fs::read(directory.join("provision.json"))?)?;
+    let IdentityChangeV1::Membership { membership, .. } = &request.mutations[2].change else {
+        anyhow::bail!("expected a local membership");
+    };
+    assert_eq!(membership.tenant_id, "tenant-a");
+    assert_eq!(
+        membership.capabilities,
+        std::collections::BTreeSet::from([HumanCapabilityV1::ReadMetadata])
+    );
+    let receipts = receipt["receipts"].as_array().context("missing receipts")?;
+    assert_eq!(receipts.len(), 3);
+    for (recorded, mutation) in receipts.iter().zip(&request.mutations) {
+        assert_eq!(recorded["operation_id"], mutation.operation_id);
+        assert_eq!(recorded["input_hash"], mutation.input_hash()?);
+    }
+
+    let tenants = load_owned_tenants(&ready.registry)?;
+    let max_events = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG.parse()?;
+    let redactor = Redactor::new(vec![credential.clone()]);
+    for _ in 0..2 {
+        let loaded = load_owned_sources(
+            &ready.manifest,
+            &ready.envelope,
+            &ready.registry,
+            None,
+            &tenants,
+            max_events,
+            ready.control_revision,
+            None,
+            redactor.clone(),
+        )?;
+        let state = GatewayState::for_owned_human_sources(
+            loaded.bundle,
+            loaded.credentials,
+            tenants
+                .iter()
+                .map(|tenant| {
+                    (
+                        tenant.tenant_id.clone(),
+                        tenant.runner_token.clone(),
+                        tenant.viewer_token.clone(),
+                    )
+                })
+                .collect(),
+            Policy::default(),
+            None,
+            redactor.clone(),
+        )?;
+        let router = gateway_router(state);
+        let get = |token: &str| {
+            Request::builder()
+                .uri("/api/v1/human/identity")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+        };
+        let response = router.clone().oneshot(get(&credential)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let identity: HumanIdentityV1 =
+            serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await?)?;
+        assert_eq!(identity.principal, membership.principal);
+        assert_eq!(identity.contexts.len(), 1);
+        assert_eq!(identity.contexts[0].tenant_id, "tenant-a");
+        assert_eq!(
+            identity.contexts[0].capabilities,
+            [HumanCapabilityV1::ReadMetadata]
+        );
+        let refused = router.oneshot(get(&tenants[0].runner_token)?).await?;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    assert!(initialize_native_owned_sqlite(&output, "tenant-a", operator()).is_err());
+    assert!(fs::read_to_string(&files.credential_file)? == credential);
+    assert_eq!(fs::read(&files.receipt_file)?, receipt_bytes);
     Ok(())
 }
 

@@ -989,7 +989,7 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_checked(&mut db)?;
-        self.provision_local_human_checked(tx, provision)
+        self.provision_local_human_checked(tx, provision, false)
     }
     /// Exact three-operation provisioning under the same write epoch and real
     /// SQLite transaction. No serialized scope or stopped-control assertion can
@@ -1002,6 +1002,25 @@ impl Store {
         source: &crate::human_authority::OwnedSourceToken,
         provision: &LocalHumanProvisionV1,
     ) -> anyhow::Result<Vec<IdentityReceiptV1>> {
+        self.provision_local_human_in_epoch(epoch, source, provision, false)
+    }
+
+    pub(crate) fn provision_initial_local_human_scoped(
+        &self,
+        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
+        source: &crate::human_authority::OwnedSourceToken,
+        provision: &LocalHumanProvisionV1,
+    ) -> anyhow::Result<Vec<IdentityReceiptV1>> {
+        self.provision_local_human_in_epoch(epoch, source, provision, true)
+    }
+
+    fn provision_local_human_in_epoch(
+        &self,
+        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
+        source: &crate::human_authority::OwnedSourceToken,
+        provision: &LocalHumanProvisionV1,
+        initial: bool,
+    ) -> anyhow::Result<Vec<IdentityReceiptV1>> {
         provision.validate()?;
         let access = HumanSourceAccess::write(epoch, source)?;
         let mut db = self
@@ -1010,16 +1029,28 @@ impl Store {
             .map_err(|_| crate::human_authority::HumanAuthorityFailure::StorageUnavailable)?;
         let tx =
             self.begin_checked_scoped(&mut db, &access, StoreOperationClass::IdentityAuthority)?;
-        self.provision_local_human_checked(tx, provision)
+        self.provision_local_human_checked(tx, provision, initial)
     }
     fn provision_local_human_checked(
         &self,
         mut tx: CheckedTransaction<'_>,
         provision: &LocalHumanProvisionV1,
+        initial: bool,
     ) -> anyhow::Result<Vec<IdentityReceiptV1>> {
         tx.require_identity_authority()?;
         provision.validate()?;
         require_identity_projection(&tx)?;
+        if initial {
+            let empty: bool = tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM identity_accounts)
+                     AND NOT EXISTS(SELECT 1 FROM identity_operations)
+                     AND authorization_revision = 0
+                 FROM identity_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            conflict(empty)?;
+        }
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let rights_access = super::human_rights::installed(&tx)?;
         // Validate the complete atomic preparation before any replay lookup or

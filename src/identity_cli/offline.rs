@@ -151,14 +151,21 @@ pub(super) fn save(directory: &Directory, name: &str, bytes: &[u8]) -> Result<Pr
     Ok(file)
 }
 
-fn preparation(
-    args: &ProvisionArgs,
-    control: &OfflineStore,
-    output: &Directory,
-    secret: &str,
-) -> Result<Recovery> {
+pub(crate) struct LocalProvisionInput<'a> {
+    pub(crate) namespace: &'a str,
+    pub(crate) tenant_id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) organization: &'a str,
+    pub(crate) capabilities: BTreeSet<HumanCapabilityV1>,
+    pub(crate) secret: &'a str,
+    pub(crate) actor: &'a PrincipalRefV1,
+}
+
+pub(crate) fn prepare_local_provision(
+    input: LocalProvisionInput<'_>,
+) -> Result<LocalHumanProvisionV1> {
     let principal = PrincipalRefV1::HumanLocal {
-        installation_id: control.namespace.clone(),
+        installation_id: input.namespace.to_owned(),
         account_id: Uuid::new_v4().to_string(),
     };
     let changes = [
@@ -167,7 +174,7 @@ fn preparation(
             account: HumanAccountV1 {
                 version: 1,
                 principal: principal.clone(),
-                display_name: args.name.clone(),
+                display_name: input.name.to_owned(),
                 revision: 1,
                 active: true,
             },
@@ -178,7 +185,7 @@ fn preparation(
                 version: 1,
                 credential_id: Uuid::new_v4().to_string(),
                 principal: principal.clone(),
-                sha256_digest: hex::encode(Sha256::digest(secret.as_bytes())),
+                sha256_digest: hex::encode(Sha256::digest(input.secret.as_bytes())),
                 revision: 1,
                 active: true,
                 expires_at: None,
@@ -190,16 +197,11 @@ fn preparation(
                 version: 1,
                 membership_id: Uuid::new_v4().to_string(),
                 principal,
-                tenant_id: args.offline.tenant_id.clone(),
-                organization_scope: args.organization.clone(),
+                tenant_id: input.tenant_id.to_owned(),
+                organization_scope: input.organization.to_owned(),
                 revision: 1,
                 active: true,
-                capabilities: args
-                    .capabilities
-                    .iter()
-                    .copied()
-                    .map(Into::into)
-                    .collect::<BTreeSet<_>>(),
+                capabilities: input.capabilities,
             },
         },
     ];
@@ -208,11 +210,29 @@ fn preparation(
         mutations: changes.map(|change| IdentityMutationV1 {
             version: 1,
             operation_id: Uuid::new_v4().to_string(),
-            actor: control.actor.clone(),
+            actor: input.actor.clone(),
             change,
         }),
     };
     provision.validate()?;
+    Ok(provision)
+}
+
+fn preparation(
+    args: &ProvisionArgs,
+    control: &OfflineStore,
+    output: &Directory,
+    secret: &str,
+) -> Result<Recovery> {
+    let provision = prepare_local_provision(LocalProvisionInput {
+        namespace: &control.namespace,
+        tenant_id: &args.offline.tenant_id,
+        name: &args.name,
+        organization: &args.organization,
+        capabilities: args.capabilities.iter().copied().map(Into::into).collect(),
+        secret,
+        actor: &control.actor,
+    })?;
     let facts = output.try_clone_file()?.metadata()?;
     Ok(Recovery {
         version: 1,
