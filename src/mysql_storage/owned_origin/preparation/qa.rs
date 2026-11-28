@@ -5,6 +5,7 @@ use super::{
     prepare_owned_fresh_source, verify_owned_audit_chain,
 };
 use crate::{
+    audit::{event_codec::prepare_event, review_binding_fixture},
     control_fs::PrivateFile,
     diagnostics::gateway_files::{
         MySqlAuthenticationFiles, SelectedTenantStorage, decode_tenant_registry,
@@ -13,12 +14,13 @@ use crate::{
     mysql_storage::{
         MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES, MAX_PRIVATE_KEY_BYTES, MysqlAuthentication,
         MysqlClientIdentity, MysqlCredentials, MysqlEndpoint, MysqlProbeError,
-        audit::MysqlAuditStore, connect_options, driver_error, open_verified,
+        audit::{AuditHead, MysqlAuditStore},
+        connect_options, driver_error, open_verified,
     },
     redaction::Redactor,
 };
 use anyhow::{Context, Result, ensure};
-use mysql_async::prelude::Queryable;
+use mysql_async::{TxOpts, prelude::Queryable};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -524,6 +526,110 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
         ensure!(
             after_refusal?.as_ref() == Some(&expected),
             "refusing a divergent incarnation hash changed the retained state"
+        );
+
+        // Append a typed Review binding on this disposable target. The earlier
+        // fixture hash is restored in the same transaction as the new suffix.
+        let mut head = AuditHead {
+            seq: receipt.head_seq,
+            hash: receipt.head_hash.clone(),
+            payload_bytes: history.payload_bytes,
+        };
+        let (event, binding) = review_binding_fixture(
+            &anchor.tenant_id,
+            anchor.source_id,
+            anchor.namespace_id,
+            head.seq + 1,
+        )?;
+        let (event, payload) = prepare_event(&redactor, event)?;
+        let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
+        let mut tx = witness
+            .start_transaction(TxOpts::default())
+            .await
+            .map_err(driver_error)?;
+        witness_lock.verify(&mut tx).await?;
+        tx.exec_drop(
+            "UPDATE review_authority_meta SET incarnation_hash=? WHERE singleton=1",
+            (&receipt.head_hash,),
+        )
+        .await
+        .map_err(driver_error)?;
+        super::publication::insert_event(&mut tx, &mut head, &event, &payload).await?;
+        tx.exec_drop(
+            "UPDATE ai_guard_audit_state SET head_seq=?,head_hash=?,payload_bytes=? WHERE singleton=1",
+            (head.seq, &head.hash, head.payload_bytes),
+        )
+        .await
+        .map_err(driver_error)?;
+        tx.exec_drop(
+            "INSERT INTO runner_review_bindings \
+             (binding_id,credential_id,tenant_id,active,binding_revision,policy_revision, \
+              snapshot_json,snapshot_hash,last_event_seq) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                &binding.binding_id,
+                &binding.credential_id,
+                &binding.tenant_id,
+                u8::from(binding.active),
+                binding.binding_revision,
+                binding.policy_revision,
+                &binding.snapshot_json,
+                &binding.snapshot_hash,
+                binding.last_event_seq,
+            ),
+        )
+        .await
+        .map_err(driver_error)?;
+        tx.commit().await.map_err(driver_error)?;
+        witness_lock.release(&mut witness).await?;
+        let bound = verify_history()
+            .await
+            .context("history rejected the exact Review binding projection")?;
+        ensure!(
+            (bound.head_seq, bound.head_hash, bound.payload_bytes)
+                == (head.seq, head.hash.clone(), head.payload_bytes),
+            "Review binding replay returned a different audit head"
+        );
+
+        // The new sequence still exists and satisfies the SQL foreign key.
+        let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
+        let changed = witness
+            .exec_drop(
+                "UPDATE runner_review_bindings SET last_event_seq=? WHERE binding_id=?",
+                (receipt.head_seq, &binding.binding_id),
+            )
+            .await
+            .map_err(driver_error);
+        witness_lock.release(&mut witness).await?;
+        changed?;
+        ensure!(
+            verify_history()
+                .await
+                .err()
+                .context("history accepted the Review binding at a different sequence")?
+                .to_string()
+                == "MySQL Review binding projection differs from the verified audit chain",
+            "expected refusal of the Review binding at a different sequence"
+        );
+        let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
+        let after_binding_refusal = witness
+            .query_first::<(i64, String, u64, i64, String), _>(
+                "SELECT s.head_seq,s.head_hash,s.payload_bytes,r.last_event_seq,r.snapshot_hash \
+                 FROM ai_guard_audit_state s CROSS JOIN runner_review_bindings r \
+                 WHERE s.singleton=1",
+            )
+            .await
+            .map_err(driver_error);
+        witness_lock.release(&mut witness).await?;
+        ensure!(
+            after_binding_refusal?
+                == Some((
+                    head.seq,
+                    head.hash,
+                    head.payload_bytes,
+                    receipt.head_seq,
+                    binding.snapshot_hash,
+                )),
+            "refusing the Review binding at a different sequence changed the retained state"
         );
         witness.disconnect().await.map_err(driver_error)?;
     }

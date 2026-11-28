@@ -101,9 +101,10 @@ pouvoir référencer les tables de la cible et garder `foreign_key_checks` et
   [`review_authority_meta`](../../../src/audit/review_authority.rs) et
   [`runner_review_bindings`](../../../src/audit/review_binding.rs). Une
   colonne générée nulle pour les bindings révoqués porte les deux index
-  uniques des bindings actifs. Le rejeu MySQL reste à écrire avec une
-  ancre de création neuve. Le lecteur SQLite valide une ancre de conversion
-  13→14 et le dépôt MySQL ne publie aucune ancre équivalente.
+  uniques des bindings actifs. History rejoue les marqueurs de binding
+  et compare la projection avec le même canon que SQLite. Le rejeu complet
+  de l’autorité Review requiert une incarnation associée à l’ancre de
+  création MySQL. Le lecteur SQLite valide une ancre de conversion 13→14.
 - **Format 15.** Le DDL reprend les clés tenant/session, les références à
   l’audit et la réservation fixe d’un événement et de 98 304 octets. La clé
   réservation → tête est immédiate sur MySQL. Le futur écrivain devra
@@ -235,9 +236,15 @@ Si elle contient une ligne, le contrôle exige que sa source, sa séquence et so
 hash correspondent à l’ancre de création, en séquence 2. La séquence et
 l’empreinte d’incarnation peuvent être toutes deux absentes. Si elles sont
 renseignées, l’empreinte doit correspondre exactement à celle de l’événement
-à cette séquence dans la chaîne vérifiée. La structure du snapshot Review,
-le sens de l’événement référencé, les liaisons et l’époque du propriétaire
-exigent des vérifications distinctes.
+à cette séquence dans la chaîne vérifiée.
+
+History rejoue aussi les marqueurs provision et révocation des bindings
+Review. Il lie chaque marqueur au tenant, au namespace et à la source de
+l’ancre de création. Chaque ligne de `runner_review_bindings` doit correspondre
+aux neuf colonnes dérivées, dont le JSON canonique, son empreinte et la
+séquence du dernier événement. L’authentification d’un credential, l’époque
+du propriétaire et le snapshot de `review_authority_meta` demandent leurs
+propres preuves.
 
 Coordonner les opérations d’administration du schéma avec le verrou de la
 cible. Pour les objets créés sous d’autres noms
@@ -252,7 +259,9 @@ Vérifier l’état de la session avant de reprendre l’administration du sché
 Sur `981a2eac`, l’opération Rust et le processus CLI passent sur MySQL
 8.4.13 avec 14/TLS et 15/mTLS pour le contrôle de la séquence. Une connexion
 témoin vérifie la tête, la projection Review et la libération du verrou
-après les appels. La recette physique du contrôle d’empreinte reste à jouer.
+après les appels. Le libtest sur `10f995df` vérifie aussi le refus d’une
+empreinte d’incarnation divergente. La recette physique du rejeu des bindings
+reste à exécuter.
 [Validation physique History](../../../docs/engineering/VALIDATION.md#vérification-physique-de-lhistorique-mysql)
 
 ## Recettes physiques
@@ -342,8 +351,11 @@ une opération de l’opérateur lors d’un changement de stockage.
   conservation de la tête et de la ligne. Il refuse aussi une empreinte
   modifiée à séquence constante. Une connexion indépendante reprend le
   verrou après chaque appel et vérifie l’état durable. La vérification Fresh
-  refuse toujours cette projection renseignée. Exécuter le format 14 avec
-  mot de passe et TLS, puis le format 15 avec mot de passe et mTLS. Le
-  libtest appelle l’opération Rust utilisée par `--verify-chain`. Le lancement
-  du CLI, la résolution de ses registres et la concurrence gardent leurs
-  propres recettes. [Recettes physiques](#recettes-physiques)
+  refuse toujours cette projection renseignée. Le témoin ajoute ensuite
+  un marqueur de binding Review et la projection exacte, puis déplace
+  uniquement la séquence de cette projection vers un autre événement
+  existant. History accepte la ligne exacte et refuse la séquence divergente.
+  Exécuter le format 14 avec mot de passe et TLS, puis le format 15 avec
+  mot de passe et mTLS. Le libtest appelle l’opération Rust utilisée par
+  `--verify-chain`. Le lancement du CLI, la résolution de ses registres et la
+  concurrence gardent leurs propres recettes. [Recettes physiques](#recettes-physiques)

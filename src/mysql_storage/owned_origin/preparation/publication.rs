@@ -12,7 +12,10 @@
 use super::super::fresh_anchor::{FreshAnchorDraft, FreshAnchorRequestV1};
 use super::super::{OwnedAuditLock, decode_row, driver_error};
 use super::{CheckedEmptyTarget, audit_manifest};
-use crate::audit::event_codec::prepare_event;
+use crate::audit::{
+    MAX_REVIEW_BINDING_RECORD_BYTES, ReviewBindingProjection, ReviewBindingRow,
+    event_codec::prepare_event,
+};
 use crate::model::Event;
 use crate::mysql_storage::audit::{
     AuditChainMismatch, AuditHead, Binding, EncodedEvent, EventColumns, ExpectedAuditBinding,
@@ -127,8 +130,9 @@ pub(super) async fn verify_published(
 }
 
 /// Inspect the anchored audit chain through its durable head and verify that
-/// stored Review authority references resolve in the chain. The Review
-/// snapshot, incarnation semantics and writer epoch require separate checks.
+/// stored Review authority references and runner binding rows match the chain.
+/// The authority snapshot, incarnation semantics and writer epoch require
+/// separate checks.
 pub(super) async fn verify_anchored_chain(
     conn: &mut Conn,
     lock: &OwnedAuditLock,
@@ -172,7 +176,7 @@ async fn verify_snapshot(
                 audit_manifest::require_empty_projections(&mut tx, version).await?;
             }
             AuditRange::History => {
-                let anchor = replay_anchored_chain(&mut tx, &head, draft).await?;
+                let (anchor, bindings) = replay_anchored_chain(&mut tx, &head, draft).await?;
                 let rows: Vec<Row> = tx
                     .query(
                         "SELECT r.singleton,r.source_id,r.anchor_seq,r.anchor_hash, \
@@ -188,6 +192,7 @@ async fn verify_snapshot(
                     .map(decode_row::<ReviewReferenceColumns>)
                     .collect::<Result<Vec<_>>>()?;
                 require_review_references(&references, request.source_id, &anchor, head.seq)?;
+                verify_review_bindings(&mut tx, &bindings).await?;
             }
         }
         lock.verify(&mut tx).await?;
@@ -202,7 +207,7 @@ async fn replay_anchored_chain(
     tx: &mut Transaction<'_>,
     bound: &AuditHead,
     draft: &FreshAnchorDraft<'_>,
-) -> Result<AuditHead> {
+) -> Result<(AuditHead, ReviewBindingProjection)> {
     ensure!(
         bound.seq >= PUBLISHED_EVENTS,
         "MySQL owned publication chain length mismatch"
@@ -218,6 +223,7 @@ async fn replay_anchored_chain(
         )
         .await
         .map_err(driver_error)?;
+    let request = draft.request();
     let replayed = async {
         let missing_origin = "MySQL owned publication chain length mismatch";
         let genesis = result
@@ -233,18 +239,92 @@ async fn replay_anchored_chain(
         let anchor =
             verify_owned_origin_prefix([decode_row(genesis)?, decode_row(anchor)?], draft)?;
         let mut head = anchor.clone();
+        let mut bindings = ReviewBindingProjection::default();
         while let Some(row) = result.next().await.map_err(driver_error)? {
-            head = verify_owned_tail_row(head, decode_row(row)?, bound)?;
+            let (next, event) = verify_owned_tail_row(head, decode_row(row)?, bound)?;
+            bindings.observe_for_source(
+                &event.stored,
+                &request.tenant_id,
+                request.source_id,
+                request.namespace_id,
+            )?;
+            head = next;
         }
-        Ok::<_, anyhow::Error>((anchor, head))
+        Ok::<_, anyhow::Error>((anchor, head, bindings))
     }
     .await;
     // Finish the cursor even on a row error, preserving that first failure.
     let drained = result.drop_result().await.map_err(driver_error);
-    let (anchor, head) = replayed?;
+    let (anchor, head, bindings) = replayed?;
     drained?;
     require_owned_head(&head, bound)?;
-    Ok(anchor)
+    Ok((anchor, bindings))
+}
+
+async fn verify_review_bindings(
+    tx: &mut Transaction<'_>,
+    bindings: &ReviewBindingProjection,
+) -> Result<()> {
+    const MISMATCH: &str = "MySQL Review binding projection differs from the verified audit chain";
+    // The snapshot is a member of the bounded record. Return NULL for a
+    // larger blob, and read at most one more row than the replay produced.
+    let limit = u64::try_from(bindings.row_count())? + 1;
+    let mut result = tx
+        .exec_iter(
+            "SELECT binding_id,credential_id,tenant_id,active,binding_revision,policy_revision, \
+                    CASE WHEN OCTET_LENGTH(snapshot_json) <= ? THEN snapshot_json END, \
+                    snapshot_hash,last_event_seq \
+             FROM runner_review_bindings ORDER BY binding_id LIMIT ?",
+            (MAX_REVIEW_BINDING_RECORD_BYTES as u64, limit),
+        )
+        .await
+        .map_err(driver_error)?;
+    let verified = async {
+        let mut expected = bindings.rows();
+        while let Some(row) = result.next().await.map_err(driver_error)? {
+            let wanted = expected.next().context(MISMATCH)??;
+            let (
+                binding_id,
+                credential_id,
+                tenant_id,
+                active,
+                binding_revision,
+                policy_revision,
+                snapshot_json,
+                snapshot_hash,
+                last_event_seq,
+            ): (
+                String,
+                String,
+                String,
+                u8,
+                i64,
+                i64,
+                Option<String>,
+                String,
+                i64,
+            ) = decode_row(row)?;
+            ensure!(active <= 1, MISMATCH);
+            let actual = ReviewBindingRow {
+                binding_id,
+                credential_id,
+                tenant_id,
+                active: active == 1,
+                binding_revision,
+                policy_revision,
+                snapshot_json: snapshot_json.context(MISMATCH)?,
+                snapshot_hash,
+                last_event_seq,
+            };
+            ensure!(actual == wanted, MISMATCH);
+        }
+        ensure!(expected.next().is_none(), MISMATCH);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let drained = result.drop_result().await.map_err(driver_error);
+    verified?;
+    drained
 }
 
 type ReviewReferenceColumns = (
@@ -309,7 +389,7 @@ async fn require_durable_writable(tx: &mut Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-async fn insert_event(
+pub(super) async fn insert_event(
     tx: &mut Transaction<'_>,
     head: &mut AuditHead,
     event: &Event,
@@ -413,7 +493,7 @@ fn verify_owned_history(
     let anchor = rows.next().context(missing_origin)??;
     let mut head = verify_owned_origin_prefix([genesis, anchor], draft)?;
     for columns in rows {
-        head = verify_owned_tail_row(head, columns?, bound)?;
+        head = verify_owned_tail_row(head, columns?, bound)?.0;
     }
     require_owned_head(&head, bound)
 }
@@ -422,12 +502,14 @@ fn verify_owned_tail_row(
     head: AuditHead,
     columns: EventColumns,
     bound: &AuditHead,
-) -> Result<AuditHead> {
+) -> Result<(AuditHead, EncodedEvent)> {
     ensure!(
         head.seq < bound.seq,
         "MySQL audit row follows the durable head"
     );
-    verify_owned_link(&decode_event_columns(columns)?, head)
+    let event = decode_event_columns(columns)?;
+    let head = verify_owned_link(&event, head)?;
+    Ok((head, event))
 }
 
 fn require_owned_head(head: &AuditHead, bound: &AuditHead) -> Result<()> {
@@ -613,7 +695,7 @@ mod tests {
             };
 
             let anchor = verify_owned_origin_prefix([genesis, published], &draft)?;
-            let replayed = verify_owned_tail_row(anchor.clone(), tail, &head)?;
+            let (replayed, _) = verify_owned_tail_row(anchor.clone(), tail, &head)?;
             require_owned_head(&replayed, &head)?;
             let verify = |rows: &[ReviewReferenceColumns]| {
                 require_review_references(rows, request.source_id, &anchor, head.seq)
