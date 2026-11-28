@@ -133,6 +133,25 @@ Les lecteurs Legacy et Fresh partagent le décodage du singleton sans partager l
 
 Le rejeu SQLite dérive les lignes Review dans le même format que l’écriture. La fixture accepte la ligne exacte, puis refuse une séquence d’événement différente, bien que la clé étrangère et le snapshot restent valides. Le test passe sur `8bb03d6e` (arbre `572d5e2b`), avec le blob exact `969be75e` porté dans `ee1d55b9`. Le rapprochement se fait dans SQLite en mémoire. MySQL garde à vérifier sa propre ancre et les incarnations dans le snapshot avant utilisation de cette projection. [Recette de projection Review](https://github.com/Needdoliprane/ai-guard/actions/runs/46122921955)
 
+L’option `prepare-mysql-owned --verify-chain` relit l’ancre de création
+et la chaîne jusqu’à la tête durable dans un instantané en lecture seule.
+History ouvre les tables attendues avant la comparaison du catalogue et
+termine le curseur avant la comparaison de la tête. Fresh conserve son
+préfixe de deux événements et l’exigence de projections vides.
+Le contrôle natif du composé `bc9b28fe` (arbre `71c98744`) passe avec
+`mysql-storage`. Les cinq sélecteurs Linux passent sur `a7146bb8`
+(arbre `f43cbf16`). Ils couvrent l’ancre de l’installation, le suffixe
+et la tête exacte, les tables des formats 14 et 15, les options du CLI
+et ses diagnostics assainis. Les huit blobs sont identiques dans la
+fusion `06d7d19f`.
+
+Les sélecteurs utilisent des événements en mémoire, les DDL versionnés
+et le parseur CLI. En cas d’expiration, la commande signale que la
+libération du verrou SQL reste inconnue. La tenue et la libération des
+verrous sur MySQL, les projections alimentées, l’époque du propriétaire
+et l’admission gateway restent à qualifier.
+[Vérification logicielle de la chaîne et du CLI](https://github.com/Needdoliprane/ai-guard/actions/runs/46125821971)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
