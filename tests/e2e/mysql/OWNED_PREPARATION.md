@@ -232,9 +232,10 @@ agentsandbox prepare-mysql-owned \
 Cette lecture seule compare le manifeste owned, l’ancre exacte et la chaîne
 d’audit dans un même instantané. La table d’autorité Review peut être vide.
 Si elle contient une ligne, le contrôle exige que sa source, sa séquence et son
-hash correspondent à l’ancre de création, en séquence 2. Le contenu du
-snapshot Review, les liaisons et l’époque du propriétaire exigent des
-vérifications distinctes.
+hash correspondent à l’ancre de création, en séquence 2. Toute séquence
+d’incarnation renseignée doit se résoudre dans la chaîne vérifiée. La
+structure du snapshot Review, le sens de l’événement référencé, les liaisons
+et l’époque du propriétaire exigent des vérifications distinctes.
 
 Coordonner les opérations d’administration du schéma avec le verrou de la
 cible. Pour les objets créés sous d’autres noms
@@ -329,7 +330,13 @@ une opération de l’opérateur lors d’un changement de stockage.
   et `AI_GUARD_MYSQL_OWNED_PUBLISH_15_QA_REGISTRY`. Utiliser le même UUID de
   serveur attendu que dans le reste de la recette. L’oracle vérifie la
   publication initiale, le retour de la même tête après perte simulée du
-  reçu, les refus sur demande divergente et la conservation de la tête et
-  d’une projection divergente injectée en fin de test. Qualifier séparément
-  les profils mot de passe avec TLS et mot de passe avec mTLS. La concurrence
-  et les recettes du CLI gardent leurs propres preuves. [Recettes physiques](#recettes-physiques)
+  reçu et les refus sur demande divergente. Sur la projection Review de
+  fixture dont la séquence d’incarnation référence la chaîne, l’appel Rust
+  à `verify_owned_audit_chain` vérifie le reçu et la conservation de la tête
+  et de la ligne. Une connexion indépendante reprend le verrou de la cible
+  après le retour du vérificateur. La vérification Fresh refuse toujours
+  cette projection renseignée. Exécuter le format 14 avec mot de passe et
+  TLS, puis le format 15 avec mot de passe et mTLS. Le libtest appelle
+  l’opération Rust utilisée par `--verify-chain`. Le lancement du CLI,
+  la résolution de ses registres et la concurrence gardent leurs propres
+  recettes. [Recettes physiques](#recettes-physiques)

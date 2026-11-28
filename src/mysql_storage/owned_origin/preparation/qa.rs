@@ -1,7 +1,8 @@
 use super::super::fresh_anchor::{ConfiguredTenantNamespace, FreshAnchorRequestV1};
 use super::{
-    EmptyTargetOperation, FreshSourceMode, MysqlOwnedPreparationRefusal, OwnedAuditLock,
-    prepare_empty_owned_target, prepare_owned_fresh_source,
+    EmptyTargetOperation, FreshSourceMode, MysqlOwnedPreparationRefusal,
+    MysqlOwnedPreparationRequest, OwnedAuditLock, prepare_empty_owned_target,
+    prepare_owned_fresh_source, verify_owned_audit_chain,
 };
 use crate::{
     control_fs::PrivateFile,
@@ -10,9 +11,9 @@ use crate::{
         read_tenant_registry_file, select_tenant_storage,
     },
     mysql_storage::{
-        MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES, MAX_PRIVATE_KEY_BYTES, MysqlClientIdentity,
-        MysqlCredentials, MysqlEndpoint, MysqlProbeError, audit::MysqlAuditStore, connect_options,
-        driver_error, open_verified,
+        MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES, MAX_PRIVATE_KEY_BYTES, MysqlAuthentication,
+        MysqlClientIdentity, MysqlCredentials, MysqlEndpoint, MysqlProbeError,
+        audit::MysqlAuditStore, connect_options, driver_error, open_verified,
     },
     redaction::Redactor,
 };
@@ -365,8 +366,28 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             );
         }
 
-        // A projection that was never published must prevent a recovery
-        // receipt even when the audit chain and recorded head still match.
+        // A linked fixture row exercises the SQL references checked by read-only
+        // history verification. Fresh verification still requires an empty projection.
+        type ReviewFixtureState = (
+            i64,
+            Vec<u8>,
+            u64,
+            u8,
+            Vec<u8>,
+            i64,
+            Vec<u8>,
+            Option<i64>,
+            Option<Vec<u8>>,
+            i64,
+            Vec<u8>,
+            Vec<u8>,
+        );
+        let read_fixture = "SELECT s.head_seq, s.head_hash, s.payload_bytes, \
+                            r.singleton, r.source_id, r.anchor_seq, r.anchor_hash, \
+                            r.incarnation_seq, r.incarnation_hash, r.incarnation_revision, \
+                            r.snapshot_json, r.snapshot_hash \
+                            FROM review_authority_meta r \
+                            JOIN ai_guard_audit_state s ON s.singleton=r.singleton";
         let (options, _) = connect_options(&endpoint(), credentials())?;
         let (mut witness, _) =
             open_verified(options.into(), &profile.database, &profile.username).await?;
@@ -374,17 +395,77 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
         witness
             .exec_drop(
                 "INSERT INTO review_authority_meta \
-                 (singleton, source_id, anchor_seq, anchor_hash, incarnation_revision, \
-                  snapshot_json, snapshot_hash) VALUES (1, ?, 2, ?, 1, '{}', ?)",
+                 (singleton, source_id, anchor_seq, anchor_hash, incarnation_seq, \
+                  incarnation_hash, incarnation_revision, snapshot_json, snapshot_hash) \
+                 VALUES (1, ?, 2, ?, 2, ?, 1, '{}', ?)",
                 (
                     anchor.source_id.to_string(),
+                    &receipt.head_hash,
                     &receipt.head_hash,
                     "0".repeat(64),
                 ),
             )
             .await
             .map_err(driver_error)?;
+        let before = witness
+            .query_first::<ReviewFixtureState, _>(read_fixture)
+            .await
+            .map_err(driver_error);
         witness_lock.release(&mut witness).await?;
+        let before = before?.context("Review projection fixture is absent")?;
+        let (head_seq, head_hash, payload_bytes, _, _, _, _, incarnation_seq, ..) = &before;
+        ensure!(
+            *head_seq == receipt.head_seq
+                && head_hash.as_slice() == receipt.head_hash.as_bytes()
+                && *incarnation_seq == Some(receipt.head_seq),
+            "Review fixture differs from the published audit head"
+        );
+
+        let history = verify_owned_audit_chain(
+            endpoint(),
+            credentials(),
+            MysqlOwnedPreparationRequest {
+                tenant_id: &anchor.tenant_id,
+                namespace_id: anchor.namespace_id,
+                schema_version: version,
+                server_uuid: server,
+                operation_id: anchor.operation_id,
+                installation_id: anchor.installation_id,
+                source_id: anchor.source_id,
+            },
+        )
+        .await
+        .context("owned audit chain verification failed on the linked Review fixture")?;
+        ensure!(
+            history.verification_mode == "owned_audit_chain"
+                && history.target_schema_version == version
+                && history.head_seq == *head_seq
+                && history.head_hash.as_bytes() == head_hash.as_slice()
+                && history.payload_bytes == *payload_bytes
+                && matches!(
+                    (version, &history.configured_authentication),
+                    (14, MysqlAuthentication::Password)
+                        | (15, MysqlAuthentication::PasswordAndMtls)
+                )
+                && history.tls_version == receipt.tls_version,
+            "history verification returned a different mode, head or connection profile"
+        );
+
+        let after_history_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database)
+            .await
+            .context(
+                "independent session could not reacquire the target lock after verification",
+            )?;
+        let after_history = witness
+            .query_first::<ReviewFixtureState, _>(read_fixture)
+            .await
+            .map_err(driver_error);
+        after_history_lock.release(&mut witness).await?;
+        ensure!(
+            after_history?.as_ref() == Some(&before),
+            "history verification changed the audit head or Review fixture row"
+        );
+
         ensure!(
             publish()
                 .await
@@ -395,14 +476,11 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             "expected refusal of the divergent projection"
         );
         let unchanged = witness
-            .query_first::<(i64, i64, String), _>(
-                "SELECT r.incarnation_revision, s.head_seq, s.head_hash \
-                 FROM review_authority_meta r JOIN ai_guard_audit_state s ON s.singleton=r.singleton",
-            )
+            .query_first::<ReviewFixtureState, _>(read_fixture)
             .await
             .map_err(driver_error)?;
         ensure!(
-            unchanged == Some((1, receipt.head_seq, receipt.head_hash)),
+            unchanged.as_ref() == Some(&before),
             "refusing a divergent projection changed the retained state"
         );
         witness.disconnect().await.map_err(driver_error)?;
