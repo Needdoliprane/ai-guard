@@ -157,6 +157,30 @@ fn image_tag(tag: &str) -> bool {
 }
 
 impl PreparedSource {
+    /// An explicit image ID relies on the shipped Compose services selecting
+    /// that image and enforcing their local-only pull policy.
+    pub(super) fn verify_control_image_manifest(&self) -> Result<()> {
+        let (file, sha256) = match self.snapshot.scope() {
+            Scope::Compose(RuntimeKind::Docker) => (
+                "deploy/docker/compose.yaml",
+                "753dcaf4b87fe4015a7b405ed52931a9c8454473bc507910d8f97a867d8622e3",
+            ),
+            Scope::Compose(RuntimeKind::Podman) => (
+                "deploy/podman/compose.yaml",
+                "fd6186dcedc4c02e48b6841342634e5eb452e464ad262135331897cf49234f86",
+            ),
+            Scope::Build => bail!("this prepared source holds no Compose file"),
+        };
+        ensure!(
+            self.snapshot
+                .entries()
+                .map(|entry| (entry.name(), entry.sha256()))
+                .eq([(file, sha256)]),
+            "--control-image-id requires the shipped {file} with SHA-256 {sha256}. Select the distribution of this CLI with --source"
+        );
+        Ok(())
+    }
+
     /// `options` must be exactly `["build", "--tag", <tag>]` followed by
     /// `"--build-arg", "<NAME>=<VALUE>"` pairs for `CODEX_VERSION` and
     /// `CLAUDE_CODE_VERSION`, each at most once with an exact version, and

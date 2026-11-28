@@ -779,6 +779,38 @@ fn compose_scope_captures_exactly_one_file_and_an_empty_environment_file() {
 }
 
 #[test]
+fn pinned_image_checks_both_shipped_manifests_and_keeps_the_checked_copy_for_both_actions() {
+    let fixture = Fixture::new();
+    for kind in [RuntimeKind::Docker, RuntimeKind::Podman] {
+        let scope = Scope::Compose(kind);
+        let name = scope.compose_file().unwrap();
+        let shipped =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(&name)).unwrap();
+        fixture.write(&name, &shipped);
+        let prepared = PreparedSource {
+            snapshot: Arc::new(fixture.prepare(scope)),
+        };
+        prepared.verify_control_image_manifest().unwrap();
+
+        fixture.write(&name, "services: {}\n");
+        for action in [
+            super::COMPOSE_NATIVE_INIT_ACTION.as_slice(),
+            super::COMPOSE_UP_ACTION.as_slice(),
+        ] {
+            let mut options = strings(&["compose", "--project-name", "qa"]);
+            options.extend(action.iter().map(|word| (*word).to_owned()));
+            let command = prepared.compose_command(&options).unwrap();
+            assert!(Arc::ptr_eq(&command.snapshot, &prepared.snapshot));
+            assert_eq!(fs::read_to_string(&command.arguments[6]).unwrap(), shipped);
+        }
+        let changed = PreparedSource {
+            snapshot: Arc::new(fixture.prepare(scope)),
+        };
+        assert!(changed.verify_control_image_manifest().is_err());
+    }
+}
+
+#[test]
 fn build_and_compose_commands_accept_only_their_closed_grammar() {
     let fixture = Fixture::new();
     let build = PreparedSource {

@@ -861,7 +861,7 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 Ok((config, local))
             };
             // Ordinary startup checks the installation first. An explicit image
-            // must pass inspection before credentials are created or projected.
+            // and its Compose file must be verified before opening the installation.
             let installation = if control_image_id.is_none() {
                 Some(open_installation()?)
             } else {
@@ -884,17 +884,20 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 }
                 None => runtime.doctor(allow_rootful_runtime).await?,
             };
-            let (config, mut local) = match installation {
-                Some(installation) => installation,
-                None => open_installation()?,
-            };
             if !info.rootless {
                 eprintln!(
                     "WARNING: explicitly using a runtime that does not report rootless mode."
                 );
             }
-            {
+            let local = {
                 let prepared = source_snapshot::prepare_compose(&source, runtime.kind).await?;
+                if control_image_id.is_some() {
+                    prepared.verify_control_image_manifest()?;
+                }
+                let (config, mut local) = match installation {
+                    Some(installation) => installation,
+                    None => open_installation()?,
+                };
                 if local.needs_source() {
                     let result = compose(
                         &runtime,
@@ -926,7 +929,8 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 )
                 .await?;
                 println!("{}", String::from_utf8_lossy(&output.bytes));
-            }
+                local
+            };
             let gateway = format!("http://127.0.0.1:{gateway_port}");
             let dashboard = format!("http://127.0.0.1:{dashboard_port}");
             let namespace = local.source()?.durable_namespace_id;
