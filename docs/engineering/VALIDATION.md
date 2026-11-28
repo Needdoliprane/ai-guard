@@ -198,6 +198,19 @@ Les quatre sélecteurs G09 et G11 passent sur le libtest
 `3265a8ea…d107`, reçu privé
 `fb0cb4f06b300e385c93df3c9c0c61302eb13824238c7752497e91c2ed6891ba`.
 
+### Règlement Kubernetes V2 dans le rejeu SQLite
+
+Sur `609d75ff` (arbre `0d1b7447`), deux oracles passent sur SQLite.
+Le Store se rouvre avec la tentative active puis réglée. Les contrôles
+typés traitent une divergence de `last_step` ou `settled` comme un
+conflit. L’autre oracle conserve le quota jusqu’à la constatation
+terminale et au règlement. Le rejeu vérifie ces deux colonnes avec
+l’identité, le JSON et la séquence de chaque projection.
+
+Sources et tests identiques dans `6c0a97f5`, libtest `3600a919…513f`,
+reçu privé `16dcd5f73773f0b54c70802b40c674519db2c614fc3c01bc72b3d81181f5e7f5`.
+Le vrai cluster et la migration 15→16 restent à qualifier.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
