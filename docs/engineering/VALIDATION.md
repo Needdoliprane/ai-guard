@@ -510,6 +510,15 @@ L’ouverture par un ancien binaire complet garde sa propre
 recette. Reçu `4205ac2d…e586`, archive `9f6584bd…01c2`.
 [Décision sur l’événement](DECISIONS.md#28-novembre-2026--source15-résultat-de-nettoyage-attribué)
 
+Les deux gels de recette `0a218bad` et `dfe26ed4` construisent
+les lecteurs ancien et moderne. Leur premier essai reste
+`NOT_RUN`. Cargo a compilé l’ancien, puis a déclaré le nouveau
+frais avec le même chemin et le même SHA d’exécutable. Le
+superviseur a arrêté le test à 7 983 600 Kio libres, en dessous
+du plancher de 8 400 000 Kio. Reçu `7591aac8…0afd`,
+archive `3af3deea…66c0`. La prochaine recette doit attester deux
+exécutables distincts avant d’ouvrir la fixture.
+
 Le même gel donne au garde les vues dérivées de la configuration
 déjà résolue du gateway sous l’époque d’acceptation. Les tests
 joignent le parcours de refus et la fermeture sur deux Stores et
