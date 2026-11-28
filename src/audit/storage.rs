@@ -163,7 +163,7 @@ impl StoreStorage {
         let sidecars = Self::check_sidecars(&parent, &name)?;
         ensure!(
             !new_only || (existing.is_none() && !sidecars),
-            "migration backup destination or sidecar already exists"
+            "SQLite destination or sidecar already exists"
         );
         ensure!(
             existing.is_some() || !sidecars,
@@ -178,31 +178,39 @@ impl StoreStorage {
         let sidecars = Self::check_sidecars(&parent, &name)?;
         ensure!(
             !new_only || (existing.is_none() && !sidecars),
-            "migration backup destination or sidecar already exists"
+            "SQLite destination or sidecar already exists"
         );
         ensure!(
             existing.is_some() || !sidecars,
             "orphan SQLite sidecars exist; preserve them and restore the intended database before reopening"
         );
-        let created = existing.is_none();
-        if created {
+        let created_file = if existing.is_none() {
             // The exclusive new inode has no VFS users: every Store/backup open
             // in this directory waits on guard. Close BEFORE any VFS open.
             let file = parent.create_private_entry(&name)?;
             file.sync_all()?;
-            drop(file);
             parent.sync()?;
-        }
+            Some(file)
+        } else {
+            None
+        };
         let identity = parent
             .private_entry(&name)?
             .context("audit database disappeared during preparation")?;
+        if let Some(file) = &created_file {
+            let metadata = file.metadata()?;
+            ensure!(
+                (metadata.dev(), metadata.ino()) == identity.physical_identity(),
+                "new SQLite destination identity changed during creation"
+            );
+        }
         Ok((
             Self {
                 parent,
                 name,
                 path,
                 identity,
-                created,
+                created: created_file.is_some(),
                 #[cfg(test)]
                 test_hook: super::resource_tests::StorageHook::default(),
             },

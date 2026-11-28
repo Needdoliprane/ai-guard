@@ -31,9 +31,10 @@ fn anchor(prefix: (i64, String)) -> SourceAnchorV1 {
     SourceAnchorV1 {
         version: 1,
         protocol: SOURCE_PROTOCOL.into(),
-        from_format: 13,
+        from_format: Some(13),
         format: 14,
-        migration_id: uuid::Uuid::from_u128(10),
+        migration_id: Some(uuid::Uuid::from_u128(10)),
+        first_receipt: None,
         installation_id: uuid::Uuid::from_u128(1),
         source_id: uuid::Uuid::from_u128(2),
         kind: HumanSourceKindV1::TenantStore,
@@ -122,7 +123,7 @@ fn exact_replay_rejects_projection_divergence_and_duplicate_anchor() {
     replay(&tx).unwrap();
     value.previous_seq = audit_head(&tx).unwrap().0;
     value.previous_hash = audit_head(&tx).unwrap().1;
-    value.migration_id = uuid::Uuid::from_u128(12);
+    value.migration_id = Some(uuid::Uuid::from_u128(12));
     assert!(
         append_record(
             &store,

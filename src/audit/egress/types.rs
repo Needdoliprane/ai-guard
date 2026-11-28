@@ -583,9 +583,13 @@ impl MutationRecord {
 #[serde(deny_unknown_fields)]
 pub(super) struct Genesis {
     pub(super) version: u32,
-    pub(super) from_format: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) from_format: Option<u32>,
     pub(super) format: u32,
-    pub(super) migration_id: uuid::Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) migration_id: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) first_receipt: Option<review_authority::AuthorityReceiptV1>,
     pub(super) tenant_id: String,
     pub(super) source_id: uuid::Uuid,
     pub(super) namespace: uuid::Uuid,
@@ -593,6 +597,18 @@ pub(super) struct Genesis {
     pub(super) previous_seq: i64,
     pub(super) previous_hash: String,
     pub(super) limits: EgressStoreLimitsV1,
+}
+impl Genesis {
+    pub(super) fn event_id(&self) -> anyhow::Result<uuid::Uuid> {
+        fresh_tenant::genesis_event_id(
+            GENESIS_KIND,
+            self.version,
+            14,
+            self.from_format,
+            self.migration_id,
+            self.first_receipt.as_ref(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

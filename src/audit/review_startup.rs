@@ -15,7 +15,11 @@ fn require(value: bool) -> anyhow::Result<()> {
     }
 }
 
-fn verify_store_contents(db: &Connection, tenant: &str, in_place: bool) -> anyhow::Result<()> {
+pub(super) fn verify_store_contents(
+    db: &Connection,
+    tenant: &str,
+    in_place: bool,
+) -> anyhow::Result<()> {
     if in_place {
         validate_in_place_identity_schema(db)?;
     } else {
@@ -131,7 +135,7 @@ impl OpeningAuthority<'_> {
                     let snapshot = authority::replay(db)?;
                     require(
                         (d.required_format == 15
-                            || snapshot.anchor.migration_id == token.migration_id())
+                            || snapshot.anchor.migration_id == Some(token.migration_id()))
                             && snapshot.anchor.installation_id == d.installation_id
                             && snapshot.anchor.source_id == d.source_id
                             && snapshot.anchor.kind == d.kind
@@ -152,6 +156,7 @@ impl OpeningAuthority<'_> {
             Self::Startup(source) => {
                 let d = source.descriptor();
                 let snapshot = authority::replay(db)?;
+                fresh_tenant::verify_backing(db, backing)?;
                 require(
                     namespace == d.durable_namespace_id
                         && snapshot.anchor.installation_id == d.installation_id

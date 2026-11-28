@@ -232,7 +232,7 @@ fn match_anchor(
     let snapshot = verify14(store, tx)?;
     let expected = token.descriptor();
     require(
-        snapshot.anchor.migration_id == token.migration_id()
+        snapshot.anchor.migration_id == Some(token.migration_id())
             && snapshot.anchor.installation_id == expected.installation_id
             && snapshot.anchor.source_id == expected.source_id
             && snapshot.anchor.kind == expected.kind
@@ -360,9 +360,10 @@ impl Store {
         let record = SourceAnchorV1 {
             version: 1,
             protocol: authority::SOURCE_PROTOCOL.into(),
-            from_format: 13,
+            from_format: Some(13),
             format: 14,
-            migration_id: token.migration_id(),
+            migration_id: Some(token.migration_id()),
+            first_receipt: None,
             installation_id: descriptor.installation_id,
             source_id: descriptor.source_id,
             kind: descriptor.kind,

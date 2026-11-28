@@ -31,6 +31,7 @@ pub use decision_codec::DecisionFailure;
 pub(crate) mod entities;
 pub(crate) mod event_codec;
 mod event_query;
+mod fresh_tenant;
 pub use event_query::EventQuery;
 pub(crate) use event_query::InvalidEventFilter;
 pub(crate) mod overview;

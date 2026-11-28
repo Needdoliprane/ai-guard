@@ -263,7 +263,8 @@ pub(in crate::audit) fn validate_maintenance_identity(
         let p = replay(db)?;
         let g = &p.genesis.as_ref().ok_or(EgressStoreFailure::Integrity)?.0;
         ensure(
-            g.migration_id == token.migration_id() && g.source_id == token.descriptor().source_id,
+            g.migration_id == Some(token.migration_id())
+                && g.source_id == token.descriptor().source_id,
         )?;
     }
     token.check().map_err(Into::into)
@@ -411,9 +412,10 @@ pub(in crate::audit) fn install_format15(
     )?;
     let g = Genesis {
         version: 1,
-        from_format: 14,
+        from_format: Some(14),
         format: 15,
-        migration_id: token.migration_id(),
+        migration_id: Some(token.migration_id()),
+        first_receipt: None,
         tenant_id: store.tenant_id().into(),
         source_id: d.source_id,
         namespace: d.durable_namespace_id,
@@ -423,21 +425,12 @@ pub(in crate::audit) fn install_format15(
         limits: limits.clone(),
     };
     let clock = workload::capture_control_time(tx)?;
-    let mut event = Event::new(GENESIS_KIND);
-    event.id = token.migration_id().to_string();
-    event.timestamp = crate::broker_registry::format_time(clock.at());
-    event.coverage = "native".into();
-    event.data = serde_json::to_value(&g)?;
-    marker(&event)?;
-    let original = serde_json::to_value(&event)?;
-    let (event, payload) = store.prepare_event(event)?;
-    ensure(serde_json::to_value(&event)? == original && payload.len() <= EVENT_BYTES)?;
+    let prepared = genesis::prepare(store, &g, &clock)?;
     for (_, _, sql) in SCHEMA {
         tx.execute_batch(sql)?;
     }
     tx.pragma_update(None, "user_version", 15)?;
-    let stored = store.append_authorized_in_transaction(tx, event, payload, &clock)?;
-    ensure(tx.execute("INSERT INTO egress_policy_meta(singleton,version,genesis_seq,genesis_hash,limits_json) VALUES(1,1,?1,?2,?3)",params![stored.seq,stored.hash,serde_json::to_string(limits)?])?==1)?;
+    let stored = genesis::append(store, tx, prepared, &clock, limits)?;
     validate_schema(tx, false)?;
     control::validate(tx)?;
     ensure(Store::check_integrity(tx)?.valid)?;

@@ -1099,7 +1099,10 @@ struct Persisted {
     namespace: String,
 }
 impl Store {
-    pub(super) fn initialize_supervision(&self, tx: &Transaction<'_>) -> anyhow::Result<()> {
+    pub(in crate::audit) fn initialize_supervision(
+        &self,
+        tx: &Transaction<'_>,
+    ) -> anyhow::Result<()> {
         for (_, _, sql) in SCHEMA {
             tx.execute_batch(sql)?;
         }

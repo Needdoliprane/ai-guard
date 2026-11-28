@@ -73,9 +73,13 @@ impl AuthorityReceiptV1 {
 pub(super) struct SourceAnchorV1 {
     pub(super) version: u32,
     pub(super) protocol: String,
-    pub(super) from_format: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) from_format: Option<u32>,
     pub(super) format: u32,
-    pub(super) migration_id: uuid::Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) migration_id: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) first_receipt: Option<AuthorityReceiptV1>,
     pub(super) installation_id: uuid::Uuid,
     pub(super) source_id: uuid::Uuid,
     pub(super) kind: HumanSourceKindV1,
@@ -85,17 +89,31 @@ pub(super) struct SourceAnchorV1 {
     pub(super) previous_hash: String,
 }
 impl SourceAnchorV1 {
+    pub(super) fn event_id(&self) -> anyhow::Result<uuid::Uuid> {
+        fresh_tenant::genesis_event_id(
+            ANCHOR_KIND,
+            self.version,
+            13,
+            self.from_format,
+            self.migration_id,
+            self.first_receipt.as_ref(),
+        )
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
+        self.event_id()?;
+        let expected_format = if self.first_receipt.is_some() {
+            15
+        } else {
+            FORMAT
+        };
         exact(
-            self.version == 1
-                && self.protocol == SOURCE_PROTOCOL
-                && self.from_format == 13
-                && self.format == FORMAT
+            self.protocol == SOURCE_PROTOCOL
+                && self.format == expected_format
                 && self.kind == HumanSourceKindV1::TenantStore
                 && self.previous_seq > 0,
         )?;
         for value in [
-            self.migration_id,
             self.installation_id,
             self.source_id,
             self.durable_namespace_id,
@@ -308,7 +326,10 @@ fn decode(stored: &StoredEvent) -> anyhow::Result<AuthorityRecordV1> {
             && previous.1 == stored.prev_hash,
     )?;
     if let AuthorityRecordV1::SourceAnchor(anchor) = &record {
-        exact(event.id == anchor.migration_id.to_string())?;
+        exact(
+            event.id == anchor.event_id()?.to_string()
+                && event.data == serde_json::to_value(&record)?,
+        )?;
     }
     exact(
         crate::broker_registry::parse_time(&event.timestamp)?
@@ -320,7 +341,7 @@ pub(super) fn marker(event: &Event) -> anyhow::Result<()> {
     let value: AuthorityRecordV1 =
         serde_json::from_value(event.data.clone()).map_err(|_| ReviewAuthorityFailure::Mismatch)?;
     value.validate()?;
-    exact(event.kind == value.kind())
+    exact(event.kind == value.kind() && serde_json::to_value(&value)? == event.data)
 }
 pub(super) fn namespace(db: &Connection) -> anyhow::Result<uuid::Uuid> {
     let value: String = db
@@ -341,8 +362,14 @@ fn replay_events(db: &Connection) -> anyhow::Result<AuthorityProjection> {
     let mut result = AuthorityProjection::default();
     for stored in query.query_map([], row_event)? {
         let stored = stored?;
+        let record = decode(&stored)?;
+        if let AuthorityRecordV1::SourceAnchor(anchor) = &record
+            && anchor.first_receipt.is_some()
+        {
+            fresh_tenant::verify_native_event_bytes(db, &stored)?;
+        }
         result.apply(
-            decode(&stored)?,
+            record,
             AuthorityReceiptV1 {
                 seq: stored.seq,
                 hash: stored.hash,
@@ -410,6 +437,7 @@ pub(super) fn replay(db: &Connection) -> anyhow::Result<AuthoritySnapshot> {
         snapshot.anchor.tenant_id == tenant
             && snapshot.anchor.durable_namespace_id == namespace(db)?,
     )?;
+    fresh_tenant::verify_anchor(db, &snapshot.anchor)?;
     verify_projection(db, &snapshot)?;
     Ok(snapshot)
 }
@@ -437,7 +465,7 @@ pub(super) fn append_record(
     let format: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     exact(matches!(format, 14 | 15))?;
     if let AuthorityRecordV1::SourceAnchor(anchor) = &record {
-        exact(anchor.migration_id == operation_id)?;
+        exact(anchor.event_id()? == operation_id)?;
     }
     let mut projection = replay_events(tx)?;
     projection.preflight(&record)?;
