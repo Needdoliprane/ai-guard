@@ -22,8 +22,14 @@ fn verify_store_contents(db: &Connection, tenant: &str, in_place: bool) -> anyho
         validate_schema(db, false)?;
     }
     Store::validate_metadata(db, tenant)?;
+    // A canonical Source16 kind also reaches the older control record parser.
+    // Preserve its historical diagnostics for all other control records.
+    let integrity = match Store::check_integrity(db) {
+        Err(error) if error.is::<ReservedSource16Event>() => return Err(error),
+        result => result,
+    };
     control::validate(db)?;
-    require(Store::check_integrity(db)?.valid)
+    require(integrity?.valid)
 }
 
 enum OpeningAuthority<'a> {

@@ -159,6 +159,22 @@ identiques dans `5608a8f8`. Le test de parsing CLI passe 1/1 sur
 Les essais de reprise sur Docker et Podman restent à exécuter.
 Le diagnostic indique toujours un résultat START natif inconnu.
 
+## 28 novembre 2026 — compatibilité SQLite avant Source16
+
+Le libtest ciblé passe sur le candidat exact `d51f4a31` (arbre
+`e18cfbfe`). Les historiques SQLite owned 14 et 15 refusent les familles
+réservées aux flux, canaux et refus de contexte Source16, y compris
+leurs variantes de casse ASCII. L’oracle vérifie aussi la conservation
+de la politique E1 et le refus de la mutation demandée après un ajout
+synthétique sur une autre connexion. La vérification parcourt les
+événements pendant la relecture d’intégrité déjà requise après un
+changement. L’ouverture Legacy avant WAL est couverte par la revue du code.
+
+Libtest `85d88542…e4dc`, reçu privé
+`357419a2b1448f2375e1b9e3abd65b067241a7584e42a1f23d04380f2e620cc5`.
+Les migrations 15→16 et 16→17 et le raccordement Source17 au lancement
+Kubernetes restent ouverts.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
