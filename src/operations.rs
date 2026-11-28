@@ -554,31 +554,36 @@ async fn wait_for_operator_access(
     namespace: uuid::Uuid,
     wait: Duration,
 ) -> Result<()> {
-    let gateway = runner::AuditClient::new(gateway, token)?;
-    let dashboard = runner::AuditClient::new(dashboard, token)?;
     let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        let attempt = deadline.min(tokio::time::Instant::now() + Duration::from_secs(4));
-        let (gateway, dashboard) = tokio::join!(
-            operator_identity(&gateway, namespace, attempt),
-            operator_identity(&dashboard, namespace, attempt)
-        );
-        let failure = match (gateway, dashboard) {
-            (Ok(a), Ok(b)) if a == b => return Ok(()),
-            (Ok(_), Ok(_)) => {
-                anyhow::anyhow!("gateway and dashboard returned different human identities")
+    let mut recorded = None;
+    // The dashboard forwards to this same tenant Store. Its audited identity
+    // reads take a no-wait lease, so issue the probes in order.
+    for (service, origin) in [("gateway", gateway), ("dashboard", dashboard)] {
+        let client = runner::AuditClient::new(origin, token)?;
+        let identity = loop {
+            match operator_identity(&client, namespace, deadline).await {
+                Ok(identity) => break identity,
+                Err(error) if tokio::time::Instant::now() >= deadline => {
+                    return Err(error.context(format!("{service} operator access failed")));
+                }
+                Err(_) => {
+                    tokio::time::sleep_until(
+                        deadline.min(tokio::time::Instant::now() + Duration::from_millis(500)),
+                    )
+                    .await
+                }
             }
-            (Err(error), _) => error.context("gateway operator access failed"),
-            (_, Err(error)) => error.context("dashboard operator access failed"),
         };
-        if tokio::time::Instant::now() >= deadline {
-            return Err(failure);
+        if let Some(expected) = &recorded {
+            anyhow::ensure!(
+                *expected == identity,
+                "gateway and dashboard returned different human identities"
+            );
+        } else {
+            recorded = Some(identity);
         }
-        tokio::time::sleep_until(
-            deadline.min(tokio::time::Instant::now() + Duration::from_millis(500)),
-        )
-        .await;
     }
+    Ok(())
 }
 
 async fn operator_identity(
