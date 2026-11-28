@@ -17,11 +17,13 @@ Le candidat contient le drainage du gateway et la fermeture exclusive
 de l’autorité utilisée par Store15. Le mainteneur a retenu la remise
 de Source16 par le superviseur sur demande privée du CLI. Le composé
 de développement `4a2c76fc` passe neuf tests sur la fermeture des
-sources, la demande et le précontrôle Kubernetes. L’autorisation
-opérateur, le registre durable et la transition 15→16 restent à
-raccorder.
+sources, la demande et le précontrôle Kubernetes. Les gels
+`6bee0007` et `6ef41d06` valident le verrou d’inscription et
+l’ouverture du Store15 fermé sous la garde cible16. La preuve porte
+sur une source 15 dans le writer de maintenance. La sauvegarde,
+l’autorisation opérateur et la transition 15→16 restent à raccorder.
 [Raccord Source16](G11_SOURCE17_KUBERNETES_PROPOSAL.md#fermeture-du-propriétaire-sqlite-avant-source16)
-· [Tests ciblés](VALIDATION.md#issue-après-acceptation-et-précontrôles-source16).
+· [Tests ciblés](VALIDATION.md#ouverture-de-la-source-sqlite-15-avec-une-garde-cible16).
 
 G10 est validé sur son gel, dix gates restent bloqués et G09 conserve
 l’échec de reprise sur moteur. [Grille de qualification](PRODUCTION_READINESS.md).

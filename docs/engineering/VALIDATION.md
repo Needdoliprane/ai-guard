@@ -349,6 +349,23 @@ développement. Le superviseur doit encore ordonner l’inscription
 durable avec le retrait des admissions, et exposer l’issue sous
 un droit de consultation distinct après le drainage.
 
+### Ouverture de la source SQLite 15 avec une garde cible16
+
+Le gel `7666df62` s’arrête sur un import de test. Le composé corrigé
+`6ef41d06` (arbre `5cdbfe73`) passe trois sélecteurs en 10,07 s
+sur macOS ARM64 avec `mysql-storage`. Une vraie garde cible16
+ouvre le Store15 fermé de la source attendue, puis vérifie la tête
+dans la transaction de maintenance. Les tests exercent les refus de
+l’autre source, du manifeste antérieur absent ou divergent, et d’un
+jeton cible15. Ils confirment le refus via l’ouvrant ordinaire et
+la reprise du Store15 dans son chemin existant.
+
+Libtest `a1c21d57…a4e1`, reçu
+`c6374c7d89d3457e18bfff35da54fc346583e53b311e2939500ca83374f0cf94`
+et archive `0744d23b…4d06`. Le gel couvre le précontrôle d’une
+source physique 15. La sauvegarde, le passage au format 16 et
+l’acceptation opérateur sur l’union restent à intégrer et qualifier.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
