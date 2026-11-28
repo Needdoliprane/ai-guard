@@ -74,6 +74,8 @@ L’acquittement local passe sur `1b749958` (arbre `c4ccd40e`). Sous la même le
 
 La publication authentifiée sur SQLite loopback passe sur `f8e3fbb2` (arbre `b4444f4f`). Trois sélecteurs à 8 Mio couvrent le parent exact, le rejeu de la même demande après coupure du corps de réponse et le refus d’un Worker divergent avant POST. Le handler consomme la coupure après le premier commit. Sous un nouveau bail, le rejeu conserve la révision Core et l’unique mesure d’usage, puis la relecture de l’acquittement n’envoie ni GET Worker ni POST. Le gel et le port `87a13ed2` partagent quatre blobs exacts. Le cinquième porte le même ajout à `AuditClient`, sur un contexte G04 différent. Le parcours de reprise périodique, MySQL et Full3 gardent leurs propres recettes. [Publication et rejeu Core](https://github.com/Needdoliprane/ai-guard/actions/runs/46104186183)
 
+La lecture de reprise StopsOnly passe sur `ae734841` (arbre `608c4a22`). Une lecture du journal distingue le reçu confirmé, la demande retenue et l’absence de demande démontrée. Elle vérifie sous le même bail la portée, l’ancêtre exact et le préfixe complet. Les deux sélecteurs à 8 Mio couvrent un STOP ultérieur, la réouverture, le reçu synthétique déjà inscrit et les refus d’un périmètre divergent ou d’une lecture incomplète. Les fichiers journal et tests sont exacts dans `badefc9`. Le Writer garde le contexte G04 de l’intégration. La boucle périodique et l’observation runtime restent à qualifier. [Lecture de reprise des trois états](https://github.com/Needdoliprane/ai-guard/actions/runs/46105122138)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
