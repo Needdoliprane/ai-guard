@@ -13,29 +13,20 @@ cinq oracles G09 passent avec une fixture. Le succès natif de START
 reste inconnu après crash, avec STOP maintenu et quota retenu.
 [Validation du transport](VALIDATION.md#liaison-du-transport-start-attaché).
 
-Le candidat contient le drainage du gateway et la fermeture exclusive
-de l’autorité utilisée par Store15. Le mainteneur a retenu la remise
-de Source16 par le superviseur sur demande privée du CLI. Le composé
-de développement `4a2c76fc` passe neuf tests sur la fermeture des
-sources, la demande et le précontrôle Kubernetes. Les gels
-`6bee0007` et `6ef41d06` valident le verrou d’inscription et
-l’ouverture du Store15 fermé sous la garde cible16. La preuve porte
-sur une source 15 dans le writer de maintenance. La sauvegarde,
-l’autorisation opérateur et la transition 15→16 restent à raccorder.
-[Raccord Source16](G11_SOURCE17_KUBERNETES_PROPOSAL.md#fermeture-du-propriétaire-sqlite-avant-source16)
-· [Tests ciblés](VALIDATION.md#ouverture-de-la-source-sqlite-15-avec-une-garde-cible16).
+La V1 part désormais d'une base neuve. Le chantier de stockage porte
+sur la création directe du schéma, le premier usage sur le gateway et
+la réouverture de la même base. La migration SQLite 15→16 et sa reprise
+à froid sont des travaux historiques. Les résultats de canari sur
+`ea7ed2af` et `3b0419eb` décrivent le chemin de migration testé.
+Ils restent disponibles pour ce périmètre.
+[Décision](DECISIONS.md#28-novembre-2026--initialisation-native-du-stockage-v1) ·
+[Validation Source16](VALIDATION.md#activation-privée-du-gateway-et-cli-source16).
 
-Le gel de développement `ff65b61f` passe deux tests pour la réception
-Unix avec authentification locale et le refus d’une configuration
-remplacée après drainage. `44f99e7e` compose aussi le prévol des Stores
-et leurs sauvegardes exclusives. Cette composition attend ses tests
-ciblés. La branche de développement compose aussi le commit SQLite
-et la confirmation à la réouverture. Ces ports attendent leur
-validation et leur raccord à la reprise de toute l’union.
-Pour Source15, la recette à deux binaires vérifie que l’ancien lecteur
-refuse le premier événement V2 et que le moderne retrouve le reçu.
-Le raccord au broker reste ouvert.
-[Preuves et plafonds](VALIDATION.md#installation-transactionnelle-phase-durable-et-trames-privées).
+La pile de développement Podman a été réinitialisée sur le même volume
+et relancée avec son image actuelle. Le gateway recrée directement une
+base au schéma 2. Elle contient seulement la genèse et passe le contrôle
+d'intégrité SQLite. Le démarrage du schéma cible de la V1 reste en cours
+d'implémentation. [Recette locale](VALIDATION.md#28-novembre-2026--remise-à-zéro-de-la-base-locale-podman)
 
 G10 est validé sur son gel, dix gates restent bloqués et G09 conserve
 l’échec de reprise sur moteur. [Grille de qualification](PRODUCTION_READINESS.md).

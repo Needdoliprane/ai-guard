@@ -21,6 +21,8 @@ Les consignes récentes du mainteneur priment sur les anciens plans. Les documen
 
 Un contrat cible ne décrit pas une fonction disponible. Une preuve historique n'est pas transférée au checkout courant ou à un autre worktree.
 
+**Stockage V1.** Partir d'une base neuve et initialiser directement le schéma du profil choisi. La recette couvre le premier usage puis la réouverture de cette même base. Les migrations en place, l'adoption de formats historiques et leur reprise sortent du périmètre V1. Les preuves datées restent consultables. Une purge réelle vise uniquement un stockage explicitement désigné comme jetable par le mainteneur. [Décision de stockage V1](docs/engineering/DECISIONS.md#28-novembre-2026--initialisation-native-du-stockage-v1)
+
 ## Qualité du produit attendu
 
 Le produit doit rendre un service complet, compréhensible et agréable à utiliser, sans imposer une infrastructure de supervision externe. Une interface légère peut être aboutie ; une longue liste de fonctionnalités ou un nombre de tests ne remplacent pas la qualité d'un parcours réel.
@@ -29,7 +31,7 @@ Le produit doit rendre un service complet, compréhensible et agréable à utili
 - Traiter les états chargement, vide, partiel, périmé, déconnecté, non authentifié, interdit et erreur. Montrer l'action de reprise disponible et la portée des données ; ne jamais présenter une erreur comme une absence d'activité.
 - Utiliser les données réelles et leur provenance. Les fixtures restent dans les tests. Ni compteur inventé, ni contrôle visuel sans effet, ni écran de démonstration ne constituent une fonctionnalité livrée.
 - Soigner les libellés, les motifs de décision, la navigation clavier, le focus, les contrastes, les tailles d'écran, les thèmes et la lisibilité sous charge. Les restrictions de rôle sont appliquées côté serveur, même si l'interface cache une action.
-- Prévoir installation, mise à jour, compatibilité, migrations, sauvegarde/restauration, rétention, diagnostic et reprise. Publier les limites et procédures utiles à un utilisateur ou contributeur qui ne connaît pas le dépôt.
+- Prévoir installation, mise à jour du code, sauvegarde et restauration du format V1, rétention, diagnostic et reprise d'exploitation. Publier les limites et procédures utiles à un utilisateur ou contributeur qui ne connaît pas le dépôt.
 - Conserver une contribution accessible : code et contrats relisibles, documentation cohérente, dépendances maîtrisées, tests utiles et procédure de signalement/support explicite. Ne pas inventer une équipe de support ou un engagement de service.
 - Découper l'implémentation en lots sans repousser une exigence obligatoire sous une étiquette « MVP », « V2 », « plus tard » ou « optionnel ». Une extension réellement facultative est justifiée par le besoin et les gates ; toute exigence non satisfaite reste un écart ouvert.
 
@@ -105,7 +107,7 @@ Ces consignes s'appliquent aux agents principaux, sous-agents et revues. Les exi
 - Aucun socket de moteur, mode privilégié ou montage du projet original dans les conteneurs applicatifs.
 - Chaque session utilise un volume de travail alimenté par copie filtrée ; l'export crée une nouvelle destination. Le projet original n'est jamais réécrit automatiquement.
 - Un client (`tenant`) peut réserver jusqu’à 100 workers dans le profil G10. Chaque worker appartient exclusivement à un client ; un client peut posséder plusieurs conteneurs/pods. Les services de contrôle peuvent être partagés et ne sont pas des workers clients.
-- Une base SQLite distincte par client est le stockage actuellement livré. La cible approuvée couvre SQLite local, MySQL distant avec identifiant et mot de passe, et MySQL distant avec identifiant, mot de passe et mTLS. Le choix est configurable et les trois profils partagent les contrats, règles, événements et relais. Lors d’un changement de stockage, l’opérateur prépare la cible et réalise lui-même tout transfert d’historique. Le gateway ouvre uniquement la base configurée, vérifie le schéma et la liaison au tenant, puis ajoute les nouveaux événements à son historique. Lire le [contrat de stockage](docs/engineering/ARCHITECTURE_CONTRACT.md#stockage-sql-par-tenant) et le [cahier de tests SQL](docs/engineering/TEST_STRATEGY.md#stockage-sql-configurable--à-qualifier). La configuration `deployment_mode=cloud` ne déploie pas une infrastructure.
+- Une base SQLite distincte par client est le stockage actuellement livré. La cible approuvée couvre SQLite local, MySQL distant avec identifiant et mot de passe, et MySQL distant avec identifiant, mot de passe et mTLS. Le choix est configurable et les trois profils partagent les contrats, règles, événements et relais. Le gateway ouvre uniquement la base configurée, vérifie le schéma et la liaison au tenant, puis ajoute les nouveaux événements à son historique. Lire le [contrat de stockage](docs/engineering/ARCHITECTURE_CONTRACT.md#stockage-sql-par-tenant) et le [cahier de tests SQL](docs/engineering/TEST_STRATEGY.md#stockage-sql-configurable--à-qualifier). La configuration `deployment_mode=cloud` ne déploie pas une infrastructure.
 - Kubernetes est la cible d'adaptateur cloud, non disponible dans le broker actuel. Ne pas confondre la valeur de métadonnée `runtime=kubernetes` et un lancement de pod réellement implémenté.
 
 ## Identité utilisateur, SSO facultatif et traçabilité complète

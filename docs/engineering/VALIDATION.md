@@ -11676,3 +11676,15 @@ Mise à jour distincte des états historiques : [preuves EN/FR](evidence/2026-11
 Contenus/modes post-run exacts, six collectes et fermeture RC0, conteneur QA exact retiré, OOM0 et temporaire vide ; fixtures privées hors publication. Les composants A `356312ff…`/24 chemins et B `5e8e1811…`/22 chemins sont identifiés dans les preuves. La source broker `223b699e959964bef4460f34857516cb8cdd37c8` diffère du public Root `6cc6b3a25f4dd1fea4ead3180cde1d58fb912001` sur huit chemins de documentation/preuves seulement. Séparément, la source jointe testée `f12a46af435a09c754084f3a1eb3db9f650f800f` contient les 46 postimages A/B livrées et diffère de Root sur 54 chemins, dont 40 hors docs. La publication prévue compose Root avec ces 46 postimages A/B et les 15 payloads documentaires revus ; Root doit vérifier indépendamment la composition hors documentation après staging, avant commit. Aucune égalité d’arbre complet entre source testée et publication future n’est affirmée. Manifest/verify W1–W3 sont livrés ; PW1/PW2/PW3/PW6/PW8 restent proposés, labels `declared`, sans signature ni preuve de build reproductible.
 
 Aucun vrai runtime métier, fournisseur, IdP, cloud/cluster, macOS natif, charge100, image produit ou build release qualifié. L’image outil QA seule a été inspectée. S5 production reste fermé ; S2b attach est actif chez Claude, non intégré. Les questions historiques Q1/Q6 restent distinctes du nouveau dispatch. Aucun gate ni fingerprint des audits antérieurs clos ; les preuves du 12 novembre restent intactes et datées.
+## 28 novembre 2026 — remise à zéro de la base locale Podman
+
+Le gateway de la pile de développement utilise `/data/audit.sqlite`
+sur `agentsandbox_audit_data`. Après arrêt du seul gateway, le WAL
+et le SHM disparaissent à la fermeture. La base au schéma 2 avec
+63 événements est retirée sous le verrou local après vérification de
+son identité. Le redémarrage du même gateway et de la même image
+`5b30ae1f103f` recrée le fichier sur un nouvel inode. SQLite confirme
+`quick_check=ok` et un seul événement `control.schema.genesis`,
+séquence 1. Le contrôle de santé du gateway passe. Manifeste du reçu
+3/3 `c0e0d72b…ab41`. Cette preuve concerne l'image locale déjà
+déployée et son schéma 2.

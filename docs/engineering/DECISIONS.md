@@ -2,6 +2,31 @@
 
 Journal de décisions datées, distinct des preuves de livraison. Les compléments les plus récents remplacent les choix antérieurs incompatibles ; les entrées historiques restent conservées. Les exigences actuelles d'identité, de configuration et de découverte sont regroupées dans le [contrat canonique](../sso.md), celles des vues dans [ui.md](../ui.md). L'avancement est dans [CURRENT_STATE.md](CURRENT_STATE.md), avec les résultats de [VALIDATION.md](VALIDATION.md).
 
+## 28 novembre 2026 — initialisation native du stockage V1
+
+Le mainteneur demande une première installation sur une base neuve. Le
+gateway initialise directement le catalogue et les genèses du profil V1
+choisi. Les migrations de données en place, l'adoption des formats
+hérités et la reprise des migrations interrompues quittent le périmètre
+de cette version. Cette décision remplace le raccord de migration
+Source16 par superviseur comme prérequis V1. Les preuves datées des
+travaux antérieurs restent disponibles.
+
+La recette part d'un emplacement neuf et privé. Elle démarre le gateway
+normal, exerce un premier usage avec le CLI et une identité du tenant,
+vérifie le reçu et l'audit, puis rouvre la même base après un arrêt
+ordinaire. Les bases incompatibles ou partiellement initialisées sont
+refusées sans mutation. Les plafonds E2 explicites par tenant, le STOP,
+la reprise des sessions, la rétention et la restauration du format V1
+gardent leurs critères. Les profils SQLite et MySQL TLS et mTLS
+conservent chacun leurs preuves propres.
+
+Le mainteneur a déclaré jetables les données locales de travail
+actuelles et autorisé leur remise à zéro. Cette action locale se limite
+à la base identifiée de l'installation et à ses fichiers SQLite associés.
+Les secrets, configurations, volumes de preuve et environnements
+distants gardent leur propre périmètre.
+
 ## 16 novembre — sous-profil Source17 de fédération : code et tests locaux autorisés
 
 Le mainteneur autorise le code Rust et les tests logiciels locaux du sous-profil fermé `broker_federation_native17_v1`, dans les processus Rust et la base SQLite par tenant existants. Le périmètre couvre de vrais producteurs pour une installation neuve et une installation Source17 déjà servie, avec sauvegarde, contrôle arrêté et audit ; Store, FD, approbations et gardes restent retenus jusqu'à publication sûre. Le format17 est conservé, sans format18 ni DDL au démarrage ; le refus des anciens lecteurs doit être démontré avant application.

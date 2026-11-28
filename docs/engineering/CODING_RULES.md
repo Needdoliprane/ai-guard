@@ -17,6 +17,6 @@ Un changement est évalué sur le parcours utilisateur et opérateur qu'il rend 
 
 Les chemins heureux, refus d'autorisation, erreurs récupérables, déconnexions et reprises doivent produire des messages exploitables sans exposer de secret. Les contrôles d'interface déclenchent une fonction réelle et les permissions sont vérifiées côté serveur. Préserver navigation clavier, focus, libellés, contrastes et adaptation aux petits écrans. Vérifier le comportement sous la volumétrie du parcours concerné.
 
-Installation, évolution des contrats, migrations, sauvegarde/restauration et diagnostic font partie d'une fonctionnalité durable lorsqu'elle les affecte. Mettre à jour les procédures et la compatibilité avec le code. Une documentation de fonction future ou un mock permanent ne remplace pas son implémentation.
+Installation, évolution des contrats, sauvegarde et restauration du format courant, reprise et diagnostic font partie d'une fonctionnalité durable lorsqu'elle les affecte. Pour la V1, qualifier la création native d'une base neuve et sa réouverture. Publier les procédures qui correspondent au code. Une documentation de fonction future ou un mock permanent ne remplace pas son implémentation.
 
 Les lots organisent le travail ; ils ne suppriment aucune exigence obligatoire. Identifier explicitement les extensions facultatives et leur justification. Les lacunes non résolues restent visibles dans les gates et l'état courant, même lorsqu'un lot logiciel passe ses vérifications.
