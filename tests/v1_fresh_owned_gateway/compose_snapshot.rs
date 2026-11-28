@@ -340,11 +340,12 @@ fn verify() -> Result<(CommittedRead, CommittedRead)> {
 #[test]
 #[ignore = "requires both private snapshots from the stopped disposable Compose project"]
 fn stopped_volume_receipts() -> Result<()> {
+    const EVIDENCE_SCOPE: &str = "stopped_volume_snapshot_read";
     match verify() {
         Ok((before, after)) => {
             println!(
                 "{}",
-                serde_json::json!({"verdict":"PASS","before":before,"after":after})
+                serde_json::json!({"evidence_scope":EVIDENCE_SCOPE,"verdict":"PASS","before":before,"after":after})
             );
             Ok(())
         }
@@ -355,7 +356,10 @@ fn stopped_volume_receipts() -> Result<()> {
                     .is_some_and(|io| io.kind() == ErrorKind::NotFound)
             });
             let verdict = if missing { "BLOCKED" } else { "FAIL" };
-            println!("{}", serde_json::json!({"verdict":verdict}));
+            println!(
+                "{}",
+                serde_json::json!({"evidence_scope":EVIDENCE_SCOPE,"verdict":verdict})
+            );
             // Only the fixed phase label is displayed. Parser and SQLite diagnostics may contain input.
             anyhow::bail!("{error}")
         }
