@@ -235,7 +235,30 @@ l’opération History sur les profils 14/TLS et 15/mTLS et vérifie le
 reçu, l’état durable avant et après la lecture et la reprise du verrou
 par une connexion indépendante. Reçu privé
 `c7c6deda1f1f89545efaeb4e7e0d6f89024c2e33102b2efa8348c65e3ab08685`.
-L’exécution de la recette SQL et du processus CLI reste à réaliser.
+
+### Vérification physique de l’historique MySQL
+
+Sur `981a2eac` (arbre `9cfb6e92`), la recette Rust passe sur
+MySQL 8.4.13 ARM64 dans un projet Docker jetable exposé sur loopback.
+Elle utilise deux schémas et comptes distincts. Le format 14 exige
+un mot de passe et TLS, le format 15 un mot de passe et un certificat
+client. Le libtest neuf `573faa7f…8aec` inscrit la projection Review
+liée à la chaîne, vérifie l’historique, reprend le verrou depuis une
+autre session et confirme le refus de la vérification Fresh.
+Reçu privé `b2b74270…0fae`.
+
+Le CLI autonome compilé sur le même arbre (`c411ee06…5b02`) retourne
+`owned_audit_chain` sur les deux formats et négocie TLS 1.3 dans les
+deux cas. Les deux reçus correspondent à la tête durable, en
+séquence 2 avec 1 344 octets d’événements. Une connexion témoin relit la
+tête, le décompte des événements et toute la ligne Review avant et
+après les deux commandes. Les résultats sont identiques octet pour
+octet. Elle reprend et relâche les deux verrous de cible.
+Reçu privé `bedfda01990168da010bb53396e9f3148afb13ca8988dc679820a90ccd4a8ba9`.
+
+Le snapshot Review, l’époque du propriétaire, l’admission à l’écriture
+du gateway et le comportement sous timeout ou administration
+concurrente restent à qualifier.
 
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
