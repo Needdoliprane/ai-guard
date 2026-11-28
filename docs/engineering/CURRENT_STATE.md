@@ -1,4 +1,24 @@
-# Synthèse courante — 26 novembre 2026
+# Synthèse courante — 28 novembre 2026
+
+Le candidat local `5a813e62` contient le rapprochement entre
+l’empreinte d’incarnation Review et le même événement dans
+l’historique MySQL. Le binôme de profils 14/TLS et 15/mTLS passe
+sur MySQL 8.4.13, y compris le refus d’une empreinte différente et
+la reprise du verrou depuis une connexion indépendante. L’admission
+MySQL en écriture par le gateway reste ouverte.
+[Validation MySQL](VALIDATION.md#liaison-de-lempreinte-dincarnation-review-à-lhistorique-mysql).
+
+Le candidat contient le drainage du gateway et la fermeture exclusive
+de l’autorité utilisée par Store15. Le mainteneur a retenu la remise
+de Source16 par le superviseur sur demande privée du CLI. Il reste à
+livrer et qualifier la fermeture de toutes les connexions de l’union,
+le précontrôle des règlements Kubernetes et la transition SQLite 15→16.
+[Raccord Source16](G11_SOURCE17_KUBERNETES_PROPOSAL.md#fermeture-du-propriétaire-sqlite-avant-source16).
+
+G10 est validé sur son gel, dix gates restent bloqués et G09 conserve
+l’échec de reprise sur moteur. [Grille de qualification](PRODUCTION_READINESS.md).
+
+## Relevé du 26 novembre 2026
 
 Le candidat `16dd21b9` intègre la préparation et le lancement depuis le
 dashboard owned, le relais d’envoi de consigne et la reprise après
