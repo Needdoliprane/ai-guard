@@ -151,9 +151,6 @@ fn canonical_uuid(value: &str) -> bool {
 /// handler's responsibility; worker ACK and session recovery paths require a
 /// canonical UUID. Session recovery additionally refuses nil in its handler.
 pub fn control_route(method: &Method, path: &str) -> Option<ControlRouteIdentity> {
-    if source15_cleanup_route(method, path) {
-        return Some(ControlRouteIdentity::Runner);
-    }
     if !path.starts_with('/')
         || !path.is_ascii()
         || path.bytes().any(|byte| {

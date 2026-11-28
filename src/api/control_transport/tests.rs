@@ -104,6 +104,31 @@ async fn source15_cleanup_keeps_public_routes_closed_and_replays_the_private_rec
     });
     let mutation = report.unwrap();
     let (bundle, private, tokens) = files.take_startup();
+    human_sources::provision_runner_b_for_test(&bundle);
+    let journals = ["A", "B"].map(|tenant| {
+        let source = bundle
+            .owner
+            .closure()
+            .sources
+            .iter()
+            .find(|source| source.tenant_id.as_deref() == Some(tenant))
+            .unwrap();
+        rusqlite::Connection::open_with_flags(
+            source.storage_binding.path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap()
+    });
+    let heads = || {
+        journals.each_ref().map(|db| -> (i64, String) {
+            db.query_row(
+                "SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        })
+    };
     let state = GatewayState::for_owned_human_sources(
         bundle,
         private,
@@ -113,48 +138,63 @@ async fn source15_cleanup_keeps_public_routes_closed_and_replays_the_private_rec
         Redactor::new(vec![]),
     )
     .unwrap();
-    let body = || Body::from(serde_json::to_vec(&mutation).unwrap());
-    let app = gateway_router(state.clone());
-    let reserved = format!("/control{SOURCE15_CLEANUP_ROUTE}");
-    let heads = || {
-        state
-            .tenants
-            .iter()
-            .map(|tenant| tenant.store.head().unwrap())
-            .collect::<Vec<_>>()
+    let public = gateway_router(state.clone());
+    let reserved = gateway_control_router(state);
+    let publish = |runner: &'static str| {
+        request(
+            reserved.clone(),
+            SOURCE15_CLEANUP_ROUTE,
+            Some(runner),
+            Body::from(serde_json::to_vec(&mutation).unwrap()),
+        )
     };
     let before = heads();
+    assert_eq!(control_route(&Method::POST, SOURCE15_CLEANUP_ROUTE), None);
+    let nested = format!("/control{SOURCE15_CLEANUP_ROUTE}");
+    for path in [SOURCE15_CLEANUP_ROUTE, nested.as_str()] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let denied = request(
+            public.clone(),
+            path,
+            Some("synthetic-A-runner"),
+            counted_body(polls.clone()),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(polls.load(Ordering::SeqCst), 0, "{path}");
+        if path == nested.as_str() {
+            let bytes = axum::body::to_bytes(denied.into_body(), 4096)
+                .await
+                .unwrap();
+            let refusal: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(refusal["error"]["code"], "unknown_control_route");
+            assert_eq!(refusal["error"]["phase"], "control_admission");
+        }
+    }
+    let polls = Arc::new(AtomicUsize::new(0));
     let denied = request(
-        app.clone(),
+        reserved.clone(),
         SOURCE15_CLEANUP_ROUTE,
-        Some("synthetic-A-runner"),
-        body(),
+        None,
+        counted_body(polls.clone()),
     )
     .await;
-    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
-    let polls = Arc::new(AtomicUsize::new(0));
-    let denied = request(app.clone(), &reserved, None, counted_body(polls.clone())).await;
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(polls.load(Ordering::SeqCst), 0);
-    let denied = request(app.clone(), &reserved, Some("synthetic-B-runner"), body()).await;
+    let denied = publish("synthetic-B-runner").await;
     assert_eq!(denied.status(), StatusCode::CONFLICT);
     assert_eq!(heads(), before);
 
-    let first = request(app.clone(), &reserved, Some("synthetic-A-runner"), body()).await;
-    let first = cleanup_receipt(first).await;
+    let first = cleanup_receipt(publish("synthetic-A-runner").await).await;
     assert!(first.disposition.is_none());
     assert_eq!(first.worker.cleanup_removed, Some(true));
     let published = heads();
-    let index = state
-        .tenants
-        .iter()
-        .position(|tenant| tenant.tenant_id == "A")
-        .unwrap();
-    for (i, (start, end)) in before.iter().zip(&published).enumerate() {
-        assert_eq!(*end, *start + i64::from(i == index));
-    }
-    let replay = request(app, &reserved, Some("synthetic-A-runner"), body()).await;
-    let replay = cleanup_receipt(replay).await;
+    assert_eq!(published[0].0, before[0].0 + 1);
+    assert_eq!(published[1], before[1]);
+    assert_eq!(first.receipt.operation_id, mutation.operation_id);
+    assert_eq!(first.receipt.audit_seq, published[0].0);
+    assert_eq!(first.receipt.audit_hash, published[0].1);
+    let replay = cleanup_receipt(publish("synthetic-A-runner").await).await;
     assert!(replay.disposition.is_none());
     assert_eq!(replay.receipt, first.receipt);
     assert_eq!(heads(), published);
