@@ -446,9 +446,23 @@ au superviseur. La fixture observe sa fermeture et le passage durable
 à Accepted malgré la perte des notifications. Le prévol exige
 l’acquittement SQLite du rollback avant de confirmer son résultat,
 et la trame privée refuse un champ imprévu dans la demande imbriquée.
-Reçu privé `293a9b55…b13cf`, archive `75a186e1…e4e4`. L’annulation
-avant transfert de la boucle HTTP exige un oracle distinct avec une
-époque conservée pendant le nettoyage.
+Reçu privé `293a9b55…b13cf`, archive `75a186e1…e4e4`.
+
+Le gel `30ee35f5` (arbre `ff02f374`) passe trois sélecteurs. Dans le
+cas d’annulation avant transfert de la boucle HTTP, une demande en
+file revient à son propriétaire interne alors qu’une époque d’usage
+est encore tenue. Le plan est calculé à partir de deux Store15 et
+d’un registre Auth5 réellement ouverts dans la fixture. Il conserve
+le manifeste exact et le registre Auth5, refuse une union mixte, un
+plan ou une génération divergente et survit à la fermeture du
+propriétaire. Reçu `2243875c…1896`, archive `c7a04b07…89ea`.
+
+Le composé `8cb5efb4` (arbre `b6d11d10`) passe quatre sélecteurs.
+Le superviseur prépare le plan sous la même époque que l’acceptation
+et la continuation relit le manifeste d’origine après la fermeture.
+Les oracles voisins vérifient la restitution de la même inscription
+en cas de refus certain et le rejeu en lecture seule. Reçu
+`3ae7b34c…8513`, archive `ad744b32…f70b`.
 
 Le canal CLI doit encore être branché au superviseur. Les chemins de
 publication du changement sur l’union de Stores et de reprise après
