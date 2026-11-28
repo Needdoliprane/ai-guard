@@ -118,6 +118,8 @@ Le port `59426fff` lit le préfixe frais avec un curseur dans le même snapshot 
 
 Les lecteurs Legacy et Fresh partagent le décodage du singleton sans partager leur politique de format. Legacy demande le format 1. Fresh demande le format 14 ou 15 choisi, le tenant et le namespace attendus. L’oracle de liaison passe sur `8fcd6444` (arbre `44107802`) avec `mysql-storage`. Il vérifie en mémoire les refus croisés, les diagnostics, le cas non lié Legacy et la tête complète. Les deux blobs sont identiques dans `a262ac0d`. La compilation inclut le curseur Fresh. La vérification de l’ancre et des projections d’un historique alimenté à l’ouverture du gateway reste à livrer et qualifier sur MySQL. [Oracles de format et de périmètre](https://github.com/Needdoliprane/ai-guard/actions/runs/46119667627)
 
+Le rejeu SQLite dérive les lignes Review dans le même format que l’écriture. La fixture accepte la ligne exacte, puis refuse une séquence d’événement différente, bien que la clé étrangère et le snapshot restent valides. Le test passe sur `8bb03d6e` (arbre `572d5e2b`), avec le blob exact `969be75e` porté dans `ee1d55b9`. Le rapprochement se fait dans SQLite en mémoire. MySQL garde à vérifier sa propre ancre et les incarnations dans le snapshot avant utilisation de cette projection. [Recette de projection Review](https://github.com/Needdoliprane/ai-guard/actions/runs/46122921955)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
