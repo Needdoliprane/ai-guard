@@ -68,6 +68,8 @@ Le Writer StopsOnly conserve le premier corps terminal dans le journal local. Le
 
 Le contrôle de la réponse Core passe sur `ddf8bff6` (arbre `15005bed`). Il compare le corps retenu, l’identité de l’opération, la révision, le Worker projeté et la séquence d’audit par rapport au parent exact. Le test de rétention est rejoué sur le même binaire. Les deux fichiers sont identiques dans `8b4f6d4c`. La réponse référence l’événement d’audit. La preuve indépendante de cet événement et de l’allocation, l’envoi et l’acquittement local restent à vérifier. [Reçu terminal exact](https://github.com/Needdoliprane/ai-guard/actions/runs/46100445123)
 
+L’acquittement local passe sur `1b749958` (arbre `c4ccd40e`). Sous la même lease StopsOnly, le Writer valide le reçu contre le corps retenu et inscrit atomiquement l’ACK et la projection Worker. Après réouverture et sous une nouvelle lease, il retrouve cet ACK depuis le STOP d’origine et la tête ancêtre vérifiée. Les deux sélecteurs exacts passent sur le même binaire Linux à 8 Mio. Les cinq postimages correspondent aux donneurs dans `b774f509`. Le gel Linux diffère sur un seul réexport G04 sans rapport avec le test. L’ACK Core de la fixture est synthétique. L’envoi authentifié, la vérification indépendante de l’allocation et l’acceptation Full3 gardent leurs propres recettes. [Acquittement et relecture à froid](https://github.com/Needdoliprane/ai-guard/actions/runs/46102083983)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
