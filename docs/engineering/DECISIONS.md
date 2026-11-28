@@ -1935,6 +1935,32 @@ drain logiciel existe. Le port privé authentifié, la fermeture exclusive
 et la migration 15→16 restent à intégrer et à qualifier.
 [Raccord Source16](G11_SOURCE17_KUBERNETES_PROPOSAL.md#fermeture-du-propriétaire-sqlite-avant-source16)
 
+## 28 novembre 2026 — G11, plafonds E2 des Stores Source16
+
+Le mainteneur délègue le choix de la source des plafonds E2.
+La configuration privée du tenant fixe explicitement
+`max_open_flows` et `max_retained_flows` pour son Store SQLite.
+Ce choix permet d’adapter la capacité au tenant. Le gateway
+conserve les bornes du contrat, de 1 à 4 096 flux ouverts et des
+flux ouverts à 100 000 flux conservés. La migration exige le
+couple complet pour chaque Store de l’union. Auth5 garde son
+traitement distinct.
+
+Le contrôle résout les valeurs depuis les fichiers privés
+retenus et les lie à la génération et à l’empreinte versionnée
+du plan. Le CLI transmet l’empreinte attendue. Le superviseur,
+le writer et la confirmation à la réouverture utilisent les
+valeurs du plan accepté. Une configuration qui change ou un
+couple absent empêche d’engager la transition.
+
+L’ouverture des installations Store14 et Store15 existantes
+conserve son contrat lorsque la configuration omet ces champs.
+Le registre garde lisibles les demandes historiques et leur
+empreinte initiale. Une acceptation antérieure à la liaison
+des plafonds reste consultable et exige une nouvelle demande
+liée avant toute migration.
+[Plan de migration](G11_SOURCE17_KUBERNETES_PROPOSAL.md#fermeture-du-propriétaire-sqlite-avant-source16)
+
 ## 28 novembre 2026 — Source15, résultat de nettoyage attribué
 
 **Décision adoptée par le mainteneur.** La reprise d’un nettoyage worker
