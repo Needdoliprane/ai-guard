@@ -102,6 +102,8 @@ enum BrokerCommand {
     RecoveryStatusV2(OperationArgs),
     /// Compare a durable relay assignment to confirmed STOP history only.
     RecoveryRelayStatus(OperationArgs),
+    /// Read journal evidence for START recovery. The native START outcome remains unknown.
+    RecoveryStartStatus(OperationArgs),
     /// Discover accepted job UUIDs from confirmed journal metadata, even in STOP-only mode.
     /// No runtime probe or recovery action is performed.
     /// Cold discovery requires a broker explicitly started with serve --recovery-only.
@@ -528,6 +530,15 @@ pub async fn execute(args: BrokerArgs) -> Result<()> {
             )
             .await
         }
+        BrokerCommand::RecoveryStartStatus(args) => {
+            send(
+                args.connection,
+                BrokerCommandV1::RecoveryStartStatus {
+                    operation_id: args.operation_id,
+                },
+            )
+            .await
+        }
         BrokerCommand::RecoveryInventory {
             connection,
             after,
@@ -711,7 +722,13 @@ mod tests {
 
     #[test]
     fn broker_recovery_status_versions_are_selected_explicitly() {
-        for (name, extended) in [("recovery-status", false), ("recovery-status-v2", true)] {
+        let operation_id = "11111111-1111-4111-8111-111111111111";
+        for name in [
+            "recovery-status",
+            "recovery-status-v2",
+            "recovery-relay-status",
+            "recovery-start-status",
+        ] {
             let parsed = TestCli::try_parse_from([
                 "broker",
                 name,
@@ -722,32 +739,18 @@ mod tests {
                 "--token-file",
                 "/private/token",
                 "--operation-id",
-                "11111111-1111-4111-8111-111111111111",
+                operation_id,
             ])
             .unwrap();
-            match parsed.args.command {
-                BrokerCommand::RecoveryStatus(_) => assert!(!extended),
-                BrokerCommand::RecoveryStatusV2(_) => assert!(extended),
+            let args = match (name, parsed.args.command) {
+                ("recovery-status", BrokerCommand::RecoveryStatus(args))
+                | ("recovery-status-v2", BrokerCommand::RecoveryStatusV2(args))
+                | ("recovery-relay-status", BrokerCommand::RecoveryRelayStatus(args))
+                | ("recovery-start-status", BrokerCommand::RecoveryStartStatus(args)) => args,
                 _ => panic!("explicit recovery diagnostic selected another command"),
-            }
+            };
+            assert_eq!(args.operation_id.to_string(), operation_id);
         }
-        let parsed = TestCli::try_parse_from([
-            "broker",
-            "recovery-relay-status",
-            "--root",
-            "/private/fixture",
-            "--profile",
-            "fixture",
-            "--token-file",
-            "/private/token",
-            "--operation-id",
-            "11111111-1111-4111-8111-111111111111",
-        ])
-        .unwrap();
-        assert!(matches!(
-            parsed.args.command,
-            BrokerCommand::RecoveryRelayStatus(_)
-        ));
     }
 
     #[test]

@@ -1190,7 +1190,7 @@ pub(crate) async fn running_seed_for_cold_terminal_test() -> RunningColdRecovery
 async fn full3_worker_claim_and_stop_survive_journal_reopen() {
     use crate::broker::{
         journal::canonical, retirement::RetirementDigestV1,
-        retirement_checkpoint::Full3RegistrationBindingV1,
+        retirement_checkpoint::Full3RegistrationBindingV1, writer::ProfileWriterCapabilities,
     };
 
     let driver = tokio::runtime::Handle::current();
@@ -1410,6 +1410,39 @@ async fn full3_worker_claim_and_stop_survive_journal_reopen() {
         } else {
             assert!(matches!(evidence, Err(JournalError::Interrupted)));
         }
+        let capabilities = ProfileWriterCapabilities::from_recovery_report(
+            &report,
+            true,
+            4,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(capabilities.is_stop_only());
+        let stops = capabilities.stops();
+        let expected_start = (
+            original_binding.arm_id(),
+            Uuid::parse_str(&claim.operation_id).unwrap(),
+            stop.command_id(),
+            before.state,
+        );
+        let read = || {
+            let mut retained = driver
+                .block_on(stops.recovery_status(operation))
+                .unwrap()
+                .expect("the STOP actor retains the operation");
+            assert_eq!(retained.head(), &head);
+            assert_eq!(
+                retained.full3_start_reconciliation_for_test(None).unwrap(),
+                Some(expected_start),
+            );
+            retained
+        };
+        drop(read());
+        // Only the second in-memory snapshot receives the divergent binding.
+        assert!(matches!(
+            read().full3_start_reconciliation_for_test(Some(wrong_binding)),
+            Err(JournalError::Conflict)
+        ));
         assert!(base.store.worker_usage().unwrap().is_empty());
         let current = base.store.worker(&before.worker_id).unwrap().unwrap();
         assert!(canonical(&current).unwrap() == canonical(&before).unwrap());

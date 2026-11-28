@@ -429,6 +429,24 @@ Avec un journal STOP retenu, lire l’assignation conservée du relais pour le j
 
 L’état `confirmed_retained_assignment` fournit l’identifiant de l’Arm worker d’origine, la révision source et son empreinte confirmée dans le journal du job. La lecture décrit les métadonnées durables. Consulter le motif indiqué si l’état est `unknown` ou si le broker demande une réconciliation.
 
+Pour le START d’origine d’un worker dans un journal STOP retenu, lire les
+faits confirmés de l’opération.
+
+```sh
+"$AIGUARD_BIN" broker recovery-start-status --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION"
+```
+
+`proof.state: confirmed_journal` identifie l’Arm Worker, le claim exact
+acquitté avant STOP et la commande STOP. La réponse précise l’état
+`start_issued` ou `running` et le quota retenu à la tête indiquée.
+`proof.state: unknown` laisse ces faits non confirmés. Le résultat natif
+du START reste `unknown`. La commande consulte le journal en lecture
+seule et ne donne aucun droit de reprise ni de libération du quota.
+
+Si le lecteur STOP du journal n’est pas retenu, la commande renvoie
+`needs_reconciliation`. En mode récupération seule, `recovery-status`
+peut ouvrir le journal existant avant la lecture des faits du START.
+
 Pour une réconciliation explicite du même job accepté, quand contrôle et runtime requis sont disponibles :
 
 ```sh

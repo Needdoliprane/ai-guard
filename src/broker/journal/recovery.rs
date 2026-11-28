@@ -101,12 +101,27 @@ pub(in crate::broker) struct Full3WorkerTerminalEvidenceV1 {
     worker: WorkerV1,
 }
 
+/// Facts at a confirmed V5 head. The native START outcome is still unknown.
+pub(in crate::broker) struct Full3StartReconciliationV1 {
+    pub arm_id: Uuid,
+    pub claim_operation_id: Uuid,
+    pub stop_command_id: Uuid,
+    pub worker_state: Full3StartWorkerStateV1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::broker) enum Full3StartWorkerStateV1 {
+    StartIssued,
+    Running,
+}
+
 struct RecoveredFull3WorkerClaim {
     directory: Directory,
     target: RecoveredStopV1,
     binding: Full3RegistrationBindingV1,
     stop: LocalCommandReceiptV1,
-    running_worker: Option<WorkerV1>,
+    worker: WorkerV1,
+    reconciliation_state: Option<Full3StartWorkerStateV1>,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     claim: ArmedStartClaimV1,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -386,6 +401,82 @@ impl StopJobSnapshotV1 {
     }
     pub(crate) fn revalidate(&self) -> JournalResult<()> {
         self.reader.check_shared()
+    }
+
+    pub(in crate::broker) fn full3_start_reconciliation(
+        &self,
+    ) -> JournalResult<Option<Full3StartReconciliationV1>> {
+        self.revalidate()?;
+        if self.incomplete {
+            return Ok(None);
+        }
+        let mut workers = self
+            .stops()
+            .iter()
+            .filter(|target| matches!(&target.arm().subject, ArmSubjectV1::Worker));
+        let Some(worker) = workers.next() else {
+            return Ok(None);
+        };
+        if workers.next().is_some() {
+            return Err(JournalError::Conflict);
+        }
+        let (Some(command), Some(binding), None) = (
+            worker.cancel_after_arm(),
+            worker.full3_registration_binding(),
+            worker.retirement(),
+        ) else {
+            return Ok(None);
+        };
+        let recovered = self.reader.read_full3_worker_claim_before_stop(
+            self.operation_id,
+            &self.head,
+            command,
+            binding,
+        )?;
+        self.revalidate()?;
+        let Some(worker_state) = recovered.reconciliation_state else {
+            return Ok(None);
+        };
+        let claim_operation_id = recovered
+            .worker
+            .attempt
+            .start_operation_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or(JournalError::Corrupt)?;
+        Ok(Some(Full3StartReconciliationV1 {
+            arm_id: recovered.binding.arm_id(),
+            claim_operation_id,
+            stop_command_id: recovered.stop.command_id(),
+            worker_state,
+        }))
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn full3_start_reconciliation_for_test(
+        &mut self,
+        replace_binding: Option<Full3RegistrationBindingV1>,
+    ) -> JournalResult<Option<(Uuid, Uuid, Uuid, WorkerStateV1)>> {
+        if let Some(binding) = replace_binding {
+            let worker = self
+                .stops
+                .iter_mut()
+                .find(|target| matches!(&target.arm().subject, ArmSubjectV1::Worker))
+                .ok_or(JournalError::Interrupted)?;
+            worker.full3_binding = Some(binding);
+        }
+        Ok(self.full3_start_reconciliation()?.map(|facts| {
+            let state = match facts.worker_state {
+                Full3StartWorkerStateV1::StartIssued => WorkerStateV1::StartIssued,
+                Full3StartWorkerStateV1::Running => WorkerStateV1::Running,
+            };
+            (
+                facts.arm_id,
+                facts.claim_operation_id,
+                facts.stop_command_id,
+                state,
+            )
+        }))
     }
 }
 
@@ -1593,6 +1684,9 @@ impl StopRecoveryReportV1 {
             stop_command,
             expected_binding,
         )?;
+        if recovered.worker.state != WorkerStateV1::Running {
+            return Err(JournalError::Interrupted);
+        }
         let evidence = Full3WorkerTerminalEvidenceV1 {
             report: Arc::clone(self),
             operation,
@@ -1601,7 +1695,7 @@ impl StopRecoveryReportV1 {
             target: recovered.target,
             binding: recovered.binding,
             stop: recovered.stop,
-            worker: recovered.running_worker.ok_or(JournalError::Interrupted)?,
+            worker: recovered.worker,
         };
         evidence.revalidate()?;
         Ok(evidence)
@@ -1688,7 +1782,26 @@ impl StopRecoveryReportV1 {
         {
             return Err(JournalError::Conflict);
         }
-        let (Some(job), None, false) = self.reader.read_job(
+        let recovered = self.reader.read_full3_worker_claim_before_stop(
+            operation,
+            head,
+            stop_command,
+            expected_binding,
+        )?;
+        self.revalidate_full3_observation_lease()?;
+        Ok(recovered)
+    }
+}
+
+impl StopRecoveryReaderV1 {
+    fn read_full3_worker_claim_before_stop(
+        &self,
+        operation: Uuid,
+        head: &RevisionRefV1,
+        stop_command: Uuid,
+        expected_binding: &Full3RegistrationBindingV1,
+    ) -> JournalResult<RecoveredFull3WorkerClaim> {
+        let (Some(job), None, false) = self.read_job(
             operation,
             &mut Usage::default(),
             &mut RecoveryBlobBytes::default(),
@@ -1715,7 +1828,7 @@ impl StopRecoveryReportV1 {
             || target.owned().handle.operation_id() != operation
             || target.owned().handle.id() != target.arm().inspection.container_id
             || binding.arm_id().to_string() != target.arm().operation_id
-            || binding.ledger().installation_id() != &scope.installation_id()
+            || binding.ledger().installation_id() != &self.scope.installation_id()
             || canonical(binding)? != canonical(expected_binding)?
         {
             return Err(JournalError::Conflict);
@@ -1764,15 +1877,26 @@ impl StopRecoveryReportV1 {
             .ok_or(JournalError::Corrupt)?;
         let initial = prefix.first().ok_or(JournalError::Corrupt)?;
         let before_stop = prefix.last().ok_or(JournalError::Corrupt)?;
-        let directory = fscheck(
-            self.reader
-                .jobs
-                .persistent_child(&operation.to_string(), false),
-        )?
-        .ok_or(JournalError::Interrupted)?;
+        let directory = fscheck(self.jobs.persistent_child(&operation.to_string(), false))?
+            .ok_or(JournalError::Interrupted)?;
+        let pointer = self
+            .read_file(&directory, "current.json", SMALL)?
+            .ok_or(JournalError::Interrupted)?;
+        let expected = Current {
+            version: 1,
+            operation_id: operation,
+            intent_hash: metadata
+                .intent
+                .intent_hash()
+                .map_err(|_| JournalError::Corrupt)?,
+            head: head.clone(),
+        };
+        if canonical(&expected)? != pointer.bytes() {
+            return Err(JournalError::Conflict);
+        }
         let mut verifier = confirmed::ChainVerifierV1::new_with_launch_profile(
-            self.scope(),
-            &self.reader.control,
+            &self.scope,
+            &self.control,
             &metadata.intent,
             &metadata.binding,
             initial,
@@ -1781,7 +1905,6 @@ impl StopRecoveryReportV1 {
         for reference in prefix {
             let revision = reference.revision();
             let file = self
-                .reader
                 .read_file(&directory, &revision_name(revision), CHECKPOINT)?
                 .ok_or(JournalError::Interrupted)?;
             verifier.push(revision, file.bytes())?;
@@ -1813,54 +1936,57 @@ impl StopRecoveryReportV1 {
             return Err(JournalError::Conflict);
         }
         let current = metadata.checkpoint.runner().broker_context();
-        let running_worker = match before.worker {
-            Some(worker) if worker.state == WorkerStateV1::Running => {
-                let observation = worker
-                    .last_observation
-                    .as_ref()
-                    .filter(|observation| {
-                        observation.status == RuntimeStatusV1::Running
-                            && observation.running == Some(true)
-                    })
-                    .ok_or(JournalError::Conflict)?;
-                let started_at = worker
-                    .observed_started_at
-                    .as_deref()
-                    .and_then(|start| chrono::DateTime::parse_from_rfc3339(start).ok())
-                    .filter(|time| time.timestamp() > 0)
-                    .ok_or(JournalError::Conflict)?;
-                let observed_start = observation
-                    .started_at
-                    .as_deref()
-                    .and_then(|start| chrono::DateTime::parse_from_rfc3339(start).ok());
-                if before.tenant_id != Some(scope.tenant_id())
-                    || current.tenant_id != before.tenant_id
-                    || current.binding != before.binding
-                    || canonical(&before.owned)? != canonical(&Some(target.owned()))?
-                    || canonical(&current.owned)? != canonical(&before.owned)?
-                    || !worker.quota_held
-                    || worker.allocation_inconsistent
-                    || worker.admission_operation_id != operation.to_string()
-                    || worker.worker_id != target.arm().worker_id
-                    || worker.attempt.attempt_id != target.arm().attempt_id
-                    || worker.attempt.created_inspection.as_ref() != Some(&target.arm().inspection)
-                    || worker.attempt != response.worker.attempt
-                    || worker.attempt.start_operation_id.as_deref()
-                        != Some(request.operation_id.as_str())
-                    || worker.attempt.start_emitter_id.as_deref()
-                        != Some(request.emitter_id.as_str())
-                    || worker.revision <= response.worker.revision
-                    || observed_start != Some(started_at)
-                    || canonical(&current.worker)? != canonical(&Some(worker))?
-                {
-                    return Err(JournalError::Conflict);
-                }
-                Some(worker.clone())
+        let worker = before.worker.ok_or(JournalError::Interrupted)?;
+        if before.tenant_id != Some(self.scope.tenant_id())
+            || current.tenant_id != before.tenant_id
+            || current.binding != before.binding
+            || canonical(&before.owned)? != canonical(&Some(target.owned()))?
+            || canonical(&current.owned)? != canonical(&before.owned)?
+            || !worker.quota_held
+            || worker.allocation_inconsistent
+            || worker.admission_operation_id != operation.to_string()
+            || worker.worker_id != target.arm().worker_id
+            || worker.attempt.attempt_id != target.arm().attempt_id
+            || worker.attempt.created_inspection.as_ref() != Some(&target.arm().inspection)
+            || worker.attempt != response.worker.attempt
+            || worker.attempt.start_operation_id.as_deref() != Some(request.operation_id.as_str())
+            || worker.attempt.start_emitter_id.as_deref() != Some(request.emitter_id.as_str())
+            || canonical(&current.worker)? != canonical(&Some(worker))?
+        {
+            return Err(JournalError::Conflict);
+        }
+        if worker.state == WorkerStateV1::Running {
+            let observation = worker
+                .last_observation
+                .as_ref()
+                .filter(|observation| {
+                    observation.status == RuntimeStatusV1::Running
+                        && observation.running == Some(true)
+                })
+                .ok_or(JournalError::Conflict)?;
+            let started_at = worker
+                .observed_started_at
+                .as_deref()
+                .and_then(|start| chrono::DateTime::parse_from_rfc3339(start).ok())
+                .filter(|time| time.timestamp() > 0)
+                .ok_or(JournalError::Conflict)?;
+            let observed_start = observation
+                .started_at
+                .as_deref()
+                .and_then(|start| chrono::DateTime::parse_from_rfc3339(start).ok());
+            if worker.revision <= response.worker.revision || observed_start != Some(started_at) {
+                return Err(JournalError::Conflict);
             }
-            _ => None,
-        };
+        }
+        let reconciliation_state = confirmed_full3_start_worker_state(
+            prior_operations,
+            operations,
+            worker,
+            response.receipt.audit_seq,
+        )?;
+        fscheck(pointer.persistent_revalidate())?;
         fscheck(directory.revalidate())?;
-        self.revalidate_full3_observation_lease()?;
+        let worker = worker.clone();
         let binding = binding.clone();
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         let (claim, claim_receipt) = (request.clone(), response.receipt.clone());
@@ -1875,14 +2001,62 @@ impl StopRecoveryReportV1 {
             target,
             binding,
             stop,
-            running_worker,
+            worker,
+            reconciliation_state,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             claim,
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             claim_receipt,
         })
     }
+}
 
+// A runner checkpoint can cite a past acknowledged Worker revision. Reporting
+// a held quota at the snapshot head also requires its latest Worker change.
+fn confirmed_full3_start_worker_state(
+    before: &[SupervisionOperationV1],
+    current: &[SupervisionOperationV1],
+    worker: &WorkerV1,
+    claim_audit_seq: i64,
+) -> JournalResult<Option<Full3StartWorkerStateV1>> {
+    fn latest_worker_change(entries: &[SupervisionOperationV1]) -> Option<&SupervisionOperationV1> {
+        entries.iter().rfind(|entry| {
+            matches!(
+                entry,
+                SupervisionOperationV1::WorkerClaim { .. }
+                    | SupervisionOperationV1::WorkerMutation { .. }
+            )
+        })
+    }
+    let previous = latest_worker_change(before).ok_or(JournalError::Corrupt)?;
+    let latest = latest_worker_change(current).ok_or(JournalError::Corrupt)?;
+    if canonical(previous)? != canonical(latest)? {
+        return Ok(None);
+    }
+    Ok(match latest {
+        SupervisionOperationV1::WorkerClaim {
+            response: Some(claimed),
+            ..
+        } if worker.state == WorkerStateV1::StartIssued
+            && canonical(&claimed.worker)? == canonical(worker)? =>
+        {
+            Some(Full3StartWorkerStateV1::StartIssued)
+        }
+        SupervisionOperationV1::WorkerMutation {
+            request,
+            response: Some(observed),
+        } if worker.state == WorkerStateV1::Running
+            && matches!(&request.transition, WorkerTransitionV1::Observe { .. })
+            && observed.receipt.audit_seq > claim_audit_seq
+            && canonical(&observed.worker)? == canonical(worker)? =>
+        {
+            Some(Full3StartWorkerStateV1::Running)
+        }
+        _ => None,
+    })
+}
+
+impl StopRecoveryReportV1 {
     pub fn issues(&self) -> &[StopRecoveryIssueV1] {
         &self.issues
     }

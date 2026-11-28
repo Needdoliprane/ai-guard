@@ -1,5 +1,22 @@
 # Stratégie de qualification
 
+## Prévol des tests utilisant un socket Unix
+
+Pour les tests de récupération qui utilisent `recovery_role_fixture`, séparer
+le répertoire temporaire d’exécution du dossier des reçus. Sur macOS, créer
+un dossier privé court et vérifier le chemin canonique avant de compiler.
+
+```sh
+fixture_tmp=$(mktemp -d /private/tmp/ag.XXXXXX)
+fixture_tmp=$(cd "$fixture_tmp" && pwd -P)
+test "$(printf '%s' "$fixture_tmp/srf-XXXXXX/endpoints/i-0000000000000000/s" | wc -c)" -le 103
+```
+
+Passer ensuite `TMPDIR="$fixture_tmp"` au test. Un échec de ce prévol relève
+du harnais. Après correction du chemin, relancer seulement les sélecteurs
+touchés depuis le libtest dont l’empreinte a été vérifiée.
+[Borne de la fixture](../../src/broker/service/cancel_retry_tests.rs).
+
 ## 17 novembre — sélection D7 et portée des sources
 
 Le [relevé D7 EN/FR](evidence/2026-11-17/d7-native-stop-owners/README.fr.md) et son JSON donnent 16 FQN lib réellement réussis sur le gel `6c5554cd…` / commit `6a32771`, après reproduction du défaut de révision vide sur R4. Les 15 cas alors non exécutés ont été lancés sur R5 avec le cas corrigé ; les quatre PASS R4, dont l’ancien V1 explicitement invoqué, restent attachés à R4. Check toutes cibles, build libtest et Clippy toutes cibles RC0 non strict vérifiés ; 561 émissions d’avertissement, gate stricte ouverte. Les listes contiennent 1 772 tests **dont** 24 ignorés ; ces 24 ne s’ajoutent pas au total et aucun n’est compté PASS par défaut.

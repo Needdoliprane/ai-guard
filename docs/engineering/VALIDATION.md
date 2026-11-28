@@ -135,6 +135,30 @@ Reçu privé `629d1cb050e440a4f78b30fc6730497c49f69bd1e659dd8b68cb74acbee370df`.
 La preuve se limite au transport synthétique. Le résultat natif du
 START après crash reste inconnu. Docker et Podman restent à qualifier.
 
+### Diagnostic du START sur journal STOP retenu
+
+Sur `c322af3f` (arbre `5b4f27ac`), l’oracle Full3 passe avec un vrai
+journal et un moteur synthétique. Il rapproche le même Arm, l’acquittement
+du claim antérieur au STOP et la tête du journal après réouverture. Le
+quota reste retenu pour les deux états durables `StartIssued` et
+`Running`. Une liaison divergente est refusée. Les deux tests serveur
+passent sur le même libtest `782a66ee…84c1` avec un chemin temporaire
+compatible avec la limite du socket Unix. Ils confirment le refus
+d’authentification, l’absence de création de journal et la réponse
+`unknown` pour un historique qui ne prouve pas le START Full3.
+
+Le premier passage comptait deux succès et deux échecs de préparation
+dus à la longueur de `TMPDIR`. Les deux seuls cas serveur ont été
+rejoués depuis le même binaire. Les reçus privés sont `af02d3e4…6aa5`
+et `f344f349…affe`. Le contrôle `cargo check --tests` passe avec
+`mysql-storage`, y compris le CLI et `d7_legacy_cli_control`
+(reçu `cc81b395…2f3a`). Les sources Rust, les tests et Cargo sont
+identiques dans `5608a8f8`. Le test de parsing CLI passe 1/1 sur
+`ab3a8001` (arbre `d43ae1fe`), reçu
+`72f16e6b787ad032b8070c883f395ccc72f49dce046764f724abb0bfd9849d01`.
+Les essais de reprise sur Docker et Podman restent à exécuter.
+Le diagnostic indique toujours un résultat START natif inconnu.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
@@ -178,6 +202,16 @@ identiques dans `f514ae85`. Le test vérifie les valeurs en mémoire.
 Le verrou, la lecture de la projection sur MySQL, la vérification de
 son snapshot et des incarnations restent à qualifier.
 [Recette logicielle de l’ancre Review](https://github.com/Needdoliprane/ai-guard/actions/runs/46128807286)
+
+Le test ciblé de `c322af3f` (arbre `5b4f27ac`) passe pour les formats
+14 et 15. Dans History, `incarnation_seq` peut rester nulle. Une
+référence renseignée doit désigner une séquence de la chaîne contiguë
+déjà vérifiée dans le même instantané. L’oracle en mémoire accepte la
+séquence de tête et refuse zéro et la première séquence hors chaîne.
+Le blob `33eb6e70` est identique dans `e42ded51`. Reçu privé
+`af02d3e4f570124a3aaff9337cc1b56a3ba693dbd9c85f414a05d32f20106aa5`.
+La signification de l’événement, le snapshot Review, son empreinte et
+la recette sur MySQL restent ouverts.
 
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
