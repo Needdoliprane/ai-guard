@@ -197,7 +197,7 @@ Retirer le lien ou fermer l'éditeur qui tient le verrou, réduire l'entrée, ou
 
 ## Créer la configuration de la pile
 
-L'[exemple local](../../../.env.exemple.local) règle l'interpolation Compose. Créer une **nouvelle** copie privée ; le sous-shell ci-dessous refuse d'écraser un fichier existant.
+Le CLI utilise le répertoire de configuration passé à `init` et les options de `up`. L’exemple ci-dessous fournit des valeurs d’interpolation pour les commandes Compose directes de diagnostic. Au besoin, en créer une nouvelle copie privée. [Exemple local](../../../.env.exemple.local)
 
 ```sh
 (
@@ -207,7 +207,7 @@ L'[exemple local](../../../.env.exemple.local) règle l'interpolation Compose. C
 )
 ```
 
-Ouvrir ce nouveau fichier dans un éditeur. Garder `AGENTSANDBOX_CONFIG_DIR` identique au répertoire passé à `init`. `COMPOSE_PROJECT_NAME` identifie la pile et son volume d'audit nommé. `AI_GUARD_CONTROL_IMAGE` choisit l'image de contrôle ; la construction précédente crée `agentsandbox-control:local`. Un autre nom exige une image construite ou acquise par votre propre distribution de confiance.
+Ouvrir ce nouveau fichier dans un éditeur. Garder `AGENTSANDBOX_CONFIG_DIR` identique au répertoire passé à `init`. Donner à `COMPOSE_PROJECT_NAME` la valeur passée à `--stack-name`, ou `agentsandbox` si le CLI a gardé sa valeur par défaut. Utiliser le même nom de projet pour retrouver son volume d’audit. La construction précédente crée `agentsandbox-control:local`. Indiquer dans `AI_GUARD_CONTROL_IMAGE` l’image utilisée par cette installation.
 
 `AI_GUARD_GATEWAY_PORT` et `AI_GUARD_DASHBOARD_PORT` modifient les ports hôte, toujours liés à `127.0.0.1`. Les ports conteneur publiés restent `8787` et `4000` ; le port de contrôle `8788` reste interne comme décrit ci-dessous. Après un changement, adapter aussi `AIGUARD_GATEWAY` et `AIGUARD_DASHBOARD` dans le shell. Le CLI Rust ne lit pas ce fichier dotenv. Ne jamais le charger par `source` ; le passer explicitement à Compose. Les variables du shell peuvent prendre priorité sur l'interpolation Compose : chercher une valeur héritée lorsqu'un réglage paraît incorrect.
 
@@ -268,7 +268,7 @@ Examiner les journaux avant tout partage pour en exclure les secrets.
 
 Choisir un nom de pile libre, un répertoire de configuration privé distinct hors de la source et du projet importé, et deux ports libres et distincts sur `127.0.0.1`. Les valeurs par défaut sont `agentsandbox`, `8787` pour le gateway et `4000` pour le dashboard. Le nom comporte 1 à 63 caractères ASCII parmi les minuscules, les chiffres, les tirets et les underscores, avec une lettre ou un chiffre en premier. Les ports sont compris entre 1 et 65535. Le CLI refuse les ports invalides ou identiques avant d’initialiser la configuration. Réutiliser un nom avec `up` recrée les services de ce projet.
 
-Construire d’abord le CLI et l’image de contrôle. Depuis la racine de la distribution source, exécuter l’exemple sur un moteur Docker rootless. Pour un moteur non rootless, passer `--allow-rootful-runtime` à `up`. Définir `AIGUARD_QA_CONFIG` avec le chemin de la configuration distincte choisie. `up` y initialise la configuration si elle est absente.
+Construire d’abord le CLI et l’image de contrôle. Depuis la racine de la distribution source, exécuter l’exemple sur un moteur Docker rootless. Pour un moteur non rootless, passer `--allow-rootful-runtime` à `up`. Définir `AIGUARD_QA_CONFIG` avec le chemin de la configuration distincte choisie. Le premier appel autorise sa création avec `--initialize-new`. Les appels suivants ouvrent l’installation existante.
 
 ```sh
 AIGUARD_BIN="$PWD/target/release/agentsandbox"

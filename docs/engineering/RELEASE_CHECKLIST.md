@@ -21,7 +21,7 @@ Le [programme V1](V1_DELIVERY.md) regroupe les travaux, les matrices et les vér
 | G03 | Original inchangé, copie/export sûrs, destination neuve, concurrence et erreurs de filesystem. |
 | G04 | Identité authentifiée, rôles, quotas, approbation unique, refus et panne d'audit sans effet. |
 | G05 | Réseau et secrets réels, grants dirigés/révocables, refus inter-client et contournements. |
-| G06 | Audit/usage durables, idempotence/conflits, saturation, schéma/migrations, sauvegarde/restauration et rétention. Preuves applicatives sur les [trois profils SQL](TEST_STRATEGY.md#stockage-sql-configurable--à-qualifier). Allocation `billable=false` tant que la facturation n'est pas qualifiée. |
+| G06 | Audit et usage durables, idempotence, conflits, saturation, genèse native, refus d’un schéma incompatible avant mutation, sauvegarde et restauration du format V1, rétention. Allocation `billable=false` pendant la qualification. [Décision de stockage V1](DECISIONS.md#28-novembre-2026--initialisation-native-du-stockage-v1) · [Trois profils SQL](TEST_STRATEGY.md#stockage-sql-configurable--à-qualifier) |
 | G07 | Fournisseurs versionnés et sessions réelles, sous-agents réellement exposés, provenance et limites de médiation visibles. |
 | G08 | API et dashboard réels, permissions/clients, sécurité HTTP/SSE, export, états d'erreur et accessibilité. |
 | G09 | Pannes/reprises gateway, dashboard, broker et moteur ; réconciliation sans perte silencieuse ni suppression de preuves. |

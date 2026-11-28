@@ -194,7 +194,7 @@ Remove the link or close the editor that holds the lock, reduce the input, or wa
 
 ## Create the stack configuration
 
-The [local example](../../../.env.exemple.local) controls Compose interpolation. Create a **new** private copy; the subshell below refuses to overwrite an existing file.
+The CLI uses the configuration directory from `init` and the arguments to `up`. The example below is optional and supplies interpolation values for direct Compose diagnostics. Create a new private copy if you need it. [Local example](../../../.env.exemple.local)
 
 ```sh
 (
@@ -204,7 +204,7 @@ The [local example](../../../.env.exemple.local) controls Compose interpolation.
 )
 ```
 
-Open that new file in your editor. Keep `AGENTSANDBOX_CONFIG_DIR` identical to the directory passed to `init`. `COMPOSE_PROJECT_NAME` identifies this stack and its named audit volume. `AI_GUARD_CONTROL_IMAGE` selects the control image; the build above creates `agentsandbox-control:local`. A different image name requires an image you have built or obtained through your own trusted distribution.
+Open that new file in your editor. Keep `AGENTSANDBOX_CONFIG_DIR` identical to the directory passed to `init`. Set `COMPOSE_PROJECT_NAME` to the value used for `--stack-name`, or `agentsandbox` if you kept the CLI default. Use the same project name to find its named audit volume. The build above creates `agentsandbox-control:local`. Set `AI_GUARD_CONTROL_IMAGE` to the image used by this installation.
 
 `AI_GUARD_GATEWAY_PORT` and `AI_GUARD_DASHBOARD_PORT` change the host ports, still bound to `127.0.0.1`. Published container ports remain `8787` and `4000`; control port `8788` stays internal as described below. If you change host ports, update `AIGUARD_GATEWAY` and `AIGUARD_DASHBOARD` in your shell too. The Rust CLI does not read this dotenv file. Never `source` it; pass it explicitly to Compose. Shell environment values can override Compose interpolation, so check for an inherited setting when a value appears wrong.
 
@@ -265,7 +265,7 @@ Review the logs for secrets before sharing them.
 
 Choose an unused stack name, a separate private configuration directory outside the source and imported project, and two distinct free ports on `127.0.0.1`. The defaults are `agentsandbox`, gateway port `8787`, and dashboard port `4000`. Stack names have 1 to 63 characters drawn from lowercase ASCII letters, digits, dashes and underscores, with a letter or digit first. Ports range from 1 to 65535. The CLI refuses invalid or equal port values before initializing the configuration. Reusing a name with `up` recreates the services in that project.
 
-Build the CLI and control image first. From the source distribution's root, run the example on a rootless Docker engine. For a non-rootless engine, pass `--allow-rootful-runtime` to `up`. Set `AIGUARD_QA_CONFIG` to the separate configuration path you chose. `up` initializes the configuration there if it is missing.
+Build the CLI and control image first. From the source distribution's root, run the example on a rootless Docker engine. For a non-rootless engine, pass `--allow-rootful-runtime` to `up`. Set `AIGUARD_QA_CONFIG` to the separate configuration path you chose. The first invocation uses `--initialize-new` to authorize creation there. Later invocations open the existing installation.
 
 ```sh
 AIGUARD_BIN="$PWD/target/release/agentsandbox"
