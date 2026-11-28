@@ -403,10 +403,36 @@ d’authentification opaque sur `a9ae5bb4` pour empêcher la recomposition
 de sa provenance. La revue l’accepte et ce composé antérieur ne porte
 pas son exécution.
 
-La recette de reprise après crash, la publication de la migration
-et le raccord du canal privé du CLI restent à intégrer et qualifier
-sur la branche de composition. Le candidat produit conserve son
-état de qualification.
+### Installation transactionnelle, phase durable et trames privées
+
+`87a1e6d7` (arbre `1f08da52`) compile et passe six sélecteurs sur
+dix. Trois oracles du règlement ancien rencontrent le même écart.
+Le rejeu compare le type du signal d’Arm général avec le type de son
+observation. Le quatrième oracle ajoute un objet temporaire qui est
+refusé par la vérification SQLite avant la mutation attendue. Reçu
+privé `e9543fc1…fba3`, archive `0ec01415…3a37`.
+
+`bb48fcac` (arbre `f4e3fa12`) passe dix sélecteurs sur macOS ARM64
+avec `mysql-storage`. Le writer reconnaît les vrais Arm de fixture et
+distingue leur règlement du parent et du relais. L’oracle de migration
+arrête le writer après l’append et le DDL et vérifie dans la même
+transaction le retour exact au format 15 avant une nouvelle tentative.
+Le writer refuse aussi l’append d’une source dont la réserve explicite
+d’identité ne laisse plus de marge de contrôle. La sortie du callback
+annule l’essai, avec le format et la tête 15 relus après fermeture.
+
+Les oracles du registre couvrent la promotion durable à Accepted,
+la consultation seule à la réouverture, la récupération de la détention
+après refus certain avant publication et le signalement d’un état
+intermédiaire à réconcilier. Sur une paire Unix, les trames bornées
+gardent le bearer de fixture dans la requête et corrèlent la réponse par
+UUID. La réponse décrit l’admission. Reçu privé `069d2eae…f768`,
+archive `dafcd3b8…b26a`.
+
+Le canal CLI doit encore être branché au superviseur. La publication
+du changement sur l’union de Stores et sa reprise après crash exigent
+toujours leur propre implémentation et recette. Le candidat produit
+conserve son état de qualification.
 
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
