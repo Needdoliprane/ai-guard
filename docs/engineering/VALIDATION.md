@@ -332,6 +332,23 @@ la première remise au créateur. L’oracle séquentiel ne tranche pas
 cette concurrence. L’ouverture sous la garde cible16, l’arbitrage
 du superviseur et la migration réelle restent à qualifier.
 
+Le correctif `be3c378a` conserve le même descripteur verrouillé du
+dossier de préparation jusqu’au dossier publié. Le composé
+`6bee0007` (arbre `afedffb2`) passe quatre sélecteurs sur macOS ARM64.
+Le nouvel oracle intercale un rejeu indépendant juste après le
+renommage et avant le réancrage. Ce rejeu reçoit Busy. Après la
+libération du verrou, il consulte la même inscription. Le canari
+confirme les barrières de réouverture des anciennes opérations
+privées. Revue corrective favorable sur cette course. Libtest
+`b4a0fb69…c0a0`, reçu
+`355d8fabcd349cf583dae16c93aa5c2cfd4f54c9dee309a470574fb6adc655d3`
+et archive `e6307c45…db5a`.
+
+Le registre et la primitive de garde restent sur leur branche de
+développement. Le superviseur doit encore ordonner l’inscription
+durable avec le retrait des admissions, et exposer l’issue sous
+un droit de consultation distinct après le drainage.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
