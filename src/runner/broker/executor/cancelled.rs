@@ -156,6 +156,12 @@ impl Execution<'_> {
                     runtime.binding() == binding && interruption.matches_target(binding, owned),
                     "joined transport differs from the retained worker"
                 );
+                if self.executor.enforcer.full3().is_some() {
+                    ensure!(
+                        interruption.matches_worker_claim(claim, self.generation),
+                        "joined transport differs from the confirmed worker start claim"
+                    );
+                }
                 runtime
             }
         };

@@ -1,6 +1,7 @@
 use crate::{
     broker::enforcer::{CancelGeneration, EnforcerError, EnforcerStageFailure},
     egress::{bootstrap_release::HELD_CHALLENGE_ENV, ids::IdV1},
+    runner::broker::ConsumedStartClaim,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -91,8 +92,13 @@ pub struct PrearmedStartControl {
     #[cfg(unix)]
     native_release: Option<Box<dyn bootstrap_stdin::NativeBootstrapRelease>>,
 }
-type OwnedSpawnCheck =
-    Box<dyn FnOnce(&RuntimeAuthority, &OwnedContainerSnapshot) -> Result<()> + Send>;
+type OwnedSpawnCheck = Box<
+    dyn FnOnce(
+            &RuntimeAuthority,
+            &OwnedContainerSnapshot,
+        ) -> Result<Option<Box<ConsumedStartClaim>>>
+        + Send,
+>;
 pub(crate) type PrearmedGenerationDiagnosis =
     Box<dyn FnOnce(EnforcerError) -> Option<EnforcerStageFailure> + Send>;
 
@@ -128,6 +134,25 @@ impl PrearmedStartControl {
     }
     pub(crate) fn with_owned_spawn_check(
         guard: impl FnOnce(&RuntimeAuthority, &OwnedContainerSnapshot) -> Result<()> + Send + 'static,
+        stop: tokio::sync::watch::Receiver<bool>,
+        launch_profile: Option<launch_profile::DockerLaunchProfileBindingV1>,
+        #[cfg(unix)] native_release: Option<Box<dyn bootstrap_stdin::NativeBootstrapRelease>>,
+    ) -> Self {
+        Self::with_claim_spawn_check(
+            move |authority, created| guard(authority, created).map(|()| None),
+            stop,
+            launch_profile,
+            #[cfg(unix)]
+            native_release,
+        )
+    }
+    pub(crate) fn with_claim_spawn_check(
+        guard: impl FnOnce(
+            &RuntimeAuthority,
+            &OwnedContainerSnapshot,
+        ) -> Result<Option<Box<ConsumedStartClaim>>>
+        + Send
+        + 'static,
         stop: tokio::sync::watch::Receiver<bool>,
         launch_profile: Option<launch_profile::DockerLaunchProfileBindingV1>,
         #[cfg(unix)] native_release: Option<Box<dyn bootstrap_stdin::NativeBootstrapRelease>>,
@@ -174,11 +199,11 @@ impl PrearmedStartControl {
         self
     }
 }
-fn check_profile_before_spawn(
+fn check_profile_before_spawn<T>(
     expected: Option<&launch_profile::DockerLaunchProfileBindingV1>,
     prepared: Option<&launch_profile::DockerLaunchProfileBindingV1>,
-    guard: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+    guard: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     ensure!(
         expected == prepared,
         "prepared Docker start profile differs from the armed control"
@@ -1091,7 +1116,10 @@ fn spawn_prearmed_cli<'execution, 'target>(
     authority: &'target RuntimeAuthority,
     created: &'target OwnedContainerSnapshot,
     input: OwnedStartInput<'execution>,
-    guard: impl FnOnce(&RuntimeAuthority, &OwnedContainerSnapshot) -> Result<()>,
+    guard: impl FnOnce(
+        &RuntimeAuthority,
+        &OwnedContainerSnapshot,
+    ) -> Result<Option<Box<ConsumedStartClaim>>>,
     stop: &tokio::sync::watch::Receiver<bool>,
     spawn_generation: Option<PrearmedGenerationFence>,
 ) -> Result<(PrearmedAttach<'target>, SpawnedPrearmedInput<'execution>)> {
@@ -1113,15 +1141,15 @@ fn spawn_prearmed_cli<'execution, 'target>(
     let guard_failure =
         || RuntimePrestartStageFailure::new(RuntimePrestartStage::GuardBeforeSpawn, target);
     let spawn_failure = || RuntimePrestartStageFailure::new(RuntimePrestartStage::Spawn, target);
-    let spawn = || {
+    let spawn = || -> Result<_> {
         ensure_prearmed_live(stop).with_context(stop_failure)?;
-        guard(authority, created).with_context(guard_failure)?;
+        let claim = guard(authority, created).with_context(guard_failure)?;
         // The independent guardian may publish STOP while the final check
         // runs. Keep its latest notification adjacent to process creation.
         ensure_prearmed_live(stop).with_context(stop_failure)?;
-        command.spawn().with_context(spawn_failure)
+        Ok((command.spawn().with_context(spawn_failure)?, claim))
     };
-    let mut child = match spawn_generation {
+    let (mut child, claim) = match spawn_generation {
         Some(fence) => match fence
             .generation
             .with_current_generation(fence.expected, spawn)
@@ -1154,6 +1182,7 @@ fn spawn_prearmed_cli<'execution, 'target>(
         child,
         authority,
         created,
+        claim,
     };
     Ok((attach, input))
 }
@@ -1187,6 +1216,7 @@ struct PrearmedAttach<'target> {
     child: tokio::process::Child,
     authority: &'target RuntimeAuthority,
     created: &'target OwnedContainerSnapshot,
+    claim: Option<Box<ConsumedStartClaim>>,
 }
 
 impl<'target> PrearmedAttach<'target> {
@@ -1196,6 +1226,7 @@ impl<'target> PrearmedAttach<'target> {
             status,
             authority: self.authority,
             created: self.created,
+            claim: self.claim.take(),
         })
     }
 
@@ -1217,15 +1248,17 @@ struct JoinedPrearmedAttach<'target> {
     status: std::process::ExitStatus,
     authority: &'target RuntimeAuthority,
     created: &'target OwnedContainerSnapshot,
+    claim: Option<Box<ConsumedStartClaim>>,
 }
 impl JoinedPrearmedAttach<'_> {
-    fn stopped(&self, started_acknowledged: bool, message: &'static str) -> anyhow::Error {
+    fn stopped(self, started_acknowledged: bool, message: &'static str) -> anyhow::Error {
         if !started_acknowledged {
             return anyhow::Error::msg(message);
         }
         anyhow::Error::new(JoinedPrearmedStop {
             authority: self.authority.clone(),
             created: self.created.clone(),
+            claim: self.claim,
         })
         .context(message)
     }
@@ -1236,8 +1269,17 @@ impl JoinedPrearmedAttach<'_> {
 pub(crate) struct JoinedPrearmedStop {
     authority: RuntimeAuthority,
     created: OwnedContainerSnapshot,
+    claim: Option<Box<ConsumedStartClaim>>,
 }
 impl JoinedPrearmedStop {
+    pub(crate) fn matches_worker_claim(
+        &self,
+        claim: &crate::control::ArmedStartClaimV1,
+        generation: u64,
+    ) -> bool {
+        ConsumedStartClaim::matches_worker(self.claim.as_deref(), claim, generation)
+    }
+
     pub(crate) fn matches_target(
         &self,
         authority: &RuntimeAuthority,
@@ -2625,11 +2667,13 @@ impl Runtime {
             }
             (joined, state)
         };
+        let transport_succeeded = joined.status.success();
+        let transport_exit_code = joined.status.code();
         let finish = async {
             if let Some(writer) = writer {
                 match timeout(Duration::from_secs(5), writer).await {
                     Ok(Ok(Ok(_))) => {}
-                    other if joined.status.success() => {
+                    other if transport_succeeded => {
                         bail!("workspace archive transfer failed: {other:?}")
                     }
                     _ => {}
@@ -2645,7 +2689,7 @@ impl Runtime {
                 stdout,
                 stderr,
                 state,
-                exit_code: joined.status.code(),
+                exit_code: transport_exit_code,
                 // Internal compatibility value only. The public prearmed result
                 // discards this field; only the enforcer records deadline facts.
                 timed_out: false,
@@ -3435,7 +3479,7 @@ mod capture_error_tests {
                             .matches_spawn_target(authority, created),
                         "Prepare target diverged"
                     );
-                    Ok(())
+                    Ok(None)
                 },
                 &stop,
                 None,
@@ -3472,7 +3516,7 @@ mod capture_error_tests {
                 OwnedStartInput::Historical(None),
                 |_, _| {
                     guard();
-                    Ok(())
+                    Ok(None)
                 },
                 &stop,
                 Some(PrearmedGenerationFence {

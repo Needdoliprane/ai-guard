@@ -12,7 +12,9 @@ use crate::{
         intent::ExecutionIntentV1,
         journal::{AcceptedJobV1, BindingInputs, BindingKindV1, JournalError, JournalResult},
     },
-    control::{EgressLaunchV1, WorkerV1, session_control::LegacyConfirmedLaunchSpecV1},
+    control::{
+        ArmedStartClaimV1, EgressLaunchV1, WorkerV1, session_control::LegacyConfirmedLaunchSpecV1,
+    },
     control_fs::{Directory, PrivateFile},
     model::DecisionRequest,
     runtime::ManagedRuntime,
@@ -112,6 +114,101 @@ impl FreshStartPermission {
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
+    pub(crate) fn into_consumed_claim(self) -> ConsumedStartClaim {
+        ConsumedStartClaim {
+            arm_id: self.arm_id,
+            claim_operation_id: self.claim_operation_id,
+            emitter_id: self.emitter_id,
+            generation: self.generation,
+        }
+    }
+}
+
+/// Process-local identity retained after the worker spawn guard consumes its permit.
+pub(crate) struct ConsumedStartClaim {
+    arm_id: String,
+    claim_operation_id: String,
+    emitter_id: String,
+    generation: u64,
+}
+
+impl ConsumedStartClaim {
+    pub(crate) fn matches_worker(
+        origin: Option<&Self>,
+        claim: &ArmedStartClaimV1,
+        generation: u64,
+    ) -> bool {
+        origin.is_some_and(|origin| {
+            origin.arm_id == claim.arm_receipt.arm_id
+                && origin.claim_operation_id == claim.operation_id
+                && origin.emitter_id == claim.emitter_id
+                && origin.generation == generation
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn joined_worker_claim_requires_the_exact_consumed_origin() -> Result<()> {
+    use crate::control::{ArmReceiptV1, HostClockMethodV1, HostClockSampleV1};
+
+    let id = |value| Uuid::from_u128(value).to_string();
+    let claim = ArmedStartClaimV1 {
+        version: 1,
+        operation_id: id(1),
+        worker_id: id(2),
+        attempt_id: id(3),
+        expected_revision: 1,
+        emitter_id: id(4),
+        arm_receipt: ArmReceiptV1 {
+            version: 1,
+            arm_id: id(5),
+            worker_id: id(2),
+            attempt_id: id(3),
+            input_hash: "a".repeat(64),
+            control_namespace_uuid: id(6),
+            audit_seq: 1,
+            audit_hash: "b".repeat(64),
+        },
+        clock_check: HostClockSampleV1 {
+            version: 1,
+            method: HostClockMethodV1::LinuxBoottimeV1,
+            boot_id: id(7),
+            continuous_ns_decimal: "1".into(),
+            observed_utc: None,
+        },
+    };
+    claim.validate()?;
+    let generation = 8;
+    let permission = FreshStartPermission {
+        arm_id: claim.arm_receipt.arm_id.clone(),
+        worker_id: claim.worker_id.clone(),
+        attempt_id: claim.attempt_id.clone(),
+        control_namespace: claim.arm_receipt.control_namespace_uuid.clone(),
+        subject_key: format!("worker:{}", claim.attempt_id),
+        emitter_id: claim.emitter_id.clone(),
+        claim_operation_id: claim.operation_id.clone(),
+        generation,
+    };
+    let consumed = permission.into_consumed_claim();
+    let matches = |claim: &ArmedStartClaimV1, generation| {
+        ConsumedStartClaim::matches_worker(Some(&consumed), claim, generation)
+    };
+    assert!(matches(&claim, generation));
+    assert!(!ConsumedStartClaim::matches_worker(
+        None, &claim, generation
+    ));
+    assert!(!matches(&claim, generation + 1));
+    let mut other = claim.clone();
+    other.operation_id = id(9);
+    assert!(!matches(&other, generation));
+    let mut other = claim.clone();
+    other.emitter_id = id(10);
+    assert!(!matches(&other, generation));
+    let mut other = claim;
+    other.arm_receipt.arm_id = id(11);
+    assert!(!matches(&other, generation));
+    Ok(())
 }
 
 enum PreparedBinding {

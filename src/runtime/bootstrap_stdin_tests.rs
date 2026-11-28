@@ -127,7 +127,7 @@ fn bootstrap_child() -> (Child, PrearmedBootstrapStdin) {
                     .registration
                     .matches_spawn_target(authority, created)
             );
-            Ok(())
+            Ok(None)
         },
         &stop,
         None,
@@ -253,7 +253,7 @@ async fn prearmed_spawn_preserves_historical_stdin_and_rejects_wrong_engine_flag
                         .registration
                         .matches_spawn_target(authority, created)
                 );
-                Ok(())
+                Ok(None)
             },
             &stop,
             None,

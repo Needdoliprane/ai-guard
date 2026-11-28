@@ -13,7 +13,7 @@ use crate::{
     },
     control_fs::Directory,
     egress::ids::IdV1,
-    runner::broker::FreshStartPermission,
+    runner::broker::{ConsumedStartClaim, FreshStartPermission},
     runtime::{
         PrearmedStartControl,
         bootstrap_stdin::{
@@ -2849,7 +2849,7 @@ impl EnforcedSlot {
             clock,
         };
         let local = Arc::clone(&self.local);
-        Ok(PrearmedStartControl::with_owned_spawn_check(
+        Ok(PrearmedStartControl::with_claim_spawn_check(
             move |authority, created| guard.check_before_spawn(authority, created),
             self.local.stop.subscribe(),
             registration.authority.docker_launch_profile.clone(),
@@ -3097,7 +3097,7 @@ impl SpawnGuard {
         self,
         authority: &RuntimeAuthority,
         created: &OwnedContainerSnapshot,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<Box<ConsumedStartClaim>>> {
         let arm = &self.local.registration.arm;
         let failure = |reason, sample: Option<&HostClockSampleV1>| {
             EnforcerStageFailure::from_arm(arm, EnforcerStage::BeforeSpawn, reason, sample)
@@ -3170,7 +3170,9 @@ impl SpawnGuard {
                 Some(&current),
             )
         })?;
-        Ok(())
+        let full3_worker = matches!(&self.client.0.authority, SlotAuthorityV1::Full3(_))
+            && matches!(&arm.subject, crate::control::ArmSubjectV1::Worker);
+        Ok(full3_worker.then(|| Box::new(self.permission.into_consumed_claim())))
     }
 }
 
