@@ -227,6 +227,31 @@ Cette preuve porte sur le propriétaire de préparation et la reprise
 14→15. La fermeture physique des Stores servis et la remise de la
 migration 15→16 au superviseur restent à vérifier.
 
+### Fermeture physique des Stores en mémoire du superviseur
+
+Le composé de recette `47bb8310` (arbre `6b002412`) passe six
+sélecteurs sur macOS ARM64 avec `mysql-storage`. Le Store de format 15
+rend la même connexion après `SQLITE_BUSY`, puis la ferme après
+libération de la requête SQLite. Le writer de maintenance accepte
+son reçu pour la même source et génération, et le refuse pour un
+autre Store ou manifeste. Le Store Legacy ne produit aucun reçu.
+
+L’Auth4 refuse de produire une preuve Auth5, avec le même diagnostic
+en reprise. L’oracle Auth5 couvre la fermeture nominale. Le scénario
+gateway utilise deux Stores de format 14 et Auth5. Après le refus
+d’une portée et d’une incarnation divergentes, il obtient les
+fermetures en libérant successivement les alias du gateway, d’un
+Store et de l’autorité. L’autre scénario conserve l’erreur de
+démarrage lorsqu’une demande attend avant le bind.
+
+Le libtest `7043356f…4ec1` passe les six cas en 16,41 s. Reçu privé
+`a0ab41587be4f0285b825fac51c5248790d715cce1e356fa3b416c9273e6d8e7`,
+archive `1d25bc50…0219`. La revue bloque l’intégration de ce
+composé. Un échec du drain après acquittement peut faire disparaître
+l’issue de la demande. L’attente effective du drain mérite un oracle
+synchronisé distinct. Le CLI privé et la transition SQLite 15→16 ne
+sont pas exercés.
+
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
 Les quatre tests de `d625d86e` (arbre `2a96d7c4`) passent dans un même libtest Linux avec `mysql-storage`. Ils vérifient la tête des deux formats, le hash des octets de genèse tels qu’ils sont conservés, et le refus d’un autre format, d’une autre installation ou d’un lien divergent. Le blob `87de87e5` est exact dans le port `bc5a59d5`. Les tests manipulent les lignes et le codec en mémoire. La publication fraîche exige toujours deux événements, la même tête, des projections vides et le verrou de la cible. L’ouverture du gateway sur un historique déjà alimenté et la restauration sur une instance MySQL gardent leurs propres recettes. [Oracles du préfixe](https://github.com/Needdoliprane/ai-guard/actions/runs/46112065388)
