@@ -153,9 +153,11 @@ rejoués depuis le même binaire. Les reçus privés sont `af02d3e4…6aa5`
 et `f344f349…affe`. Le contrôle `cargo check --tests` passe avec
 `mysql-storage`, y compris le CLI et `d7_legacy_cli_control`
 (reçu `cc81b395…2f3a`). Les sources Rust, les tests et Cargo sont
-identiques dans `5608a8f8`. Le test de parsing CLI et les essais sur
-Docker et Podman restent à exécuter. Le diagnostic indique toujours
-un résultat START natif inconnu.
+identiques dans `5608a8f8`. Le test de parsing CLI passe 1/1 sur
+`ab3a8001` (arbre `d43ae1fe`), reçu
+`72f16e6b787ad032b8070c883f395ccc72f49dce046764f724abb0bfd9849d01`.
+Les essais de reprise sur Docker et Podman restent à exécuter.
+Le diagnostic indique toujours un résultat START natif inconnu.
 
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
