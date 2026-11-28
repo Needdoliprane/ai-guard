@@ -135,6 +135,37 @@ Reçu privé `629d1cb050e440a4f78b30fc6730497c49f69bd1e659dd8b68cb74acbee370df`.
 La preuve se limite au transport synthétique. Le résultat natif du
 START après crash reste inconnu. Docker et Podman restent à qualifier.
 
+Sur `660da49b` (arbre `6a660d9e`), le transport joint Full3 conserve
+l’Arm, le claim, l’émetteur et la génération issus du permis consommé.
+Il est transféré après le vrai retour du processus et l’acquittement
+de Started. Le test compare chacun des quatre champs. Quatre cas
+voisins vérifient la priorité de STOP, stdin et les paramètres de
+lancement, l’attachement à la cible d’origine et le journal Full3
+après réouverture. Les cinq sélecteurs G09 et les deux G06 passent sur
+le même libtest `442a634e…ab4a`, en 85,77 s, sur macOS ARM64.
+Reçu `b72392f58da6b4ddba337d9936f18a3acc80e0549e77d993e3c74210882f9bd0`.
+La preuve porte sur le transport vivant testé avec une fixture. Le
+rail bootstrap, le cycle moteur réel et la reprise native restent à
+qualifier.
+
+#### Éléments disponibles pour la reprise sur moteur
+
+Docker distingue le succès d’une commande START et le cas où le
+conteneur est déjà démarré. Son flux d’événements de commande
+ne restitue que les 256 dernières entrées. La fenêtre ne constitue
+donc pas une preuve d’absence d’effet et les événements ne lient pas
+à eux seuls un résultat au claim du broker.
+[API Engine](https://docs.docker.com/reference/api/engine/version/v1.53/)
+· [Historique des événements Docker](https://docs.docker.com/reference/cli/docker/system/events/).
+
+Podman documente l’attachement possible à un conteneur déjà en
+cours d’exécution et les événements `start` identifiés par conteneur.
+La rétention dépend du backend d’événements. Cette documentation établit les faits de conteneur. Retrouver le
+résultat exact d’un claim exige une corrélation supplémentaire. Le résultat reste inconnu
+après crash tant que la corrélation native n’est pas démontrée.
+[Commande start](https://docs.podman.io/en/v6.1.3/markdown/podman-start.1.html)
+· [Événements Podman](https://docs.podman.io/en/stable/markdown/podman-events.1.html).
+
 ### Diagnostic du START sur journal STOP retenu
 
 Sur `c322af3f` (arbre `5b4f27ac`), l’oracle Full3 passe avec un vrai
@@ -363,6 +394,26 @@ volume et fichiers temporaires de cette recette ont été retirés.
 Le CLI n’a pas été relancé sur cet arbre. Le snapshot Review complet
 sous autorité active, l’admission à l’écriture du gateway et la
 validation sous administration concurrente restent ouverts.
+
+### Rejeu des bindings Review dans l’instantané MySQL
+
+Sur le candidat exact `660da49b` (arbre `6a660d9e`), les deux
+oracles du reducer et de la projection SQLite passent. Le scénario
+physique unique réussit en 1,00 s sous MySQL 8.4.13 ARM64. Il utilise
+deux schémas vierges avec 14/TLS et 15/mTLS. Le lecteur History
+rejoint le marqueur d’audit à l’ancre, rejoue le binding et compare
+les neuf colonnes dans le même instantané. Il refuse que la
+projection pointe vers un autre événement existant, malgré une
+clé étrangère valide. L’état durable reste intact et une autre
+connexion reprend le verrou.
+
+Reçu physique `a92d122def07f9139af2b8bb91e2d7dde2dbff0b5f2d96c85c5cc09604b94d48`,
+archive vérifiée par `7dea254c…5f1f`. Le conteneur, le réseau, le
+volume et les fichiers de cette recette sont retirés. Ce scénario
+physique utilise une provision et une ligne par format. La
+révocation, les projections à plusieurs lignes et le volume ont
+leurs propres critères de validation. L’autorité active, les
+credentials et l’admission d’écriture restent à qualifier.
 
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 

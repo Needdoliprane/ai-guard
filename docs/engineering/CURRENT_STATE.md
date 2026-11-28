@@ -1,12 +1,17 @@
 # Synthèse courante — 28 novembre 2026
 
-Le candidat local `5a813e62` contient le rapprochement entre
-l’empreinte d’incarnation Review et le même événement dans
-l’historique MySQL. Le binôme de profils 14/TLS et 15/mTLS passe
-sur MySQL 8.4.13, y compris le refus d’une empreinte différente et
-la reprise du verrou depuis une connexion indépendante. L’admission
-MySQL en écriture par le gateway reste ouverte.
-[Validation MySQL](VALIDATION.md#liaison-de-lempreinte-dincarnation-review-à-lhistorique-mysql).
+Le candidat local `660da49b` vérifie l’empreinte d’incarnation
+Review et rejoue les neuf colonnes des bindings dans l’instantané
+MySQL. Les profils 14/TLS et 15/mTLS passent sur MySQL 8.4.13,
+y compris les refus de divergences et la reprise du verrou depuis
+une connexion indépendante. L’admission MySQL en écriture par le
+gateway reste ouverte.
+[Validation MySQL](VALIDATION.md#rejeu-des-bindings-review-dans-linstantané-mysql).
+
+G09 relie le transport Full3 vivant à son claim START exact. Les
+cinq oracles G09 passent avec une fixture. Le succès natif de START
+reste inconnu après crash, avec STOP maintenu et quota retenu.
+[Validation du transport](VALIDATION.md#liaison-du-transport-start-attaché).
 
 Le candidat contient le drainage du gateway et la fermeture exclusive
 de l’autorité utilisée par Store15. Le mainteneur a retenu la remise
