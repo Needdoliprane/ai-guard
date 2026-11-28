@@ -31,6 +31,14 @@ vérifier la fermeture exclusive et à raccorder le port privé au
 propriétaire. Avant sauvegarde et changement de schéma, il doit relire
 les règlements Kubernetes V2 dans l’audit et leurs projections.
 
+Le routeur HTTP de contrôle est également monté sur le listener public.
+Le raccord de maintenance réutilise les primitives Unix privées et les
+trames bornées du broker. Le contrôle du pair local s’ajoute à une
+autorisation opérateur explicite sur toute l’installation servie. Le
+superviseur retient la demande authentifiée et son identité stable après
+acceptation. Le canal de réponse reste disponible pendant le drain et
+ne conserve pas de référence aux Stores.
+
 La recette doit retenir successivement un usage admis, un alias de Store
 ou d’autorité, une génération divergente et un règlement Kubernetes
 inachevé. Après résolution des obligations, la même demande doit pouvoir
