@@ -421,6 +421,20 @@ With a retained STOP-only journal, read the job’s retained relay assignment us
 
 A `confirmed_retained_assignment` result supplies the original worker Arm ID and the source revision and hash confirmed in the job’s journal. This read describes durable metadata. Consult the returned reason when the state is `unknown` or the broker requires reconciliation.
 
+For a worker’s original START in a retained STOP-only journal, read the
+operation’s confirmed recovery facts.
+
+```sh
+"$AIGUARD_BIN" broker recovery-start-status --root "$AIGUARD_BROKER_ROOT" --profile "$AIGUARD_BROKER_PROFILE" --token-file "$AIGUARD_RUNNER_FILE" --operation-id "$AIGUARD_OPERATION"
+```
+
+`proof.state: confirmed_journal` identifies the Worker Arm, the exact
+claim acknowledged before STOP and the STOP command. It reports
+`start_issued` or `running` and quota retained at the returned journal
+head. `proof.state: unknown` leaves those facts unconfirmed. The native
+START result remains `unknown`. The read queries the journal only and
+grants no permission to resume or release quota.
+
 For explicit reconciliation of the same accepted job, once the required control and runtime are available:
 
 ```sh

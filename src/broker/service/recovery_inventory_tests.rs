@@ -223,7 +223,26 @@ async fn recovery_only_missing_journal_requires_reconciliation_without_initializ
         },
     )
     .await;
+    let operation = Uuid::new_v4();
+    let unauthorized_start_read = dispatch(
+        &service,
+        &gateway,
+        "unknown-valid-shape-inventory-token",
+        BrokerCommandV1::RecoveryStartStatus {
+            operation_id: operation,
+        },
+    )
+    .await;
     let unauthorized_inventory = namespace_inventory(&root);
+    let absent_start_history = dispatch(
+        &service,
+        &gateway,
+        A_RUNNER,
+        BrokerCommandV1::RecoveryStartStatus {
+            operation_id: operation,
+        },
+    )
+    .await;
     let absent_journals = dispatch(
         &service,
         &gateway,
@@ -271,6 +290,14 @@ async fn recovery_only_missing_journal_requires_reconciliation_without_initializ
     drop(child);
 
     assert!(matches!(unauthorized, Err(BrokerErrorCodeV1::Unauthorized)));
+    assert!(matches!(
+        unauthorized_start_read,
+        Err(BrokerErrorCodeV1::Unauthorized)
+    ));
+    assert!(matches!(
+        absent_start_history,
+        Err(BrokerErrorCodeV1::NeedsReconciliation)
+    ));
     assert!(
         unauthorized_inventory.is_empty(),
         "authentication refusal must precede filesystem effects"
