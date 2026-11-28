@@ -875,7 +875,7 @@ impl Source16EgressLimitsV1 {
 }
 
 impl<'de> Deserialize<'de> for Source16EgressLimitsV1 {
-    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
