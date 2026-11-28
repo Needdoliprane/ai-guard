@@ -455,6 +455,14 @@ fn rederive(
     conflict(expected == request.request_sha256)
 }
 
+fn validate_projected_position(
+    state: &KubernetesSessionEffectStateV2,
+    last_step: i64,
+    settled: i64,
+) -> anyhow::Result<()> {
+    conflict(i64::from(state.last_step) == last_step && i64::from(state.settled) == settled)
+}
+
 fn load_state(
     db: &Connection,
     reservation_id: &str,
@@ -470,11 +478,8 @@ fn load_state(
         let value =
             crate::control::kubernetes_session::validation::unique(json.as_bytes(), 16 * 1024)?;
         let state: KubernetesSessionEffectStateV2 = serde_json::from_value(value)?;
-        conflict(
-            state.reservation_id == reservation_id
-                && i64::from(state.last_step) == last_step
-                && i64::from(state.settled) == settled,
-        )?;
+        conflict(state.reservation_id == reservation_id)?;
+        validate_projected_position(&state, last_step, settled)?;
         Ok((state, seq))
     })
     .transpose()
@@ -1174,30 +1179,23 @@ pub(crate) fn validate(db: &Connection) -> anyhow::Result<()> {
         );
     }
     let mut query = db.prepare(
-        "SELECT reservation_id,state_json,last_event_seq FROM kubernetes_session_effect_states ORDER BY reservation_id",
+        "SELECT reservation_id,state_json,last_event_seq,last_step,settled FROM kubernetes_session_effect_states ORDER BY reservation_id",
     )?;
-    let actual = query
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let expected = states
-        .iter()
-        .map(|(id, (state, seq))| {
-            Ok((
-                id.clone(),
-                String::from_utf8(crate::control::kubernetes_session::validation::canonical(
-                    state,
-                )?)?,
-                *seq,
-            ))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    conflict(actual == expected)
+    let mut rows = query.query([])?;
+    for (id, (state, seq)) in states {
+        let row = rows.next()?.ok_or(Failure::Conflict)?;
+        let stored_id: String = row.get(0)?;
+        let stored_json: String = row.get(1)?;
+        let stored_seq: i64 = row.get(2)?;
+        let expected_json = crate::control::kubernetes_session::validation::canonical(&state)?;
+        conflict(
+            stored_id == id
+                && stored_seq == seq
+                && stored_json.as_bytes() == expected_json.as_slice(),
+        )?;
+        validate_projected_position(&state, row.get(3)?, row.get(4)?)?;
+    }
+    conflict(rows.next()?.is_none())
 }
 
 #[cfg(test)]

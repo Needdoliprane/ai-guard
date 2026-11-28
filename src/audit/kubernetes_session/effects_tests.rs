@@ -599,11 +599,25 @@ fn a_reopened_store_revalidates_the_capability_family() {
     let mut chain = Chain::new(&f, reserve(&f, &QuotaPolicyV1::default()));
     chain.applied(chain.claim_request(), CLAIM_UID);
     let path = f._directory.path().join("tenant.sqlite");
-    let reopened = Store::open_existing_for_tenant(
-        &path,
-        "tenant-a",
-        crate::redaction::Redactor::new(vec![]),
-        10_000,
-    );
-    assert!(reopened.is_ok(), "{:?}", reopened.err());
+    let reopen_state = || {
+        Store::open_existing_for_tenant(
+            &path,
+            "tenant-a",
+            crate::redaction::Redactor::new(vec![]),
+            10_000,
+        )?
+        .kubernetes_session_effect_state(&f.identity, chain.intent.reservation_id())
+    };
+    let active = reopen_state().unwrap();
+    assert_eq!((active.last_step, active.settled), (1, false));
+    for (step, settled) in [(2, 0), (1, 1)] {
+        assert_eq!(
+            failure(validate_projected_position(&active, step, settled).unwrap_err()),
+            Failure::Conflict
+        );
+    }
+
+    let settled = chain.settle().unwrap();
+    assert!(settled.settled);
+    assert_eq!(reopen_state().unwrap(), settled);
 }
