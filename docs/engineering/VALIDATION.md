@@ -152,6 +152,17 @@ verrous sur MySQL, les projections alimentées, l’époque du propriétaire
 et l’admission gateway restent à qualifier.
 [Vérification logicielle de la chaîne et du CLI](https://github.com/Needdoliprane/ai-guard/actions/runs/46125821971)
 
+Sur `6ee38a8e` (arbre `fd590d32`), le sélecteur Review Linux passe
+pour les formats 14 et 15. Après une chaîne prolongée, la référence
+Review doit conserver l’UUID source canonique, la séquence 2 et le hash
+de l’ancre de création. L’oracle accepte une projection vide ou le
+singleton exact. Il refuse notamment une séquence modifiée seule, un
+UUID non canonique et plusieurs lignes. Les trois postimages sont
+identiques dans `f514ae85`. Le test vérifie les valeurs en mémoire.
+Le verrou, la lecture de la projection sur MySQL, la vérification de
+son snapshot et des incarnations restent à qualifier.
+[Recette logicielle de l’ancre Review](https://github.com/Needdoliprane/ai-guard/actions/runs/46128807286)
+
 ## 27 novembre 2026 — commande opérateur et prévol MySQL owned
 
 Le CLI `38b64857` publie puis rejoue le même reçu en format 14/TLS et
