@@ -8,6 +8,8 @@
 
 Les quatre oracles du spec de vérification passent sur `d1dd72e6` (arbre `e57733fe`). Ils couvrent la configuration exacte du helper, les arguments de montage en lecture seule pour Docker et Podman, le refus d’un montage writable ou supplémentaire et le refus des chemins génériques d’effet. Les inspections utilisent des faits synthétiques. Le code est intégré dans `6ed87084`. [Tests du spec runtime](https://github.com/Needdoliprane/ai-guard/actions/runs/46085290277)
 
+Trois tests passent sur `8e89f2da` (arbre `788b4002`). Une première demande générique `CreateIssued` est refusée pour un worker nominatif. La réserve d’audit de STOP et le rejeu exact après perte de réponse restent disponibles. Les deux postimages correspondent à `77584dc7`. Ce candidat passe le contrôle natif `cargo check --lib --tests --locked --offline` sous macOS ARM64. Reçu natif privé, SHA-256 `4aef9f7f6151e60aee022cc0a4f439cab44bfb40d42e509b036f33bae7e74cc7`. [Tests Linux de garde CreateIssued](https://github.com/Needdoliprane/ai-guard/actions/runs/46085875621)
+
 Le périmètre G04 couvre la révision du plan et l’autorisation privée dans le Store. La création gardée du second helper, son claim, STOP, l’observation du résultat et la validation du manifeste sur moteur restent à qualifier.
 
 ## 28 novembre 2026 — acquittement SessionStart dans l’image worker
