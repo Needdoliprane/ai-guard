@@ -490,10 +490,19 @@ binaire, après correction du nom du sélecteur. Reçus privés
 `bea193d2…022b` et `75c645d1…6c55`, archive `a6aafb76…dbfc`.
 Cette implémentation concerne les octets détenus par le cadrage.
 
-Le canal CLI doit encore être branché au superviseur. Les chemins de
-publication du changement sur l’union de Stores et de reprise après
-crash restent à intégrer et qualifier. Le candidat produit conserve son
-état de qualification.
+Sur `25b1757c` (arbre `54802333`), deux tests vérifient le plan et
+la garde. Avec deux Store15 réellement fermés, le superviseur
+refuse un reçu manquant avant création de la feuille privée, puis
+refuse le format cible divergent. Il acquiert la garde avec les
+reçus complets et le format cible 16. Le test séparé avec Auth5
+vérifie le plan de tout le périmètre. Reçu `14a1ef76…7542`,
+archive `81872f7a…7209`.
+
+Le chargeur du gateway doit encore remettre les vues résolues
+au superviseur et le CLI doit joindre son canal privé. Les chemins
+de publication du changement sur l’union de Stores et de reprise
+après crash restent à intégrer et qualifier. Le candidat produit
+conserve son état de qualification.
 
 ## 28 novembre 2026 — vérification du préfixe MySQL owned
 
