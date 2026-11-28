@@ -547,6 +547,13 @@ passe en 6,54 s. Les deux Stores SQLite réels de la fixture vérifient
 le refus sur les routes publiques et le rejeu du reçu sur le routeur
 privé. Reçu `7e99bc27…3bf3`, archive `141159d4…66f2`.
 
+Le candidat serveur Source15 `abfe7e09` (arbre `1434f23c`) passe
+`cargo check --locked --offline --tests --features mysql-storage`
+sur macOS ARM64 en 110,928 s. Le contrôle de types porte sur le
+port exact. Ses deux tests de publication et de transport restent
+`NOT_RUN` sur ce gel. Minimum 9 263 840 Kio. Reçu `0511f37d…26b6`,
+archive `73ecad12…f9f4`.
+
 La composition de développement `d7fd8927` (arbre `50f650c3`) passe
 `cargo check --locked --offline --tests --features mysql-storage`
 sur macOS ARM64 en 114,915 s. Elle compose le décodage privé des
