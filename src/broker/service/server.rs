@@ -1586,11 +1586,7 @@ impl Service {
             snapshot.revalidate().map_err(jobs::journal_error)?;
             match snapshot.full3_start_reconciliation() {
                 Ok(claim) => Ok(claim),
-                Err(
-                    JournalError::Interrupted
-                    | JournalError::UnsupportedVersion
-                    | JournalError::Conflict,
-                ) => Ok(None),
+                Err(JournalError::Interrupted | JournalError::UnsupportedVersion) => Ok(None),
                 Err(error) => Err(jobs::journal_error(error)),
             }
         })
