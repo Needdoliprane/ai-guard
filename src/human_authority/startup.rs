@@ -85,6 +85,20 @@ enum Opening {
 
 impl HumanOwnedStartupBundle {
     pub fn open(request: HumanOwnedStartupRequest) -> Result<Self> {
+        Self::open_with_store_origin(request, false)
+    }
+
+    /// Open an owned union whose tenant SQLite Stores were initialized natively.
+    /// All Store origins are checked under the Owner before opening any database
+    /// read-write. Existing authentication sources use their usual validation.
+    pub fn open_native_sqlite(request: HumanOwnedStartupRequest) -> Result<Self> {
+        Self::open_with_store_origin(request, true)
+    }
+
+    fn open_with_store_origin(
+        request: HumanOwnedStartupRequest,
+        require_native: bool,
+    ) -> Result<Self> {
         // Check exact source set and resolve all policy constraints before
         // SQLite. The owner retains manifest/configuration/physical locks.
         let expected: BTreeSet<_> = request
@@ -116,7 +130,7 @@ impl HumanOwnedStartupBundle {
             }
         }
         let owner = OwnedHumanSources::acquire(request.manifest, request.configuration)?;
-        let result = Self::open_owned(owner.clone(), request.sources);
+        let result = Self::open_owned(owner.clone(), request.sources, require_native);
         if result.is_err() {
             owner.begin_close();
         }
@@ -126,7 +140,16 @@ impl HumanOwnedStartupBundle {
     fn open_owned(
         owner: OwnedHumanSources,
         mut options: BTreeMap<Uuid, HumanOwnedSourceOptions>,
+        require_native: bool,
     ) -> Result<Self> {
+        if require_native {
+            for descriptor in &owner.closure().sources {
+                if descriptor.kind == HumanSourceKindV1::TenantStore {
+                    let source = owner.source_token(descriptor.source_id)?;
+                    Store::preflight_native_review_startup(&source)?;
+                }
+            }
+        }
         let mut opened = Vec::new();
         for descriptor in &owner.closure().sources {
             let source = owner.source_token(descriptor.source_id)?;
@@ -141,7 +164,7 @@ impl HumanOwnedStartupBundle {
                         ..
                     },
                     HumanSourceKindV1::TenantStore,
-                ) => Opening::Store(Store::open_review_startup_for_tenant(
+                ) => Opening::Store(Store::open_review_startup_with_origin(
                     &descriptor.storage_binding.path(),
                     descriptor
                         .tenant_id
@@ -150,6 +173,7 @@ impl HumanOwnedStartupBundle {
                     redactor.clone(),
                     *max_events,
                     &source,
+                    require_native,
                 )?),
                 (
                     HumanOwnedSourceOptions::AuthenticationLedger {

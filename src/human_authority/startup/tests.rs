@@ -1,5 +1,203 @@
 use super::*;
 use crate::human_authority::migration::tests::Fixture;
+use rusqlite::{Connection, OpenFlags};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+const MAX_EVENTS: u64 = 10_000;
+
+struct StartupTestUnion {
+    manifest: PrivateFile,
+    closure: HumanAuthorityClosureV1,
+    files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
+}
+
+impl StartupTestUnion {
+    fn new(directory: &Directory, mut sources: Vec<HumanSourceDescriptorV1>) -> Result<Self> {
+        sources.sort_by_key(|source| source.source_id);
+        let files = vec![
+            (
+                HumanConfigurationFileKindV1::ControlConfiguration,
+                directory.persistent_create("control.json", b"synthetic control")?,
+            ),
+            (
+                HumanConfigurationFileKindV1::TechnicalCredentials,
+                directory
+                    .persistent_create("technical.json", b"synthetic technical configuration")?,
+            ),
+        ];
+        let config_files = files
+            .iter()
+            .map(|(kind, file)| {
+                Ok(HumanConfigurationFileV1 {
+                    kind: *kind,
+                    storage_binding: observe_human_storage_binding(file.path())?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let mut closure = HumanAuthorityClosureV1 {
+            version: 1,
+            installation_id: sources[0].installation_id,
+            closure_id: Uuid::new_v4(),
+            closure_revision: 1,
+            closure_digest: String::new(),
+            sources,
+            configuration: HumanAuthorityConfigurationV1 {
+                control_config_revision: 1,
+                public_config_digest: "ab".repeat(32),
+                oidc: None,
+                files: config_files,
+            },
+            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+        };
+        closure.closure_digest = closure.compute_digest()?;
+        let manifest =
+            directory.persistent_create("manifest.json", &serde_json::to_vec(&closure)?)?;
+        Ok(Self {
+            manifest,
+            closure,
+            files,
+        })
+    }
+
+    fn request(&self) -> Result<HumanOwnedStartupRequest> {
+        let sources = self
+            .closure
+            .sources
+            .iter()
+            .map(|source| {
+                let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
+                (
+                    source.source_id,
+                    HumanOwnedSourceOptions::TenantStore {
+                        redactor: Redactor::new(vec![]),
+                        max_events: MAX_EVENTS,
+                        workload: WorkloadAuditPolicyV1::resolved(MAX_EVENTS, &capacity),
+                        capacity,
+                        retention: Default::default(),
+                    },
+                )
+            })
+            .collect();
+        Ok(HumanOwnedStartupRequest {
+            manifest: self.manifest.clone(),
+            configuration: HumanSourcesConfigurationV1::new(
+                self.closure.sources.clone(),
+                self.closure.configuration.clone(),
+                self.files.clone(),
+            )?,
+            sources,
+        })
+    }
+}
+
+fn private_directory() -> Result<(tempfile::TempDir, Directory)> {
+    let temporary = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(fs::canonicalize(std::env::temp_dir())?)?;
+    let directory = Directory::open_existing(temporary.path())?;
+    Ok((temporary, directory))
+}
+
+fn fresh_source(
+    directory: &Directory,
+    tenant: &str,
+    installation: Uuid,
+) -> Result<HumanSourceDescriptorV1> {
+    Store::create_fresh_owned_tenant(
+        &directory.path().join(format!("{tenant}.sqlite")),
+        tenant,
+        installation,
+        Redactor::new(vec![]),
+        MAX_EVENTS,
+        AuditCapacityPolicyV1::resolved(MAX_EVENTS),
+    )
+}
+
+fn source_state(path: &Path) -> Result<(u32, i64)> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    Ok((
+        db.pragma_query_value(None, "user_version", |row| row.get(0))?,
+        db.query_row(
+            "SELECT incarnation_revision FROM review_authority_meta WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?,
+    ))
+}
+
+#[test]
+fn native_startup_refuses_an_adopted_store15_in_a_mixed_union() -> Result<()> {
+    let mut adopted_fixture = Store::owned_control_fixture_for_test(15);
+    let (adopted, _, _) = adopted_fixture.take_startup();
+    let adopted_source = adopted.owner.closure().sources[0].clone();
+    drop(adopted);
+
+    let (_temporary, directory) = private_directory()?;
+    let native_source = fresh_source(&directory, "native", adopted_source.installation_id)?;
+    let adopted_path = adopted_source.storage_binding.path();
+    let native_path = native_source.storage_binding.path();
+    let configuration = StartupTestUnion::new(&directory, vec![adopted_source, native_source])?;
+    let adopted_before = source_state(&adopted_path)?;
+    assert_eq!(adopted_before.0, 15);
+    assert_eq!(source_state(&native_path)?, (15, 0));
+
+    let Err(refusal) = HumanOwnedStartupBundle::open_native_sqlite(configuration.request()?) else {
+        panic!("native startup accepted a Store15 of adopted origin");
+    };
+    assert_eq!(refusal.to_string(), "native SQLite tenant genesis required");
+    assert_eq!(source_state(&adopted_path)?, adopted_before);
+    assert_eq!(source_state(&native_path)?, (15, 0));
+
+    let compatible = HumanOwnedStartupBundle::open(configuration.request()?)?;
+    assert_eq!(compatible.stores.len(), 2);
+    drop(compatible);
+    assert_eq!(source_state(&adopted_path)?, (15, adopted_before.1 + 1));
+    assert_eq!(source_state(&native_path)?, (15, 1));
+    Ok(())
+}
+
+#[test]
+fn native_startup_preflights_the_last_store_before_preparing_the_first_writer() -> Result<()> {
+    let (_temporary, directory) = private_directory()?;
+    let installation = Uuid::new_v4();
+    let mut sources = [
+        fresh_source(&directory, "A", installation)?,
+        fresh_source(&directory, "B", installation)?,
+    ];
+    sources.sort_by_key(|source| source.source_id);
+    let first = sources[0].storage_binding.path();
+    let last = sources[1].storage_binding.path();
+
+    // A writer would switch the first database to WAL before reaching the last Store.
+    let db = Connection::open_with_flags(
+        &first,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+    assert_eq!(mode, "delete");
+    drop(db);
+    let first_before = fs::read(&first)?;
+    let last_before = fs::read(&last)?;
+
+    // Change only the manifest expectation. The second Store remains a complete
+    // native database with a real, different anchor receipt.
+    sources[1].authority_marker_receipt.seq += 1;
+    let configuration = StartupTestUnion::new(&directory, Vec::from(sources))?;
+    let Err(refusal) = HumanOwnedStartupBundle::open_native_sqlite(configuration.request()?) else {
+        panic!("native startup accepted a mismatched receipt");
+    };
+    assert!(refusal.chain().any(|cause| {
+        cause.to_string() == "human source authority differs from durable source"
+    }));
+    assert_eq!(fs::read(&first)?, first_before);
+    assert_eq!(fs::read(&last)?, last_before);
+    assert_eq!(source_state(&first)?, (15, 0));
+    assert_eq!(source_state(&last)?, (15, 0));
+    Ok(())
+}
 
 #[test]
 fn exact_union_is_required_before_any_new_incarnation() {

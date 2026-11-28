@@ -162,14 +162,23 @@ pub(super) fn verify_anchor(
 }
 
 pub(super) fn verify_backing(db: &Connection, backing: &StoreStorage) -> anyhow::Result<()> {
-    if let Some((creation, _)) = read_creation(db)? {
-        anyhow::ensure!(
-            creation.storage_binding_digest
-                == crate::control::content_hash(BINDING_DOMAIN, &backing.retained_binding()?)?,
-            "native tenant storage differs from its initial binding"
-        );
-    }
-    Ok(())
+    native_backing_is_proven(db, backing).map(|_| ())
+}
+
+/// True when the canonical native genesis commits to this retained backing.
+pub(super) fn native_backing_is_proven(
+    db: &Connection,
+    backing: &StoreStorage,
+) -> anyhow::Result<bool> {
+    let Some((creation, _)) = read_creation(db)? else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        creation.storage_binding_digest
+            == crate::control::content_hash(BINDING_DOMAIN, &backing.retained_binding()?)?,
+        "native tenant storage differs from its initial binding"
+    );
+    Ok(true)
 }
 
 /// Old events identify the migration. Native event IDs are separated by kind
