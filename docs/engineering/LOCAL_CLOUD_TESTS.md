@@ -4,6 +4,79 @@ La recette obligatoire sur le poste du mainteneur lance trois vrais workers en p
 
 Observer les trois workers actifs pendant une même période, avec leur identifiant d’exécution, un volume de travail propre et un résultat distinct pour chacun. Arrêter A1 pendant que A2 et B1 poursuivent leur exécution, puis vérifier leurs résultats et la portée des traces côté CLI et dashboard. Conserver les vérifications de rôles, de refus inter-tenant et du relais A1→A2 soumis à autorisation.
 
+## Recette Compose de première installation SQLite V1
+
+Cette recette porte sur une pile de contrôle et un seul moteur. Elle ne lance aucun worker, fournisseur IA ou service SSO. Sur le gel logiciel `985b702f` / `cfc7e4db`, le parcours Compose physique reste **NOT_RUN**. Le CLI fournit le reçu de lecture et la liaison du Store. La preuve indépendante de l’événement durable reste **BLOCKED** quand le poste de recette n’a pas de lecture SQLite en place dans l’espace de montage du moteur.
+
+### Prévol en lecture seule
+
+Préparer un dossier de traces neuf sous un parent privé existant, un nom de projet `qa-native-<uuid-sans-tirets>` inédit et deux ports loopback libres et distincts. Fixer `QA_CLI` au chemin absolu du binaire construit sur le gel à qualifier et comparer son SHA-256 au reçu du build. Fixer `QA_SOURCE` à la distribution de ce même binaire, `QA_ENGINE_CLI` au programme moteur absolu et `QA_ENGINE_SOCKET` à son endpoint Unix exact. `QA_IMAGE` est l’ID local complet `sha256:` suivi de 64 chiffres hexadécimaux minuscules de l’image de contrôle déjà préparée sur ce moteur. Garder ces entrées et les mêmes ports pour les deux démarrages. Les noms de projet et chemins ci-dessous désignent uniquement les ressources jetables de cette recette.
+
+Sur Docker, les arguments de préparation sont `--runtime docker --runtime-program "$QA_ENGINE_CLI" --runtime-endpoint "$QA_ENGINE_SOCKET"`. Pour les inspections ci-dessous, appeler le moteur avec `--host "$QA_ENGINE_SOCKET"`. Sur Podman, les arguments de préparation sont `--runtime podman --runtime-program "$QA_ENGINE_CLI"`. Avec le même `TMPDIR` que `up`, vérifier que `podman machine inspect` sélectionne la machine par défaut en cours d’exécution ou l’unique machine en cours d’exécution et que son socket hôte correspond à `QA_ENGINE_SOCKET`. Utiliser `--remote --url "$QA_ENGINE_SOCKET"` pour les inspections. Un Podman sans socket de machine résolu reste hors de cette recette épinglée.
+
+Avec le programme et le préfixe retenus, exécuter `image inspect --format '{{.Id}}' "$QA_IMAGE"` et comparer l’ID complet. Inventorier les conteneurs, réseaux et volumes avec `ps --all`, `network ls` et `volume ls`. Vérifier l’absence du projet, de ses labels Compose préexistants et de `${QA_STACK}_audit_data`, puis vérifier que `QA_CONFIG` n’existe pas. Si une entrée, une inspection, un port, la lecture SQLite indépendante ou le lien au gel est indisponible, ambigu ou en collision, arrêter le prévol. Créer le dossier privé de traces seulement après ces contrôles. Vérifier de nouveau les ports avant chaque `up`. Si le moteur refuse ensuite un bind, garder le résultat en échec et préserver les ressources diagnostiquées. Préserver la configuration ancienne. Ne pas lire un `.env` ni copier de credentials existants.
+
+### Commandes et conditions de verdict
+
+Dans l’exemple Docker ci-dessous, `QA_CONFIG` est un chemin neuf sous le dossier de traces. `QA_GATEWAY_PORT` et `QA_DASHBOARD_PORT` sont les ports réservés par la recette. Pour Podman, reprendre le préfixe indiqué ci-dessus et garder les autres arguments. Ajouter `--allow-rootful-runtime` aux deux `up` uniquement si l’exception a été approuvée pour ce moteur.
+
+```sh
+set -- --runtime docker --runtime-program "$QA_ENGINE_CLI" \
+  --runtime-endpoint "$QA_ENGINE_SOCKET" --source "$QA_SOURCE" \
+  --config-dir "$QA_CONFIG" --stack-name "$QA_STACK"
+
+"$QA_CLI" up "$@" --control-image-id "$QA_IMAGE" \
+  --gateway-port "$QA_GATEWAY_PORT" --dashboard-port "$QA_DASHBOARD_PORT" \
+  --initialize-new --initial-operator-name 'Compose QA operator' \
+  --initial-operator-organization 'compose-qa'
+
+"$QA_CLI" human identity --gateway "http://127.0.0.1:$QA_GATEWAY_PORT" \
+  --credential-file "$QA_CONFIG/native-local/credential" > "$QA_EVIDENCE/identity-before.json"
+```
+
+Vérifier une seule appartenance complète, locale, au tenant `local` dans `compose-qa`, avec `ReadMetadata` et le nom d’opérateur demandé. Sélectionner l’`id` du contexte dans cette réponse. Vérifier aussi l’identité sur le port du dashboard avec ce même fichier de credential. Sur le moteur retenu, relever le seul conteneur `gateway` portant le label Compose du projet, son ID d’image et son montage `/data`. `volume inspect` doit identifier le volume neuf `${QA_STACK}_audit_data` effectivement monté. Dans `$QA_CONFIG/native-local/source.json`, conserver le descripteur de format 15, l’installation, le namespace, l’identité physique du fichier SQLite et l’ancre d’audit. Le contenu du fichier `credential` reste privé.
+
+```sh
+"$QA_CLI" human resources --gateway "http://127.0.0.1:$QA_GATEWAY_PORT" \
+  --credential-file "$QA_CONFIG/native-local/credential" --context "$QA_CONTEXT" \
+  > "$QA_EVIDENCE/resources-before.json"
+"$QA_CLI" down "$@"
+```
+
+La page doit être vide, complète et porter `read_receipt`. Après `down`, vérifier sur le même moteur l’absence des conteneurs du projet et la présence du même volume avec ses métadonnées de création. Lire l’événement du premier reçu en SQLite selon l’oracle ci-dessous. Ensuite relancer sans `--initialize-new` et sans changer les autres entrées.
+
+```sh
+"$QA_CLI" up "$@" --control-image-id "$QA_IMAGE" \
+  --gateway-port "$QA_GATEWAY_PORT" --dashboard-port "$QA_DASHBOARD_PORT"
+"$QA_CLI" human identity --gateway "http://127.0.0.1:$QA_GATEWAY_PORT" \
+  --credential-file "$QA_CONFIG/native-local/credential" > "$QA_EVIDENCE/identity-after.json"
+```
+
+Vérifier le même principal, la même portée, le même descripteur et le même volume sur un nouveau conteneur `gateway` issu du même ID d’image. Relever le nouveau contexte depuis `identity-after.json`. Refaire `human resources` avec ce contexte et conserver `resources-after.json`. Arrêter de nouveau le seul projet de recette avec `down`, puis vérifier le volume retenu. Sur un échec, conserver le dossier de traces et les seuls identifiants de cette recette. Aucun `down --volumes`, prune ni retrait par motif.
+
+### Preuve indépendante du reçu
+
+`human resources` renvoie `audit_event_id`, `request_id` et `received_at`. Le mode `owned_sources` ferme `/api/v1/events` et `/api/v1/integrity`. Les vues humaines excluent les événements `control.identity.*`. Un HTTP 200, la présence du descripteur ou deux reçus différents ne permettent donc pas, seuls, de confronter le premier reçu à son événement durable après réouverture. [Filtre des routes owned](../../src/api/human_sources.rs) · [Sélection humaine](../../src/audit/human.rs)
+
+Prévoir un témoin Rust de recette SQLite dans l’espace de montage du moteur, ou un accès local en lecture seule au montage exact avec `sqlite3 -readonly -batch`. Après chaque `down`, vérifier l’absence d’autre monteur. Ouvrir uniquement `/data/installation/events.sqlite` et ses compagnons SQLite nécessaires, avec le volume déjà identifié et monté en lecture seule. Un témoin conteneurisé doit être épinglé localement, sans réseau, socket moteur ni credential monté. Refuser si le snapshot ne peut être lu de façon cohérente. N’utiliser ni copie à chaud du fichier principal seul, ni option SQLite `immutable` pour ignorer un WAL. L’observateur ne publie que le verdict et les champs de preuve ci-dessous. [Oracle SQLite du canari natif](../../tests/v1_fresh_owned_gateway.rs)
+
+```sql
+PRAGMA user_version;
+SELECT source_id, anchor_seq, anchor_hash, incarnation_revision
+FROM review_authority_meta WHERE singleton = 1;
+SELECT seq, hash, id, received_at, kind,
+       json_extract(payload, '$.data.request_id'),
+       json_extract(payload, '$.data.action'),
+       json_extract(payload, '$.data.principal'),
+       json_extract(payload, '$.data.membership_id'),
+       json_extract(payload, '$.data.membership_revision'),
+       json_extract(payload, '$.data.mode'),
+       json_extract(payload, '$.data.result_count')
+FROM events WHERE id = ?1;
+```
+
+Lier `?1` à l’UUID exact du reçu. Exiger une ligne `control.identity.access`, action `resources`, zéro résultat, et la concordance de la requête, de l’heure, du principal et de l’appartenance. Comparer l’identité physique du fichier et l’ancre au descripteur de l’hôte. Le deuxième relevé doit montrer une nouvelle incarnation, retrouver le premier événement avec les mêmes séquence et empreinte et contenir le second reçu à une séquence supérieure. Conserver les identifiants de montage et de fichier, l’ancre et ces deux tuples, sans export intégral de la base. Le verdict **PASS** exige l’ensemble de ces preuves sur le moteur sélectionné. Une erreur observée fait **FAIL**. Sans témoin de lecture, conserver **BLOCKED** pour la preuve durable.
+
 ## Rejouer la concurrence sur Docker
 
 Le test opt-in utilise trois projets synthétiques, deux bases tenant et le vrai CLI. Il vérifie le chevauchement des intervalles observés par Docker, les quotas actifs, la fin normale d’A1 pendant qu’A2 et B1 restent actifs, les volumes et exports distincts, les allocations non facturables et les deux chaînes d’audit. Chaque viewer ouvre le détail de ses workers et reçoit HTTP 404 pour les identifiants des workers de l’autre tenant. Les plafonds cumulés des workers sont de 6 vCPU et 3 Gio de RAM, hors contrôle. L’arrêt explicite, le relais et le dashboard font partie de la recette complète et restent à vérifier séparément.
