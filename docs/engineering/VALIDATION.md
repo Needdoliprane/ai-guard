@@ -1,5 +1,32 @@
 # Validation courante
 
+## 29 novembre 2026 — budget borné de lecture locale et reprise du Store15
+
+Le canari chronométré `83358b78` voit l’ancien CLI échouer après
+5 018 ms dans la commande `human resources`. Une exécution indépendante
+du même CLI avait répondu en 4,405 s et retrouvé le reçu sur le même
+fichier SQLite après redémarrage.
+
+Le gel corrigé `c9c671e48fbb966189c8321e5efe798cdbad7517`, arbre
+`1de6b8df7b09deda686e4be8bc072721fd6b3c66`, passe **2/2** avec un CLI neuf
+sur macOS ARM64. Le premier test attend six secondes avant les en-têtes
+du vrai handler local, constate une seule requête et retrouve le même
+reçu dans l’audit. Le second installe un Store15 neuf, effectue une lecture
+auditée et retrouve le même opérateur et le même événement après arrêt et
+redémarrage de deux vrais processus gateway. Durées de test 9,49 s et
+17,02 s. Le client réserve 10 s de lecture à la page ressources avec contexte
+sur IP loopback vérifiée, avec une limite totale de 12 s.
+
+Le merge `3896ad7b` conserve le code et les tests exacts du gel corrigé et
+reprend le Dockerfile de `6831381c`. Aucun démarrage Compose physique
+n’est établi par ces deux tests. Le témoin logiciel des captures et la
+recette sur moteur gardent leurs preuves séparées.
+[Recette sur moteur](LOCAL_CLOUD_TESTS.md#recette-compose-de-première-installation-sqlite-v1)
+
+Manifeste privé de build et d’exécution, 7 pièces,
+`458630aa80442e07d247e5b8dea01e8a7a2b4be83d9d2a000f8a16597437eb70`.
+Reçu de tests `06866bd7651504af3a00b3c9ba4971de9565e76f99512a05baf60bdf72c68240`.
+
 ## 28 novembre 2026 — protections de la genèse SQLite et du manifeste Compose
 
 Le gel `985b702f6421de5a4a1ba85fc068702ba2580800` (arbre
