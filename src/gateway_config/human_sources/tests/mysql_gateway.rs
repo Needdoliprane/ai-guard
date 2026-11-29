@@ -454,11 +454,9 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
             .err()
             .context("a closure naming another port must be refused")?;
         ensure!(
-            refusal.chain().any(|cause| cause
-                .downcast_ref::<HumanAuthorityFailure>()
-                .is_some_and(|f| *f == HumanAuthorityFailure::StorageBindingMismatch))
-                || refusal.to_string().contains("Owned human startup refused"),
-            "registry and closure mismatch"
+            refusal.downcast_ref::<HumanAuthorityFailure>()
+                == Some(&HumanAuthorityFailure::StorageBindingMismatch),
+            "a registry and closure mismatch must be StorageBindingMismatch"
         );
         let installation = Installation::new(&config, &base, profile, ids, &anchor, false, |_| {})?;
         let envelope = installation._root.path().join("envelope.json");
@@ -499,7 +497,15 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
         // without an incarnation.
         let foreign =
             Installation::new(&config, &base, profile, ids, &"0".repeat(64), false, |_| {})?;
-        ensure!(foreign.open().is_err(), "a foreign anchor must be refused");
+        let refusal = foreign
+            .open()
+            .err()
+            .context("a foreign anchor must be refused")?;
+        ensure!(
+            refusal.downcast_ref::<HumanAuthorityFailure>()
+                == Some(&HumanAuthorityFailure::StorageBindingMismatch),
+            "a foreign anchor must be StorageBindingMismatch"
+        );
         wait_released(&mut admin_conn, &lock).await?;
         ensure!(head(&mut admin_conn, &profile.database).await?.0 == 5);
         step("foreign anchor refused; head still 5");
@@ -512,9 +518,14 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
             "the first opening must record incarnation 1 at seq 6"
         );
         ensure!(lock_holder(&mut admin_conn, &lock).await?.is_some());
+        let rival = installation
+            .open()
+            .err()
+            .context("a second gateway must not open a held union")?;
         ensure!(
-            installation.open().is_err(),
-            "a second gateway must not open a held union"
+            rival.downcast_ref::<HumanAuthorityFailure>()
+                == Some(&HumanAuthorityFailure::OwnerContended),
+            "a second gateway must be refused with OwnerContended"
         );
         // No runner/viewer credential exists for this tenant: a bearer in
         // another format is refused as in any owned union, and an unknown

@@ -827,6 +827,71 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
     Ok(())
 }
 
+/// A long chain still reopens: the opening verifies it in full within its
+/// own bound, and each later append verifies only its delta within the
+/// operation budget. `AI_GUARD_MYSQL_OWNED_SCALE_EVENTS` sets the number of
+/// 30 KiB events (default 2048, about 60 MiB); the format 14 profile is used
+/// on a fresh schema.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a disposable MySQL 8.4 server with a fresh owned 14/TLS schema"]
+async fn owned_store_reopens_a_long_chain_within_its_opening_bound() -> Result<()> {
+    use agentsandbox::mysql_storage::audit::{DEADLINE, OPENING_DEADLINE};
+    let (config, base) = Config::load()?;
+    let profile = &config.profiles[0];
+    let events: usize = std::env::var("AI_GUARD_MYSQL_OWNED_SCALE_EVENTS")
+        .ok()
+        .map(|value| value.parse())
+        .transpose()?
+        .unwrap_or(2048);
+    let operator = config.material(&base, &profile.operator)?;
+    let runtime = config.material(&base, &profile.runtime)?;
+    let ids = Ids {
+        operation: Uuid::new_v4(),
+        installation: Uuid::new_v4(),
+        source: Uuid::new_v4(),
+    };
+    publish_owned_fresh_source(
+        config.endpoint(&profile.database, &profile.operator.username),
+        operator.credentials(),
+        config.request(profile, ids),
+    )
+    .await?;
+    let filler = "x".repeat(30 * 1024);
+    let store = config.runtime_store(profile, &runtime, ids)?;
+    let started = Instant::now();
+    store.verify_control_projections().await?;
+    let first_opening = started.elapsed();
+    let mut slowest = Duration::ZERO;
+    let filling = Instant::now();
+    for index in 0..events {
+        let mut event = qa_event("qa.g06.owned.scale");
+        event.data = serde_json::json!({"index": index, "filler": filler});
+        let one = Instant::now();
+        store.append(event).await?;
+        slowest = slowest.max(one.elapsed());
+    }
+    let filled = filling.elapsed();
+    let head = store.head().await?;
+    drop(store);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let store = config.runtime_store(profile, &runtime, ids)?;
+    let reopening = Instant::now();
+    let reopened = store.verify_control_projections().await?;
+    let opening = reopening.elapsed();
+    let one = Instant::now();
+    store.append(qa_event("qa.g06.owned.after")).await?;
+    let delta = one.elapsed();
+    drop(store);
+    eprintln!(
+        "[scale] {events} events of 30 KiB: first opening {first_opening:?}, fill {filled:?} \
+         (slowest append {slowest:?}), head {head}, reopening of the whole chain {opening:?}, \
+         next append {delta:?}; bounds: opening {OPENING_DEADLINE:?}, operation {DEADLINE:?}"
+    );
+    ensure!(reopened.seq == head && head >= 5 + events as i64);
+    ensure!(opening < OPENING_DEADLINE && slowest < DEADLINE && delta < DEADLINE);
+    Ok(())
+}
+
 mod owned_startup {
     //! The human source owner opens an owned MySQL tenant source from its
     //! retained closure and records the Review incarnation of each opening.
@@ -834,10 +899,10 @@ mod owned_startup {
     use agentsandbox::{
         control_fs::PrivateFile,
         human_authority::{
-            HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanAuthorityMarkerReceiptV1,
-            HumanConfigurationFileKindV1, HumanConfigurationFileV1, HumanMysqlSourceDescriptorV1,
-            HumanSourcesConfigurationV1, HumanStorageProfileV1, MAX_HUMAN_MANIFEST_BYTES,
-            MysqlSourceBindingV1, OwnedHumanSources,
+            HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanAuthorityFailure,
+            HumanAuthorityMarkerReceiptV1, HumanConfigurationFileKindV1, HumanConfigurationFileV1,
+            HumanMysqlSourceDescriptorV1, HumanSourcesConfigurationV1, HumanStorageProfileV1,
+            MAX_HUMAN_MANIFEST_BYTES, MysqlSourceBindingV1, OwnedHumanSources,
             startup::{
                 HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
                 observe_human_storage_binding,
@@ -977,21 +1042,11 @@ mod owned_startup {
         store.owned_incarnation_revision().await
     }
 
-    fn startup_class(error: &anyhow::Error) -> &'static str {
-        let text = format!("{error:#}");
-        for (needle, class) in [
-            (
-                "differs from the retained source binding",
-                "binding_differs",
-            ),
-            ("storage_binding_mismatch", "anchor_differs"),
-            ("already held", "lock_already_held"),
-        ] {
-            if text.contains(needle) {
-                return class;
-            }
-        }
-        "unclassified"
+    /// The typed human authority failure of a startup refusal.
+    fn startup_failure(error: &anyhow::Error) -> Option<HumanAuthorityFailure> {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<HumanAuthorityFailure>().copied())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1045,15 +1100,16 @@ mod owned_startup {
             .err()
             .context("a closure binding another endpoint must not open")?;
             ensure!(
-                startup_class(&refused) == "anchor_differs"
-                    && startup_class(&rebound) == "binding_differs",
-                "startup refusals: anchor {}, binding {}",
-                startup_class(&refused),
-                startup_class(&rebound)
+                startup_failure(&refused) == Some(HumanAuthorityFailure::StorageBindingMismatch)
+                    && startup_failure(&rebound)
+                        == Some(HumanAuthorityFailure::StorageBindingMismatch),
+                "startup refusals must be StorageBindingMismatch"
             );
             ensure!(revision(&config, profile, &runtime, ids).await? == 0);
             wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
-            step("foreign anchor receipt and foreign endpoint refused; revision still 0");
+            step(
+                "foreign anchor receipt and foreign endpoint refused: StorageBindingMismatch; revision still 0",
+            );
 
             // The exact closure opens and records incarnation 1, then 2.
             let installation =
@@ -1070,14 +1126,15 @@ mod owned_startup {
             )
             .err()
             .context("a second owner must not open the same closure")?;
+            ensure!(
+                startup_failure(&rival) == Some(HumanAuthorityFailure::OwnerContended),
+                "the rival owner must be refused with OwnerContended"
+            );
             drop(bundle);
             wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
             ensure!(revision(&config, profile, &runtime, ids).await? == 1);
             wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
-            step(&format!(
-                "owner opened the source with incarnation 1; rival owner refused ({})",
-                startup_class(&rival)
-            ));
+            step("owner opened the source with incarnation 1; rival owner refused: OwnerContended");
             let bundle = HumanOwnedStartupBundle::open(
                 installation.request(config.runtime_store(profile, &runtime, ids)?)?,
             )?;
