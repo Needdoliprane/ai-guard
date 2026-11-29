@@ -1408,18 +1408,18 @@ impl Store {
         db: &Connection,
         lease: &mut SupervisionLease,
     ) -> anyhow::Result<()> {
-        self.recover_suspended_with_access(db, lease, None, StoreOperationClass::Business)
+        // Fence a preopened legacy handle before inspecting the suspension flag.
+        review_access::validate_context(self, db, None, StoreOperationClass::Business)?;
+        self.recover_suspended_after_validation(db, lease, None, StoreOperationClass::Business)
     }
-    fn recover_suspended_with_access(
+    /// Both callers have just validated this connection and access under the lease.
+    fn recover_suspended_after_validation(
         &self,
         db: &Connection,
         lease: &mut SupervisionLease,
         access: Option<&HumanSourceAccess<'_>>,
         class: StoreOperationClass,
     ) -> anyhow::Result<()> {
-        // Also fence a preopened legacy handle before looking at a suspension
-        // flag or publishing any recovered caches/activation witness.
-        review_access::validate_context(self, db, access, class)?;
         if !self.supervision_lease.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -1647,7 +1647,7 @@ impl Store {
             return Err(error);
         }
         if let Err(error) =
-            self.recover_suspended_with_access(db, &mut lease, source_access, operation_class)
+            self.recover_suspended_after_validation(db, &mut lease, source_access, operation_class)
         {
             if !review_access::admission_refusal(&error, source_access.is_some()) {
                 self.storage_failure(&mut lease, &error);
