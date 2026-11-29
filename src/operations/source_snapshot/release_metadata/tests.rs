@@ -998,7 +998,8 @@ fn recipes_reader_extracts_base_images_and_marks_shell_lines_unknown() {
             })
         })
     }));
-    let mut found = Vec::new();
+    let mut declared_count = 0;
+    let mut shell_count = 0;
     for recipe in &facts.recipes {
         let bytes = repository_recipes()
             .into_iter()
@@ -1020,16 +1021,32 @@ fn recipes_reader_extracts_base_images_and_marks_shell_lines_unknown() {
         let declared_invocations = invocations(recipe);
         assert_eq!(declared_invocations.len(), lines.len(), "{}", recipe.path);
         for (invocation, argv) in declared_invocations.iter().zip(lines) {
+            if recipe.path == "images/control.Dockerfile" {
+                let expanded_jobs = argv
+                    .windows(2)
+                    .any(|args| args[0] == "--jobs" && args[1] == r#""$CARGO_BUILD_JOBS""#);
+                assert!(
+                    expanded_jobs,
+                    "the control build takes its job count from the shell"
+                );
+                let Known::Unknown { reason } = invocation else {
+                    panic!("the control build was admitted with a shell-expanded job count");
+                };
+                assert!(reason.ends_with("the cargo build arguments hold shell syntax"));
+                shell_count += 1;
+                continue;
+            }
             let Known::Declared { value, .. } = invocation else {
                 panic!("{}: an admitted invocation is unknown", recipe.path);
             };
             assert_eq!(value.argv, argv);
             assert_eq!(value.profile, "release");
             assert!(matches!(value.target, Known::Unknown { .. }));
-            found.push(value.clone());
+            declared_count += 1;
         }
     }
-    assert_eq!(found.len(), 2, "two declared invocations at this base");
+    assert_eq!(declared_count, 1, "one literal worker invocation");
+    assert_eq!(shell_count, 1, "one shell-expanded control invocation");
 
     let synthetic = |input: &str| declared::recipe("images/synthetic.Dockerfile", input.as_bytes());
     let only_invocation = |input: &str| {
@@ -1160,10 +1177,40 @@ fn provider_version_rule_is_the_intersection_with_the_worker_recipe() {
     assert!(!recipe.is_match("1.2.3-rc.1+b.5"));
     assert!(crate::operations::validate_provider_version("1.2.3--x").is_err());
     assert!(recipe.is_match("1.2.3--x"));
-    // Drift detector: the real worker recipe applies exactly this pattern to
-    // both provider versions.
-    let quoted = format!("'{}'", declared::RECIPE_VERSION_PATTERN);
-    assert_eq!(text(WORKER_RECIPE).matches(quoted.as_str()).count(), 2);
+    // Match the two checks that precede the respective npm installs.
+    let lines: Vec<_> = text(WORKER_RECIPE)
+        .lines()
+        .map(|line| line.trim().trim_end_matches(" \\"))
+        .collect();
+    let check_before_install = |check: &str, package: &str| {
+        let check_line = lines
+            .iter()
+            .position(|line| *line == check)
+            .unwrap_or_else(|| panic!("worker recipe lacks {check}"));
+        let install_line = lines
+            .iter()
+            .position(|line| {
+                line.trim_start_matches("&& ").starts_with("npm install ") && line.contains(package)
+            })
+            .unwrap_or_else(|| panic!("worker recipe lacks the install of {package}"));
+        assert!(
+            check_line < install_line,
+            "{package} is installed before its check"
+        );
+    };
+    let codex_check = format!(
+        r#"printf '%s' "$CODEX_VERSION" | grep -Eq '{}'"#,
+        declared::RECIPE_VERSION_PATTERN
+    );
+    check_before_install(&codex_check, r#""@openai/codex@$CODEX_VERSION""#);
+    let claude_check = concat!(
+        "/usr/local/bin/ai-guard-provider check-claude-image-profile ",
+        r#""$CLAUDE_CODE_VERSION" "$CLAUDE_ACTIVITY_PROFILE";"#,
+    );
+    check_before_install(
+        claude_check,
+        r#""@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION""#,
+    );
     let facts = declared::read(CARGO_TOML, TOOLCHAIN, &repository_recipes());
     assert_eq!(
         facts.codex_package,

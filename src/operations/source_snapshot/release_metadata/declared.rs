@@ -15,10 +15,8 @@ use std::collections::BTreeMap;
 pub(super) const CARGO_TOML: &str = "Cargo.toml";
 pub(super) const TOOLCHAIN: &str = "rust-toolchain.toml";
 pub(super) const WORKER_RECIPE: &str = "images/worker.Dockerfile";
-/// The pattern the worker recipe applies to `CODEX_VERSION` and
-/// `CLAUDE_CODE_VERSION` before installing a provider client
-/// (`images/worker.Dockerfile`, both `grep -Eq` lines). A unit test finds it
-/// there twice, so a change of the recipe fails a test instead of diverging.
+/// The pattern the worker recipe applies to `CODEX_VERSION` before installing
+/// Codex. Format 1 also applies this constraint to Claude Code declarations.
 pub(super) const RECIPE_VERSION_PATTERN: &str = r"^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$";
 pub(super) const CODEX_PACKAGE: &str = "@openai/codex";
 pub(super) const CLAUDE_CODE_PACKAGE: &str = "@anthropic-ai/claude-code";
@@ -193,9 +191,8 @@ pub(super) fn read(
     }
 }
 
-/// Both rules: `operations::validate_provider_version` and the pattern of the
-/// worker recipe, so that no manifest declares a version with which no worker
-/// image can be built.
+/// The common format 1 policy combines the exact-version rule of
+/// `operations::validate_provider_version` with the Codex recipe constraint.
 pub(super) fn validate_declared_provider_version(version: &str) -> Result<()> {
     crate::operations::validate_provider_version(version)?;
     let pattern = regex::Regex::new(RECIPE_VERSION_PATTERN)?;
