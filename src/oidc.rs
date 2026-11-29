@@ -213,6 +213,38 @@ impl OidcProvider {
     pub fn new_with_ca(config: OidcConfigV1, pem: &[u8]) -> Result<Self, OidcError> {
         Self::with_ca(config, Some(pem))
     }
+    #[cfg(test)]
+    pub(crate) fn cache_test_signing_keys(
+        &self,
+        jwks: &serde_json::Value,
+    ) -> Result<(), OidcError> {
+        let (keys, jwks) = keys::parse(
+            &serde_json::to_vec(jwks).map_err(|_| OidcError::InvalidKeys)?,
+            &self.config,
+        )?;
+        let metadata: CoreProviderMetadata = serde_json::from_value(serde_json::json!({
+            "issuer":self.config.issuer,
+            "authorization_endpoint":self.config.authorization_endpoint,
+            "token_endpoint":self.config.token_endpoint,
+            "jwks_uri":self.config.jwks_uri,
+            "response_types_supported":["code"],
+            "subject_types_supported":["public"],
+            "id_token_signing_alg_values_supported":["RS256"],
+            "code_challenge_methods_supported":["S256"],
+            "token_endpoint_auth_methods_supported":["none"]
+        }))
+        .map_err(|_| OidcError::InvalidMetadata)?;
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| OidcError::TransportUnavailable)?;
+        let now = Instant::now();
+        cache.metadata = Some(metadata.set_jwks(jwks));
+        cache.keys = keys;
+        cache.keys_at = Some(now);
+        cache.metadata_at = Some(now);
+        Ok(())
+    }
     pub async fn discover(&self) -> Result<(), OidcError> {
         let _updating = self.update.try_lock().map_err(|_| OidcError::Capacity)?;
         tokio::time::timeout(

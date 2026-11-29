@@ -25,6 +25,8 @@ use uuid::Uuid;
 
 mod installation;
 mod native;
+#[cfg(test)]
+pub(crate) use native::{open_owned_gateway_fixture, prepare_owned_gateway_fixture};
 mod storage;
 #[cfg(test)]
 mod tests;

@@ -116,7 +116,7 @@ impl ControlledIssuer {
                     "response_types_supported":["code"],"subject_types_supported":["public"],
                     "id_token_signing_alg_values_supported":["RS256"],"token_endpoint_auth_methods_supported":["none"],
                     "code_challenge_methods_supported":["S256"]
-                }) } else if path.ends_with("/keys") { json!({"keys":[{"kty":"RSA","kid":"controlled-1","use":"sig","alg":"RS256","n":RSA_N,"e":"AQAB"}]}) }
+                }) } else if path.ends_with("/keys") { public_jwks() }
                 else { state.response.clone() };
                 let barrier=if path.ends_with("/keys") {state.keys_barrier.clone()} else if path.ends_with("/token") {state.token_barrier.clone()} else {None};
                 (value,barrier)};
@@ -237,6 +237,10 @@ impl ControlledIssuer {
         )
         .unwrap()
     }
+}
+
+pub(super) fn public_jwks() -> serde_json::Value {
+    json!({"keys":[{"kty":"RSA","kid":"controlled-1","use":"sig","alg":"RS256","n":RSA_N,"e":"AQAB"}]})
 }
 
 pub(super) fn signed_token(

@@ -2,6 +2,7 @@ use super::registry::{
     ANONYMOUS_START_SLOTS, NATIVE_START_SLOTS, NATIVE_STARTS, VOLATILE_START_SLOTS,
 };
 use super::*;
+use crate::api::human_sources::OwnedInitialAdmission;
 use crate::oidc::{OidcClientKind, OidcError, TokenBundle};
 
 #[cfg(test)]
@@ -237,6 +238,15 @@ fn membership(
     oidc: &OidcGateway,
     access: &VerifiedAccess,
 ) -> ApiResult<BTreeSet<HumanCapabilityV1>> {
+    membership_at(state, oidc, access, None)
+}
+
+fn membership_at(
+    state: &GatewayState,
+    oidc: &OidcGateway,
+    access: &VerifiedAccess,
+    owned: Option<(&OwnedInitialAdmission<'_>, &[String])>,
+) -> ApiResult<BTreeSet<HumanCapabilityV1>> {
     let principal = PrincipalRefV1::HumanOidc {
         issuer: access.issuer().into(),
         subject: access.subject().into(),
@@ -249,13 +259,25 @@ fn membership(
     let mut allowed = false;
     let mut unavailable = false;
     let mut admission_failure = None;
-    for tenant in state.tenants.iter() {
+    for (index, tenant) in state.tenants.iter().enumerate() {
+        if owned.is_some_and(|(_, candidates)| !candidates.contains(&tenant.tenant_id)) {
+            continue;
+        }
         let profile = match state
             .io_scope
             .with_store(tenant, store_io::Lane::Read, true, |store| {
-                store.human_profile(&principal, &state.redactor)
+                if let Some((owned, _)) = owned {
+                    owned.read_store(index, store, |source| {
+                        store.modern_human_profile(source, &principal, &state.redactor)
+                    })
+                } else {
+                    store
+                        .human_profile(&principal, &state.redactor)
+                        .map_err(human::store_failure)
+                }
             }) {
             Ok(profile) => profile,
+            Err(error) if owned.is_some() => return Err(error),
             Err(error) => {
                 unavailable = true;
                 admission_failure = Some(error);
@@ -264,18 +286,21 @@ fn membership(
         };
         let profile = match profile {
             Ok(profile) => profile,
+            Err(error) if owned.is_some() => return Err(error),
             Err(_) => {
                 unavailable = true;
                 continue;
             }
         };
-        if profile.account.is_some()
+        let current = profile.account.is_some()
             && profile.memberships.iter().any(|member| {
                 member.active && member.capabilities.intersection(&ceiling).next().is_some()
-            })
-        {
-            allowed = true;
+            });
+        if owned.is_some() && !current {
+            // A tenant offered for funding must still prove its own membership.
+            return Err(conflict());
         }
+        allowed |= current;
     }
     if !allowed {
         if let Some(error) = admission_failure {
@@ -544,6 +569,7 @@ fn membership_capacity_candidates(
     oidc: &OidcGateway,
     access: &VerifiedAccess,
     principal: &PrincipalRefV1,
+    owned: Option<&OwnedInitialAdmission<'_>>,
 ) -> MembershipCapacityObservation {
     let ceiling = match oidc.config.mapping.capabilities(access.claims()) {
         Ok(ceiling) => ceiling,
@@ -557,21 +583,29 @@ fn membership_capacity_candidates(
     let mut unavailable = false;
     let mut admission_failure = None;
     let mut candidates = Vec::new();
-    for tenant in state.tenants.iter() {
+    for (index, tenant) in state.tenants.iter().enumerate() {
         // Internal authorization preflight only, with no human read payload
         // returned or persisted. The normal atomic, audited human_profile runs
         // again after the new proof is durably reserved; this is not authority.
         let eligible = state
             .io_scope
             .with_store(tenant, store_io::Lane::Read, true, |store| {
-                let snapshot = store.authentication_membership_snapshot(principal)?;
+                let snapshot = if let Some(owned) = owned {
+                    owned.read_store(index, store, |source| {
+                        store.authentication_membership_snapshot_scoped(source, principal)
+                    })?
+                } else {
+                    store
+                        .authentication_membership_snapshot(principal)
+                        .map_err(human::store_failure)?
+                };
                 // This revision describes the observation, not an enduring
                 // permission. The normal audited profile is still required.
                 let _observed_revision = snapshot.authorization_revision;
                 let Some(_account) = snapshot.account.filter(|account| account.active) else {
                     return Ok(false);
                 };
-                Ok::<_, anyhow::Error>(snapshot.memberships.iter().any(|member| {
+                ApiResult::Ok(snapshot.memberships.iter().any(|member| {
                     member.active && member.capabilities.intersection(&ceiling).next().is_some()
                 }))
             });
@@ -605,7 +639,7 @@ fn membership_recovery_eligible(
     access: &VerifiedAccess,
     principal: &PrincipalRefV1,
 ) -> ApiResult<bool> {
-    let observation = membership_capacity_candidates(state, oidc, access, principal);
+    let observation = membership_capacity_candidates(state, oidc, access, principal, None);
     if !observation.tenant_ids.is_empty() {
         Ok(true)
     } else if let Some(error) = observation.failure {
@@ -623,8 +657,22 @@ fn subject_capacity() -> (StatusCode, Json<Value>) {
         "contact_operator",
     )
 }
+fn append_initial_result(
+    oidc: &OidcGateway,
+    owned: Option<&OwnedInitialAdmission<'_>>,
+    record: AuthenticationRecordV1,
+) -> anyhow::Result<AuthenticationReceiptV1> {
+    match owned {
+        Some(owned) => oidc
+            .audit
+            .append_typed_owned(&owned.epoch, owned.source, record),
+        None => oidc.audit.append_typed(record),
+    }
+}
+
 fn fail_initial(
     oidc: &OidcGateway,
+    owned: Option<&OwnedInitialAdmission<'_>>,
     record: AuthenticationRecordV1,
     receipt: AuthenticationReceiptV1,
     error: (StatusCode, Json<Value>),
@@ -635,10 +683,11 @@ fn fail_initial(
     } else {
         (Outcome::Rejected, Reason::InvalidResponse, None)
     };
-    match oidc
-        .audit
-        .append_typed(result(record, receipt, outcome, reason, verified))
-    {
+    match append_initial_result(
+        oidc,
+        owned,
+        result(record, receipt, outcome, reason, verified),
+    ) {
         Ok(_) => error,
         Err(error) => audit_failure(error),
     }
@@ -646,6 +695,7 @@ fn fail_initial(
 
 fn fail_accounting_preflight(
     oidc: &OidcGateway,
+    owned: Option<&OwnedInitialAdmission<'_>>,
     record: AuthenticationRecordV1,
     receipt: AuthenticationReceiptV1,
     error: (StatusCode, Json<Value>),
@@ -659,10 +709,7 @@ fn fail_accounting_preflight(
     } else {
         (Outcome::Unknown, Reason::Interrupted)
     };
-    match oidc
-        .audit
-        .append_typed(result(record, receipt, outcome, reason, None))
-    {
+    match append_initial_result(oidc, owned, result(record, receipt, outcome, reason, None)) {
         Ok(_) => error,
         Err(error) => audit_failure(error),
     }
@@ -704,6 +751,15 @@ fn install(
     oidc: &OidcGateway,
     admission: NewAdmission<'_>,
 ) -> ApiResult<SessionBinding> {
+    install_until(state, oidc, admission, None)
+}
+
+fn install_until(
+    state: &GatewayState,
+    oidc: &OidcGateway,
+    admission: NewAdmission<'_>,
+    native_deadline: Option<Instant>,
+) -> ApiResult<SessionBinding> {
     let NewAdmission {
         record,
         access,
@@ -718,6 +774,19 @@ fn install(
     // its browser exchange marker. Recheck before the first durable intention;
     // the registry check below is repeated at the actual session mutation.
     validate_initial_proof(oidc, &access, session_id, browser_transaction)?;
+    let owned = match &state.owned_human {
+        Some(gateway)
+            if kind == SessionKind::NativeCli
+                && browser_transaction.is_none()
+                && native_deadline.is_some()
+                && oidc.partitioned_capacity =>
+        {
+            Some(gateway.initial_oidc_admission()?)
+        }
+        Some(_) => return Err(human_sources::unavailable()),
+        None => None,
+    };
+    let owned = owned.as_ref();
     let principal = PrincipalRefV1::HumanOidc {
         issuer: access.issuer().into(),
         subject: access.subject().into(),
@@ -732,7 +801,7 @@ fn install(
     let mut unscoped = false;
     let mut registry_memberships = Vec::new();
     let pending = if oidc.partitioned_capacity {
-        let observation = membership_capacity_candidates(state, oidc, &access, &principal);
+        let observation = membership_capacity_candidates(state, oidc, &access, &principal, owned);
         unscoped = observation.tenant_ids.is_empty();
         preflight_failure = observation.failure;
         registry_memberships = observation.tenant_ids.clone();
@@ -743,14 +812,28 @@ fn install(
         .map_err(audit_failure)?;
         // Metadata I/O cannot prolong the provider proof or browser exchange.
         validate_initial_proof(oidc, &access, session_id, browser_transaction)?;
-        oidc.audit
-            .begin_verified_initial_scoped(
+        if let Some(owned) = owned {
+            owned.check()?;
+            if native_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(conflict());
+            }
+            oidc.audit.begin_verified_initial_with_candidates_owned(
+                &owned.epoch,
+                owned.source,
                 record.clone(),
                 principal.clone(),
                 access_fingerprint,
                 candidates,
             )
-            .map_err(audit_failure)?
+        } else {
+            oidc.audit.begin_verified_initial_scoped(
+                record.clone(),
+                principal.clone(),
+                access_fingerprint,
+                candidates,
+            )
+        }
+        .map_err(audit_failure)?
     } else {
         match oidc.audit.begin_verified_initial(
         record.clone(),
@@ -785,29 +868,75 @@ fn install(
     }
     let receipt = pending.receipt;
     if let Some(error) = preflight_failure {
-        return Err(fail_accounting_preflight(oidc, record, receipt, error));
+        return Err(fail_accounting_preflight(
+            oidc, owned, record, receipt, error,
+        ));
     }
     if state.credential_index.lookup(raw).is_some()
-        || human::reject_control_collision(state, raw, None).is_err()
+        || match owned {
+            Some(owned) => owned.credential_collision(&raw_digest(raw)),
+            None => human::reject_control_collision(state, raw, None).is_err(),
+        }
     {
         return Err(fail_initial(
             oidc,
+            owned,
             record,
             receipt,
             credential_invalid(),
             None,
         ));
     }
-    let ceiling = match membership(state, oidc, &access) {
+    let ceiling = match membership_at(
+        state,
+        oidc,
+        &access,
+        owned.map(|scope| (scope, registry_memberships.as_slice())),
+    ) {
         Ok(value) => value,
-        Err(error) => return Err(fail_initial(oidc, record, receipt, error, Some(principal))),
+        Err(error)
+            if owned.is_some()
+                && !matches!(error.0, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) =>
+        {
+            return Err(fail_accounting_preflight(
+                oidc, owned, record, receipt, error,
+            ));
+        }
+        Err(error) => {
+            return Err(fail_initial(
+                oidc,
+                owned,
+                record,
+                receipt,
+                error,
+                Some(principal),
+            ));
+        }
     };
     if unscoped {
         // A membership added after the preflight requires a new verified
         // admission. This exact intention cannot change accounting owner.
-        return Err(fail_accounting_preflight(oidc, record, receipt, conflict()));
+        return Err(fail_accounting_preflight(
+            oidc,
+            owned,
+            record,
+            receipt,
+            conflict(),
+        ));
     }
-    let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
+    let mut registry = match oidc.registry.lock() {
+        Ok(registry) => registry,
+        Err(_) if owned.is_some() => {
+            return Err(fail_accounting_preflight(
+                oidc,
+                owned,
+                record,
+                receipt,
+                audit_unavailable(),
+            ));
+        }
+        Err(_) => return Err(audit_unavailable()),
+    };
     if let Some((key, transaction)) = browser_transaction
         && registry.exchanging.get(&key).is_none_or(|entry| {
             entry.transaction_id != transaction
@@ -827,6 +956,7 @@ fn install(
     {
         return Err(fail_initial(
             oidc,
+            owned,
             record,
             receipt,
             capacity(),
@@ -836,7 +966,16 @@ fn install(
     let registry_tenants = match registry.tenant_limits.as_ref() {
         Some(limits) => match limits.verified_memberships(&registry_memberships) {
             Ok(scope) => Some(scope),
-            Err(error) => return Err(fail_initial(oidc, record, receipt, error, Some(principal))),
+            Err(error) => {
+                return Err(fail_initial(
+                    oidc,
+                    owned,
+                    record,
+                    receipt,
+                    error,
+                    Some(principal),
+                ));
+            }
         },
         None => None,
     };
@@ -847,6 +986,7 @@ fn install(
     if expires_at <= now {
         return Err(fail_initial(
             oidc,
+            owned,
             record,
             receipt,
             credential_invalid(),
@@ -864,18 +1004,44 @@ fn install(
         refresh_fingerprint: refresh.map(Fingerprint::refresh_token),
         expires_at_unix_seconds: expires_at,
     };
-    oidc.audit
-        .admit_session(
-            result(
+    if let Some(owned) = owned {
+        if let Err(error) = owned.check() {
+            return Err(fail_accounting_preflight(
+                oidc,
+                Some(owned),
                 record,
                 receipt,
-                Outcome::Succeeded,
-                Reason::Verified,
-                Some(principal.clone()),
-            ),
-            binding.clone(),
-        )
-        .map_err(audit_failure)?;
+                error,
+            ));
+        }
+        if native_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(fail_accounting_preflight(
+                oidc,
+                Some(owned),
+                record,
+                receipt,
+                conflict(),
+            ));
+        }
+    }
+    let terminal = result(
+        record,
+        receipt,
+        Outcome::Succeeded,
+        Reason::Verified,
+        Some(principal.clone()),
+    );
+    match owned {
+        Some(owned) => {
+            oidc.audit
+                .admit_session_owned(&owned.epoch, owned.source, terminal, binding.clone())
+        }
+        None => oidc.audit.admit_session(terminal, binding.clone()),
+    }
+    .map_err(audit_failure)?;
+    if let Some(owned) = owned {
+        owned.check()?;
+    }
     let proof = OidcHumanProof {
         principal,
         authentication_id: session_id.to_string(),
@@ -902,6 +1068,12 @@ fn install(
             registry_tenants,
         },
     );
+    if let Some(owned) = owned
+        && let Err(error) = owned.check()
+    {
+        registry.sessions.remove(&session_id.to_string());
+        return Err(error);
+    }
     Ok(binding)
 }
 fn close_record(
@@ -2085,21 +2257,25 @@ pub(super) async fn admit(
     }
     let preparation = Arc::clone(&oidc);
     let intent = state
-        .blocking_identity(move |_state| {
-            let oidc = preparation;
-            let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
-            let entry = registry.native.get(&body.intent_id).ok_or_else(conflict)?;
-            if entry.action != Action::SessionAdmission
-                || entry.previous.is_some()
-                || native_login_expired(entry)
-            {
-                return Err(conflict());
+        .blocking_identity(move |state| {
+            let take_intent = || {
+                let mut registry = preparation
+                    .registry
+                    .lock()
+                    .map_err(|_| audit_unavailable())?;
+                let entry = registry.native.get(&body.intent_id).ok_or_else(conflict)?;
+                if entry.action != Action::SessionAdmission
+                    || entry.previous.is_some()
+                    || native_login_expired(entry)
+                {
+                    return Err(conflict());
+                }
+                registry.native.remove(&body.intent_id).ok_or_else(conflict)
+            };
+            match &state.owned_human {
+                Some(owned) => owned.with_verified_authentication(take_intent),
+                None => take_intent(),
             }
-            let intent = registry
-                .native
-                .remove(&body.intent_id)
-                .ok_or_else(conflict)?;
-            Ok(intent)
         })
         .await?;
     let record = native_record(&oidc, &intent);
@@ -2114,7 +2290,7 @@ pub(super) async fn admit(
             if Instant::now() >= deadline {
                 return Err(conflict());
             }
-            let binding = install(
+            let binding = install_until(
                 &state,
                 &oidc,
                 NewAdmission {
@@ -2126,6 +2302,7 @@ pub(super) async fn admit(
                     kind: SessionKind::NativeCli,
                     browser_transaction: None,
                 },
+                Some(deadline),
             )?;
             Ok((StatusCode::CREATED, Json(session_dto(&binding))))
         })

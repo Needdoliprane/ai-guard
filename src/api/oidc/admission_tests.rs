@@ -20,6 +20,8 @@ pub(in crate::api::oidc) mod controlled;
 
 #[path = "admission_capacity_tests.rs"]
 mod capacity_tests;
+#[path = "owned_admission_tests.rs"]
+mod owned_admission_tests;
 
 fn capacity_plan(
     unscoped_records: u64,
@@ -148,7 +150,7 @@ async fn verified_oidc_memberships_do_not_open_saturated_profile_stores() {
     assert_eq!(access.subject(), "profile-reader");
     // Satisfy the helper's durable-intention precondition after real signature
     // verification. The integration canaries verify install's ordering itself.
-    let candidates = membership_capacity_candidates(&state, oidc, &access, &principal);
+    let candidates = membership_capacity_candidates(&state, oidc, &access, &principal, None);
     assert!(candidates.failure.is_none());
     assert_eq!(
         candidates.tenant_ids,

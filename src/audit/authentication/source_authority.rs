@@ -243,8 +243,6 @@ pub(crate) enum AuthenticationSourceAccess<'e> {
         epoch: &'e HumanSourcesReadEpoch,
         source: &'e OwnedSourceToken,
     },
-    // Scoped source-access capability; production wiring pending.
-    #[allow(dead_code)]
     Write {
         epoch: &'e HumanSourcesWriteEpoch,
         source: &'e OwnedSourceToken,
@@ -258,8 +256,6 @@ impl<'e> AuthenticationSourceAccess<'e> {
         epoch.validate_source(source)?;
         Ok(Self::Read { epoch, source })
     }
-    // Scoped source-access capability; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn write(
         epoch: &'e HumanSourcesWriteEpoch,
         source: &'e OwnedSourceToken,

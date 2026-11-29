@@ -832,3 +832,63 @@ pub(super) fn confirm_published(
     published.durable_bootstrap()?;
     Ok(root.path().to_owned())
 }
+
+#[cfg(test)]
+pub(crate) fn prepare_owned_gateway_fixture(
+    path: &std::path::Path,
+    manifest: serde_json::Value,
+) -> anyhow::Result<()> {
+    let manifest: SetupManifestV2 = serde_json::from_value(manifest)?;
+    storage::prepare(manifest, path)?;
+    Ok(())
+}
+
+/// Open a newly prepared test installation with its retained, validated inputs.
+#[cfg(test)]
+pub(crate) fn open_owned_gateway_fixture(path: &Path) -> Result<crate::api::GatewayState> {
+    let root = Directory::open_existing(path)?;
+    let preparation: Preparation = serde_json::from_slice(
+        root.read_private_file("preparation.json", MAX_RECOVERY)?
+            .bytes(),
+    )?;
+    let material: SecretMaterial = serde_json::from_slice(
+        root.read_private_file("secret-material.json", MAX_RECOVERY)?
+            .bytes(),
+    )?;
+    confirm_published(&root, &preparation, &material)?;
+    let directory = existing_child(&root, "closure")?;
+    let manifest = directory.read_private_file("manifest.json", MAX_HUMAN_MANIFEST_BYTES as u64)?;
+    let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes())?;
+    let inputs = Inputs::load(&root, &preparation, &material)?;
+    let credentials = root.read_private_file("technical-credentials.json", MAX_RECOVERY)?;
+    let configuration = HumanSourcesConfigurationV1::new(
+        closure.sources.clone(),
+        inputs.configuration(&preparation, &credentials)?,
+        inputs.files(&credentials),
+    )?;
+    let request = HumanOwnedStartupRequest {
+        manifest,
+        configuration,
+        sources: inputs.options(&preparation, &closure.sources)?,
+    };
+    let bundle = HumanOwnedStartupBundle::open_native_sqlite(request)?.with_gateway_oidc(
+        inputs
+            .public
+            .oidc()
+            .context("test provider missing")?
+            .clone(),
+    )?;
+    let tokens = material
+        .tenants
+        .into_iter()
+        .map(|tenant| (tenant.tenant_id, tenant.runner, tenant.viewer))
+        .collect();
+    crate::api::GatewayState::for_owned_human_sources(
+        bundle,
+        credentials,
+        tokens,
+        crate::policy::Policy::default(),
+        None,
+        inputs.redactor,
+    )
+}

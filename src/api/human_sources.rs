@@ -202,6 +202,38 @@ pub(super) async fn viewer_integrity(
     Ok(Json(report))
 }
 
+/// Synchronous, post-verification initial admission. The common write epoch
+/// pins the complete owner through Store reads and Auth5 transitions.
+pub(super) struct OwnedInitialAdmission<'a> {
+    gateway: &'a OwnedHumanGateway,
+    pub(super) epoch: HumanSourcesWriteEpoch,
+    pub(super) source: &'a OwnedSourceToken,
+}
+
+impl OwnedInitialAdmission<'_> {
+    pub(super) fn check(&self) -> ApiResult<()> {
+        self.epoch.check().map_err(|_| unavailable())?;
+        self.gateway.check()
+    }
+
+    pub(super) fn credential_collision(&self, digest: &[u8; 32]) -> bool {
+        self.gateway.candidates.entries.contains_key(digest)
+    }
+
+    pub(super) fn read_store<T>(
+        &self,
+        index: usize,
+        store: &Store,
+        work: impl FnOnce(&HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> ApiResult<T> {
+        let source = self.gateway.sources.get(index).ok_or_else(unavailable)?;
+        let access = HumanSourceAccess::write(&self.epoch, source).map_err(|_| unavailable())?;
+        let value = self.gateway.read_at(index, store, &access, work)?;
+        self.check()?;
+        Ok(value)
+    }
+}
+
 impl OwnedHumanGateway {
     pub(super) fn admit(self: &Arc<Self>) -> ApiResult<Arc<HumanOwnedUsage>> {
         self.check()?;
@@ -248,6 +280,35 @@ impl OwnedHumanGateway {
         epoch.check().map_err(|_| unavailable())?;
         self.check()?;
         Ok(value)
+    }
+    #[cfg(test)]
+    pub(super) fn inspect_authentication_for_test<T>(
+        &self,
+        work: impl FnOnce(&AuthenticationAudit, &AuthenticationSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let (audit, source) = self
+            .authentication
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing test authentication"))?;
+        let epoch = self.owner.try_read_epoch()?;
+        let access = AuthenticationSourceAccess::read(&epoch, source)?;
+        work(audit, &access)
+    }
+
+    pub(super) fn initial_oidc_admission(&self) -> ApiResult<OwnedInitialAdmission<'_>> {
+        self.check()?;
+        let (audit, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
+        let epoch = self.owner.try_write_epoch().map_err(|_| unavailable())?;
+        let access =
+            AuthenticationSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
+        audit
+            .verify_owned(&access)
+            .map_err(|_| oidc::audit_unavailable())?;
+        Ok(OwnedInitialAdmission {
+            gateway: self,
+            epoch,
+            source,
+        })
     }
     fn begin_close(&self) {
         self.coverage.store(CLOSING, Ordering::Release);
@@ -314,27 +375,39 @@ impl OwnedHumanGateway {
             unavailable()
         })?;
         let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
-        let expected = self.discovery_generation(index).ok_or_else(unavailable)?;
-        if store
-            .modern_discovery_generation(&access)
-            .map_err(human::store_failure)?
-            != expected
-        {
-            self.require_rebuild();
-            return Err(unavailable());
-        }
-        let result = work(&access).map_err(human::store_failure)?;
-        if store
-            .modern_discovery_generation(&access)
-            .map_err(human::store_failure)?
-            != expected
-        {
-            self.require_rebuild();
-            return Err(unavailable());
-        }
+        let result = self.read_at(index, store, &access, work)?;
         epoch.check().map_err(|_| unavailable())?;
         self.check()?;
-        let _ = store; // Store is retained by the caller's genuine TenantState.
+        Ok(result)
+    }
+
+    fn read_at<T>(
+        &self,
+        index: usize,
+        store: &Store,
+        access: &HumanSourceAccess<'_>,
+        work: impl FnOnce(&HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> ApiResult<T> {
+        self.check()?;
+        let expected = self.discovery_generation(index).ok_or_else(unavailable)?;
+        if store
+            .modern_discovery_generation(access)
+            .map_err(human::store_failure)?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(unavailable());
+        }
+        let result = work(access).map_err(human::store_failure)?;
+        if store
+            .modern_discovery_generation(access)
+            .map_err(human::store_failure)?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(unavailable());
+        }
+        self.check()?;
         Ok(result)
     }
     pub(super) fn authenticate(

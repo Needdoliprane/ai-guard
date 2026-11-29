@@ -1218,40 +1218,41 @@ impl Store {
         &self,
         principal: &PrincipalRefV1,
     ) -> anyhow::Result<AuthenticationMembershipSnapshotV1> {
-        self.authentication_membership_snapshot_impl(None, principal)
-    }
-    // Scoped authorization variant; production wiring pending.
-    #[allow(dead_code)]
-    pub(crate) fn authentication_membership_snapshot_scoped(
-        &self,
-        access: &HumanSourceAccess<'_>,
-        principal: &PrincipalRefV1,
-    ) -> anyhow::Result<AuthenticationMembershipSnapshotV1> {
-        self.authentication_membership_snapshot_impl(Some(access), principal)
-    }
-    fn authentication_membership_snapshot_impl(
-        &self,
-        access: Option<&HumanSourceAccess<'_>>,
-        principal: &PrincipalRefV1,
-    ) -> anyhow::Result<AuthenticationMembershipSnapshotV1> {
         let key = principal.key()?;
         let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
-        let tx = match access {
-            Some(access) => {
-                self.begin_checked_scoped(&mut db, access, StoreOperationClass::Business)?
-            }
-            None => self.begin_checked(&mut db)?,
-        };
-        require_identity_read(&tx)?;
+        let tx = self.begin_checked(&mut db)?;
+        let snapshot = self.authentication_membership_snapshot_checked(&tx, principal, &key)?;
+        self.commit_checked(tx)?;
+        Ok(snapshot)
+    }
+
+    pub(crate) fn authentication_membership_snapshot_scoped(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        principal: &PrincipalRefV1,
+    ) -> anyhow::Result<AuthenticationMembershipSnapshotV1> {
+        let key = principal.key()?;
+        self.with_modern_read(access, |tx| {
+            self.authentication_membership_snapshot_checked(tx, principal, &key)
+        })
+    }
+
+    fn authentication_membership_snapshot_checked(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        principal: &PrincipalRefV1,
+        key: &str,
+    ) -> anyhow::Result<AuthenticationMembershipSnapshotV1> {
+        require_identity_read(tx)?;
         let account = json_row::<HumanAccountV1>(
-            &tx,
+            tx,
             "SELECT payload_json FROM identity_accounts WHERE principal_key=?1",
-            &key,
+            key,
         )?;
-        let authorization_revision = authorization_revision(&tx)?;
+        let authorization_revision = authorization_revision(tx)?;
         let mut memberships = Vec::new();
         if let Some(account) = &account {
             anyhow::ensure!(
@@ -1279,7 +1280,6 @@ impl Store {
                 }
             }
         }
-        self.commit_checked(tx)?;
         Ok(AuthenticationMembershipSnapshotV1 {
             account,
             memberships,

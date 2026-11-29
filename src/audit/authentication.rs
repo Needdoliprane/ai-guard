@@ -651,8 +651,6 @@ mod native_logout_tests;
 /// Private modern ports. Every mutation borrows the exact live WriteEpoch;
 /// capacity candidates remain accounting facts and cannot substitute for it.
 impl AuthenticationAudit {
-    // Owned authentication append variant; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn append_typed_owned(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
@@ -668,8 +666,6 @@ impl AuthenticationAudit {
             )?
             .receipt)
     }
-    // Owned authentication append variant; production wiring pending.
-    #[allow(dead_code)]
     fn append_owned(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
@@ -733,8 +729,6 @@ impl AuthenticationAudit {
             Some(candidates),
         )
     }
-    // Owned authentication append variant; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn begin_verified_initial_with_candidates_owned(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
@@ -756,8 +750,6 @@ impl AuthenticationAudit {
             Some(candidates),
         )
     }
-    // Owned authentication mutation variant; production wiring pending.
-    #[allow(dead_code)]
     fn mutate_owned(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
@@ -773,8 +765,6 @@ impl AuthenticationAudit {
             None,
         )
     }
-    // Owned authentication mutation variant; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn admit_session_owned(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
