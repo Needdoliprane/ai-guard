@@ -60,6 +60,23 @@ The provider mapping revision in the manifest input is a separate string.
 Provider reachability, browser trust and real Web and CLI sign-in need
 their own qualification on the selected provider.
 
+### Check native CLI admission
+
+`"$AIGUARD_BIN" human sso --gateway http://127.0.0.1:8787` first reads the gateway’s
+`/auth/oidc/cli-profile`. On this installation, `enabled:true` reports
+the configured provider and `native_admission_available:false` stops the
+CLI before it requests a ticket, contacts the provider or opens a browser.
+Use a CLI that recognizes this field. An older strict CLI rejects the response.
+With OIDC selected, the earlier owned gateway returned HTTP 503 on this route.
+Legacy profiles keep their existing response format. For human access, use a local credential already provisioned for the tenant
+or contact the operator.
+
+An authorized administrator reading `/api/v1/human/admin/configuration`
+sees `native_intent_only` for the `oidc` key on the `identity` axis when the gateway serves
+the profile and anonymous login tickets. `selected_unavailable` means
+Auth5 is selected but the gateway has no bound provider. The API documents
+ticket cancellation, expiry and audit failures. [OIDC API](../../api.md#profil-https-natif-store15auth5--native-store15auth5-https-profile)
+
 ## SSO reference and historical procedures
 
 The Keycloak and SSO examples below belong to the binaries, images
@@ -68,7 +85,9 @@ adoption and migration workflow. Retain existing configuration,
 audit data and backups.
 [V1 backup and restoration](../human-sources-maintenance/README.md#v1-backup-restore)
 
-**Earlier owned profile.** With the explicit [earlier owned human source profile](../../engineering/evidence/2026-11-13/human-sources-operator/README.md), selected OIDC configuration and AuthLedger5 are retained, while modern OIDC bearers and handlers remain closed. To adopt an existing installation, the [offline source workflow](../human-sources-maintenance/README.md) requires Store13/Auth4, configurationV2, its exact finite tenant capacity plan and explicit public CA bundle before13→14/4→5. It publishes the private activation used by `gateway --human-sources-activation`; it creates no person or credential and enables no SSO handler. The profile never reports selected OIDC as disabled. The legacy SSO procedure below does not qualify or activate that modern path.
+**Earlier owned profile.** The gateway in the 13 November evidence retained the selected OIDC configuration and AuthLedger5 and refused every OIDC route for that selection. [13 November profile](../../engineering/evidence/2026-11-13/human-sources-operator/README.md)
+
+For adoption on those earlier binaries, the [offline source workflow](../human-sources-maintenance/README.md) requires Store13/Auth4, configurationV2, its exact finite tenant capacity plan and explicit public CA bundle before13→14/4→5. It publishes the private activation used by `gateway --human-sources-activation`. Provisioning people and credentials is a separate step. For a fresh Store15/Auth5 installation, use the native preflight above.
 
 This guide describes the Rust OIDC configuration, the Web sign-in and the foreground human CLI. Use it with the matching ai-guard binary and built frontend. It does not configure Codex or Claude authentication: choose their subscription, API key or approved inference endpoint separately in the [provider guide](../providers/README.md).
 

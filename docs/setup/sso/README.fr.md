@@ -65,6 +65,26 @@ chaîne distincte. La disponibilité du fournisseur, la confiance du
 navigateur et la connexion réelle Web et CLI se qualifient séparément
 sur le fournisseur sélectionné.
 
+### Vérifier l’admission du CLI natif
+
+`"$AIGUARD_BIN" human sso --gateway http://127.0.0.1:8787` lit d’abord
+`/auth/oidc/cli-profile` sur le gateway. Sur cette installation,
+`enabled:true` indique le fournisseur configuré et
+`native_admission_available:false` arrête le CLI avant toute demande de
+ticket, tout contact avec le fournisseur ou toute ouverture du navigateur.
+Utilisez un CLI qui reconnaît ce champ. Un ancien CLI à lecture stricte
+rejette la réponse. Avec OIDC sélectionné, l’ancien gateway owned renvoyait
+HTTP 503 sur cette route. Le format des réponses legacy reste inchangé.
+Pour un accès humain, utilisez un credential local déjà provisionné pour
+le tenant ou contactez l’opérateur.
+
+Un administrateur autorisé à lire `/api/v1/human/admin/configuration`
+voit `native_intent_only` pour la clé `oidc` de l’axe `identity` lorsque le gateway sert le
+profil et les tickets anonymes de connexion. `selected_unavailable` indique
+qu’Auth5 est sélectionné mais que le gateway ne dispose pas du fournisseur
+lié. L’API précise l’annulation, l’expiration des tickets et les erreurs
+d’audit. [API OIDC](../../api.md#profil-https-natif-store15auth5--native-store15auth5-https-profile)
+
 ## Référence SSO et procédures historiques
 
 Les exemples Keycloak/SSO ci-dessous correspondent aux binaires, images
@@ -73,7 +93,9 @@ procédures d’adoption ou de migration. Conserver les configurations,
 les audits et les sauvegardes existants.
 [Sauvegarde et restauration V1](../human-sources-maintenance/README.fr.md#v1-backup-restore)
 
-**Périmètre de l’ancien profil.** Avec le [ancien profil de sources humaines possédées](../../engineering/evidence/2026-11-13/human-sources-operator/README.fr.md), configuration OIDC choisie et AuthLedger5 sont retenus, tandis que bearers/handlers OIDC modernes restent fermés. Pour adopter une installation existante, le [parcours de sources hors ligne](../human-sources-maintenance/README.fr.md) exige Store13/Auth4, configurationV2, son plan fini exact de capacité des tenants et son bundle public d'AC explicite avant13→14/4→5. Il publie l'activation privée utilisée par `gateway --human-sources-activation` ; il ne crée ni personne ni credential et n'active aucun handler SSO. Le profil n'annonce jamais désactivé un OIDC sélectionné. La procédure SSO legacy ci-dessous ne qualifie ni n'active cette voie moderne.
+**Périmètre de l’ancien profil.** Le gateway de la recette du 13 novembre conservait la configuration OIDC sélectionnée et AuthLedger5 et refusait toutes les routes OIDC pour cette sélection. [Profil du 13 novembre](../../engineering/evidence/2026-11-13/human-sources-operator/README.fr.md)
+
+Pour adopter des données avec ces anciens binaires, le [parcours de sources hors ligne](../human-sources-maintenance/README.fr.md) exige Store13/Auth4, configurationV2, son plan fini exact de capacité des tenants et son bundle public d'AC explicite avant13→14/4→5. Il publie l’activation privée utilisée par `gateway --human-sources-activation`. Le provisionnement des personnes et des credentials est une étape distincte. Pour une installation Store15/Auth5 neuve, utiliser le prévol natif ci-dessus.
 
 Ce guide décrit la configuration OIDC Rust, la connexion Web et le CLI humain au premier plan. Utilisez-le avec le binaire ai-guard correspondant et le frontend compilé. Il ne configure pas l’authentification Codex ou Claude : choisissez séparément leur abonnement, clé API ou endpoint d’inférence approuvé dans le [guide fournisseurs](../providers/README.fr.md).
 

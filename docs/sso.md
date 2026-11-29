@@ -28,6 +28,18 @@ et restent propres au tenant. Un résultat de préparation confirme la
 publication. Le démarrage et les connexions fournisseur ont leurs preuves
 propres. [Installation HTTPS native](setup/sso/README.fr.md#préparer-la-v1-native-avec-un-fournisseur-https-approuvé)
 
+Sur ce profil Store15/Auth5, le gateway sert la configuration publique du
+CLI et des tickets anonymes de connexion à usage unique. Le CLI s’arrête
+au prévol lorsque `native_admission_available` vaut `false`. La connexion
+Web et l’admission nominative via l’IdP restent à raccorder.
+[Prévol du CLI](setup/sso/README.fr.md#vérifier-ladmission-du-cli-natif)
+
+On this Store15/Auth5 profile, the gateway serves public CLI configuration
+and single-use anonymous login tickets. The CLI stops at preflight when
+`native_admission_available` is `false`. Web sign-in and named session
+admission through the IdP still require integration.
+[CLI preflight](setup/sso/README.md#check-native-cli-admission)
+
 ## Essayer sans configurer toute une infrastructure
 
 L'objectif est qu'une personne découvrant ai-guard puisse démarrer la pile avec une commande Compose documentée, fournir une seule clé API du fournisseur choisi, ouvrir le dashboard, exécuter une première tâche non destructive et retrouver son audit. Aucun compte cloud ai-guard ni clé pour les autres fournisseurs ne doit être requis. Les modes abonnement doivent également être pris en charge selon leurs prérequis propres, sans basculement silencieux vers une API payante.
