@@ -266,7 +266,11 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
 
     let tenants = load_owned_tenants(&ready.registry)?;
     let max_events = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG.parse()?;
-    let redactor = Redactor::new(vec![credential.clone()]);
+    let redactor = Redactor::new(vec![credential.clone()]).with_secrets(
+        tenants
+            .iter()
+            .flat_map(|tenant| [tenant.runner_token.clone(), tenant.viewer_token.clone()]),
+    );
     for _ in 0..2 {
         let loaded = load_owned_sources(
             &ready.manifest,
@@ -315,7 +319,16 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
             [HumanCapabilityV1::ReadMetadata]
         );
         let refused = router.oneshot(get(&tenants[0].runner_token)?).await?;
-        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(refused.into_body(), 4_096)
+            .await
+            .map_err(|_| anyhow::anyhow!("owned identity refusal body unavailable"))?;
+        let refusal: Value = serde_json::from_slice(&body)
+            .map_err(|_| anyhow::anyhow!("invalid owned identity refusal JSON"))?;
+        assert!(
+            refusal["error"]["code"].as_str() == Some("identity_unavailable"),
+            "unexpected owned identity refusal code"
+        );
     }
 
     assert!(initialize_native_owned_sqlite(&output, "tenant-a", operator()).is_err());
