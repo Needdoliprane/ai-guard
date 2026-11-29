@@ -93,7 +93,11 @@ fn auth5_manifest_substituted_inside_the_comparison_is_refused_on_both_paths() -
         let error = result
             .err()
             .with_context(|| format!("{path}: a substituted manifest must be refused"))?;
-        assert_eq!(error_class(&error), "owner/OwnerInvalid", "{path}");
+        assert_eq!(
+            error_class(&error),
+            "owner/human_authority_owner_invalid",
+            "{path}"
+        );
         assert!(!f.owner.admission_available(), "{path}");
         assert!(
             directory.join(format!("{MANIFEST}.preserved")).exists(),

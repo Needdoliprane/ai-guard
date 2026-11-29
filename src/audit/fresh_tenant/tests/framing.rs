@@ -126,7 +126,7 @@ fn a_manifest_substituted_before_the_call_is_refused_before_any_comparison() -> 
             .validate_connection(store, db, StoreOperationClass::Business)
             .err()
             .context("a substituted manifest must be refused")?;
-        assert_eq!(error_class(&error), "owner/OwnerInvalid");
+        assert_eq!(error_class(&error), "owner/human_authority_owner_invalid");
         assert_eq!(comparison_probe::started(), 0, "no comparison may start");
         assert!(!native.opened.owner.admission_available());
         Ok(())
@@ -145,7 +145,12 @@ fn substitutions_during_the_comparison_keep_the_unframed_refusal() -> anyhow::Re
             true,
             Some("audit database identity changed or disappeared"),
         ),
-        ("manifest.json", "owner/OwnerInvalid", false, None),
+        (
+            "manifest.json",
+            "owner/human_authority_owner_invalid",
+            false,
+            None,
+        ),
     ];
     for (name, class, admitting, check) in expected {
         for framed in [true, false] {
