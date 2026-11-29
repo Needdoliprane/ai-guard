@@ -1718,6 +1718,7 @@ fn target_command(
             organization_scope: "org-a".into(),
             active: true,
             launchers: vec![launcher.clone()],
+            execution: None,
         },
     }
 }

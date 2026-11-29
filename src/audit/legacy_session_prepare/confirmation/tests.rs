@@ -220,6 +220,7 @@ impl Fixture {
                             organization_scope: "fixture-org".into(),
                             active: true,
                             launchers: vec![principal.clone()],
+                            execution: None,
                         },
                         broker_id,
                         incarnation_id,

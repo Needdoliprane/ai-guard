@@ -111,6 +111,7 @@ impl Fixture {
                             installation_id: Uuid::new_v4().to_string(),
                             account_id: Uuid::new_v4().to_string(),
                         }],
+                        execution: None,
                     },
                     broker_id,
                     incarnation_id,

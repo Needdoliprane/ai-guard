@@ -15,7 +15,7 @@
 //! subject inside its own checked target transaction when it is wired.
 use super::*;
 use crate::broker_registry::owned_execution::{
-    OwnedExecutionErrorCodeV1 as ExecutionCode, OwnedExecutionTargetV1,
+    OwnedExecutionChecked, OwnedExecutionErrorCodeV1 as ExecutionCode, OwnedExecutionTargetV1,
 };
 
 /// Called only by the control transport gate for an exact execution target,
@@ -61,7 +61,7 @@ impl OwnedBrokerExecutionIdentity {
         permit: OwnedSemaphorePermit,
     ) -> OwnedBrokerExecutionWork {
         OwnedBrokerExecutionWork {
-            _identity: self.0,
+            identity: self.0,
             target,
             _permit: permit,
         }
@@ -71,9 +71,9 @@ impl OwnedBrokerExecutionIdentity {
 /// Private retained work, not a wire object: the proof, the target chosen by
 /// the gate's exact classification and the tenant's execution permit.
 pub(in crate::api) struct OwnedBrokerExecutionWork {
-    /// Retained for the response lifetime with its accepted usage. A wired
-    /// member uses it in its checked Store job; an unwired one only refuses.
-    _identity: OwnedBrokerSupervisionIdentity,
+    /// Retained for the response lifetime with its accepted usage; a wired
+    /// member uses it in its checked Store job.
+    identity: OwnedBrokerSupervisionIdentity,
     target: OwnedExecutionTargetV1,
     _permit: OwnedSemaphorePermit,
 }
@@ -82,5 +82,55 @@ impl OwnedBrokerExecutionWork {
     /// Target chosen by the transport gate's exact route classification.
     pub(in crate::api) fn target(&self) -> OwnedExecutionTargetV1 {
         self.target
+    }
+
+    /// Runs one member in its blocking Store job, in the same discovery
+    /// window and checked target transaction as the presence operations. The
+    /// job owns `Arc<Self>`, so the permit and the accepted usage outlive an
+    /// abandoned HTTP observer. Presence refusals are published under the
+    /// execution envelope; after a possible commit they are withheld.
+    pub(in crate::api) async fn run<T, F>(self: Arc<Self>, target: F) -> OwnedExecutionChecked<T>
+    where
+        T: Serialize + Send + 'static,
+        F: FnOnce(
+                &Store,
+                &HumanSourceAccess<'_>,
+                &OwnedBrokerWindow<'_>,
+                &OwnedRetainedSourceFacts,
+                &BrokerIdentityV1,
+            ) -> OwnedChecked<OwnedExecutionChecked<T>>
+            + Send
+            + 'static,
+    {
+        let mutating = self.target.operation().mutating();
+        let owned = Arc::clone(&self.identity.owned);
+        let shared = Arc::clone(&self.identity.state.io);
+        let tenant = Arc::clone(&self.identity.tenant.io);
+        let outcome = store_io::run(
+            shared,
+            Some(tenant),
+            store_io::Lane::Read,
+            true,
+            move || {
+                // The Arc retains the permit and the accepted usage in this
+                // actual job even if the response future is abandoned.
+                Ok(self.identity.revalidated(mutating, target))
+            },
+        )
+        .await;
+        let value = match outcome {
+            Ok(value) => value.map_err(ExecutionCode::from_supervision)?,
+            // Capacity is refused before dispatch: nothing ran.
+            Err((status, _)) if status == StatusCode::TOO_MANY_REQUESTS => {
+                return Err(ExecutionCode::ExecutionUnavailable);
+            }
+            // A failed job may have committed a mutation: withhold it.
+            Err(_) => return Err(ExecutionCode::ExecutionUnavailable.withheld(mutating)),
+        };
+        // Memory-only closing/admission check; no filesystem/SQLite on Tokio.
+        owned
+            .owned_health()
+            .map_err(|code| ExecutionCode::from_supervision(code).withheld(mutating))?;
+        value
     }
 }

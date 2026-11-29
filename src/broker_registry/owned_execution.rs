@@ -601,6 +601,13 @@ impl OwnedExecutionErrorCodeV1 {
     }
 }
 
+/// A closed code serializes as its stable wire string only.
+impl serde::Serialize for OwnedExecutionErrorCodeV1 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.code())
+    }
+}
+
 impl std::fmt::Display for OwnedExecutionErrorCodeV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.code())

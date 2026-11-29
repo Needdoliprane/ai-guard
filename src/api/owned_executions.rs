@@ -8,17 +8,22 @@
 //! target. Without them it refuses before any body, Store or audit work, like
 //! every other owned target the public router does not admit.
 //!
-//! Refusals are the closed execution envelope only. A member whose Store
-//! operation is not wired in this build answers `operation_not_available`:
-//! it never falls back to a presence route, a legacy runner route or another
-//! member, and it releases no quota, starts nothing and records nothing.
+//! Refusals are the closed execution envelope only. The launch inbox and the
+//! launch material are wired; a member whose Store operation is not wired in
+//! this build answers `operation_not_available`: it never falls back to a
+//! presence route, a legacy runner route or another member, and it releases
+//! no quota, starts nothing and records nothing.
 use super::*;
 use super::{
     auth::owned_broker_supervision::execution::OwnedBrokerExecutionWork,
     control_transport::OwnedExecutionRoute,
 };
-use crate::broker_registry::owned_execution::{
-    OwnedBrokerExecutionOperationV1 as Operation, OwnedExecutionErrorCodeV1 as Code,
+use crate::{
+    broker_registry::owned_execution::{
+        OwnedBrokerExecutionOperationV1 as Operation, OwnedExecutionChecked,
+        OwnedExecutionErrorCodeV1 as Code,
+    },
+    control::session_execution::OwnedLaunchInboxRequestV1,
 };
 
 pub(super) fn routes() -> Router<GatewayState> {
@@ -48,11 +53,11 @@ pub(super) fn refusal(code: Code) -> (StatusCode, Json<Value>) {
 }
 
 async fn serve(route: Operation, request: Request) -> Response {
-    let (parts, _body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     // A request without the gate's marker and work for this exact target
     // (public router, non-owned gateway, other method or query) is refused
     // like any other unadopted owned target, before body, Store or audit work.
-    let Some(_work) = admitted(route, &parts) else {
+    let Some(work) = admitted(route, &parts) else {
         return super::human_sources::unavailable().into_response();
     };
     // Ambiguous browser-origin headers are refused, as for the presence
@@ -62,9 +67,73 @@ async fn serve(route: Operation, request: Request) -> Response {
     {
         return refusal(Code::Forbidden).into_response();
     }
-    // No member is wired in this build: each owner connects its own checked
-    // Store operation behind this exact classification.
-    refusal(Code::OperationNotAvailable).into_response()
+    match operate(route, work, body).await {
+        Ok(response) => response,
+        Err(code) => refusal(code).into_response(),
+    }
+}
+
+/// Dispatch of the wired members. A member whose owner has not connected its
+/// checked Store operation in this build answers `operation_not_available`.
+async fn operate(
+    route: Operation,
+    work: Arc<OwnedBrokerExecutionWork>,
+    body: Body,
+) -> OwnedExecutionChecked<Response> {
+    let target = work.target();
+    // The gate already buffered the bounded body; a GET admits zero bytes.
+    let bytes = axum::body::to_bytes(body, route.request_limit())
+        .await
+        .map_err(|_| Code::InvalidRequest)?;
+    match route {
+        Operation::LaunchInbox => {
+            let request: OwnedLaunchInboxRequestV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            let page = work
+                .run(move |store, access, window, facts, broker| {
+                    store.owned_launch_inbox(access, window, facts, broker, &request)
+                })
+                .await?;
+            published(route, &page)
+        }
+        Operation::LaunchMaterial => {
+            let launch = target.launch_operation_id().ok_or(Code::InvalidRequest)?;
+            let material = work
+                .run(move |store, access, window, facts, broker| {
+                    store.owned_launch_material(access, window, facts, broker, launch)
+                })
+                .await?;
+            published(route, &material)
+        }
+        Operation::InitialDecision
+        | Operation::SupervisedReservation
+        | Operation::WorkerTransition
+        | Operation::Arm
+        | Operation::ArmRead
+        | Operation::WorkerClaim
+        | Operation::HelperClaim
+        | Operation::HelperObservation
+        | Operation::HelperCleanup
+        | Operation::ExportRequest
+        | Operation::ExecutionEvents
+        | Operation::ProviderActivity => Err(Code::OperationNotAvailable),
+    }
+}
+
+/// Bounded JSON publication of a committed, screened positive DTO, exactly as
+/// produced; an unpublishable value is refused, never truncated or masked.
+fn published<T: serde::Serialize>(route: Operation, value: &T) -> OwnedExecutionChecked<Response> {
+    let unpublishable = Code::ResponseUnpublishable;
+    let bytes = serde_json::to_vec(value).map_err(|_| unpublishable)?;
+    if bytes.len() > route.response_limit() {
+        return Err(unpublishable);
+    }
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(response)
 }
 
 /// The private route marker and the retained work attached by the transport

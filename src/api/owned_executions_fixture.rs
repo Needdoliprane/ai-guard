@@ -6,18 +6,35 @@
 //! opens the same union and rebuilds its candidate index.
 use super::*;
 use crate::{
+    audit::HumanSourceAccess,
     broker_registry::BrokerRuntimeKindV1,
-    human_authority::broker_identity::{
-        BrokerEnrollmentRequestV1, BrokerIdentityBackupV1, BrokerIdentityMaintenance,
-        BrokerSelectionV1,
+    control::{
+        NetworkV1, RestartPolicyV1, RuntimeKindV1, SecurityPresetV1,
+        session_control::{
+            ProvisionSessionLaunchTargetV1, SessionLaunchPrepareRequestV1, SessionLaunchReceiptV1,
+            SessionLaunchRequestV1, SessionLaunchTargetRecordV1,
+        },
+        session_execution::{SessionExecutionTargetV1, SessionLaunchTemplateV1},
     },
+    human_authority::{
+        broker_identity::{
+            BrokerEnrollmentRequestV1, BrokerIdentityBackupV1, BrokerIdentityMaintenance,
+            BrokerSelectionV1,
+        },
+        startup::HumanOwnedStartupBundle,
+    },
+    identity::{ContextModeV1, PrincipalRefV1},
+    model::CommandSpec,
 };
+use anyhow::Context;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+use uuid::Uuid;
 
 pub(crate) const TENANT_A: &str = "tenant-a";
 pub(crate) const TENANT_B: &str = "tenant-b";
@@ -27,8 +44,23 @@ pub(crate) const GATEWAY_ORIGIN: &str = "http://127.0.0.1:18787";
 
 /// One enrolled owned broker: its private bearer and its public handoff.
 pub(crate) struct EnrolledBroker {
+    pub(crate) broker_id: Uuid,
     pub(crate) bearer: String,
     pub(crate) enrollment: Value,
+}
+
+/// Committed launches of the offline catalogue phase, by fixture role.
+pub(crate) struct FixtureLaunches {
+    /// Tenant A, current version 2 target designating broker A.
+    pub(crate) a_open: SessionLaunchReceiptV1,
+    /// Tenant A, launched on revision 1, then re-provisioned at revision 2.
+    pub(crate) a_reprovisioned: SessionLaunchReceiptV1,
+    /// Tenant A, version 1 catalogue target without execution content.
+    pub(crate) a_catalogue_only: SessionLaunchReceiptV1,
+    /// Tenant A, version 2 target designating another broker.
+    pub(crate) a_other_broker: SessionLaunchReceiptV1,
+    /// Tenant B, current version 2 target designating broker B.
+    pub(crate) b_open: SessionLaunchReceiptV1,
 }
 
 pub(crate) struct NativeBrokerFixture {
@@ -37,6 +69,223 @@ pub(crate) struct NativeBrokerFixture {
     pub(crate) state: GatewayState,
     pub(crate) broker_a: EnrolledBroker,
     pub(crate) broker_b: EnrolledBroker,
+    pub(crate) launches: FixtureLaunches,
+}
+
+fn operator(issuer: &str, tenant: &str) -> anyhow::Result<PrincipalRefV1> {
+    Ok(serde_json::from_value(json!({
+        "kind": "human_oidc",
+        "issuer": issuer,
+        "subject": format!("{tenant}-operator"),
+    }))?)
+}
+
+pub(crate) fn fixture_template() -> SessionLaunchTemplateV1 {
+    SessionLaunchTemplateV1 {
+        version: 1,
+        command: CommandSpec {
+            argv: vec!["/bin/true".into()],
+            cwd: "/workspace".into(),
+        },
+        profile: "strict".into(),
+        runtime_kind: RuntimeKindV1::Docker,
+        authority_id: "0d1e2f30-4152-4637-8849-5a6b7c8d9e0f".into(),
+        image_ref: "ai-guard/worker:fixture".into(),
+        image_id: format!("sha256:{}", "a".repeat(64)),
+        network: NetworkV1::None,
+        cpu_millis: 2000,
+        memory_bytes: 1_073_741_824,
+        pids_limit: 256,
+        timeout_seconds: 60,
+        security_preset: SecurityPresetV1::FixedSandboxV2,
+        restart_policy: RestartPolicyV1::No,
+        workspace_import_policy_version: 1,
+        provider: "generic".into(),
+        capture_output: false,
+    }
+}
+
+/// Offline catalogue session of one tenant source in the maintenance union:
+/// provisions targets and commits nominative launches through the real Store
+/// entries, before any gateway opens the same union.
+struct Catalogue<'a> {
+    bundle: &'a HumanOwnedStartupBundle,
+    tenant: &'static str,
+    principal: PrincipalRefV1,
+}
+
+impl Catalogue<'_> {
+    fn source(&self) -> anyhow::Result<(crate::human_authority::OwnedSourceToken, &Store)> {
+        let source_id = self
+            .bundle
+            .owner
+            .closure()
+            .sources
+            .iter()
+            .find(|source| source.tenant_id.as_deref() == Some(self.tenant))
+            .context("fixture tenant source absent")?
+            .source_id;
+        Ok((
+            self.bundle.owner.source_token(source_id)?,
+            self.bundle
+                .stores
+                .get(&source_id)
+                .context("fixture tenant store absent")?,
+        ))
+    }
+
+    fn provision(
+        &self,
+        target_id: Uuid,
+        revision: u64,
+        execution: Option<SessionExecutionTargetV1>,
+    ) -> anyhow::Result<()> {
+        let (token, store) = self.source()?;
+        let epoch = self.bundle.owner.try_write_epoch()?;
+        store.provision_session_launch_target_scoped(
+            &epoch,
+            &token,
+            &ProvisionSessionLaunchTargetV1 {
+                version: 1,
+                operation_id: Uuid::new_v4(),
+                expected_revision: revision - 1,
+                target: SessionLaunchTargetRecordV1 {
+                    version: if execution.is_some() { 2 } else { 1 },
+                    launch_target_id: target_id,
+                    revision,
+                    tenant_id: self.tenant.into(),
+                    organization_scope: format!("org-{}", &self.tenant[self.tenant.len() - 1..]),
+                    active: true,
+                    launchers: vec![self.principal.clone()],
+                    execution,
+                },
+            },
+        )?;
+        Ok(())
+    }
+
+    fn launch(&self, target_id: Uuid, revision: u64) -> anyhow::Result<SessionLaunchReceiptV1> {
+        let (token, store) = self.source()?;
+        let current = || -> anyhow::Result<_> {
+            let epoch = self.bundle.owner.try_read_epoch()?;
+            let access = HumanSourceAccess::read(&epoch, &token)?;
+            let membership = store
+                .identity_memberships_scoped(&access, &self.principal)?
+                .into_iter()
+                .next()
+                .context("fixture operator membership absent")?;
+            let revision = store.identity_authorization_revision_scoped(&access)?;
+            let generation = store.modern_discovery_generation(&access)?;
+            let scope = crate::identity::authorize_context(
+                &self.principal,
+                &membership,
+                ContextModeV1::Personal,
+                membership.revision,
+            )
+            .map_err(|failure| anyhow::anyhow!("fixture operator context refused: {failure:?}"))?
+            .at_authorization_revision(revision);
+            Ok((scope, generation))
+        };
+        let expires_at = (chrono::Utc::now() + chrono::Duration::hours(4))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let (scope, generation) = current()?;
+        let epoch = self.bundle.owner.try_write_epoch()?;
+        let (preparation, _) = store.modern_session_launch_prepare(
+            &epoch,
+            &token,
+            &scope,
+            &SessionLaunchPrepareRequestV1 {
+                version: 1,
+                operation_id: Uuid::new_v4(),
+                launch_target_id: target_id,
+                expected_target_revision: revision,
+                expires_at,
+            },
+            generation,
+        )?;
+        drop(epoch);
+        let (scope, generation) = current()?;
+        let epoch = self.bundle.owner.try_write_epoch()?;
+        let (launch, _) = store.modern_session_launch(
+            &epoch,
+            &token,
+            &scope,
+            &SessionLaunchRequestV1 {
+                version: 1,
+                operation_id: Uuid::new_v4(),
+                launch_target_id: target_id,
+                expected_target_revision: revision,
+                preparation_operation_id: preparation.operation_id,
+                preparation_input_hash: preparation.input_hash.clone(),
+            },
+            generation,
+        )?;
+        Ok(launch)
+    }
+}
+
+fn execution(broker_id: Uuid, profile: &str) -> SessionExecutionTargetV1 {
+    SessionExecutionTargetV1 {
+        version: 1,
+        broker_id,
+        broker_profile_id: profile.into(),
+        source_identity_hash: "b".repeat(64),
+        template: fixture_template(),
+    }
+}
+
+fn catalogue(
+    root: &Path,
+    issuer: &str,
+    broker_a: Uuid,
+    broker_b: Uuid,
+) -> anyhow::Result<FixtureLaunches> {
+    let (bundle, _technical) = crate::setup::open_owned_maintenance_fixture(root)?;
+    let a = Catalogue {
+        bundle: &bundle,
+        tenant: TENANT_A,
+        principal: operator(issuer, TENANT_A)?,
+    };
+    let b = Catalogue {
+        bundle: &bundle,
+        tenant: TENANT_B,
+        principal: operator(issuer, TENANT_B)?,
+    };
+    let mut targets = BTreeMap::new();
+    for role in ["open", "reprovisioned", "catalogue", "other"] {
+        targets.insert(role, Uuid::new_v4());
+    }
+    a.provision(targets["open"], 1, Some(execution(broker_a, "local-a")))?;
+    a.provision(
+        targets["reprovisioned"],
+        1,
+        Some(execution(broker_a, "local-a")),
+    )?;
+    a.provision(targets["catalogue"], 1, None)?;
+    a.provision(
+        targets["other"],
+        1,
+        Some(execution(Uuid::new_v4(), "local-other")),
+    )?;
+    let a_open = a.launch(targets["open"], 1)?;
+    let a_reprovisioned = a.launch(targets["reprovisioned"], 1)?;
+    a.provision(
+        targets["reprovisioned"],
+        2,
+        Some(execution(broker_a, "local-a")),
+    )?;
+    let a_catalogue_only = a.launch(targets["catalogue"], 1)?;
+    let a_other_broker = a.launch(targets["other"], 1)?;
+    let target_b = Uuid::new_v4();
+    b.provision(target_b, 1, Some(execution(broker_b, "local-b")))?;
+    let b_open = b.launch(target_b, 1)?;
+    Ok(FixtureLaunches {
+        a_open,
+        a_reprovisioned,
+        a_catalogue_only,
+        a_other_broker,
+        b_open,
+    })
 }
 
 fn private_directory(path: &Path) -> anyhow::Result<()> {
@@ -79,6 +328,7 @@ fn backup(root: &Path, tenant: &str, backups: &Path) -> anyhow::Result<BrokerIde
 
 fn enrollment_request(
     tenant: &str,
+    broker_id: Uuid,
     backup: BrokerIdentityBackupV1,
     plan_dir: PathBuf,
 ) -> BrokerEnrollmentRequestV1 {
@@ -86,7 +336,7 @@ fn enrollment_request(
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     BrokerEnrollmentRequestV1 {
         tenant_id: tenant.into(),
-        broker: BrokerSelectionV1::New,
+        broker: BrokerSelectionV1::Existing(broker_id),
         authority_id: format!("{tenant}-local-docker"),
         runtime_kind: BrokerRuntimeKindV1::Docker,
         lease_seconds: 60,
@@ -99,14 +349,22 @@ fn enrollment_request(
     }
 }
 
-fn enrolled(plan_dir: &Path) -> anyhow::Result<EnrolledBroker> {
+fn enrolled(plan_dir: &Path, broker_id: Uuid) -> anyhow::Result<EnrolledBroker> {
     let bearer = fs::read_to_string(plan_dir.join("bearer"))?;
     let bearer = bearer
         .strip_suffix('\n')
         .ok_or_else(|| anyhow::anyhow!("fixture bearer framing differs"))?
         .to_owned();
-    let enrollment = serde_json::from_slice(&fs::read(plan_dir.join("enrollment.json"))?)?;
-    Ok(EnrolledBroker { bearer, enrollment })
+    let enrollment: Value = serde_json::from_slice(&fs::read(plan_dir.join("enrollment.json"))?)?;
+    anyhow::ensure!(
+        enrollment["subject"]["broker_id"] == broker_id.to_string(),
+        "fixture enrollment names another broker"
+    );
+    Ok(EnrolledBroker {
+        broker_id,
+        bearer,
+        enrollment,
+    })
 }
 
 impl NativeBrokerFixture {
@@ -118,6 +376,17 @@ impl NativeBrokerFixture {
         let config: Value = serde_json::from_str(include_str!(
             "../../docs/setup/sso/examples/gateway.https.json"
         ))?;
+        let issuer = config["gateway"]["provider"]["issuer"]
+            .as_str()
+            .context("fixture issuer absent")?
+            .to_owned();
+        let identity = |tenant: &str| {
+            json!({
+                "principal": {"kind": "human_oidc", "issuer": issuer, "subject": format!("{tenant}-operator")},
+                "display_name": format!("Fixture operator {tenant}"),
+                "capabilities": ["launch_session"],
+            })
+        };
         let manifest = json!({
             "version": 2,
             "gateway": config["gateway"],
@@ -125,11 +394,15 @@ impl NativeBrokerFixture {
             "capacity_plan": config["authentication_audit"]["capacity_plan"],
             "ca_bundle_pem": include_str!("../../tests/diagnose_support/fixtures/public-test-root.pem"),
             "tenants": [
-                {"tenant_id": TENANT_A, "organization_id": "org-a", "identities": []},
-                {"tenant_id": TENANT_B, "organization_id": "org-b", "identities": []},
+                {"tenant_id": TENANT_A, "organization_id": "org-a", "identities": [identity(TENANT_A)]},
+                {"tenant_id": TENANT_B, "organization_id": "org-b", "identities": [identity(TENANT_B)]},
             ],
         });
         crate::setup::prepare_owned_gateway_fixture(&root, manifest)?;
+        let (broker_a_id, broker_b_id) = (Uuid::new_v4(), Uuid::new_v4());
+        // Offline catalogue: targets, preparations and launches are committed
+        // before the enrollment session and before any gateway start.
+        let launches = catalogue(&root, &issuer, broker_a_id, broker_b_id)?;
         let backups = files.path().join("backups");
         let plans = files.path().join("plans");
         private_directory(&backups)?;
@@ -140,11 +413,21 @@ impl NativeBrokerFixture {
         {
             let (bundle, technical) = crate::setup::open_owned_maintenance_fixture(&root)?;
             let maintenance = BrokerIdentityMaintenance::open(bundle, technical)?;
-            maintenance.enroll(enrollment_request(TENANT_A, backup_a, plans.join("a")))?;
-            maintenance.enroll(enrollment_request(TENANT_B, backup_b, plans.join("b")))?;
+            maintenance.enroll(enrollment_request(
+                TENANT_A,
+                broker_a_id,
+                backup_a,
+                plans.join("a"),
+            ))?;
+            maintenance.enroll(enrollment_request(
+                TENANT_B,
+                broker_b_id,
+                backup_b,
+                plans.join("b"),
+            ))?;
         }
-        let broker_a = enrolled(&plans.join("a"))?;
-        let broker_b = enrolled(&plans.join("b"))?;
+        let broker_a = enrolled(&plans.join("a"), broker_a_id)?;
+        let broker_b = enrolled(&plans.join("b"), broker_b_id)?;
         let state = crate::setup::open_owned_gateway_fixture(&root)?;
         Ok(Self {
             _files: files,
@@ -152,6 +435,7 @@ impl NativeBrokerFixture {
             state,
             broker_a,
             broker_b,
+            launches,
         })
     }
 

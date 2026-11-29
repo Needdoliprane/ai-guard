@@ -1,0 +1,282 @@
+//! Store entries of the owned broker-execution profile for the native launch
+//! chain (`broker_execution_owned_v1`). Each entry runs in one checked owned
+//! transaction of the authenticated broker's retained source: the same bearer
+//! is re-authenticated inside the discovery window, the broker grant and
+//! binding are revalidated and the engaged subject is rebuilt before any
+//! launch data is read. The presence proof's refusals stay in the outer
+//! result; refusals proper to execution are the inner, closed result.
+//!
+//! Reading a launch grants nothing. The material is a hint for the broker's
+//! durable journal; the decision, the reservation and every start claim
+//! revalidate their own authority at their effect point.
+use super::owned_supervision::{OwnedProof, classify};
+use crate::{
+    audit::{HumanSourceAccess, OwnedBrokerWindow, OwnedRetainedSourceFacts, Store},
+    broker_registry::{
+        BrokerIdentityV1, owned_execution::OwnedExecutionErrorCodeV1 as ExecutionCode,
+        owned_supervision::OwnedChecked,
+    },
+    control::{
+        session_control::{SessionLaunchReceiptV1, SessionLaunchTargetRecordV1},
+        session_execution::{
+            OwnedLaunchInboxEntryV1, OwnedLaunchInboxPageV1, OwnedLaunchInboxRequestV1,
+            OwnedLaunchMaterialV1, SessionExecutionTargetV1,
+        },
+    },
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+
+/// Outcome of an execution entry: the outer result is the shared owned proof
+/// and transaction, the inner one the closed execution refusal.
+pub(crate) type OwnedExecutionOutcome<T> = OwnedChecked<Result<T, ExecutionCode>>;
+
+/// A committed launch as retained by the launch transaction.
+struct RetainedLaunch {
+    event_seq: i64,
+    event_hash: String,
+    receipt: SessionLaunchReceiptV1,
+}
+
+fn retained_launch(db: &Connection, operation_id: &str) -> anyhow::Result<Option<RetainedLaunch>> {
+    let row: Option<(i64, String, String)> = db
+        .query_row(
+            "SELECT event_seq,event_hash,receipt_json FROM session_launches WHERE operation_id=?1",
+            [operation_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(event_seq, event_hash, receipt)| {
+        Ok(RetainedLaunch {
+            event_seq,
+            event_hash,
+            receipt: serde_json::from_str(&receipt)?,
+        })
+    })
+    .transpose()
+}
+
+impl RetainedLaunch {
+    /// The receipt names its own audit event, and that event is the exact
+    /// durable one of the chain. A divergence is an integrity failure.
+    fn verify(&self, db: &Connection, operation_id: &str) -> anyhow::Result<()> {
+        let chained: Option<String> = db
+            .query_row(
+                "SELECT hash FROM events WHERE seq=?1",
+                [self.event_seq],
+                |row| row.get(0),
+            )
+            .optional()?;
+        anyhow::ensure!(
+            chained.as_deref() == Some(self.event_hash.as_str())
+                && self.receipt.audit_seq == self.event_seq
+                && self.receipt.audit_hash == self.event_hash
+                && self.receipt.operation_id.to_string() == operation_id
+                && self.receipt.version == 1,
+            "retained session launch differs from its audit event"
+        );
+        Ok(())
+    }
+
+    fn expired(&self, now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool> {
+        let deadline = chrono::DateTime::parse_from_rfc3339(&self.receipt.conversation.expires_at)?
+            .with_timezone(&chrono::Utc);
+        Ok(deadline <= now)
+    }
+}
+
+/// The execution content of the exact target revision a launch engaged, when
+/// that revision is still current and active and designates this broker. A
+/// changed revision closes the launch; a target that designates another
+/// broker, or carries no execution content, is absent for this broker.
+fn designated(
+    db: &Connection,
+    receipt: &SessionLaunchReceiptV1,
+    broker_id: &str,
+) -> anyhow::Result<Result<SessionExecutionTargetV1, ExecutionCode>> {
+    let row: Option<(i64, bool, String)> = db
+        .query_row(
+            "SELECT revision,active,payload_json FROM session_launch_targets WHERE launch_target_id=?1",
+            [receipt.launch_target_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((revision, active, payload)) = row else {
+        return Ok(Err(ExecutionCode::NotFound));
+    };
+    let record: SessionLaunchTargetRecordV1 = serde_json::from_str(&payload)?;
+    record.validate()?;
+    anyhow::ensure!(
+        u64::try_from(revision)? == record.revision
+            && active == record.active
+            && record.launch_target_id == receipt.launch_target_id,
+        "session launch target projection differs from its record"
+    );
+    if record.revision != receipt.target_revision {
+        return Ok(Err(ExecutionCode::LaunchClosed));
+    }
+    let Some(execution) = record.execution else {
+        return Ok(Err(ExecutionCode::NotFound));
+    };
+    if execution.broker_id.to_string() != broker_id {
+        return Ok(Err(ExecutionCode::NotFound));
+    }
+    if !record.active {
+        return Ok(Err(ExecutionCode::LaunchClosed));
+    }
+    Ok(Ok(execution))
+}
+
+fn namespace(db: &Connection) -> anyhow::Result<Uuid> {
+    let namespace: String = db.query_row(
+        "SELECT namespace_uuid FROM control_meta WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(Uuid::parse_str(&namespace)?)
+}
+
+impl Store {
+    /// Exact material of one launch for its designated, authenticated broker.
+    /// An expired, revoked or re-provisioned launch is closed; a launch of
+    /// another broker, another tenant or none at all is absent.
+    pub(crate) fn owned_launch_material(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        launch_operation_id: Uuid,
+    ) -> OwnedExecutionOutcome<OwnedLaunchMaterialV1> {
+        if launch_operation_id.is_nil() {
+            return Ok(Err(ExecutionCode::InvalidRequest));
+        }
+        let proof = OwnedProof::Windowed(window, identity);
+        self.owned_business(access, &proof, false, |tx, clock| {
+            let fail = |error: anyhow::Error| classify(self, &error);
+            let current = self.owned_current(tx, clock, facts, identity)?;
+            if !crate::audit::session_prepare::installed(tx).map_err(fail)? {
+                return Ok(Err(ExecutionCode::FormatNotAdmitted));
+            }
+            let operation = launch_operation_id.to_string();
+            let Some(launch) = retained_launch(tx, &operation).map_err(fail)? else {
+                return Ok(Err(ExecutionCode::NotFound));
+            };
+            launch.verify(tx, &operation).map_err(fail)?;
+            let execution =
+                match designated(tx, &launch.receipt, &current.broker.broker_id).map_err(fail)? {
+                    Ok(execution) => execution,
+                    Err(code) => return Ok(Err(code)),
+                };
+            if launch.expired(clock.at()).map_err(fail)? {
+                return Ok(Err(ExecutionCode::LaunchClosed));
+            }
+            let receipt = launch.receipt;
+            let material = OwnedLaunchMaterialV1 {
+                version: 1,
+                launch_operation_id,
+                launch_id: receipt.launch_id,
+                session_id: Uuid::parse_str(&receipt.session_id)
+                    .map_err(|error| fail(error.into()))?,
+                launch_target_id: receipt.launch_target_id,
+                target_revision: receipt.target_revision,
+                control_namespace_uuid: namespace(tx).map_err(fail)?,
+                launch_audit_seq: receipt.audit_seq,
+                launch_audit_hash: receipt.audit_hash,
+                expires_at: receipt.conversation.expires_at,
+                execution,
+            };
+            material.validate().map_err(fail)?;
+            self.owned_public(&material)?;
+            Ok(Ok(material))
+        })
+    }
+
+    /// Bounded page of the unexpired launches designated to the authenticated
+    /// broker, after a launch audit sequence. Rows designating another broker
+    /// are scanned and skipped, so a short page may still have a successor.
+    pub(crate) fn owned_launch_inbox(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        request: &OwnedLaunchInboxRequestV1,
+    ) -> OwnedExecutionOutcome<OwnedLaunchInboxPageV1> {
+        if request.validate().is_err() {
+            return Ok(Err(ExecutionCode::InvalidRequest));
+        }
+        let proof = OwnedProof::Windowed(window, identity);
+        self.owned_business(access, &proof, false, |tx, clock| {
+            let fail = |error: anyhow::Error| classify(self, &error);
+            let current = self.owned_current(tx, clock, facts, identity)?;
+            if !crate::audit::session_prepare::installed(tx).map_err(fail)? {
+                return Ok(Err(ExecutionCode::FormatNotAdmitted));
+            }
+            let scanned =
+                scan_launches(tx, request.after_seq.unwrap_or(0), request.limit).map_err(fail)?;
+            let full = scanned.len() == request.limit as usize;
+            let mut entries = Vec::new();
+            let mut last = None;
+            for (operation, launch) in scanned {
+                last = Some(launch.event_seq);
+                launch.verify(tx, &operation).map_err(fail)?;
+                let designated = designated(tx, &launch.receipt, &current.broker.broker_id)
+                    .map_err(fail)?
+                    .is_ok();
+                if !designated || launch.expired(clock.at()).map_err(fail)? {
+                    continue;
+                }
+                let receipt = launch.receipt;
+                entries.push(OwnedLaunchInboxEntryV1 {
+                    launch_operation_id: receipt.operation_id,
+                    session_id: Uuid::parse_str(&receipt.session_id)
+                        .map_err(|error| fail(error.into()))?,
+                    launch_target_id: receipt.launch_target_id,
+                    target_revision: receipt.target_revision,
+                    launch_audit_seq: receipt.audit_seq,
+                });
+            }
+            let page = OwnedLaunchInboxPageV1 {
+                version: 1,
+                entries,
+                next_after_seq: if full { last } else { None },
+            };
+            self.owned_public(&page)?;
+            Ok(Ok(page))
+        })
+    }
+}
+
+fn scan_launches(
+    db: &Connection,
+    after_seq: i64,
+    limit: u32,
+) -> anyhow::Result<Vec<(String, RetainedLaunch)>> {
+    let mut statement = db.prepare(
+        "SELECT operation_id,event_seq,event_hash,receipt_json FROM session_launches
+         WHERE event_seq>?1 ORDER BY event_seq LIMIT ?2",
+    )?;
+    let rows = statement
+        .query_map(params![after_seq, i64::from(limit)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(operation, event_seq, event_hash, receipt)| {
+            Ok((
+                operation,
+                RetainedLaunch {
+                    event_seq,
+                    event_hash,
+                    receipt: serde_json::from_str(&receipt)?,
+                },
+            ))
+        })
+        .collect()
+}

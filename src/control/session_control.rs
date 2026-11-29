@@ -1059,6 +1059,12 @@ pub struct SessionLaunchReceiptV1 {
 /// One operator-provisioned opaque launch target of the owned source catalog.
 /// The server resolves authorization from this record; the browser only names
 /// the target and its expected revision. Launchers are sorted canonical humans.
+///
+/// Version 1 is a catalogue entry only. Version 2 also carries the native
+/// execution content of the revision (decision D2 of 29 November 2026); only
+/// a version 2 target can be read or executed by its designated broker. A
+/// version 1 record serializes without the field, so its bytes and hashes
+/// are unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionLaunchTargetRecordV1 {
@@ -1069,15 +1075,20 @@ pub struct SessionLaunchTargetRecordV1 {
     pub organization_scope: String,
     pub active: bool,
     pub launchers: Vec<PrincipalRefV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<super::session_execution::SessionExecutionTargetV1>,
 }
 
 impl SessionLaunchTargetRecordV1 {
     pub fn validate(&self) -> anyhow::Result<()> {
         invalid(
-            self.version == 1
+            matches!((self.version, &self.execution), (1, None) | (2, Some(_)))
                 && !self.launch_target_id.is_nil()
                 && (1..=i64::MAX as u64).contains(&self.revision),
         )?;
+        if let Some(execution) = &self.execution {
+            execution.validate()?;
+        }
         bounded(&self.tenant_id, 128)?;
         bounded(&self.organization_scope, 128)?;
         invalid(

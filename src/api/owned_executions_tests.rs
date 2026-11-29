@@ -288,6 +288,13 @@ async fn enrolled_owned_brokers_are_admitted_and_every_unwired_member_refuses_cl
     let router = super::super::control_transport::router(fixture.state.clone());
     for broker in [&fixture.broker_a, &fixture.broker_b] {
         for target in targets() {
+            if matches!(
+                target.operation(),
+                Operation::LaunchInbox | Operation::LaunchMaterial
+            ) {
+                // Wired members: their own tests below.
+                continue;
+            }
             let method = target.operation().method();
             let path = target.path();
             let (status, body) = send_complete(&router, method, &path, &broker.bearer).await;
@@ -319,5 +326,258 @@ async fn enrolled_owned_brokers_are_admitted_and_every_unwired_member_refuses_cl
         identity["subject"]["broker_id"],
         fixture.broker_a.enrollment["subject"]["broker_id"]
     );
+    Ok(())
+}
+
+async fn exchange(
+    router: &Router,
+    method: &str,
+    path: &str,
+    bearer: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = axum::http::Request::builder()
+        .method(Method::from_bytes(method.as_bytes()).unwrap())
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+    let body = match body {
+        Some(body) => {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(&body).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let response = tokio::time::timeout(
+        Duration::from_secs(60),
+        router.clone().oneshot(request.body(body).unwrap()),
+    )
+    .await
+    .expect("an admitted execution member must answer")
+    .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn material_path(launch: uuid::Uuid) -> String {
+    Target::launch(Operation::LaunchMaterial, launch)
+        .unwrap()
+        .path()
+}
+
+fn inbox_path() -> String {
+    Target::broker(Operation::LaunchInbox).unwrap().path()
+}
+
+#[tokio::test]
+async fn launch_material_reaches_only_the_designated_broker_of_the_engaged_revision()
+-> anyhow::Result<()> {
+    use crate::control::session_execution::OwnedLaunchMaterialV1;
+    let fixture = super::fixture::NativeBrokerFixture::new()?;
+    let router = super::super::control_transport::router(fixture.state.clone());
+    let launches = &fixture.launches;
+    let a = &fixture.broker_a.bearer;
+    let b = &fixture.broker_b.bearer;
+
+    let (status, body) = exchange(
+        &router,
+        "GET",
+        &material_path(launches.a_open.operation_id),
+        a,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let material: OwnedLaunchMaterialV1 = serde_json::from_value(body.clone())?;
+    material.validate()?;
+    assert_eq!(material.launch_operation_id, launches.a_open.operation_id);
+    assert_eq!(material.session_id.to_string(), launches.a_open.session_id);
+    assert_eq!(material.launch_id, launches.a_open.launch_id);
+    assert_eq!(material.launch_target_id, launches.a_open.launch_target_id);
+    assert_eq!(material.target_revision, 1);
+    assert_eq!(material.launch_audit_seq, launches.a_open.audit_seq);
+    assert_eq!(material.launch_audit_hash, launches.a_open.audit_hash);
+    assert_eq!(material.execution.broker_id, fixture.broker_a.broker_id);
+    assert_eq!(
+        material.execution.template,
+        super::fixture::fixture_template()
+    );
+    let request = material.decision_request()?;
+    assert_eq!(
+        request.session_id.as_deref(),
+        Some(launches.a_open.session_id.as_str())
+    );
+    // A read changes nothing: the same material is served again.
+    let (status, again) = exchange(
+        &router,
+        "GET",
+        &material_path(launches.a_open.operation_id),
+        a,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again, body);
+
+    for (launch, bearer, status, code, context) in [
+        (
+            launches.a_reprovisioned.operation_id,
+            a,
+            StatusCode::CONFLICT,
+            Code::LaunchClosed,
+            "target re-provisioned after the launch",
+        ),
+        (
+            launches.a_catalogue_only.operation_id,
+            a,
+            StatusCode::NOT_FOUND,
+            Code::NotFound,
+            "catalogue target without execution content",
+        ),
+        (
+            launches.a_other_broker.operation_id,
+            a,
+            StatusCode::NOT_FOUND,
+            Code::NotFound,
+            "target designating another broker",
+        ),
+        (
+            uuid::Uuid::new_v4(),
+            a,
+            StatusCode::NOT_FOUND,
+            Code::NotFound,
+            "absent launch",
+        ),
+        (
+            launches.a_open.operation_id,
+            b,
+            StatusCode::NOT_FOUND,
+            Code::NotFound,
+            "launch of another tenant",
+        ),
+    ] {
+        let (actual, body) = exchange(&router, "GET", &material_path(launch), bearer, None).await;
+        assert_eq!(actual, status, "{context}: {body}");
+        assert_execution_refusal(&body, code, context);
+    }
+
+    let (status, body) = exchange(
+        &router,
+        "GET",
+        &material_path(launches.b_open.operation_id),
+        b,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["execution"]["broker_id"],
+        fixture.broker_b.broker_id.to_string()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_launch_inbox_lists_only_open_launches_of_the_authenticated_broker()
+-> anyhow::Result<()> {
+    use crate::control::session_execution::OwnedLaunchInboxPageV1;
+    let fixture = super::fixture::NativeBrokerFixture::new()?;
+    let router = super::super::control_transport::router(fixture.state.clone());
+    let launches = &fixture.launches;
+    let request = json!({"version": 1, "after_seq": null, "limit": 32});
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &inbox_path(),
+        &fixture.broker_a.bearer,
+        Some(request.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: OwnedLaunchInboxPageV1 = serde_json::from_value(body)?;
+    let listed: Vec<_> = page
+        .entries
+        .iter()
+        .map(|entry| entry.launch_operation_id)
+        .collect();
+    assert_eq!(listed, vec![launches.a_open.operation_id]);
+    assert_eq!(
+        page.entries[0].session_id.to_string(),
+        launches.a_open.session_id
+    );
+    assert_eq!(page.next_after_seq, None, "a short page reached the head");
+
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &inbox_path(),
+        &fixture.broker_b.bearer,
+        Some(request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: OwnedLaunchInboxPageV1 = serde_json::from_value(body)?;
+    let listed: Vec<_> = page
+        .entries
+        .iter()
+        .map(|entry| entry.launch_operation_id)
+        .collect();
+    assert_eq!(listed, vec![launches.b_open.operation_id]);
+
+    // A one-row page carries a cursor; the next page continues after it.
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &inbox_path(),
+        &fixture.broker_a.bearer,
+        Some(json!({"version": 1, "after_seq": null, "limit": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first: OwnedLaunchInboxPageV1 = serde_json::from_value(body)?;
+    let cursor = first
+        .next_after_seq
+        .expect("a full page has a successor cursor");
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &inbox_path(),
+        &fixture.broker_a.bearer,
+        Some(json!({"version": 1, "after_seq": cursor, "limit": 32})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rest: OwnedLaunchInboxPageV1 = serde_json::from_value(body)?;
+    let mut all: Vec<_> = first
+        .entries
+        .iter()
+        .chain(rest.entries.iter())
+        .map(|entry| entry.launch_operation_id)
+        .collect();
+    all.dedup();
+    assert_eq!(all, vec![launches.a_open.operation_id]);
+
+    for invalid in [
+        json!({"version": 1, "after_seq": null, "limit": 0}),
+        json!({"version": 1, "after_seq": 0, "limit": 1}),
+        json!({"version": 2, "after_seq": null, "limit": 1}),
+        json!({"version": 1, "after_seq": null, "limit": 1, "tenant_id": "tenant-b"}),
+    ] {
+        let (status, body) = exchange(
+            &router,
+            "POST",
+            &inbox_path(),
+            &fixture.broker_a.bearer,
+            Some(invalid.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+        assert_execution_refusal(&body, Code::InvalidRequest, "invalid inbox request");
+    }
     Ok(())
 }

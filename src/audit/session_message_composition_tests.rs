@@ -491,6 +491,7 @@ fn launched_session(
                     organization_scope: "org-a".into(),
                     active: true,
                     launchers: vec![principal.clone()],
+                    execution: None,
                 },
             },
         )
