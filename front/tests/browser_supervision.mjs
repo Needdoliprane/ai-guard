@@ -26,7 +26,7 @@ import { saveBrowserFailure } from "./browser_failure.mjs";
 import { installBrowserGuard } from "./browser_live.mjs";
 
 const scenario = process.env.AI_GUARD_SUPERVISION_SCENARIO || "fleet";
-const guardedRecovery = ["partial", "keyboard", "resource-recovery", "correlation-recovery", "resource-stream-recovery", "resource-stream-late-denial",
+const guardedRecovery = ["partial", "keyboard", "revoked", "resource-recovery", "correlation-recovery", "resource-stream-recovery", "resource-stream-late-denial",
   "resource-stream-visibility-race", "journal-catch-up", "journal-older-recovery", "human-export", "ttl", "isolation", "journal"].includes(scenario);
 const authenticatedFailure = ["partial", "keyboard", "revoked", "human-export", "ttl", "isolation", "journal"].includes(scenario);
 const privateFailure = guardedRecovery || authenticatedFailure;
@@ -1364,6 +1364,8 @@ const runIsolation = async () => {
  * live stream of the Journal are the first to meet the control's refusal.
  */
 const runRevoked = async () => {
+  const guard = await prepareRecoveryGuard();
+  recoveryStage = "revocation";
   const resourcesPanel = page.locator(".sv-panel", { has: heading("Ressources autorisées") });
   await login("admin_a"); await supervise("administration", "tenant-a"); await ready100();
   await page.getByLabel("Rechercher dans les ressources chargées").fill(a.session_owned_by_user_a1);
@@ -1408,6 +1410,7 @@ const runRevoked = async () => {
   assert.equal(await page.locator(".human-shell, .sv, [data-event-id]").count(), 0);
   assert.equal(await openStreams(), 0);
   await noSecret("révocation");
+  assert.equal(guard.violations.length, 0, "le navigateur reste sur l’origine de la fixture");
 };
 
 /**
