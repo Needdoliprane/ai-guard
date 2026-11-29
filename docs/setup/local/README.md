@@ -565,11 +565,32 @@ The retention and its message were exercised with Rust fixture processes on Linu
 
 ### Audit descriptor recovery
 
-When backing-file validation retains a typed OS error `EMFILE` or `ENFILE`, the Store refuses the operation without a successful acknowledgement or execution permission for it. Gateway routes receiving this error map it to HTTP **503**; descriptor exhaustion may also prevent accepting a connection or transmitting the response. The live supervision origin and sibling connections sharing it remain suspended. Once descriptors are available, the next authorized access reaching Store validation automatically checks a complete, consistent SQLite snapshot: file identity, schema, tenant binding, metadata/quota, event chain, control projections and the live rollback witness. Only successful validation restores that shared origin; a sibling connection can perform the recovery. `/healthz` alone does not trigger it.
+When backing-file validation retains a typed OS error `EMFILE` or `ENFILE`, the Store refuses the operation without a successful acknowledgement or execution permission for it. Gateway routes receiving this error map it to HTTP **503**; descriptor exhaustion may also prevent accepting a connection or transmitting the response. The live supervision origin and sibling connections sharing it remain suspended. Once descriptors are available, the next authorized access reaching Store validation automatically checks one consistent SQLite snapshot: file identity, schema, tenant binding, metadata/quota and the live rollback witness. It checks the event chain and the control projections again as well when another connection, or a change of this connection outside a checked transaction, has touched the database since its last validation; a shortage alone changes nothing that was validated. Only successful validation restores that shared origin; a sibling connection can perform the recovery. `/healthz` alone does not trigger it.
 
 SQLite may already have committed before the final file check fails. Preserve the event or operation identity and its exact content. Use that operation's existing idempotent replay path where available: the durable result is reused without another event or quota debit. A new identity or session is a new operation, and a consumed start claim stays consumed. Do not infer that an error response means nothing was committed.
 
 `EIO`, substituted file identity, corruption and a poisoned supervision lock keep the origin permanently invalidated. Apparent file repair, refreshes and `worker-resume` cannot reactivate it; there is no operator override. Preserve data and session references for diagnosis. Descriptor recovery, HTTP status, health checks and a valid audit chain do not prove engine availability or a worker's stop. Continue to use the recorded runtime observations; consult the [dated validation evidence](../../engineering/VALIDATION.md) for the scope actually qualified.
+
+### Store size, opening time and the owned epoch
+
+Each operation on an owned tenant Store runs under an owned epoch, which bounds the work it covers to **2 seconds**. Work that outlasts its epoch is refused with `human_authority_epoch_expired`. As for any refusal, a write may already have committed; its idempotent replay confirms it.
+
+**Opening.** Every opening of a tenant Store verifies the whole Store before any effect: its quota, every chain link and every control projection. This applies to a gateway start and to each offline command, such as `audit-retention` or `audit-backup` (maintainer decision of 29 November 2026). The check runs outside any epoch: once for every tenant in the read-only preflight of the owned union, then once more in the first transaction of each writer that opens. Opening time therefore grows linearly with the size of the Store:
+
+| CPU time, local measurement | 64 MiB | about 158 MiB | 2 GiB, the SQLite cap |
+|---|---|---|---|
+| One full check, release build | 0.20 s | 0.53 s | about 7 s, extrapolated |
+| One tenant opening, release build: two checks | about 0.4 s | about 1.1 s | about 14 s, extrapolated |
+| One full check, debug build | about 2.5 s | about 6 s | not measured |
+| One tenant opening, debug build: preflight and opener | 4.7 s | 11.7 s | not measured |
+
+These CPU times were measured with `cargo test` on macOS ARM64, under a load average of 30 to 70 on 8 cores: about 3 µs per stored KiB in a release build, 40 µs in a debug build. On a GitHub Linux runner, in a debug build, each of the two measurement tests passes within about 20 s at 64 MiB and about 50 s at 160 MiB, its fill and several openings included. They are measurements, not guarantees for another host.
+
+**Service.** Under an epoch, a checked transaction reuses the snapshot that its connection has validated, and checks the whole Store again only after a change that it did not validate (below). Its cost therefore does not depend on the size of the Store: about 0.05 to 0.09 s of CPU per checked transaction in the same local release measurement. A retention apply restarts the capacity counters from its new archive boundary; the next checked transaction then reads only the headers of the retained events, 0.05 s at about 158 MiB in that measurement.
+
+**Remaining limit.** If another process commits to a tenant Store file, or if the Store's own connection changes it outside a checked transaction, the next checked transaction verifies the whole Store again under its 2-second epoch. Above roughly 0.5 GiB in a release build, or about 50 MiB in a debug build, that check cannot finish in time: every checked transaction of that tenant is then refused with `human_authority_epoch_expired` until a restart. To recover, stop the gateway, make sure that no other process writes the Store files, then start it again. The opening verifies the whole Store outside any epoch: a valid Store resumes service, and an invalid one stays refused for diagnosis. Do not edit, replace or remove the Store files to force a start.
+
+**Not detected.** An older copy of a Store restored in its place, or a consistent truncation of its history, verifies at opening as a valid chain. V1 does not detect it (maintainer decision of 29 November 2026), and V1 does not put a restored copy back into service.
 
 ### Reconcile the recorded worker
 

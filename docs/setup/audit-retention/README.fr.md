@@ -19,7 +19,7 @@ Rien ici ne tourne comme service, ne contacte un réseau ni ne supprime une arch
 
 ## Pourquoi la rétention est nécessaire
 
-Une base de tenant accepte au plus `--max-events` événements (100 000 par défaut ; au plus 1 000 000) et `--audit-max-bytes` de charges utiles (256 Mio par défaut ; une base SQLite peut aller jusqu’à 2 Gio, au prix d’une validation complète plus longue à chaque démarrage et après une modification externe ; MySQL reste à 256 Mio). Une fois ce budget épuisé, tout ajout est refusé : les lancements et les événements de contrôle s’arrêtent jusqu’à l’intervention d’un opérateur. La rétention est cette intervention. Elle retire de la base vivante d’anciens événements **feuilles** après les avoir archivés ; rien n’est jamais perdu silencieusement.
+Une base de tenant accepte au plus `--max-events` événements (100 000 par défaut ; au plus 1 000 000) et `--audit-max-bytes` de charges utiles (256 Mio par défaut ; une base SQLite peut aller jusqu’à 2 Gio, au prix d’une ouverture plus longue, puisque chaque ouverture vérifie toute la base, environ 14 s par tenant à 2 Gio dans une mesure locale en build release, et de la [limite d’epoch après une modification externe](../local/README.fr.md#taille-du-store-durée-douverture-et-epoch-owned) ; MySQL reste à 256 Mio). Une fois ce budget épuisé, tout ajout est refusé : les lancements et les événements de contrôle s’arrêtent jusqu’à l’intervention d’un opérateur. La rétention est cette intervention. Elle retire de la base vivante d’anciens événements **feuilles** après les avoir archivés ; rien n’est jamais perdu silencieusement.
 
 ## Ce qui est récupéré, et ce qui reste toujours
 

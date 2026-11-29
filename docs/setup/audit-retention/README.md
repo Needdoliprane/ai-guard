@@ -19,7 +19,7 @@ Nothing here runs as a service, contacts a network, or deletes an archive.
 
 ## Why retention is needed
 
-A tenant store accepts at most `--max-events` events (default 100,000; at most 1,000,000) and `--audit-max-bytes` of event payloads (default 256 MiB; a SQLite store may select up to 2 GiB, at the cost of a longer full validation at each start and after an external change; MySQL stays at 256 MiB). When the budget is spent, every append is refused: launches and control events stop until an operator acts. Retention is that action. It removes old **leaf** events from the live store after archiving them; nothing is ever lost silently.
+A tenant store accepts at most `--max-events` events (default 100,000; at most 1,000,000) and `--audit-max-bytes` of event payloads (default 256 MiB; a SQLite store may select up to 2 GiB, at the cost of a longer opening, since every opening verifies the whole Store, about 14 s per tenant at 2 GiB in a local release measurement, and of the [epoch limit after an external change](../local/README.md#store-size-opening-time-and-the-owned-epoch); MySQL stays at 256 MiB). When the budget is spent, every append is refused: launches and control events stop until an operator acts. Retention is that action. It removes old **leaf** events from the live store after archiving them; nothing is ever lost silently.
 
 ## What is reclaimed, and what always stays
 
