@@ -418,7 +418,8 @@ The copy excludes known sensitive names and dependency/cache directories, but it
 | Stack unavailable, or `named operator access was not confirmed within 45 seconds` | Inspect `ps` and bounded logs for the selected Compose project. Check both host ports and the named identity returned by each service. To stop the stack after a failed start, run `down` with the same name, configuration, source and engine options. [Inspect a CLI stack](#cli-up-stack) |
 | HTTP 429 through ingress | Distinguish the [upload/exchange budgets](#http-ingress-limits) from upstream quotas using the returned message. Reduce parallel requests and retry a read after capacity is available. Check the recorded session before repeating a launch. |
 | HTTP 408 or 413 while sending a body | Check the 5-second total/2-second idle deadlines and 256-KiB body limit. Reduce the payload or fix a stalled sender; changing the dotenv file does not extend these bounds. |
-| Owned gateway start refused with `Native SQLite16 startup found a SQLite journal, WAL or shared-memory file next to a tenant Store.` | When only `<store>.sqlite-journal` is present, an interrupted write left its rollback journal: follow [Store16 journal after an interrupted write](#store16-hot-journal); never delete the journal. |
+| Owned gateway start refused with `The owned gateway does not serve a native SQLite16 tenant Store in this build. It stopped before opening any source; nothing was written.` | The installation has a Store16 tenant, which this build's serving gateway refuses before reading any source (R19/R20 BLOCKED). Nothing was written; keep the sources unchanged. |
+| Owned startup refused with `Native SQLite16 startup found a SQLite journal, WAL or shared-memory file next to a tenant Store.` | When only `<store>.sqlite-journal` is present, an interrupted write left its rollback journal: follow [Store16 journal after an interrupted write](#store16-hot-journal); never delete the journal. |
 | HTTP 503 with audit descriptor exhaustion (`EMFILE`/`ENFILE`) | Preserve the session and operation identity. Once descriptors are available, retry an authorized read that reaches Store validation; see [audit descriptor recovery](#audit-descriptor-recovery) before replaying a mutation. |
 | Unauthenticated or forbidden | Reconnect with the appropriate identity and authorized tenant/scope. Do not substitute a runner key for a missing user permission. |
 | Policy deny or review | Read the decision reason and requested scope. Adjust the request or obtain approval for that exact request. |
@@ -570,7 +571,9 @@ The retention and its message were exercised with Rust fixture processes on Linu
 
 ### Store16 journal after an interrupted write
 
-A native Store16 keeps SQLite's rollback journal (`DELETE` mode), because each owned startup first reads it cold and refuses any SQLite companion file. If the gateway or the host stops during a write, SQLite leaves the uncommitted transaction's journal, `<store>.sqlite-journal`, next to the database. The next owned startup then refuses before opening any writer, and the gateway prints:
+**Status: target procedure, NOT_RUN.** The installer does not create a Store16 yet, and the serving owned gateway refuses a Store16 tenant before opening any source, so the case below cannot arise through the gateway in this build. The procedure has not been exercised on a crashed Store16; it describes the recovery to apply once both are wired.
+
+A native Store16 keeps SQLite's rollback journal (`DELETE` mode), because each owned startup first reads it cold and refuses any SQLite companion file. If the gateway or the host stops during a write, SQLite leaves the uncommitted transaction's journal, `<store>.sqlite-journal`, next to the database. The next owned startup then refuses before opening any writer and prints:
 
 ```text
 Native SQLite16 startup found a SQLite journal, WAL or shared-memory file next to a tenant Store. Stop every consumer, preserve the files and follow the documented recovery before restarting.
@@ -578,24 +581,26 @@ Native SQLite16 startup found a SQLite journal, WAL or shared-memory file next t
 
 The same refusal names a `-wal` or `-shm` file; this procedure covers only the case where `<store>.sqlite-journal` is the only companion of a Store16 database. ai-guard does not recover it automatically. The journal holds the original pages that undo the interrupted transaction: deleting, renaming or truncating it alone corrupts the database. Recover it by hand:
 
-1. Stop the gateway and every process that can open the installation's databases (brokers, maintenance commands, backups), suspend their automatic restarts and check that no process still holds the files, for example with `lsof /path/to/<store>.sqlite`.
+1. Stop the gateway and every process that can open the installation's databases (brokers, maintenance commands, backups), suspend their automatic restarts and check that no process still holds the files, for example with `lsof /path/to/<store>.sqlite` (run it as the owning account or as root: `lsof` lists only the processes it may inspect).
 2. As the account that owns the files, copy the database and its journal together into a new private directory, and record their SHA-256 (`shasum -a 256` on macOS):
 
    ```sh
    install -d -m 0700 /path/to/evidence
    cp -p /path/to/<store>.sqlite /path/to/<store>.sqlite-journal /path/to/evidence/
+   chmod 0400 /path/to/evidence/*
    sha256sum /path/to/evidence/*
    ```
 
 3. Still with the gateway stopped and as the same account, open the database once with the SQLite command-line shell. Opening it rolls back the interrupted transaction from the journal, then removes the journal:
 
    ```sh
-   sqlite3 -safe -cmd 'PRAGMA trusted_schema=OFF' /path/to/<store>.sqlite 'PRAGMA integrity_check;'
+   sqlite3 -safe -init /dev/null -cmd 'PRAGMA trusted_schema=OFF' \
+     'file:/path/to/<store>.sqlite?mode=rw' 'PRAGMA integrity_check;'
    ```
 
-   The only accepted answer is `ok`.
+   `-init /dev/null` ignores any personal `~/.sqliterc`, and the `mode=rw` URI refuses to create an empty database if the path is wrong. The only accepted answer is `ok`.
 4. Check that `<store>.sqlite-journal` is gone, that no `-wal` or `-shm` file appeared, and that the database kept its inode, its owner and mode `0600` (`ls -li /path/to/`). Its header must still name the rollback journal: `od -An -tu1 -j18 -N2 /path/to/<store>.sqlite` prints `1 1`.
-5. Restart the gateway. The owned startup runs its cold preflight and its complete validation again, then records a new incarnation. The rolled-back transaction was never committed, so nothing it would have authorized took effect. Repeat an interrupted operation only through its idempotent path, with its original identity.
+5. Restart the gateway. The owned startup runs its cold preflight and its complete validation again, then records a new incarnation. A Store16 writer syncs with `synchronous=EXTRA`, which also syncs the directory after removing the journal, so a journal left by a crash belongs to a transaction that was never committed: nothing it would have authorized took effect. Repeat an interrupted operation only through its idempotent path, with its original identity.
 
 If the check is not `ok`, if the journal is still there, or if the restart is refused again, stop: keep the database, its journal and both copies unchanged, do not delete files to retry, and treat it as a storage incident. A restored copy is never put back in service. This procedure applies to a Store16 only; a Store15 uses the write-ahead log, which SQLite recovers when the gateway reopens it.
 

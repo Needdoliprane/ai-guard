@@ -759,9 +759,13 @@ redémarrage du gateway est le moyen de réactivation. L'abandon et la reprise
 par un successeur ne sont pas encore sur le port owned. Une source Store16
 s'ouvre par le démarrage owned : un prévol à froid avec les plafonds E2 de son
 tenant, puis la même incarnation, la même activation et la même supervision
-owned scopée qu'un Store15, dans son journal de rollback. Ces comportements
-ont des tests logiciels ; le port de session Kubernetes owned lui-même n'a pas
-tourné sur Store16 (NOT_RUN), et une union Store16 avec un ledger Auth5 reste
+owned scopée qu'un Store15, dans son journal de rollback. Ce sont des tests
+logiciels de bibliothèque. L'installateur ne crée pas encore de Store16, et le
+gateway owned servi refuse un tenant Store16 avant d'ouvrir la moindre source
+(`OwnedGatewayUnavailable`) : son registre de credentials dépend encore de
+l'enveloppe technique retirée, dont le retrait (R19/R20) est BLOCKED. Le
+gateway owned et son port HTTP sur Store16 sont donc NOT_RUN, comme le port de
+session Kubernetes owned, et une union Store16 avec un ledger Auth5 reste
 refusée au démarrage.
 Une source sans origine native n'est jamais activée ; la V1 n'en a aucune,
 ce cas est donc NOT_APPLICABLE. Ces

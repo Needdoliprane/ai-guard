@@ -698,9 +698,13 @@ restarting the gateway is the reactivation path. Abandonment and successor
 recovery are not on the owned port yet. A Store16 source opens through the
 owned startup: a cold preflight with its tenant E2 limits, then the same
 incarnation, activation and scoped owned supervision as a Store15, in its
-rollback journal. These have software tests; the owned Kubernetes session
-port itself has not run on Store16 (NOT_RUN), and a Store16 union with an
-Auth5 ledger is still refused at startup. A source without a
+rollback journal. These are library-level software tests. The installer
+does not create a Store16 yet, and the serving owned gateway refuses a
+Store16 tenant before opening any source (`OwnedGatewayUnavailable`): its
+credential registry still depends on the retired technical envelope, whose
+removal (R19/R20) is BLOCKED. The owned gateway and its HTTP port on Store16
+are therefore NOT_RUN, as is the owned Kubernetes session port, and a
+Store16 union with an Auth5 ledger is still refused at startup. A source without a
 native origin is never activated; V1 has no such source, so that case is
 NOT_APPLICABLE. These behaviours have
 software tests run on Linux by the lane check; no cluster is involved.

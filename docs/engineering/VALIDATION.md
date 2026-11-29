@@ -1,5 +1,24 @@
 # Validation courante
 
+## 29 novembre 2026 — ouverture owned du Store16 natif
+
+Le [run 46291360942](https://github.com/Needdoliprane/ai-guard/actions/runs/46291360942)
+du lane-check vérifie `b898452e` (lot `store16-open`, base `f603dd09`).
+Formatage, `cargo check` par défaut et SQLite seul, puis compilation des
+sélecteurs : code de retour 0. 52 des 54 sélecteurs passent ; les deux
+autres sont NOT_RUN, faute de résoudre leur chemin de module
+(`audit::control::supervision::scoped_tests`, corrigé ensuite). Ces tests
+logiciels de bibliothèque, sous Linux, couvrent le catalogue natif 16, la
+validation complète, l'autorité de source, le démarrage owned avec son
+incarnation et sa réouverture, l'activation F et les entrées scopées owned.
+Le lane-check de la branche reprise `claude/lane-store16-open-r2-20261129`,
+avec les corrections de revue, reste NOT_RUN au moment de cette entrée.
+Limites : l'installateur ne crée pas de Store16 et le gateway owned servi le
+refuse avant toute ouverture (R19/R20 BLOCKED), si bien que le gateway et son
+port HTTP sur Store16 sont NOT_RUN ; la reprise manuelle d'un journal après
+arrêt brutal, le port de session Kubernetes owned sur Store16 et l'union
+Store16 avec Auth5 restent NOT_RUN ou refusés.
+
 ## 29 novembre 2026 — admission Auth5 sur Linux x86-64
 
 Le [run 46249966361](https://github.com/Needdoliprane/ai-guard/actions/runs/46249966361)
