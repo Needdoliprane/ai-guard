@@ -46,6 +46,11 @@ impl Client {
     /// origin, HTTPS unless a loopback IP, HTTP/1 only, no proxy, redirect or
     /// automatic retry, bounded timeouts, an optional private CA replacing the
     /// public roots and a sensitive bearer header.
+    ///
+    /// Crate-visible only for the owned provider-activity sink of G07. When
+    /// that sink adopts the execution channel's `owned_client()` and
+    /// `post_worker()` (handoff H-b), it narrows this back to `pub(super)` in
+    /// the same commit.
     pub(crate) fn build(gateway: &str, ca: Option<&PrivateFile>, token: &str) -> Result<Self> {
         let origin = origin(gateway)?;
         let mut builder = reqwest::Client::builder()
