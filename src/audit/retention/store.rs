@@ -173,13 +173,36 @@ pub struct RetentionLedgerV1 {
     pub segment_list: Vec<RetentionSegmentSummaryV1>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct OwnedAuditIntegrity {
     tenant_id: String,
     #[serde(flatten)]
     integrity: Integrity,
     stored_events: i64,
     retention: RetentionLedgerV1,
+}
+
+impl OwnedAuditIntegrity {
+    pub(crate) fn checked_retention(self) -> anyhow::Result<(String, RetentionLedgerV1)> {
+        crate::tenancy::validate_tenant_id(&self.tenant_id)?;
+        crate::control::hash(&self.integrity.head_hash).context("invalid owned audit head hash")?;
+        let reclaimed = u64::try_from(self.retention.reclaimed_events)?;
+        let stored = u64::try_from(self.stored_events)?;
+        anyhow::ensure!(
+            self.integrity.event_count.checked_sub(reclaimed) == Some(stored),
+            "owned audit event count differs from its retention ledger"
+        );
+        if self.retention.segments == 0 {
+            anyhow::ensure!(
+                self.retention.last.is_none()
+                    && self.retention.archived_through_seq == 0
+                    && self.retention.reclaimed_events == 0
+                    && self.retention.reclaimed_bytes == 0,
+                "the empty owned retention ledger reports an archived prefix"
+            );
+        }
+        Ok((self.tenant_id, self.retention))
+    }
 }
 
 pub const VERIFICATION_FORMAT: &str = "ai-guard.audit.retention-verification.v1";

@@ -1061,7 +1061,9 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             data,
             archive_dir,
         } => {
-            use crate::audit::retention::{RetentionLedgerV1, verify_archive_chain};
+            use crate::audit::retention::{
+                OwnedAuditIntegrity, RetentionLedgerV1, verify_archive_chain,
+            };
             use serde::Deserialize;
 
             let viewer_token_file =
@@ -1069,24 +1071,19 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             let token = runner::read_token(&viewer_token_file)?;
             let client = AuditClient::new(&gateway, &token)?;
             let answer = client.get_json("api/integrity").await?;
-            let tenant_id = if let Some(tenant) = answer.get("tenant_id") {
-                let id = tenant
-                    .as_str()
-                    .context("the gateway reported an invalid tenant")?;
-                crate::tenancy::validate_tenant_id(id)?;
-                Some(id)
+            let (tenant_id, ledger) = if answer.get("tenant_id").is_some() {
+                let (tenant, ledger) = OwnedAuditIntegrity::deserialize(&answer)
+                    .context("the gateway reported an invalid owned audit")?
+                    .checked_retention()?;
+                (Some(tenant), Some(ledger))
             } else {
-                None
+                let ledger = answer
+                    .get("retention")
+                    .map(RetentionLedgerV1::deserialize)
+                    .transpose()
+                    .context("the gateway reported an invalid retention ledger")?;
+                (None, ledger)
             };
-            let ledger = answer
-                .get("retention")
-                .map(RetentionLedgerV1::deserialize)
-                .transpose()
-                .context("the gateway reported an invalid retention ledger")?;
-            anyhow::ensure!(
-                tenant_id.is_none() || ledger.is_some(),
-                "the gateway did not report its retention ledger"
-            );
             if let Some(ledger) = &ledger {
                 anyhow::ensure!(
                     i64::try_from(ledger.segment_list.len())? == ledger.segments,
@@ -1104,7 +1101,7 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 // Owned reports include the tenant of the verified snapshot.
                 // Older gateways provide it through the authenticated identity route.
                 let identity;
-                let tenant = if let Some(tenant) = tenant_id {
+                let tenant = if let Some(tenant) = tenant_id.as_deref() {
                     tenant
                 } else {
                     identity = client.get_json("api/identity").await?;
