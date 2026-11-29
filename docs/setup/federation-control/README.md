@@ -255,8 +255,16 @@ names a credential of another broker (or of a worker) is refused with
 are kept: a revoked digest stays a collision and is never reissued. After
 the next gateway start the publisher's next operation is
 refused (`owned_broker_forbidden` or `owned_broker_authentication_required`).
-Revocation does not prove that workers stopped, release a quota or send a
-command; follow the broker stop and runtime reconciliation procedures.
+Revocation does not prove that workers stopped or send a command; follow the
+broker stop and runtime reconciliation procedures. Right after the grant
+revocation commits, the broker's never-started reserved workers are settled
+and their quota released ([owned supervised
+reservation](#owned-supervised-reservation-control-side)). The report of a
+plan with a grant revocation names the outcome in `revoked_reservations`:
+`{"state":"settled","count":<n>}`, or `{"state":"held","code":"<owned code>"}`
+when that settlement failed; the revocation stays committed and the next
+gateway start settles those workers. `resume` replays the revocation and
+settles them again. Workers that may hold a runtime object stay held.
 
 ## Resume a partial maintenance
 
@@ -450,15 +458,33 @@ refused (`FormatNotAdmitted`): SQLite 14 leaves the product.
 
 A renewed grant is a new incarnation, which never takes a worker over; only
 a revocation or an operator settlement releases the earlier incarnation's
-workers. Right after a broker's revocation commits, a separate transaction
-settles its never-claimed reserved workers: they have no runtime object, so
-the revocation (its operation and event) declares them `absent`. A failure of
-that settlement never blocks or undoes the revocation; it is reported as a
-diagnostic, and the next startup settles those workers before the native
-activation, without operator action. Its workers
-that may hold a runtime object (preparing, in doubt, created) stay held until
-a nominative operator settles them with evidence; that settlement is not
-available yet.
+workers. Right after a broker's revocation commits, its never-claimed
+reserved workers are settled, each in its own transaction: they have no
+runtime object, so the revocation (its operation and event) declares them
+`absent`. Only a worker whose durable state proves that no start was issued
+is settled this way: reserved (never start-issued or in doubt), holding
+quota, with no CreateIssued, no start claim, no execution arm, no helper
+claim and no Kubernetes effect step. A failure of that settlement never
+blocks or undoes the revocation; it is reported as a diagnostic (the
+[`revoke` report](#revoke) names it), and the next startup settles those
+workers before the native activation, without operator action. With nothing
+to settle, that startup step writes nothing.
+
+The broker's workers that may hold a runtime object (preparing, in doubt,
+created) stay held until a nominative operator settles them. That operator
+settlement exists as a Store body only: its route is pending and it remains
+`NOT_RUN` over HTTP. It requires the tenant capability `settle_execution`
+([SSO guide](../sso/README.md#configure-effective-permissions)): an active
+local account whose active membership of the tenant holds it, revalidated in
+the settling transaction; an OIDC operator is refused until the identity lot
+can re-check its admitted session. It applies only once the worker's
+incarnation can no longer present (its broker is revoked or a later grant
+names another incarnation); before that, the broker settles its own workers.
+It admits a worker whose start was never claimed: reserved (with `absent`
+evidence), preparing (also after CreateIssued), in doubt or created. It
+records the operator and the stated evidence as `declared`; `removed` needs a
+durable CreateIssued, and a worker whose start exists is refused. The control
+plane does not verify that evidence.
 
 Until the identity lot can re-check that an OIDC initiator's session is
 still admitted, with the ceiling recorded at launch, a session whose owner

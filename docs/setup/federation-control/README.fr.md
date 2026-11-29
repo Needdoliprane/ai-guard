@@ -270,8 +270,16 @@ L'historique et les empreintes sont conservés : une empreinte révoquée reste
 une collision et n'est jamais réémise. Après le démarrage suivant du gateway,
 l'opération suivante du publisher est refusée (`owned_broker_forbidden` ou
 `owned_broker_authentication_required`). La révocation ne prouve pas que les
-workers se sont arrêtés, ne libère pas de quota et n'envoie aucune commande ;
-suivre les procédures d'arrêt du broker et de réconciliation runtime.
+workers se sont arrêtés et n'envoie aucune commande ; suivre les procédures
+d'arrêt du broker et de réconciliation runtime. Juste après la validation de
+la révocation du grant, les workers réservés jamais démarrés du broker sont
+soldés et leur quota libéré ([réservation supervisée
+owned](#réservation-supervisée-owned-côté-contrôle)). Le rapport d'un plan
+qui révoque le grant nomme le résultat dans `revoked_reservations` :
+`{"state":"settled","count":<n>}`, ou `{"state":"held","code":"<code owned>"}`
+si ce solde a échoué ; la révocation reste validée et le démarrage suivant
+du gateway solde ces workers. `resume` rejoue la révocation et les solde de
+nouveau. Les workers qui peuvent détenir un objet runtime restent retenus.
 
 ## Reprendre une maintenance partielle
 
@@ -475,14 +483,35 @@ SQLite 14 sort du produit.
 Un grant renouvelé est une nouvelle incarnation, qui ne reprend jamais un
 worker ; seuls une révocation ou un solde par un opérateur libèrent les
 workers de l'incarnation précédente. Juste après la validation de la
-révocation d'un broker, une transaction distincte solde ses workers réservés
-jamais réclamés : ils n'ont aucun objet runtime, donc la révocation (son
-opération et son événement) les déclare `absent`. Un échec de ce solde ne
-bloque ni n'annule jamais la révocation ; il est signalé par un diagnostic,
-et le démarrage suivant solde ces workers avant l'activation native, sans
-action d'un opérateur. Ses workers qui peuvent détenir un objet runtime (en
-préparation, incertains, créés) restent retenus jusqu'au solde, avec preuve,
-par un opérateur nominatif ; ce solde n'est pas encore disponible.
+révocation d'un broker, ses workers réservés jamais réclamés sont soldés,
+chacun dans sa propre transaction : ils n'ont aucun objet runtime, donc la
+révocation (son opération et son événement) les déclare `absent`. Seul un
+worker dont l'état durable prouve qu'aucun démarrage n'a été émis est soldé
+ainsi : réservé (jamais en démarrage émis ni incertain), quota retenu, sans
+CreateIssued, sans claim de démarrage, sans armement d'exécution, sans claim
+de helper et sans étape d'effet Kubernetes. Un échec de ce solde ne bloque ni
+n'annule jamais la révocation ; il est signalé par un diagnostic (le
+[rapport de `revoke`](#révoquer) le nomme), et le démarrage suivant solde ces
+workers avant l'activation native, sans action d'un opérateur. Sans rien à
+solder, cette étape du démarrage n'écrit rien.
+
+Les workers du broker qui peuvent détenir un objet runtime (en préparation,
+incertains, créés) restent retenus jusqu'au solde par un opérateur
+nominatif. Ce solde par un opérateur existe seulement comme corps Store : sa
+route est en attente et il reste `NOT_RUN` en HTTP. Il exige la capacité de
+tenant `settle_execution`, règlement d'exécution ([guide
+SSO](../sso/README.fr.md#configurer-les-permissions-effectives)) : un compte
+local actif dont l'appartenance active au tenant la détient, revérifiée dans
+la transaction du solde ; un opérateur OIDC est refusé tant que le lot
+identité ne sait pas revérifier sa session admise. Il ne s'applique qu'une
+fois que l'incarnation du worker ne peut plus se présenter (son broker est
+révoqué ou un grant ultérieur nomme une autre incarnation) ; avant, le broker
+solde lui-même ses workers. Il admet un worker dont le démarrage n'a jamais
+été réclamé : réservé (avec la preuve `absent`), en préparation (y compris
+après CreateIssued), incertain ou créé. Il inscrit l'opérateur et la preuve
+énoncée comme `declared` ; `removed` exige un CreateIssued durable, et un
+worker dont le démarrage existe est refusé. Le plan de contrôle ne vérifie
+pas cette preuve.
 
 Tant que le lot identité ne sait pas revérifier
 que la session OIDC d'un initiateur reste admise, sous le plafond
