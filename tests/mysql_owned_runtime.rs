@@ -776,7 +776,6 @@ mod owned_startup {
         _root: tempfile::TempDir,
         manifest: PathBuf,
         control: PathBuf,
-        credentials: PathBuf,
         descriptor: HumanMysqlSourceDescriptorV1,
         configuration: HumanAuthorityConfigurationV1,
     }
@@ -794,24 +793,17 @@ mod owned_startup {
             let root = tempfile::Builder::new()
                 .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
                 .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+            // A union of MySQL tenants only has no runner/viewer envelope.
             let control = root.path().join("control.json");
-            let credentials = root.path().join("credentials.json");
             private_write(&control, b"{\"fixture\":\"control\"}")?;
-            private_write(&credentials, b"{\"fixture\":\"credentials\"}")?;
             let configuration = HumanAuthorityConfigurationV1 {
                 control_config_revision: 1,
                 public_config_digest: "a".repeat(64),
                 oidc: None,
-                files: vec![
-                    HumanConfigurationFileV1 {
-                        kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                        storage_binding: observe_human_storage_binding(&control)?,
-                    },
-                    HumanConfigurationFileV1 {
-                        kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                        storage_binding: observe_human_storage_binding(&credentials)?,
-                    },
-                ],
+                files: vec![HumanConfigurationFileV1 {
+                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                    storage_binding: observe_human_storage_binding(&control)?,
+                }],
             };
             let mut descriptor = HumanMysqlSourceDescriptorV1 {
                 source_id: ids.source,
@@ -849,7 +841,6 @@ mod owned_startup {
                 _root: root,
                 manifest,
                 control,
-                credentials,
                 descriptor,
                 configuration,
             })
@@ -860,16 +851,10 @@ mod owned_startup {
                 Vec::new(),
                 vec![self.descriptor.clone()],
                 self.configuration.clone(),
-                vec![
-                    (
-                        HumanConfigurationFileKindV1::ControlConfiguration,
-                        PrivateFile::open(&self.control, 4096)?,
-                    ),
-                    (
-                        HumanConfigurationFileKindV1::TechnicalCredentials,
-                        PrivateFile::open(&self.credentials, 4096)?,
-                    ),
-                ],
+                vec![(
+                    HumanConfigurationFileKindV1::ControlConfiguration,
+                    PrivateFile::open(&self.control, 4096)?,
+                )],
             )?)
         }
 

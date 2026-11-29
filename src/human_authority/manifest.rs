@@ -177,10 +177,14 @@ pub struct HumanAuthorityConfigurationV1 {
 }
 
 impl HumanAuthorityConfigurationV1 {
-    pub(crate) fn validate(&self) -> Result<(), HumanAuthorityFailure> {
+    /// `technical_envelope` is true while the union holds a file tenant
+    /// source: only those tenants still have runner/viewer credentials. A
+    /// MySQL tenant source has none, so a union of MySQL tenants only has no
+    /// envelope file (decision of 29 November).
+    pub(crate) fn validate(&self, technical_envelope: bool) -> Result<(), HumanAuthorityFailure> {
         if self.control_config_revision == 0
             || !valid_digest(&self.public_config_digest)
-            || self.files.len() < 2
+            || self.files.is_empty()
             || self.files.len() > 4
         {
             return Err(HumanAuthorityFailure::InvalidManifest);
@@ -198,10 +202,10 @@ impl HumanAuthorityConfigurationV1 {
             }
             previous = Some(file.kind);
         }
-        let mut required = BTreeSet::from([
-            HumanConfigurationFileKindV1::ControlConfiguration,
-            HumanConfigurationFileKindV1::TechnicalCredentials,
-        ]);
+        let mut required = BTreeSet::from([HumanConfigurationFileKindV1::ControlConfiguration]);
+        if technical_envelope {
+            required.insert(HumanConfigurationFileKindV1::TechnicalCredentials);
+        }
         if let Some(oidc) = &self.oidc {
             if oidc.mapping_revision == 0 || !valid_digest(&oidc.public_config_digest) {
                 return Err(HumanAuthorityFailure::InvalidManifest);
@@ -214,6 +218,14 @@ impl HumanAuthorityConfigurationV1 {
         }
         Ok(())
     }
+}
+
+/// Whether a union keeps runner/viewer credentials: only a file tenant source
+/// (SQLite) has them.
+pub(crate) fn has_file_tenant_source(sources: &[HumanSourceDescriptorV1]) -> bool {
+    sources
+        .iter()
+        .any(|source| source.kind == HumanSourceKindV1::TenantStore)
 }
 
 /// Exact authority closure. This file is private and never a public event.
@@ -274,7 +286,8 @@ impl HumanAuthorityClosureV1 {
         {
             return Err(HumanAuthorityFailure::InvalidManifest);
         }
-        self.configuration.validate()?;
+        self.configuration
+            .validate(has_file_tenant_source(&self.sources))?;
         if !self.sources.is_empty() || self.mysql_sources.is_empty() {
             validate_sources(&self.sources, self.installation_id)?;
         }
@@ -435,21 +448,22 @@ mod mysql_source_tests {
         }
     }
 
-    fn configuration() -> HumanAuthorityConfigurationV1 {
+    fn configuration(envelope: bool) -> HumanAuthorityConfigurationV1 {
+        let mut files = vec![HumanConfigurationFileV1 {
+            kind: HumanConfigurationFileKindV1::ControlConfiguration,
+            storage_binding: file_binding("control.json", 71),
+        }];
+        if envelope {
+            files.push(HumanConfigurationFileV1 {
+                kind: HumanConfigurationFileKindV1::TechnicalCredentials,
+                storage_binding: file_binding("credentials.json", 72),
+            });
+        }
         HumanAuthorityConfigurationV1 {
             control_config_revision: 1,
             public_config_digest: "a".repeat(64),
             oidc: None,
-            files: vec![
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                    storage_binding: file_binding("control.json", 71),
-                },
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                    storage_binding: file_binding("credentials.json", 72),
-                },
-            ],
+            files,
         }
     }
 
@@ -483,8 +497,8 @@ mod mysql_source_tests {
             closure_id: Uuid::from_u128(2),
             closure_revision: 1,
             closure_digest: String::new(),
+            configuration: configuration(has_file_tenant_source(&sources)),
             sources,
-            configuration: configuration(),
             supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
             mysql_sources,
         };
@@ -541,6 +555,32 @@ mod mysql_source_tests {
             vec![mysql_source(20, "tenant-b", "tenant_b")],
         );
         assert!(mixed.compute_digest().is_ok());
+    }
+
+    #[test]
+    fn only_a_union_with_a_file_tenant_has_a_technical_envelope() {
+        let reparse = |closure: &HumanAuthorityClosureV1| {
+            HumanAuthorityClosureV1::from_bytes(&serde_json::to_vec(closure).unwrap()).is_ok()
+        };
+        let mysql_only = closure(Vec::new(), vec![mysql_source(20, "tenant-b", "tenant_b")]);
+        assert_eq!(mysql_only.configuration.files.len(), 1);
+        assert!(reparse(&mysql_only));
+        let mixed = closure(
+            vec![file_source(10, "tenant-a")],
+            vec![mysql_source(20, "tenant-b", "tenant_b")],
+        );
+        assert_eq!(mixed.configuration.files.len(), 2);
+        assert!(reparse(&mixed));
+
+        // A MySQL-only union refuses an envelope; a file tenant requires one.
+        let mut with_envelope = mysql_only.clone();
+        with_envelope.configuration = configuration(true);
+        with_envelope.closure_digest = with_envelope.compute_digest().unwrap_or_default();
+        assert!(!reparse(&with_envelope));
+        let mut without_envelope = mixed.clone();
+        without_envelope.configuration = configuration(false);
+        without_envelope.closure_digest = without_envelope.compute_digest().unwrap_or_default();
+        assert!(!reparse(&without_envelope));
     }
 
     #[test]

@@ -36,26 +36,18 @@ impl MysqlFixture {
             .unwrap();
         let root = Directory::open_existing(temporary.path()).unwrap();
         let installation_id = Uuid::new_v4();
+        // A union of MySQL tenants only has no runner/viewer envelope.
         let control = root
             .persistent_create("control.json", b"private config fixture")
-            .unwrap();
-        let credentials = root
-            .persistent_create("credentials.json", b"secret-canary-do-not-log")
             .unwrap();
         let configuration = HumanAuthorityConfigurationV1 {
             control_config_revision: 1,
             public_config_digest: "cd".repeat(32),
             oidc: None,
-            files: vec![
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                    storage_binding: binding(&root, "control.json"),
-                },
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                    storage_binding: binding(&root, "credentials.json"),
-                },
-            ],
+            files: vec![HumanConfigurationFileV1 {
+                kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                storage_binding: binding(&root, "control.json"),
+            }],
         };
         let descriptor = HumanMysqlSourceDescriptorV1 {
             source_id: Uuid::from_u128(7),
@@ -94,13 +86,7 @@ impl MysqlFixture {
             descriptor,
             configuration,
             manifest,
-            files: vec![
-                (HumanConfigurationFileKindV1::ControlConfiguration, control),
-                (
-                    HumanConfigurationFileKindV1::TechnicalCredentials,
-                    credentials,
-                ),
-            ],
+            files: vec![(HumanConfigurationFileKindV1::ControlConfiguration, control)],
         }
     }
 
