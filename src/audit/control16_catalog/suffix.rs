@@ -86,16 +86,25 @@ impl Counts {
     }
 }
 
-/// The only complete case on this profile today is an E2 ledger with no
-/// post-genesis activity. Other audit families may legitimately have advanced.
-/// The caller separately verifies its retained source binding and the inherited
-/// application ledgers before service. This reader grants no authority.
-pub(in crate::audit) fn verify_inactive_suffix(
+#[cfg(test)]
+fn verify_inactive_suffix(
     tx: &Transaction<'_>,
     first: &AuthorityReceiptV1,
     limits: Source16EgressLimitsV1,
 ) -> anyhow::Result<()> {
-    let genesis = verified_audit_prefix(tx, first, limits)?;
+    verify_owned_inactive_suffix(tx, limits, |_| Ok(first.clone()))
+}
+
+/// The only complete case on this profile today is an E2 ledger with no
+/// post-genesis activity. Other audit families may legitimately have advanced.
+/// The caller separately verifies its retained source binding and the inherited
+/// application ledgers before service. This reader grants no authority.
+pub(in crate::audit) fn verify_owned_inactive_suffix(
+    tx: &Transaction<'_>,
+    limits: Source16EgressLimitsV1,
+    source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
+) -> anyhow::Result<()> {
+    let genesis = verified_audit_prefix_with(tx, limits, source_first)?;
     egress::validate(tx)?;
     verify_activity(tx, &genesis, limits)
 }
@@ -106,6 +115,14 @@ pub(in crate::audit) fn verified_audit_prefix(
     tx: &Transaction<'_>,
     first: &AuthorityReceiptV1,
     limits: Source16EgressLimitsV1,
+) -> anyhow::Result<AuthorityReceiptV1> {
+    verified_audit_prefix_with(tx, limits, |_| Ok(first.clone()))
+}
+
+fn verified_audit_prefix_with(
+    tx: &Transaction<'_>,
+    limits: Source16EgressLimitsV1,
+    source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
 ) -> anyhow::Result<AuthorityReceiptV1> {
     validate_native16_catalog(tx)?;
     // A retained chain may verify cryptographically with archived gaps. Until
@@ -118,7 +135,10 @@ pub(in crate::audit) fn verified_audit_prefix(
         |r| r.get(0),
     )?;
     anyhow::ensure!(complete, SuffixFailure::IncompleteHistory);
-    let genesis = fresh_tenant::flow_genesis::verify_prefix(tx, first, limits)?;
+    // The Owner's source replay also decodes events. It must run after this
+    // bound on the same transaction that supplied the checked catalogue.
+    let first = source_first(tx)?;
+    let genesis = fresh_tenant::flow_genesis::verify_prefix(tx, &first, limits)?;
     exact(Store::check_integrity(tx)?.valid)?;
     Ok(genesis)
 }

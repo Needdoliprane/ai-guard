@@ -250,6 +250,49 @@ fn native_store16_preflight_checks_every_tenant_before_any_writer() -> Result<()
 }
 
 #[test]
+fn native_store16_bounds_event_bytes_before_decoding_the_source_anchor() -> Result<()> {
+    let (_temporary, directory) = private_directory()?;
+    let installation = Uuid::new_v4();
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 1,
+        max_retained_flows: 2,
+    };
+    let source = fresh_store16(&directory, "A", installation, limits)?;
+    let path = source.storage_binding.path();
+    let source_id = source.source_id;
+    {
+        let mut fixture = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let tx = fixture.transaction()?;
+        let payload = serde_json::to_string(&"x".repeat(128 * 1024))?;
+        assert_eq!(
+            tx.execute("UPDATE events SET payload=?1 WHERE seq=1", [payload])?,
+            1
+        );
+        assert_eq!(tx.execute(
+            "UPDATE quota SET bytes=(SELECT SUM(length(CAST(payload AS BLOB))) FROM events) WHERE id=1", [],
+        )?, 1);
+        tx.commit()?;
+    }
+    let before = fs::read(&path)?;
+    let union = StartupTestUnion::new(&directory, vec![source], None)?;
+    let Err(error) = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+        union.request()?,
+        &BTreeMap::from([(source_id, limits)]),
+    ) else {
+        anyhow::bail!("oversized native audit record admitted");
+    };
+    assert_eq!(
+        error.to_string(),
+        "native E2 suffix needs a complete bounded audit history"
+    );
+    assert_eq!(fs::read(path)?, before);
+    Ok(())
+}
+
+#[test]
 fn native_store16_and_auth5_refuse_before_either_source_is_opened_for_writing() -> Result<()> {
     let (_temporary, directory) = private_directory()?;
     let installation = Uuid::new_v4();

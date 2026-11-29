@@ -236,26 +236,23 @@ fn probe_review<T>(
                 return Err(ReviewAuthorityFailure::Required.into());
             };
             require(authority.bound_descriptor_format(backing, &tx, tenant)? == 16)?;
-            // Check the exact catalogue before reading its application tables.
-            validate_native16_catalog(&tx)?;
-            Store::validate_metadata(&tx, tenant)?;
-            let snapshot = verified_startup_snapshot(&tx, backing, tenant, source, true)?;
-            let first = snapshot
-                .anchor
-                .first_receipt
-                .as_ref()
-                .ok_or(ReviewAuthorityFailure::Mismatch)?;
-            control16_catalog::suffix::verify_inactive_suffix(&tx, first, limits).map_err(
-                |error| {
-                    if error.downcast_ref()
-                        == Some(&control16_catalog::suffix::SuffixFailure::AttributedReplayRequired)
-                    {
-                        NativeStore16StartupRefusal::AttributedReplayRequired.into()
-                    } else {
-                        error
-                    }
-                },
-            )?;
+            control16_catalog::suffix::verify_owned_inactive_suffix(&tx, limits, |bounded| {
+                Store::validate_metadata(bounded, tenant)?;
+                let snapshot = verified_startup_snapshot(bounded, backing, tenant, source, true)?;
+                snapshot
+                    .anchor
+                    .first_receipt
+                    .ok_or_else(|| ReviewAuthorityFailure::Mismatch.into())
+            })
+            .map_err(|error| {
+                if error.downcast_ref()
+                    == Some(&control16_catalog::suffix::SuffixFailure::AttributedReplayRequired)
+                {
+                    NativeStore16StartupRefusal::AttributedReplayRequired.into()
+                } else {
+                    error
+                }
+            })?;
         } else {
             authority.verify(backing, &tx, tenant)?;
         }
