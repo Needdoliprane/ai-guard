@@ -46,11 +46,7 @@ impl Client {
     /// origin, HTTPS unless a loopback IP, HTTP/1 only, no proxy, redirect or
     /// automatic retry, bounded timeouts, an optional private CA replacing the
     /// public roots and a sensitive bearer header.
-    ///
-    /// Crate-visible only for the owned provider-activity sink, until it sends
-    /// through the owned execution channel (`OwnedExecutionClient`); the
-    /// change that moves it there narrows this back to `pub(super)`.
-    pub(crate) fn build(gateway: &str, ca: Option<&PrivateFile>, token: &str) -> Result<Self> {
+    pub(super) fn build(gateway: &str, ca: Option<&PrivateFile>, token: &str) -> Result<Self> {
         let origin = origin(gateway)?;
         let mut builder = reqwest::Client::builder()
             .https_only(origin.scheme() == "https")
@@ -76,6 +72,14 @@ impl Client {
             origin,
             authorization,
         })
+    }
+    #[cfg(test)]
+    pub(crate) fn build_for_test(
+        gateway: &str,
+        ca: Option<&PrivateFile>,
+        token: &str,
+    ) -> Result<Self> {
+        Self::build(gateway, ca, token)
     }
     async fn exchange<T: DeserializeOwned>(
         &self,

@@ -31,13 +31,18 @@ use std::{fmt, sync::Arc};
 use uuid::Uuid;
 
 /// Closed refusal of an owned execution member, kept without remote prose so
-/// the executor can tell a retryable outcome from a stop.
+/// the executor can tell a retryable outcome from a stop. `status` is the HTTP
+/// status when the gateway answered, or `None` when the transport returned no
+/// usable response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OwnedExecutionRefusal(pub(crate) OwnedExecutionRemoteFailureV1);
+pub(crate) struct OwnedExecutionRefusal {
+    pub(crate) failure: OwnedExecutionRemoteFailureV1,
+    pub(crate) status: Option<u16>,
+}
 
 impl fmt::Display for OwnedExecutionRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
+        match self.failure {
             OwnedExecutionRemoteFailureV1::Execution(code) => {
                 write!(f, "owned execution member refused: {}", code.code())
             }
@@ -53,8 +58,12 @@ impl fmt::Display for OwnedExecutionRefusal {
 impl std::error::Error for OwnedExecutionRefusal {}
 
 impl OwnedExecutionRefusal {
+    pub(crate) const fn new(failure: OwnedExecutionRemoteFailureV1, status: Option<u16>) -> Self {
+        Self { failure, status }
+    }
+
     fn transport(failure: OwnedRemoteFailureV2) -> anyhow::Error {
-        Self(OwnedExecutionRemoteFailureV1::Transport(failure)).into()
+        Self::new(OwnedExecutionRemoteFailureV1::Transport(failure), None).into()
     }
 }
 
@@ -197,12 +206,18 @@ impl OwnedExecutionClient {
         let value: Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
             Err(_) if status != 200 => {
-                return Err(OwnedExecutionRefusal(unframed_refusal(status)).into());
+                return Err(
+                    OwnedExecutionRefusal::new(unframed_refusal(status), Some(status)).into(),
+                );
             }
             Err(_) => return Err(anyhow!("owned execution response is not JSON")),
         };
         if status != 200 {
-            return Err(OwnedExecutionRefusal(classify_execution_failure(status, &value)).into());
+            return Err(OwnedExecutionRefusal::new(
+                classify_execution_failure(status, &value),
+                Some(status),
+            )
+            .into());
         }
         ensure!(
             self.redactor.value_unclipped(&value) == value,
@@ -224,13 +239,6 @@ impl OwnedExecutionClient {
     /// The broker dictionary of this channel: the control literals, which
     /// include the owned bearer of its presence, and after `with_secrets` the
     /// job's provider secrets. A consumer masks what it sends with it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the owned provider activity sink of G07 adopts it in its own slice"
-        )
-    )]
     pub(crate) fn redactor(&self) -> &Redactor {
         &self.redactor
     }
@@ -241,15 +249,7 @@ impl OwnedExecutionClient {
     /// before any exchange. This channel is the canonical transport of the
     /// `ProviderActivity` member: it bounds the request, classifies refusals
     /// with the execution profile and screens answers with the broker
-    /// dictionary. G07's sink still posts through the presence client's
-    /// `send_bounded` until it adopts this entry.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the owned provider activity sink of G07 adopts it in its own slice"
-        )
-    )]
+    /// dictionary.
     pub(crate) async fn post_worker<T: DeserializeOwned>(
         &self,
         member: Member,
@@ -313,13 +313,6 @@ impl ExecutionControlV1 {
 
     /// The owned channel of this execution, for a consumer whose member is
     /// wired on it (provider activity); `None` on the historical runner path.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the owned provider activity sink of G07 adopts it in its own slice"
-        )
-    )]
     pub(crate) fn owned_client(&self) -> Option<Arc<OwnedExecutionClient>> {
         match self {
             Self::Runner(_) => None,
@@ -337,8 +330,8 @@ impl ExecutionControlV1 {
     }
 
     /// The historical transport for consumers whose own owned member is not
-    /// wired yet (egress channel, provider activity, relays). The owned
-    /// channel answers `None`, and those consumers refuse fail-closed.
+    /// wired yet (egress channel, relays). The owned channel answers `None`,
+    /// and those consumers refuse fail-closed.
     pub(crate) fn runner(&self) -> Option<&AuditClient> {
         match self {
             Self::Runner(client) => Some(client),

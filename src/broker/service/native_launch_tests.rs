@@ -367,7 +367,7 @@ fn launch_material_must_designate_this_broker_profile_and_launch() {
 
 #[test]
 fn material_read_refusals_keep_their_closed_class() {
-    let refusal = |failure| anyhow::Error::new(OwnedExecutionRefusal(failure));
+    let refusal = |failure| anyhow::Error::new(OwnedExecutionRefusal::new(failure, None));
     let cases = [
         (
             OwnedExecutionRemoteFailureV1::Execution(Remote::AuthenticationRequired),

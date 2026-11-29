@@ -1,36 +1,32 @@
-//! Owned delivery of spooled provider activity, with the broker's own owned
-//! binding, to the `ProviderActivity` member of the owned broker-execution
-//! profile (`workers/{id}/provider-activity`).
+//! Owned delivery of spooled provider activity through the broker's owned
+//! execution channel (`OwnedExecutionClient`), to the `ProviderActivity`
+//! member of the owned broker-execution profile
+//! (`workers/{id}/provider-activity`).
 //!
-//! The sink sends through the broker's protected presence transport (exact
-//! origin, `/control` relay path, HTTP/1 only, no proxy, redirect or automatic
-//! retry, bounded timeouts and bodies, optional private CA) and reads a refusal
-//! only through the closed owned classification: status, code and retry
-//! action together, never the remote prose. It names only the worker attempt
-//! whose spool it drains and each event's spool position. A batch counts as
-//! delivered only when the result acknowledges every submitted position and
-//! id in order.
+//! The channel sends through the broker's protected transport (exact origin,
+//! `/control` relay path, HTTP/1 only, no proxy, redirect or automatic retry,
+//! bounded timeouts and bodies, optional private CA), screens positive
+//! answers with the broker dictionary and classifies refusals only through
+//! the closed execution profile (`broker_execution_owned_v1`): status, closed
+//! code and retry action together, never the remote prose. The sink masks
+//! every submitted event with the channel dictionary (owned bearer plus any
+//! job secrets) and names only the worker attempt whose spool it drains and
+//! each event's spool position. A batch counts as delivered only when the
+//! result acknowledges every submitted position and id in order.
 //!
 //! Refusal classes:
-//! - a temporary refusal or an unknown outcome (no answer, or an answer the
-//!   transport refuses to read) retries the same batch, which an exact replay
-//!   makes idempotent;
+//! - a temporary refusal (`owned_execution_unavailable`,
+//!   `owned_execution_response_withheld`, gateway capacity/dispatch) or an
+//!   unknown transport outcome (no answer, or an answer the transport refuses
+//!   to read) retries the same batch, which an exact replay makes idempotent;
 //! - an exhausted or unavailable audit waits for the operator, whichever layer
-//!   refuses: the Store's `audit_unavailable` and the gateway's 429
+//!   refuses: the Store's `owned_execution_audit_unavailable` (and other
+//!   `wait_for_operator` execution codes) and the gateway's 429
 //!   `audit_*_budget_exhausted` (whose shared retry class is a stop) are the
 //!   same operator condition, and a slow retry writes nothing while it lasts;
-//! - any other closed refusal, an unrecognized answer, a batch outside the
-//!   contract or an unacknowledging 200 blocks the run.
-//!
-//! No supervised execution opens this sink yet: the owned execution channel
-//! of the broker executor will carry this exchange and its classification.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no owned broker execution context opens this sink yet"
-    )
-)]
+//! - any other closed refusal, an unrecognized answer (including another
+//!   profile's envelope), a batch outside the contract or an unacknowledging
+//!   200 blocks the run.
 use super::{
     forwarder::{ActivitySink, DeliveryClass, DeliveryReason, DeliveryRefusal},
     spool::SpooledEvent,
@@ -41,29 +37,26 @@ use super::{
     },
 };
 use crate::{
-    broker::presence::{
-        PresenceError,
-        http::{Client, Limits},
+    broker_registry::{
+        owned_execution::{
+            OwnedBrokerExecutionOperationV1 as Member, OwnedExecutionRemoteFailureV1,
+        },
+        owned_supervision::{OwnedRemoteFailureV2, OwnedRetryClassV2},
     },
-    broker_registry::owned_supervision::{
-        MAX_OWNED_ERROR_BYTES, OwnedRemoteFailureV2, OwnedRetryClassV2, classify_remote_failure,
-    },
-    control_fs::PrivateFile,
-    redaction::Redactor,
+    runner::broker::{OwnedExecutionClient, OwnedExecutionRefusal},
 };
 use anyhow::{Result, ensure};
-use reqwest::StatusCode;
-use serde_json::Value;
+use std::sync::Arc;
+
+const _: () = assert!(
+    MAX_OWNED_PROVIDER_ACTIVITY_REQUEST_BYTES <= Member::ProviderActivity.request_limit()
+        && MAX_OWNED_PROVIDER_ACTIVITY_RESULT_BYTES <= Member::ProviderActivity.response_limit()
+);
 
 pub(crate) struct OwnedActivitySink {
-    client: Client,
-    /// Gateway-root path of the member for this worker; the transport adds
-    /// the `/control` relay prefix.
-    path: String,
+    client: Arc<OwnedExecutionClient>,
     worker_id: String,
     attempt_id: String,
-    /// The bearer, so that it can never leave in a submitted event.
-    redactor: Redactor,
 }
 
 impl std::fmt::Debug for OwnedActivitySink {
@@ -72,49 +65,75 @@ impl std::fmt::Debug for OwnedActivitySink {
     }
 }
 
-/// Closed reading of a non-200 answer through the owned classification.
-fn refusal(status: u16, failure: OwnedRemoteFailureV2) -> DeliveryRefusal {
-    let (class, reason) = match (failure, failure.retry()) {
-        (OwnedRemoteFailureV2::AuditBudgetExhausted, _)
-        | (_, OwnedRetryClassV2::WaitForOperator) => {
-            (DeliveryClass::Wait, DeliveryReason::WaitForOperator)
-        }
-        (OwnedRemoteFailureV2::Unrecognized, _) => {
-            (DeliveryClass::Blocked, DeliveryReason::Unrecognized)
-        }
-        // An unknown outcome is resolved by the same batch: an exact replay
-        // returns the stored rows.
-        (_, OwnedRetryClassV2::RetrySameOperation | OwnedRetryClassV2::ReconcileSameOperation) => {
-            (DeliveryClass::Retry, DeliveryReason::Temporary)
-        }
-        (_, OwnedRetryClassV2::Stop) => (DeliveryClass::Blocked, DeliveryReason::Stop),
-    };
-    DeliveryRefusal::new(Some(status), class, reason)
-}
-
-/// Reading of an exchange that returned no classifiable answer.
-fn transport_refusal(failure: PresenceError) -> DeliveryRefusal {
+/// Closed reading of a classified owned execution refusal.
+fn refusal(failure: OwnedExecutionRemoteFailureV1, status: Option<u16>) -> DeliveryRefusal {
     match failure {
-        // The target is fixed and validated when the sink opens; a refusal
-        // to build it is a local defect, never retried.
-        PresenceError::InvalidConfig => {
-            DeliveryRefusal::new(None, DeliveryClass::Blocked, DeliveryReason::LocalContract)
+        OwnedExecutionRemoteFailureV1::Execution(code) => {
+            let (class, reason) = match code.retry() {
+                // An unknown outcome is resolved by the same batch: an exact
+                // replay returns the stored rows.
+                OwnedRetryClassV2::RetrySameOperation
+                | OwnedRetryClassV2::ReconcileSameOperation => {
+                    (DeliveryClass::Retry, DeliveryReason::Temporary)
+                }
+                OwnedRetryClassV2::WaitForOperator => {
+                    (DeliveryClass::Wait, DeliveryReason::WaitForOperator)
+                }
+                OwnedRetryClassV2::Stop => (DeliveryClass::Blocked, DeliveryReason::Stop),
+            };
+            DeliveryRefusal::new(Some(code.status()), class, reason).with_code(code.code())
         }
-        // No answer, or one the transport refuses to read (type, size,
-        // redirect, headers): the batch may have been stored, so the outcome
-        // is unknown and the same batch is replayed.
-        _ => DeliveryRefusal::unavailable(),
+        OwnedExecutionRemoteFailureV1::Transport(transport) => match transport {
+            OwnedRemoteFailureV2::TransportOutcomeUnknown => match status {
+                None => DeliveryRefusal::unavailable(),
+                Some(status) => DeliveryRefusal::new(
+                    Some(status),
+                    DeliveryClass::Retry,
+                    DeliveryReason::TransportUnavailable,
+                ),
+            },
+            OwnedRemoteFailureV2::GatewayCapacityBusy => DeliveryRefusal::new(
+                status.or(Some(429)),
+                DeliveryClass::Retry,
+                DeliveryReason::Temporary,
+            ),
+            OwnedRemoteFailureV2::GatewayNotDispatched => {
+                DeliveryRefusal::new(status, DeliveryClass::Retry, DeliveryReason::Temporary)
+            }
+            // Same operator condition as the Store's audit_unavailable,
+            // although its shared retry class is a stop.
+            OwnedRemoteFailureV2::AuditBudgetExhausted => DeliveryRefusal::new(
+                status.or(Some(429)),
+                DeliveryClass::Wait,
+                DeliveryReason::WaitForOperator,
+            ),
+            OwnedRemoteFailureV2::CoverageUnavailable => DeliveryRefusal::new(
+                status.or(Some(503)),
+                DeliveryClass::Wait,
+                DeliveryReason::WaitForOperator,
+            ),
+            OwnedRemoteFailureV2::GatewayRefused => {
+                DeliveryRefusal::new(status, DeliveryClass::Blocked, DeliveryReason::Stop)
+            }
+            // Presence codes and unclassified transport outcomes are never
+            // admitted on the execution profile.
+            OwnedRemoteFailureV2::Owned(_) | OwnedRemoteFailureV2::Unrecognized => {
+                DeliveryRefusal::new(status, DeliveryClass::Blocked, DeliveryReason::Unrecognized)
+            }
+        },
+        OwnedExecutionRemoteFailureV1::Unrecognized => {
+            DeliveryRefusal::new(status, DeliveryClass::Blocked, DeliveryReason::Unrecognized)
+        }
     }
 }
 
 impl OwnedActivitySink {
-    /// `gateway` is the owned control origin of the broker's presence profile
-    /// and `ca` its optional private CA. The worker and attempt are those of
-    /// the supervised execution; an invalid one refuses the sink when it opens.
+    /// `client` is the owned execution channel of the broker profile (whose
+    /// dictionary carries the owned bearer and any job secrets). The worker
+    /// and attempt are those of the supervised execution; an invalid one
+    /// refuses the sink when it opens.
     pub(crate) fn new(
-        gateway: &str,
-        ca: Option<&PrivateFile>,
-        bearer: &str,
+        client: Arc<OwnedExecutionClient>,
         worker_id: &str,
         attempt_id: &str,
     ) -> Result<Self> {
@@ -122,33 +141,25 @@ impl OwnedActivitySink {
             canonical_uuid(worker_id) && canonical_uuid(attempt_id),
             "owned activity attempt is invalid"
         );
-        ensure!(
-            (32..=512).contains(&bearer.len())
-                && bearer.bytes().all(|byte| byte.is_ascii_graphic()),
-            "owned activity credential is invalid"
-        );
-        let client = Client::build(gateway, ca, bearer)
-            .map_err(|_| anyhow::anyhow!("owned activity transport is invalid"))?;
         Ok(Self {
             client,
-            path: format!("/api/v1/owned/brokers/workers/{worker_id}/provider-activity"),
             worker_id: worker_id.to_owned(),
             attempt_id: attempt_id.to_owned(),
-            redactor: Redactor::new(vec![bearer.to_owned()]),
         })
     }
 
-    /// The exact request for one spooled batch, masked with the bearer, and
-    /// its encoded body, serialized once. A batch outside the owned contract
-    /// is a deterministic local refusal.
-    fn request(&self, batch: &[SpooledEvent]) -> Result<(OwnedProviderActivityRequestV1, Vec<u8>)> {
+    /// The exact request for one spooled batch, masked with the channel
+    /// dictionary and validated against the owned contract before any
+    /// exchange. A batch outside the contract is a deterministic local
+    /// refusal.
+    fn request(&self, batch: &[SpooledEvent]) -> Result<OwnedProviderActivityRequestV1> {
         let local =
             || DeliveryRefusal::new(None, DeliveryClass::Blocked, DeliveryReason::LocalContract);
+        let redactor = self.client.redactor();
         let mut events = Vec::with_capacity(batch.len());
         for spooled in batch {
-            let masked = self
-                .redactor
-                .value(&serde_json::to_value(&spooled.event).map_err(|_| local())?);
+            let masked =
+                redactor.value(&serde_json::to_value(&spooled.event).map_err(|_| local())?);
             events.push(OwnedProviderActivityEventV1 {
                 seq: spooled.seq,
                 event: serde_json::from_value(masked).map_err(|_| local())?,
@@ -159,11 +170,8 @@ impl OwnedActivitySink {
             attempt_id: self.attempt_id.clone(),
             events,
         };
-        let body = serde_json::to_vec(&request).map_err(|_| local())?;
-        request
-            .validate_encoded(&self.worker_id, body.len())
-            .map_err(|_| local())?;
-        Ok((request, body))
+        request.validate(&self.worker_id).map_err(|_| local())?;
+        Ok(request)
     }
 
     /// One batch, acknowledged only by a result naming the same worker and
@@ -172,24 +180,11 @@ impl OwnedActivitySink {
         &self,
         batch: &[SpooledEvent],
     ) -> Result<OwnedProviderActivityResultV1> {
-        let (request, body) = self.request(batch)?;
-        let limits = Limits {
-            request: MAX_OWNED_PROVIDER_ACTIVITY_REQUEST_BYTES as u64,
-            success: MAX_OWNED_PROVIDER_ACTIVITY_RESULT_BYTES as u64,
-            error: MAX_OWNED_ERROR_BYTES as u64,
-        };
-        let (status, bytes) = self
-            .client
-            .send_bounded(reqwest::Method::POST, &self.path, Some(body), limits)
-            .await
-            .map_err(transport_refusal)?;
-        if status != StatusCode::OK {
-            let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            let code = status.as_u16();
-            return Err(refusal(code, classify_remote_failure(code, &value)).into());
-        }
-        // A 200 that does not acknowledge this exact batch cannot be trusted
-        // to have stored it: the marker stays and the operator inspects.
+        let request = self.request(batch)?;
+        // A 200 that is not valid JSON, leaks a secret, cannot be decoded as
+        // the result DTO or does not acknowledge this exact batch cannot be
+        // trusted to have stored it: the marker stays and the operator
+        // inspects.
         let unacknowledged = || {
             DeliveryRefusal::new(
                 Some(200),
@@ -197,8 +192,16 @@ impl OwnedActivitySink {
                 DeliveryReason::Unacknowledged,
             )
         };
-        let result: OwnedProviderActivityResultV1 =
-            serde_json::from_slice(&bytes).map_err(|_| unacknowledged())?;
+        let result: OwnedProviderActivityResultV1 = self
+            .client
+            .post_worker(Member::ProviderActivity, &self.worker_id, &request)
+            .await
+            .map_err(
+                |error| match error.downcast_ref::<OwnedExecutionRefusal>() {
+                    Some(refused) => refusal(refused.failure, refused.status),
+                    None => unacknowledged(),
+                },
+            )?;
         if !result.acknowledges(&self.worker_id, &request) {
             return Err(unacknowledged().into());
         }

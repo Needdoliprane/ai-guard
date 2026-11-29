@@ -109,7 +109,8 @@ struct NativeLaunchReservationV1<'a> {
 
 /// Closed mapping of a material read refusal; no remote prose is kept.
 pub(super) fn material_refusal(error: &anyhow::Error) -> BrokerErrorCodeV1 {
-    let Some(OwnedExecutionRefusal(failure)) = error.downcast_ref::<OwnedExecutionRefusal>() else {
+    let Some(OwnedExecutionRefusal { failure, .. }) = error.downcast_ref::<OwnedExecutionRefusal>()
+    else {
         return BrokerErrorCodeV1::Unavailable;
     };
     match failure {

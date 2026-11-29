@@ -57,13 +57,6 @@ pub(crate) enum DeliveryClass {
 
 /// Closed reason of a refusal, as reported on the owner's standard error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the owned sink constructs these reasons; no execution opens it yet"
-    )
-)]
 pub(crate) enum DeliveryReason {
     /// A status-only refusal of the legacy runner route.
     GatewayRefused,
@@ -97,13 +90,14 @@ impl DeliveryReason {
 }
 
 /// A batch the control plane did not acknowledge. The spool keeps it; only
-/// the HTTP status (when one was received) and a closed reason are reported,
-/// never a remote body.
+/// the HTTP status (when one was received), a closed reason and a closed
+/// execution code (when present) are reported, never a remote body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeliveryRefusal {
     status: Option<u16>,
     class: DeliveryClass,
     reason: DeliveryReason,
+    code: Option<&'static str>,
 }
 impl DeliveryRefusal {
     /// A temporary status-only refusal of the legacy runner route.
@@ -115,13 +109,6 @@ impl DeliveryRefusal {
         )
     }
     /// No answer, a broken or timed-out exchange: the outcome is unknown.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by the owned sink; no execution opens it yet"
-        )
-    )]
     pub(crate) fn unavailable() -> Self {
         Self::new(
             None,
@@ -134,7 +121,14 @@ impl DeliveryRefusal {
             status,
             class,
             reason,
+            code: None,
         }
+    }
+    /// Attach the closed `owned_execution_*` code from a classified execution
+    /// refusal; never pass remote prose.
+    pub(crate) const fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
     }
     pub(crate) fn http_status(self) -> Option<u16> {
         self.status
@@ -145,16 +139,26 @@ impl DeliveryRefusal {
     pub(crate) fn reason(self) -> DeliveryReason {
         self.reason
     }
+    pub(crate) fn code(self) -> Option<&'static str> {
+        self.code
+    }
 }
 impl fmt::Display for DeliveryRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let reason = self.reason.as_str();
-        match self.status {
-            Some(status) => write!(
+        match (self.status, self.code) {
+            (Some(status), Some(code)) => write!(
+                f,
+                "provider activity batch refused (HTTP {status}, {reason}, {code})"
+            ),
+            (Some(status), None) => write!(
                 f,
                 "provider activity batch refused (HTTP {status}, {reason})"
             ),
-            None => write!(f, "provider activity delivery refused ({reason})"),
+            (None, Some(code)) => {
+                write!(f, "provider activity delivery refused ({reason}, {code})")
+            }
+            (None, None) => write!(f, "provider activity delivery refused ({reason})"),
         }
     }
 }
@@ -289,30 +293,39 @@ async fn forward_spool(
                 outcome.last_error = Some(crate::redaction::clip(&format!("{error:#}"), 300));
                 let refusal = error.downcast_ref::<DeliveryRefusal>().copied();
                 let class = refusal.map_or(DeliveryClass::Retry, DeliveryRefusal::class);
-                // A deterministic refusal stops this run after its report: the
-                // head batch would be refused again, never accepted.
-                if let Some(refusal) = refusal.filter(|_| class == DeliveryClass::Blocked) {
-                    report(&mut diagnostics, spool, ReportState::Blocked, refusal);
-                    outcome.blocked = Some(refusal.reason().as_str());
-                    break;
-                }
-                if let Some(refusal) = refusal.filter(|_| class == DeliveryClass::Wait) {
-                    if !reported_wait {
-                        reported_wait = true;
-                        report(&mut diagnostics, spool, ReportState::Waiting, refusal);
+                match class {
+                    // A deterministic refusal stops this run after its report:
+                    // the head batch would be refused again, never accepted.
+                    DeliveryClass::Blocked => {
+                        if let Some(refusal) = refusal {
+                            report(&mut diagnostics, spool, ReportState::Blocked, refusal);
+                            outcome.blocked = Some(refusal.reason().as_str());
+                            break;
+                        }
                     }
-                // Report the first refusal while the owner can still observe it.
-                // A terminal drain can cancel a forwarder that never recovers.
-                } else if !reported_refusal
-                    && let Some(refusal) = refusal.filter(|refusal| refusal.http_status().is_some())
-                {
-                    reported_refusal = true;
-                    report(&mut diagnostics, spool, ReportState::Retained, refusal);
+                    DeliveryClass::Wait => {
+                        if let Some(refusal) = refusal
+                            && !reported_wait
+                        {
+                            reported_wait = true;
+                            report(&mut diagnostics, spool, ReportState::Waiting, refusal);
+                        }
+                    }
+                    // Report the first temporary or transport refusal once
+                    // while the owner can still observe it. A terminal drain
+                    // can cancel a forwarder that never recovers.
+                    DeliveryClass::Retry => {
+                        if let Some(refusal) = refusal
+                            && !reported_refusal
+                        {
+                            reported_refusal = true;
+                            report(&mut diagnostics, spool, ReportState::Retained, refusal);
+                        }
+                    }
                 }
-                let delay = if class == DeliveryClass::Wait {
-                    OPERATOR_RETRY
-                } else {
-                    backoff
+                let delay = match class {
+                    DeliveryClass::Wait => OPERATOR_RETRY,
+                    DeliveryClass::Retry | DeliveryClass::Blocked => backoff,
                 };
                 if wait_with_drain(
                     tokio::time::sleep(delay),
@@ -353,8 +366,9 @@ enum ReportState {
 }
 
 /// One diagnostic line on the owner's standard error: the state, the closed
-/// reason, the HTTP status when one was received and the verified count of
-/// events without a delivery marker (omitted when unverified).
+/// reason (omitted only for a legacy status-only refusal), the closed execution
+/// code when present, the HTTP status when one was received and the verified
+/// count of events without a delivery marker (omitted when unverified).
 fn report(
     diagnostics: &mut impl io::Write,
     spool: &impl ForwardSpool,
@@ -375,8 +389,11 @@ fn report(
             (ReportState::Blocked, _) => "blocked",
         }
     );
-    if state != ReportState::Retained {
+    if state != ReportState::Retained || refusal.reason() != DeliveryReason::GatewayRefused {
         line.push_str(&format!(" reason={}", refusal.reason().as_str()));
+    }
+    if let Some(code) = refusal.code() {
+        line.push_str(&format!(" code={code}"));
     }
     if let Some(status) = refusal.http_status() {
         line.push_str(&format!(" gateway_http={status}"));

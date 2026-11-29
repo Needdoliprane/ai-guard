@@ -169,7 +169,13 @@ async fn refusals_keep_only_their_closed_classification() {
     let refusal = error
         .downcast_ref::<OwnedExecutionRefusal>()
         .expect("a closed refusal");
-    assert_eq!(refusal.0, OwnedExecutionRemoteFailureV1::Execution(code));
+    assert_eq!(
+        *refusal,
+        OwnedExecutionRefusal::new(
+            OwnedExecutionRemoteFailureV1::Execution(code),
+            Some(code.status())
+        )
+    );
     assert!(!error.to_string().contains(code.message()));
     assert_eq!(
         fake.calls.lock().unwrap()[0].1,
@@ -187,8 +193,11 @@ async fn refusals_keep_only_their_closed_classification() {
         .await
         .unwrap_err();
     assert_eq!(
-        error.downcast_ref::<OwnedExecutionRefusal>().unwrap().0,
-        OwnedExecutionRemoteFailureV1::Unrecognized
+        *error.downcast_ref::<OwnedExecutionRefusal>().unwrap(),
+        OwnedExecutionRefusal::new(
+            OwnedExecutionRemoteFailureV1::Unrecognized,
+            Some(code.status())
+        )
     );
 }
 
@@ -310,19 +319,32 @@ async fn transport_failures_without_a_framed_answer_keep_a_closed_class() {
     use crate::broker_registry::owned_supervision::OwnedRemoteFailureV2 as Transport;
     let unknown = OwnedExecutionRemoteFailureV1::Transport(Transport::TransportOutcomeUnknown);
     for (reply, expected) in [
-        (None, Some(unknown)),
-        (Some((502, b"Bad Gateway".to_vec())), Some(unknown)),
-        (Some((504, Vec::new())), Some(unknown)),
-        (Some((408, b"<html>".to_vec())), Some(unknown)),
+        (None, Some(OwnedExecutionRefusal::new(unknown, None))),
+        (
+            Some((502, b"Bad Gateway".to_vec())),
+            Some(OwnedExecutionRefusal::new(unknown, Some(502))),
+        ),
+        (
+            Some((504, Vec::new())),
+            Some(OwnedExecutionRefusal::new(unknown, Some(504))),
+        ),
+        (
+            Some((408, b"<html>".to_vec())),
+            Some(OwnedExecutionRefusal::new(unknown, Some(408))),
+        ),
         (
             Some((429, b"slow down".to_vec())),
-            Some(OwnedExecutionRemoteFailureV1::Transport(
-                Transport::GatewayCapacityBusy,
+            Some(OwnedExecutionRefusal::new(
+                OwnedExecutionRemoteFailureV1::Transport(Transport::GatewayCapacityBusy),
+                Some(429),
             )),
         ),
         (
             Some((500, b"oops".to_vec())),
-            Some(OwnedExecutionRemoteFailureV1::Unrecognized),
+            Some(OwnedExecutionRefusal::new(
+                OwnedExecutionRemoteFailureV1::Unrecognized,
+                Some(500),
+            )),
         ),
         (Some((200, b"not json".to_vec())), None),
     ] {
@@ -333,9 +355,7 @@ async fn transport_failures_without_a_framed_answer_keep_a_closed_class() {
             .await
             .unwrap_err();
         assert_eq!(
-            error
-                .downcast_ref::<OwnedExecutionRefusal>()
-                .map(|refusal| refusal.0),
+            error.downcast_ref::<OwnedExecutionRefusal>().copied(),
             expected,
             "{context}"
         );
@@ -416,8 +436,11 @@ async fn a_provider_activity_refusal_keeps_its_execution_code() {
         .await
         .unwrap_err();
     assert_eq!(
-        error.downcast_ref::<OwnedExecutionRefusal>().unwrap().0,
-        OwnedExecutionRemoteFailureV1::Execution(code)
+        *error.downcast_ref::<OwnedExecutionRefusal>().unwrap(),
+        OwnedExecutionRefusal::new(
+            OwnedExecutionRemoteFailureV1::Execution(code),
+            Some(code.status())
+        )
     );
     assert_eq!(
         fake.calls.lock().unwrap()[0].1,

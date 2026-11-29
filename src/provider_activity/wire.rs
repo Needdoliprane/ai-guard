@@ -12,13 +12,6 @@
 //! collector's own channel facts keep the provenance it gave them, within a
 //! closed shape. Nothing here proves that a tool ran, that a file changed or
 //! that a sub-agent exists, and nothing grants a permission.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the execution route and the executor that use this contract are not wired yet"
-    )
-)]
 use crate::model::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

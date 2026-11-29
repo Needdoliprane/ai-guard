@@ -7,9 +7,9 @@
 //! it in an `ActivityCollector`, feed it from the stdout tap (`stdout::pump`)
 //! and the worker hook channel (`ActivityCollector::hook`), run
 //! `forwarder::forward` until the execution ends, then `finish`. On an owned
-//! control plane the sink is `owned_sink::OwnedActivitySink`, authenticated
-//! by the broker's owned binding, with the `wire` contract; no supervised
-//! execution opens it yet.
+//! control plane the sink is `owned_sink::OwnedActivitySink`, sending through
+//! the broker's owned execution channel (`OwnedExecutionClient::post_worker`)
+//! with the `wire` contract.
 
 pub mod collector;
 pub mod forwarder;

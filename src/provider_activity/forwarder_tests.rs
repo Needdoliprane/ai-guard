@@ -411,3 +411,147 @@ fn a_verified_zero_count_is_reported_and_an_unverified_one_is_omitted() {
          provider_activity phase=delivery state=waiting reason=transport_unavailable\n"
     );
 }
+
+struct RepeatingRefusalSink {
+    refusal: DeliveryRefusal,
+    attempts: AtomicU64,
+}
+
+impl RepeatingRefusalSink {
+    fn new(refusal: DeliveryRefusal) -> Self {
+        Self {
+            refusal,
+            attempts: AtomicU64::new(0),
+        }
+    }
+}
+
+impl ActivitySink for RepeatingRefusalSink {
+    async fn deliver(&self, _batch: &[SpooledEvent]) -> anyhow::Result<()> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        Err(self.refusal.into())
+    }
+}
+
+#[tokio::test]
+async fn transport_unavailable_reports_retained_once_across_retries() {
+    let drain = Duration::from_secs(2);
+    let spool = FixtureSpool::with_event();
+    let sink = RepeatingRefusalSink::new(DeliveryRefusal::unavailable());
+    let (_stop, stopped) = watch::channel(true);
+    let mut diagnostics = Vec::new();
+    let outcome = forward_spool(&spool, &sink, stopped, drain, &mut diagnostics).await;
+    assert!(sink.attempts.load(Ordering::SeqCst) >= 3, "{outcome:?}");
+    assert_eq!(
+        outcome.failed_attempts,
+        sink.attempts.load(Ordering::SeqCst)
+    );
+    assert_eq!(outcome.blocked, None);
+    assert_eq!(outcome.undelivered, Some(1));
+    assert_eq!(
+        std::str::from_utf8(&diagnostics).unwrap(),
+        "provider_activity phase=delivery state=retained reason=transport_unavailable unconfirmed_events=1\n"
+    );
+
+    let spool = FixtureSpool::with_event();
+    spool.cursor_unavailable.store(true, Ordering::SeqCst);
+    let sink = RepeatingRefusalSink::new(DeliveryRefusal::unavailable());
+    let (_stop, stopped) = watch::channel(true);
+    let mut diagnostics = Vec::new();
+    let outcome = forward_spool(&spool, &sink, stopped, drain, &mut diagnostics).await;
+    assert!(sink.attempts.load(Ordering::SeqCst) >= 3, "{outcome:?}");
+    assert_eq!(outcome.blocked, None);
+    assert_eq!(outcome.undelivered, None);
+    assert_eq!(
+        std::str::from_utf8(&diagnostics).unwrap(),
+        "provider_activity phase=delivery state=unknown reason=transport_unavailable\n"
+    );
+}
+
+#[tokio::test]
+async fn execution_code_is_reported_only_when_present_across_delivery_states() {
+    // Retained temporary execution refusal: reported once with its closed code.
+    let drain = Duration::from_secs(2);
+    let spool = FixtureSpool::with_event();
+    let sink = RepeatingRefusalSink::new(
+        DeliveryRefusal::new(Some(503), DeliveryClass::Retry, DeliveryReason::Temporary)
+            .with_code("owned_execution_unavailable"),
+    );
+    let (_stop, stopped) = watch::channel(true);
+    let mut diagnostics = Vec::new();
+    let outcome = forward_spool(&spool, &sink, stopped, drain, &mut diagnostics).await;
+    assert!(sink.attempts.load(Ordering::SeqCst) >= 3, "{outcome:?}");
+    assert_eq!(
+        std::str::from_utf8(&diagnostics).unwrap(),
+        "provider_activity phase=delivery state=retained reason=temporary code=owned_execution_unavailable gateway_http=503 unconfirmed_events=1\n"
+    );
+
+    // Waiting execution refusal: reported once with its closed code.
+    let spool = FixtureSpool::with_event();
+    let sink = RepeatingRefusalSink::new(
+        DeliveryRefusal::new(
+            Some(503),
+            DeliveryClass::Wait,
+            DeliveryReason::WaitForOperator,
+        )
+        .with_code("owned_execution_audit_unavailable"),
+    );
+    let (_stop, stopped) = watch::channel(true);
+    let mut diagnostics = Vec::new();
+    let outcome = forward_spool(
+        &spool,
+        &sink,
+        stopped,
+        Duration::from_millis(50),
+        &mut diagnostics,
+    )
+    .await;
+    assert_eq!(outcome.blocked, None);
+    assert_eq!(
+        std::str::from_utf8(&diagnostics).unwrap(),
+        "provider_activity phase=delivery state=waiting reason=wait_for_operator code=owned_execution_audit_unavailable gateway_http=503 unconfirmed_events=1\n"
+    );
+
+    // Blocked execution refusal carries its closed code; broker-side blocks do not.
+    let spool = FixtureSpool::with_event();
+    let sink = RepeatingRefusalSink::new(
+        DeliveryRefusal::new(Some(403), DeliveryClass::Blocked, DeliveryReason::Stop)
+            .with_code("owned_execution_forbidden"),
+    );
+    let (_stop, stopped) = watch::channel(false);
+    let mut diagnostics = Vec::new();
+    let outcome = forward_spool(&spool, &sink, stopped, drain, &mut diagnostics).await;
+    assert_eq!(outcome.blocked, Some("stop"));
+    assert_eq!(
+        std::str::from_utf8(&diagnostics).unwrap(),
+        "provider_activity phase=delivery state=blocked reason=stop code=owned_execution_forbidden gateway_http=403 unconfirmed_events=1\n"
+    );
+
+    let mut local_diagnostics = Vec::new();
+    for refusal in [
+        DeliveryRefusal::new(None, DeliveryClass::Blocked, DeliveryReason::LocalContract),
+        DeliveryRefusal::new(
+            Some(200),
+            DeliveryClass::Blocked,
+            DeliveryReason::Unacknowledged,
+        ),
+        DeliveryRefusal::new(
+            Some(500),
+            DeliveryClass::Blocked,
+            DeliveryReason::Unrecognized,
+        ),
+    ] {
+        report(
+            &mut local_diagnostics,
+            &spool,
+            ReportState::Blocked,
+            refusal,
+        );
+    }
+    assert_eq!(
+        std::str::from_utf8(&local_diagnostics).unwrap(),
+        "provider_activity phase=delivery state=blocked reason=local_contract unconfirmed_events=1\n\
+         provider_activity phase=delivery state=blocked reason=unacknowledged gateway_http=200 unconfirmed_events=1\n\
+         provider_activity phase=delivery state=blocked reason=unrecognized gateway_http=500 unconfirmed_events=1\n"
+    );
+}

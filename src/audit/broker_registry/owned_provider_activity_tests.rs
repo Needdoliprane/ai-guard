@@ -1074,13 +1074,15 @@ fn append_refusals_are_classified_by_their_type() {
     );
 }
 
-/// Stand-in for the execution gate: bearer, route worker, closed refusal.
+/// Stand-in for the execution gate: bearer, route worker, closed execution
+/// refusal envelope (`broker_execution_owned_v1`).
 async fn gate(
     axum::extract::State(owned): axum::extract::State<Arc<Owned>>,
     axum::extract::Path(worker): axum::extract::Path<String>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
+    use crate::broker_registry::owned_execution::OwnedExecutionErrorCodeV1;
     use axum::response::IntoResponse;
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -1097,11 +1099,14 @@ async fn gate(
     .unwrap_or(Err(Code::SupervisionUnavailable));
     match outcome {
         Ok(result) => axum::Json(result).into_response(),
-        Err(code) => (
-            axum::http::StatusCode::from_u16(code.status()).unwrap(),
-            axum::Json(code.body()),
-        )
-            .into_response(),
+        Err(code) => {
+            let execution = OwnedExecutionErrorCodeV1::from_supervision(code);
+            (
+                axum::http::StatusCode::from_u16(execution.status()).unwrap(),
+                axum::Json(execution.body()),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1169,11 +1174,20 @@ async fn the_owned_sink_drains_only_acknowledged_batches_and_classifies_refusals
         .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
         .unwrap();
     let root = Directory::open_existing(&absolute_path(temporary.path()).unwrap()).unwrap();
+    let transport: Arc<dyn crate::runner::broker::OwnedExecutionTransport> = Arc::new(
+        crate::broker::presence::http::Client::build_for_test(&gateway, None, BROKER_A).unwrap(),
+    );
+    let control = crate::runner::broker::ExecutionControlV1::Owned(Arc::new(
+        crate::runner::broker::OwnedExecutionClient::new(
+            transport,
+            Redactor::new(vec![BROKER_A.into()]),
+            Uuid::parse_str(AUTHORITY_A).unwrap(),
+        ),
+    ));
+    let owned_client = control.owned_client().expect("an owned execution channel");
     let sink = |worker: &WorkerV1| {
         OwnedActivitySink::new(
-            &gateway,
-            None,
-            BROKER_A,
+            Arc::clone(&owned_client),
             &worker.worker_id,
             &worker.attempt.attempt_id,
         )
@@ -1237,6 +1251,14 @@ async fn the_owned_sink_drains_only_acknowledged_batches_and_classifies_refusals
     .expect("a forbidden batch ends the run without waiting for the drain");
     assert_eq!(refused.blocked, Some("stop"));
     assert_eq!(refused.undelivered, Some(1));
+    assert!(
+        refused
+            .last_error
+            .as_deref()
+            .is_some_and(|text| text.contains("owned_execution_forbidden")),
+        "{:?}",
+        refused.last_error
+    );
     assert_eq!(snapshot(a), durable);
 
     // A deterministic local refusal: the Claude spool posted as the Codex
@@ -1254,6 +1276,14 @@ async fn the_owned_sink_drains_only_acknowledged_batches_and_classifies_refusals
     let waiting = drain(&claude, &sink(&owned.claude), Duration::from_secs(3)).await;
     assert_eq!(waiting.blocked, None);
     assert_eq!(waiting.undelivered, Some(1));
+    assert!(
+        waiting
+            .last_error
+            .as_deref()
+            .is_some_and(|text| text.contains("owned_execution_audit_unavailable")),
+        "{:?}",
+        waiting.last_error
+    );
     assert_eq!(claude.summary().unwrap().delivered_events, delivered);
     assert_eq!(snapshot(a), durable);
     drop(claude);
