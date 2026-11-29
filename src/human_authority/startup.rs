@@ -653,6 +653,12 @@ impl HumanOwnedStartupBundle {
             };
             opened.push((source, opening, configuration, floor));
         }
+        // A selected opening opens exactly its one file source; an id outside
+        // the file sources (a MySQL source, for example) selects nothing.
+        ensure!(
+            selected.is_none() || opened.len() == 1,
+            "selected human source is not a file source of this union"
+        );
         // A MySQL source checks its own durable control time floor in the
         // replay of its chain; file sources keep their shared floor here.
         match opened.iter().map(|(_, _, _, floor)| *floor).max() {
