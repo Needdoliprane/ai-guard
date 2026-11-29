@@ -513,10 +513,35 @@ fn is_constraint(error: &rusqlite::Error) -> bool {
 
 /// A directory already tied to the exact operation in the checked store can
 /// confirm a previous apply. An unrecorded or older archive remains occupied.
+/// A segment already recorded for this archive and plan: its receipt, still
+/// to be confirmed against the archive itself, which `confirm` re-reads.
+struct RecordedApply {
+    path: PathBuf,
+    manifest_sha256: String,
+    receipt: RetentionReceiptV1,
+}
+
+impl RecordedApply {
+    /// Re-read the whole archive; outside any epoch on the scoped path.
+    fn confirm(self) -> anyhow::Result<RetentionReceiptV1> {
+        let verified = read_archive(&self.path, |_, _| Ok(()))?;
+        anyhow::ensure!(
+            verified.manifest_sha256 == self.manifest_sha256,
+            RetentionFailure::new(
+                code::ARCHIVE_UNVERIFIED,
+                "the recorded archive changed during verification"
+            )
+        );
+        Ok(self.receipt)
+    }
+}
+
+/// The ledger lookup of a replayed apply: the archive manifest and the
+/// recorded segment only; the archive content is read by `confirm`.
 fn confirm_apply(
     db: &Connection,
     request: &RetentionApplyRequest<'_>,
-) -> anyhow::Result<Option<RetentionReceiptV1>> {
+) -> anyhow::Result<Option<RecordedApply>> {
     let Ok(archive) = read_manifest(request.archive_dir) else {
         return Ok(None);
     };
@@ -547,14 +572,6 @@ fn confirm_apply(
             "the archive is already recorded for a different plan",
         )
     );
-    let verified = read_archive(&archive.path, |_, _| Ok(()))?;
-    anyhow::ensure!(
-        verified.manifest_sha256 == archive.manifest_sha256,
-        RetentionFailure::new(
-            code::ARCHIVE_UNVERIFIED,
-            "the recorded archive changed during verification"
-        )
-    );
     let payload_bytes = u64::try_from(payload.len())?;
     let usage_after = AuditUsageV1 {
         stored_events: apply
@@ -570,7 +587,7 @@ fn confirm_apply(
             .and_then(|remaining| remaining.checked_add(payload_bytes))
             .context("the confirmed retention byte count is invalid")?,
     };
-    Ok(Some(RetentionReceiptV1 {
+    let receipt = RetentionReceiptV1 {
         plan_sha256: apply.plan_sha256,
         archive: ArchiveSummaryV1::of(&archive.path, &archive.manifest, &archive.manifest_sha256),
         retention_event_seq: event_seq,
@@ -579,6 +596,11 @@ fn confirm_apply(
         reclaimed_bytes: record.reclaimed_bytes,
         usage_before: apply.usage_before,
         usage_after,
+    };
+    Ok(Some(RecordedApply {
+        path: archive.path,
+        manifest_sha256: archive.manifest_sha256,
+        receipt,
     }))
 }
 
@@ -650,16 +672,65 @@ impl Segment {
 }
 
 fn orphan_archive(path: &Path, error: anyhow::Error) -> anyhow::Error {
+    name_path(
+        "orphan_archive",
+        "nothing was reclaimed; the archive is complete but not part of the chain",
+        path,
+        error,
+    )
+}
+
+/// Attach the directory a refused operation leaves behind: a closed refusal
+/// keeps its code and gains `key`; any other error gains a context line.
+pub(super) fn name_path(
+    key: &str,
+    meaning: &str,
+    path: &Path,
+    error: anyhow::Error,
+) -> anyhow::Error {
     match super::failure::refusal(&error) {
-        Some(refusal) => refusal
-            .clone()
-            .with("orphan_archive", path.display().to_string())
-            .into(),
-        None => error.context(format!(
-            "nothing was reclaimed; the archive {} is complete but not part of the chain",
-            path.display()
-        )),
+        Some(refusal) => refusal.clone().with(key, path.display().to_string()).into(),
+        None => error.context(format!("{meaning}: {}", path.display())),
     }
+}
+
+/// Points of a scoped operation where a test can act: between its long phase
+/// and its next epoch, and inside the write transaction just before COMMIT.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TestPoint {
+    BetweenEpochs,
+    BeforeCommit,
+}
+
+#[cfg(test)]
+type TestAction = Box<dyn FnOnce(&Store, &OwnedEpochs<'_>) -> anyhow::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    /// One test action, taken at its point by the next scoped operation of
+    /// this thread. Product builds have no such point.
+    pub(super) static TEST_POINT: std::cell::RefCell<Option<(TestPoint, TestAction)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn at_test_point(
+    point: TestPoint,
+    store: &Store,
+    epochs: &OwnedEpochs<'_>,
+) -> anyhow::Result<()> {
+    let action = TEST_POINT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.take() {
+            Some((at, action)) if at == point => Some(action),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    });
+    action.map_or(Ok(()), |action| action(store, epochs))
 }
 
 impl Store {
@@ -675,6 +746,8 @@ impl Store {
         epochs: &OwnedEpochs<'_>,
         expected: &Head,
     ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        at_test_point(TestPoint::BetweenEpochs, self, epochs)?;
         epochs.read(|access| self.with_modern_read(access, |tx| same_head(tx, expected)))
     }
 
@@ -685,6 +758,17 @@ impl Store {
         expected: &Head,
         work: impl FnOnce(&Connection) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        self.outside_epoch_with(expected, work, |_, error| error)
+    }
+
+    /// `outside_epoch` whose late refusals, after `work` left an effect such
+    /// as a written archive, are named by `name_late`.
+    pub(super) fn outside_epoch_with<T>(
+        &self,
+        expected: &Head,
+        work: impl FnOnce(&Connection) -> anyhow::Result<T>,
+        name_late: impl FnOnce(&T, anyhow::Error) -> anyhow::Error,
+    ) -> anyhow::Result<T> {
         let mut db = self
             .db
             .lock()
@@ -693,10 +777,12 @@ impl Store {
         self.backing.verify(&tx)?;
         same_head(&tx, expected)?;
         let result = work(&tx)?;
-        same_head(&tx, expected)?;
-        self.backing.verify(&tx)?;
+        let late = same_head(&tx, expected).and_then(|()| self.backing.verify(&tx));
         drop(tx);
-        Ok(result)
+        match late {
+            Ok(()) => Ok(result),
+            Err(error) => Err(name_late(&result, error)),
+        }
     }
 }
 
@@ -860,8 +946,8 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_checked(&mut db)?;
-        if let Some(receipt) = confirm_apply(&tx, request)? {
-            return Ok(receipt);
+        if let Some(recorded) = confirm_apply(&tx, request)? {
+            return recorded.confirm();
         }
         let segment = self.prepare_segment(&tx, request)?;
         let receipt = self
@@ -890,10 +976,18 @@ impl Store {
                 Ok((confirm_apply(tx, request)?, audit_head(tx)?))
             })
         })?;
-        if let Some(receipt) = replayed {
-            return Ok(receipt);
+        if let Some(recorded) = replayed {
+            // The whole archive is re-read outside any epoch.
+            return recorded.confirm();
         }
-        let segment = self.outside_epoch(&head, |db| self.prepare_segment(db, request))?;
+        let segment = self.outside_epoch_with(
+            &head,
+            |db| self.prepare_segment(db, request),
+            |segment, error| segment.orphan(error),
+        )?;
+        #[cfg(test)]
+        at_test_point(TestPoint::BetweenEpochs, self, epochs)
+            .map_err(|error| segment.orphan(error))?;
         let epoch = epochs
             .owner
             .try_write_epoch()
@@ -910,10 +1004,12 @@ impl Store {
         let receipt = same_head(&tx, &head)
             .and_then(|()| self.reclaim_segment(&tx, &segment))
             .map_err(|error| segment.orphan(error))?;
+        #[cfg(test)]
+        at_test_point(TestPoint::BeforeCommit, self, epochs)
+            .map_err(|error| segment.orphan(error))?;
         self.commit_checked(tx)
             .map_err(|error| segment.unconfirmed(error))?;
         drop(db);
-        drop(access);
         drop(epoch);
         self.reset_capacity_cache()?;
         Ok(receipt)
@@ -1254,11 +1350,21 @@ impl Store {
         last_seq: Option<i64>,
     ) -> anyhow::Result<ArchiveSummaryV1> {
         let head = self.epoch_head(epochs)?;
-        let exported = self.outside_epoch(&head, |db| {
-            self.export_in(db, archive_dir, first_seq, last_seq)
-        })?;
+        let exported = self.outside_epoch_with(
+            &head,
+            |db| self.export_in(db, archive_dir, first_seq, last_seq),
+            |exported, error| exported.unconfirmed(error),
+        )?;
+        let path = exported.written.path.clone();
         let summary = exported.confirm()?;
-        self.epoch_same_head(epochs, &head)?;
+        self.epoch_same_head(epochs, &head).map_err(|error| {
+            name_path(
+                "unconfirmed_export",
+                "the export was written but the live head moved; do not hand it out",
+                &path,
+                error,
+            )
+        })?;
         Ok(summary)
     }
 
@@ -1459,6 +1565,15 @@ struct Exported {
 }
 
 impl Exported {
+    fn unconfirmed(&self, error: anyhow::Error) -> anyhow::Error {
+        name_path(
+            "unconfirmed_export",
+            "the export was written but not confirmed; do not hand it out",
+            &self.written.path,
+            error,
+        )
+    }
+
     fn confirm(self) -> anyhow::Result<ArchiveSummaryV1> {
         let reopened = read_archive(&self.written.path, |_, _| Ok(()))?;
         if reopened.manifest_sha256 != self.written.manifest_sha256

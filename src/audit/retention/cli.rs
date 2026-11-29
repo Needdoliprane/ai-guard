@@ -28,6 +28,8 @@ use std::{collections::BTreeSet, path::PathBuf};
 pub const COMMAND_FORMAT: &str = "ai-guard.audit.retention-command.v1";
 pub const ERROR_FORMAT: &str = "ai-guard.audit.retention-error.v1";
 pub const BACKUP_COMMAND_FORMAT: &str = "ai-guard.audit.backup-command.v1";
+/// The path-free message of a refused owned opening, as the gateway words it.
+pub const OWNED_STARTUP_REFUSED: &str = "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks.";
 
 #[derive(Args, Debug)]
 pub struct AuditRetentionArgs {
@@ -383,9 +385,7 @@ fn opening_refusal(error: anyhow::Error) -> anyhow::Error {
         )
         .into();
     }
-    anyhow::anyhow!(
-        "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks."
-    )
+    anyhow::anyhow!(OWNED_STARTUP_REFUSED)
 }
 
 fn owned(args: &StoreArgs) -> bool {

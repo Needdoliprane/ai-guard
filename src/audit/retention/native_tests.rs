@@ -1,16 +1,18 @@
 //! Audit retention on native owned Store15 sources. Every operation runs
 //! through its scoped entry, with short epochs of the actual owner and the
 //! tenant's retained source token around long I/O done outside any epoch.
-//! Ordinary activity is
-//! written by the test-only fixture seeder: it is fixture setup, never
-//! evidence of native event ingestion (R7).
+//! Ordinary activity is written by the test-only fixture seeder: it is
+//! fixture setup, never evidence of native event ingestion (R7).
 //!
 //! The native format16 profile is not exercised here: at this source its
 //! owned startup still refuses with `WriterUnavailable`, so no scoped entry
 //! can reach a Store16 tenant.
 use super::{
     AuditRetentionPolicyV1, PlannedRetentionV1, ReclaimClassV1, RetentionApplyRequest,
-    RetentionReceiptV1, SealBrokerHeadV1, failure::refusal, ledger, store::OwnedEpochs,
+    RetentionReceiptV1, SealBrokerHeadV1,
+    failure::refusal,
+    ledger,
+    store::{OwnedEpochs, TEST_POINT, TestPoint},
 };
 use crate::{
     audit::{Store, audit_head, review_authority::ReviewAuthorityFailure},
@@ -92,6 +94,22 @@ fn owned<T>(
             source: &source,
         },
     )
+}
+
+/// Set the one test action of this thread at `point`.
+fn act_at(
+    point: TestPoint,
+    action: impl FnOnce(&Store, &OwnedEpochs<'_>) -> anyhow::Result<()> + 'static,
+) {
+    TEST_POINT.with(|slot| *slot.borrow_mut() = Some((point, Box::new(action))));
+}
+
+/// A concurrent writer: one ordinary event under a fresh write epoch.
+fn append_one(store: &Store, epochs: &OwnedEpochs<'_>) -> anyhow::Result<()> {
+    let epoch = epochs.owner.try_write_epoch()?;
+    store
+        .seed_fixture_events_scoped(&epoch, epochs.source, vec![activity(9_000)])
+        .map(|_| ())
 }
 
 fn plan(opened: &NativeOpened, tenant: &str) -> anyhow::Result<PlannedRetentionV1> {
@@ -328,6 +346,13 @@ fn native_refusals_leave_the_live_chain_and_destinations_unchanged() {
         format!("{refused:#}").contains(&orphan.display().to_string()),
         "{refused:#}"
     );
+    let busy = Some(&crate::human_authority::HumanAuthorityFailure::GateBusy);
+    assert!(
+        refused.chain().any(|cause| cause
+            .downcast_ref::<crate::human_authority::HumanAuthorityFailure>()
+            == busy),
+        "{refused:#}"
+    );
     assert!(orphan.join(super::MANIFEST_FILE).exists());
     assert_eq!(head(&opened, "A"), before);
     assert_eq!(segments(&opened, "A"), 0);
@@ -482,6 +507,16 @@ fn create_backup(
     })
 }
 
+/// The `detail.cause` of a refused backup verification.
+fn backup_cause(directory: &Path, tenant: &str) -> String {
+    let report = super::backup::verify_audit_backup(directory, tenant).unwrap();
+    report
+        .failure
+        .and_then(|failure| failure.detail.get("cause").cloned())
+        .and_then(|cause| cause.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
 fn backup_code(directory: &Path, tenant: &str) -> Option<&'static str> {
     let report = super::backup::verify_audit_backup(directory, tenant).unwrap();
     report.failure.map(|failure| failure.code)
@@ -619,6 +654,7 @@ fn a_native_backup_proof_refuses_a_resealed_copy_whose_chain_ledger_or_format_di
     );
     reseal(&chain, |_| {});
     assert_eq!(backup_code(&chain, "A"), Some("backup_invalid"));
+    assert!(backup_cause(&chain, "A").contains("chain"));
 
     // A retention ledger row that its applied event does not account for.
     let ledger = homes.path().join("backup-ledger");
@@ -629,6 +665,7 @@ fn a_native_backup_proof_refuses_a_resealed_copy_whose_chain_ledger_or_format_di
     );
     reseal(&ledger, |_| {});
     assert_eq!(backup_code(&ledger, "A"), Some("backup_invalid"));
+    assert!(!backup_cause(&ledger, "A").is_empty());
 
     // A copy and manifest that both claim another format.
     let format = homes.path().join("backup-format");
@@ -662,13 +699,8 @@ fn a_native_backup_refuses_a_reserved_destination_and_a_head_that_moves() {
 
     // An append between the proven copy and the second read of the head.
     let directory = homes.path().join("backup-drift");
-    let drifted = owned(&opened, "A", |store, epochs| {
-        store.create_audit_backup_observed(epochs, &directory, || {
-            opened.seed_events("A", vec![activity(500)]);
-            Ok(())
-        })
-    })
-    .unwrap_err();
+    act_at(TestPoint::BetweenEpochs, append_one);
+    let drifted = create_backup(&opened, "A", &directory).unwrap_err();
     assert_eq!(code_of(&drifted), Some("backup_head_drift"));
     assert!(directory.join(super::backup::DATABASE_FILE).exists());
     assert!(!directory.join(super::backup::MANIFEST_FILE).exists());
@@ -685,6 +717,7 @@ struct OfflineCli {
 }
 
 #[derive(clap::Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum OfflineCommand {
     AuditRetention(super::cli::AuditRetentionArgs),
     AuditBackup(super::cli::AuditBackupArgs),
@@ -755,10 +788,9 @@ fn fill(opened: &NativeOpened, payload: Option<u64>) -> (usize, bool) {
                     // assert_eq! keeps the diagnostic on the line the lane
                     // receipt captures: stage, size reached and batch time.
                     let message = format!("{error:#}");
-                    assert_eq!(
+                    assert!(
                         message.contains("audit capacity"),
-                        true,
-                        "fill stage: {filled} events (~{} MiB), batch of {size} took {:.3} s, Error: {message}",
+                        "Error fill stage: {filled} events (~{} MiB), batch of {size} took {:.3} s: {message}",
                         filled * 32 / 1024,
                         started.elapsed().as_secs_f64()
                     );
@@ -809,14 +841,17 @@ fn probe_owned_phases(fixture: &NativeFixture) -> Vec<(&'static str, f64)> {
 /// held by a long copy never stalls a gateway. Returns the refusal time.
 fn gateway_start_refused_during_a_backup(fixture: &NativeFixture, homes: &Path) -> f64 {
     let opened = fixture.open();
-    let mut refusal = None;
-    let directory = homes.join("backup-held");
-    owned(&opened, "A", |store, epochs| {
-        store.create_audit_backup_observed(epochs, &directory, || {
+    let refusal = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let observed = std::sync::Arc::clone(&refusal);
+    let request = std::sync::Mutex::new(Some(fixture.owned_request().0));
+    act_at(
+        TestPoint::BetweenEpochs,
+        move |_: &Store, _: &OwnedEpochs<'_>| {
+            let request = request.lock().unwrap().take().unwrap();
             let started = std::time::Instant::now();
             let refused =
                 crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite(
-                    fixture.owned_request().0,
+                    request,
                 )
                 .err()
                 .expect("a second owner opened the held sources");
@@ -824,12 +859,12 @@ fn gateway_start_refused_during_a_backup(fixture: &NativeFixture, homes: &Path) 
             assert!(refused.chain().any(|cause| {
                 cause.downcast_ref::<crate::human_authority::HumanAuthorityFailure>() == contended
             }));
-            refusal = Some(started.elapsed().as_secs_f64());
+            *observed.lock().unwrap() = Some(started.elapsed().as_secs_f64());
             Ok(())
-        })
-    })
-    .unwrap();
-    let seconds = refusal.unwrap();
+        },
+    );
+    create_backup(&opened, "A", &homes.join("backup-held")).unwrap();
+    let seconds = refusal.lock().unwrap().take().unwrap();
     assert!(seconds < 5.0, "gateway refusal took {seconds} s");
     seconds
 }
@@ -996,8 +1031,8 @@ fn a_native_store_at_its_ordinary_byte_cap_recovers_through_the_offline_commands
     assert!(stored > 150 * 1024 * 1024, "{stored}");
     drop(opened);
 
-    // Closed at the cap: every offline command opens the union, which
-    // records an incarnation in each source, and still completes.
+    // Closed at the cap: every offline command takes the owner locks, opens
+    // only tenant A (one incarnation), and still completes.
     offline_commands_recover(&fixture, homes.path());
     let reopened = fixture.open();
     reopened.seed_events("A", vec![bulky(filled + 1)]);
@@ -1024,7 +1059,7 @@ fn a_tenant_at_its_absolute_cap_no_longer_blocks_the_maintenance_of_another() {
     let fixture = NativeFixture::new_owned_local_with_max_events(128);
     let homes = archive_home();
     // B runs ahead of A by its whole ordinary budget.
-    {
+    let (a_before, b_before) = {
         let opened = fixture.open();
         for index in 0..128 {
             if opened
@@ -1036,15 +1071,33 @@ fn a_tenant_at_its_absolute_cap_no_longer_blocks_the_maintenance_of_another() {
                 break;
             }
         }
-    }
+        drop(opened);
+        (raw_head(&fixture, "A").0, raw_head(&fixture, "B").0)
+    };
     // Whole-union openings, as gateway starts, append one incarnation to each
     // source until B's absolute cap refuses one.
-    let blocked = (0..128)
-        .find_map(|_| HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0).err())
-        .expect("B never reached its absolute cap");
-    // B holds exactly its event bound; A is still below it.
+    let mut opened = 0;
+    let blocked = loop {
+        assert!(opened < 128, "B never reached its absolute cap");
+        match HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0) {
+            Ok(_) => opened += 1,
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        format!("{blocked:#}").contains("audit capacity"),
+        "{blocked:#}"
+    );
+    // B grew by exactly the successful openings, to its event bound; A by the
+    // same openings, plus at most the incarnation of the refused one.
     assert_eq!(raw_head(&fixture, "B").0, 128, "{blocked:#}");
-    assert!(raw_head(&fixture, "A").0 < 120, "{blocked:#}");
+    assert_eq!(b_before + opened, 128, "{blocked:#}");
+    let a_after = raw_head(&fixture, "A").0;
+    assert!(
+        a_after == a_before + opened || a_after == a_before + opened + 1,
+        "A {a_before} -> {a_after} after {opened} openings"
+    );
+    assert!(a_after < 128);
     assert!(
         HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0).is_err(),
         "the whole union stays blocked by B"
@@ -1084,4 +1137,110 @@ fn a_tenant_at_its_absolute_cap_no_longer_blocks_the_maintenance_of_another() {
         .is_err()
     );
     assert_eq!(raw_head(&fixture, "B"), b_before);
+}
+
+#[test]
+fn a_head_moved_between_epochs_refuses_plan_verify_export_and_apply() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    seed(&opened, "A", 0, 18);
+    let moved = |error: &anyhow::Error| code_of(error) == Some("live_head_moved");
+
+    // plan and verify: a writer moves the head before their second epoch.
+    act_at(TestPoint::BetweenEpochs, append_one);
+    assert!(moved(&plan(&opened, "A").unwrap_err()));
+    act_at(TestPoint::BetweenEpochs, append_one);
+    let refused = owned(&opened, "A", |store, epochs| {
+        store.verify_audit_archives_scoped(epochs, &[])
+    })
+    .unwrap_err();
+    assert!(moved(&refused), "{refused:#}");
+
+    // export: the written directory is named and must not be handed out.
+    let export = homes.path().join("export-moved");
+    act_at(TestPoint::BetweenEpochs, append_one);
+    let refused = owned(&opened, "A", |store, epochs| {
+        store.export_audit_archive_scoped(epochs, &export, None, None)
+    })
+    .unwrap_err();
+    assert!(moved(&refused), "{refused:#}");
+    assert_eq!(
+        refusal(&refused).unwrap().detail["unconfirmed_export"],
+        export.display().to_string()
+    );
+
+    // apply: the write transaction refuses at the moved head, reclaims
+    // nothing and names the complete orphan archive.
+    let planned = plan(&opened, "A").unwrap();
+    let archive = homes.path().join("segment-moved");
+    act_at(TestPoint::BetweenEpochs, append_one);
+    let refused = apply(&opened, "A", &planned, &archive).unwrap_err();
+    assert!(moved(&refused), "{refused:#}");
+    assert_eq!(
+        refusal(&refused).unwrap().detail["orphan_archive"],
+        archive.display().to_string()
+    );
+    assert!(archive.join(super::MANIFEST_FILE).exists());
+    assert_eq!(segments(&opened, "A"), 0);
+}
+
+#[test]
+fn an_expired_write_epoch_at_commit_reclaims_nothing_and_names_the_archive() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    seed(&opened, "A", 0, 18);
+    let planned = plan(&opened, "A").unwrap();
+    let before = head(&opened, "A");
+    let archive = homes.path().join("segment-expired");
+    // The reclaim transaction outlives its 2 s write epoch before COMMIT.
+    act_at(TestPoint::BeforeCommit, |_: &Store, _: &OwnedEpochs<'_>| {
+        std::thread::sleep(std::time::Duration::from_millis(2_200));
+        Ok(())
+    });
+    let refused = apply(&opened, "A", &planned, &archive).unwrap_err();
+    assert_eq!(
+        code_of(&refused),
+        Some("retention_commit_unconfirmed"),
+        "{refused:#}"
+    );
+    assert_eq!(
+        refusal(&refused).unwrap().detail["archive"],
+        archive.display().to_string()
+    );
+    assert_eq!(head(&opened, "A"), before);
+    assert_eq!(segments(&opened, "A"), 0);
+    // Retrying the same command: nothing was committed, so the archive
+    // directory is not new and the operator applies into another one.
+    let retried = apply(&opened, "A", &planned, &archive).unwrap_err();
+    assert_eq!(code_of(&retried), Some("archive_destination_not_new"));
+    apply(&opened, "A", &planned, &homes.path().join("segment-2")).unwrap();
+    assert_eq!(segments(&opened, "A"), 1);
+}
+
+#[test]
+fn a_backup_whose_manifest_names_another_source_is_refused() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    seed(&opened, "A", 0, 4);
+    let directory = homes.path().join("backup-source");
+    create_backup(&opened, "A", &directory).unwrap();
+    reseal(&directory, |manifest| {
+        manifest["source_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+    });
+    assert_eq!(backup_code(&directory, "A"), Some("backup_source_mismatch"));
+}
+
+#[test]
+fn a_live_owner_and_an_offline_command_exclude_each_other_at_once() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    {
+        let opened = fixture.open();
+        seed(&opened, "A", 0, 4);
+    }
+    offline_command_refused_while_held(&fixture, homes.path());
+    gateway_start_refused_during_a_backup(&fixture, homes.path());
 }

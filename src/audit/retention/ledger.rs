@@ -145,6 +145,18 @@ pub(crate) fn capability_present(db: &Connection) -> anyhow::Result<bool> {
     )?)
 }
 
+/// Number of recorded segments, without loading their snapshots.
+pub(crate) fn segment_count(db: &Connection) -> anyhow::Result<i64> {
+    if !table_present(db)? {
+        return Ok(0);
+    }
+    Ok(
+        db.query_row(&format!("SELECT COUNT(*) FROM {TABLE}"), [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
 pub(crate) fn segments(db: &Connection) -> anyhow::Result<Vec<SegmentRow>> {
     if !table_present(db)? {
         return Ok(Vec::new());

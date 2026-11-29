@@ -319,7 +319,7 @@ impl HumanOwnedStartupBundle {
 /// is retained; the other sources stay untouched under the held locks. It
 /// exposes no gateway handoff and never runs native activation: the inner
 /// startup bundle is private and offers no path to it.
-pub struct HumanOwnedMaintenanceBundle {
+pub(crate) struct HumanOwnedMaintenanceBundle {
     bundle: HumanOwnedStartupBundle,
     source_id: Uuid,
 }
@@ -346,7 +346,7 @@ impl HumanOwnedStartupBundle {
     /// acquire as `open_native_sqlite` (every owner lock, union preflight),
     /// then only `source_id` is opened. A tenant at its capacity elsewhere in
     /// the union therefore no longer blocks this tenant's maintenance.
-    pub fn open_native_sqlite_for_maintenance(
+    pub(crate) fn open_native_sqlite_for_maintenance(
         request: HumanOwnedStartupRequest,
         source_id: Uuid,
     ) -> Result<HumanOwnedMaintenanceBundle> {

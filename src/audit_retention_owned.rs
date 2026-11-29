@@ -8,7 +8,7 @@
 //! so no technical token feeds the redaction dictionary here, exactly as on
 //! the historical `--data` path.
 use crate::gateway_config::{human_sources::resolve_owned_sources, load_owned_tenants};
-use agentsandbox::audit::retention::cli::Completed;
+use agentsandbox::audit::retention::cli::{Completed, OWNED_STARTUP_REFUSED};
 use agentsandbox::{
     audit::retention::cli::OwnedSourceArgs, human_authority::startup::HumanOwnedStartupRequest,
     redaction::Redactor,
@@ -58,11 +58,7 @@ pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwne
         .into_startup_request()?;
         Ok(request)
     })();
-    resolved.map_err(|_| {
-        anyhow::anyhow!(
-            "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks."
-        )
-    })
+    resolved.map_err(|_| anyhow::anyhow!(OWNED_STARTUP_REFUSED))
 }
 
 #[cfg(all(test, unix))]

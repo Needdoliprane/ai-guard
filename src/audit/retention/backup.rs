@@ -100,7 +100,7 @@ fn heads(db: &Connection) -> anyhow::Result<Heads> {
         head_hash,
         stored_events: ledger::stored_events(db, head_seq)?,
         archived_through_seq,
-        retention_segments: i64::try_from(ledger::segments(db)?.len())?,
+        retention_segments: ledger::segment_count(db)?,
     })
 }
 
@@ -259,17 +259,6 @@ impl Store {
         epochs: &OwnedEpochs<'_>,
         destination: &Path,
     ) -> anyhow::Result<AuditBackupManifestV1> {
-        self.create_audit_backup_observed(epochs, destination, || Ok(()))
-    }
-
-    /// `create_audit_backup_scoped` with a seam between the proven, digested
-    /// copy and the second read of the live head, where a test appends.
-    pub(super) fn create_audit_backup_observed(
-        &self,
-        epochs: &OwnedEpochs<'_>,
-        destination: &Path,
-        after_copy: impl FnOnce() -> anyhow::Result<()>,
-    ) -> anyhow::Result<AuditBackupManifestV1> {
         let descriptor = epochs.source.descriptor().clone();
         let read_heads = || epochs.read(|access| self.with_modern_read(access, |tx| heads(tx)));
         let before = read_heads()?;
@@ -318,7 +307,8 @@ impl Store {
             .into());
         }
         let (database_bytes, database_sha256) = digest_file(&directory, DATABASE_FILE)?;
-        after_copy()?;
+        #[cfg(test)]
+        super::store::at_test_point(super::store::TestPoint::BetweenEpochs, self, epochs)?;
         let after = read_heads()?;
         if after != before {
             return Err(refused(
@@ -507,11 +497,17 @@ fn verify_in(
         .with("head_seq", found.head_seq)
         .with("head_hash", found.head_hash));
     }
-    if (
-        proven.installation_id.to_string(),
-        proven.source_id.to_string(),
-    ) != (manifest.installation_id.clone(), manifest.source_id.clone())
-    {
+    let named = (
+        uuid::Uuid::parse_str(&manifest.installation_id),
+        uuid::Uuid::parse_str(&manifest.source_id),
+    );
+    let (Ok(installation_id), Ok(source_id)) = named else {
+        return Err(refused(
+            code::BACKUP_MANIFEST_INVALID,
+            "the backup manifest does not name a valid installation and source",
+        ));
+    };
+    if (proven.installation_id, proven.source_id) != (installation_id, source_id) {
         return Err(refused(
             code::BACKUP_SOURCE_MISMATCH,
             "the copy's durable anchor names another installation or source than its manifest",
