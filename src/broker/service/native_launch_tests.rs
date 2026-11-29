@@ -420,14 +420,11 @@ async fn an_owned_profile_admits_only_its_native_commands_without_a_credential()
             Some(BrokerErrorCodeV1::Unauthorized)
         );
     }
-    // The historical submission, approval, export and STOP are not native yet.
+    // The historical submission and recovery are not native; Cancel is the
+    // local emergency STOP, covered by its own test.
     for request in [
         BrokerCommandV1::Submit {
             payload: "{}".into(),
-        },
-        BrokerCommandV1::Cancel {
-            operation_id: Uuid::new_v4(),
-            command_id: Uuid::new_v4(),
         },
         BrokerCommandV1::RecoveryStatus {
             operation_id: Uuid::new_v4(),
