@@ -168,9 +168,9 @@ impl OwnedPolicyWriter {
                 let (receipt, expected) = {
                     // Accepted work owns the usage/registry/source/operation and
                     // IO permits. An abandoned HTTP future cannot release them.
-                    let epoch = owned
-                        .owner
-                        .try_write_epoch()
+                    // Same bounded wait as the human writers; a busy gate after
+                    // it stays the existing Busy refusal.
+                    let epoch = human_sources::writer_epoch(&owned.owner)
                         .map_err(policy_authority_failure)?;
                     let expected = owned
                         .discovery_generation(identity.index)

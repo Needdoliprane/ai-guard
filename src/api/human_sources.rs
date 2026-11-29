@@ -130,6 +130,59 @@ impl Drop for HumanOwnedUsage {
     }
 }
 
+/// How long one gateway writer queues for the owner write epoch while the gate
+/// is busy: an open stream's poll or a page read holds a read epoch for an
+/// instant. Only the nonblocking acquisition is retried; admission, owner
+/// validity and the epoch's own checks are unchanged, and no Store work starts
+/// before the epoch is held.
+const WRITER_GATE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+const WRITER_GATE_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// The owner write epoch of one gateway writer, on its blocking thread. A busy
+/// gate is retried until the bounded wait ends; every other failure returns at
+/// once, unchanged.
+pub(super) fn writer_epoch(
+    owner: &OwnedHumanSources,
+) -> Result<HumanSourcesWriteEpoch, crate::human_authority::HumanAuthorityFailure> {
+    let deadline = std::time::Instant::now() + WRITER_GATE_WAIT;
+    loop {
+        match owner.try_write_epoch() {
+            Err(crate::human_authority::HumanAuthorityFailure::GateBusy)
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(
+                    WRITER_GATE_RETRY
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+            }
+            result => return result,
+        }
+    }
+}
+
+/// The retained source stayed busy: a transient refusal. A writer retries the
+/// same operation identifier; a reader reads again. Never a fault to escalate.
+pub(super) fn busy() -> (StatusCode, Json<Value>) {
+    human::failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "identity_unavailable",
+        "The retained source is busy. Retry the same request.",
+        "retry",
+    )
+}
+
+/// A busy gate is transient; any other owner failure keeps the fail-closed
+/// coverage refusal.
+fn epoch_failure(
+    error: crate::human_authority::HumanAuthorityFailure,
+) -> (StatusCode, Json<Value>) {
+    if error == crate::human_authority::HumanAuthorityFailure::GateBusy {
+        busy()
+    } else {
+        unavailable()
+    }
+}
+
 pub(super) fn unavailable() -> (StatusCode, Json<Value>) {
     human::failure(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -429,7 +482,7 @@ impl OwnedHumanGateway {
             ) {
                 self.coverage.store(INVALID, Ordering::Release);
             }
-            unavailable()
+            epoch_failure(error)
         })?;
         let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
         let result = self.read_at(index, store, &access, work)?;
@@ -704,7 +757,7 @@ impl OwnedHumanGateway {
             .get(index)
             .ok_or_else(unavailable)?;
         let receipt = {
-            let epoch = self.owner.try_write_epoch().map_err(|_| unavailable())?;
+            let epoch = writer_epoch(&self.owner).map_err(epoch_failure)?;
             self.check()?;
             epoch.validate_source(source).map_err(|_| unavailable())?;
             let expected = **generation.load();

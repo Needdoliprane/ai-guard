@@ -1958,14 +1958,19 @@ async fn owned_dashboard_refuses_legacy_gateway_without_changing_membership_or_a
     gateway.close().await;
 }
 
+/// Delegated changes made online through the owned gateway, against one open
+/// owned stream of the administration context.
+enum OnlineChange {
+    Membership(MembershipV1),
+    Grant(ResourceRefV1, PrincipalRefV1),
+}
+
 /// The administration context's open owned stream ends at its next poll when a
-/// delegated membership change moves the tenant's authorization revision.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn owned_stream_ends_with_context_revoked_after_a_delegated_membership_change() {
+/// delegated change moves the tenant's authorization revision; nothing is
+/// published, the body ends and the same context cannot reopen it.
+async fn stream_ends_after_online_change(fixture: Fixture, change: OnlineChange) {
     use futures_util::StreamExt;
-    let fixture = Fixture::new_owned_with_human_rights();
     let bearer = Fixture::bearer("B");
-    let membership = seed_delegated_membership(&fixture);
     let (bundle, credentials, tokens) = fixture.owned_startup();
     let state = GatewayState::for_owned_human_sources(
         bundle,
@@ -2020,40 +2025,43 @@ async fn owned_stream_ends_with_context_revoked_after_a_delegated_membership_cha
     let mut body = response.into_body().into_data_stream();
     let mut text = String::new();
     // Quiet first: the live start does not replay the page already read.
-    let quiet = tokio::time::timeout(Duration::from_millis(1_500), body.next()).await;
-    if let Ok(Some(chunk)) = quiet {
+    if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(1_500), body.next()).await {
         text.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
     }
     assert!(!text.contains("event: human_audit"), "{text}");
 
-    let path = format!(
-        "/api/v1/human/admin/memberships/{}",
-        membership.membership_id
-    );
-    let change = serde_json::json!({
-        "operation_id": uuid::Uuid::new_v4().to_string(),
-        "expected_revision": "1",
-        "capabilities": ["read_metadata"],
-        "active": false,
-    });
-    // The owned writer never waits for the owner lock; an open stream's poll
-    // may hold a read epoch for an instant. The same operation is replayed.
-    let mut applied = None;
-    for _ in 0..20 {
-        let (status, receipt) = post(&router, &bearer, &path, &context, &change).await;
-        if status == StatusCode::SERVICE_UNAVAILABLE {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        }
-        assert_eq!(status, StatusCode::OK, "{receipt}");
-        applied = Some(receipt);
-        break;
-    }
-    assert_eq!(applied.unwrap()["membership_revision"], "2");
+    let (path, request) = match &change {
+        OnlineChange::Membership(membership) => (
+            format!(
+                "/api/v1/human/admin/memberships/{}",
+                membership.membership_id
+            ),
+            serde_json::json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "expected_revision": "1",
+                "capabilities": ["read_metadata"],
+                "active": false,
+            }),
+        ),
+        OnlineChange::Grant(resource, member) => (
+            "/api/v1/human/admin/grants".to_owned(),
+            serde_json::json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "resource": resource,
+                "expected_revision": "1",
+                "shares": [{"principal": member, "permissions": ["metadata"]}],
+            }),
+        ),
+    };
+    // The stream keeps polling; the owned writer queues briefly for the owner
+    // gate instead of failing while a poll holds a read epoch.
+    let (status, receipt) = post(&router, &bearer, &path, &context, &request).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !text.contains("event: error")
-        || !text[text.find("event: error").unwrap()..].contains("\n\n")
+    while !text
+        .find("event: error")
+        .is_some_and(|start| text[start..].contains("\n\n"))
     {
         let chunk = tokio::time::timeout_at(deadline, body.next())
             .await
@@ -2077,4 +2085,127 @@ async fn owned_stream_ends_with_context_revoked_after_a_delegated_membership_cha
     assert!(end.is_none());
     let response = open(stream_path).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let reopened: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reopened["error"]["code"], "context_revoked", "{reopened}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_stream_ends_with_context_revoked_after_a_delegated_membership_change() {
+    let fixture = Fixture::new_owned_with_human_rights();
+    let membership = seed_delegated_membership(&fixture);
+    stream_ends_after_online_change(fixture, OnlineChange::Membership(membership)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_stream_ends_with_context_revoked_after_a_delegated_grant_change() {
+    use HumanCapabilityV1 as C;
+    let fixture = Fixture::new_owned_with_human_rights();
+    let member = seed_organization_member(&fixture);
+    grant(
+        &fixture,
+        &[C::ReadMetadata, C::ManageGrants, C::ReadMemberships],
+    );
+    let resource = ResourceRefV1 {
+        kind: ResourceKindV1::Session,
+        resource_id: "owned-stream-grant-session".into(),
+    };
+    seed_event(&fixture, "B", &resource.resource_id, fixture.principal());
+    stream_ends_after_online_change(fixture, OnlineChange::Grant(resource, member.principal)).await;
+}
+
+/// A delegated change, its owned state and its exact request, for the two
+/// writer-gate regressions below.
+async fn delegated_change() -> (Fixture, GatewayState, Router, String, String, Value) {
+    let fixture = Fixture::new_owned_with_human_rights();
+    let membership = seed_delegated_membership(&fixture);
+    let (bundle, credentials, tokens) = fixture.owned_startup();
+    let state = GatewayState::for_owned_human_sources(
+        bundle,
+        credentials,
+        tokens,
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap();
+    let router = gateway_router(state.clone());
+    let (status, identity) = get(&router, "/api/v1/human/identity", None).await;
+    assert_eq!(status, StatusCode::OK, "{identity}");
+    let context = identity["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|context| context["tenant_id"] == "B" && context["mode"] == "administration")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!(
+        "/api/v1/human/admin/memberships/{}",
+        membership.membership_id
+    );
+    let body = serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "expected_revision": "1",
+        "capabilities": ["read_metadata"],
+        "active": false,
+    });
+    (fixture, state, router, context, path, body)
+}
+
+/// A read epoch held for an instant (a stream poll, a page read) no longer
+/// refuses an owned writer: it queues within its bounded wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_delegated_change_waits_for_a_briefly_held_read_epoch() {
+    let (_fixture, state, router, context, path, body) = delegated_change().await;
+    let owner = state.owned_human.as_ref().unwrap().owner.clone();
+    let (held, observed) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let epoch = owner.try_read_epoch().unwrap();
+        held.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        drop(epoch);
+    });
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (status, receipt) = post(&router, &Fixture::bearer("B"), &path, &context, &body).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["membership_revision"], "2");
+    reader.join().unwrap();
+}
+
+/// A write epoch held beyond the bounded wait ends the writer with a
+/// transient refusal and no effect; the same operation then applies once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_delegated_change_times_out_cleanly_against_a_held_write_epoch() {
+    let (_fixture, state, router, context, path, body) = delegated_change().await;
+    let database = super::races::connection(&state);
+    let before = durable_identity_state(&database);
+    let held = state
+        .owned_human
+        .as_ref()
+        .unwrap()
+        .owner
+        .try_write_epoch()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let (status, refused) = post(&router, &Fixture::bearer("B"), &path, &context, &body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["error"]["code"], "identity_unavailable");
+    assert_eq!(refused["error"]["retry_action"], "retry");
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "the writer waited"
+    );
+    assert_eq!(durable_identity_state(&database), before, "no effect");
+    drop(held);
+    let (status, receipt) = post(&router, &Fixture::bearer("B"), &path, &context, &body).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["membership_revision"], "2");
+    let (revision, mutations) = durable_identity_state(&database);
+    assert_eq!((revision, mutations), (before.0 + 1, before.1 + 1));
 }
