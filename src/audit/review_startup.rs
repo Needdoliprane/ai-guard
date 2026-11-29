@@ -5,7 +5,7 @@ use super::*;
 use crate::control::Source16EgressLimitsV1;
 use crate::control_fs::Directory;
 use crate::human_authority::{
-    HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedSourceToken,
+    HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedSourceToken, SourceStorageBindingV1,
     maintenance::HumanMaintenanceSourceToken, startup::NativeStore16StartupRefusal,
 };
 use std::{
@@ -58,17 +58,15 @@ impl OpeningAuthority<'_> {
         }
     }
 
-    /// Return the descriptor's format after verifying the retained physical binding.
-    fn bound_descriptor_format(
+    fn descriptor_fields(
         &self,
-        backing: &StoreStorage,
-        db: &Connection,
-        tenant: &str,
-    ) -> anyhow::Result<u32> {
-        self.check()?;
-        storage::verify_connection_main(backing, db)?;
-        let (path, identity) = backing.identity_key();
-        let (kind, format, expected_tenant, binding) = match self {
+    ) -> (
+        HumanSourceKindV1,
+        u32,
+        Option<&str>,
+        &SourceStorageBindingV1,
+    ) {
+        match self {
             Self::Maintenance(token) => {
                 let d = token.descriptor();
                 (
@@ -87,7 +85,20 @@ impl OpeningAuthority<'_> {
                     &d.storage_binding,
                 )
             }
-        };
+        }
+    }
+
+    /// Return the descriptor's format after verifying the retained physical binding.
+    fn bound_descriptor_format(
+        &self,
+        backing: &StoreStorage,
+        db: &Connection,
+        tenant: &str,
+    ) -> anyhow::Result<u32> {
+        self.check()?;
+        storage::verify_connection_main(backing, db)?;
+        let (path, identity) = backing.identity_key();
+        let (kind, format, expected_tenant, binding) = self.descriptor_fields();
         // A foreign argument is an admission refusal, never proof that the
         // correctly retained owner's durable source has become corrupt.
         if kind != HumanSourceKindV1::TenantStore
@@ -416,6 +427,8 @@ fn open_review(
     validate_tenant_id(tenant)?;
     anyhow::ensure!(max_events <= i64::MAX as u64, "invalid audit capacity");
     authority.check()?;
+    let (kind, format, ..) = authority.descriptor_fields();
+    Store::validate_review_startup_profile(kind, format, None)?;
     let (backing, _initialization) = StoreStorage::open_existing(path)?;
     probe_review(&backing, tenant, &authority, None, |_| Ok(()))?;
     let mut db = Connection::open_with_flags(
@@ -1135,6 +1148,22 @@ impl Store {
         })
     }
 
+    pub(crate) fn validate_review_startup_profile(
+        kind: HumanSourceKindV1,
+        required_format: u32,
+        limits: Option<Source16EgressLimitsV1>,
+    ) -> anyhow::Result<()> {
+        match (kind, required_format, limits) {
+            (HumanSourceKindV1::TenantStore, 14 | 15, None) => Ok(()),
+            (HumanSourceKindV1::TenantStore, 16, Some(limits)) => limits.validate(),
+            (HumanSourceKindV1::TenantStore, 16, None) => {
+                Err(anyhow::Error::new(ReviewAuthorityFailure::Required)
+                    .context("native SQLite16 preflight requires explicit tenant limits"))
+            }
+            _ => Err(ReviewAuthorityFailure::Required.into()),
+        }
+    }
+
     pub(crate) fn preflight_native_review_startup(
         source: &OwnedSourceToken,
         limits: Option<Source16EgressLimitsV1>,
@@ -1185,13 +1214,18 @@ impl Store {
         };
         authority.check()?;
         let descriptor = source.descriptor();
+        Self::validate_review_startup_profile(descriptor.kind, descriptor.required_format, limits)?;
         let tenant = descriptor
             .tenant_id
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("source tenant absent"))?;
         validate_tenant_id(tenant)?;
-        let (backing, _initialization) =
-            StoreStorage::open_existing(&descriptor.storage_binding.path())?;
+        let path = descriptor.storage_binding.path();
+        let (backing, _initialization) = if limits.is_some() {
+            StoreStorage::open_for_native16_preflight(&path)?
+        } else {
+            StoreStorage::open_existing(&path)?
+        };
         probe_review(&backing, tenant, &authority, limits, observe)
     }
 

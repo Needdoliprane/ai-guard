@@ -194,17 +194,41 @@ fn store16_head(path: &Path) -> Result<(i64, String, i64, String)> {
     ))
 }
 
-#[derive(PartialEq, Eq)]
-struct SqliteFixtureEntry {
-    suffix: &'static str,
+#[derive(Debug, PartialEq, Eq)]
+struct FixtureFileState {
     identity: (u64, u64),
     modified: (i64, i64),
     changed: (i64, i64),
     content: [u8; 32],
 }
 
-fn sqlite_fixture_entries(path: &Path) -> Result<Vec<SqliteFixtureEntry>> {
+fn fixture_file_state(path: &Path, facts: fs::Metadata) -> Result<FixtureFileState> {
     use sha2::{Digest, Sha256};
+    assert!(facts.is_file());
+    Ok(FixtureFileState {
+        identity: (facts.dev(), facts.ino()),
+        modified: (facts.mtime(), facts.mtime_nsec()),
+        changed: (facts.ctime(), facts.ctime_nsec()),
+        content: Sha256::digest(fs::read(path)?).into(),
+    })
+}
+
+fn fixture_directory_entries(
+    directory: &Directory,
+) -> Result<BTreeMap<std::ffi::OsString, FixtureFileState>> {
+    let mut entries = BTreeMap::new();
+    for entry in fs::read_dir(directory.path())? {
+        let entry = entry?;
+        let path = entry.path();
+        entries.insert(
+            entry.file_name(),
+            fixture_file_state(&path, fs::symlink_metadata(&path)?)?,
+        );
+    }
+    Ok(entries)
+}
+
+fn sqlite_fixture_entries(path: &Path) -> Result<Vec<(&'static str, FixtureFileState)>> {
     let mut entries = Vec::new();
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
@@ -214,16 +238,20 @@ fn sqlite_fixture_entries(path: &Path) -> Result<Vec<SqliteFixtureEntry>> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        assert!(facts.is_file());
-        entries.push(SqliteFixtureEntry {
-            suffix,
-            identity: (facts.dev(), facts.ino()),
-            modified: (facts.mtime(), facts.mtime_nsec()),
-            changed: (facts.ctime(), facts.ctime_nsec()),
-            content: Sha256::digest(fs::read(&name)?).into(),
-        });
+        entries.push((suffix, fixture_file_state(Path::new(&name), facts)?));
     }
     Ok(entries)
+}
+
+fn close_fixture_in_wal_mode(path: &Path) -> Result<()> {
+    let setup = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let mode: String = setup.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    assert_eq!(mode, "wal");
+    setup.close().map_err(|(_, error)| error)?;
+    Ok(())
 }
 
 #[test]
@@ -238,17 +266,7 @@ fn native_store16_cold_preflight_preserves_the_main_and_all_companion_names() ->
         let path = store.storage_binding.path();
         let source_id = store.source_id;
         match case {
-            "wal" => {
-                // Set up a real, cleanly closed WAL main before recording the baseline.
-                let setup = Connection::open_with_flags(
-                    &path,
-                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-                )?;
-                let mode: String =
-                    setup.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
-                assert_eq!(mode, "wal");
-                setup.close().map_err(|(_, error)| error)?;
-            }
+            "wal" => close_fixture_in_wal_mode(&path)?,
             "delete" => {}
             suffix => {
                 let name = format!("{}{suffix}", store.storage_binding.file_name);
@@ -286,6 +304,87 @@ fn native_store16_cold_preflight_preserves_the_main_and_all_companion_names() ->
             "SQLite namespace changed for {case}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn native_store16_without_limits_refuses_cold_wal_before_owner_or_sqlite() -> Result<()> {
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 1,
+        max_retained_flows: 2,
+    };
+    for open in [
+        HumanOwnedStartupBundle::open,
+        HumanOwnedStartupBundle::open_native_sqlite,
+    ] {
+        let (_temporary, directory) = private_directory()?;
+        let source = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
+        let path = source.storage_binding.path();
+        let id = source.source_id;
+        close_fixture_in_wal_mode(&path)?;
+        let union = StartupTestUnion::new(&directory, vec![source], None)?;
+        assert_eq!(fs::read(&path)?[18..20], [2, 2]);
+        assert_eq!(sqlite_fixture_entries(&path)?.len(), 1);
+        let before = fixture_directory_entries(&directory)?;
+        assert!(before.contains_key(OsStr::new(SQLITE_INITIALIZATION_LOCK_NAME)));
+        assert!(!before.contains_key(OsStr::new(OWNER_LOCK_NAME)));
+        let Err(error) = open(union.request()?) else {
+            anyhow::bail!("SQLite16 without tenant limits returned a writer");
+        };
+        let expected = "native SQLite16 preflight requires explicit tenant limits";
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(fixture_directory_entries(&directory)?, before);
+
+        let request = union.request()?;
+        let owner = OwnedHumanSources::acquire(request.manifest, request.configuration)?;
+        let token = owner.source_token(id)?;
+        let under_owner = fixture_directory_entries(&directory)?;
+        assert!(under_owner.contains_key(OsStr::new(OWNER_LOCK_NAME)));
+        let error = Store::preflight_native_review_startup(&token, None).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(fixture_directory_entries(&directory)?, under_owner);
+    }
+    Ok(())
+}
+
+#[test]
+fn native_store16_missing_initialization_lock_refuses_without_recreating_it() -> Result<()> {
+    let (_temporary, directory) = private_directory()?;
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 1,
+        max_retained_flows: 2,
+    };
+    let source = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
+    let source_id = source.source_id;
+    let union = StartupTestUnion::new(&directory, vec![source], None)?;
+    let name = SQLITE_INITIALIZATION_LOCK_NAME;
+    fs::rename(
+        directory.path().join(name),
+        directory.path().join("retained-fixture-lock"),
+    )?;
+    let before = fixture_directory_entries(&directory)?;
+    assert!(!before.contains_key(OsStr::new(name)));
+    assert!(!before.contains_key(OsStr::new(OWNER_LOCK_NAME)));
+    let Err(error) = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+        union.request()?,
+        &BTreeMap::from([(source_id, limits)]),
+    ) else {
+        anyhow::bail!("SQLite16 without its initialization lock returned a writer");
+    };
+    let expected = "native SQLite16 preflight requires the existing SQLite initialization lock";
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(fixture_directory_entries(&directory)?, before);
+
+    // Exercise the guarded open itself, including an already-provisioned Owner lock.
+    let request = union.request()?;
+    let owner = OwnedHumanSources::acquire(request.manifest, request.configuration)?;
+    let token = owner.source_token(source_id)?;
+    let under_owner = fixture_directory_entries(&directory)?;
+    assert!(under_owner.contains_key(OsStr::new(OWNER_LOCK_NAME)));
+    assert!(!under_owner.contains_key(OsStr::new(name)));
+    let error = Store::preflight_native_review_startup(&token, Some(limits)).unwrap_err();
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(fixture_directory_entries(&directory)?, under_owner);
     Ok(())
 }
 
