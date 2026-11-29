@@ -81,6 +81,7 @@ pub(crate) async fn run(args: PrepareMysqlOwnedArgs) -> Result<()> {
         installation_id: args.installation_id,
         source_id: args.source_id,
     };
+    target.validate_owned_source_request(&request)?;
     let endpoint = target.endpoint();
     let credentials = target.credentials();
     let json = if args.verify_chain {

@@ -200,6 +200,40 @@ pub struct MySqlStorageFiles {
     pub password_file: PathBuf,
     pub ca_file: PathBuf,
     pub authentication: MySqlAuthenticationFiles,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub owned_source: Option<MySqlOwnedSourceFiles>,
+}
+
+/// Expected creation anchor, fixed by the private gateway registry.
+/// Tenant, namespace and canonical database already come from that registry.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MySqlOwnedSourceFiles {
+    pub schema_version: MySqlOwnedSchemaVersion,
+    pub server_uuid: uuid::Uuid,
+    pub operation_id: uuid::Uuid,
+    pub installation_id: uuid::Uuid,
+    pub source_id: uuid::Uuid,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "u16")]
+#[repr(u16)]
+pub enum MySqlOwnedSchemaVersion {
+    V14 = 14,
+    V15 = 15,
+}
+
+impl TryFrom<u16> for MySqlOwnedSchemaVersion {
+    type Error = &'static str;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        match value {
+            14 => Ok(Self::V14),
+            15 => Ok(Self::V15),
+            _ => Err("expected owned format 14 or 15"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -267,6 +301,16 @@ pub fn select_tenant_storage<'a>(
                     client_key_file,
                 } => valid_reference(client_cert_file) && valid_reference(client_key_file),
             };
+            let valid_owned_source = profile.owned_source.is_none_or(|source| {
+                [
+                    source.server_uuid,
+                    source.operation_id,
+                    source.installation_id,
+                    source.source_id,
+                ]
+                .into_iter()
+                .all(|id| !id.is_nil())
+            });
             if tokio_rustls::rustls::pki_types::ServerName::try_from(profile.host.as_str()).is_err()
                 || !valid_name(&profile.database, 64)
                 || !valid_name(&profile.username, 32)
@@ -274,6 +318,7 @@ pub fn select_tenant_storage<'a>(
                 || !valid_reference(&profile.password_file)
                 || !valid_reference(&profile.ca_file)
                 || !valid_identity
+                || !valid_owned_source
             {
                 return Err(TenantStorageRefusal::InvalidMySqlProfile);
             }
@@ -717,6 +762,11 @@ pub fn inspect_registry(path: &Path, max_events: u64) -> RegistryInspection {
         let data = match storage_for_gateway(tenant.data.as_deref(), tenant.storage.as_ref()) {
             Ok(SelectedTenantStorage::Sqlite(path)) => resolve(path),
             Ok(SelectedTenantStorage::MySql(profile)) => {
+                // This inspection has no owned-source activation inputs, and
+                // the ordinary gateway still refuses MySQL in owned mode.
+                if profile.owned_source.is_some() {
+                    refuse(FindingCode::RegistryMySqlUnavailable, None);
+                }
                 // Same private references the gateway opens at startup.
                 for reference in [Some(&profile.password_file), Some(&profile.ca_file)]
                     .into_iter()
