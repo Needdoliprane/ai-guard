@@ -36,7 +36,8 @@ use super::*;
 use crate::{
     audit::{
         broker_registry::owned_supervision::{
-            OwnedBrokerWindow, OwnedProof, OwnedRetainedSourceFacts, classify, owned_check,
+            OwnedBrokerWindow, OwnedCurrent, OwnedProof, OwnedRetainedSourceFacts, classify,
+            owned_check,
         },
         control::supervision::{self, Input, Record, owned_admission},
         supervision_admission as admission_codec,
@@ -47,9 +48,11 @@ use crate::{
             OwnedReservationAttributionV1, OwnedReservationRefusalV1 as Refusal,
             OwnedReservationSubjectV1, OwnedSettlementPresenterV1, OwnedSettlementRequestV1,
             OwnedSettlementV1, OwnedSupervisedReservationRequestV1,
-            OwnedSupervisedReservationResultV1,
+            OwnedSupervisedReservationResultV1, admits_sqlite_reservation,
         },
-        owned_supervision::{OwnedChecked, OwnedSupervisionErrorCodeV2 as Code},
+        owned_supervision::{
+            OwnedChecked, OwnedSourceFormatV2, OwnedSupervisionErrorCodeV2 as Code,
+        },
     },
     control::{
         ArmedStartClaimV1, ControlFailure, MutationResultV1, QuotaPolicyV1, WorkerMutationV1,
@@ -63,8 +66,18 @@ pub(crate) type OwnedReservationOutcome =
     OwnedChecked<Result<OwnedSupervisedReservationResultV1, Refusal>>;
 
 /// A refusal of the shared admission body as a closed reservation refusal,
-/// or an owned code when it is not one.
+/// or an owned code when it is not one. A decision receipt that names other
+/// content or an ambiguous decision history is an invalid request (L1).
+// The owned reservation route is pending (native-session lot).
+#[allow(dead_code)]
 fn admission_refusal(store: &Store, error: &anyhow::Error) -> OwnedChecked<Refusal> {
+    if let Some(
+        crate::audit::decision_codec::DecisionFailure::Conflict
+        | crate::audit::decision_codec::DecisionFailure::AmbiguousHistory,
+    ) = error.downcast_ref::<crate::audit::decision_codec::DecisionFailure>()
+    {
+        return Ok(Refusal::InvalidRequest);
+    }
     match error.downcast_ref::<ControlFailure>() {
         Some(ControlFailure::InvalidRequest | ControlFailure::NotFound) => {
             Ok(Refusal::InvalidRequest)
@@ -144,6 +157,13 @@ fn operation_taken(store: &Store, tx: &Connection, input: &Input) -> Result<(), 
     }
 }
 
+/// The engaged source format admits the owned rail of this lot (SQLite 15;
+/// SQLite 14 is refused fail-closed).
+fn admitted_format(current: &OwnedCurrent) -> bool {
+    OwnedSourceFormatV2::from_verified(current.identity.subject.source_format)
+        .is_some_and(admits_sqlite_reservation)
+}
+
 fn published(
     stored: &StoredEvent,
     record: &Record,
@@ -166,7 +186,8 @@ impl Store {
     /// The owned reservation job. `screen` is the caller's dictionary (the
     /// gateway secrets and the presented bearer): an input it would mask is
     /// refused before the transaction, so no secret reaches the event.
-    #[allow(clippy::too_many_arguments)]
+    // The owned reservation route is pending (native-session lot).
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn owned_supervised_reservation(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -189,6 +210,9 @@ impl Store {
         let proof = OwnedProof::Windowed(window, identity);
         self.owned_business(access, &proof, true, |tx, clock| {
             let current = self.owned_current(tx, clock, facts, identity)?;
+            if !admitted_format(&current) {
+                return Ok(Err(Refusal::FormatNotAdmitted));
+            }
             let subject = OwnedReservationSubjectV1::from_engaged(&current.identity.subject);
             // A grant names one incarnation (the registry refuses a reused
             // incarnation), so the exact subject is also the incarnation.
@@ -328,6 +352,9 @@ impl Store {
             true,
             |tx, clock| {
                 let current = self.owned_current(tx, clock, facts, identity)?;
+                if !admitted_format(&current) {
+                    return Err(Step::Refused(Refusal::FormatNotAdmitted));
+                }
                 let engaged = &current.identity.subject;
                 owned_admission::presented_attribution(
                     tx,
@@ -366,6 +393,9 @@ impl Store {
             true,
             |tx, clock| {
                 let current = self.owned_current(tx, clock, facts, identity)?;
+                if !admitted_format(&current) {
+                    return Err(Step::Refused(Refusal::FormatNotAdmitted));
+                }
                 let engaged = &current.identity.subject;
                 let result = owned_admission::presented_attribution(
                     tx,
@@ -407,6 +437,9 @@ impl Store {
             true,
             |tx, clock| {
                 let current = self.owned_current(tx, clock, facts, identity)?;
+                if !admitted_format(&current) {
+                    return Err(Step::Refused(Refusal::FormatNotAdmitted));
+                }
                 let engaged = &current.identity.subject;
                 let settlement = OwnedSettlementV1 {
                     request: request.clone(),

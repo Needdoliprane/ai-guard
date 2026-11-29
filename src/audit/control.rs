@@ -2035,7 +2035,8 @@ impl Store {
         now: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<MutationResultV1> {
         let input_hash = worker_transition::validate_input(mutation, &self.redactor)?;
-        if !supervision::owned_admission::owned_format(tx)? {
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if !supervision::owned_admission::admits_owned_rail(version) {
             return Err(ControlFailure::MigrationRequired.into());
         }
         tx.require_business_access()?;

@@ -548,19 +548,26 @@ pub(crate) struct OwnedReservationSetupForTest {
     pub(crate) request: OwnedSupervisedReservationRequestV1,
 }
 
+/// One way to close a reservation's attribution.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Revocation {
+    SessionEnded,
+    InitiatorWithdrawn,
+    GrantRevoked,
+    BindingRevoked,
+}
+
 impl OwnedReservationSetupForTest {
-    /// Close the reservation's attribution one way: 0 ends the Session grant,
-    /// 1 withdraws the initiator's LaunchSession, 2 revokes the broker grant,
-    /// 3 revokes the broker binding.
-    pub(crate) fn revoke_for_test(&self, kind: u8) {
+    /// Close the reservation's attribution the given way.
+    pub(crate) fn revoke_for_test(&self, revocation: Revocation) {
         let native = &self.native;
         let session = &self.request.admission.admission.launch.session_id;
         let source = native.source("A");
         let store = native.store("A");
-        match kind {
-            0 => native.session_grant(session, 2, false),
-            1 => native.withdraw_launch_right(),
-            2 => {
+        match revocation {
+            Revocation::SessionEnded => native.session_grant(session, 2, false),
+            Revocation::InitiatorWithdrawn => native.withdraw_launch_right(),
+            Revocation::GrantRevoked => {
                 let write = native.bundle().owner.try_write_epoch().unwrap();
                 store
                     .owned_broker_revoke(
@@ -575,7 +582,7 @@ impl OwnedReservationSetupForTest {
                     )
                     .unwrap();
             }
-            _ => {
+            Revocation::BindingRevoked => {
                 let write = native.bundle().owner.try_write_epoch().unwrap();
                 store
                     .owned_broker_binding_revoke(
@@ -997,14 +1004,14 @@ fn native_store15_revocation_before_commit_closes_the_reservation() {
         &quota,
     )
     .unwrap_err();
-    assert!(
-        matches!(
-            stale,
-            Code::SourceRebuildRequired | Code::Forbidden | Code::AuthenticationRequired
-        ),
-        "{stale}"
+    // A registry revocation leaves the discovery generation unchanged (it is
+    // the identity authorization revision and the binding history head), so
+    // the job reaches the bearer revalidation, which refuses the revoked grant.
+    assert_eq!(stale, Code::Forbidden);
+    assert_eq!(
+        authenticated(native, "A", token).err(),
+        Some(Code::Forbidden)
     );
-    assert!(authenticated(native, "A", token).is_err());
     assert_eq!(state(store), revoked);
 
     // A current broker reaches its own refusal; once its binding is revoked
@@ -1041,10 +1048,10 @@ fn native_store15_revocation_before_commit_closes_the_reservation() {
             .unwrap();
     }
     let unbound = state(store);
-    let error = reserve(native, "A", other.token, &own).unwrap_err();
-    assert!(
-        matches!(error, Code::AuthenticationRequired | Code::Forbidden),
-        "{error}"
+    // The revoked binding keeps its digest: it is found, then refused.
+    assert_eq!(
+        reserve(native, "A", other.token, &own).unwrap_err(),
+        Code::Forbidden
     );
     assert_eq!(state(store), unbound);
 }
@@ -1088,75 +1095,133 @@ fn native_store15_quota_refusal_is_a_durable_attributed_receipt_without_worker()
 /// check with the parent's own open-time validation was also run locally on
 /// macOS: it refused the post-reservation copy with `unknown field
 /// attribution`.)
+/// The supervision record decoder (std M2): an explicit `null` attribution
+/// is refused exactly, and the version pairing is closed both ways for the
+/// owned reservation, the owned settlement and every other input.
 #[test]
-fn parent_record_decoder_refuses_the_owned_reservation_event() {
-    #[derive(serde::Deserialize)]
-    #[serde(
-        tag = "action",
-        content = "request",
-        rename_all = "snake_case",
-        deny_unknown_fields
-    )]
-    #[allow(dead_code)]
-    enum ParentInput {
-        Admission(Value),
-        Bind(Value),
-        Arm(Value),
-        LegacyNamedArm(Value),
-        LegacyNamedImportVerificationArm(Value),
-        LegacyNamedCancel(Value),
-        WorkerClaim(Value),
-        HelperClaim(Value),
-        LegacyNamedImportClaim(Value),
-        LegacyNamedImportVerificationClaim(Value),
-        HelperObservation(Value),
-        LegacyNamedImportObservation(Value),
-        HelperCleanup(Value),
-        Export(Value),
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    #[allow(dead_code)]
-    struct ParentRecord {
-        version: u32,
-        input: ParentInput,
-        worker_record: Option<Value>,
-    }
-    fn parent_decode(data: &Value) -> bool {
-        serde_json::from_value::<ParentRecord>(data.clone()).is_ok_and(|record| record.version == 2)
-    }
+fn record_decoder_refuses_null_attribution_and_unpaired_versions() {
     let (setup, first) = Store::owned_reservation_reserved_for_test();
-    let db = setup.native.store("A").db.lock().unwrap();
-    let payload: String = db
+    let payload: String = setup
+        .native
+        .store("A")
+        .db
+        .lock()
+        .unwrap()
         .query_row(
             "SELECT payload FROM events WHERE seq=?1",
             [first.admission.receipt.audit_seq],
             |row| row.get(0),
         )
         .unwrap();
-    let binding: String = db
-        .query_row("SELECT payload_json FROM worker_supervision", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
     let event: crate::model::Event = serde_json::from_str(&payload).unwrap();
-    assert_eq!(event.kind, admission_codec::KIND);
-    assert!(!parent_decode(&event.data));
-    let mut stripped = event.data.clone();
-    stripped.as_object_mut().unwrap().remove("attribution");
-    assert!(!parent_decode(&stripped));
-    stripped["version"] = serde_json::json!(2);
-    assert!(
-        !parent_decode(&stripped),
-        "the owned input is outside the parent set"
-    );
-    // The parent's worker_supervision binding carries the same closed input.
-    let binding: Value = serde_json::from_str(&binding).unwrap();
-    assert!(serde_json::from_value::<ParentInput>(binding["input"].clone()).is_err());
-    // The current reader refuses an explicit null attribution.
     let mut null = event.data.clone();
     null["attribution"] = Value::Null;
-    assert!(admission_codec::record_from(&null).is_err());
+    let error = admission_codec::record_from(&null).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ControlFailure>(),
+        Some(&ControlFailure::InvalidRequest),
+        "{error:#}"
+    );
+
+    let owned = admission_codec::record_from(&event.data).unwrap();
+    assert!(owned.version_matches());
+    let mut unattributed = owned.clone();
+    unattributed.attribution = None;
+    assert!(!unattributed.version_matches());
+    let mut owned_v2 = owned.clone();
+    owned_v2.version = admission_codec::RECORD_VERSION;
+    assert!(!owned_v2.version_matches());
+
+    let other = Input::Admission(Box::new(setup.request.admission.clone()));
+    let plain = Record::new(other, owned.worker_record.clone());
+    assert!(plain.version_matches());
+    let mut attributed = plain.clone();
+    attributed.attribution = owned.attribution.clone();
+    assert!(!attributed.version_matches());
+    let mut plain_v3 = plain.clone();
+    plain_v3.version = admission_codec::OWNED_RECORD_VERSION;
+    assert!(!plain_v3.version_matches());
+
+    let worker = first.admission.worker.clone().unwrap();
+    let settled = Record::owned_settlement(
+        OwnedSettlementV1 {
+            request: settlement(&worker, OwnedSettlementEvidenceV1::Absent),
+            presenter: OwnedSettlementPresenterV1::Broker {
+                broker_id: first.attribution.broker_id.clone(),
+                incarnation_id: first.attribution.incarnation_id.clone(),
+            },
+        },
+        None,
+    );
+    assert!(settled.version_matches());
+    let mut settled_v2 = settled.clone();
+    settled_v2.version = admission_codec::RECORD_VERSION;
+    assert!(!settled_v2.version_matches());
+    let mut settled_attributed = settled.clone();
+    settled_attributed.attribution = owned.attribution.clone();
+    assert!(!settled_attributed.version_matches());
+}
+
+/// A copy of `base` whose admission `change` forges.
+fn forge(
+    base: &OwnedSupervisedReservationRequestV1,
+    change: impl FnOnce(&mut AdmissionV1),
+) -> OwnedSupervisedReservationRequestV1 {
+    let mut request = base.clone();
+    change(&mut request.admission.admission);
+    request
+}
+
+/// Forged decision receipts on Store15 (std M4), each refused with the state
+/// unchanged. A receipt naming an absent sequence, another hash or another
+/// event of the seeded decision, a decision request without a durable event
+/// and one whose durable event holds other content (L1) are invalid requests
+/// inside the transaction; a receipt whose request hash does not match its
+/// own decision request is refused before any transaction.
+#[test]
+fn native_store15_forged_decision_receipts_are_refused_unchanged() {
+    let setup = Store::owned_reservation_setup_for_test();
+    let native = &setup.native;
+    let token = setup.broker.token;
+    let before = state(native.store("A"));
+    let receipt = setup.request.admission.admission.receipt.clone();
+    let forged = [
+        forge(&setup.request, |admission| {
+            admission.receipt.audit_seq = before.0.0 + 1_000;
+        }),
+        forge(&setup.request, |admission| {
+            admission.receipt.audit_hash = "ab".repeat(32);
+        }),
+        forge(&setup.request, |admission| {
+            admission.receipt.audit_seq = receipt.audit_seq - 1;
+        }),
+        forge(&setup.request, |admission| {
+            let request_id = Uuid::new_v4().to_string();
+            admission.decision_request.request_id = request_id.clone();
+            admission.receipt.request_id = request_id;
+            admission.receipt.request_hash = policy::request_hash(&admission.decision_request);
+        }),
+        forge(&setup.request, |admission| {
+            admission.decision_request.correlation_id = Some(Uuid::new_v4().to_string());
+            admission.receipt.request_hash = policy::request_hash(&admission.decision_request);
+        }),
+    ];
+    for (case, request) in forged.iter().enumerate() {
+        assert_eq!(
+            refused(reserve(native, "A", token, request)),
+            Refusal::InvalidRequest,
+            "case {case}"
+        );
+        assert_eq!(state(native.store("A")), before, "case {case}");
+    }
+    let mismatched = forge(&setup.request, |admission| {
+        admission.receipt.request_hash = "cd".repeat(32);
+    });
+    assert_eq!(
+        reserve(native, "A", token, &mismatched).unwrap_err(),
+        Code::InvalidRequest
+    );
+    assert_eq!(state(native.store("A")), before);
 }
 
 /// Until the identity lot exposes the OIDC initiator check, an OIDC owner of

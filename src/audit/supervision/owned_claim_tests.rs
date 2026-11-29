@@ -9,7 +9,7 @@ use crate::{
     audit::{
         OwnedRetainedSourceFacts,
         broker_registry::owned_reservation::tests::{
-            OwnedReservationSetupForTest, REINCARNATED_BEARER, ROTATED_BEARER,
+            OwnedReservationSetupForTest, REINCARNATED_BEARER, ROTATED_BEARER, Revocation,
             request as owned_request, settlement,
         },
     },
@@ -21,6 +21,7 @@ use crate::{
         },
         owned_supervision::OwnedSupervisionErrorCodeV2 as Code,
     },
+    control::{ControlFailure, QuotaPolicyV1},
     human_authority::{OwnedSourceToken, startup::HumanOwnedStartupBundle},
 };
 use uuid::Uuid;
@@ -192,14 +193,6 @@ fn create_issued(
     transition(setup, &worker, WorkerTransitionV1::CreateIssued)
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Revocation {
-    SessionEnded,
-    InitiatorWithdrawn,
-    GrantRevoked,
-    BindingRevoked,
-}
-
 fn assert_claim_rereads_the_reservation() {
     let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
     let intent = setup.request.admission.intent_hash.clone();
@@ -285,12 +278,7 @@ fn assert_revocation_before_first_claim(revocation: Revocation) {
     let (setup, reserved) = Store::owned_reservation_reserved_for_test();
     let intent = setup.request.admission.intent_hash.clone();
     let (claim, _) = armed(&setup, &reserved, &intent);
-    setup.revoke_for_test(match revocation {
-        Revocation::SessionEnded => 0,
-        Revocation::InitiatorWithdrawn => 1,
-        Revocation::GrantRevoked => 2,
-        Revocation::BindingRevoked => 3,
-    });
+    setup.revoke_for_test(revocation);
     let before = head(setup.native.bundle());
     let outcome = setup.claim_for_test(setup.broker.token, &claim);
     match revocation {
@@ -585,4 +573,122 @@ fn native_store15_new_incarnation_never_takes_the_worker_over() {
         Code::Forbidden
     );
     assert_eq!(head(setup.native.bundle()), before);
+}
+
+/// Refusals of the owned worker transition (std M3), each with the audit head
+/// unchanged: a worker of another rail, a start claim through the transition
+/// entry, a stale attribution, a source format outside the owned rail and a
+/// creating step without the live execution authority.
+#[test]
+fn native_store15_owned_transition_refusals_leave_the_head_unchanged() {
+    let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let intent = setup.request.admission.intent_hash.clone();
+    let token = setup.broker.token;
+    let authority = setup.broker.grant.authorities[0].authority_id.clone();
+    let prepare = |worker: &WorkerV1| seed::mutation(worker, WorkerTransitionV1::Prepare);
+
+    // A worker of another rail: the general scoped admission of this source.
+    let foreign = owned_request(
+        setup.request.subject.clone(),
+        setup.native.seed_decision(&authority),
+    )
+    .admission;
+    let policy = crate::policy::Policy::default();
+    let decision = crate::policy::evaluate(&policy, &foreign.admission.decision_request);
+    let foreign = scoped(setup.native.bundle(), |store, access| {
+        store.admit_supervised_scoped(
+            access,
+            &foreign,
+            &policy,
+            decision,
+            Value::Null,
+            &QuotaPolicyV1::default(),
+        )
+    })
+    .unwrap()
+    .worker
+    .unwrap();
+    let before = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .transition_for_test(token, &prepare(&foreign))
+            .unwrap()
+            .unwrap_err(),
+        Refusal::StateConflict
+    );
+    assert_eq!(head(setup.native.bundle()), before);
+
+    // The start claim stays exclusive to the armed claim.
+    let (_, created) = armed(&setup, &reserved, &intent);
+    let armed_head = head(setup.native.bundle());
+    let start = seed::mutation(
+        &created,
+        WorkerTransitionV1::StartClaim {
+            emitter_id: Uuid::new_v4().to_string(),
+        },
+    );
+    assert_eq!(
+        setup
+            .transition_for_test(token, &start)
+            .unwrap()
+            .unwrap_err(),
+        Refusal::StateConflict
+    );
+    assert_eq!(head(setup.native.bundle()), armed_head);
+
+    // A stale attribution: the second reservation's Session grant ended.
+    let admission = setup.native.seed_decision(&authority);
+    let session = admission.launch.session_id.clone();
+    setup.native.session_grant(&session, 1, true);
+    let second = setup
+        .reserve_for_test(&owned_request(setup.request.subject.clone(), admission))
+        .admission
+        .worker
+        .unwrap();
+    setup.native.session_grant(&session, 2, false);
+    let stale = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .transition_for_test(token, &prepare(&second))
+            .unwrap()
+            .unwrap_err(),
+        Refusal::StateConflict
+    );
+    assert_eq!(head(setup.native.bundle()), stale);
+
+    // A physical format outside the owned rail, inside a transaction that
+    // rolls back: the owned step body refuses it before any read.
+    let error = scoped(setup.native.bundle(), |store, access| {
+        let mut db = store.db.lock().unwrap();
+        let tx = store
+            .begin_checked_scoped(&mut db, access, StoreOperationClass::Business)
+            .unwrap();
+        tx.pragma_update(None, "user_version", 14).unwrap();
+        store
+            .mutate_owned_worker_in(
+                &tx,
+                &prepare(&second),
+                &reserved.attribution,
+                chrono::Utc::now(),
+            )
+            .unwrap_err()
+    });
+    assert_eq!(
+        error.downcast_ref::<ControlFailure>(),
+        Some(&ControlFailure::MigrationRequired),
+        "{error:#}"
+    );
+    assert_eq!(head(setup.native.bundle()), stale);
+
+    // After a restart the new incarnation's execution authority is not live.
+    setup.native.reopen();
+    let reopened = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .transition_for_test(token, &prepare(&second))
+            .unwrap()
+            .unwrap_err(),
+        Refusal::SupervisionInactive
+    );
+    assert_eq!(head(setup.native.bundle()), reopened);
 }

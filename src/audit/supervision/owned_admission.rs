@@ -17,7 +17,8 @@ use super::*;
 use crate::{
     broker_registry::{
         BrokerIdentityV1, BrokerRegistryFailureV1, BrokerRuntimeKindV1, BrokerV1,
-        owned_reservation::OwnedReservationAttributionV1,
+        owned_reservation::{OwnedReservationAttributionV1, admits_sqlite_reservation},
+        owned_supervision::OwnedSourceFormatV2,
     },
     identity::{
         HumanAccountV1, HumanCapabilityV1, MembershipV1, ResourceGrantV1, ResourceKindV1,
@@ -79,11 +80,23 @@ fn closed(result: anyhow::Result<()>) -> anyhow::Result<()> {
     })
 }
 
-/// The physical format of an owned source (14 or 15). On such a source only
-/// the owned rail reserves, transitions and claims a worker.
+/// The physical format of an owned source (14 or 15). On such a source no
+/// worker of another rail gains a scoped claim.
 pub(in crate::audit) fn owned_format(db: &Connection) -> anyhow::Result<bool> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    Ok(matches!(version, 14 | 15))
+    Ok(u32::try_from(version)
+        .ok()
+        .and_then(OwnedSourceFormatV2::from_verified)
+        .is_some())
+}
+
+/// The physical format admits the owned rail of this lot
+/// (`admits_sqlite_reservation`: SQLite 15 only, SQLite 14 refused).
+pub(in crate::audit) fn admits_owned_rail(format: i64) -> bool {
+    u32::try_from(format)
+        .ok()
+        .and_then(OwnedSourceFormatV2::from_verified)
+        .is_some_and(admits_sqlite_reservation)
 }
 
 /// Open-time replay of one attribution: the tenant binding, the event's

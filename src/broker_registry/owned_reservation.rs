@@ -305,6 +305,14 @@ impl OwnedReservationAttributionV1 {
     }
 }
 
+/// The only owned source format on which this lot reserves, transitions,
+/// settles and claims an owned worker: SQLite 15. SQLite 14 leaves the
+/// product (decision of 29 November 2026) and is refused fail-closed; MySQL
+/// owned 14/15 is not implemented by this lot.
+pub fn admits_sqlite_reservation(format: OwnedSourceFormatV2) -> bool {
+    matches!(format, OwnedSourceFormatV2::Format15)
+}
+
 /// What the presenter states about the runtime object of a never-claimed
 /// worker when it settles it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

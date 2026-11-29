@@ -48,10 +48,8 @@ pub(crate) fn require_replay(record: &Record, input: &Input, input_hash: &str) -
 
 /// Record version of every historical supervision input.
 pub(crate) const RECORD_VERSION: u32 = 2;
-/// Record version of an owned reservation, the only input that carries a
-/// durable attribution. A reader that predates it refuses the record: the
-/// version, the input variant and the `attribution` field are all unknown to
-/// it, so the source fails its open-time replay instead of being reinterpreted.
+/// Record version of the owned rail: a reservation, the only input that
+/// carries a durable attribution, and a settlement.
 pub(crate) const OWNED_RECORD_VERSION: u32 = 3;
 
 impl Record {
@@ -66,6 +64,8 @@ impl Record {
 
     /// The owned reservation record: its exact request, the worker mutation
     /// and the attribution written in the same event.
+    // The owned reservation route is pending (native-session lot).
+    #[allow(dead_code)]
     pub(crate) fn owned(
         request: OwnedSupervisedReservationRequestV1,
         worker_record: ControlRecord,

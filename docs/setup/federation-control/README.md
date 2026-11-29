@@ -377,13 +377,16 @@ their latency under the three-worker recipe is not measured (`NOT_RUN`).
 ## Owned supervised reservation (control side)
 
 Maintainer decisions of 29 November 2026 (G05/E3 in owned mode). The
-reservation is a member of the closed owned execution set
-`broker_execution_owned_v1`, at
-`POST /api/v1/owned/brokers/supervised-reservations` (request ≤ 68 KiB,
-response ≤ 512 KiB). The set's gate authenticates the broker bearer like
-the presence routes and takes a permit of the tenant's execution capacity,
-never a presence permit. Until the set's handler calls this Store body, the
-route answers `503 owned_execution_operation_not_available`.
+target is one member of the closed owned execution set
+`broker_execution_owned_v1`, `POST /api/v1/owned/brokers/supervised-reservations`,
+with a request of at most 68 KiB and a response of at most 512 KiB. Its gate
+will authenticate the broker bearer like the presence routes and take a
+permit of the tenant's execution capacity, never a presence permit; until its
+handler calls the Store body, the route will answer
+`503 owned_execution_operation_not_available`. None of this exists in this
+source yet: the route, the gate, the permit, that answer and both bounds
+arrive with the native-session lot. This lot delivers the Store bodies below,
+verified at the Store level only.
 
 The request carries the subject the broker expects (installation, closure,
 tenant, namespace, source, format, broker, incarnation, credential, grant
@@ -410,18 +413,42 @@ The event is a supervision record of version 3. It links tenant, namespace,
 source, broker and incarnation to the operation, worker, attempt, runtime
 authority and decision receipt, with the verified binding, grant and
 Session-grant revisions and the request hash. A policy or quota refusal is a
-durable attributed receipt without a worker. A reader that predates
-version 3 refuses the record.
+durable attributed receipt without a worker.
 
-The first start claim of an owned reservation revalidates the attribution:
-a revoked or expired grant, a revoked binding, an ended Session grant or an
-initiator without `LaunchSession` closes it as a conflict. These checks and
-the lookup of an execution by the `start_operation_id` of its claim are
-verified at the Store level only; their routes belong to the execution set
-and remain `NOT_RUN` over HTTP.
+Every later step of an owned worker is presented by the broker incarnation
+of its attribution, authenticated again in the step's transaction: another
+broker or incarnation of the tenant is refused (`Forbidden`) and a worker of
+another rail is a state conflict. Prepare and CreateIssued need the live
+execution authority and a still-current attribution; `Created` after a
+durable CreateIssued is an observation and needs neither. The first start
+claim revalidates the attribution: a revoked or expired grant, a revoked
+binding, an ended Session grant or an initiator without `LaunchSession`
+closes it as a conflict. A grant names one incarnation: a rotated binding of
+that incarnation stays admitted, and a later grant is a new incarnation,
+which never takes the worker over. Without broker proof, a scoped claim on
+formats 14 and 15 claims no worker.
+
+A worker whose start was never claimed (reserved, preparing, in doubt or
+created, with its quota held) can be settled by that broker incarnation,
+also after a restart and without a grant that still covers it: its quota is
+released into `cancelled` and nothing is created. The settlement records its
+presenter and the stated evidence (`absent`, or `removed` after a durable
+creation) with its provenance (`declared` or `observed`); the control plane
+does not verify that evidence. An exact replay returns the same receipt and
+another payload under the same operation is a conflict; a claimed or settled
+worker is refused. The native activation of a later startup then finds the
+Store quiescent.
+
+These checks and the lookup of an execution by the `start_operation_id` of
+its claim are verified at the Store level only; their routes belong to the
+execution set and remain `NOT_RUN` over HTTP.
 
 Not available yet: the initial-decision producer (`security.decision`), the
-binding to the launch material and its template, and Store16 sources.
+binding to the launch material and its template, Store16 sources, and MySQL
+owned 14/15 sources, which this lot does not implement. A SQLite 14 source is
+refused (`FormatNotAdmitted`): SQLite 14 leaves the product. Settling a
+worker whose broker incarnation can no longer present (revoked broker, later
+grant), by an operator or at the revocation itself, awaits a decision.
 Until the identity lot can re-check that an OIDC initiator's session is
 still admitted, with the ceiling recorded at launch, a session whose owner
 is an OIDC identity is refused: the reservation answers `LaunchClosed` and

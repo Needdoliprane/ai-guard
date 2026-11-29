@@ -976,7 +976,7 @@ impl Replay {
                 // Only an owned source carries the profile; its namespace is
                 // the one this replay validates.
                 invalid(
-                    matches!(self.format, 14 | 15)
+                    owned_admission::admits_owned_rail(self.format)
                         && i64::from(attribution.source_format) == self.format
                         && attribution.control_namespace_uuid == self.namespace,
                 )?;
@@ -995,7 +995,7 @@ impl Replay {
                 request
                     .validate()
                     .map_err(|_| ControlFailure::InvalidRequest)?;
-                invalid(matches!(self.format, 14 | 15))?;
+                invalid(owned_admission::admits_owned_rail(self.format))?;
                 let parent = self.parent(workers, &request.worker_id)?;
                 conflict(
                     parent.attempt.attempt_id == request.attempt_id

@@ -398,14 +398,16 @@ recette à trois workers n'est pas mesurée (`NOT_RUN`).
 ## Réservation supervisée owned (côté contrôle)
 
 Décisions du mainteneur du 29 novembre 2026 (G05/E3 en mode owned). La
-réservation est un membre de l'ensemble fermé des opérations d'exécution
-owned `broker_execution_owned_v1`, sur
-`POST /api/v1/owned/brokers/supervised-reservations` (requête ≤ 68 Kio,
-réponse ≤ 512 Kio). Le gate de cet ensemble authentifie le bearer du broker
-comme pour la présence et prend un permis de la capacité d'exécution du
-tenant, jamais un permis de présence. Tant que le handler de l'ensemble
-n'appelle pas ce corps Store, la route répond
-`503 owned_execution_operation_not_available`.
+cible est un membre de l'ensemble fermé des opérations d'exécution owned
+`broker_execution_owned_v1`, `POST /api/v1/owned/brokers/supervised-reservations`,
+avec une requête d'au plus 68 Kio et une réponse d'au plus 512 Kio. Son gate
+authentifiera le bearer du broker comme pour la présence et prendra un permis
+de la capacité d'exécution du tenant, jamais un permis de présence ; tant que
+son handler n'appellera pas le corps Store, la route répondra
+`503 owned_execution_operation_not_available`. Rien de cela n'existe encore
+dans cette source : la route, le gate, le permis, cette réponse et les deux
+bornes arrivent avec le lot de session native. Ce lot livre les corps Store
+ci-dessous, vérifiés au niveau Store seulement.
 
 La requête porte le sujet attendu par le broker (installation, clôture,
 tenant, namespace, source, format, broker, incarnation, credential, révision
@@ -433,20 +435,44 @@ tenant, namespace, source, broker et incarnation à l'opération, au worker, à
 la tentative, à l'autorité runtime et au reçu de décision, avec les
 révisions vérifiées du binding, du grant et du grant de Session et le hash
 de la requête. Un refus de politique ou de quota est un reçu durable
-attribué, sans worker. Un lecteur antérieur à la version 3 refuse
-l'enregistrement.
+attribué, sans worker.
 
-Le premier claim de démarrage d'une réservation owned revalide
+Chaque étape suivante d'un worker owned est présentée par l'incarnation de
+broker de son attribution, authentifiée de nouveau dans la transaction de
+l'étape : un autre broker ou une autre incarnation du tenant est refusé
+(`Forbidden`) et un worker d'un autre rail est un conflit d'état. Prepare et
+CreateIssued exigent l'autorité d'exécution vivante et une attribution encore
+courante ; `Created` après un CreateIssued durable est une observation et
+n'exige ni l'une ni l'autre. Le premier claim de démarrage revalide
 l'attribution : un grant révoqué ou expiré, un binding révoqué, un grant de
 Session clos ou un initiateur sans `LaunchSession` la ferme comme un
-conflit. Ces contrôles et la recherche d'une exécution par le
-`start_operation_id` de son claim sont vérifiés au niveau Store seulement ;
-leurs routes appartiennent à l'ensemble d'exécution et restent `NOT_RUN` en
-HTTP.
+conflit. Un grant nomme une seule incarnation : un binding renouvelé
+(rotation) de cette incarnation reste admis, et un grant ultérieur est une
+nouvelle incarnation, qui ne reprend jamais le worker. Sans preuve de broker,
+un claim scopé sur les formats 14 et 15 ne réclame aucun worker.
+
+Un worker dont le démarrage n'a jamais été réclamé (réservé, en préparation,
+incertain ou créé, quota retenu) peut être soldé par cette incarnation de
+broker, y compris après un redémarrage et sans grant qui le couvre encore :
+son quota est libéré vers `cancelled` et rien n'est créé. Le solde inscrit
+son présentateur et la preuve déclarée (`absent`, ou `removed` après une
+création durable) avec sa provenance (`declared` ou `observed`) ; le plan de
+contrôle ne vérifie pas cette preuve. Un rejeu exact rend le même reçu et un
+autre contenu sous la même opération est un conflit ; un worker réclamé ou
+déjà soldé est refusé. L'activation native d'un démarrage ultérieur trouve
+alors le Store au repos.
+
+Ces contrôles et la recherche d'une exécution par le `start_operation_id`
+de son claim sont vérifiés au niveau Store seulement ; leurs routes
+appartiennent à l'ensemble d'exécution et restent `NOT_RUN` en HTTP.
 
 Pas encore disponible : le producteur de la décision initiale
 (`security.decision`), la liaison au matériel du lancement et à son gabarit,
-et les sources Store16. Tant que le lot identité ne sait pas revérifier
+les sources Store16 et les sources MySQL owned 14/15, que ce lot
+n'implémente pas. Une source SQLite 14 est refusée (`FormatNotAdmitted`) :
+SQLite 14 sort du produit. Le solde d'un worker dont l'incarnation de broker
+ne peut plus se présenter (broker révoqué, grant ultérieur), par un opérateur
+ou lors de la révocation elle-même, attend une décision. Tant que le lot identité ne sait pas revérifier
 que la session OIDC d'un initiateur reste admise, sous le plafond
 enregistré au lancement, une session dont le propriétaire est une identité
 OIDC est refusée : la réservation répond `LaunchClosed` et le premier claim
