@@ -74,10 +74,11 @@ pub struct HumanOwnedStartupRequest {
 /// setup works. Its retained registry locates the publication root even if the
 /// caller supplies a manifest from elsewhere. This only checks the location;
 /// the Owner and the source openers still verify the files and SQLite facts.
+/// Retain the ordinary published directory for its durability check under the Owner.
 fn check_setup_publication(
     request: &HumanOwnedStartupRequest,
     setup_stage: Option<&Directory>,
-) -> Result<()> {
+) -> Result<Option<Directory>> {
     let registry = request
         .configuration
         .files
@@ -97,7 +98,7 @@ fn check_setup_publication(
             setup_stage.is_none(),
             HumanAuthorityFailure::ConfigurationMismatch
         );
-        return Ok(());
+        return Ok(None);
     }
     let control = &request
         .configuration
@@ -137,10 +138,11 @@ fn check_setup_publication(
             HumanAuthorityFailure::StorageBindingMismatch
         );
         root.require_absent_child("closure")?;
+        Ok(None)
     } else {
         root.require_absent_child(&stage_name)?;
+        Ok(Some(directory))
     }
-    Ok(())
 }
 
 /// No public owner/Store getter: only the adopted gateway constructor consumes
@@ -250,8 +252,19 @@ impl OwnedStartupPreparation {
                 capacity_plan.validate()?;
             }
         }
-        check_setup_publication(&request, setup_stage)?;
+        let published = check_setup_publication(&request, setup_stage)?;
         let owner = OwnedHumanSources::acquire(request.manifest, request.configuration)?;
+        if let Some(published) = published {
+            // The final name can be visible after a rename whose parent sync failed.
+            // Confirm that same directory under the physical source locks before SQLite.
+            ensure!(
+                published.physical_identity()?
+                    == owner.owner.manifest_parent.physical_identity()?,
+                HumanAuthorityFailure::StorageBindingMismatch
+            );
+            published.durable_bootstrap()?;
+            owner.owner.revalidate()?;
+        }
         if require_native {
             for descriptor in &owner.closure().sources {
                 if descriptor.kind == HumanSourceKindV1::TenantStore {

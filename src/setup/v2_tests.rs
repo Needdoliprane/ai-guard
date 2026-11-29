@@ -757,7 +757,24 @@ mod native_oidc {
             assert_eq!(durable_incarnation(source)?, (initial_owner, 1));
         }
         let request = startup_request(&root, manifest, &closure, &input)?;
-        let opened = HumanOwnedStartupBundle::open_native_sqlite(request)?;
+        let opened = {
+            use crate::control_fs::cost_probe::{EXCLUSIVE, Measurement, Operation};
+            let published = root.join("closure");
+            let ancestors = u64::try_from(published.ancestors().count())?;
+            let _exclusive = EXCLUSIVE.lock().await;
+            let measurement = Measurement::start(&published).expect("measure published closure");
+            let opened = HumanOwnedStartupBundle::open_native_sqlite(request)?;
+            let snapshot = measurement
+                .finish()
+                .expect("finish published closure measurement");
+            let sync = snapshot.metric(Operation::DirectorySyncAll);
+            assert_eq!(sync.calls, ancestors);
+            assert_eq!(sync.succeeded, ancestors);
+            assert_eq!(sync.failed, 0);
+            assert_eq!(sync.abandoned, 0);
+            assert_eq!(snapshot.outstanding, 0);
+            opened
+        };
         assert_eq!(opened.stores.len(), 2);
         assert!(opened.authentication.is_some());
         let owner = opened.owner.incarnation();
