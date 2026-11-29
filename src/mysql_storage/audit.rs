@@ -9,8 +9,8 @@ use super::{
 };
 use crate::{
     audit::{
-        AuditCapacityPolicyV1, AuditCapacityV1, EventQuery, Integrity, MAX_EVENT_BATCH,
-        RETIREMENT_RESUME_EVENT_KIND,
+        AuditCapacityFailureV1, AuditCapacityPolicyV1, AuditCapacityV1, EventQuery, Integrity,
+        MAX_EVENT_BATCH, RETIREMENT_RESUME_EVENT_KIND,
         capacity_policy::{PHYSICAL_BYTES, ReservedWrite},
         control_delivery_kind,
         decision_codec::{self, DecisionFailure},
@@ -111,6 +111,17 @@ impl fmt::Display for CommitUncertain {
     }
 }
 impl std::error::Error for CommitUncertain {}
+
+fn uncertain_commit(owned: bool) -> anyhow::Error {
+    let error = anyhow::Error::new(CommitUncertain);
+    if owned {
+        error.context(RequiredAuditVerificationFailed(
+            "MySQL owned audit commit outcome is unknown; reopen and verify the source before reconciling the same operation".into(),
+        ))
+    } else {
+        error
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct AuditChainMismatch {
@@ -585,6 +596,44 @@ impl RequiredAuditVerificationFailed {
             error
         }
     }
+}
+
+/// A business refusal is eligible for rollback and session reuse only once
+/// the transaction has verified its durable prefix and required authority.
+fn is_verified_business_refusal(error: &anyhow::Error, proof_pending: bool) -> bool {
+    if proof_pending || error.is::<RequiredAuditVerificationFailed>() {
+        return false;
+    }
+
+    let cause = error.root_cause();
+    cause.is::<BatchConflict>()
+        || cause.is::<ControlGuardRefused>()
+        || matches!(
+            cause.downcast_ref::<ControlFailure>(),
+            Some(
+                ControlFailure::Conflict
+                    | ControlFailure::NotFound
+                    | ControlFailure::InvalidRequest
+            )
+        )
+        || matches!(
+            cause.downcast_ref::<DecisionFailure>(),
+            Some(
+                DecisionFailure::Conflict
+                    | DecisionFailure::ApprovalRequired
+                    | DecisionFailure::InvalidRequest
+            )
+        )
+        || matches!(
+            cause.downcast_ref::<WorkloadFailureV1>(),
+            Some(
+                WorkloadFailureV1::Conflict
+                    | WorkloadFailureV1::Unauthorized
+                    | WorkloadFailureV1::InvalidRequest
+            )
+        )
+        || cause.downcast_ref::<AuditCapacityFailureV1>()
+            == Some(&AuditCapacityFailureV1::OrdinaryWriteBudgetExhausted)
 }
 
 tokio::task_local! {
@@ -1872,15 +1921,12 @@ impl MysqlAuditStore {
         let prepared = match timeout_at(deadline, preparation).await {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(error)) => {
-                // Only a verified prefix can retain the witness. Restore it
-                // after a confirmed rollback, including a failed projection.
                 let proof_failed = error.is::<RequiredAuditVerificationFailed>();
+                let retain = owned && is_verified_business_refusal(&error, proof_pending);
                 match timeout_at(deadline, tx.rollback()).await {
                     Ok(Ok(())) => {
-                        confirmed.origin = origin;
                         if let Some(ownership) = ownership
-                            && !proof_failed
-                            && !super::is_transport_failure(&error)
+                            && retain
                         {
                             timeout_at(deadline, ownership.verify(&mut connection.conn))
                                 .await
@@ -1894,6 +1940,9 @@ impl MysqlAuditStore {
                                     RequiredAuditVerificationFailed::tag(error, true)
                                 })?;
                             connection.retain(&mut confirmed);
+                        }
+                        if !owned || retain {
+                            confirmed.origin = origin;
                         }
                     }
                     Ok(Err(rollback)) if owned || batch => {
@@ -1910,7 +1959,14 @@ impl MysqlAuditStore {
                     }
                     _ => {}
                 }
-                return Err(error);
+                return Err(if owned && !retain {
+                    error.context(RequiredAuditVerificationFailed(
+                        "MySQL owned audit session is unavailable; reopen and verify the source"
+                            .into(),
+                    ))
+                } else {
+                    error
+                });
             }
             Err(_) => {
                 return Err(RequiredAuditVerificationFailed::tag(
@@ -1933,8 +1989,8 @@ impl MysqlAuditStore {
         // No acknowledgement leaves the transaction unless COMMIT completes.
         timeout_at(deadline, tx.commit())
             .await
-            .map_err(|_| CommitUncertain)?
-            .map_err(|_| CommitUncertain)?;
+            .map_err(|_| uncertain_commit(owned))?
+            .map_err(|_| uncertain_commit(owned))?;
         confirmed.head = prepared.head;
         confirmed.origin = origin;
         connection.retain(&mut confirmed);
@@ -2416,6 +2472,52 @@ impl MysqlAuditStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_epoch_retains_only_verified_business_refusals() {
+        for refusal in [
+            anyhow::Error::new(ControlGuardRefused(ControlCollision::Human)),
+            BatchConflict.into(),
+            ControlFailure::NotFound.into(),
+            DecisionFailure::Conflict.into(),
+            WorkloadFailureV1::Unauthorized.into(),
+            AuditCapacityFailureV1::OrdinaryWriteBudgetExhausted.into(),
+        ] {
+            assert!(is_verified_business_refusal(&refusal, false));
+            assert!(!is_verified_business_refusal(&refusal, true));
+            let failed_proof = RequiredAuditVerificationFailed::tag(refusal, true);
+            assert!(!is_verified_business_refusal(&failed_proof, false));
+        }
+
+        for unknown in [
+            anyhow::Error::new(MysqlProbeError::ServerRefused(1205))
+                .context(ControlFailure::Conflict),
+            MysqlProbeError::TransportUnavailable.into(),
+            DecisionFailure::AmbiguousHistory.into(),
+            WorkloadFailureV1::ClockRegression.into(),
+            ControlFailure::MigrationRequired.into(),
+            anyhow!("unclassified storage failure"),
+            CommitUncertain.into(),
+        ] {
+            assert!(!is_verified_business_refusal(&unknown, false));
+        }
+    }
+
+    #[test]
+    fn owned_commit_uncertainty_requires_reopening_before_reconciliation() {
+        let owned = uncertain_commit(true);
+        assert!(owned.is::<CommitUncertain>());
+        assert!(owned.is::<RequiredAuditVerificationFailed>());
+        assert_eq!(
+            owned.to_string(),
+            "MySQL owned audit commit outcome is unknown; reopen and verify the source before reconciling the same operation"
+        );
+
+        let legacy = uncertain_commit(false);
+        assert!(legacy.is::<CommitUncertain>());
+        assert!(!legacy.is::<RequiredAuditVerificationFailed>());
+        assert_eq!(legacy.to_string(), CommitUncertain.to_string());
+    }
 
     #[tokio::test]
     async fn owned_audit_refuses_operations_before_startup_and_after_loss() -> Result<()> {
