@@ -809,23 +809,12 @@ impl Store {
 
     /// Identity-authority revocation of an owned broker grant. History is kept;
     /// an extracted proof of the revoked grant fails its next revalidation.
-    pub(crate) fn owned_broker_revoke(
-        &self,
-        epoch: &HumanSourcesWriteEpoch,
-        source: &OwnedSourceToken,
-        mutation: &BrokerRevocationV1,
-    ) -> anyhow::Result<BrokerMutationResultV1> {
-        Ok(self
-            .owned_broker_revoke_settling(epoch, source, mutation)?
-            .revocation)
-    }
-
     /// G05/E3 (d): the revocation commits alone; right after, under the same
-    /// epoch, a separate `Business` transaction settles the revoked broker's
+    /// epoch, separate `Business` transactions settle the revoked broker's
     /// never-started reserved workers. A settlement failure never undoes or
     /// blocks the revocation: it is returned as a diagnostic, those workers
     /// stay held, and the startup catch-up settles them.
-    pub(crate) fn owned_broker_revoke_settling(
+    pub(crate) fn owned_broker_revoke(
         &self,
         epoch: &HumanSourcesWriteEpoch,
         source: &OwnedSourceToken,

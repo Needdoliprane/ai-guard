@@ -1239,3 +1239,106 @@ fn native_store15_operator_settlement_is_refused_once_a_start_exists() {
     assert_eq!(held.state, WorkerStateV1::StartIssued);
     assert!(held.quota_held);
 }
+
+/// A private SQLite backup of tenant A taken now, in `directory` (outside
+/// every source directory), as the operator takes it before a maintenance:
+/// its path and SHA-256.
+fn backup_tenant_a(
+    setup: &OwnedReservationSetupForTest,
+    directory: &std::path::Path,
+) -> (std::path::PathBuf, String) {
+    let path = directory.join("tenant-a-before-revoke.sqlite");
+    let (backing, initialization) = storage::StoreStorage::create_new(&path).unwrap();
+    {
+        let source = setup.native.store("A").db.lock().unwrap();
+        let mut destination = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        backing.verify(&destination).unwrap();
+        {
+            // SQLite's backup includes committed WAL pages from the retained connection.
+            let backup = rusqlite::backup::Backup::new(&source, &mut destination).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while backup.step(256).unwrap() != rusqlite::backup::StepResult::Done {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "SQLite backup timed out"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let mode: String = destination
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        destination.close().unwrap();
+        backing.sync_closed(&initialization).unwrap();
+    }
+    let digest =
+        crate::control_fs::PrivateFile::open(&path, crate::control_fs::MAX_PRIVATE_FILE_BYTES)
+            .unwrap()
+            .digest()
+            .to_owned();
+    (path, digest)
+}
+
+/// d: the broker identity `revoke` report names the settlement of the revoked
+/// broker's never-started reserved workers. With the settlement failing after
+/// the revocation committed it prints `held` with the owned code; resuming
+/// the plan replays the revocation, settles the worker and prints `settled`.
+/// The next activation succeeds.
+#[test]
+fn native_store15_revoke_report_names_held_then_settled_reservations() {
+    use crate::human_authority::broker_identity::{
+        BrokerIdentityBackupV1, BrokerIdentityMaintenance, BrokerRevocationRequestV1,
+        BrokerRevocationScopeV1,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let worker_id = reserved.admission.worker.clone().unwrap().worker_id;
+    let private = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let (backup, sha256) = backup_tenant_a(&setup, private.path());
+    // The maintenance opens the union as a gateway start does: its incarnation
+    // record follows the backup head.
+    setup.native.reopen();
+    let bundle = setup.native.bundle.take().unwrap();
+    let maintenance = BrokerIdentityMaintenance::open(bundle, vec![[0x5a; 32]]).unwrap();
+    let plan_dir = private.path().join("revoke-plan");
+    FAIL_REVOKED_SETTLEMENT.with(|fail| fail.set(true));
+    let held = maintenance.revoke(BrokerRevocationRequestV1 {
+        tenant_id: "A".into(),
+        broker_id: Uuid::parse_str(&setup.broker.grant.broker_id).unwrap(),
+        scope: BrokerRevocationScopeV1::Grant,
+        backup: BrokerIdentityBackupV1 {
+            path: backup,
+            sha256,
+        },
+        plan_dir: plan_dir.clone(),
+    });
+    FAIL_REVOKED_SETTLEMENT.with(|fail| fail.set(false));
+    let report: serde_json::Value = serde_json::from_slice(held.unwrap().bytes()).unwrap();
+    assert_eq!(report["command"], "revoke");
+    assert_eq!(report["state"], "complete");
+    assert_eq!(
+        report["revoked_reservations"],
+        serde_json::json!({"state": "held", "code": "owned_supervision_unavailable"})
+    );
+    let resumed = maintenance.resume(&plan_dir).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(resumed.bytes()).unwrap();
+    assert_eq!(report["state"], "complete");
+    assert_eq!(
+        report["revoked_reservations"],
+        serde_json::json!({"state": "settled", "count": 1})
+    );
+    drop(maintenance);
+    setup.native.reopen();
+    let settled = stored_worker(&setup, &worker_id);
+    assert_eq!(settled.state, WorkerStateV1::Cancelled);
+    assert!(!settled.quota_held);
+    setup.native.activate();
+}

@@ -746,7 +746,7 @@ impl OwnedReservationSetupForTest {
         let write = self.native.bundle().owner.try_write_epoch().unwrap();
         self.native
             .store("A")
-            .owned_broker_revoke_settling(
+            .owned_broker_revoke(
                 &write,
                 &source,
                 &BrokerRevocationV1 {

@@ -29,14 +29,20 @@
 //! an output; only its digest reaches the Store. A committed binding change
 //! advances the owned discovery generation: the candidate index is rebuilt at
 //! the next gateway start. Nothing here opens a route or admits a worker, a
-//! relay, a Kubernetes runtime or an egress path, and nothing releases a quota,
-//! fences a process, sends a command or meters usage.
+//! relay, a Kubernetes runtime or an egress path, and nothing fences a
+//! process, sends a command or meters usage. A grant revocation is followed,
+//! in the Store, by the settlement of the broker's never-started reserved
+//! workers (their quota released by an audited transition); the report names
+//! its outcome, which is never part of a recorded step receipt.
 use super::super::{
     HumanAuthorityFailure, HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedSourceToken,
     startup::HumanOwnedStartupBundle,
 };
 use crate::{
-    audit::{HumanSourceAccess, OwnedBrokerBindingStepV1, OwnedRetainedSourceFacts, Store},
+    audit::{
+        HumanSourceAccess, OwnedBrokerBindingStepV1, OwnedRetainedSourceFacts,
+        OwnedSettlementDiagnosticV1, Store,
+    },
     broker_registry::{
         BrokerAuthorityV1, BrokerGrantMutationV1, BrokerMutationResultV1, BrokerRevocationV1,
         BrokerRuntimeKindV1, BrokerStateV1, format_time,
@@ -1170,6 +1176,36 @@ struct HandoffReportV1<'a> {
     publisher_action: &'static str,
 }
 
+/// A committed step receipt and, for a grant revocation, the outcome of the
+/// settlement that follows its commit.
+type AppliedStep = (
+    StepReceiptV1,
+    Option<Result<usize, OwnedSettlementDiagnosticV1>>,
+);
+
+/// What became of the revoked broker's never-started reserved workers right
+/// after a grant revocation step: settled (their quota released), or held
+/// with the owned code of the failure, in which case the next gateway start
+/// settles them before the native activation. Reported only: a step receipt
+/// is replay-compared and never carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum RevokedReservationsV1 {
+    Settled { count: usize },
+    Held { code: &'static str },
+}
+
+impl RevokedReservationsV1 {
+    fn of(outcome: Result<usize, OwnedSettlementDiagnosticV1>) -> Self {
+        match outcome {
+            Ok(count) => Self::Settled { count },
+            Err(diagnostic) => Self::Held {
+                code: diagnostic.code.code(),
+            },
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ReportV1<'a> {
     version: u32,
@@ -1181,6 +1217,9 @@ struct ReportV1<'a> {
     completed_steps: usize,
     total_steps: usize,
     handoff: Option<HandoffReportV1<'a>>,
+    /// Present for a plan with a grant revocation step only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_reservations: Option<RevokedReservationsV1>,
     candidate_index: &'static str,
     qualification: &'static str,
 }
@@ -1756,11 +1795,15 @@ impl BrokerIdentityMaintenance {
     ) -> Result<BrokerIdentityOutputV1, BrokerIdentityRefusalV1> {
         let total = directory.plan.steps.len();
         let mut receipts = Vec::with_capacity(total);
+        let mut revoked_reservations = None;
         for (offset, step) in directory.plan.steps.iter().enumerate() {
-            let receipt = self
+            let (receipt, settlement) = self
                 .run_step(selected, directory, offset + 1, step)
                 .map_err(|failure| BrokerIdentityRefusalV1::at(failure, offset, total))?;
             receipts.push(receipt);
+            if let Some(settlement) = settlement {
+                revoked_reservations = Some(RevokedReservationsV1::of(settlement));
+            }
         }
         let partial = |failure| BrokerIdentityRefusalV1::at(failure, total, total);
         let enrollment = if directory.plan.command.issues_bearer() {
@@ -1772,19 +1815,21 @@ impl BrokerIdentityMaintenance {
             None
         };
         directory.revalidate().map_err(partial)?;
-        self.report(directory, enrollment.as_ref()).map_err(partial)
+        self.report(directory, enrollment.as_ref(), revoked_reservations)
+            .map_err(partial)
     }
 
     /// One step. A recorded receipt must still be durable before its exact
     /// replay; an absence (an older control backup restored) stops before any
-    /// write. A new receipt is validated, then recorded exclusively.
+    /// write. A new receipt is validated, then recorded exclusively. A grant
+    /// revocation also returns its settlement outcome, which is not recorded.
     fn run_step(
         &self,
         selected: &Selected<'_>,
         directory: &PlanDirectory,
         index: usize,
         step: &PlanStepV1,
-    ) -> Checked<StepReceiptV1> {
+    ) -> Checked<AppliedStep> {
         let recorded = directory.record(index, step)?;
         if let Some(record) = &recorded {
             let (seq, hash) = record.receipt.audit_position();
@@ -1796,7 +1841,7 @@ impl BrokerIdentityMaintenance {
                 BrokerIdentityFailureV1::PlanConflict,
             )?;
         }
-        let mut receipt = self.apply(selected, &directory.plan.broker_id, step)?;
+        let (mut receipt, settlement) = self.apply(selected, &directory.plan.broker_id, step)?;
         let replayed = receipt.replayed();
         receipt.normalize();
         receipt.validate_for(step, &directory.plan.broker_id)?;
@@ -1807,42 +1852,54 @@ impl BrokerIdentityMaintenance {
             )?,
             None => directory.save_record(index, step, &receipt)?,
         }
-        Ok(receipt)
+        Ok((receipt, settlement))
     }
 
     /// Applies one step. A binding revocation is bound to the plan's broker
     /// in the Store, so a step naming another broker's credential is refused.
+    /// A grant revocation also returns the outcome of the settlement of the
+    /// broker's never-started reserved workers that follows its commit.
     fn apply(
         &self,
         selected: &Selected<'_>,
         broker_id: &str,
         step: &PlanStepV1,
-    ) -> Checked<StepReceiptV1> {
+    ) -> Checked<AppliedStep> {
         match step {
             PlanStepV1::Grant { mutation } => self
                 .write(selected, |store, epoch, source| {
                     store.owned_broker_grant(epoch, source, mutation)
                 })
-                .map(|result| StepReceiptV1::Registry {
-                    result: Box::new(result),
+                .map(|result| {
+                    (
+                        StepReceiptV1::Registry {
+                            result: Box::new(result),
+                        },
+                        None,
+                    )
                 }),
             PlanStepV1::RevokeGrant { mutation } => self
                 .write(selected, |store, epoch, source| {
                     store.owned_broker_revoke(epoch, source, mutation)
                 })
-                .map(|result| StepReceiptV1::Registry {
-                    result: Box::new(result),
+                .map(|outcome| {
+                    (
+                        StepReceiptV1::Registry {
+                            result: Box::new(outcome.revocation),
+                        },
+                        Some(outcome.settlement),
+                    )
                 }),
             PlanStepV1::Bind { kind, input } => self
                 .write(selected, |store, epoch, source| {
                     store.owned_broker_binding_issue(epoch, source, kind.step(), input)
                 })
-                .map(|receipt| StepReceiptV1::Binding { receipt }),
+                .map(|receipt| (StepReceiptV1::Binding { receipt }, None)),
             PlanStepV1::RevokeBinding { input } => self
                 .write(selected, |store, epoch, source| {
                     store.owned_broker_binding_revoke(epoch, source, broker_id, input)
                 })
-                .map(|receipt| StepReceiptV1::Binding { receipt }),
+                .map(|receipt| (StepReceiptV1::Binding { receipt }, None)),
         }
     }
 
@@ -1982,6 +2039,7 @@ impl BrokerIdentityMaintenance {
         &self,
         directory: &PlanDirectory,
         enrollment: Option<&OwnedBrokerEnrollmentV2>,
+        revoked_reservations: Option<RevokedReservationsV1>,
     ) -> Checked<BrokerIdentityOutputV1> {
         let plan = &directory.plan;
         let handoff = match enrollment {
@@ -2010,6 +2068,7 @@ impl BrokerIdentityMaintenance {
             completed_steps: plan.steps.len(),
             total_steps: plan.steps.len(),
             handoff,
+            revoked_reservations,
             candidate_index: "rebuilt_at_next_gateway_start",
             qualification: "not_run",
         };
