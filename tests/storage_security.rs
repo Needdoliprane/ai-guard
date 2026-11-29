@@ -98,6 +98,10 @@ fn reserved_sqlite_and_lock_names_are_refused_without_creation() {
     }
 }
 
+const LOCK_QUERY_FAILED: &str = "could not inspect the POSIX main-file lock";
+const MAIN_LOCK_MISSING: &str = "the SQLite connection lost its POSIX main-file lock";
+const WAL_MODE_CHANGED: &str = "the active WAL database accepted a journal mode change";
+
 #[test]
 fn dropping_or_refusing_another_store_preserves_sqlite_connection_locks() {
     const CHILD: &str = "AI_GUARD_SQLITE_LOCK_PROBE";
@@ -118,21 +122,19 @@ fn dropping_or_refusing_another_store_preserves_sqlite_connection_locks() {
         // SAFETY: file descriptor and output pointer remain valid for fcntl.
         assert_eq!(
             unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) },
-            0
+            0,
+            "{LOCK_QUERY_FAILED}"
         );
         #[allow(clippy::unnecessary_cast)]
         let unlocked = libc::F_UNLCK as libc::c_short;
-        assert_ne!(
-            lock.l_type, unlocked,
-            "the other SQLite connection must retain its actual POSIX main-file lock"
-        );
+        assert_ne!(lock.l_type, unlocked, "{MAIN_LOCK_MISSING}");
         drop(file);
         let db = rusqlite::Connection::open(path).unwrap();
         db.busy_timeout(std::time::Duration::from_millis(100))
             .unwrap();
         assert!(
             db.execute_batch("PRAGMA journal_mode=DELETE").is_err(),
-            "another process must not change the active WAL database to DELETE"
+            "{WAL_MODE_CHANGED}"
         );
         return;
     }
@@ -234,12 +236,16 @@ fn changed_sidecar_and_parent_permissions_latch_before_append() {
         let directory = private_directory();
         let path = directory.path().join("audit.sqlite");
         let store = open(&path).unwrap();
+        assert_eq!(store.head().unwrap(), 1);
         let changed = if target == "parent" {
             directory.path().to_path_buf()
         } else {
             directory.path().join(format!("audit.sqlite{target}"))
         };
-        assert!(changed.exists());
+        assert!(
+            changed.exists(),
+            "missing {target} after the first WAL read"
+        );
         fs::set_permissions(
             &changed,
             fs::Permissions::from_mode(if target == "parent" { 0o755 } else { 0o644 }),
@@ -419,30 +425,35 @@ fn a_lock_hardlink_to_another_live_sqlite_inode_is_refused_without_closing_it() 
     let directory = private_directory();
     let protected = directory.path().join("protected.sqlite");
     let protected_store = open(&protected).unwrap();
+    assert_eq!(protected_store.head().unwrap(), 1);
     let candidate = directory.path().join("candidate.sqlite");
     drop(open(&candidate).unwrap());
     let lock_path = directory.path().join(".ai-guard-sqlite-open.lock");
     // Deliberately corrupt only this fixture's separately created lock entry.
     fs::remove_file(&lock_path).unwrap();
     fs::hard_link(&protected, &lock_path).unwrap();
-    let probe = || {
+    let probe = |phase: &str| {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "dropping_or_refusing_another_store_preserves_sqlite_connection_locks",
+                "--nocapture",
             ])
             .env("AI_GUARD_SQLITE_LOCK_PROBE", &protected)
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let check = [LOCK_QUERY_FAILED, MAIN_LOCK_MISSING, WAL_MODE_CHANGED]
+                .into_iter()
+                .find(|check| stderr.contains(*check))
+                .unwrap_or("child could not complete its checks");
+            panic!("lock probe {phase} failed: {check}");
+        }
     };
-    probe();
+    probe("before refused open");
     assert!(open(&candidate).is_err());
-    probe();
+    probe("after refused open");
     use std::os::unix::fs::MetadataExt;
     assert_eq!(
         fs::metadata(&lock_path).unwrap().ino(),

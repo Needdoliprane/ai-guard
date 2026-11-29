@@ -119,7 +119,7 @@ fn fresh_private_origin_survives_reopen_and_refuses_business_adoption() {
     let before = bytes(&path);
     assert!(Store::open(&path, Redactor::new(vec![]), 100).is_err());
     assert_eq!(bytes(&path), before);
-    assert!(!path.with_file_name("authentication.sqlite-wal").exists());
+    assert_no_committed_wal_frames(&path);
     let reopened = open(&path).unwrap();
     assert_eq!(reopened.verify().unwrap().head, receipt);
     assert_eq!(reopened.append_typed(intention()).unwrap(), receipt);
