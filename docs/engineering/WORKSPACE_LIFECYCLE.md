@@ -39,14 +39,14 @@ mkdir -p -m 700 "${outil%/*}"
 rustc +1.99.1 --edition=2024 -D warnings tools/cargo-cache/purge-rust-cache.rs -o "$outil"
 ```
 
-Le mode `--worktree-targets` exige un cache d’intermédiaires commun déjà configuré. Créer un répertoire sous `.git/cargo-cache/` par version de Cargo et plateforme. Dans le checkout principal, la configuration locale `.cargo/config.toml` doit contenir exactement ces deux lignes utiles, avec le chemin physique absolu du cache. Un worktree externe doit fournir la même configuration. Chaque checkout garde ses sorties finales dans son propre `target`.
+Les deux modes exigent un cache d’intermédiaires commun déjà configuré. Créer un répertoire sous `.git/cargo-cache/` par version de Cargo et plateforme. Dans le checkout principal, la configuration locale `.cargo/config.toml` doit contenir exactement ces deux lignes utiles, avec le chemin physique absolu du cache. Un worktree externe doit fournir la même configuration. Chaque checkout garde ses sorties finales dans son propre `target`.
 
 ```toml
 [build]
 build-dir = "/chemin/physique/ai-guard/.git/cargo-cache/1.99.1-aarch64-apple-darwin"
 ```
 
-Sélectionner les cibles régénérables dont les consommateurs sont libérés. Inscrire dans `RACINES.tsv` le chemin physique absolu de chaque `target`, une tabulation puis son inode décimal obtenu avec `stat -f '%i'`. `PROTEGES.txt` contient un chemin absolu de preuve ou de restauration par ligne, y compris pour les chemins à préserver dans `target`. La purge récursive se limite à `deps`, `build`, `.fingerprint`, `incremental` et `examples` sous `debug` ou `release`. Pour autoriser aussi des fichiers directement sous ces deux profils, ajouter une liste de leurs chemins absolus en dernier argument. Garder les listes hors des répertoires nettoyés.
+Sélectionner les cibles régénérables dont les consommateurs sont libérés. Inscrire dans `RACINES.tsv` le chemin physique absolu de chaque `target`, une tabulation puis son inode décimal obtenu avec `stat -f '%i'`. `PROTEGES.txt` contient un chemin physique absolu de preuve ou de restauration par ligne, y compris lorsque la destination future est absente. La purge récursive se limite à `deps`, `build`, `.fingerprint`, `incremental` et `examples` sous `debug` ou `release`. Pour autoriser aussi des fichiers directement sous ces deux profils, ajouter une liste de leurs chemins absolus en dernier argument. Garder les listes hors des répertoires nettoyés.
 
 ```sh
 "$outil" plan --worktree-targets RACINES.tsv PROTEGES.txt
