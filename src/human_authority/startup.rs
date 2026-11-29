@@ -83,7 +83,7 @@ impl std::fmt::Display for NativeStore16StartupRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::WriterUnavailable => {
-                "Native SQLite16 tenant preflight passed. The service writer is unavailable."
+                "Native SQLite16 catalogue, source binding and inactive E2 history verified. The service writer is unavailable."
             }
             Self::AttributedReplayRequired => {
                 "Native SQLite16 startup requires attributed replay of E2 activity."
