@@ -284,7 +284,7 @@ impl<'a> Execution<'a> {
             );
         }
         let credentials = credentials_from_job(&job, context.config())?;
-        let client = context.client().clone().with_secrets(
+        let control = context.control().clone().with_secrets(
             credentials
                 .as_ref()
                 .map(|c| c.secrets().to_vec())
@@ -301,7 +301,7 @@ impl<'a> Execution<'a> {
             executor,
             context,
             operation,
-            client,
+            control,
             activity_directory: tokio::sync::OnceCell::new(),
             generation: context.expected_generation(),
             phase: AtomicU8::new(0),
@@ -689,145 +689,27 @@ impl<'a> Execution<'a> {
     }
 
     pub(super) async fn call(&self, input: Operation) -> Result<Operation> {
-        Ok(match input {
-            Operation::Decision { request, .. } => {
-                let answer = self.client.decide(&request).await?;
-                let response = DecisionAnswerV1::new(
-                    serde_json::from_value(answer["decision"].clone())?,
-                    serde_json::from_value(answer["receipt"].clone())?,
-                )?;
-                Operation::Decision {
-                    request,
-                    response: Some(response),
-                }
-            }
-            Operation::Admission { request, .. } => {
-                // An idempotent POST whose first outcome is unknown can still
-                // create a reservation. Preserve pending until supervision is
-                // healthy; a stored ACK is returned earlier without this call.
-                self.executor.enforcer.require_admission_ready().await?;
-                self.generation_current()?;
-                let response = self.client.admit_supervised(&request).await?;
-                Operation::Admission {
-                    request,
-                    response: Some(response),
-                }
-            }
-            Operation::WorkerMutation { request, .. } => {
-                let response = self
-                    .client
-                    .post_control(
-                        &format!("api/v1/workers/{}/transitions", request.worker_id),
-                        &request,
-                    )
-                    .await?;
-                #[cfg(all(test, unix))]
+        if matches!(&input, Operation::Admission { .. }) {
+            // An idempotent POST whose first outcome is unknown can still
+            // create a reservation. Preserve pending until supervision is
+            // healthy; a stored ACK is returned earlier without this call.
+            self.executor.enforcer.require_admission_ready().await?;
+            self.generation_current()?;
+        }
+        #[cfg(all(test, unix))]
+        let running_observation = matches!(
+            &input,
+            Operation::WorkerMutation { request, .. }
                 if matches!(&request.transition, WorkerTransitionV1::Observe { observation }
                     if observation.status == RuntimeStatusV1::Running)
-                {
-                    let _ = super::egress::EGRESS_OPENING_PROGRESS
-                        .try_with(|trace| trace.mark(&trace.running_decoded));
-                }
-                Operation::WorkerMutation {
-                    request,
-                    response: Some(response),
-                }
-            }
-            Operation::Arm {
-                parent,
-                owned,
-                request,
-                ..
-            } => {
-                let response = self
-                    .client
-                    .post_control(
-                        &format!("api/v1/workers/{}/arms", request.worker_id),
-                        &request,
-                    )
-                    .await?;
-                Operation::Arm {
-                    parent,
-                    owned,
-                    request,
-                    response: Some(response),
-                }
-            }
-            Operation::WorkerClaim { request, .. } => {
-                let response = self
-                    .client
-                    .post_control(
-                        &format!("api/v1/workers/{}/armed-start-claims", request.worker_id),
-                        &request,
-                    )
-                    .await?;
-                Operation::WorkerClaim {
-                    request,
-                    response: Some(response),
-                }
-            }
-            Operation::HelperClaim { request, .. } => {
-                let response = self
-                    .client
-                    .post_control(
-                        &format!(
-                            "api/v1/workers/{}/helper-start-claims",
-                            request.arm_receipt.worker_id
-                        ),
-                        &request,
-                    )
-                    .await?;
-                Operation::HelperClaim {
-                    request,
-                    response: Some(response),
-                }
-            }
-            Operation::HelperObservation { request, .. } => {
-                let response = self
-                    .client
-                    .post_control(
-                        &format!(
-                            "api/v1/workers/{}/helper-observations",
-                            request.arm_receipt.worker_id
-                        ),
-                        &request,
-                    )
-                    .await?;
-                Operation::HelperObservation {
-                    request,
-                    response: Some(response),
-                }
-            }
-            Operation::HelperCleanup { request, .. } => {
-                let response = self
-                    .client
-                    .post_control(
-                        &format!(
-                            "api/v1/workers/{}/helper-cleanup",
-                            request.arm_receipt.worker_id
-                        ),
-                        &request,
-                    )
-                    .await?;
-                Operation::HelperCleanup {
-                    request,
-                    response: Some(response),
-                }
-            }
-            Operation::Export { request, .. } => {
-                let response = self
-                    .client
-                    .post_control(
-                        &format!("api/v1/workers/{}/export-requests", request.worker_id),
-                        &request,
-                    )
-                    .await?;
-                Operation::Export {
-                    request,
-                    response: Some(response),
-                }
-            }
-        })
+        );
+        let completed = self.control.exchange(input).await?;
+        #[cfg(all(test, unix))]
+        if running_observation {
+            let _ = super::egress::EGRESS_OPENING_PROGRESS
+                .try_with(|trace| trace.mark(&trace.running_decoded));
+        }
+        Ok(completed)
     }
 
     pub(super) async fn reconcile_pending(&self) -> Result<()> {

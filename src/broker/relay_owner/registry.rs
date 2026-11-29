@@ -433,7 +433,12 @@ impl RelayRegistry {
             handle,
             deadline,
             execution,
-            client: context.client().clone(),
+            // Owned relays have their own lot; an owned execution refuses here.
+            client: context
+                .control()
+                .runner()
+                .ok_or(RelayOwnerError::Unavailable)?
+                .clone(),
             gateway_trust: context.gateway_trust().clone(),
         });
         let key = (source.scope.tenant_id().to_owned(), source.job_id);

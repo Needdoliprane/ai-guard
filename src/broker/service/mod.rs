@@ -64,7 +64,7 @@ use super::{enforcer::CancelGeneration, journal::JournalScopeV1};
 use crate::{
     control::SupervisionProtocolV1,
     control_fs::{Directory, absolute_path},
-    runner::{AuditClient, ControlIdentityError},
+    runner::{AuditClient, ControlIdentityError, broker::ExecutionControlV1},
     runtime::Runtime,
     workspace::{AuthorizedExportParent, AuthorizedSource},
 };
@@ -80,7 +80,7 @@ use uuid::Uuid;
 /// Created only after the same presented credential has been confirmed against
 /// the current gateway. No serde or public constructor from caller strings.
 pub(crate) struct AuthenticatedBatchContext {
-    client: AuditClient,
+    control: ExecutionControlV1,
     gateway_trust: crate::tls::ClientTrust,
     scope: JournalScopeV1,
     config: Directory,
@@ -120,7 +120,7 @@ impl AuthenticatedBatchContext {
         let cancel = CancelGeneration::new();
         let expected_generation = cancel.current();
         Ok(Self {
-            client,
+            control: ExecutionControlV1::Runner(client),
             // This data/RPC-only test constructor has no operator Registry.
             // Real broker contexts below retain the verified profile snapshot.
             gateway_trust: crate::tls::ClientTrust::default(),
@@ -135,8 +135,10 @@ impl AuthenticatedBatchContext {
         })
     }
 
-    pub(crate) fn client(&self) -> &AuditClient {
-        &self.client
+    /// Control channel of this execution: the owned broker binding, or the
+    /// historical runner transport until the Legacy runner is removed.
+    pub(crate) fn control(&self) -> &ExecutionControlV1 {
+        &self.control
     }
     pub(crate) fn gateway_trust(&self) -> &crate::tls::ClientTrust {
         &self.gateway_trust
@@ -316,7 +318,7 @@ impl VerifiedProfile {
                 .map_err(|_| anyhow!("broker registry root changed"))?,
         ];
         Ok(AuthenticatedBatchContext {
-            client: self.client,
+            control: ExecutionControlV1::Runner(self.client),
             gateway_trust: self.gateway_trust,
             scope: self.scope,
             config,

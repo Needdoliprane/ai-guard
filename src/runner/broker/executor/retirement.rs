@@ -316,7 +316,7 @@ impl Execution<'_> {
             let event_id = pending.intention_event_id();
             let event = serde_json::to_value(pending.intention_event())?;
             let remaining = self.retirement_retry_remaining(arm, original_deadline)?;
-            let audit_seq = tokio::time::timeout(remaining, self.client.post_control_event(event))
+            let audit_seq = tokio::time::timeout(remaining, self.control.post_control_event(event))
                 .await
                 .context("retirement intention audit exceeded the original Arm deadline")??;
             let remaining = self.retirement_retry_remaining(arm, original_deadline)?;

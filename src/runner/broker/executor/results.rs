@@ -370,8 +370,8 @@ impl Execution<'_> {
         let worker = draft.worker()?;
         let capture = |capture: &crate::runtime::Capture| {
             let masked = draft.run.options().capture_output.then(|| {
-                self.client
-                    .redactor
+                self.control
+                    .redactor()
                     .captured_text(&capture.bytes, capture.truncated)
             });
             CaptureFactsV1 {
@@ -399,7 +399,7 @@ impl Execution<'_> {
             serde_json::to_value(&facts)?,
         );
         event["command"] = serde_json::to_value(&draft.run.plan.request.command)?;
-        let event = self.client.redactor.value(&event);
+        let event = self.control.redactor().value(&event);
         let typed: crate::model::Event = serde_json::from_value(event.clone())?;
         typed.validate()?;
         let request = &draft.run.plan.request;
@@ -421,7 +421,7 @@ impl Execution<'_> {
             &transport.stdout.bytes,
             transport.stdout.truncated,
             &adapter_context,
-            &self.client.redactor,
+            self.control.redactor(),
         );
         if live_activity {
             normalized.events.clear();
@@ -461,7 +461,7 @@ impl Execution<'_> {
             .into_iter()
             .map(|event| {
                 Ok(serde_json::from_value(
-                    self.client.redactor.value(&serde_json::to_value(event)?),
+                    self.control.redactor().value(&serde_json::to_value(event)?),
                 )?)
             })
             .collect::<Result<Vec<crate::model::Event>>>()?;
@@ -553,7 +553,7 @@ impl Execution<'_> {
                 transport: None,
             };
             let event: crate::model::Event =
-                serde_json::from_value(self.client.redactor.value(&crate::runner::event(
+                serde_json::from_value(self.control.redactor().value(&crate::runner::event(
                     &draft.run.plan,
                     "broker.batch.result",
                     serde_json::to_value(facts)?,
@@ -787,9 +787,9 @@ impl Execution<'_> {
             }
             let event = serde_json::to_value(entry.event())?;
             let seq = if self.retirement_control_delivery(&job, &entry)? {
-                self.client.post_control_event(event).await?
+                self.control.post_control_event(event).await?
             } else {
-                self.client.post_event(event).await?
+                self.control.post_event(event).await?
             };
             if let EventDelivery::AfterTerminal(terminal_seq) = delivery {
                 ensure!(
@@ -812,7 +812,7 @@ impl Execution<'_> {
         // Freeze redaction before the outbox entry. POST uses exactly these
         // bytes/UUID/timestamp again after a lost HTTP or writer ACK.
         let event: crate::model::Event =
-            serde_json::from_value(self.client.redactor.value(&event))?;
+            serde_json::from_value(self.control.redactor().value(&event))?;
         event.validate()?;
         Ok(event)
     }
@@ -904,7 +904,13 @@ impl Execution<'_> {
         };
         // Paths may themselves be long. Bound after redaction as well as by
         // count; the total count and the explicit truncated flag stay true.
-        while serde_json::to_vec(&self.client.redactor.value(&serde_json::to_value(&facts)?))?.len()
+        while serde_json::to_vec(
+            &self
+                .control
+                .redactor()
+                .value(&serde_json::to_value(&facts)?),
+        )?
+        .len()
             > 110 * 1024
         {
             ensure!(

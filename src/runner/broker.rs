@@ -34,6 +34,9 @@ pub(crate) use super::managed::{
     reopen_legacy_named_runtime, retain_legacy_named_archive,
 };
 
+/// Control channel of one execution: owned broker binding or runner transport.
+mod control_port;
+pub(crate) use control_port::ExecutionControlV1;
 mod executor;
 pub(crate) use executor::{BatchExecutor, BatchOutcome, deliver_cancellation};
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

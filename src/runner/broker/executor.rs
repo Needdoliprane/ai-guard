@@ -40,7 +40,7 @@ use crate::{
     control::*,
     model::Outcome,
     provider_activity::session::{LiveSession, report_terminal_unconfirmed},
-    runner::{AuditClient, CheckpointDataV1, CheckpointPayloadV1, managed},
+    runner::{CheckpointDataV1, CheckpointPayloadV1, broker::ExecutionControlV1, managed},
     runtime::{
         ContainerObservation, JoinedPrearmedStop, ManagedPrearmedExecution, ManagedRuntime,
         OwnedContainerSnapshot, PrearmedStartDirective,
@@ -238,7 +238,7 @@ struct Execution<'a> {
     executor: &'a BatchExecutor,
     context: &'a AuthenticatedBatchContext,
     operation: Uuid,
-    client: AuditClient,
+    control: ExecutionControlV1,
     activity_directory: tokio::sync::OnceCell<crate::control_fs::Directory>,
     generation: u64,
     phase: AtomicU8,

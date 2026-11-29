@@ -63,12 +63,19 @@ impl Execution<'_> {
             return Ok(None);
         };
         let client = context.client;
+        // Provider activity of the owned channel has its own member, wired by
+        // its lot; until then an owned execution refuses fail-closed.
+        let runner = self
+            .control
+            .runner()
+            .context("owned provider activity is not available to this broker")?
+            .clone();
         let root = self.prepare_activity_directory().await?;
         let session = LiveSession::open(
             root,
             context,
-            self.client.redactor.clone(),
-            self.client.clone(),
+            self.control.redactor().clone(),
+            runner,
             self.executor.activity_limits,
             true,
         )
@@ -81,11 +88,15 @@ impl Execution<'_> {
         if let (Some(root), Some(context)) = (&self.executor.activity_root, activity_context(draft))
         {
             let directory = root.open_existing_child(ACTIVITY_DIRECTORY)?;
+            let runner = self
+                .control
+                .runner()
+                .context("owned provider activity is not available to this broker")?;
             LiveSession::replay_retained(
                 &directory,
                 context,
-                self.client.redactor.clone(),
-                &self.client,
+                self.control.redactor().clone(),
+                runner,
                 self.executor.activity_limits,
             )
             .await?;

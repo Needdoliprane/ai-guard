@@ -516,8 +516,14 @@ impl Execution<'_> {
             let _ = EGRESS_OPENING_PROGRESS.try_with(|trace| trace.mark(&trace.opening_key_ack));
             self.require_egress_live(exec)?;
 
-            let control: Arc<dyn EgressControl> =
-                Arc::new(GatewayEgressControl::new(self.client.clone()));
+            // The owned egress channel has its own members, wired by their lot;
+            // until then an owned execution refuses fail-closed.
+            let runner = self
+                .control
+                .runner()
+                .context("the owned egress channel is not available to this broker")?
+                .clone();
+            let control: Arc<dyn EgressControl> = Arc::new(GatewayEgressControl::new(runner));
             #[cfg(test)]
             let _ = EGRESS_OPENING_PROGRESS.try_with(|trace| trace.mark(&trace.opening_attempt));
             let channel = boxed_execution_phase(|| prepared.open(control.as_ref()))

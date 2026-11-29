@@ -1,0 +1,265 @@
+use super::*;
+use crate::{
+    broker_registry::owned_execution::OwnedExecutionErrorCodeV1,
+    control::{ExportRequestV1, MutationReceiptV1, WorkerMutationV1, WorkerTransitionV1},
+};
+use serde_json::json;
+use std::sync::Mutex;
+
+const WORKER: &str = "5f607182-93a4-4b5c-8d6e-7f8091a2b3c4";
+const ATTEMPT: &str = "6071829a-a4b5-4c6d-8e7f-8091a2b3c4d5";
+const BEARER: &str = "aigw1_fixture-owned-broker-bearer-0123456789abcdef";
+
+type Call = (String, String, Option<Value>, (u64, u64, u64));
+
+/// One recorded exchange and the canned answer of the fake control plane.
+struct Fake {
+    calls: Mutex<Vec<Call>>,
+    status: u16,
+    answer: Value,
+}
+
+impl OwnedExecutionTransport for Fake {
+    fn send<'a>(
+        &'a self,
+        method: reqwest::Method,
+        path: &'a str,
+        body: Option<Vec<u8>>,
+        limits: (u64, u64, u64),
+    ) -> futures_util::future::BoxFuture<'a, Result<(u16, Vec<u8>)>> {
+        Box::pin(async move {
+            let body = body.map(|bytes| serde_json::from_slice(&bytes).unwrap());
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_string(), path.to_owned(), body, limits));
+            Ok((self.status, serde_json::to_vec(&self.answer)?))
+        })
+    }
+}
+
+fn control(status: u16, answer: Value) -> (Arc<Fake>, ExecutionControlV1) {
+    let fake = Arc::new(Fake {
+        calls: Mutex::new(Vec::new()),
+        status,
+        answer,
+    });
+    let client = OwnedExecutionClient::new(
+        Arc::clone(&fake) as Arc<dyn OwnedExecutionTransport>,
+        Redactor::new(vec![BEARER.into()]),
+    );
+    (fake, ExecutionControlV1::Owned(Arc::new(client)))
+}
+
+fn receipt() -> Value {
+    json!({
+        "operation_id": "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d",
+        "worker_id": WORKER,
+        "revision": 4,
+        "input_hash": "b".repeat(64),
+        "audit_seq": 7,
+        "audit_hash": "a".repeat(64),
+    })
+}
+
+fn export_request() -> ExportRequestV1 {
+    ExportRequestV1 {
+        version: 1,
+        operation_id: "7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e".into(),
+        worker_id: WORKER.into(),
+        attempt_id: ATTEMPT.into(),
+        destination_ref: "d".repeat(64),
+        destination_intent_hash: "e".repeat(64),
+    }
+}
+
+fn prepare_mutation() -> WorkerMutationV1 {
+    WorkerMutationV1 {
+        version: 1,
+        operation_id: "9d0e1f2a-3b4c-4d5e-9f6a-7b8c9d0e1f2a".into(),
+        worker_id: WORKER.into(),
+        attempt_id: ATTEMPT.into(),
+        expected_revision: 1,
+        transition: WorkerTransitionV1::Prepare,
+    }
+}
+
+#[tokio::test]
+async fn owned_exchanges_use_the_exact_member_route_body_and_bounds() {
+    let (fake, control) = control(200, receipt());
+    let request = export_request();
+    let answered = control
+        .exchange(Operation::Export {
+            request: request.clone(),
+            response: None,
+        })
+        .await
+        .unwrap();
+    let Operation::Export {
+        response: Some(answer),
+        ..
+    } = answered
+    else {
+        panic!("export acknowledgement missing");
+    };
+    assert_eq!(serde_json::to_value(answer).unwrap(), receipt());
+    let calls = fake.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let (method, path, body, limits) = &calls[0];
+    assert_eq!(method, "POST");
+    assert_eq!(
+        path,
+        &format!("/api/v1/owned/brokers/workers/{WORKER}/export-requests")
+    );
+    assert_eq!(
+        body.as_ref().unwrap(),
+        &serde_json::to_value(&request).unwrap()
+    );
+    let member = Member::ExportRequest;
+    assert_eq!(
+        *limits,
+        (
+            member.request_limit() as u64,
+            member.response_limit() as u64,
+            MAX_OWNED_EXECUTION_ERROR_BYTES as u64
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_route_never_takes_a_worker_identity_from_anywhere_but_the_typed_request() {
+    let (fake, control) = control(200, receipt());
+    let mut request = export_request();
+    request.worker_id = WORKER.to_uppercase();
+    assert!(
+        control
+            .exchange(Operation::Export {
+                request,
+                response: None,
+            })
+            .await
+            .is_err()
+    );
+    let mut request = export_request();
+    request.worker_id = "../other".into();
+    assert!(
+        control
+            .exchange(Operation::Export {
+                request,
+                response: None,
+            })
+            .await
+            .is_err()
+    );
+    assert!(fake.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn refusals_keep_only_their_closed_classification() {
+    let code = OwnedExecutionErrorCodeV1::IdentityMismatch;
+    let (fake, control) = control(code.status(), code.body());
+    let error = control
+        .exchange(Operation::WorkerMutation {
+            request: prepare_mutation(),
+            response: None,
+        })
+        .await
+        .unwrap_err();
+    let refusal = error
+        .downcast_ref::<OwnedExecutionRefusal>()
+        .expect("a closed refusal");
+    assert_eq!(refusal.0, OwnedExecutionRemoteFailureV1::Execution(code));
+    assert!(!error.to_string().contains(code.message()));
+    assert_eq!(
+        fake.calls.lock().unwrap()[0].1,
+        format!("/api/v1/owned/brokers/workers/{WORKER}/transitions")
+    );
+    // A known code under another profile or status is never reinterpreted.
+    let mut foreign = code.body();
+    foreign["error"]["profile"] = json!("broker_supervision_owned_v2");
+    let (_fake, control) = control_with(code.status(), foreign);
+    let error = control
+        .exchange(Operation::WorkerMutation {
+            request: prepare_mutation(),
+            response: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<OwnedExecutionRefusal>().unwrap().0,
+        OwnedExecutionRemoteFailureV1::Unrecognized
+    );
+}
+
+fn control_with(status: u16, answer: Value) -> (Arc<Fake>, ExecutionControlV1) {
+    control(status, answer)
+}
+
+#[tokio::test]
+async fn a_positive_answer_carrying_the_bearer_is_refused() {
+    let mut leaking = receipt();
+    leaking["audit_hash"] = json!(BEARER);
+    let (_fake, control) = control(200, leaking);
+    let ExecutionControlV1::Owned(client) = control else {
+        unreachable!()
+    };
+    let target =
+        OwnedExecutionTargetV1::worker(Member::HelperCleanup, Uuid::parse_str(WORKER).unwrap())
+            .unwrap();
+    let result: Result<MutationReceiptV1> = client.exchange(target, Some(b"{}".to_vec())).await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn the_decision_reservation_and_general_events_are_refused_before_any_exchange() {
+    let (fake, control) = control(200, receipt());
+    let request: crate::model::DecisionRequest = serde_json::from_value(json!({
+        "request_id": "r", "profile": "strict",
+        "command": {"argv": ["/bin/true"], "cwd": "/workspace"},
+        "project_id": null, "sandbox_id": null, "agent_id": null, "session_id": null,
+        "correlation_id": null, "trace_id": null,
+    }))
+    .unwrap();
+    assert!(
+        control
+            .exchange(Operation::Decision {
+                request,
+                response: None,
+            })
+            .await
+            .is_err()
+    );
+    assert!(fake.calls.lock().unwrap().is_empty());
+    assert!(control.runner().is_none());
+    assert!(matches!(control, ExecutionControlV1::Owned(_)));
+    assert!(control.post_event(json!({})).await.is_err());
+    assert!(control.post_control_event(json!({})).await.is_err());
+    assert!(fake.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_body_never_reaches_a_read_member_and_a_mutation_always_carries_one() {
+    let (fake, control) = control(200, receipt());
+    let ExecutionControlV1::Owned(client) = control else {
+        unreachable!()
+    };
+    let worker = Uuid::parse_str(WORKER).unwrap();
+    let read = OwnedExecutionTargetV1::worker_arm(worker, worker).unwrap();
+    let with_body: Result<Value> = client.exchange(read, Some(b"{}".to_vec())).await;
+    assert!(with_body.is_err());
+    let mutation = OwnedExecutionTargetV1::worker(Member::WorkerTransition, worker).unwrap();
+    let without_body: Result<Value> = client.exchange(mutation, None).await;
+    assert!(without_body.is_err());
+    assert!(fake.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn secrets_join_the_owned_redaction_dictionary() {
+    let (_fake, control) = control(200, receipt());
+    let control = control.with_secrets(vec!["provider-credential-fixture-0123456789".into()]);
+    let masked = control.redactor().text(&format!(
+        "provider-credential-fixture-0123456789 and {BEARER}"
+    ));
+    assert!(!masked.contains("provider-credential-fixture"));
+    assert!(!masked.contains("aigw1_fixture-owned-broker-bearer"));
+}
