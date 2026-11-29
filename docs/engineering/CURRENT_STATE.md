@@ -8,7 +8,9 @@ sur le gel public `b485c29a`.
 
 L’archive Linux x86-64 `1c9e8e01` passe le parcours Docker rootful
 depuis le CLI installé et vérifié, avec export audité et inventaire
-des ressources rétabli. Le prévol Podman rootless reste ouvert.
+des ressources rétabli. Sur Podman rootless Jammy, le stockage privé
+et le socket passent le prévol. La recette s’arrête à la construction
+de l’image d’essai.
 [Recette de l’archive](VALIDATION.md#29-novembre-2026--export-docker-linux-depuis-le-cli-archivé).
 
 Sur le candidat d’intégration, le profil CLI OIDC et l’intention
@@ -23,7 +25,9 @@ sur Linux x86-64. Le port sur le candidat garde sa preuve propre.
 
 Sur `aa41c2bc`, la reprise logicielle à froid conserve un effet unique
 et son reçu durable au deuxième tick. Le test rejoint `85918d8c`.
-Handoff échoue encore avec RC 101. Le terminal Full3 reste ouvert.
+Handoff échoue à l’attente de la réponse après une demande de claim.
+La preuve d’arrivée de cette demande reste ouverte. Le terminal Full3
+garde sa recette propre.
 [Validation G09](VALIDATION.md#29-novembre-2026--reprise-logicielle-à-froid-et-relais-handoff).
 
 Le contrôle de cohérence MySQL History vérifie la référence de

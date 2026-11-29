@@ -172,6 +172,15 @@ ni au pilote VFS ni aux deux répertoires privés attendus. Le prévol
 reste fermé et l’export reste non exécuté. Manifeste privé de quatre
 pièces `262a96d4b551fd9b121b6ae8f507c761567e1ff5d6cdbe3a87bf7298cb404745`.
 
+Le [run 46252286894](https://github.com/Needdoliprane/ai-guard/actions/runs/46252286894)
+sur `7a2d8f8d` fixe le pilote et les racines privées par arguments
+Podman. Le prévol rootless, les mappages `unshare` et la vérification
+du même stockage sur le socket Unix passent. La construction de
+l’image de recette par le client distant sort en RC 125 avec la classe
+`endpoint_or_socket`. Le service est ensuite joint avec RC 1. L’export
+reste non exécuté. Manifeste privé de quatre pièces
+`91aa0313f73cf5d7ede6bae075458fb44aa2765c4ef33108f8746d7b79df4b5c`.
+
 ## 29 novembre 2026 — ACK STOP et observation du gardien Full3
 
 Sur la composition `a05036cf` (arbre `58f9c4ac`), la compilation
