@@ -49,13 +49,22 @@ struct Session {
     // Accounting snapshot from positive verified memberships at admission.
     // It never authorizes a request and is unrelated to GatewayState indices.
     registry_tenants: Option<VerifiedRegistryTenants>,
+    /// Owned only: the tenant part Auth5 charged with this session, read back
+    /// at admission. Its owed close is keyed by it; `None` owes every tenant.
+    capacity_tenant: Option<RegistryTenantKey>,
 }
+/// Admitted sessions one gateway process registers at once.
+const REGISTRY_SESSION_CAPACITY: usize = 4096;
+/// Absolute lifetime of an admitted session, whatever its token says.
+const SESSION_MAX_AGE: Duration = Duration::from_secs(3600);
+/// A session unused this long is no longer fresh.
+const SESSION_IDLE: Duration = Duration::from_secs(900);
 /// Expiry, absolute deadline, created age and idle bound of one session.
 fn session_fresh(session: &Session) -> bool {
     session.proof.expires_at > chrono::Utc::now().timestamp()
         && session.proof.deadline > Instant::now()
-        && session.created.elapsed() < Duration::from_secs(3600)
-        && session.used.elapsed() < Duration::from_secs(900)
+        && session.created.elapsed() < SESSION_MAX_AGE
+        && session.used.elapsed() < SESSION_IDLE
 }
 struct PendingRefresh {
     record: AuthenticationRecordV1,
@@ -127,12 +136,13 @@ struct Registry {
     native: HashMap<Uuid, NativeIntent>,
     rate: Option<gateway::StartWindow>,
     tenant_limits: Option<RegistryTenantLimits>,
-    /// Owned logout closes not yet recorded in Auth5, registered when access
-    /// is removed (revocation-first logout). Only the admissions of an owing
-    /// tenant wait for them.
+    /// Owned closes not yet recorded in Auth5: logouts, registered when access
+    /// is removed (revocation-first), expired sessions retired by the sweep,
+    /// and sessions left durably Active at startup. Only the admissions whose
+    /// memberships include the charged tenant wait for them.
     owned_close_debt: Vec<gateway::OwnedCloseDebt>,
-    /// Tenants whose close could not even be retained (beyond the bound):
-    /// their owned admissions stay refused for the life of this process.
+    /// Charged tenants with a close beyond the bound, not retained: their
+    /// owned admissions stay refused for the life of this process.
     owned_close_latched: Vec<registry::RegistryTenantKey>,
     owned_close_latched_all: bool,
     owned_close_last_failure: Option<gateway::CloseDebtReason>,
@@ -331,7 +341,26 @@ impl OidcGateway {
             .ok_or_else(|| anyhow::anyhow!("owned OIDC authentication capacity differs"))?;
         let (config, ca) = public.gateway_with_trust(trust)?;
         let provider = Self::configured_provider(&config, Some(&ca))?;
-        Self::from_verified_plan(config, provider, audit.clone(), Some(ca), Some(plan))
+        let gateway =
+            Self::from_verified_plan(config, provider, audit.clone(), Some(ca), Some(plan))?;
+        // No session of a previous process is re-admitted: each one still
+        // durably Active is owed its close before its tenant admits again.
+        gateway::owe_startup_closes(&gateway, audit.active_sessions_owned(access)?);
+        Ok(gateway)
+    }
+
+    /// Record the closes owed since startup, best effort and bounded, under a
+    /// non-waiting exclusive epoch; whatever remains is settled later.
+    pub(super) fn settle_owned_startup(&self, owned: &human_sources::OwnedHumanGateway) {
+        match owned.try_authentication_write() {
+            Ok(write) => gateway::settle_owned_close_debt(
+                self,
+                &write,
+                gateway::SettleScope::Every,
+                gateway::STARTUP_SETTLE_LIMIT,
+            ),
+            Err(cause) => gateway::mark_owed_closes(self, cause.into()),
+        }
     }
 
     fn configured_provider(
@@ -398,7 +427,8 @@ impl OidcGateway {
         // admitted session in this process, or once it has expired, it is an
         // invalid credential, told apart from an outage, and decided before
         // any source is read. An expired owned session keeps its registry slot
-        // until its logout or a restart: there is no owned reap.
+        // until its logout or the expiry sweep of the next owned admission or
+        // logout, which owes its close.
         if !self
             .registry
             .lock()
@@ -476,8 +506,8 @@ impl OidcGateway {
             || session.proof.expires_at <= chrono::Utc::now().timestamp()
             || session.proof.deadline <= Instant::now()
             || session.rotating
-            || session.created.elapsed() >= Duration::from_secs(3600)
-            || session.used.elapsed() >= Duration::from_secs(900)
+            || session.created.elapsed() >= SESSION_MAX_AGE
+            || session.used.elapsed() >= SESSION_IDLE
         {
             return Err(credential_invalid());
         }
@@ -573,7 +603,7 @@ async fn status(State(state): State<GatewayState>, headers: HeaderMap) -> ApiRes
         .await
 }
 fn status_sync(State(state): State<GatewayState>, headers: HeaderMap) -> ApiResult<Response> {
-    let mut body = match &state.oidc {
+    let body = match &state.oidc {
         Some(oidc) => {
             json!({"version":1,"enabled":true,"issuer":oidc.config.provider.issuer,"provider_label":oidc.config.provider_label})
         }
@@ -596,10 +626,6 @@ fn status_sync(State(state): State<GatewayState>, headers: HeaderMap) -> ApiResu
         {
             return Err(capacity());
         }
-        if state.owned_human.is_some() {
-            // Counts, ages and a reason only: never a session or a person.
-            body["owned_close_debt"] = gateway::owned_close_debt_status(&registry);
-        }
         drop(registry);
         correlation_cookie(&headers)?;
     }
@@ -616,6 +642,14 @@ async fn cli_profile(State(state): State<GatewayState>) -> ApiResult<Json<Value>
                 owned.with_verified_authentication(|| {
                     let mut profile = cli_profile_json(&state);
                     profile.0["native_admission_available"] = Value::Bool(false);
+                    if let Some(oidc) = &state.oidc {
+                        // Counts, an age and a reason only: never a session
+                        // or a person. Served here: the owned OIDC profile
+                        // refuses /auth/oidc/status.
+                        profile.0["owned_close_debt"] = gateway::owned_close_debt_status(
+                            &oidc.registry.lock().map_err(|_| audit_unavailable())?,
+                        );
+                    }
                     Ok(profile)
                 })
             })

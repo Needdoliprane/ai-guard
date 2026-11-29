@@ -481,7 +481,7 @@ fn reserve_anonymous(oidc: &OidcGateway, registry: &mut Registry) -> ApiResult<(
             .count();
     if anonymous >= ANONYMOUS_START_SLOTS
         || anonymous + native >= VOLATILE_START_SLOTS
-        || new_sessions >= 4096
+        || new_sessions >= REGISTRY_SESSION_CAPACITY
     {
         return Err(capacity());
     }
@@ -791,12 +791,6 @@ fn install_until(
         None => None,
     };
     let owned = owned.as_ref();
-    if let Some(owned) = owned {
-        // Revocation-first logout: owed closes are recorded before new access
-        // opens. Settlement is best effort here; the registry gate below
-        // refuses this admission only while one of its own tenants still owes.
-        settle_owned_close_debt(oidc, owned);
-    }
     let principal = PrincipalRefV1::HumanOidc {
         issuer: access.issuer().into(),
         subject: access.subject().into(),
@@ -812,6 +806,19 @@ fn install_until(
     let mut registry_memberships = Vec::new();
     let pending = if oidc.partitioned_capacity {
         let observation = membership_capacity_candidates(state, oidc, &access, &principal, owned);
+        if let Some(owned) = owned {
+            // Revocation-first logout: owed closes are recorded before new
+            // access opens. Expired sessions become owed first. Settlement is
+            // best effort, bounded and limited to this admission's tenants;
+            // the registry gate below refuses it only while one of them owes.
+            sweep_expired_owned(state, oidc);
+            settle_owned_close_debt(
+                oidc,
+                owned,
+                SettleScope::Tenants(observation.tenant_ids.as_slice()),
+                SETTLE_LIMIT,
+            );
+        }
         unscoped = observation.tenant_ids.is_empty();
         preflight_failure = observation.failure;
         registry_memberships = observation.tenant_ids.clone();
@@ -956,7 +963,7 @@ fn install_until(
     {
         return Err(conflict());
     }
-    if registry.sessions.len() >= 4096
+    if registry.sessions.len() >= REGISTRY_SESSION_CAPACITY
         || registry
             .sessions
             .values()
@@ -1002,7 +1009,7 @@ fn install_until(
     }
     let now = chrono::Utc::now().timestamp();
     let authenticated_at = Instant::now();
-    let maximum_expiry = now.saturating_add(3600);
+    let maximum_expiry = now.saturating_add(SESSION_MAX_AGE.as_secs() as i64);
     let expires_at = access.expires_at().min(maximum_expiry);
     if expires_at <= now {
         return Err(fail_initial(
@@ -1069,8 +1076,27 @@ fn install_until(
         None => oidc.audit.admit_session(terminal, binding.clone()),
     }
     .map_err(audit_failure)?;
-    if let Some(owned) = owned {
-        owned.check()?;
+    // Owned: read back the tenant part Auth5 charged; this session's owed
+    // close is keyed by it (`None` if unreadable: it then owes every tenant).
+    let capacity_tenant = owned.and_then(|owned| {
+        let access = crate::audit::authentication::AuthenticationSourceAccess::write(
+            &owned.epoch,
+            owned.source,
+        )
+        .ok()?;
+        let tenant = oidc
+            .audit
+            .session_tenant_owned(&access, session_id)
+            .ok()??;
+        tenant_key(&registry, &tenant)
+    });
+    if let Some(owned) = owned
+        && let Err(error) = owned.check()
+    {
+        // Durably Active, never registered: owed its close like a restart.
+        let debt = OwnedCloseDebt::new(oidc, binding, CloseKind::Interrupted, capacity_tenant);
+        owe_owned_close(&mut registry, debt);
+        return Err(error);
     }
     let proof = OidcHumanProof {
         principal,
@@ -1096,12 +1122,21 @@ fn install_until(
             pending_refresh: None,
             maximum_expiry,
             registry_tenants,
+            capacity_tenant,
         },
     );
     if let Some(owned) = owned
         && let Err(error) = owned.check()
     {
-        registry.sessions.remove(&session_id.to_string());
+        if let Some(session) = registry.sessions.remove(&session_id.to_string()) {
+            let debt = OwnedCloseDebt::new(
+                oidc,
+                session.binding,
+                CloseKind::Interrupted,
+                capacity_tenant,
+            );
+            owe_owned_close(&mut registry, debt);
+        }
         return Err(error);
     }
     Ok(binding)
@@ -1713,8 +1748,8 @@ pub(super) fn reap(oidc: &OidcGateway, registry: &mut Registry) -> ApiResult<()>
         .filter(|(_, session)| {
             session.binding.expires_at_unix_seconds <= now
                 || session.proof.deadline <= Instant::now()
-                || session.created.elapsed() >= Duration::from_secs(3600)
-                || session.used.elapsed() >= Duration::from_secs(900)
+                || session.created.elapsed() >= SESSION_MAX_AGE
+                || session.used.elapsed() >= SESSION_IDLE
         })
         .filter(|(_, session)| !session.rotating)
         .map(|(id, _)| id.clone())
@@ -2797,7 +2832,7 @@ fn install_rotation(
                     .saturating_sub(chrono::Utc::now().timestamp())
                     .max(0) as u64,
             ))
-        .min(session.created + Duration::from_secs(3600)),
+        .min(session.created + SESSION_MAX_AGE),
         ceiling,
         mapping_revision: oidc.config.mapping.revision.clone(),
     };
@@ -2994,19 +3029,56 @@ enum LogoutPreparation {
     Complete(Json<Value>),
     Ready(Box<LogoutReady>),
 }
-/// Bound of owned closes owed at once. A close is owed only for a session
-/// removed from the 4096-session registry, and an owing tenant admits no new
-/// owned session until its closes are recorded, so the debt stays below the
-/// registry plus the admissions already past their gate.
-const OWNED_CLOSE_DEBT_CAPACITY: usize = 4096 + 256;
+/// Bound of owned closes owed at once in this process. A logout, the expiry
+/// sweep or the startup reconciliation (every session a previous process left
+/// durably Active) can owe more: beyond the bound, the owing tenant is latched
+/// and admits no new owned session for the life of this process. Its closes
+/// not retained stay durably Active until a later startup reconciles them.
+const OWNED_CLOSE_DEBT_CAPACITY: usize = REGISTRY_SESSION_CAPACITY + 256;
+/// Closes one owned admission or logout settles at most, and expired sessions
+/// one sweep retires at most, so that settlement stays within its caller's
+/// budget; what remains waits for the next admission or logout.
+pub(super) const SETTLE_LIMIT: usize = 16;
+/// Closes the startup reconciliation records at most before serving.
+pub(super) const STARTUP_SETTLE_LIMIT: usize = 256;
+
+/// How an owed owned close ends its session in Auth5.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CloseKind {
+    /// The user's logout: `logout`, succeeded, `user_requested`.
+    Logout,
+    /// An admitted session past its token expiry, absolute age or idle bound:
+    /// `expiration`, succeeded, `expired`.
+    Expired,
+    /// A durably Active session this process never admitted (startup) or
+    /// could not register: `expiration`, unknown, `interrupted`.
+    Interrupted,
+}
+impl CloseKind {
+    fn action(self) -> Action {
+        match self {
+            Self::Logout => Action::Logout,
+            Self::Expired | Self::Interrupted => Action::Expiration,
+        }
+    }
+    fn result(self) -> (Outcome, Reason) {
+        match self {
+            Self::Logout => (Outcome::Succeeded, Reason::UserRequested),
+            Self::Expired => (Outcome::Succeeded, Reason::Expired),
+            Self::Interrupted => (Outcome::Unknown, Reason::Interrupted),
+        }
+    }
+}
 
 /// Why an owned close is still owed. Diagnostics only: no identity.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum CloseDebtReason {
-    /// Registered before the logout's own durable attempt.
+    /// Registered and not yet attempted.
     InFlight,
-    /// The exclusive authentication epoch was not available in time.
+    /// The exclusive authentication epoch stayed held by other epochs.
     GateBusy,
+    /// No epoch could be issued: the owner check failed or no Auth5 source.
+    SourceUnavailable,
     /// Auth5 refused or could not record the close.
     AuditUnavailable,
     /// The durable session is neither the exact Active binding nor Closed.
@@ -3017,25 +3089,82 @@ impl CloseDebtReason {
         match self {
             Self::InFlight => "in_flight",
             Self::GateBusy => "write_gate_busy",
+            Self::SourceUnavailable => "source_unavailable",
             Self::AuditUnavailable => "audit_unavailable",
             Self::Unsettled => "durable_state_unsettled",
         }
     }
 }
+impl From<human_sources::WriteEpochUnavailable> for CloseDebtReason {
+    fn from(cause: human_sources::WriteEpochUnavailable) -> Self {
+        match cause {
+            human_sources::WriteEpochUnavailable::Busy => Self::GateBusy,
+            human_sources::WriteEpochUnavailable::Unavailable => Self::SourceUnavailable,
+        }
+    }
+}
 
-/// One owned logout whose durable close is still owed to Auth5. Access was
-/// already removed. The exact intention keeps one stable operation id, so a
-/// settlement appends that intention and its close at most once.
+/// One owned close still owed to Auth5. Access was already removed, or never
+/// opened in this process. The exact intention keeps one stable operation id,
+/// so a settlement appends that intention and its close at most once.
 pub(super) struct OwnedCloseDebt {
     binding: SessionBinding,
     intention: AuthenticationRecordV1,
-    /// Registry tenants of the closed session; `None` owes for every tenant.
-    tenants: Option<Vec<RegistryTenantKey>>,
+    kind: CloseKind,
+    /// The tenant part Auth5 charged with the session; `None` owes for every
+    /// tenant. Only admissions whose memberships include it wait.
+    owner: Option<RegistryTenantKey>,
     since: Instant,
     reason: CloseDebtReason,
 }
+impl OwnedCloseDebt {
+    pub(super) fn new(
+        oidc: &OidcGateway,
+        binding: SessionBinding,
+        kind: CloseKind,
+        owner: Option<RegistryTenantKey>,
+    ) -> Self {
+        let intention = record(
+            oidc,
+            kind.action(),
+            binding.session_id,
+            &binding.client_id,
+            Some(binding.principal.clone()),
+            None,
+            Uuid::new_v4(),
+        );
+        Self {
+            binding,
+            intention,
+            kind,
+            owner,
+            since: Instant::now(),
+            reason: CloseDebtReason::InFlight,
+        }
+    }
+}
 
-/// Record one owned logout close: the intention, then the close of that exact
+/// Which owed closes one settlement may record.
+pub(super) enum SettleScope<'a> {
+    /// Every owed close: a logout, or the startup reconciliation.
+    Every,
+    /// An admission: the closes owed by these verified membership tenants,
+    /// and those owed for every tenant. Another tenant's debt is not its work.
+    Tenants(&'a [String]),
+}
+
+/// The registry key of one tenant of the verified plan, if it has one.
+fn tenant_key(registry: &Registry, tenant: &str) -> Option<RegistryTenantKey> {
+    registry
+        .tenant_limits
+        .as_ref()?
+        .verified_memberships(&[tenant.to_owned()])
+        .ok()?
+        .keys()
+        .next()
+}
+
+/// Record one owned close: the intention, then the close of that exact
 /// binding. Re-appending the same intention returns its committed receipt and
 /// the derived close record is identical, so a retry never duplicates either.
 fn record_owned_close(
@@ -3043,11 +3172,13 @@ fn record_owned_close(
     write: &OwnedAuthenticationWrite<'_>,
     binding: &SessionBinding,
     intention: &AuthenticationRecordV1,
+    kind: CloseKind,
 ) -> ApiResult<()> {
     let receipt = oidc
         .audit
         .append_typed_owned(&write.epoch, write.source, intention.clone())
         .map_err(audit_failure)?;
+    let (outcome, reason) = kind.result();
     oidc.audit
         .close_session_owned(
             &write.epoch,
@@ -3055,8 +3186,8 @@ fn record_owned_close(
             result(
                 intention.clone(),
                 receipt,
-                Outcome::Succeeded,
-                Reason::UserRequested,
+                outcome,
+                reason,
                 Some(binding.principal.clone()),
             ),
             binding.generation,
@@ -3068,26 +3199,23 @@ fn record_owned_close(
 
 /// Register a close as owed in the registry section that removed its session,
 /// before any durable attempt: an admission that takes the registry later
-/// already sees it. A full debt (unreachable by the bound above) latches the
-/// session's tenants only, never the others.
-fn owe_owned_close(registry: &mut Registry, debt: OwnedCloseDebt) {
-    if registry
-        .owned_close_debt
-        .iter()
-        .any(|owed| owed.intention.operation_id == debt.intention.operation_id)
-    {
+/// already sees it. A session owes at most one close. Beyond the bound, the
+/// owing tenant (every tenant for `None`) is latched, never the others.
+pub(super) fn owe_owned_close(registry: &mut Registry, debt: OwnedCloseDebt) {
+    if registry.owned_close_debt.iter().any(|owed| {
+        owed.intention.operation_id == debt.intention.operation_id
+            || owed.binding.session_id == debt.binding.session_id
+    }) {
         return;
     }
     if registry.owned_close_debt.len() < OWNED_CLOSE_DEBT_CAPACITY {
         registry.owned_close_debt.push(debt);
         return;
     }
-    match debt.tenants {
-        Some(tenants) => {
-            for tenant in tenants {
-                if !registry.owned_close_latched.contains(&tenant) {
-                    registry.owned_close_latched.push(tenant);
-                }
+    match debt.owner {
+        Some(tenant) => {
+            if !registry.owned_close_latched.contains(&tenant) {
+                registry.owned_close_latched.push(tenant);
             }
         }
         None => registry.owned_close_latched_all = true,
@@ -3095,7 +3223,8 @@ fn owe_owned_close(registry: &mut Registry, debt: OwnedCloseDebt) {
 }
 
 /// Whether an owned admission for these registry tenants must wait for an
-/// owed close. Tenants without a debt are not held back by another's.
+/// owed close: one charged to a tenant it is a member of, one owed for every
+/// tenant, or a latch. Without verified tenants, any debt or latch holds it.
 fn owes_owned_close(registry: &Registry, tenants: Option<&VerifiedRegistryTenants>) -> bool {
     let Some(tenants) = tenants else {
         return !registry.owned_close_debt.is_empty()
@@ -3103,14 +3232,34 @@ fn owes_owned_close(registry: &Registry, tenants: Option<&VerifiedRegistryTenant
             || !registry.owned_close_latched.is_empty();
     };
     registry.owned_close_latched_all
+        || registry
+            .owned_close_debt
+            .iter()
+            .any(|owed| owed.owner.is_none())
         || tenants.keys().any(|key| {
             registry.owned_close_latched.contains(&key)
-                || registry.owned_close_debt.iter().any(|owed| {
-                    owed.tenants
-                        .as_ref()
-                        .is_none_or(|owing| owing.contains(&key))
-                })
+                || registry
+                    .owned_close_debt
+                    .iter()
+                    .any(|owed| owed.owner == Some(key))
         })
+}
+
+/// The startup reconciliation's debt: each session a previous process left
+/// durably Active is owed an Interrupted close, keyed by its charged tenant.
+pub(super) fn owe_startup_closes(
+    oidc: &OidcGateway,
+    sessions: Vec<(SessionBinding, Option<String>)>,
+) {
+    let mut registry = oidc
+        .registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (binding, tenant) in sessions {
+        let owner = tenant.and_then(|tenant| tenant_key(&registry, &tenant));
+        let debt = OwnedCloseDebt::new(oidc, binding, CloseKind::Interrupted, owner);
+        owe_owned_close(&mut registry, debt);
+    }
 }
 
 fn mark_owned_close(oidc: &OidcGateway, operation_id: Uuid, reason: CloseDebtReason) {
@@ -3123,6 +3272,25 @@ fn mark_owned_close(oidc: &OidcGateway, operation_id: Uuid, reason: CloseDebtRea
         .owned_close_debt
         .iter_mut()
         .filter(|owed| owed.intention.operation_id == operation_id)
+    {
+        owed.reason = reason;
+    }
+}
+
+/// Every owed close not yet attempted could not be: name the cause.
+pub(super) fn mark_owed_closes(oidc: &OidcGateway, reason: CloseDebtReason) {
+    let mut registry = oidc
+        .registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if registry.owned_close_debt.is_empty() {
+        return;
+    }
+    registry.owned_close_last_failure = Some(reason);
+    for owed in registry
+        .owned_close_debt
+        .iter_mut()
+        .filter(|owed| owed.reason == CloseDebtReason::InFlight)
     {
         owed.reason = reason;
     }
@@ -3144,6 +3312,7 @@ fn settle_owned_close(
     write: &OwnedAuthenticationWrite<'_>,
     binding: &SessionBinding,
     intention: &AuthenticationRecordV1,
+    kind: CloseKind,
 ) -> ApiResult<bool> {
     let access =
         crate::audit::authentication::AuthenticationSourceAccess::write(&write.epoch, write.source)
@@ -3155,33 +3324,55 @@ fn settle_owned_close(
     match current {
         Some(current) if matches!(current.state, SessionState::Closed { .. }) => Ok(true),
         Some(current) if current.state == SessionState::Active && current.binding == *binding => {
-            record_owned_close(oidc, write, binding, intention)?;
+            record_owned_close(oidc, write, binding, intention, kind)?;
             Ok(true)
         }
         _ => Ok(false),
     }
 }
 
-/// Best-effort settlement of every owed close under the caller's write epoch.
-/// Each close stands alone: one that cannot be recorded stays owed by its own
-/// tenants and does not hold back the others.
-fn settle_owned_close_debt(oidc: &OidcGateway, write: &OwnedAuthenticationWrite<'_>) {
+/// Best-effort settlement of at most `limit` owed closes in `scope`, oldest
+/// first, under the caller's write epoch. Each close stands alone: one that
+/// cannot be recorded stays owed by its own tenant and does not hold back the
+/// others.
+pub(super) fn settle_owned_close_debt(
+    oidc: &OidcGateway,
+    write: &OwnedAuthenticationWrite<'_>,
+    scope: SettleScope<'_>,
+    limit: usize,
+) {
     let owed: Vec<_> = {
         let registry = oidc
             .registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys: Option<Vec<RegistryTenantKey>> = match scope {
+            SettleScope::Every => None,
+            SettleScope::Tenants(tenants) => Some(
+                registry
+                    .tenant_limits
+                    .as_ref()
+                    .and_then(|limits| limits.verified_memberships(tenants).ok())
+                    .map(|scope| scope.keys().collect())
+                    .unwrap_or_default(),
+            ),
+        };
         registry
             .owned_close_debt
             .iter()
-            .map(|owed| (owed.binding.clone(), owed.intention.clone()))
+            .filter(|owed| {
+                keys.as_ref()
+                    .is_none_or(|keys| owed.owner.is_none_or(|owner| keys.contains(&owner)))
+            })
+            .take(limit)
+            .map(|owed| (owed.binding.clone(), owed.intention.clone(), owed.kind))
             .collect()
     };
-    for (binding, intention) in owed {
+    for (binding, intention, kind) in owed {
         if write.check().is_err() {
             return;
         }
-        match settle_owned_close(oidc, write, &binding, &intention) {
+        match settle_owned_close(oidc, write, &binding, &intention, kind) {
             Ok(true) => retire_owned_close(oidc, intention.operation_id),
             Ok(false) => mark_owned_close(oidc, intention.operation_id, CloseDebtReason::Unsettled),
             Err(_) => mark_owned_close(
@@ -3190,6 +3381,53 @@ fn settle_owned_close_debt(oidc: &OidcGateway, write: &OwnedAuthenticationWrite<
                 CloseDebtReason::AuditUnavailable,
             ),
         }
+    }
+}
+
+/// Retire at most `SETTLE_LIMIT` admitted owned sessions that are no longer
+/// fresh (token expiry, absolute age or idle bound): their access and
+/// contexts end and each one is owed its Expired close, which the caller then
+/// settles. There is no other owned reap. Memory only.
+fn sweep_expired_owned(state: &GatewayState, oidc: &OidcGateway) {
+    let retired: Vec<OidcHumanProof> = {
+        let mut registry = oidc
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let expired: Vec<String> = registry
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                session.binding.kind == SessionKind::NativeCli
+                    && !session.rotating
+                    && session.pending_refresh.is_none()
+                    && !session_fresh(session)
+            })
+            .map(|(id, _)| id.clone())
+            .take(SETTLE_LIMIT)
+            .collect();
+        let mut retired = Vec::with_capacity(expired.len());
+        for id in expired {
+            let Some(session) = registry.sessions.remove(&id) else {
+                continue;
+            };
+            let session_id = session.binding.session_id;
+            registry
+                .native
+                .retain(|_, intent| intent.session_id != session_id);
+            let debt = OwnedCloseDebt::new(
+                oidc,
+                session.binding,
+                CloseKind::Expired,
+                session.capacity_tenant,
+            );
+            owe_owned_close(&mut registry, debt);
+            retired.push(session.proof);
+        }
+        retired
+    };
+    for proof in &retired {
+        state.human.retire_oidc_contexts(proof);
     }
 }
 
@@ -3230,7 +3468,12 @@ fn owned_native_logout(
     headers: &HeaderMap,
     body: Logout,
     raw: Option<&str>,
-    epoch: Option<crate::human_authority::HumanSourcesWriteEpoch>,
+    epoch: Option<
+        Result<
+            crate::human_authority::HumanSourcesWriteEpoch,
+            human_sources::WriteEpochUnavailable,
+        >,
+    >,
 ) -> ApiResult<Json<Value>> {
     native(headers)?;
     let key = body.authentication_id.to_string();
@@ -3258,58 +3501,54 @@ fn owned_native_logout(
             .native
             .retain(|_, intent| intent.session_id != body.authentication_id);
         // One stable intention: a later settlement re-appends exactly this record.
-        let intention = record(
+        let debt = OwnedCloseDebt::new(
             oidc,
-            Action::Logout,
-            session.binding.session_id,
-            &session.binding.client_id,
-            Some(session.binding.principal.clone()),
-            None,
-            Uuid::new_v4(),
+            session.binding.clone(),
+            CloseKind::Logout,
+            session.capacity_tenant,
         );
-        owe_owned_close(
-            &mut registry,
-            OwnedCloseDebt {
-                binding: session.binding.clone(),
-                intention: intention.clone(),
-                tenants: session
-                    .registry_tenants
-                    .as_ref()
-                    .map(|tenants| tenants.keys().collect()),
-                since: Instant::now(),
-                reason: CloseDebtReason::InFlight,
-            },
-        );
+        let intention = debt.intention.clone();
+        owe_owned_close(&mut registry, debt);
         (session, intention)
     };
     state.human.retire_oidc_contexts(&session.proof);
-    let waited = epoch.is_some();
-    // This close first, then the other owed closes, best effort.
-    let attempt = owned.authentication_write_with(epoch).and_then(|write| {
-        let settled = settle_owned_close(oidc, &write, &session.binding, &intention)?;
-        write.check()?;
+    // The real cause of a missing epoch: a gate still held after the bounded
+    // wait, or no epoch at all. A logout that did not wait tries once.
+    let write = match epoch {
+        Some(Ok(epoch)) => owned
+            .authentication_write_with(epoch)
+            .map_err(|_| CloseDebtReason::SourceUnavailable),
+        Some(Err(cause)) => Err(cause.into()),
+        None => owned
+            .try_authentication_write()
+            .map_err(CloseDebtReason::from),
+    };
+    // This close first, then expired sessions and other owed closes, bounded.
+    let attempt = write.and_then(|write| {
+        let settled = settle_owned_close(
+            oidc,
+            &write,
+            &session.binding,
+            &intention,
+            CloseKind::Logout,
+        )
+        .and_then(|settled| write.check().map(|()| settled))
+        .map_err(|_| CloseDebtReason::AuditUnavailable)?;
         Ok(settled.then_some(write))
     });
     let audit = match attempt {
         Ok(Some(write)) => {
             retire_owned_close(oidc, intention.operation_id);
-            settle_owned_close_debt(oidc, &write);
+            sweep_expired_owned(state, oidc);
+            settle_owned_close_debt(oidc, &write, SettleScope::Every, SETTLE_LIMIT);
             "recorded"
         }
         Ok(None) => {
             mark_owned_close(oidc, intention.operation_id, CloseDebtReason::Unsettled);
             "unavailable"
         }
-        Err(_) => {
-            mark_owned_close(
-                oidc,
-                intention.operation_id,
-                if waited {
-                    CloseDebtReason::AuditUnavailable
-                } else {
-                    CloseDebtReason::GateBusy
-                },
-            );
+        Err(reason) => {
+            mark_owned_close(oidc, intention.operation_id, reason);
             "unavailable"
         }
     };
@@ -3335,7 +3574,7 @@ pub(super) async fn logout(
         // Only a bearer matching a registered session of this exact
         // generation may wait; anything else answers without the epoch.
         let epoch = if owned_logout_candidate(&oidc, &body, raw.as_deref()) {
-            owned.authentication_write_epoch().await
+            Some(owned.authentication_write_epoch().await)
         } else {
             None
         };

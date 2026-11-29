@@ -92,10 +92,14 @@ avec l’autorisation du mode local ; messages et conversation restent
 réservés au credential local. La déconnexion retire d’abord l’accès,
 même sans audit disponible ou avec l’epoch d’écriture occupé ; la clôture
 est alors due et inscrite par la prochaine admission ou déconnexion owned.
-Seules les admissions du tenant qui la doit l’attendent. Un redémarrage
-perd une clôture due (la session durable reste `Active` jusqu’à la
-réconciliation au démarrage, écart ouvert), et un epoch occupé peut
-élargir cet écart. [Session OIDC
+Une session expirée est close par la prochaine admission ou déconnexion
+owned, et le gateway clôt au démarrage chaque session qu’un processus
+précédent a laissée durablement `Active`. Une clôture due est portée par le
+tenant imputé de la session : seules les admissions qui comprennent ce
+tenant l’attendent, et `/auth/oidc/cli-profile` expose la dette sans nommer
+de session ni de personne. Pendant qu’une déconnexion attend son epoch
+(250 ms au plus), une lecture concurrente peut être refusée : la relancer.
+[Session OIDC
 admise](../../api.md#session-oidc-native-admise-sur-un-profil-owned--admitted-native-oidc-session-on-an-owned-profile)
 
 ## Référence SSO et procédures historiques

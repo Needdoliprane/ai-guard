@@ -361,6 +361,15 @@ impl BudgetReplay {
         }
     }
 
+    /// The tenant part charged with this admitted session, when a verified
+    /// membership chose it (never for an unscoped or pre-plan session).
+    pub fn session_tenant(&self, session: Uuid) -> Option<&str> {
+        match self.sessions.get(&session)? {
+            CapacityOwner::VerifiedMembership { tenant_id } => Some(tenant_id.as_str()),
+            CapacityOwner::Unscoped => None,
+        }
+    }
+
     /// Outstanding terminal promises plus held closes of one owner.
     fn reserved(&self, owner: &CapacityOwner) -> Result<(u64, u64)> {
         let (mut records, mut bytes) = (0, 0);

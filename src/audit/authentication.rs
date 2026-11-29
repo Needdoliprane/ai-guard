@@ -912,6 +912,36 @@ impl AuthenticationAudit {
             )?
             .receipt)
     }
+    /// The tenant part charged with an admitted session, read from the owned
+    /// ledger: the capacity owner its owed close is keyed by.
+    pub(crate) fn session_tenant_owned(
+        &self,
+        access: &AuthenticationSourceAccess<'_>,
+        session_id: Uuid,
+    ) -> anyhow::Result<Option<String>> {
+        self.inner.read_projection_access(Some(access), |r| {
+            Ok(r.budget.session_tenant(session_id).map(str::to_owned))
+        })
+    }
+    /// Every durably Active session of the owned ledger, with its capacity
+    /// owner tenant, for the startup reconciliation of the owned profile.
+    pub(crate) fn active_sessions_owned(
+        &self,
+        access: &AuthenticationSourceAccess<'_>,
+    ) -> anyhow::Result<Vec<(AuthenticationSessionBindingV1, Option<String>)>> {
+        self.inner.read_projection_access(Some(access), |r| {
+            Ok(r.active_sessions()
+                .into_iter()
+                .map(|binding| {
+                    let tenant = r
+                        .budget
+                        .session_tenant(binding.session_id)
+                        .map(str::to_owned);
+                    (binding, tenant)
+                })
+                .collect())
+        })
+    }
     pub(crate) fn session_current_owned(
         &self,
         access: &AuthenticationSourceAccess<'_>,

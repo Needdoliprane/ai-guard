@@ -92,6 +92,9 @@ pub(super) struct OwnedHumanGateway {
     usages: AtomicUsize,
     drained: Notify,
     human: Arc<human::HumanAccessState>,
+    /// Test-only: signalled when a logout starts its bounded epoch wait.
+    #[cfg(test)]
+    pub(super) write_epoch_waiting: Notify,
 }
 
 /// Retains the actual bundle from construction until accepted work drains.
@@ -207,6 +210,23 @@ pub(super) async fn viewer_integrity(
 
 /// One synchronous authentication mutation on a retained owner. Store reads
 /// and Auth5 transitions use the same write epoch.
+/// Why no exclusive authentication epoch could be issued.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum WriteEpochUnavailable {
+    /// The gate stayed held by other epochs (past the bounded wait, if any).
+    Busy,
+    /// No epoch can be issued: the owner check failed or no Auth5 source.
+    Unavailable,
+}
+impl From<crate::human_authority::HumanAuthorityFailure> for WriteEpochUnavailable {
+    fn from(failure: crate::human_authority::HumanAuthorityFailure) -> Self {
+        match failure {
+            crate::human_authority::HumanAuthorityFailure::GateBusy => Self::Busy,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 pub(super) struct OwnedAuthenticationWrite<'a> {
     gateway: &'a OwnedHumanGateway,
     pub(super) epoch: HumanSourcesWriteEpoch,
@@ -360,40 +380,55 @@ impl OwnedHumanGateway {
     }
 
     pub(super) fn authentication_write(&self) -> ApiResult<OwnedAuthenticationWrite<'_>> {
-        self.check()?;
-        let (_, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
-        let epoch = self.owner.try_write_epoch().map_err(|_| unavailable())?;
-        AuthenticationSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
-        // Each caller's first Auth5 operation verifies the retained prefix and
-        // incarnation in its own transaction: the admission intention write,
-        // or the logout's current-binding projection read. An admission reads
-        // only tenant membership metadata under this epoch before that write.
-        Ok(OwnedAuthenticationWrite {
-            gateway: self,
-            epoch,
-            source,
-        })
+        self.try_authentication_write().map_err(|_| unavailable())
+    }
+    /// The non-waiting exclusive authentication write, with the real cause of
+    /// a refusal: a held gate, or no epoch at all (owner check or no source).
+    pub(super) fn try_authentication_write(
+        &self,
+    ) -> Result<OwnedAuthenticationWrite<'_>, WriteEpochUnavailable> {
+        self.check()
+            .map_err(|_| WriteEpochUnavailable::Unavailable)?;
+        self.authentication
+            .as_ref()
+            .ok_or(WriteEpochUnavailable::Unavailable)?;
+        let epoch = self
+            .owner
+            .try_write_epoch()
+            .map_err(WriteEpochUnavailable::from)?;
+        self.authentication_write_with(epoch)
+            .map_err(|_| WriteEpochUnavailable::Unavailable)
     }
     /// Wait, bounded and fairly, for the exclusive epoch of an owned
     /// authentication write. A logout takes it before its blocking close so
     /// that concurrent reads, which only delay it, do not turn the close into
-    /// a debt. `None` keeps the non-waiting path of `authentication_write`.
+    /// a debt. A refusal names its real cause.
     pub(super) async fn authentication_write_epoch(
         &self,
-    ) -> Option<crate::human_authority::HumanSourcesWriteEpoch> {
-        self.check().ok()?;
-        self.authentication.as_ref()?;
-        self.owner.write_epoch().await.ok()
+    ) -> Result<crate::human_authority::HumanSourcesWriteEpoch, WriteEpochUnavailable> {
+        self.check()
+            .map_err(|_| WriteEpochUnavailable::Unavailable)?;
+        self.authentication
+            .as_ref()
+            .ok_or(WriteEpochUnavailable::Unavailable)?;
+        #[cfg(test)]
+        self.write_epoch_waiting.notify_one();
+        self.owner
+            .write_epoch()
+            .await
+            .map_err(WriteEpochUnavailable::from)
     }
+    /// The owned authentication write under an exclusive epoch already held.
     pub(super) fn authentication_write_with(
         &self,
-        epoch: Option<crate::human_authority::HumanSourcesWriteEpoch>,
+        epoch: crate::human_authority::HumanSourcesWriteEpoch,
     ) -> ApiResult<OwnedAuthenticationWrite<'_>> {
-        let Some(epoch) = epoch else {
-            return self.authentication_write();
-        };
         self.check()?;
         let (_, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
+        // Each caller's first Auth5 operation verifies the retained prefix and
+        // incarnation in its own transaction: the admission intention write,
+        // or the logout's current-binding projection read. An admission reads
+        // only tenant membership metadata under this epoch before that write.
         AuthenticationSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
         Ok(OwnedAuthenticationWrite {
             gateway: self,
@@ -1065,7 +1100,15 @@ impl GatewayState {
             usages: AtomicUsize::new(0),
             drained: Notify::new(),
             human: human.clone(),
+            #[cfg(test)]
+            write_epoch_waiting: Notify::new(),
         });
+        if let Some(oidc) = &oidc {
+            // Startup reconciliation: the closes owed for the sessions a
+            // previous process left durably Active are recorded now, best
+            // effort; later owned admissions and logouts settle the rest.
+            oidc.settle_owned_startup(&owned);
+        }
         bundle.transferred = true;
         Ok(Self {
             tenants: Arc::new(tenants),

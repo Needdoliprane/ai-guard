@@ -1411,10 +1411,13 @@ async fn admitted_oidc_bearer_is_refused_on_every_owned_route_outside_the_allowl
             Body::empty()
         };
         let response = fixture.public.clone().oneshot(request.body(body)?).await?;
-        assert_ne!(
-            response.status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{method} {path} is refused before authentication"
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await?)?;
+        assert_eq!(
+            (status, body["error"]["code"].clone()),
+            (StatusCode::UNAUTHORIZED, json!("authentication_required")),
+            "{method} {path}"
         );
     }
     assert_eq!(tenant_a_audit(&fixture.root)?, audited);
@@ -1470,29 +1473,13 @@ async fn an_owed_close_holds_back_only_its_own_tenants_admissions() -> anyhow::R
         // A durable session that does not exist cannot settle.
         let mut binding = session.binding.clone();
         binding.session_id = Uuid::new_v4();
-        let tenants = session
-            .registry_tenants
-            .as_ref()
-            .map(|tenants| tenants.keys().collect());
-        let intention = record(
-            &oidc,
-            Action::Logout,
-            binding.session_id,
-            &binding.client_id,
-            Some(binding.principal.clone()),
-            None,
-            Uuid::new_v4(),
+        let owner = session.capacity_tenant;
+        assert!(
+            owner.is_some(),
+            "the admission read back its charged tenant"
         );
-        owe_owned_close(
-            &mut registry,
-            OwnedCloseDebt {
-                binding,
-                intention,
-                tenants,
-                since: Instant::now(),
-                reason: CloseDebtReason::InFlight,
-            },
-        );
+        let debt = OwnedCloseDebt::new(&oidc, binding, CloseKind::Logout, owner);
+        owe_owned_close(&mut registry, debt);
     }
     admit_native_session(&public, &native, &token("reader-b", "free-b")).await?;
     let ticket = call(
@@ -1548,8 +1535,9 @@ async fn owned_logout_waits_briefly_for_a_concurrent_read_epoch() -> anyhow::Res
             Some(&first),
             Some(json!({"version":1,"authentication_id":id,"generation":1})),
         ),
-        async move {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        async {
+            // Released once the logout is waiting, not after a guessed delay.
+            owned.write_epoch_waiting.notified().await;
             drop(reader);
         }
     );
@@ -1637,7 +1625,7 @@ async fn an_admitted_owned_session_cannot_start_a_native_refresh() -> anyhow::Re
         })
     };
     let before = records()?;
-    let (status, _) = call(
+    let refused = call(
         &public,
         "/auth/oidc/native-intent",
         Some(&first),
@@ -1646,7 +1634,13 @@ async fn an_admitted_owned_session_cannot_start_a_native_refresh() -> anyhow::Re
         ),
     )
     .await?;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error_code(&refused),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!("identity_unavailable")
+        )
+    );
     {
         let registry = oidc.registry.lock().unwrap();
         let session = registry.sessions.get(&id.to_string()).unwrap();
@@ -1777,4 +1771,311 @@ async fn identity_sync_retires_fresh_oidc_contexts_when_a_generation_changes() -
     );
     assert_eq!(state.human.live_oidc_contexts(&proof), 0);
     Ok(())
+}
+
+fn reader_token(issuer: &str, client: &str, id: &str) -> String {
+    controlled::signed_token(issuer, client, "reader", None, &["reader"], id, 300)
+}
+
+fn owned_session_state(state: &GatewayState, id: Uuid) -> anyhow::Result<Option<SessionState>> {
+    state
+        .owned_human
+        .as_ref()
+        .unwrap()
+        .inspect_authentication_for_test(|audit, access| {
+            Ok(audit
+                .session_current_owned(access, id)?
+                .map(|current| current.state))
+        })
+}
+
+fn owned_records(state: &GatewayState) -> anyhow::Result<u64> {
+    state
+        .owned_human
+        .as_ref()
+        .unwrap()
+        .inspect_authentication_for_test(|audit, access| Ok(audit.verify_owned(access)?.records))
+}
+
+/// A restart re-admits no session: the startup reconciliation closes each one
+/// a previous process left durably Active (Expiration, `interrupted`) before
+/// serving, and the tenant admits again.
+#[tokio::test]
+async fn owned_startup_closes_every_session_a_previous_process_left_active() -> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    // Two admissions with their held closes fit tenant A's part.
+    let (issuer, client) = prepare(&root, 8, false)?;
+    let left = reader_token(&issuer, &client, "left-active");
+    let (id, records) = {
+        let (state, _oidc, public, native) = owned_routers(&root).await?;
+        let session = admit_native_session(&public, &native, &left).await?;
+        let id = Uuid::parse_str(session["authentication_id"].as_str().unwrap())?;
+        assert_eq!(owned_session_state(&state, id)?, Some(SessionState::Active));
+        // The process ends without a logout.
+        (id, owned_records(&state)?)
+    };
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    assert_eq!(
+        owned_session_state(&state, id)?,
+        Some(SessionState::Closed {
+            reason: Reason::Interrupted
+        })
+    );
+    // Exactly the Expiration intention and its close, with nothing left owed.
+    assert_eq!(owned_records(&state)?, records + 2);
+    assert!(oidc.registry.lock().unwrap().owned_close_debt.is_empty());
+    let profile = call(&public, "/auth/oidc/cli-profile", None, None).await?.1;
+    assert_eq!(
+        profile["owned_close_debt"],
+        json!({"count":0,"oldest_age_seconds":null,"last_failure":null,"latched":false}),
+        "{profile}"
+    );
+    assert_eq!(
+        error_code(&call(&public, "/api/v1/human/identity", Some(&left), None).await?),
+        (StatusCode::UNAUTHORIZED, json!("credential_invalid"))
+    );
+    admit_native_session(&public, &native, &reader_token(&issuer, &client, "after")).await?;
+    Ok(())
+}
+
+/// An admitted owned session that is no longer fresh is retired by the next
+/// owned admission of its tenant: its contexts end and its Expiration close is
+/// recorded before the new session opens.
+#[tokio::test]
+async fn an_expired_owned_session_is_closed_by_the_next_admission_of_its_tenant()
+-> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 16, false)?;
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    let expiring = reader_token(&issuer, &client, "expiring");
+    let session = admit_native_session(&public, &native, &expiring).await?;
+    let id = Uuid::parse_str(session["authentication_id"].as_str().unwrap())?;
+    let (status, _) = call(&public, "/api/v1/human/identity", Some(&expiring), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let proof = {
+        let mut registry = oidc.registry.lock().unwrap();
+        let session = registry.sessions.get_mut(&id.to_string()).unwrap();
+        // Past its absolute deadline: no longer fresh, still registered.
+        session.proof.deadline = Instant::now();
+        session.proof.clone()
+    };
+    assert!(state.human.live_oidc_contexts(&proof) > 0);
+    assert_eq!(
+        error_code(&call(&public, "/api/v1/human/identity", Some(&expiring), None).await?),
+        (StatusCode::UNAUTHORIZED, json!("credential_invalid"))
+    );
+    assert_eq!(owned_session_state(&state, id)?, Some(SessionState::Active));
+    admit_native_session(&public, &native, &reader_token(&issuer, &client, "next")).await?;
+    {
+        let registry = oidc.registry.lock().unwrap();
+        assert!(!registry.sessions.contains_key(&id.to_string()));
+        assert!(registry.owned_close_debt.is_empty());
+    }
+    assert_eq!(state.human.live_oidc_contexts(&proof), 0);
+    assert_eq!(
+        owned_session_state(&state, id)?,
+        Some(SessionState::Closed {
+            reason: Reason::Expired
+        })
+    );
+    Ok(())
+}
+
+/// A logout whose bounded wait ends with the gate still held owes its close
+/// as `write_gate_busy`, reported by the CLI profile; access is already gone,
+/// and the next admission of its tenant records the close.
+#[tokio::test]
+async fn an_owned_logout_past_its_bounded_wait_owes_a_write_gate_busy_close() -> anyhow::Result<()>
+{
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 16, false)?;
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    let first = reader_token(&issuer, &client, "busy");
+    let session = admit_native_session(&public, &native, &first).await?;
+    let id = Uuid::parse_str(session["authentication_id"].as_str().unwrap())?;
+    let owned = state.owned_human.as_ref().unwrap();
+    // Held past the logout's 250 ms wait.
+    let reader = owned.owner.try_read_epoch()?;
+    let (status, closed) = call(
+        &native,
+        "/auth/oidc/logout",
+        Some(&first),
+        Some(json!({"version":1,"authentication_id":id,"generation":1})),
+    )
+    .await?;
+    drop(reader);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        closed,
+        json!({"version":1,"local_session":"closed","provider_logout":"not_attempted","audit":"unavailable"})
+    );
+    let profile = call(&public, "/auth/oidc/cli-profile", None, None).await?.1;
+    assert_eq!(profile["owned_close_debt"]["count"], 1, "{profile}");
+    assert_eq!(
+        profile["owned_close_debt"]["last_failure"],
+        "write_gate_busy"
+    );
+    assert_eq!(owned_session_state(&state, id)?, Some(SessionState::Active));
+    assert_eq!(
+        error_code(&call(&public, "/api/v1/human/identity", Some(&first), None).await?),
+        (StatusCode::UNAUTHORIZED, json!("credential_invalid"))
+    );
+    admit_native_session(&public, &native, &reader_token(&issuer, &client, "after")).await?;
+    assert!(oidc.registry.lock().unwrap().owned_close_debt.is_empty());
+    assert_eq!(
+        owned_session_state(&state, id)?,
+        Some(SessionState::Closed {
+            reason: Reason::UserRequested
+        })
+    );
+    Ok(())
+}
+
+/// The owned profile refuses `/auth/oidc/status` at the gateway, and the
+/// handler itself never reaps an owned session through the legacy ledger.
+#[tokio::test]
+async fn owned_status_is_refused_and_never_reaps_an_owned_session() -> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 16, false)?;
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    let session =
+        admit_native_session(&public, &native, &reader_token(&issuer, &client, "status")).await?;
+    let id = Uuid::parse_str(session["authentication_id"].as_str().unwrap())?;
+    oidc.registry
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(&id.to_string())
+        .unwrap()
+        .proof
+        .deadline = Instant::now();
+    let records = owned_records(&state)?;
+    assert_eq!(
+        error_code(&call(&public, "/auth/oidc/status", None, None).await?),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!("identity_unavailable")
+        )
+    );
+    let (status, body) = call(&native, "/auth/oidc/status", None, None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("owned_close_debt").is_none(), "{body}");
+    assert!(
+        oidc.registry
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(&id.to_string())
+    );
+    assert_eq!(owned_session_state(&state, id)?, Some(SessionState::Active));
+    assert_eq!(owned_records(&state)?, records);
+    Ok(())
+}
+
+/// A bare owed close for one owner, on a binding no durable session has.
+fn unbacked_debt(owner: Option<RegistryTenantKey>) -> OwnedCloseDebt {
+    let issuer = "https://issuer.example";
+    let principal = PrincipalRefV1::HumanOidc {
+        issuer: issuer.into(),
+        subject: "unbacked".into(),
+    };
+    let session_id = Uuid::new_v4();
+    OwnedCloseDebt {
+        binding: SessionBinding {
+            session_id,
+            generation: 1,
+            principal: principal.clone(),
+            issuer: issuer.into(),
+            client_id: "cli".into(),
+            kind: SessionKind::NativeCli,
+            access_fingerprint: Fingerprint::access_token("unbacked"),
+            refresh_fingerprint: None,
+            expires_at_unix_seconds: 0,
+        },
+        intention: AuthenticationRecordV1 {
+            operation_id: Uuid::new_v4(),
+            action: Action::Logout,
+            phase: Phase::Intention,
+            issuer: issuer.into(),
+            client_id: "cli".into(),
+            principal: Some(principal),
+            transaction_id: None,
+            session_id: Some(session_id),
+            causal: None,
+        },
+        kind: CloseKind::Logout,
+        owner,
+        since: Instant::now(),
+        reason: CloseDebtReason::InFlight,
+    }
+}
+
+/// The admission gate's branches: a debt charged to one tenant holds back only
+/// the admissions that include it, a debt owed for every tenant (`None`) and
+/// the all-tenant latch hold back everyone, and an admission without verified
+/// tenants waits for any debt or latch. Beyond the bound, only the owing
+/// tenant is latched.
+#[test]
+fn the_close_debt_gate_follows_the_charged_tenant_and_its_latches() {
+    let limits = RegistryTenantLimits::new(["tenant-a".to_owned(), "tenant-b".to_owned()]).unwrap();
+    let a = limits
+        .verified_memberships(&["tenant-a".to_owned()])
+        .unwrap();
+    let b = limits
+        .verified_memberships(&["tenant-b".to_owned()])
+        .unwrap();
+    let both = limits
+        .verified_memberships(&["tenant-a".to_owned(), "tenant-b".to_owned()])
+        .unwrap();
+    let key_a = a.keys().next().unwrap();
+    let key_b = b.keys().next().unwrap();
+    let mut registry = Registry {
+        tenant_limits: Some(limits),
+        ..Registry::default()
+    };
+    let gate = |registry: &Registry| {
+        [
+            owes_owned_close(registry, None),
+            owes_owned_close(registry, Some(&a)),
+            owes_owned_close(registry, Some(&b)),
+            owes_owned_close(registry, Some(&both)),
+        ]
+    };
+    assert_eq!(gate(&registry), [false; 4]);
+    owe_owned_close(&mut registry, unbacked_debt(Some(key_a)));
+    assert_eq!(gate(&registry), [true, true, false, true]);
+    registry.owned_close_debt.clear();
+    owe_owned_close(&mut registry, unbacked_debt(None));
+    assert_eq!(gate(&registry), [true; 4]);
+    registry.owned_close_debt.clear();
+    // One close per session, whatever its intention.
+    let first = unbacked_debt(Some(key_b));
+    let mut again = unbacked_debt(Some(key_b));
+    again.binding.session_id = first.binding.session_id;
+    owe_owned_close(&mut registry, first);
+    owe_owned_close(&mut registry, again);
+    assert_eq!(registry.owned_close_debt.len(), 1);
+    registry.owned_close_debt.clear();
+    while registry.owned_close_debt.len() < OWNED_CLOSE_DEBT_CAPACITY {
+        registry.owned_close_debt.push(unbacked_debt(Some(key_b)));
+    }
+    owe_owned_close(&mut registry, unbacked_debt(Some(key_a)));
+    assert_eq!(registry.owned_close_debt.len(), OWNED_CLOSE_DEBT_CAPACITY);
+    assert_eq!(registry.owned_close_latched, vec![key_a]);
+    assert!(!registry.owned_close_latched_all);
+    registry.owned_close_debt.clear();
+    assert_eq!(gate(&registry), [true, true, false, true]);
+    assert_eq!(owned_close_debt_status(&registry)["latched"], true);
+    registry.owned_close_latched.clear();
+    while registry.owned_close_debt.len() < OWNED_CLOSE_DEBT_CAPACITY {
+        registry.owned_close_debt.push(unbacked_debt(Some(key_b)));
+    }
+    owe_owned_close(&mut registry, unbacked_debt(None));
+    assert!(registry.owned_close_latched_all);
+    registry.owned_close_debt.clear();
+    assert_eq!(gate(&registry), [true; 4]);
 }

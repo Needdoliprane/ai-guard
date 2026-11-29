@@ -776,6 +776,15 @@ impl Replay {
         self.sessions.get(&session_id).cloned()
     }
 
+    /// The bindings of every durably Active session.
+    pub fn active_sessions(&self) -> Vec<AuthenticationSessionBindingV1> {
+        self.sessions
+            .values()
+            .filter(|current| current.state == AuthenticationSessionStateV1::Active)
+            .map(|current| current.binding.clone())
+            .collect()
+    }
+
     pub fn fingerprint_seen(&self, fingerprint: &AuthenticationTokenFingerprintV1) -> bool {
         self.fingerprints.contains(fingerprint) || self.initial_fingerprints.contains(fingerprint)
     }
