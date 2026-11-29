@@ -101,7 +101,9 @@ const CONTRACT_WINDOW: Duration = Duration::from_secs(4);
 
 /// Test watchdog: a wrong implementation fails here instead of hanging the
 /// suite. It is not a product bound.
-async fn watched<F: std::future::Future>(future: F) -> F::Output {
+pub(in crate::runtime::kubernetes) async fn watched<F: std::future::Future>(
+    future: F,
+) -> F::Output {
     tokio::time::timeout(Duration::from_secs(10), future)
         .await
         .expect("the step did not end within the test watchdog")
@@ -116,13 +118,15 @@ fn fixture_identity() -> AttachIdentityV2 {
         started_at: STARTED_AT.parse().unwrap(),
     }
 }
-fn bootstrap_pool() -> Arc<Semaphore> {
+pub(in crate::runtime::kubernetes) fn bootstrap_pool() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(4 * RESERVED_BYTES as usize))
 }
-fn bootstrap_capacity(pool: &Arc<Semaphore>) -> BootstrapCapacity {
+pub(in crate::runtime::kubernetes) fn bootstrap_capacity(
+    pool: &Arc<Semaphore>,
+) -> BootstrapCapacity {
     BootstrapCapacity::new(pool.clone().try_acquire_many_owned(RESERVED_BYTES).unwrap()).unwrap()
 }
-fn attach_target(pod_name: &str) -> String {
+pub(in crate::runtime::kubernetes) fn attach_target(pod_name: &str) -> String {
     // Written out by hand: the fixture routes only this exact target.
     format!(
         "/api/v1/namespaces/tenant-a/pods/{pod_name}/attach?container=worker&stdin=true&stdout=true&stderr=true&tty=false"
@@ -130,7 +134,7 @@ fn attach_target(pod_name: &str) -> String {
 }
 
 /// Released, scheduled on a node, one Running `worker` container.
-fn running(held: &Value) -> Value {
+pub(in crate::runtime::kubernetes) fn running(held: &Value) -> Value {
     let mut pod = held.clone();
     assert!(
         pod["spec"]
@@ -207,20 +211,20 @@ impl Script {
 /// What the fixture stream received. Every frame it read carried the mask
 /// bit: `read_client_frame` refuses any other frame.
 #[derive(Clone, Default)]
-struct Seen {
+pub(in crate::runtime::kubernetes) struct Seen {
     /// Stdin payload bytes, in order.
-    stdin: Vec<u8>,
+    pub(in crate::runtime::kubernetes) stdin: Vec<u8>,
     /// The Ready envelope computed for the Hello, sent or not.
     ready: Vec<u8>,
-    stdin_closes: usize,
+    pub(in crate::runtime::kubernetes) stdin_closes: usize,
     stdin_bytes_after_close: usize,
     /// Codes of the close frames received, with or without a reason.
-    closes: Vec<u16>,
+    pub(in crate::runtime::kubernetes) closes: Vec<u16>,
     /// Close frames received without a body.
     empty_closes: usize,
     pongs: Vec<Vec<u8>>,
     /// Frames that are none of the above, or that are not final.
-    unexpected: usize,
+    pub(in crate::runtime::kubernetes) unexpected: usize,
     /// Pod GETs served by the peer when the stdin close was read.
     pod_gets_at_stdin_close: Option<usize>,
     ended: bool,
@@ -639,7 +643,9 @@ fn not_found() -> PeerReply {
 fn lines(requests: &[PeerRequest]) -> Vec<String> {
     requests.iter().map(PeerRequest::line).collect()
 }
-fn exact_headers(request: &PeerRequest) -> Vec<(String, String)> {
+pub(in crate::runtime::kubernetes) fn exact_headers(
+    request: &PeerRequest,
+) -> Vec<(String, String)> {
     let key = request.header("sec-websocket-key").unwrap_or_default();
     vec![
         ("Upgrade".into(), "websocket".into()),
@@ -3993,7 +3999,7 @@ async fn frame_that_cannot_be_built_locally_is_closed_by_us_not_by_the_peer() {
 // image, real provider or G05 helper is exercised.
 
 /// Bridges one upgraded fixture stream to a worker pipe in both directions.
-async fn bridge_stream(
+pub(in crate::runtime::kubernetes) async fn bridge_stream(
     stream: PeerStream,
     worker: DuplexStream,
     seen: Arc<Mutex<Seen>>,
@@ -4055,7 +4061,7 @@ async fn bridge_stream(
     tokio::join!(inbound, outbound);
 }
 
-fn supervisor_config(
+pub(in crate::runtime::kubernetes) fn supervisor_config(
     workspace: &std::path::Path,
     home: &std::path::Path,
 ) -> crate::runtime::kubernetes::session_supervisor::SupervisorConfigV3 {

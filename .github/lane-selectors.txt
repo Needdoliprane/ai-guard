@@ -11,7 +11,8 @@ lib audit::kubernetes_session::owned_tests::the_owned_scope_keeps_its_installati
 lib audit::fresh_tenant::native_activation::tests::one_refused_tenant_activation_leaves_the_other_tenants_active
 lib control::kubernetes_session::owned::tests::every_operation_classifies_only_its_exact_method_and_canonical_target
 lib api::kubernetes_sessions::owned::acceptance_tests::owned_port_holds_quota_after_declared_exit_and_settles_one_attempt_exactly_once
-lib api::kubernetes_sessions::owned::acceptance_tests::driver::owned_driver_creates_and_releases_one_pod_then_settles_its_observed_end_once
+lib runtime::kubernetes::session_driver::owned_tests::owned_driver_creates_and_releases_one_pod_then_settles_its_observed_end_once
+lib runtime::kubernetes::session_driver::owned_tests::owned_driver_attaches_once_carries_one_start_frame_then_settles_the_same_pod
 lib api::kubernetes_sessions::owned::acceptance_tests::nested_owned_routes_take_their_target_from_the_gate_and_refuse_without_it
 lib api::kubernetes_sessions::owned::admission_tests::a_handler_admits_only_the_gate_marker_and_work_of_its_own_operation
 # Regressions of the native catalog, the owned route gate and the owned transaction

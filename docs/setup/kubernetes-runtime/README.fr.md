@@ -761,7 +761,13 @@ refuse toujours le démarrage owned : le port owned sur Store16 est NOT_RUN.
 Une source sans origine native n'est jamais activée ; la V1 n'en a aucune,
 ce cas est donc NOT_APPLICABLE. Ces
 comportements ont des tests logiciels exécutés sous Linux par le lane check,
-sans cluster. Un `runner` partagé
+sans cluster. Les tests du pilote owned conduisent aussi une tentative face à
+un pair loopback qui tient lieu de serveur d'API : un CREATE de Pod, une levée
+de gate, un attachement dont le flux porte le Hello d'amorçage, son écho Ready
+et une trame de démarrage jusqu'au vrai superviseur du worker, puis le
+terminal du même Pod et un règlement. Un second attachement du Pod est refusé
+avant toute requête. Les réponses du pair sont des fixtures déclarées : elles
+ne qualifient ni serveur d'API, ni kubelet, ni image de worker. Un `runner` partagé
 n'est pas une identité broker ou cloud de remplacement. L'exécution en
 production reste indisponible. Aucune commande ci-dessous ne crée de Pod, ne
 lève de gate, n'attache de flux ou n'exécute de client IA.

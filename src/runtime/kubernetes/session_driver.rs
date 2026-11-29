@@ -950,3 +950,7 @@ fn now() -> String {
 #[cfg(test)]
 #[path = "session_driver_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "session_driver_owned_tests.rs"]
+mod owned_tests;

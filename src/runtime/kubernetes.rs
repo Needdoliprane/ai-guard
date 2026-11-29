@@ -33,6 +33,9 @@ pub(crate) mod session_driver;
 pub(crate) mod session_effect;
 pub(crate) mod session_instance;
 pub(crate) mod session_lifecycle;
+#[cfg(test)]
+#[path = "kubernetes/session_owned_gateway_fixture.rs"]
+pub(crate) mod session_owned_gateway_fixture;
 pub(crate) mod session_permit;
 pub(crate) mod session_pod;
 pub mod session_profile;
