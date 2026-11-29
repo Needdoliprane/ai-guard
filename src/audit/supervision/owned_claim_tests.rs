@@ -1,5 +1,5 @@
 //! Owned claim chain on the shared development setup (fresh native Store15,
-//! development lease standing in for the native activation F). Every
+//! execution authority from the native activation F after quiescence). Every
 //! step runs through a scoped Store entry under its own read epoch; the
 //! owned routes of these steps are not wired yet.
 use super::*;

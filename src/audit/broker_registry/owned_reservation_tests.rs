@@ -1,10 +1,9 @@
 //! Owned supervised reservation on fresh native Store15 sources (tenants A
 //! and B of one installation), opened through the real native owned startup.
 //!
-//! Development fixture, not the acceptance: two stand-ins remain until their
-//! producers land, each labelled where it is used.
-//! - The native activation of the execution authority (F, G11 lot):
-//!   `activate_for_development` sets the live lease of this test's Store.
+//! The execution authority is the real native activation (F, G11): the
+//! startup activates each fresh Store after proven quiescence. One stand-in
+//! remains until its producer lands, labelled where it is used:
 //! - The owned initial-decision producer (D5, this lot, next delta):
 //!   `seed_decision` appends the `security.decision` event that producer
 //!   writes, in one scoped transaction, with the deterministic policy.
@@ -46,11 +45,6 @@ const ORGANIZATION: &str = "organization-A";
 const BEARER: &str = "synthetic-owned-reservation-broker-bearer-0000000";
 const OTHER_BEARER: &str = "synthetic-owned-reservation-other-broker-bearer00";
 const TENANT_B_BEARER: &str = "synthetic-owned-reservation-tenant-b-bearer-0000";
-
-/// Stand-in for the native activation F (G11 lot), test module only.
-fn activate_for_development(store: &Store) {
-    store.lock_supervision_lease().unwrap().active = true;
-}
 
 /// A fresh native union with tenants A and B, reopenable as an operator
 /// restart does.
@@ -175,6 +169,13 @@ impl NativeOwnedForTest {
             })
             .unwrap(),
         );
+    }
+
+    /// The native activation of this startup incarnation (F). A fresh union
+    /// is quiescent, so every tenant Store becomes active.
+    pub(crate) fn activate(&self) {
+        let diagnostics = self.bundle().activate_native_execution().unwrap();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     /// Drop the retained startup and reopen the same union and files.
@@ -587,6 +588,13 @@ impl OwnedReservationSetupForTest {
 
 impl Store {
     pub(crate) fn owned_reservation_setup_for_test() -> OwnedReservationSetupForTest {
+        let setup = Store::owned_reservation_setup_inactive_for_test();
+        setup.native.activate();
+        setup
+    }
+
+    /// The same setup before the native activation of this incarnation.
+    pub(crate) fn owned_reservation_setup_inactive_for_test() -> OwnedReservationSetupForTest {
         let native = NativeOwnedForTest::new();
         let authority = Uuid::new_v4().to_string();
         let broker = enroll(
@@ -598,7 +606,6 @@ impl Store {
         let admission = native.seed_decision(&authority);
         native.session_grant(&admission.launch.session_id, 1, true);
         let request = request(engaged_subject(&native, "A", broker.token), admission);
-        activate_for_development(native.store("A"));
         OwnedReservationSetupForTest {
             native,
             broker,
@@ -624,16 +631,11 @@ impl Store {
 
 #[test]
 fn native_store15_reservation_replays_its_receipt_and_refuses_other_subjects() {
-    let mut setup = Store::owned_reservation_setup_for_test();
+    let mut setup = Store::owned_reservation_setup_inactive_for_test();
     let owned = setup.request.clone();
     let token = setup.broker.token;
-    // The execution authority is not live: refused unchanged.
-    setup
-        .native
-        .store("A")
-        .lock_supervision_lease()
-        .unwrap()
-        .active = false;
+    // Before the native activation the execution authority is not live:
+    // refused unchanged.
     let before = state(setup.native.store("A"));
     assert_eq!(
         refused(reserve(&setup.native, "A", token, &owned)),
@@ -641,7 +643,7 @@ fn native_store15_reservation_replays_its_receipt_and_refuses_other_subjects() {
     );
     assert_eq!(state(setup.native.store("A")), before);
 
-    activate_for_development(setup.native.store("A"));
+    setup.native.activate();
     let first = recorded(reserve(&setup.native, "A", token, &owned));
     first.verify_for(&owned).unwrap();
     assert!(!first.admission.replayed && first.admission.refusal.is_none());

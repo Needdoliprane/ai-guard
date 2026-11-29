@@ -422,9 +422,9 @@ and remain `NOT_RUN` over HTTP.
 
 Not available yet: the initial-decision producer (`security.decision`), the
 binding to the launch material and its template, the check that an OIDC
-initiator's session is still admitted (identity lot), Store16 sources, and
-the native activation of the execution authority on a new Store (G11,
-mechanism F). Qualification on a real engine is `NOT_RUN`.
+initiator's session is still admitted (identity lot) and Store16 sources.
+The execution authority comes from the native activation after proven
+quiescence (G11). Qualification on a real engine is `NOT_RUN`.
 
 ## Owned human broker page
 

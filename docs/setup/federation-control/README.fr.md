@@ -447,8 +447,8 @@ HTTP.
 Pas encore disponible : le producteur de la décision initiale
 (`security.decision`), la liaison au matériel du lancement et à son gabarit,
 la vérification que la session OIDC d'un initiateur reste admise (lot
-identité), les sources Store16 et l'activation native de l'autorité
-d'exécution sur un Store neuf (G11, mécanisme F). La qualification sur
+identité) et les sources Store16. L'autorité d'exécution vient de
+l'activation native après quiescence prouvée (G11). La qualification sur
 moteur réel est `NOT_RUN`.
 
 ## Page humaine des brokers owned
