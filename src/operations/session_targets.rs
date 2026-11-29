@@ -9,7 +9,7 @@ use crate::{
     control::session_control::{ProvisionSessionLaunchTargetV1, SessionPrepareReceiptV1},
     human_authority::{HumanSourceKindV1, startup::HumanOwnedStartupBundle},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 
 /// Bound of the private target file read by the maintenance command.
 pub const MAX_SESSION_TARGET_FILE_BYTES: u64 = 65_536;
@@ -21,13 +21,6 @@ pub fn provision_native_session_target(
     bundle: HumanOwnedStartupBundle,
     command: &ProvisionSessionLaunchTargetV1,
 ) -> Result<SessionPrepareReceiptV1> {
-    command
-        .validate()
-        .context("invalid native session target command")?;
-    ensure!(
-        command.target.version == 2 && command.target.execution.is_some(),
-        "a native session target carries its execution content (target version 2)"
-    );
     let source_id = bundle
         .owner
         .closure()
@@ -45,7 +38,9 @@ pub fn provision_native_session_target(
         .get(&source_id)
         .context("the target tenant Store is not retained")?;
     let epoch = bundle.owner.try_write_epoch()?;
-    let receipt = store.provision_session_launch_target_scoped(&epoch, &token, command)?;
+    // The Store enforces the native rules: version 2 with its execution
+    // content, this tenant, and a designated broker granted for its runtime.
+    let receipt = store.provision_native_session_target_scoped(&epoch, &token, command)?;
     drop(epoch);
     Ok(receipt)
 }

@@ -24,7 +24,10 @@ use crate::{
     },
     control::{
         RuntimeKindV1,
-        session_control::{SessionLaunchReceiptV1, SessionLaunchTargetRecordV1},
+        session_control::{
+            ProvisionSessionLaunchTargetV1, SessionLaunchReceiptV1, SessionLaunchTargetRecordV1,
+            SessionPrepareReceiptV1,
+        },
         session_execution::{
             OwnedLaunchInboxEntryV1, OwnedLaunchInboxPageV1, OwnedLaunchInboxRequestV1,
             OwnedLaunchMaterialV1, SessionExecutionTargetV1,
@@ -241,6 +244,68 @@ fn namespace(db: &Connection) -> anyhow::Result<Uuid> {
 }
 
 impl Store {
+    /// Offline provisioning of one native session target. On top of the shared
+    /// catalogue entry, a native target is version 2 with its execution
+    /// content, belongs to this Store's tenant, and designates a broker whose
+    /// current grant in this tenant (unrevoked, unexpired) declares an
+    /// authority of the template runtime. An exact replay of a committed
+    /// operation skips the grant check and returns its receipt.
+    pub(crate) fn provision_native_session_target_scoped(
+        &self,
+        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
+        source: &crate::human_authority::OwnedSourceToken,
+        command: &ProvisionSessionLaunchTargetV1,
+    ) -> anyhow::Result<SessionPrepareReceiptV1> {
+        use crate::identity::IdentityFailureV1 as Failure;
+        command
+            .validate()
+            .map_err(|_| anyhow::Error::from(Failure::InvalidRequest))?;
+        let target = &command.target;
+        let Some(execution) = target.execution.as_ref().filter(|_| target.version == 2) else {
+            return Err(Failure::InvalidRequest.into());
+        };
+        anyhow::ensure!(target.tenant_id == self.tenant_id, Failure::InvalidRequest);
+        {
+            let access = HumanSourceAccess::write(epoch, source)?;
+            let mut db = self
+                .db
+                .try_lock()
+                .map_err(|_| crate::human_authority::HumanAuthorityFailure::StorageUnavailable)?;
+            let tx = self.begin_checked_scoped(
+                &mut db,
+                &access,
+                crate::audit::StoreOperationClass::Business,
+            )?;
+            tx.require_business_access()?;
+            // Without the catalogue schema the shared entry refuses with its
+            // own code; nothing is read here.
+            if crate::audit::session_prepare::installed(&tx)? {
+                let replay: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_launch_target_operations WHERE operation_id=?1)",
+                    [command.operation_id.to_string()],
+                    |row| row.get(0),
+                )?;
+                if !replay {
+                    let clock = crate::audit::workload::capture_control_time(&tx)?;
+                    let broker = super::load_broker(&tx, &execution.broker_id.to_string())?;
+                    let granted = match broker {
+                        Some(broker) => {
+                            !broker.revoked
+                                && chrono::DateTime::parse_from_rfc3339(&broker.not_after)?
+                                    .with_timezone(&chrono::Utc)
+                                    > clock.at()
+                                && grant_covers(&broker, execution.template.runtime_kind)
+                        }
+                        None => false,
+                    };
+                    anyhow::ensure!(granted, Failure::PermissionDenied);
+                }
+            }
+            self.commit_checked(tx)?;
+        }
+        self.provision_session_launch_target_scoped(epoch, source, command)
+    }
+
     /// Exact material of one launch for its designated, authenticated broker.
     /// An expired, revoked or re-provisioned launch is closed; a launch of
     /// another broker, another tenant or none at all is absent.

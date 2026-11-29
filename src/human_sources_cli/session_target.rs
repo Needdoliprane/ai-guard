@@ -4,7 +4,7 @@
 use super::broker_identity::{DEFAULT_MAX_EVENTS, ExplicitOwnedSourcesArgs, technical_tokens};
 use crate::gateway_config::{load_owned_sources, load_owned_tenants};
 use agentsandbox::{
-    control::session_control::ProvisionSessionLaunchTargetV1,
+    control::session_control::{ProvisionSessionLaunchTargetV1, SessionPrepareReceiptV1},
     control_fs::{PrivateFile, absolute_path},
     operations::{MAX_SESSION_TARGET_FILE_BYTES, provision_native_session_target},
     redaction::Redactor,
@@ -28,6 +28,18 @@ pub(crate) struct ProvisionSessionTargetArgs {
 }
 
 pub(super) fn run(args: ProvisionSessionTargetArgs) -> Result<()> {
+    let receipt = provision(args)?;
+    writeln!(
+        std::io::stdout().lock(),
+        "{}",
+        serde_json::to_string(&receipt)?
+    )
+    .context("target published; replay the same file to recover its receipt")?;
+    Ok(())
+}
+
+/// Publish the target file and return its committed receipt.
+fn provision(args: ProvisionSessionTargetArgs) -> Result<SessionPrepareReceiptV1> {
     ensure!(
         args.confirm_control_stopped,
         "confirm that every consumer of the owned union is stopped"
@@ -73,14 +85,7 @@ pub(super) fn run(args: ProvisionSessionTargetArgs) -> Result<()> {
     // The exact bytes read above are the ones published.
     file.revalidate()
         .context("the private target file changed before publication")?;
-    let receipt = provision_native_session_target(prepared.bundle, &command)?;
-    writeln!(
-        std::io::stdout().lock(),
-        "{}",
-        serde_json::to_string(&receipt)?
-    )
-    .context("target published; replay the same file to recover its receipt")?;
-    Ok(())
+    provision_native_session_target(prepared.bundle, &command)
 }
 
 #[cfg(test)]
@@ -88,18 +93,23 @@ mod tests {
     use super::*;
     use crate::human_sources_cli::{HumanSourcesArgs, HumanSourcesCommand};
     use agentsandbox::{
+        broker_registry::BrokerRuntimeKindV1,
         control::{
             NetworkV1, RestartPolicyV1, RuntimeKindV1, SecurityPresetV1,
             session_control::SessionLaunchTargetRecordV1,
             session_execution::{SessionExecutionTargetV1, SessionLaunchTemplateV1},
         },
-        identity::PrincipalRefV1,
+        human_authority::broker_identity::{
+            BrokerEnrollmentRequestV1, BrokerIdentityBackupV1, BrokerIdentityMaintenance,
+            BrokerSelectionV1,
+        },
+        identity::{IdentityFailureV1, PrincipalRefV1},
         model::CommandSpec,
         operations::{FreshOwnedSqliteInstallation, InitialOwnedOperator},
     };
-    use clap::Parser;
-    use rusqlite::{Connection, OpenFlags};
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use std::{
         ffi::OsString,
         fs,
@@ -110,7 +120,13 @@ mod tests {
 
     const TENANT: &str = "target-tenant";
 
-    fn native_installation() -> Result<(tempfile::TempDir, FreshOwnedSqliteInstallation)> {
+    struct Native {
+        root: tempfile::TempDir,
+        installation: FreshOwnedSqliteInstallation,
+        database: std::path::PathBuf,
+    }
+
+    fn native_installation() -> Result<Native> {
         let root = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(fs::canonicalize(std::env::temp_dir())?)?;
@@ -122,10 +138,150 @@ mod tests {
                 organization: "local-org",
             }),
         )?;
-        Ok((root, installation))
+        let database = installation
+            .registry
+            .parent()
+            .context("installation directory")?
+            .join("events.sqlite");
+        Ok(Native {
+            root,
+            installation,
+            database,
+        })
     }
 
-    fn command(target_id: Uuid, version: u32, revision: u64) -> Result<Value> {
+    fn private_directory(path: &Path) -> Result<()> {
+        fs::create_dir(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    impl Native {
+        /// Enroll one broker granted for `runtime` in a maintenance session
+        /// of the stopped union, after a fresh backup, as an operator would.
+        fn enroll(&self, broker_id: Uuid, runtime: BrokerRuntimeKindV1, label: &str) -> Result<()> {
+            let backups = self.root.path().join(format!("backups-{label}"));
+            private_directory(&backups)?;
+            let backup = backups.join("tenant.sqlite");
+            {
+                let from = Connection::open_with_flags(
+                    &self.database,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?;
+                let mut to = Connection::open(&backup)?;
+                rusqlite::backup::Backup::new(&from, &mut to)?.run_to_completion(
+                    1024,
+                    std::time::Duration::ZERO,
+                    None,
+                )?;
+                to.pragma_update(None, "journal_mode", "DELETE")?;
+            }
+            fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))?;
+            let sha256 = Sha256::digest(fs::read(&backup)?)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let plans = self.root.path().join(format!("plans-{label}"));
+            private_directory(&plans)?;
+            let installation = &self.installation;
+            let tenants = load_owned_tenants(&installation.registry)?;
+            let tokens = super::technical_tokens(&tenants);
+            let prepared = load_owned_sources(
+                &installation.manifest,
+                &installation.envelope,
+                &installation.registry,
+                None,
+                &tenants,
+                DEFAULT_MAX_EVENTS,
+                installation.control_revision,
+                None,
+                Redactor::new(tokens.clone()),
+            )?;
+            let digests = tokens
+                .iter()
+                .map(|token| Sha256::digest(token.as_bytes()).into())
+                .collect();
+            let maintenance = BrokerIdentityMaintenance::open(prepared.bundle, digests)?;
+            maintenance.enroll(BrokerEnrollmentRequestV1 {
+                tenant_id: TENANT.into(),
+                broker: BrokerSelectionV1::Existing(broker_id),
+                authority_id: format!("{label}-authority"),
+                runtime_kind: runtime,
+                lease_seconds: 60,
+                grant_not_after: (chrono::Utc::now() + chrono::Duration::days(30))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                credential_expires_at: None,
+                gateway_origin: "http://127.0.0.1:18787".into(),
+                replace_active_grant: false,
+                backup: BrokerIdentityBackupV1 {
+                    path: backup,
+                    sha256,
+                },
+                plan_dir: plans.join("plan"),
+            })?;
+            Ok(())
+        }
+
+        /// Last event of the tenant's audit chain other than the incarnation
+        /// record each opening of the union appends, read from its file.
+        fn head(&self) -> Result<(i64, String)> {
+            let db = Connection::open_with_flags(
+                &self.database,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            Ok(db.query_row(
+                "SELECT seq,hash FROM events
+                 WHERE kind<>'control.review_authority.incarnation'
+                 ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        }
+
+        fn catalogue(&self, target_id: Uuid) -> Result<Option<(i64, Value)>> {
+            let db = Connection::open_with_flags(
+                &self.database,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            let row: Option<(i64, String)> = db
+                .query_row(
+                    "SELECT revision,payload_json FROM session_launch_targets WHERE launch_target_id=?1",
+                    [target_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(revision, payload)| Ok((revision, serde_json::from_str(&payload)?)))
+                .transpose()
+        }
+
+        fn file(&self, name: &str, value: &Value) -> Result<std::path::PathBuf> {
+            let path = self.root.path().join(name);
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(&serde_json::to_vec(value)?)?;
+            file.sync_all()?;
+            Ok(path)
+        }
+
+        /// Refused without publication: the catalogue keeps no row for the
+        /// target and the tenant's audit chain does not advance.
+        fn refused(&self, name: &str, value: &Value) -> Result<anyhow::Error> {
+            let target: Uuid = serde_json::from_value(value["target"]["launch_target_id"].clone())?;
+            let before = self.head()?;
+            let path = self.file(name, value)?;
+            let error = provision(args(&self.installation, &path, true)?)
+                .err()
+                .context("the target was published")?;
+            assert_eq!(self.head()?, before, "{name}: the audit chain advanced");
+            assert_eq!(self.catalogue(target)?, None, "{name}: a row was published");
+            Ok(error)
+        }
+    }
+
+    fn command(target_id: Uuid, version: u32, revision: u64, broker_id: Uuid) -> Result<Value> {
         let principal: PrincipalRefV1 = serde_json::from_value(json!({
             "kind": "human_local",
             "installation_id": Uuid::new_v4().to_string(),
@@ -133,7 +289,7 @@ mod tests {
         }))?;
         let execution = (version == 2).then(|| SessionExecutionTargetV1 {
             version: 1,
-            broker_id: Uuid::new_v4(),
+            broker_id,
             broker_profile_id: "local".into(),
             source_identity_hash: "c".repeat(64),
             template: SessionLaunchTemplateV1 {
@@ -175,17 +331,6 @@ mod tests {
         })?)
     }
 
-    fn private_json(path: &Path, value: &Value) -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(&serde_json::to_vec(value)?)?;
-        file.sync_all()?;
-        Ok(())
-    }
-
     fn args(
         installation: &FreshOwnedSqliteInstallation,
         target_file: &Path,
@@ -223,60 +368,56 @@ mod tests {
         }
     }
 
-    fn catalogue(database: &Path, target_id: Uuid) -> Result<Option<(i64, Value)>> {
-        let db = Connection::open_with_flags(
-            database,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        let row: Option<(i64, String)> = db
-            .query_row(
-                "SELECT revision,payload_json FROM session_launch_targets WHERE launch_target_id=?1",
-                [target_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .ok();
-        row.map(|(revision, payload)| Ok((revision, serde_json::from_str(&payload)?)))
-            .transpose()
+    fn identity_failure(error: &anyhow::Error) -> Option<IdentityFailureV1> {
+        error.downcast_ref::<IdentityFailureV1>().copied()
     }
 
     #[test]
     fn a_stopped_union_publishes_one_exact_native_target_and_replays_it() -> Result<()> {
-        let (root, installation) = native_installation()?;
-        let database = installation
-            .registry
-            .parent()
-            .context("installation directory")?
-            .join("events.sqlite");
+        let native = native_installation()?;
+        let broker = Uuid::new_v4();
+        native.enroll(broker, BrokerRuntimeKindV1::Docker, "docker")?;
         let target_id = Uuid::new_v4();
-        let value = command(target_id, 2, 1)?;
-        let file = root.path().join("target.json");
-        private_json(&file, &value)?;
+        let value = command(target_id, 2, 1, broker)?;
+        let file = native.file("target.json", &value)?;
 
         assert!(
-            args(&installation, &file, false).is_err(),
+            args(&native.installation, &file, false).is_err(),
             "the stopped-control attestation is mandatory"
         );
-        assert_eq!(catalogue(&database, target_id)?, None);
+        assert_eq!(native.catalogue(target_id)?, None);
 
-        run(args(&installation, &file, true)?)?;
-        let (revision, record) = catalogue(&database, target_id)?.context("target absent")?;
+        let receipt = provision(args(&native.installation, &file, true)?)?;
+        assert!(!receipt.replayed);
+        let (revision, record) = native.catalogue(target_id)?.context("target absent")?;
         assert_eq!(revision, 1);
         assert_eq!(record, value["target"]);
         assert_eq!(record["version"], 2);
         assert!(record["execution"]["template"].is_object());
+        assert_eq!(native.head()?.0, receipt.audit_seq);
 
-        // Exact replay is accepted without a second catalogue change.
-        run(args(&installation, &file, true)?)?;
-        assert_eq!(catalogue(&database, target_id)?.map(|(r, _)| r), Some(1));
+        // Exact replay returns the same receipt without a catalogue or audit change.
+        let head = native.head()?;
+        let replay = provision(args(&native.installation, &file, true)?)?;
+        assert!(replay.replayed);
+        assert_eq!(
+            (replay.audit_seq, &replay.audit_hash),
+            (receipt.audit_seq, &receipt.audit_hash)
+        );
+        assert_eq!(native.head()?, head);
+        assert_eq!(native.catalogue(target_id)?.map(|(r, _)| r), Some(1));
 
         // Divergent content under the same operation is a conflict.
         let mut divergent = value.clone();
         divergent["target"]["execution"]["template"]["timeout_seconds"] = json!(61);
-        let divergent_file = root.path().join("divergent.json");
-        private_json(&divergent_file, &divergent)?;
-        assert!(run(args(&installation, &divergent_file, true)?).is_err());
+        let path = native.file("divergent.json", &divergent)?;
+        let error = provision(args(&native.installation, &path, true)?)
+            .err()
+            .context("a divergent replay was accepted")?;
+        assert_eq!(identity_failure(&error), Some(IdentityFailureV1::Conflict));
+        assert_eq!(native.head()?, head);
         assert_eq!(
-            catalogue(&database, target_id)?.map(|(_, r)| r),
+            native.catalogue(target_id)?.map(|(_, r)| r),
             Some(value["target"].clone())
         );
         Ok(())
@@ -284,33 +425,57 @@ mod tests {
 
     #[test]
     fn catalogue_only_and_invalid_targets_are_refused_before_publication() -> Result<()> {
-        let (root, installation) = native_installation()?;
-        let database = installation
-            .registry
-            .parent()
-            .context("installation directory")?
-            .join("events.sqlite");
-        let catalogue_only = Uuid::new_v4();
-        let file = root.path().join("catalogue-only.json");
-        private_json(&file, &command(catalogue_only, 1, 1)?)?;
-        assert!(run(args(&installation, &file, true)?).is_err());
-        assert_eq!(catalogue(&database, catalogue_only)?, None);
+        let native = native_installation()?;
+        let docker = Uuid::new_v4();
+        native.enroll(docker, BrokerRuntimeKindV1::Docker, "docker")?;
 
-        let open_network = Uuid::new_v4();
-        let mut value = command(open_network, 2, 1)?;
-        value["target"]["execution"]["template"]["network"] = json!("bridge");
-        let file = root.path().join("bridge.json");
-        private_json(&file, &value)?;
-        assert!(run(args(&installation, &file, true)?).is_err());
-        assert_eq!(catalogue(&database, open_network)?, None);
+        // Invalid content: a catalogue-only record, an open network.
+        let error = native.refused(
+            "catalogue-only.json",
+            &command(Uuid::new_v4(), 1, 1, docker)?,
+        )?;
+        assert_eq!(
+            identity_failure(&error),
+            Some(IdentityFailureV1::InvalidRequest)
+        );
+        let mut bridge = command(Uuid::new_v4(), 2, 1, docker)?;
+        bridge["target"]["execution"]["template"]["network"] = json!("bridge");
+        let error = native.refused("bridge.json", &bridge)?;
+        assert_eq!(
+            identity_failure(&error),
+            Some(IdentityFailureV1::InvalidRequest)
+        );
 
-        let other_tenant = Uuid::new_v4();
-        let mut value = command(other_tenant, 2, 1)?;
-        value["target"]["tenant_id"] = json!("another-tenant");
-        let file = root.path().join("other-tenant.json");
-        private_json(&file, &value)?;
-        assert!(run(args(&installation, &file, true)?).is_err());
-        assert_eq!(catalogue(&database, other_tenant)?, None);
+        // A broker without a current grant in this tenant, or whose grant
+        // declares no authority of the template runtime.
+        let error = native.refused(
+            "unenrolled.json",
+            &command(Uuid::new_v4(), 2, 1, Uuid::new_v4())?,
+        )?;
+        assert_eq!(
+            identity_failure(&error),
+            Some(IdentityFailureV1::PermissionDenied)
+        );
+        let mut podman = command(Uuid::new_v4(), 2, 1, docker)?;
+        podman["target"]["execution"]["template"]["runtime_kind"] = json!("podman");
+        let error = native.refused("podman.json", &podman)?;
+        assert_eq!(
+            identity_failure(&error),
+            Some(IdentityFailureV1::PermissionDenied)
+        );
+        // A Kubernetes template is not even a valid native command.
+        let mut kubernetes = command(Uuid::new_v4(), 2, 1, docker)?;
+        kubernetes["target"]["execution"]["template"]["runtime_kind"] = json!("kubernetes");
+        let error = native.refused("kubernetes.json", &kubernetes)?;
+        assert_eq!(identity_failure(&error), None);
+        assert!(format!("{error}").contains("invalid native session target file"));
+
+        // Another tenant is refused by the owned registry selection.
+        let mut other = command(Uuid::new_v4(), 2, 1, docker)?;
+        other["target"]["tenant_id"] = json!("another-tenant");
+        let error = native.refused("other-tenant.json", &other)?;
+        assert_eq!(identity_failure(&error), None);
+        assert!(format!("{error}").contains("the target tenant is absent from the owned registry"));
         Ok(())
     }
 }
