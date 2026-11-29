@@ -314,7 +314,13 @@ GRANT SHOW_ROUTINE ON *.* TO 'gateway_a'@'%';
 ```
 
 `DELETE` est facultatif. TRIGGER et EVENT rendent visibles au compte les
-triggers et events du schéma, et SHOW_ROUTINE ses routines. Le Store refuse
+triggers et events du schéma, et SHOW_ROUTINE ses routines. TRIGGER et
+EVENT permettent aussi au compte de créer des triggers et des events dans
+son schéma. Le Store ne détecte un objet étranger qu’à l’ouverture de la
+source : durcir donc le compte en limitant son hôte à l’adresse du gateway,
+en réservant au gateway son mot de passe et sa clé client, sans le réutiliser
+ailleurs et, si votre déploiement MySQL le permet, en auditant le DDL du
+schéma. Le Store refuse
 le compte s’il a un rôle actif, un `REVOKE`, une option de délégation, un
 second grant ou un grant à joker sur le schéma, un grant de table, de colonne
 ou de routine, un autre droit global ou un droit DDL comme `CREATE`. Seul le

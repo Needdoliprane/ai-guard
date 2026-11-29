@@ -308,7 +308,12 @@ GRANT SHOW_ROUTINE ON *.* TO 'gateway_a'@'%';
 ```
 
 `DELETE` is optional. TRIGGER and EVENT let the account see the schema's
-triggers and events, and SHOW_ROUTINE lets it see routines. The Store refuses
+triggers and events, and SHOW_ROUTINE lets it see routines. TRIGGER and
+EVENT also allow the account to create triggers and events in its schema.
+The Store detects a foreign one only when it opens the source, so harden the
+account: restrict its host to the gateway's address, keep its password and
+client key private to the gateway, never reuse it elsewhere and, where your
+MySQL deployment provides it, audit DDL on the schema. The Store refuses
 the account if it has an active role, a `REVOKE`, a grant option, a wildcard
 or second schema grant, a table, column or routine grant, any other global
 privilege or a DDL privilege such as `CREATE`. Only the preparation account
