@@ -1160,6 +1160,19 @@ fn native_store15_operator_settles_a_revoked_brokers_worker() {
         }
     );
     assert_eq!(recorded.request, request);
+    // Exact live replay while authorized returns the same receipt unchanged.
+    let settled_head = head(setup.native.bundle());
+    let replay = setup
+        .operator_settle_for_test(&operator, &request)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.receipt, settled.receipt);
+    assert_eq!(head(setup.native.bundle()), settled_head);
+    // Audit replay at reopen does not re-check the operator's membership,
+    // only that the attributed incarnation was retired before the settlement.
+    setup
+        .native
+        .set_capabilities(5, &[HumanCapabilityV1::LaunchSession]);
     setup.native.reopen();
     setup.native.activate();
 }

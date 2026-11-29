@@ -323,7 +323,8 @@ pub(in crate::audit) fn require_presenter(
             matches!(
                 principal,
                 crate::identity::PrincipalRefV1::HumanLocal { .. }
-            ) && *capability == HumanCapabilityV1::SettleExecution
+            ) && principal.validate().is_ok()
+                && *capability == HumanCapabilityV1::SettleExecution
                 && settlement.request.provenance == OwnedSettlementProvenanceV1::Declared,
         ),
         OwnedSettlementPresenterV1::Revocation { .. } => {
@@ -379,7 +380,8 @@ pub(in crate::audit) fn require_settlement_presenter(
             matches!(
                 principal,
                 crate::identity::PrincipalRefV1::HumanLocal { .. }
-            ) && incarnation_retired(db, attribution, before_seq)?,
+            ) && principal.validate().is_ok()
+                && incarnation_retired(db, attribution, before_seq)?,
         ),
     }
 }

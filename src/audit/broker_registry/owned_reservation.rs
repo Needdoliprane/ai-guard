@@ -619,6 +619,7 @@ impl Store {
         request: &OwnedSettlementRequestV1,
     ) -> OwnedChecked<Result<MutationResultV1, Refusal>> {
         request.validate()?;
+        operator.validate().map_err(|_| Code::InvalidRequest)?;
         owned_check(
             capability == crate::identity::HumanCapabilityV1::SettleExecution
                 && request.provenance == OwnedSettlementProvenanceV1::Declared,
