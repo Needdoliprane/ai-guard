@@ -218,6 +218,7 @@ pub(crate) use kubernetes_admission::{
 pub(crate) use metadata::MetadataLookup;
 pub(crate) use review_access::{HumanSourceAccess, StoreOperationClass};
 pub(crate) use review_authority::AuthorityReceiptV1;
+#[cfg(feature = "mysql-storage")]
 pub(crate) use review_authority::owned_mysql as owned_mysql_authority;
 pub(crate) use review_authority_migration::{
     LegacySessionPrepareAdoptionRefused, ReviewSourceMigrationState, VerifiedReviewSourceBackup,

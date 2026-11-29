@@ -918,6 +918,7 @@ impl Store {
 /// rules as a native tenant Store. Their creation anchor is the MySQL fresh
 /// anchor event, not a `SourceAnchorV1` record, so the replay starts from the
 /// anchor receipt and the configured source identity.
+#[cfg(feature = "mysql-storage")]
 pub(crate) mod owned_mysql {
     use super::{
         AuthorityReceiptV1, AuthorityRecordV1, INCARNATION_KIND, ReviewAuthorityFailure,
