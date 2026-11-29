@@ -46,6 +46,12 @@ sont plus autorisées et ferme le flux du Journal. La révocation du
 credential local ramène à la connexion.
 [Validation de la révocation](VALIDATION.md#29-novembre-2026--révocation-en-cours-de-consultation).
 
+Le harnais fournisseur conserve l’état de vérification de la chaîne
+du tenant après un échec TTY associé au worker exact. Les trois
+tests du conducteur passent hors ligne. Le TTY Claude Code réel et
+les parcours d’abonnement gardent leurs preuves propres.
+[Validation du harnais TTY](VALIDATION.md#29-novembre-2026--preuve-daudit-après-un-échec-tty-fournisseur).
+
 Le candidat intègre l’installation OIDC HTTPS sur sources SQLite neuves.
 Le gel `7963cb65` passe quatre scénarios de préparation et de reprise et
 trois scénarios du vrai CLI de diagnostic. Le HTTPS exige une AC

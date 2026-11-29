@@ -1,5 +1,21 @@
 # Validation courante
 
+## 29 novembre 2026 — preuve d’audit après un échec TTY fournisseur
+
+Le harnais de `3e8b84f1` (arbre `540ce187`) conserve le résultat du
+vérificateur Rust de la chaîne du tenant après un échec TTY si
+l’inspection identifie le worker exact, terminal et sans quota retenu.
+Le verdict, le stade et le diagnostic TTY d’origine restent prioritaires.
+Un vérificateur indisponible donne `tty_failure_audit.status=unavailable`.
+Le témoin décrit l’intégrité de la chaîne. Le hook qui aurait soumis le
+prompt et le premier événement de réponse restent inconnus.
+
+Le nouveau test échoue avec l’ancien conducteur. Les trois sélecteurs
+du groupe `ProviderBrowserStageTests` passent ensuite en simulant la
+commande Rust au bord du harnais, hors moteur, navigateur et fournisseur.
+Le port `52aaca2e` a le même arbre. Manifeste privé
+`5b6e03efb6741d04ca06dc4464fbb8a01ceaef5e1e2bf3fa2fba11ddfc7a71b9`.
+
 ## 29 novembre 2026 — observation du workspace Kubernetes depuis le CLI
 
 Le gel `bc4185ec` (arbre `7897d938`) passe
