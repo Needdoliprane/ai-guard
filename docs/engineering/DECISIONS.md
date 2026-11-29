@@ -137,6 +137,17 @@ une personne qui les détient peut déléguer ces capacités d'approbation ;
 sans ce point d'entrée, personne ne pourrait jamais approuver un
 lancement ou une sortie réseau.
 
+Autre décision du mainteneur, le même jour, sur les effets d'une session
+lancée par SSO : lorsque le broker agit ensuite pour l'initiateur
+(réservation, démarrage, envoi) sans jeton humain, le gateway revérifie,
+avant chaque effet, l'appartenance de l'initiateur en base **et** sa
+session OIDC toujours admise (ni déconnectée, ni expirée), avec le
+plafond de capacités enregistré au lancement. Une déconnexion ou une
+expiration arrête les effets futurs d'une session SSO ; après un
+redémarrage du gateway, une session OIDC non réadmise ne permet plus
+d'effet (fail-closed). Pour une identité locale, l'appartenance et le
+contexte personnel courants s'appliquent seuls.
+
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.
