@@ -31,30 +31,12 @@ mod tests;
 
 const INITIAL_REVISION: u64 = 1;
 
-/// The initial operator's capabilities when the installation names none
-/// (decision of 29 November 2026): the tenant administrator reads and manages
-/// memberships and grants and reads the configuration, with the personal
-/// capabilities used by the product. The exact list enters the receipt and the
-/// identity audit; later memberships and grants are managed nominatively.
-pub const DEFAULT_INITIAL_OPERATOR_CAPABILITIES: [crate::identity::HumanCapabilityV1; 8] = {
-    use crate::identity::HumanCapabilityV1 as C;
-    [
-        C::ReadMetadata,
-        C::ReadContent,
-        C::ReadMemberships,
-        C::ManageMemberships,
-        C::ManageGrants,
-        C::ReadConfiguration,
-        C::LaunchSession,
-        C::SendSessionMessage,
-    ]
-};
-
 /// An explicit local identity provisioned as the initial tenant's operator.
 pub struct InitialOwnedOperator<'a> {
     pub name: &'a str,
     pub organization: &'a str,
-    /// Exact capabilities of its initial membership.
+    /// The exact, explicit set of its initial membership. It may add Export and
+    /// the approvals, which no one could delegate otherwise on native formats.
     pub capabilities: BTreeSet<crate::identity::HumanCapabilityV1>,
 }
 
@@ -64,7 +46,7 @@ impl<'a> InitialOwnedOperator<'a> {
         Self {
             name,
             organization,
-            capabilities: DEFAULT_INITIAL_OPERATOR_CAPABILITIES.into(),
+            capabilities: crate::identity::HumanCapabilityV1::DEFAULT_INITIAL_OPERATOR.into(),
         }
     }
     pub(super) fn for_compose(name: &'a str, organization: &'a str) -> Result<Self> {
@@ -78,6 +60,8 @@ impl<'a> InitialOwnedOperator<'a> {
 pub struct InitialOwnedOperatorFiles {
     pub credential_file: PathBuf,
     pub receipt_file: PathBuf,
+    /// The committed membership's exact capabilities, in wire order.
+    pub capabilities: Vec<crate::identity::HumanCapabilityV1>,
 }
 
 /// The committed private paths and revision for ordinary owned gateway startup.

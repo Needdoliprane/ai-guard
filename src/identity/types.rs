@@ -150,6 +150,23 @@ impl HumanCapabilityV1 {
         Self::SendSessionMessage,
         Self::ApproveEgress,
     ];
+    /// The initial operator's capabilities when the installer names none
+    /// (decision of 29 November 2026), in wire order: the tenant administrator
+    /// with the complete 360° administration reads and the personal product
+    /// capabilities. Export and the approvals are granted only when listed.
+    pub const DEFAULT_INITIAL_OPERATOR: [Self; 11] = [
+        Self::ReadMetadata,
+        Self::ReadContent,
+        Self::ReadTenantMetadata,
+        Self::ManageMemberships,
+        Self::ManageGrants,
+        Self::ReadBrokerRegistry,
+        Self::ReadWorkerRegistry,
+        Self::ReadMemberships,
+        Self::ReadConfiguration,
+        Self::LaunchSession,
+        Self::SendSessionMessage,
+    ];
     pub(crate) fn is_administration(self) -> bool {
         matches!(
             self,

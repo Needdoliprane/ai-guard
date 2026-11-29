@@ -20,13 +20,23 @@ mod flow;
 mod framing;
 mod trusted_control;
 
-fn private_directory() -> anyhow::Result<tempfile::TempDir> {
+fn read_only(path: &Path) -> anyhow::Result<Connection> {
+    Ok(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?)
+}
+
+pub(in crate::audit) fn private_directory() -> anyhow::Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)?)
 }
 
-fn create(path: &Path, installation: Uuid) -> anyhow::Result<HumanSourceDescriptorV1> {
+pub(in crate::audit) fn create(
+    path: &Path,
+    installation: Uuid,
+) -> anyhow::Result<HumanSourceDescriptorV1> {
     Store::create_fresh_owned_tenant(
         path,
         "A",
@@ -37,14 +47,18 @@ fn create(path: &Path, installation: Uuid) -> anyhow::Result<HumanSourceDescript
     )
 }
 
-struct Configuration {
+/// A native Store15 behind its real owned closure and startup.
+pub(in crate::audit) struct Configuration {
     files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
     manifest: PrivateFile,
     closure: HumanAuthorityClosureV1,
 }
 
 impl Configuration {
-    fn for_source(directory: &Directory, source: &HumanSourceDescriptorV1) -> anyhow::Result<Self> {
+    pub(in crate::audit) fn for_source(
+        directory: &Directory,
+        source: &HumanSourceDescriptorV1,
+    ) -> anyhow::Result<Self> {
         let files = vec![
             (
                 HumanConfigurationFileKindV1::ControlConfiguration,
@@ -91,7 +105,7 @@ impl Configuration {
         })
     }
 
-    fn open(&self) -> anyhow::Result<HumanOwnedStartupBundle> {
+    pub(in crate::audit) fn open(&self) -> anyhow::Result<HumanOwnedStartupBundle> {
         let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
         let options = HumanOwnedSourceOptions::TenantStore {
             redactor: Redactor::new(vec![]),

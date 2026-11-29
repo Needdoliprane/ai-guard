@@ -55,22 +55,32 @@ L’initialiseur affiche des chemins et la révision du contrôle. Lire le
 credential privé via `--credential-file` ou le formulaire nominatif de
 confiance. Par défaut, le compte initial est l’administrateur du tenant :
 une appartenance locale avec `read_metadata`, `read_content`,
-`read_memberships`, `manage_memberships`, `manage_grants`,
+`read_tenant_metadata`, `manage_memberships`, `manage_grants`,
+`read_broker_registry`, `read_worker_registry`, `read_memberships`,
 `read_configuration`, `launch_session` et `send_session_message`.
-`human identity` propose un contexte personnel et un contexte
-d’administration sur cette appartenance. Pour enregistrer une liste plus
-étroite, fournir l’ensemble exact, séparé par des virgules, avec
-`--initial-operator-capabilities` (par exemple `read-metadata`) ; le
-rapport et `closure/initial-operator/receipt.json` affichent la liste
-enregistrée. L’initialisation est attribuée à l’installateur déclaré
-`trusted_control` de cette installation et de l’UID local effectif, jamais
-à un credential ; aucun parcours d’authentification ne produit cet acteur.
-La création en ligne d’autres comptes et credentials depuis le dashboard
-n’est pas encore disponible. La liste des ressources reste vide tant
-qu’aucune ressource n’est explicitement autorisée ; le parcours de session
-exige en outre une cible de lancement autorisée. La recette datée couvre le
-démarrage SQLite en loopback, la connexion et la réouverture de la même
-source sur macOS ARM64. [Validation](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
+`human identity` propose un contexte personnel (`read_metadata`,
+`read_content`, `launch_session`, `send_session_message`) et un contexte
+d’administration avec les onze. `--initial-operator-capabilities` enregistre
+à la place un ensemble exact et explicite de capacités connues, séparées par
+des virgules (par exemple
+`read-metadata,launch-session,approve-launch,approve-egress`) ; une valeur
+inconnue ou un ensemble vide est refusé. C’est le seul moyen d’accorder
+`export`, `approve-launch` ou `approve-egress` à l’installation : sur les
+formats natifs, seul un titulaire peut déléguer une capacité d’approbation,
+donc sans elles dans cet ensemble personne ne pourrait jamais approuver un
+lancement ou une sortie réseau. Le rapport et
+`closure/initial-operator/receipt.json` affichent l’ensemble de
+l’appartenance inscrite. L’initialisation est attribuée à l’installateur
+déclaré `trusted_control` de cette installation et de l’UID local
+effectif : son attribution est `declared`, jamais un credential, et aucun
+parcours d’authentification ne produit cet acteur. La création en ligne
+d’autres comptes et credentials depuis le dashboard n’est pas encore
+disponible. La liste des ressources reste vide tant qu’aucune ressource
+n’est explicitement autorisée ; le parcours de session exige en outre une
+cible de lancement autorisée. La recette datée couvre le démarrage SQLite
+en loopback, la connexion et la réouverture de la même source sur macOS
+ARM64 ; elle précède cet administrateur par défaut et l’attribution
+`trusted_control`. [Validation](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
 
 Pour le parcours en conteneurs, le premier démarrage utilise
 `up --initialize-new` avec le nom et l’organisation de l’opérateur,
@@ -169,7 +179,7 @@ La reprise vérifie namespace, empreinte du credential, chemins, fichiers et ide
 
 ### Autoriser explicitement les ressources
 
-**Historique.** Les commandes hors ligne ci-dessous concernent les anciens schémas. Sur V1, un compte initial reçoit la lecture des métadonnées, et chaque accès à une ressource exige ses propres droits.
+**Historique.** Les commandes hors ligne ci-dessous concernent les anciens schémas. Sur V1, le compte initial est l'administrateur du tenant (voir plus haut), et chaque accès à une ressource exige ses propres droits.
 
 Les anciennes sessions ne sont pas automatiquement attribuées au nouveau compte. L'opérateur de confiance lie une session, sandbox, agent ou projet connu à une organisation et à un propriétaire humain. Des partages peuvent donner séparément métadonnées, contenu et export. Un nom affiché, un projet correspondant ou un membership ne prouvent ni auteur ni autorisation.
 

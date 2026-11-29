@@ -181,10 +181,19 @@ fn trusted_control_is_a_declared_actor_and_never_a_credential_holder() {
             active: true,
         };
         assert!(account.validate().is_err());
-        let mut member = membership(actor.clone());
+        // Positive control: the same account with a human principal is valid.
+        HumanAccountV1 {
+            principal: first(),
+            ..account.clone()
+        }
+        .validate()
+        .unwrap();
+        let member = membership(actor.clone());
         assert!(member.validate().is_err());
-        member.principal = first();
-        member.validate().unwrap();
+        // The actor cannot authorize a context even over a membership naming it,
+        // where a human principal can.
+        assert!(authorize_context(&actor, &member, ContextModeV1::Personal, 3).is_err());
+        authorize_context(&first(), &membership(first()), ContextModeV1::Personal, 3).unwrap();
         let credential = LocalCredentialV1 {
             version: 1,
             credential_id: "a5c7a7b0-4e3c-4a4c-9a35-1f9d2d6f2c11".into(),
@@ -195,7 +204,13 @@ fn trusted_control_is_a_declared_actor_and_never_a_credential_holder() {
             expires_at: None,
         };
         assert!(credential.validate().is_err());
-        assert!(authorize_context(&actor, &member, ContextModeV1::Personal, 3).is_err());
+        // Positive control: the same credential bound to a local account is valid.
+        LocalCredentialV1 {
+            principal: first(),
+            ..credential.clone()
+        }
+        .validate()
+        .unwrap();
     }
     let wire = serde_json::json!({
         "kind": "trusted_control",

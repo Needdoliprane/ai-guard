@@ -7,7 +7,8 @@
 Use `agentsandbox human-sources initialize-native` for a new private
 SQLite installation, then start the normal gateway with its published
 registry, manifest, envelope and revision. The bootstrap creates Store15
-and can enroll a named operator in the tenant with metadata-read access.
+and can enroll a named operator as the tenant administrator
+([default and exact set](../identity/README.md#initialize-a-named-operator-on-a-fresh-v1-sqlite-store)).
 For a new Compose project and an empty volume, use
 `agentsandbox up --initialize-new` with the operator name and organization.
 [Native SQLite commands](../identity/README.md#native-sqlite-v1) · [Compose setup](../local/README.md#create-the-stack-configuration)

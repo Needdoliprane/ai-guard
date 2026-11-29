@@ -25,6 +25,52 @@ mod kubernetes_session_quota_tests;
 #[path = "control/projection14_tests.rs"]
 mod projection14_tests;
 
+/// The control genesis, read only through `control_meta` and checked against
+/// its own chained digest: neither its payload (a native origin) nor its
+/// location can change without breaking the chain. The single reader of the
+/// control replay, the tenant creation and the trusted-control origin.
+pub(super) fn verified_genesis(db: &Connection) -> anyhow::Result<(String, StoredEvent)> {
+    let (namespace, expected, seq, received_at, prev_hash, hash, payload): (
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+    ) = db.query_row(
+        "SELECT m.namespace_uuid,m.genesis_hash,e.seq,e.received_at,e.prev_hash,e.hash,e.payload
+         FROM control_meta m JOIN events e ON e.seq=m.genesis_seq WHERE m.singleton=1",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        },
+    )?;
+    anyhow::ensure!(
+        hash == expected && event_codec::digest(seq, &received_at, &prev_hash, &payload) == hash,
+        "tenant control genesis differs from its chained digest"
+    );
+    let event = serde_json::from_str(&payload)?;
+    Ok((
+        namespace,
+        StoredEvent {
+            seq,
+            received_at,
+            prev_hash,
+            hash,
+            event,
+        },
+    ))
+}
+
 pub(super) const SCHEMA: [(&str, &str, &str); 7] = [
     (
         "table",
@@ -293,17 +339,9 @@ fn validate_projections(
     } else {
         None
     };
-    let (namespace, genesis_seq, genesis_hash): (String, i64, String) = db.query_row(
-        "SELECT namespace_uuid,genesis_seq,genesis_hash FROM control_meta WHERE singleton=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
+    let (namespace, genesis_event) = verified_genesis(db)?;
+    let (genesis_seq, genesis_hash) = (genesis_event.seq, genesis_event.hash.clone());
     uuid(&namespace)?;
-    let genesis_event: StoredEvent = db.query_row(
-        "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE seq=?1",
-        [genesis_seq],
-        row_event,
-    )?;
     let genesis: Genesis = serde_json::from_value(genesis_event.event.data.clone())?;
     match (genesis.version, &genesis.fresh_tenant) {
         (2, None) => {}

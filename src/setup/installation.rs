@@ -418,14 +418,6 @@ pub(super) fn registry(preparation: &Preparation) -> serde_json::Value {
     }).collect::<Vec<_>>()})
 }
 
-/// The declared installer of a native installation (Store15/16).
-pub(super) fn native_installer_actor(installation_id: uuid::Uuid) -> PrincipalRefV1 {
-    PrincipalRefV1::trusted_control(
-        installation_id,
-        crate::identity::TrustedControlComponentV1::Installer,
-    )
-}
-
 /// The installer of a legacy-format installation, until legacy removal.
 pub(super) fn installer_actor(namespace: &str) -> PrincipalRefV1 {
     // Authority is the private filesystem operator scoped to this exact

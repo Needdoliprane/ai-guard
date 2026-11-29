@@ -8,7 +8,8 @@ Utiliser `agentsandbox human-sources initialize-native` pour créer une
 installation SQLite privée neuve. Démarrer ensuite le gateway ordinaire
 avec le registre, le manifeste, l’enveloppe et la révision publiés.
 L’initialisation crée Store15 et peut inscrire un opérateur nominatif
-autorisé à lire les métadonnées de son tenant. Pour un projet Compose neuf
+comme administrateur de son tenant
+([ensemble par défaut et ensemble exact](../identity/README.fr.md#créer-un-opérateur-nominatif-sur-un-store-sqlite-v1-neuf)). Pour un projet Compose neuf
 sur volume vide, utiliser `agentsandbox up --initialize-new` avec le nom
 et l’organisation de l’opérateur.
 [Commandes SQLite natives](../identity/README.fr.md#native-sqlite-v1) · [Installation Compose](../local/README.fr.md#créer-la-configuration-de-la-pile)

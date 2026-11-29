@@ -276,14 +276,47 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
         anyhow::bail!("expected a local membership");
     };
     assert_eq!(membership.tenant_id, "tenant-a");
-    // The default initial operator is the tenant administrator, recorded exactly.
-    let administrator = std::collections::BTreeSet::from(
-        agentsandbox::operations::DEFAULT_INITIAL_OPERATOR_CAPABILITIES,
+    // The default initial operator is the tenant administrator, recorded exactly
+    // (decision of 29 November 2026): literal lists, never derived here.
+    use HumanCapabilityV1 as C;
+    let administration = [
+        C::ReadMetadata,
+        C::ReadContent,
+        C::ReadTenantMetadata,
+        C::ManageMemberships,
+        C::ManageGrants,
+        C::ReadBrokerRegistry,
+        C::ReadWorkerRegistry,
+        C::ReadMemberships,
+        C::ReadConfiguration,
+        C::LaunchSession,
+        C::SendSessionMessage,
+    ];
+    let personal = [
+        C::ReadMetadata,
+        C::ReadContent,
+        C::LaunchSession,
+        C::SendSessionMessage,
+    ];
+    assert_eq!(
+        membership.capabilities,
+        std::collections::BTreeSet::from(administration)
     );
-    assert_eq!(membership.capabilities, administrator);
     assert_eq!(
         receipt["capabilities"],
-        serde_json::to_value(administrator.iter().collect::<Vec<_>>())?
+        json!([
+            "read_metadata",
+            "read_content",
+            "read_tenant_metadata",
+            "manage_memberships",
+            "manage_grants",
+            "read_broker_registry",
+            "read_worker_registry",
+            "read_memberships",
+            "read_configuration",
+            "launch_session",
+            "send_session_message"
+        ])
     );
     // Every bootstrap mutation is attributed to the declared installer of this
     // installation, never to a LegacyControl credential.
@@ -356,24 +389,24 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
         let identity: HumanIdentityV1 =
             serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await?)?;
         assert_eq!(identity.principal, membership.principal);
-        assert_eq!(identity.contexts.len(), 2);
-        for context in &identity.contexts {
+        let [first, second] = identity.contexts.as_slice() else {
+            anyhow::bail!("expected personal and administration contexts");
+        };
+        for (context, mode, expected) in [
+            (
+                first,
+                agentsandbox::identity::ContextModeV1::Personal,
+                personal.as_slice(),
+            ),
+            (
+                second,
+                agentsandbox::identity::ContextModeV1::Administration,
+                administration.as_slice(),
+            ),
+        ] {
             assert_eq!(context.tenant_id, "tenant-a");
-            let expected: Vec<_> = administrator
-                .iter()
-                .copied()
-                .filter(|capability| {
-                    context.mode == agentsandbox::identity::ContextModeV1::Administration
-                        || !matches!(
-                            capability,
-                            HumanCapabilityV1::ReadMemberships
-                                | HumanCapabilityV1::ManageMemberships
-                                | HumanCapabilityV1::ManageGrants
-                                | HumanCapabilityV1::ReadConfiguration
-                        )
-                })
-                .collect();
-            assert_eq!(context.capabilities, expected, "{:?}", context.mode);
+            assert_eq!(context.mode, mode);
+            assert_eq!(context.capabilities, expected, "{mode:?}");
         }
         let refused = router
             .oneshot(get(&tenants[0].technical()?.runner_token)?)

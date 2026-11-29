@@ -53,20 +53,29 @@ destination is preserved and refused by the initializer.
 The initializer prints paths and a control revision. Open the private
 credential via `--credential-file` or the trusted human sign-in form.
 By default the initial account is the tenant administrator: one local
-membership with `read_metadata`, `read_content`, `read_memberships`,
-`manage_memberships`, `manage_grants`, `read_configuration`,
+membership with `read_metadata`, `read_content`, `read_tenant_metadata`,
+`manage_memberships`, `manage_grants`, `read_broker_registry`,
+`read_worker_registry`, `read_memberships`, `read_configuration`,
 `launch_session` and `send_session_message`. `human identity` offers a
-personal context and an administration context over this membership. To
-record a narrower list, pass the exact comma-separated set with
-`--initial-operator-capabilities` (for example `read-metadata`); the report
-and `closure/initial-operator/receipt.json` print the recorded list. The
-bootstrap is attributed to the declared `trusted_control` installer of this
-installation and effective local UID, never to a credential; no
-authentication path produces that actor. Creating further accounts and
-credentials online from the dashboard is not available yet.
-An empty resource list is expected before resources are explicitly
-authorized; the session journey still requires an authorized launch target. The loopback SQLite startup, sign-in and same-source reopen
-were exercised on macOS ARM64 on the dated candidate.
+personal context (`read_metadata`, `read_content`, `launch_session`,
+`send_session_message`) and an administration context with all eleven.
+`--initial-operator-capabilities` records instead an exact, explicit
+comma-separated set of known capabilities (for example
+`read-metadata,launch-session,approve-launch,approve-egress`); an unknown value
+or an empty set is refused. It is the only way to grant `export`,
+`approve-launch` or `approve-egress` at installation: on native formats only a
+holder can delegate an approval capability, so without them in this set nobody
+could ever approve a launch or an egress. The report and
+`closure/initial-operator/receipt.json` print the committed membership's set.
+The bootstrap is attributed to the declared `trusted_control` installer of
+this installation and effective local UID: its attribution is `declared`,
+never a credential, and no authentication path produces that actor. Creating
+further accounts and credentials online from the dashboard is not available
+yet. An empty resource list is expected before resources are explicitly
+authorized; the session journey still requires an authorized launch target.
+The loopback SQLite startup, sign-in and same-source reopen were exercised on
+macOS ARM64 on the dated candidate, which predates this administrator default
+and the `trusted_control` attribution.
 [Validation](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
 
 For the containerized path, the first start uses `up --initialize-new`
@@ -164,7 +173,7 @@ Resume verifies the retained namespace, credential digest, paths, files and oper
 
 ### Grant resources explicitly
 
-**Historical.** The offline commands below apply to older schemas. On V1 the initial account gets metadata-read capability, and each resource still requires explicit access.
+**Historical.** The offline commands below apply to older schemas. On V1 the initial account is the tenant administrator (see above), and each resource still requires explicit access.
 
 An account starts with no automatically attributed historical sessions. The trusted operator binds a known session, sandbox, agent or project to an organization and a human owner; optional shares specify metadata, content and export independently. A display name, matching project ID or tenant membership cannot establish authorship or access.
 

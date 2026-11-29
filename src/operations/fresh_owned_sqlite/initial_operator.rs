@@ -7,7 +7,10 @@ use crate::{
         HumanAuthorityClosureV1,
         startup::{HumanOwnedStartupBundle, HumanOwnedStartupRequest},
     },
-    identity::{HumanCapabilityV1, IdentityReceiptV1, PrincipalRefV1, TrustedControlComponentV1},
+    identity::{
+        HumanCapabilityV1, IdentityChangeV1, IdentityReceiptV1, PrincipalRefV1,
+        TrustedControlComponentV1,
+    },
     identity_cli::{LocalProvisionInput, prepare_local_provision},
 };
 use anyhow::{Context, Result, ensure};
@@ -58,6 +61,7 @@ pub(super) struct PreparedInitialOperator {
     credential: PrivateFile,
     provision: PrivateFile,
     receipt: PrivateFile,
+    capabilities: Vec<HumanCapabilityV1>,
 }
 
 impl FreshDirectory {
@@ -116,6 +120,11 @@ impl FreshDirectory {
             .get(&source.source_id)
             .context("missing owned Store")?;
         let receipts = store.provision_initial_local_human_scoped(&epoch, &token, &input)?;
+        // The reported list is the committed membership's own, in wire order.
+        let IdentityChangeV1::Membership { membership, .. } = &input.mutations[2].change else {
+            anyhow::bail!("initial operator provisioning lacks its membership");
+        };
+        let capabilities: Vec<_> = membership.capabilities.iter().copied().collect();
         drop(epoch);
         drop(token);
         #[cfg(test)]
@@ -130,7 +139,7 @@ impl FreshDirectory {
                 closure_id: closure.closure_id,
                 source_id: source.source_id,
                 tenant_id,
-                capabilities: operator.capabilities.iter().copied().collect(),
+                capabilities: capabilities.clone(),
                 receipts,
             })?,
         )?;
@@ -140,6 +149,7 @@ impl FreshDirectory {
             credential,
             provision,
             receipt,
+            capabilities,
         };
         prepared.revalidate()?;
         // The startup authority protects the Store until the receipt is ready.
@@ -233,6 +243,7 @@ impl PreparedInitialOperator {
         Ok(InitialOwnedOperatorFiles {
             credential_file: final_files.path().join(CREDENTIAL),
             receipt_file: final_files.path().join(RECEIPT),
+            capabilities: self.capabilities,
         })
     }
 }

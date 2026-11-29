@@ -13,7 +13,7 @@ pub(in crate::audit) mod flow_genesis;
 pub(in crate::audit) mod native_activation;
 pub(crate) use native_activation::NativeActivationOutcomeV1;
 #[cfg(test)]
-mod tests;
+pub(in crate::audit) mod tests;
 
 const BINDING_DOMAIN: &str = "ai-guard:fresh-tenant-storage:v1";
 
@@ -137,12 +137,7 @@ impl FreshTenantOrigin {
 fn read_creation(
     db: &Connection,
 ) -> anyhow::Result<Option<(TenantCreationV1, AuthorityReceiptV1)>> {
-    let first = db.query_row(
-        "SELECT seq,received_at,prev_hash,hash,payload FROM events
-         WHERE seq=(SELECT genesis_seq FROM control_meta WHERE singleton=1)",
-        [],
-        row_event,
-    )?;
+    let (_, first) = super::control::verified_genesis(db)?;
     let Some(data) = first.event.data.get("fresh_tenant") else {
         return Ok(None);
     };
@@ -164,38 +159,11 @@ pub(in crate::audit) fn native_origin(db: &Connection) -> anyhow::Result<bool> {
 }
 
 /// The installation that created this tenant natively, read only from the
-/// chained control genesis: its stored digest must cover the exact payload and
-/// match `control_meta`, so neither adding nor removing the fresh-tenant
-/// creation is possible without breaking the chain. A Store converted from a
-/// legacy history has no creation. The owned startup also binds this origin to
-/// the closure anchor (`verify_anchor`).
+/// chained control genesis (`control::verified_genesis`): neither adding nor
+/// removing the fresh-tenant creation is possible without breaking the chain.
+/// A Store converted from a legacy history has no creation. The owned startup
+/// also binds this origin to the closure anchor (`verify_anchor`).
 pub(in crate::audit) fn native_installation(db: &Connection) -> anyhow::Result<Option<Uuid>> {
-    let (seq, received, previous, hash, payload, expected): (
-        i64,
-        String,
-        String,
-        String,
-        String,
-        String,
-    ) = db.query_row(
-        "SELECT e.seq,e.received_at,e.prev_hash,e.hash,e.payload,m.genesis_hash
-         FROM control_meta m JOIN events e ON e.seq=m.genesis_seq WHERE m.singleton=1",
-        [],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ))
-        },
-    )?;
-    anyhow::ensure!(
-        hash == expected && event_codec::digest(seq, &received, &previous, &payload) == hash,
-        "tenant control genesis differs from its chained digest"
-    );
     Ok(read_creation(db)?.map(|(creation, _)| creation.installation_id))
 }
 

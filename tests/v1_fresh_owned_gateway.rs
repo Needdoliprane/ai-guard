@@ -59,12 +59,16 @@ struct InitialOperator {
 }
 
 /// The default initial operator's exact membership (decision of 29 November
-/// 2026): the tenant administrator with the personal product capabilities.
-const ADMINISTRATOR: [HumanCapabilityV1; 8] = [
+/// 2026), in wire order: the tenant administrator with the complete 360°
+/// administration reads and the personal product capabilities.
+const ADMINISTRATOR: [HumanCapabilityV1; 11] = [
     HumanCapabilityV1::ReadMetadata,
     HumanCapabilityV1::ReadContent,
+    HumanCapabilityV1::ReadTenantMetadata,
     HumanCapabilityV1::ManageMemberships,
     HumanCapabilityV1::ManageGrants,
+    HumanCapabilityV1::ReadBrokerRegistry,
+    HumanCapabilityV1::ReadWorkerRegistry,
     HumanCapabilityV1::ReadMemberships,
     HumanCapabilityV1::ReadConfiguration,
     HumanCapabilityV1::LaunchSession,
@@ -705,5 +709,87 @@ async fn verify_reopened_audit(
     ensure!(runner.status() == reqwest::StatusCode::FORBIDDEN);
     let head = http.head(&uri).bearer_auth(&viewer_token).send().await?;
     ensure!(head.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+/// `--initial-operator-capabilities` records an exact, explicit set of known
+/// capabilities, the bootstrap of the approvals that only a holder can delegate
+/// on native formats. An unknown value refuses before anything is created.
+#[tokio::test]
+async fn initial_operator_records_an_exact_explicit_capability_set() -> Result<()> {
+    let fixture = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let initialize = |directory: &Path, capabilities: &str| {
+        let mut command = cli();
+        command
+            .args([
+                "human-sources",
+                "initialize-native",
+                "--tenant-id",
+                TENANT,
+                "--initial-operator-name",
+                OPERATOR,
+                "--initial-operator-organization",
+                ORGANIZATION,
+                "--initial-operator-capabilities",
+                capabilities,
+                "--output-dir",
+            ])
+            .arg(directory);
+        command
+    };
+    let refused = fixture.path().join("refused");
+    let output = initialize(&refused, "read-metadata,root").output().await?;
+    ensure!(
+        !output.status.success(),
+        "an unknown capability was accepted"
+    );
+    ensure!(!refused.exists(), "a refused selection created files");
+
+    let directory = fixture.path().join("installation");
+    let raw = run(
+        &mut initialize(
+            &directory,
+            "read-metadata,launch-session,approve-launch,approve-egress",
+        ),
+        "initialize with an explicit capability set",
+    )
+    .await?;
+    let exact = [
+        HumanCapabilityV1::ReadMetadata,
+        HumanCapabilityV1::ApproveLaunch,
+        HumanCapabilityV1::LaunchSession,
+        HumanCapabilityV1::ApproveEgress,
+    ];
+    let installation: Installation = serde_json::from_slice(&raw)?;
+    ensure!(installation.initial_operator.capabilities == exact);
+    let operator_dir = directory.join("closure/initial-operator");
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(operator_dir.join("receipt.json"))?)?;
+    ensure!(
+        receipt["capabilities"]
+            == serde_json::json!([
+                "read_metadata",
+                "approve_launch",
+                "launch_session",
+                "approve_egress"
+            ])
+    );
+    let provision: LocalHumanProvisionV1 =
+        serde_json::from_slice(&fs::read(operator_dir.join("provision.json"))?)?;
+    let IdentityChangeV1::Membership { membership, .. } = &provision.mutations[2].change else {
+        anyhow::bail!("expected the third mutation to enroll the local membership");
+    };
+    ensure!(membership.capabilities.iter().copied().eq(exact));
+    // The committed membership row is the same exact set.
+    let db = readonly(&directory.join("events.sqlite"))?;
+    let stored: String = db.query_row(
+        "SELECT payload_json FROM identity_memberships WHERE membership_id=?1",
+        [&membership.membership_id],
+        |row| row.get(0),
+    )?;
+    let stored: MembershipV1 = serde_json::from_str(&stored)?;
+    ensure!(stored.capabilities.iter().copied().eq(exact));
     Ok(())
 }

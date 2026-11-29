@@ -31,7 +31,8 @@ pub(crate) fn require_format_actor(
             },
             native,
         ) => native.is_some_and(|native| installation_id == &native.to_string()),
-        _ => true,
+        // Human actors keep their own authorization rules below.
+        (PrincipalRefV1::HumanLocal { .. } | PrincipalRefV1::HumanOidc { .. }, _) => true,
     };
     if allowed {
         Ok(())

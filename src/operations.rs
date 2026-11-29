@@ -32,8 +32,8 @@ pub use broker_run::RunCommand;
 #[cfg(unix)]
 #[doc(hidden)]
 pub use fresh_owned_sqlite::{
-    DEFAULT_INITIAL_OPERATOR_CAPABILITIES, FreshOwnedSqliteInstallation, InitialOwnedOperator,
-    InitialOwnedOperatorFiles, initialize_fresh_owned_sqlite,
+    FreshOwnedSqliteInstallation, InitialOwnedOperator, InitialOwnedOperatorFiles,
+    initialize_fresh_owned_sqlite,
 };
 
 const DEFAULT_STACK_NAME: &str = "agentsandbox";

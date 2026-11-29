@@ -25,13 +25,6 @@ fn create_flow_store(
     )
 }
 
-fn read_only(path: &Path) -> anyhow::Result<Connection> {
-    Ok(Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?)
-}
-
 #[test]
 fn native_store16_genesis_commits_the_selected_tenant_limits_and_prefix() -> anyhow::Result<()> {
     let root = private_directory()?;

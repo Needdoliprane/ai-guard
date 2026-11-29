@@ -6,7 +6,8 @@ use crate::audit::event_codec;
 use crate::audit::identity::{projection::Record, validate as replay_identity};
 use crate::identity::{
     HumanAccountV1, IdentityChangeV1, IdentityFailureV1, IdentityMutationV1, IdentityReceiptV1,
-    LegacyControlRoleV1, PrincipalRefV1, TrustedControlComponentV1,
+    LegacyControlRoleV1, PrincipalRefV1, ResourceGrantV1, ResourceKindV1, ResourcePermissionV1,
+    ResourceRefV1, ResourceShareV1, TrustedControlComponentV1,
 };
 use crate::model::Event;
 use anyhow::Context;
@@ -35,6 +36,42 @@ fn mutation(actor: PrincipalRefV1, change: IdentityChangeV1) -> IdentityMutation
         operation_id: Uuid::new_v4().to_string(),
         actor,
         change,
+    }
+}
+
+/// A well-formed initial Session grant: the only shape the launch component
+/// may write, owned by a human and shared with no one.
+fn session_grant(namespace: &str, tenant: &str) -> ResourceGrantV1 {
+    ResourceGrantV1 {
+        version: 1,
+        tenant_id: tenant.into(),
+        organization_scope: "org-a".into(),
+        resource: ResourceRefV1 {
+            kind: ResourceKindV1::Session,
+            resource_id: Uuid::new_v4().to_string(),
+        },
+        owner: PrincipalRefV1::HumanLocal {
+            installation_id: namespace.to_owned(),
+            account_id: Uuid::new_v4().to_string(),
+        },
+        revision: 1,
+        active: true,
+        shares: vec![],
+    }
+}
+
+fn grant_change(expected_revision: u64, grant: ResourceGrantV1) -> IdentityChangeV1 {
+    IdentityChangeV1::ResourceGrant {
+        expected_revision,
+        grant,
+    }
+}
+
+/// The full owned open refuses the store, or opens it unhealthy.
+fn refused_on_open(config: &Configuration, source_id: Uuid) -> bool {
+    match config.open() {
+        Err(_) => true,
+        Ok(opened) => !opened.stores[&source_id].healthy(),
     }
 }
 
@@ -107,10 +144,7 @@ fn native_identity_writes_admit_only_the_installer_of_this_installation() -> any
 
     // The attributed record is the exact declared installer, and the owned
     // startup replays it on reopen.
-    let db = Connection::open_with_flags(
-        &path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let db = read_only(&path)?;
     let payload: String = db.query_row(
         "SELECT payload FROM events WHERE seq=?1 AND kind='control.identity.mutation'",
         [receipt.audit_seq],
@@ -182,9 +216,23 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
             .with_context(|| format!("{case} replayed on a native Store"))?;
         assert!(permission_denied(&error), "{case}: {error:#}");
     }
-    // The forged LegacyControl record stays in place: stripping the native
-    // origin from the control genesis cannot turn this tenant into a converted
-    // history, with or without a recomputed genesis digest.
+    // Leave a forged LegacyControl record in place: stripping the native
+    // origin from the control genesis must not turn this tenant into a
+    // converted history that admits it.
+    let mut forged: Event = serde_json::from_str(&original)?;
+    let mut record: Record = serde_json::from_value(forged.data)?;
+    record.mutation.actor = legacy_runner();
+    record.input_hash = record.mutation.input_hash()?;
+    forged.data = serde_json::to_value(&record)?;
+    db.execute(
+        "UPDATE events SET payload=?1 WHERE seq=?2",
+        params![serde_json::to_string(&forged)?, receipt.audit_seq],
+    )?;
+    assert!(permission_denied(
+        &replay_identity(&db)
+            .err()
+            .context("a forged LegacyControl record replayed")?
+    ));
     let (genesis_seq, received, previous, genesis_hash, genesis_payload): (
         i64,
         String,
@@ -216,25 +264,60 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
     );
     let stripped = serde_json::to_string(&genesis)?;
     let rehashed = event_codec::digest(genesis_seq, &received, &previous, &stripped);
-    for (case, hash) in [
-        ("stripped origin", &genesis_hash),
-        ("stripped and rehashed origin", &rehashed),
-    ] {
+    drop(db);
+    let tamper = |payload: &str, hash: &str, meta_hash: &str| -> anyhow::Result<()> {
+        let db = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         db.execute(
             "UPDATE events SET payload=?1,hash=?2 WHERE seq=?3",
-            params![stripped, hash, genesis_seq],
+            params![payload, hash, genesis_seq],
         )?;
-        let error = replay_identity(&db)
-            .err()
-            .with_context(|| format!("{case} admitted a LegacyControl record"))?;
+        db.execute(
+            "UPDATE control_meta SET genesis_hash=?1 WHERE singleton=1",
+            [meta_hash],
+        )?;
+        Ok(())
+    };
+    // The first two are refused by the origin reader itself; the third keeps
+    // genesis and control_meta consistent with each other and is refused on
+    // the full open path (chain and closure anchor), never admitted.
+    for (case, hash, meta_hash, by_reader) in [
+        ("stripped origin", &genesis_hash, &genesis_hash, true),
+        (
+            "stripped and rehashed origin",
+            &rehashed,
+            &genesis_hash,
+            true,
+        ),
+        (
+            "stripped origin with a rewritten control_meta",
+            &rehashed,
+            &rehashed,
+            false,
+        ),
+    ] {
+        tamper(&stripped, hash, meta_hash)?;
+        if by_reader {
+            let error = replay_identity(&read_only(&path)?)
+                .err()
+                .with_context(|| format!("{case} admitted a LegacyControl record"))?;
+            assert!(
+                format!("{error:#}")
+                    .contains("tenant control genesis differs from its chained digest"),
+                "{case}: {error:#}"
+            );
+        }
         assert!(
-            format!("{error:#}").contains("tenant control genesis differs from its chained digest"),
-            "{case}: {error:#}"
+            refused_on_open(&config, descriptor.source_id),
+            "{case} was opened healthy"
         );
     }
-    db.execute(
-        "UPDATE events SET payload=?1,hash=?2 WHERE seq=?3",
-        params![genesis_payload, genesis_hash, genesis_seq],
+    tamper(&genesis_payload, &genesis_hash, &genesis_hash)?;
+    let db = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     assert!(permission_denied(&replay_identity(&db).err().context(
         "the restored origin admitted a LegacyControl record"
@@ -246,6 +329,96 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
     replay_identity(&db)?;
     drop(db);
     assert!(config.open()?.stores[&descriptor.source_id].healthy());
+    Ok(())
+}
+
+/// The launch component may write only the initial, unshared, active Session
+/// grant of its own tenant, owned by a human; every other shape is refused
+/// with the head unchanged. The native launch itself is in identity_markers.
+#[test]
+fn the_launch_component_writes_only_an_initial_session_grant() -> anyhow::Result<()> {
+    let temporary = private_directory()?;
+    let directory = Directory::open_existing(temporary.path())?;
+    let installation = Uuid::new_v4();
+    let descriptor = create(&directory.path().join("tenant.sqlite"), installation)?;
+    let namespace = descriptor.durable_namespace_id.to_string();
+    let config = Configuration::for_source(&directory, &descriptor)?;
+    let opened = config.open()?;
+    let token = opened.owner.source_token(descriptor.source_id)?;
+    let store = &opened.stores[&descriptor.source_id];
+    let launch =
+        PrincipalRefV1::trusted_control(installation, TrustedControlComponentV1::SessionLaunch);
+    let before = head(store)?;
+    let shaped = |shape: &dyn Fn(&mut ResourceGrantV1)| {
+        let mut grant = session_grant(&namespace, "A");
+        shape(&mut grant);
+        grant
+    };
+    let mut cases: Vec<(&str, IdentityChangeV1, bool)> = vec![
+        (
+            "a share",
+            grant_change(
+                0,
+                shaped(&|grant| {
+                    grant.shares = vec![ResourceShareV1 {
+                        principal: PrincipalRefV1::HumanLocal {
+                            installation_id: namespace.clone(),
+                            account_id: Uuid::new_v4().to_string(),
+                        },
+                        permissions: [ResourcePermissionV1::Metadata].into(),
+                    }];
+                }),
+            ),
+            true,
+        ),
+        (
+            "revision 2",
+            grant_change(0, shaped(&|grant| grant.revision = 2)),
+            true,
+        ),
+        (
+            "a later revision",
+            grant_change(1, shaped(&|grant| grant.revision = 2)),
+            true,
+        ),
+        (
+            "inactive",
+            grant_change(0, shaped(&|grant| grant.active = false)),
+            true,
+        ),
+        (
+            "a non-human owner",
+            grant_change(0, shaped(&|grant| grant.owner = launch.clone())),
+            false,
+        ),
+        (
+            "another tenant",
+            grant_change(0, session_grant(&namespace, "B")),
+            false,
+        ),
+    ];
+    for kind in [
+        ResourceKindV1::Agent,
+        ResourceKindV1::Sandbox,
+        ResourceKindV1::Project,
+    ] {
+        cases.push((
+            "another resource kind",
+            grant_change(0, shaped(&|grant| grant.resource.kind = kind)),
+            true,
+        ));
+    }
+    for (case, change, by_component) in cases {
+        let epoch = opened.owner.try_write_epoch()?;
+        let error = store
+            .mutate_identity_scoped(&epoch, &token, &mutation(launch.clone(), change))
+            .err()
+            .with_context(|| format!("{case} was written by the launch component"))?;
+        if by_component {
+            assert!(permission_denied(&error), "{case}: {error:#}");
+        }
+        assert_eq!(head(store)?, before, "{case} changed the audit head");
+    }
     Ok(())
 }
 
@@ -278,19 +451,29 @@ fn converted_store15_keeps_legacy_control_and_refuses_trusted_control() -> anyho
         );
         assert_eq!(super::super::native_installation(&db)?, None);
     }
-    let write = |actor: PrincipalRefV1| -> anyhow::Result<IdentityReceiptV1> {
-        let epoch = bundle.owner.try_write_epoch()?;
-        store.mutate_identity_scoped(&epoch, &token, &mutation(actor, account(&namespace)))
-    };
-    for component in [
-        TrustedControlComponentV1::Installer,
-        TrustedControlComponentV1::SessionLaunch,
+    let write =
+        |actor: PrincipalRefV1, change: IdentityChangeV1| -> anyhow::Result<IdentityReceiptV1> {
+            let epoch = bundle.owner.try_write_epoch()?;
+            store.mutate_identity_scoped(&epoch, &token, &mutation(actor, change))
+        };
+    let before = head(store)?;
+    // Each component with the only change it could otherwise write.
+    for (component, change) in [
+        (TrustedControlComponentV1::Installer, account(&namespace)),
+        (
+            TrustedControlComponentV1::SessionLaunch,
+            grant_change(0, session_grant(&namespace, "A")),
+        ),
     ] {
-        let error = write(PrincipalRefV1::trusted_control(installation, component))
-            .err()
-            .with_context(|| format!("{component:?} was admitted on a converted Store"))?;
+        let error = write(
+            PrincipalRefV1::trusted_control(installation, component),
+            change,
+        )
+        .err()
+        .with_context(|| format!("{component:?} was admitted on a converted Store"))?;
         assert!(permission_denied(&error), "{component:?}: {error:#}");
+        assert_eq!(head(store)?, before, "{component:?} changed the audit head");
     }
-    write(legacy_runner())?;
+    write(legacy_runner(), account(&namespace))?;
     Ok(())
 }

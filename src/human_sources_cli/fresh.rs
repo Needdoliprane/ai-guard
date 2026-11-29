@@ -19,8 +19,10 @@ pub(crate) struct InitializeNativeArgs {
     initial_operator_name: Option<String>,
     #[arg(long, requires = "initial_operator_name")]
     initial_operator_organization: Option<String>,
-    /// Exact capabilities of the initial operator's membership, comma separated.
-    /// Without it, the default tenant administrator list applies.
+    /// The exact, explicit set of the initial operator's membership, comma
+    /// separated. Without it, the default tenant administrator set applies. It
+    /// may add export, approve-launch and approve-egress: on native formats only
+    /// a holder can delegate an approval, so this is their bootstrap.
     #[arg(
         long,
         value_enum,
@@ -50,9 +52,6 @@ pub(super) fn run(args: InitializeNativeArgs) -> Result<()> {
         (None, None) => None,
         _ => bail!("initial operator name and organization must be specified together"),
     };
-    let capabilities: Option<Vec<_>> = initial_operator
-        .as_ref()
-        .map(|operator| operator.capabilities.iter().copied().collect());
     let installation = crate::gateway_config::human_sources::initialize_native_owned_sqlite(
         &args.output_dir,
         &args.tenant_id,
@@ -71,7 +70,7 @@ pub(super) fn run(args: InitializeNativeArgs) -> Result<()> {
         report["initial_operator"] = json!({
             "credential_file": operator.credential_file,
             "receipt_file": operator.receipt_file,
-            "capabilities": capabilities,
+            "capabilities": operator.capabilities,
         });
     }
     println!("{}", serde_json::to_string(&report)?);
@@ -308,7 +307,7 @@ mod tests {
         for (provision, capabilities) in [
             (
                 first,
-                BTreeSet::from(agentsandbox::operations::DEFAULT_INITIAL_OPERATOR_CAPABILITIES),
+                BTreeSet::from(HumanCapabilityV1::DEFAULT_INITIAL_OPERATOR),
             ),
             (&added, BTreeSet::from([HumanCapabilityV1::ReadContent])),
         ] {

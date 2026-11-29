@@ -1118,16 +1118,27 @@ impl Store {
         tx: &CheckedTransaction<'_>,
         mutation: &IdentityMutationV1,
     ) -> anyhow::Result<IdentityReceiptV1> {
-        // Keep the class/epoch check at the narrow mutation helper as well:
-        // Deref to a raw SQLite transaction must not bypass Write authority.
-        tx.require_identity_authority()?;
-        mutation.validate()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let native_installation = if version >= 15 {
             crate::audit::fresh_tenant::native_installation(tx)?
         } else {
             None
         };
+        self.persist_identity_mutation_from(tx, mutation, native_installation)
+    }
+    /// `persist_identity_mutation` with the tenant's origin already read from
+    /// the chained genesis in this same transaction (`native_installation`).
+    pub(super) fn persist_identity_mutation_from(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        mutation: &IdentityMutationV1,
+        native_installation: Option<uuid::Uuid>,
+    ) -> anyhow::Result<IdentityReceiptV1> {
+        // Keep the class/epoch check at the narrow mutation helper as well:
+        // Deref to a raw SQLite transaction must not bypass Write authority.
+        tx.require_identity_authority()?;
+        mutation.validate()?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         projection::require_format_actor(mutation, native_installation)?;
         let rights_access = super::human_rights::installed(tx)?;
         require_approval_capability_format(mutation, version, rights_access)?;

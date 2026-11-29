@@ -605,7 +605,10 @@ impl Completion {
                 issued.tenant_id == tenant.tenant_id && issued.control_namespace_uuid == namespace,
                 "native tenant receipt differs from its source"
             );
-            let actor = installation::native_installer_actor(preparation.installation_id);
+            let actor = PrincipalRefV1::trusted_control(
+                preparation.installation_id,
+                crate::identity::TrustedControlComponentV1::Installer,
+            );
             let mut receipts = issued.receipts.iter();
             let mut prior_seq = source.authority_marker_receipt.seq;
             for (identity, ids) in tenant.identities.iter().zip(&operations.identities) {
@@ -671,7 +674,10 @@ fn provision(
             .get(&descriptor.source_id)
             .context("native identity Store absent")?;
         let namespace = descriptor.durable_namespace_id.to_string();
-        let actor = installation::native_installer_actor(preparation.installation_id);
+        let actor = PrincipalRefV1::trusted_control(
+            preparation.installation_id,
+            crate::identity::TrustedControlComponentV1::Installer,
+        );
         let mut receipts = Vec::new();
         for (identity, ids) in tenant.identities.iter().zip(&operations.identities) {
             for mutation in installation::identity_mutations(tenant, identity, ids, &actor) {
