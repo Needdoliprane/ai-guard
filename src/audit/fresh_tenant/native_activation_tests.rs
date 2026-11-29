@@ -249,6 +249,14 @@ fn a_native_store16_with_an_outstanding_worker_is_refused_activation() -> anyhow
         "{diagnostics:?}"
     );
     assert!(!lease_active(&bundle, source));
+    {
+        // The scoped supervision state of the inactive source, as served.
+        let token = bundle.owner.source_token(source)?;
+        let epoch = bundle.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, &token)?;
+        let state = bundle.stores[&source].supervision_state_scoped(&access)?;
+        assert_eq!((state.schema_version, state.active), (16, false));
+    }
     assert_eq!(observed(&native)?, before);
     Ok(())
 }
