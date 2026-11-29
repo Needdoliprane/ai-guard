@@ -24,7 +24,13 @@ use crate::{
 use std::{collections::BTreeMap, path::Path};
 
 #[cfg(test)]
-thread_local! { pub(super) static FAIL_BEFORE_CLOSURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+type PublicationProbe = fn(&Directory, &PrivateFile, &HumanAuthorityClosureV1) -> Result<()>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_BEFORE_CLOSURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BEFORE_CLOSURE_PUBLICATION: std::cell::Cell<Option<PublicationProbe>> = const { std::cell::Cell::new(None) };
+}
 
 pub(super) fn selected(manifest: &SetupManifest) -> bool {
     manifest.version == 2
@@ -602,6 +608,10 @@ pub(super) fn complete(
             intention_sha256: intent.digest().to_owned(),
         })?,
     )?;
+    // Closing the bundle stops admission and closes every SQLite connection.
+    // This same Owner holds the source parents' lock files through raw file
+    // synchronization, exclusive publication and final confirmation.
+    let publication_owner = bundle.owner.clone();
     drop(bundle);
     sync_tree(root)?;
     ensure!(
@@ -616,6 +626,10 @@ pub(super) fn complete(
     if FAIL_BEFORE_CLOSURE.with(|flag| flag.replace(false)) {
         anyhow::bail!("fixture stopped before native setup publication");
     }
+    #[cfg(test)]
+    if let Some(probe) = BEFORE_CLOSURE_PUBLICATION.with(|hook| hook.take()) {
+        probe(root, &manifest, &closure)?;
+    }
     match root.publish_child_exclusive(&stage, "closure") {
         Ok(()) => {}
         Err(PublicationFailure::NotPublished) => {
@@ -625,7 +639,9 @@ pub(super) fn complete(
             anyhow::bail!("native setup closure publication durability is unknown")
         }
     }
-    confirm_published(root, preparation, material)
+    let confirmed = confirm_published(root, preparation, material);
+    drop(publication_owner);
+    confirmed
 }
 
 pub(super) fn confirm_published(

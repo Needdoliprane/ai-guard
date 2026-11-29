@@ -217,11 +217,12 @@ fn v2_bootstrap_retry_fault_cuts_preserve_binding_receipts_and_credentials() {
 mod native_oidc {
     use super::*;
     use crate::{
-        control_fs::PrivateFile,
+        control_fs::{Directory, PrivateFile},
         human_authority::{
-            HumanAuthorityClosureV1, HumanConfigurationFileKindV1, HumanSourceDescriptorV1,
-            HumanSourceKindV1, HumanSourcesConfigurationV1, HumanTenantPublicPoliciesV1,
-            ResolvedHumanControlPublicV1, ResolvedHumanOidcPublicV1,
+            HumanAuthorityClosureV1, HumanAuthorityFailure, HumanConfigurationFileKindV1,
+            HumanSourceDescriptorV1, HumanSourceKindV1, HumanSourcesConfigurationV1,
+            HumanTenantPublicPoliciesV1, OwnedHumanSources, ResolvedHumanControlPublicV1,
+            ResolvedHumanOidcPublicV1,
             migration::operator::parse_private_token_file,
             public_control_digest_v1, public_oidc_digest_v1,
             startup::{
@@ -234,7 +235,7 @@ mod native_oidc {
     use rusqlite::{Connection, OpenFlags};
     use serde_json::Value;
     use sha2::{Digest, Sha256};
-    use std::{collections::BTreeMap, io::ErrorKind, os::unix::fs::MetadataExt};
+    use std::{cell::Cell, collections::BTreeMap, io::ErrorKind, os::unix::fs::MetadataExt};
 
     const ROOT_PEM: &str =
         include_str!("../../tests/diagnose_support/fixtures/public-test-root.pem");
@@ -569,6 +570,38 @@ mod native_oidc {
         Ok(*original_owners.first().context("missing setup owner")?)
     }
 
+    thread_local! {
+        static CONTENDED_STAGE: Cell<Option<Uuid>> = const { Cell::new(None) };
+    }
+
+    fn check_stage_owner(
+        root: &Directory,
+        staged: &PrivateFile,
+        expected: &HumanAuthorityClosureV1,
+    ) -> Result<()> {
+        root.require_absent_child("closure")?;
+        let path = root
+            .path()
+            .join(format!("closure-stage-{}", expected.closure_id))
+            .join("manifest.json");
+        assert_eq!(staged.path(), path);
+        let reopened = PrivateFile::open(&path, MAX_RECOVERY)?;
+        staged.revalidate()?;
+        let closure = HumanAuthorityClosureV1::from_bytes(reopened.bytes())?;
+        assert!(closure == *expected && reopened.bytes() == staged.bytes());
+        let request = startup_request(root.path(), reopened, &closure, &input()?)?;
+        assert_eq!(
+            OwnedHumanSources::acquire(request.manifest, request.configuration).err(),
+            Some(HumanAuthorityFailure::OwnerContended)
+        );
+        assert!(
+            CONTENDED_STAGE
+                .with(|seen| seen.replace(Some(closure.closure_id)))
+                .is_none()
+        );
+        Ok(())
+    }
+
     #[test]
     fn https_setup_publishes_both_store15s_and_auth5_with_their_native_receipts() -> Result<()> {
         let temporary = parent();
@@ -576,6 +609,9 @@ mod native_oidc {
         let input = input()?;
         let input_file = crate::control_fs::Directory::open_existing(temporary.path())?
             .persistent_create("input.json", &serde_json::to_vec(&input)?)?;
+        native::BEFORE_CLOSURE_PUBLICATION.with(|hook| {
+            assert!(hook.replace(Some(check_stage_owner)).is_none());
+        });
         crate::setup::execute(SetupArgs {
             command: SetupCommand::Prepare(PrepareArgs {
                 input: input_file.path().to_owned(),
@@ -585,6 +621,7 @@ mod native_oidc {
         })?;
         let manifest = PrivateFile::open(&root.join("closure/manifest.json"), MAX_RECOVERY)?;
         let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes())?;
+        assert_eq!(CONTENDED_STAGE.with(Cell::take), Some(closure.closure_id));
         let initial_owner = check_committed_setup(&root, &input, &closure)?;
         crate::setup::execute(SetupArgs {
             command: SetupCommand::Resume(ResumeArgs {
