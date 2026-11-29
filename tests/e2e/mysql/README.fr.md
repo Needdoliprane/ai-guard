@@ -361,8 +361,9 @@ mot de passe et mTLS. Sa configuration JSON privée désigne le point d’accès
 loopback, l’UUID serveur attendu, la CA, les comptes de préparation et
 d’exécution de chaque profil, un compte d’exécution qui détient aussi
 `CREATE`, un certificat client d’une autre CA, un schéma témoin et un compte
-de fixture qui ne détient que `CONNECTION_ADMIN`, ainsi que `TRIGGER` et
-`UPDATE` sur `review_authority_meta` dans les deux schémas. Ce compte de
+de fixture qui ne détient que `CONNECTION_ADMIN`, ainsi que `SELECT`,
+`UPDATE` et `TRIGGER` sur les deux schémas (MySQL n'accorde un droit sur une
+table qu'une fois celle-ci créée). Ce compte de
 fixture termine la session dédiée, pose un trigger étranger et fait diverger
 la projection Review, que l’ouverture et `--verify-chain` doivent refuser.
 

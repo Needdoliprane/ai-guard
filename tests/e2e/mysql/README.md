@@ -353,8 +353,8 @@ and mTLS. Its private JSON configuration names the loopback endpoint, the
 expected server UUID, the CA, the preparation and execution accounts of each
 profile, an execution account that also holds `CREATE`, a client certificate
 from another CA, a witness schema and a fixture account holding only
-`CONNECTION_ADMIN`, and `TRIGGER` plus `UPDATE` on `review_authority_meta` in
-the two schemas. The fixture account ends the dedicated session, plants a
+`CONNECTION_ADMIN`, and `SELECT`, `UPDATE` and `TRIGGER` on the two schemas
+(MySQL grants on a table only once it exists). The fixture account ends the dedicated session, plants a
 foreign trigger and makes the Review projection diverge, which both the
 opening and `--verify-chain` must refuse.
 
