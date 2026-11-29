@@ -423,7 +423,7 @@ envelope `{"error":{"code","message","retry_action","profile":"broker_execution_
 | Code | HTTP | Retry action |
 |---|---|---|
 | `owned_execution_authentication_required` | 401 | `contact_operator` |
-| `owned_execution_forbidden` (human or technical credential, revoked or out-of-scope binding, or a current grant that declares no authority of the launch template's runtime) | 403 | `contact_operator` |
+| `owned_execution_forbidden` (human, technical or worker credential, revoked or out-of-scope binding, or a current grant that declares no authority of the launch template's runtime) | 403 | `contact_operator` |
 | `owned_execution_invalid_request`, `owned_execution_protocol_mismatch` | 400 | `contact_operator` |
 | `owned_execution_not_found` (also another tenant's resource) | 404 | `contact_operator` |
 | `owned_execution_identity_mismatch`, `owned_execution_operation_conflict`, `owned_execution_state_conflict`, `owned_execution_launch_closed`, `owned_execution_clock_uncertain` | 409 | `contact_operator` |
@@ -525,7 +525,7 @@ Owned route refusals use the closed envelope
 | Code | HTTP | Publisher retry class |
 |---|---|---|
 | `owned_broker_authentication_required` | 401 | stop |
-| `owned_broker_forbidden` | 403 | stop |
+| `owned_broker_forbidden` (also a worker credential) | 403 | stop |
 | `owned_invalid_request`, `owned_protocol_mismatch` | 400 | stop |
 | `owned_identity_mismatch`, `owned_operation_conflict`, `owned_sequence_conflict`, `owned_clock_uncertain` | 409 | stop |
 | `owned_migration_required` | 503 | stop |
@@ -533,6 +533,11 @@ Owned route refusals use the closed envelope
 | `owned_response_unpublishable`, `owned_credential_ambiguous` | 503 | wait for operator |
 | `owned_supervision_unavailable` | 503 | same operation after bounded backoff |
 | `owned_response_withheld` | 503 | reconcile the same operation |
+
+A worker credential presented on a presence or execution route is refused
+as forbidden: the workload checks raise a relay refusal, which keeps its
+closed class (unit test). The route-level cases are `NOT_RUN` until the
+owned worker reservation can issue a worker credential natively.
 
 `owned_source_rebuild_required` means that the index or the retained source
 changed since startup: restart the gateway. `owned_credential_ambiguous` means

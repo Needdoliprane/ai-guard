@@ -44,7 +44,7 @@ A native owned installation (SQLite 15 created fresh) launches only version 2 ta
 
 The initiator of a native session, or a holder of `stop_session` with a `metadata` share on the session grant, stops it with `POST /api/v1/human/owned/sessions/{session_id}/stop` and `{"version":1,"operation_id":"<uuid>"}` in its personal context ([API](../../api.md#arrêt-humain-dune-session-native--human-stop-of-a-native-session)). A session has one STOP; asking again returns the same receipt. A caller who may not stop it sees `404 not_found`, as for an absent session. A tenant administrator who holds `stop_session` can grant it to a member ([identity guide](../identity/README.md#enable-the-human-rights-capabilities)); the session's owner shares the session with `metadata`.
 
-If the gateway answers `503 audit_unavailable`, nothing was requested. Use the broker's local emergency STOP on the broker host ([session control](../../engineering/SESSION_CONTROL.md#stopping-a-native-session)).
+Only a local human's personal context can stop a session: an administration context is refused `403 permission_denied`, and an OIDC proof is answered `503 identity_unavailable` on the owned gateway, which does not serve OIDC for this route yet. In both cases nothing is requested. If the gateway answers `503 audit_unavailable`, nothing was requested. Use the broker's local emergency STOP on the broker host ([session control](../../engineering/SESSION_CONTROL.md#stopping-a-native-session)).
 
 **Current state:** the gateway STOP, the broker's `StopInbox` read, its polling and the local emergency STOP exist with offline tests; stopping a running worker on a real runtime is `NOT_RUN`.
 

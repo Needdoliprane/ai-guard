@@ -445,7 +445,7 @@ Store ou audit. Les refus emploient l'enveloppe fermée d'exécution
 | Code | HTTP | Action de reprise |
 |---|---|---|
 | `owned_execution_authentication_required` | 401 | `contact_operator` |
-| `owned_execution_forbidden` (credential humain ou technique, binding révoqué ou hors périmètre, ou concession courante sans autorité du runtime du gabarit de lancement) | 403 | `contact_operator` |
+| `owned_execution_forbidden` (credential humain, technique ou de worker, binding révoqué ou hors périmètre, ou concession courante sans autorité du runtime du gabarit de lancement) | 403 | `contact_operator` |
 | `owned_execution_invalid_request`, `owned_execution_protocol_mismatch` | 400 | `contact_operator` |
 | `owned_execution_not_found` (y compris la ressource d'un autre tenant) | 404 | `contact_operator` |
 | `owned_execution_identity_mismatch`, `owned_execution_operation_conflict`, `owned_execution_state_conflict`, `owned_execution_launch_closed`, `owned_execution_clock_uncertain` | 409 | `contact_operator` |
@@ -551,7 +551,7 @@ Les refus des routes owned utilisent l'enveloppe fermée
 | Code | HTTP | Classe de reprise du publisher |
 |---|---|---|
 | `owned_broker_authentication_required` | 401 | arrêt |
-| `owned_broker_forbidden` | 403 | arrêt |
+| `owned_broker_forbidden` (y compris un credential de worker) | 403 | arrêt |
 | `owned_invalid_request`, `owned_protocol_mismatch` | 400 | arrêt |
 | `owned_identity_mismatch`, `owned_operation_conflict`, `owned_sequence_conflict`, `owned_clock_uncertain` | 409 | arrêt |
 | `owned_migration_required` | 503 | arrêt |
@@ -559,6 +559,12 @@ Les refus des routes owned utilisent l'enveloppe fermée
 | `owned_response_unpublishable`, `owned_credential_ambiguous` | 503 | attente opérateur |
 | `owned_supervision_unavailable` | 503 | même opération après backoff borné |
 | `owned_response_withheld` | 503 | réconciliation de la même opération |
+
+Un credential de worker présenté sur une route de présence ou d'exécution est
+refusé comme interdit : les contrôles de workload lèvent un refus de relais,
+qui garde sa classe fermée (test unitaire). Les cas au niveau des routes sont
+`NOT_RUN` tant que la réservation owned de worker ne peut pas délivrer un
+credential de worker en natif.
 
 `owned_source_rebuild_required` signifie que l'index ou la source retenue a
 changé depuis le démarrage : redémarrer le gateway. `owned_credential_ambiguous`
