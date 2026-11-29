@@ -1,5 +1,25 @@
 # Validation courante
 
+## 29 novembre 2026 — diagnostic du registre SQLite natif
+
+Sur une installation native neuve, le reçu RED `27fed942…10bf`
+confirme que le dossier sans enregistrement de préparation produit
+`layout.unrecognized`. Le CLI peut vérifier le registre avec
+`--tenants-file` seul. L’aide indique ce parcours et présente
+`--oidc-config` comme une option pour l’inspection OIDC. Les guides
+d’identité et les manuels du diagnostic concordent en EN et en FR.
+
+Sur `02263d13acc8306b6f019bb6aa623747f9f51421` (arbre `86537c58`),
+le sélecteur exact
+`gateway_files_without_setup_records_name_the_file_options` passe
+en 6,53 s sur macOS ARM64. RC 0, un succès, 85 tests filtrés. Le test
+crée une installation privée, vérifie le message et confirme que
+seul le registre est lu avec l’option de fichier. Les deux CLI et le
+harnais sont archivés avec le reçu sous le manifeste
+`eef441b767c6883e2c1d6f051bbaaf5e156dc11811b7d7c1e7e8937af0049e47`.
+L’intégration applique seulement la mise en forme à l’assertion
+de lecture après ce gel.
+
 ## 29 novembre 2026 — deux identités après réouverture SQLite
 
 Sur macOS ARM64, le CLI `133aa095…e61ca90` de `d1bac22b` crée une

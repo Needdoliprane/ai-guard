@@ -9182,7 +9182,10 @@ fn gateway_files_without_setup_records_name_the_file_options() {
     assert_eq!(inspected.code, 0);
     let inspected = inspected.json();
     assert_eq!(inspected["tenants"]["registry"][0]["id"], "local");
-    assert_eq!(inspected["mode"]["files_read_for_content"], json!(["tenant_registry"]));
+    assert_eq!(
+        inspected["mode"]["files_read_for_content"],
+        json!(["tenant_registry"])
+    );
 
     // The directory given together with the two options: the files are read
     // through the options. The message about the directory says nothing of
