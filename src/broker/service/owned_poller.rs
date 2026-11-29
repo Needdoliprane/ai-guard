@@ -5,7 +5,10 @@
 //! not retried) or deferred (kept and retried on a later poll): one entry
 //! never holds back the entries behind it. While the service is fenced or
 //! stopping, the STOPs are still polled, since cancellation is then the only
-//! operation left; launches are not.
+//! operation left; launches are not. A recovery-only service reads no
+//! presence state and opens no owned channel, so it polls nothing: a human
+//! STOP committed at the gateway stays in the StopInbox and is consumed once
+//! the broker leaves recovery, and the local emergency STOP covers recovery.
 use super::*;
 
 /// Pause between two polls of the owned inboxes.

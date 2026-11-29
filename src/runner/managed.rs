@@ -1223,6 +1223,36 @@ mod tests {
         assert!(!fresh.is_nil() && fresh != enrolled);
     }
 
+    /// The chain from the preparation inputs to the launch specification: an
+    /// owned preparation's new seed takes the enrolled authority, and the
+    /// specification names exactly it, which the supervised reservation then
+    /// checks against the broker's current grant (decision of 29 November
+    /// 2026, point 4). A seed of another authority never reaches a spec.
+    #[test]
+    fn an_owned_launch_specification_names_the_enrolled_authority() {
+        let enrolled = Uuid::new_v4();
+        let seed = |authority_id| AuthoritySeed {
+            version: 2,
+            authority_id,
+            kind: RuntimeKind::Docker,
+            endpoint: "unix:///never-used".into(),
+            binding: None,
+            invocation: None,
+            docker_launch_profile: None,
+        };
+        let prepared = seed(seed_authority(None, Some(enrolled)).unwrap());
+        assert_eq!(
+            launch_spec_authority(&prepared, Some(enrolled)).unwrap(),
+            enrolled.to_string()
+        );
+        assert!(launch_spec_authority(&seed(Uuid::new_v4()), Some(enrolled)).is_err());
+        let historical = Uuid::new_v4();
+        assert_eq!(
+            launch_spec_authority(&seed(historical), None).unwrap(),
+            historical.to_string()
+        );
+    }
+
     #[test]
     fn launch_seed_is_distinct_for_scope_parent_intent_ref_and_invocation() {
         use crate::runtime::launch_profile::DockerLaunchProfileBindingV1;
@@ -1639,6 +1669,17 @@ async fn prepare_authority(
 /// enrolled broker authority for every seed, including each per-operation
 /// minimal Docker seed; a retained seed of another authority is refused and
 /// never rewritten. Without an enrolled authority a new seed draws its own.
+/// The authority a launch specification names: its prepared seed's. For an
+/// owned channel it must be the enrolled broker authority, the one the
+/// supervised reservation checks against the broker's current grant; any
+/// other value refuses the launch before it is specified.
+fn launch_spec_authority(seed: &AuthoritySeed, enrolled: Option<Uuid>) -> Result<String> {
+    anyhow::ensure!(
+        enrolled.is_none_or(|enrolled| seed.authority_id == enrolled),
+        "launch authority differs from the enrolled broker authority"
+    );
+    Ok(seed.authority_id.to_string())
+}
 fn seed_authority(retained: Option<Uuid>, enrolled: Option<Uuid>) -> Result<Uuid> {
     match (retained, enrolled) {
         (Some(retained), Some(enrolled)) => {
@@ -2289,7 +2330,7 @@ pub(super) async fn broker_prepare(input: BrokerPreparation<'_>) -> Result<Manag
         command: plan.request.command.clone(),
         profile: plan.options.profile.clone(),
         runtime_kind: runtime_kind(plan.options.runtime),
-        authority_id: seed.authority_id.to_string(),
+        authority_id: launch_spec_authority(&seed, input.enrolled_authority)?,
         image_ref: plan.options.image.clone(),
         image_id,
         network: network_kind(plan.options.network),
