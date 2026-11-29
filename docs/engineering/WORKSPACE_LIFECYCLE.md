@@ -28,6 +28,34 @@ Le responsable revalide les références et les consommateurs juste avant chaque
 3. Purger les caches historiques régénérables devenus inutiles. Identifier le chemin ou l'identifiant exact, sa provenance, ses consommateurs et la commande de régénération. Utiliser la commande ciblée de l'outil sur la ressource vérifiée. Préserver les caches partagés actifs, les preuves, les volumes et les données persistantes. Mesurer le gain disque sur le même volume avant et après la purge et indiquer le gain observé séparément de la taille logique des fichiers.
 4. Revérifier les références et le chemin de chaque ressource retirée. Enregistrer la date, les références d'intégration et d'archive, les suppressions confirmées, les éléments conservés et l'espace réellement récupéré. Le lot atteint l'état clôturé après retrait de ses ressources de travail intégrées. Un retrait restant conserve son état, sa condition et son propriétaire dans le registre.
 
+## Purge locale Cargo sur macOS
+
+Le [programme Rust autonome](../../tools/cargo-cache/purge-rust-cache.rs) traite des lots explicites. Depuis la racine d’un checkout, compiler l’outil sous le répertoire Git commun. Le mode worktree déduit le dépôt du chemin physique de l’exécutable.
+
+```sh
+git_common=$(git rev-parse --path-format=absolute --git-common-dir)
+outil="$git_common/cache-tools/versioned-cargo-cache/purge-rust-cache"
+mkdir -p -m 700 "${outil%/*}"
+rustc +1.99.1 --edition=2024 -D warnings tools/cargo-cache/purge-rust-cache.rs -o "$outil"
+```
+
+Pour partager les intermédiaires, créer un répertoire sous `.git/cargo-cache/` par version de Cargo et plateforme. Dans la configuration locale `.cargo/config.toml`, renseigner son chemin physique absolu. Pour un worktree externe, reprendre la même valeur dans sa configuration locale. Chaque checkout garde ses sorties finales dans son propre `target`.
+
+```toml
+[build]
+build-dir = "/chemin/physique/ai-guard/.git/cargo-cache/1.99.1-aarch64-apple-darwin"
+```
+
+Sélectionner les cibles régénérables dont les consommateurs sont libérés. Inscrire dans `RACINES.tsv` le chemin physique absolu de chaque `target`, une tabulation puis son inode décimal obtenu avec `stat -f '%i'`. `PROTEGES.txt` contient un chemin absolu de preuve ou de restauration par ligne, y compris pour les chemins à préserver dans `target`. `DIRECTS.txt` est facultatif et liste les fichiers régénérables autorisés directement sous `debug` ou `release`. Garder ces listes hors des répertoires nettoyés.
+
+```sh
+"$outil" plan --worktree-targets RACINES.tsv PROTEGES.txt DIRECTS.txt
+"$outil" apply --worktree-targets RACINES.tsv PROTEGES.txt DIRECTS.txt
+"$outil" plan --worktree-targets RACINES.tsv PROTEGES.txt DIRECTS.txt
+```
+
+Examiner le premier plan en lecture seule avant `apply`. `--worktree-targets` exige un `target` ignoré sous un worktree Git enregistré et portant le marqueur `CACHEDIR.TAG` de Cargo. Pour les anciens caches explicitement attribués au projet sous `/private/tmp/ag-v1-*/target` ou `/private/tmp/ai-guard-v1-session-cargo.*/target`, utiliser les mêmes commandes sans l’option. L’application prend les verrous Cargo, contrôle les consommateurs et préserve les liens, le cache d’intermédiaires et les chemins protégés. Exécuter des lots aux racines physiques disjointes. Relever le résultat du dernier plan et le delta d’espace libre sur le volume partagé.
+
 ## Garantie de non-perte avant toute fermeture (consigne mainteneur du 25 novembre 2026)
 
 « Avant de clôturer / supprimer une branche, tu dois être en mesure de garantir
