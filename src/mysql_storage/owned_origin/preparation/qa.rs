@@ -11,6 +11,7 @@ use crate::{
         MySqlAuthenticationFiles, SelectedTenantStorage, decode_tenant_registry,
         read_tenant_registry_file, select_tenant_storage,
     },
+    model::Event,
     mysql_storage::{
         MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES, MAX_PRIVATE_KEY_BYTES, MysqlAuthentication,
         MysqlClientIdentity, MysqlCredentials, MysqlEndpoint, MysqlProbeError,
@@ -255,8 +256,8 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
         };
         let receipt = publish().await?;
         ensure!(
-            receipt.target_schema_version == version && receipt.head_seq == 2,
-            "fresh publication did not pose the genesis and anchor"
+            receipt.target_schema_version == version && receipt.head_seq == 5,
+            "fresh publication did not commit all control genesis events"
         );
         ensure!(
             receipt.head_hash.len() == 64,
@@ -368,8 +369,8 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             );
         }
 
-        // At the published anchor the fixture has no incarnation.
-        // Fresh verification still requires an empty projection.
+        // Only the control projections are initialized at publication.
+        // The Review projection is empty until the following fixture step.
         type ReviewFixtureState = (
             i64,
             Vec<u8>,
@@ -394,17 +395,52 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
         let (mut witness, _) =
             open_verified(options.into(), &profile.database, &profile.username).await?;
         let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
+        let anchor_hash: String = witness
+            .exec_first(
+                "SELECT hash FROM ai_guard_audit_event WHERE seq=2 AND event_id=?",
+                (anchor.operation_id.to_string(),),
+            )
+            .await
+            .map_err(driver_error)?
+            .context("the creation anchor must remain at sequence 2")?;
+        let genesis: Vec<(i64, String, String)> = witness
+            .query(
+                "SELECT e.seq, e.hash, e.payload FROM ai_guard_audit_event e
+                 JOIN ai_guard_identity_meta m ON m.genesis_seq=e.seq AND m.genesis_hash=e.hash
+                 WHERE m.singleton=1 AND m.authorization_revision=0
+                 UNION ALL
+                 SELECT e.seq, e.hash, e.payload FROM ai_guard_audit_event e
+                 JOIN ai_guard_workload_meta m ON m.genesis_seq=e.seq AND m.genesis_hash=e.hash
+                 WHERE m.singleton=1
+                 UNION ALL
+                 SELECT e.seq, e.hash, e.payload FROM ai_guard_audit_event e
+                 JOIN ai_guard_broker_registry_meta m ON m.genesis_seq=e.seq AND m.genesis_hash=e.hash
+                 WHERE m.singleton=1
+                 ORDER BY seq",
+            )
+            .await
+            .map_err(driver_error)?;
+        let kinds: Vec<_> = genesis
+            .iter()
+            .map(|(seq, _, payload)| Ok((*seq, serde_json::from_str::<Event>(payload)?.kind)))
+            .collect::<Result<_>>()?;
+        ensure!(
+            kinds.iter().map(|(seq, kind)| (*seq, kind.as_str())).eq([
+                (3, "control.identity.genesis"),
+                (4, "control.workload.genesis"),
+                (5, "control.broker_registry.genesis"),
+            ]) && genesis
+                .last()
+                .is_some_and(|(_, hash, _)| hash == &receipt.head_hash),
+            "the three published projections must refer to the exact control genesis events"
+        );
         witness
             .exec_drop(
                 "INSERT INTO review_authority_meta \
                  (singleton, source_id, anchor_seq, anchor_hash, incarnation_seq, \
                   incarnation_hash, incarnation_revision, snapshot_json, snapshot_hash) \
                  VALUES (1, ?, 2, ?, NULL, NULL, 0, '{}', ?)",
-                (
-                    anchor.source_id.to_string(),
-                    &receipt.head_hash,
-                    "0".repeat(64),
-                ),
+                (anchor.source_id.to_string(), &anchor_hash, "0".repeat(64)),
             )
             .await
             .map_err(driver_error)?;
@@ -517,8 +553,8 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             .map_err(driver_error);
         witness_lock.release(&mut witness).await?;
         let mut expected = before;
-        expected.7 = Some(receipt.head_seq);
-        expected.8 = Some(receipt.head_hash.as_bytes().to_vec());
+        expected.7 = Some(2);
+        expected.8 = Some(anchor_hash.as_bytes().to_vec());
         expected.9 = 1;
         ensure!(
             after_refusal?.as_ref() == Some(&expected),
@@ -591,7 +627,7 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             .exec_drop(
                 "UPDATE review_authority_meta SET incarnation_seq=?,incarnation_hash=?, \
                  incarnation_revision=1 WHERE singleton=1",
-                (head.seq, &receipt.head_hash),
+                (head.seq, &anchor_hash),
             )
             .await
             .map_err(driver_error);

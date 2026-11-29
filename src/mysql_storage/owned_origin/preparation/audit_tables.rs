@@ -1,8 +1,8 @@
 //! Unpublished tables on a verified empty MySQL owned target.
 
 use super::{
-    CheckedEmptyTarget, audit_manifest, driver_error, egress_manifest, supervision_manifest,
-    worker_manifest,
+    CheckedEmptyTarget, audit_manifest, control_manifest, driver_error, egress_manifest,
+    supervision_manifest, worker_manifest,
 };
 use anyhow::{Context, Result, ensure};
 use mysql_async::prelude::Queryable;
@@ -97,11 +97,13 @@ pub(super) async fn install(target: CheckedEmptyTarget<'_>, version: u16) -> Res
     let supervision = supervision_manifest::ddl().context("unexpected supervision DDL")?;
     let egress =
         egress_manifest::ddl(version).context("unexpected egress DDL for the owned format")?;
+    let control = control_manifest::ddl().context("unexpected owned control projection DDL")?;
     audit_manifest::require_empty_constraints(conn).await?;
     for statement in [event, state.as_str(), decision, authority, bindings]
         .into_iter()
         .chain(workers)
         .chain(supervision)
+        .chain(control)
         .chain(egress)
     {
         lock.verify(conn).await?;

@@ -1,8 +1,8 @@
 //! Durable publication of a fresh owned MySQL source under the physical lock.
 //!
 //! The empty target is installed first (see `audit_tables`). Publication then
-//! poses, in one bounded InnoDB write transaction on the locked connection, the
-//! audit genesis, the fresh creation anchor and the unique singleton sentinel.
+//! writes the audit genesis, the fresh creation anchor, the control genesis
+//! events and their markers, and the singleton in one locked InnoDB transaction.
 //! The sentinel stays absent until this transaction; an interrupted publication
 //! leaves a partial target that the next attempt refuses. After COMMIT the same
 //! locked connection re-reads the published prefix in a new snapshot before any
@@ -11,11 +11,12 @@
 
 use super::super::fresh_anchor::{FreshAnchorDraft, FreshAnchorRequestV1};
 use super::super::{OwnedAuditLock, decode_row, driver_error};
-use super::{CheckedEmptyTarget, audit_manifest};
+use super::{CheckedEmptyTarget, audit_manifest, control_genesis};
 use crate::audit::{
     MAX_REVIEW_BINDING_RECORD_BYTES, ReviewBindingProjection, ReviewBindingRow,
     event_codec::prepare_event,
 };
+use crate::broker_registry::parse_time;
 use crate::model::Event;
 use crate::mysql_storage::audit::{
     AuditChainMismatch, AuditHead, Binding, EncodedEvent, EventColumns, ExpectedAuditBinding,
@@ -26,12 +27,11 @@ use anyhow::{Context, Result, anyhow, ensure};
 use mysql_async::{Conn, IsolationLevel, Row, Transaction, TxOpts, prelude::Queryable};
 use uuid::Uuid;
 
-/// The fresh published prefix is exactly the genesis and the creation anchor.
-const PUBLISHED_EVENTS: i64 = 2;
+/// The audit genesis and creation anchor retain their original positions.
+const ORIGIN_EVENTS: usize = 2;
 
-/// Publish the genesis, the fresh anchor and the singleton on the locked
-/// connection that already proved the empty manifest. The caller commits only
-/// after the in-transaction re-read; a failed check rolls back without effect.
+/// Publish the origin and mandatory control projections on the connection
+/// that proved the empty manifest. Commit only after in-transaction replay.
 pub(super) async fn publish(
     target: CheckedEmptyTarget<'_>,
     version: u16,
@@ -87,6 +87,8 @@ pub(super) async fn publish(
         );
         insert_event(&mut tx, &mut head, &anchor, &payload).await?;
 
+        control_genesis::seed(&mut tx, &mut head, tenant, &namespace, redactor).await?;
+
         // The singleton is the last insert: before it the target stays closed.
         tx.exec_drop(
             "INSERT INTO ai_guard_audit_state \
@@ -103,6 +105,7 @@ pub(super) async fn publish(
             "MySQL owned publication head differs from prepared events"
         );
         replay_published_prefix(&mut tx, &durable, draft).await?;
+        lock.verify(&mut tx).await?;
         Ok::<_, anyhow::Error>(head)
     }
     .await;
@@ -119,8 +122,8 @@ pub(super) async fn publish(
 }
 
 /// Verify the same fresh publication under the physical lock in one read-only
-/// snapshot. A target with subsequent history or projections is outside this
-/// fresh-publication receipt path.
+/// snapshot. Only the exact initial history and its prepared projections
+/// qualify for a fresh-publication receipt.
 pub(super) async fn verify_published(
     conn: &mut Conn,
     lock: &OwnedAuditLock,
@@ -165,15 +168,12 @@ async fn verify_snapshot(
         .await
         .map_err(driver_error)?;
     let verified = async {
-        if matches!(range, AuditRange::History) {
-            audit_manifest::pin_history_tables(&mut tx, version).await?;
-        }
+        audit_manifest::pin_history_tables(&mut tx, version).await?;
         audit_manifest::verify_structure(&mut tx, lock, version).await?;
         let head = read_published_binding(&mut tx, version, &request.tenant_id, &namespace).await?;
         match range {
             AuditRange::Fresh => {
                 replay_published_prefix(&mut tx, &head, draft).await?;
-                audit_manifest::require_empty_projections(&mut tx, version).await?;
             }
             AuditRange::History => {
                 let (anchor, bindings) = replay_anchored_chain(&mut tx, &head, draft).await?;
@@ -209,12 +209,13 @@ async fn replay_anchored_chain(
     draft: &FreshAnchorDraft<'_>,
 ) -> Result<(AuditHead, ReviewBindingProjection)> {
     ensure!(
-        bound.seq >= PUBLISHED_EVENTS,
+        bound.seq >= control_genesis::FRESH_HEAD,
         "MySQL owned publication chain length mismatch"
     );
     // One extra row suffices to detect any suffix beyond the declared head.
     // The limit also bounds the cursor drain when a check fails early.
     let limit = u64::try_from(bound.seq)? + 1;
+    let mut control = control_genesis::Replay::open(tx).await?;
     let mut result = tx
         .exec_iter(
             "SELECT seq,event_id,received_at,prev_hash,hash,payload \
@@ -224,6 +225,7 @@ async fn replay_anchored_chain(
         .await
         .map_err(driver_error)?;
     let request = draft.request();
+    let namespace = request.namespace_id.to_string();
     let replayed = async {
         let missing_origin = "MySQL owned publication chain length mismatch";
         let genesis = result
@@ -236,12 +238,16 @@ async fn replay_anchored_chain(
             .await
             .map_err(driver_error)?
             .context(missing_origin)?;
-        let anchor =
-            verify_owned_origin_prefix([decode_row(genesis)?, decode_row(anchor)?], draft)?;
+        let genesis: EventColumns = decode_row(genesis)?;
+        let anchor: EventColumns = decode_row(anchor)?;
+        let mut time_floor = parse_time(&genesis.2)?.max(parse_time(&anchor.2)?);
+        let anchor = verify_owned_origin_prefix([genesis, anchor], draft)?;
         let mut head = anchor.clone();
         let mut bindings = ReviewBindingProjection::default();
         while let Some(row) = result.next().await.map_err(driver_error)? {
             let (next, event) = verify_owned_tail_row(head, decode_row(row)?, bound)?;
+            control.observe(&event.stored, &request.tenant_id, &namespace, time_floor)?;
+            time_floor = time_floor.max(parse_time(&event.stored.received_at)?);
             bindings.observe_for_source(
                 &event.stored,
                 &request.tenant_id,
@@ -250,14 +256,15 @@ async fn replay_anchored_chain(
             )?;
             head = next;
         }
-        Ok::<_, anyhow::Error>((anchor, head, bindings))
+        Ok::<_, anyhow::Error>((anchor, head, bindings, time_floor))
     }
     .await;
     // Finish the cursor even on a row error, preserving that first failure.
     let drained = result.drop_result().await.map_err(driver_error);
-    let (anchor, head, bindings) = replayed?;
+    let (anchor, head, bindings, time_floor) = replayed?;
     drained?;
     require_owned_head(&head, bound)?;
+    control.verify(tx, time_floor).await?;
     Ok((anchor, bindings))
 }
 
@@ -452,43 +459,16 @@ async fn replay_published_prefix(
     draft: &FreshAnchorDraft<'_>,
 ) -> Result<()> {
     ensure!(
-        bound.seq == PUBLISHED_EVENTS,
+        bound.seq == control_genesis::FRESH_HEAD,
         "MySQL owned publication prefix is not the fresh source"
     );
-    let mut result = tx
-        .query_iter(
-            "SELECT seq,event_id,received_at,prev_hash,hash,payload \
-             FROM ai_guard_audit_event ORDER BY seq LIMIT 3",
-        )
-        .await
-        .map_err(driver_error)?;
-    let prefix = async {
-        let Some(genesis) = result.next().await.map_err(driver_error)? else {
-            return Ok(None);
-        };
-        let Some(anchor) = result.next().await.map_err(driver_error)? else {
-            return Ok(None);
-        };
-        let has_suffix = result.next().await.map_err(driver_error)?.is_some();
-        Ok::<_, anyhow::Error>((!has_suffix).then_some([genesis, anchor]))
-    }
-    .await;
-    // Drain the cursor before decoding the retained rows or reusing the transaction.
-    let drained = result.drop_result().await.map_err(driver_error);
-    let prefix = prefix?;
-    drained?;
-    let Some(rows) = prefix else {
-        return Err(anyhow!("MySQL owned publication chain length mismatch"));
-    };
-    verify_owned_history(
-        rows.into_iter().map(decode_row::<EventColumns>),
-        bound,
-        draft,
-    )
+    replay_anchored_chain(tx, bound, draft).await?;
+    audit_manifest::require_empty_projections(tx, draft.request().schema_version).await
 }
 
 /// Verify ordered stored rows through the declared head. Only the origin
 /// records and the current head are retained while replay advances.
+#[cfg(test)]
 fn verify_owned_history(
     rows: impl IntoIterator<Item = Result<EventColumns>>,
     bound: &AuditHead,
@@ -538,7 +518,7 @@ fn verify_owned_link(encoded: &EncodedEvent, head: AuditHead) -> Result<AuditHea
 /// head. The hash covers the exact stored payload bytes. A caller verifying
 /// subsequent history must continue from this head.
 fn verify_owned_origin_prefix(
-    rows: [EventColumns; PUBLISHED_EVENTS as usize],
+    rows: [EventColumns; ORIGIN_EVENTS],
     draft: &FreshAnchorDraft<'_>,
 ) -> Result<AuditHead> {
     let request = draft.request();
@@ -933,7 +913,8 @@ mod tests {
     }
 
     #[test]
-    fn owned_publication_prefix_is_exactly_the_fresh_source() {
-        assert_eq!(PUBLISHED_EVENTS, 2);
+    fn owned_publication_keeps_the_origin_before_the_control_geneses() {
+        assert_eq!(ORIGIN_EVENTS, 2);
+        assert_eq!(control_genesis::FRESH_HEAD, 5);
     }
 }

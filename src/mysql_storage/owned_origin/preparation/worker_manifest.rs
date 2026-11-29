@@ -23,7 +23,7 @@ pub(super) fn ddl() -> Option<[&'static str; 5]> {
     Some([worker, attempt, mutation, observation, allocation])
 }
 
-fn table_ddl<const N: usize>(
+pub(super) fn table_ddl<const N: usize>(
     mut ddl: &'static str,
     tables: [&str; N],
 ) -> Option<[&'static str; N]> {

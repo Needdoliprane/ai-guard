@@ -1,8 +1,9 @@
 //! Physical manifest for the unpublished MySQL owned tables.
 
 use super::{
-    OwnedAuditLock, decode_row, driver_error, egress_manifest as egress,
-    require_catalog_visibility, supervision_manifest as supervision, worker_manifest as workers,
+    OwnedAuditLock, control_manifest as control, decode_row, driver_error,
+    egress_manifest as egress, require_catalog_visibility, supervision_manifest as supervision,
+    worker_manifest as workers,
 };
 use anyhow::{Result, ensure};
 use mysql_async::{
@@ -351,17 +352,44 @@ fn expected_in_format<T: Copy>(
     expected
 }
 
-fn inventory_matches(actual: &[(u64, u64, u64, u8)], version: u16) -> bool {
-    match version {
-        14 => actual == [(12, 12, 0, 1)],
-        15 => actual == [(17, 12, 5, 1)],
-        _ => false,
-    }
+fn inventory_matches(actual: &[(u64, u64, u8)], expected_tables: u64) -> bool {
+    actual == [(expected_tables, expected_tables, 1)]
+}
+
+async fn require_inventory(tx: &mut Transaction<'_>, version: u16) -> Result<()> {
+    // The list is built from fixed manifest identifiers, never from the target.
+    let tables = expected_table_names(version);
+    let names = tables
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT COUNT(*), COUNT(CASE WHEN TABLE_TYPE = 'BASE TABLE' AND ENGINE = 'InnoDB'
+         AND BINARY TABLE_NAME IN ({names}) THEN 1 END),
+         NOT EXISTS (SELECT 1 FROM information_schema.ROUTINES WHERE BINARY ROUTINE_SCHEMA = BINARY DATABASE())
+         AND NOT EXISTS (SELECT 1 FROM information_schema.EVENTS WHERE BINARY EVENT_SCHEMA = BINARY DATABASE())
+         AND NOT EXISTS (SELECT 1 FROM information_schema.TRIGGERS WHERE BINARY TRIGGER_SCHEMA = BINARY DATABASE())
+         AND NOT EXISTS (SELECT 1 FROM information_schema.PARTITIONS
+                         WHERE BINARY TABLE_SCHEMA = BINARY DATABASE() AND PARTITION_NAME IS NOT NULL)
+         FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY DATABASE()"
+    );
+    let inventory = metadata_rows(&sql, tx).await?;
+    ensure!(
+        inventory_matches(&inventory, u64::try_from(tables.len())?),
+        "unexpected MySQL owned preparation objects"
+    );
+    Ok(())
 }
 
 fn expected_columns(version: u16) -> Vec<ExpectedColumn> {
     expected_in_format(
-        &[&COLUMNS, &workers::COLUMNS, &supervision::COLUMNS],
+        &[
+            &COLUMNS,
+            &workers::COLUMNS,
+            &supervision::COLUMNS,
+            &control::COLUMNS,
+        ],
         &egress::COLUMNS,
         version,
         |row| row.0,
@@ -488,7 +516,12 @@ fn indexes_match(indexes: &[Index], version: u16) -> bool {
             )
         })
         .eq(expected_in_format(
-            &[&common, &workers::INDEXES, &supervision::INDEXES],
+            &[
+                &common,
+                &workers::INDEXES,
+                &supervision::INDEXES,
+                &control::INDEXES,
+            ],
             &egress::INDEXES,
             version,
             |row| row.0,
@@ -502,6 +535,7 @@ fn constraints_match(constraints: &[Constraint], version: u16) -> bool {
             &expected_constraints(&version_check),
             &workers::CONSTRAINTS,
             &supervision::CONSTRAINTS,
+            &control::constraints(),
         ],
         &egress::CONSTRAINTS,
         version,
@@ -549,7 +583,12 @@ fn foreign_keys_match(keys: &[ForeignKey], version: u16) -> bool {
             )
         })
         .eq(expected_in_format(
-            &[&common, &workers::FOREIGN_KEYS, &supervision::FOREIGN_KEYS],
+            &[
+                &common,
+                &workers::FOREIGN_KEYS,
+                &supervision::FOREIGN_KEYS,
+                &control::FOREIGN_KEYS,
+            ],
             &egress::FOREIGN_KEYS,
             version,
             |row| row.0,
@@ -575,6 +614,7 @@ async fn read_constraints(connection: &mut impl Queryable) -> Result<Vec<Constra
     let max_expected = expected_constraints("").len()
         + workers::CONSTRAINTS.len()
         + supervision::CONSTRAINTS.len()
+        + control::constraints().len()
         + egress::CONSTRAINTS.len();
     manifest_rows(
         "SELECT t.TABLE_NAME, t.CONSTRAINT_NAME, t.CONSTRAINT_TYPE, t.ENFORCED, \
@@ -644,28 +684,7 @@ pub(super) async fn verify_empty_in_transaction(
     lock.verify(tx).await?;
     require_catalog_visibility(tx).await?;
     require_constraints_enabled(tx).await?;
-    let inventory = metadata_rows(
-        "SELECT COUNT(*), COUNT(CASE WHEN TABLE_TYPE = 'BASE TABLE' AND ENGINE = 'InnoDB' \
-         AND BINARY TABLE_NAME IN ('ai_guard_audit_decision', 'ai_guard_audit_event', \
-             'ai_guard_audit_state', 'review_authority_meta', 'runner_review_bindings', \
-             'ai_guard_worker', 'ai_guard_worker_attempt', 'ai_guard_worker_mutation', \
-             'ai_guard_worker_observation', 'ai_guard_worker_allocation', \
-             'ai_guard_supervision_meta', 'ai_guard_worker_supervision') THEN 1 END), \
-         COUNT(CASE WHEN TABLE_TYPE = 'BASE TABLE' AND ENGINE = 'InnoDB' \
-         AND BINARY TABLE_NAME IN ('egress_policy_meta', 'egress_policy_revisions', \
-             'egress_policy_heads', 'egress_policy_operations', 'egress_policy_reservations') THEN 1 END), \
-         NOT EXISTS (SELECT 1 FROM information_schema.ROUTINES WHERE BINARY ROUTINE_SCHEMA = BINARY DATABASE()) \
-         AND NOT EXISTS (SELECT 1 FROM information_schema.EVENTS WHERE BINARY EVENT_SCHEMA = BINARY DATABASE()) \
-         AND NOT EXISTS (SELECT 1 FROM information_schema.TRIGGERS WHERE BINARY TRIGGER_SCHEMA = BINARY DATABASE()) \
-         AND NOT EXISTS (SELECT 1 FROM information_schema.PARTITIONS \
-                         WHERE BINARY TABLE_SCHEMA = BINARY DATABASE() AND PARTITION_NAME IS NOT NULL) \
-         FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY DATABASE()",
-        tx,
-    ).await?;
-    ensure!(
-        inventory_matches(&inventory, version),
-        "unexpected MySQL owned preparation objects"
-    );
+    require_inventory(tx, version).await?;
 
     // Read the tables before their column and index metadata to retain their
     // metadata locks for the rest of this snapshot.
@@ -677,11 +696,28 @@ pub(super) async fn verify_empty_in_transaction(
     .await?;
     ensure!(empty == [1], "MySQL unpublished audit tables contain rows");
     require_empty_projections(tx, version).await?;
+    require_unseeded_control(tx).await?;
     verify_physical_structure(tx, version).await?;
     lock.verify(tx).await
 }
 
-/// The fresh publication writes only the audit chain and the singleton.
+async fn require_unseeded_control(tx: &mut Transaction<'_>) -> Result<()> {
+    let mut tables: Vec<_> = control::COLUMNS.iter().map(|column| column.0).collect();
+    tables.dedup();
+    let checks = tables
+        .iter()
+        .map(|table| format!("NOT EXISTS (SELECT 1 FROM {table})"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let empty: Vec<u8> = metadata_rows(&format!("SELECT {checks}"), tx).await?;
+    ensure!(
+        empty == [1],
+        "MySQL unpublished control projections contain rows"
+    );
+    Ok(())
+}
+
+/// The initial non-control projections remain empty.
 /// Projection rows require a different durable state and cannot be accepted
 /// as part of the initial publication receipt.
 pub(super) async fn require_empty_projections(
@@ -751,28 +787,7 @@ pub(super) async fn verify_structure(
     lock.verify(tx).await?;
     require_catalog_visibility(tx).await?;
     require_constraints_enabled(tx).await?;
-    let inventory = metadata_rows(
-        "SELECT COUNT(*), COUNT(CASE WHEN TABLE_TYPE = 'BASE TABLE' AND ENGINE = 'InnoDB' \
-         AND BINARY TABLE_NAME IN ('ai_guard_audit_decision', 'ai_guard_audit_event', \
-             'ai_guard_audit_state', 'review_authority_meta', 'runner_review_bindings', \
-             'ai_guard_worker', 'ai_guard_worker_attempt', 'ai_guard_worker_mutation', \
-             'ai_guard_worker_observation', 'ai_guard_worker_allocation', \
-             'ai_guard_supervision_meta', 'ai_guard_worker_supervision') THEN 1 END), \
-         COUNT(CASE WHEN TABLE_TYPE = 'BASE TABLE' AND ENGINE = 'InnoDB' \
-         AND BINARY TABLE_NAME IN ('egress_policy_meta', 'egress_policy_revisions', \
-             'egress_policy_heads', 'egress_policy_operations', 'egress_policy_reservations') THEN 1 END), \
-         NOT EXISTS (SELECT 1 FROM information_schema.ROUTINES WHERE BINARY ROUTINE_SCHEMA = BINARY DATABASE()) \
-         AND NOT EXISTS (SELECT 1 FROM information_schema.EVENTS WHERE BINARY EVENT_SCHEMA = BINARY DATABASE()) \
-         AND NOT EXISTS (SELECT 1 FROM information_schema.TRIGGERS WHERE BINARY TRIGGER_SCHEMA = BINARY DATABASE()) \
-         AND NOT EXISTS (SELECT 1 FROM information_schema.PARTITIONS \
-                         WHERE BINARY TABLE_SCHEMA = BINARY DATABASE() AND PARTITION_NAME IS NOT NULL) \
-         FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA = BINARY DATABASE()",
-        tx,
-    ).await?;
-    ensure!(
-        inventory_matches(&inventory, version),
-        "unexpected MySQL owned preparation objects"
-    );
+    require_inventory(tx, version).await?;
     verify_physical_structure(tx, version).await?;
     lock.verify(tx).await
 }
@@ -788,7 +803,11 @@ async fn verify_physical_structure(tx: &mut Transaction<'_>, version: u16) -> Re
          IF(OCTET_LENGTH(GENERATION_EXPRESSION) <= 512, GENERATION_EXPRESSION, NULL) \
          FROM information_schema.COLUMNS WHERE BINARY TABLE_SCHEMA = BINARY DATABASE() \
          ORDER BY BINARY TABLE_NAME, ORDINAL_POSITION",
-        COLUMNS.len() + workers::COLUMNS.len() + supervision::COLUMNS.len() + egress::COLUMNS.len(),
+        COLUMNS.len()
+            + workers::COLUMNS.len()
+            + supervision::COLUMNS.len()
+            + control::COLUMNS.len()
+            + egress::COLUMNS.len(),
         tx,
     )
     .await?;
@@ -803,7 +822,11 @@ async fn verify_physical_structure(tx: &mut Transaction<'_>, version: u16) -> Re
          AND s.INDEX_TYPE = 'BTREE' AND s.IS_VISIBLE = 'YES' AND s.EXPRESSION IS NULL \
          FROM information_schema.STATISTICS AS s WHERE BINARY s.TABLE_SCHEMA = BINARY DATABASE() \
          ORDER BY BINARY s.TABLE_NAME, BINARY s.INDEX_NAME, s.SEQ_IN_INDEX",
-        INDEXES.len() + workers::INDEXES.len() + supervision::INDEXES.len() + egress::INDEXES.len(),
+        INDEXES.len()
+            + workers::INDEXES.len()
+            + supervision::INDEXES.len()
+            + control::INDEXES.len()
+            + egress::INDEXES.len(),
         tx,
     )
     .await?;
@@ -844,6 +867,7 @@ async fn read_foreign_keys(connection: &mut impl Queryable) -> Result<Vec<Foreig
         FOREIGN_KEYS.len()
             + workers::FOREIGN_KEYS.len()
             + supervision::FOREIGN_KEYS.len()
+            + control::FOREIGN_KEYS.len()
             + egress::FOREIGN_KEYS.len(),
         connection,
     )
@@ -865,6 +889,7 @@ mod tests {
             .into_iter()
             .chain(workers::ddl().unwrap())
             .chain(supervision::ddl().unwrap())
+            .chain(control::ddl().unwrap())
             .chain(egress::ddl(version).unwrap());
             let mut installed: Vec<_> = ddl
                 .flat_map(str::lines)
@@ -877,18 +902,16 @@ mod tests {
     }
 
     #[test]
-    fn owned_common_inventory_requires_lifecycle_and_supervision_in_both_formats() {
-        for (version, egress) in [(14, 0), (15, 5)] {
-            assert!(inventory_matches(&[(12 + egress, 12, egress, 1)], version));
-            for partial in [5, 8, 10, 11] {
-                assert!(!inventory_matches(
-                    &[(partial + egress, partial, egress, 1)],
-                    version
-                ));
+    fn owned_inventory_requires_the_complete_control_catalogue_in_both_formats() {
+        for (version, required) in [(14, 30), (15, 35)] {
+            assert_eq!(expected_table_names(version).len(), required as usize);
+            assert!(inventory_matches(&[(required, required, 1)], required));
+            for partial in [5, 10, 12, 17, required - 1] {
+                assert!(!inventory_matches(&[(partial, partial, 1)], required));
             }
-            assert!(!inventory_matches(&[(12 + egress, 11, egress, 1)], version));
-            assert!(!inventory_matches(&[(13 + egress, 12, egress, 1)], version));
-            assert!(!inventory_matches(&[(12 + egress, 12, egress, 0)], version));
+            assert!(!inventory_matches(&[(required, required - 1, 1)], required));
+            assert!(!inventory_matches(&[(required + 1, required, 1)], required));
+            assert!(!inventory_matches(&[(required, required, 0)], required));
         }
     }
 
@@ -931,7 +954,12 @@ mod tests {
     #[test]
     fn owned_audit_manifest_rejects_column_and_index_drift() {
         let mut columns: Vec<Column> = expected_in_format(
-            &[&COLUMNS, &workers::COLUMNS, &supervision::COLUMNS],
+            &[
+                &COLUMNS,
+                &workers::COLUMNS,
+                &supervision::COLUMNS,
+                &control::COLUMNS,
+            ],
             &egress::COLUMNS,
             14,
             |row| row.0,
@@ -952,7 +980,7 @@ mod tests {
             )
         })
         .collect();
-        assert_eq!(columns.len(), 78);
+        assert_eq!(columns.len(), 153);
         assert!(columns_match(&columns, 14));
         let mut extended = columns.clone();
         extended.extend(egress::COLUMNS.map(|(t, c, ty, nullable, shape)| {
@@ -966,7 +994,7 @@ mod tests {
             )
         }));
         extended.sort_by(|left, right| left.0.cmp(&right.0));
-        assert_eq!(extended.len(), 104);
+        assert_eq!(extended.len(), 179);
         assert!(columns_match(&extended, 15));
         assert!(!columns_match(&extended, 14));
         for (version, columns) in [(14, &mut columns), (15, &mut extended)] {
@@ -1026,7 +1054,12 @@ mod tests {
             (table, name, column, position, 0, shape)
         });
         let mut indexes: Vec<Index> = expected_in_format(
-            &[&common, &workers::INDEXES, &supervision::INDEXES],
+            &[
+                &common,
+                &workers::INDEXES,
+                &supervision::INDEXES,
+                &control::INDEXES,
+            ],
             &egress::INDEXES,
             14,
             |row| row.0,
@@ -1043,7 +1076,7 @@ mod tests {
             )
         })
         .collect();
-        assert_eq!(indexes.len(), 40);
+        assert_eq!(indexes.len(), 93);
         assert!(indexes_match(&indexes, 14));
         let mut extended = indexes.to_vec();
         extended.extend(egress::INDEXES.map(|(t, n, c, pos, non_unique, shape)| {
@@ -1057,7 +1090,7 @@ mod tests {
             )
         }));
         extended.sort_by(|left, right| left.0.cmp(&right.0));
-        assert_eq!(extended.len(), 56);
+        assert_eq!(extended.len(), 109);
         assert!(indexes_match(&extended, 15));
         assert!(!indexes_match(&extended, 14));
         let key = extended
@@ -1148,7 +1181,12 @@ mod tests {
 
         let common = FOREIGN_KEYS.map(|(t, n, c, p, r, exact)| (t, n, c, p, r, 1, exact));
         let mut links: Vec<ForeignKey> = expected_in_format(
-            &[&common, &workers::FOREIGN_KEYS, &supervision::FOREIGN_KEYS],
+            &[
+                &common,
+                &workers::FOREIGN_KEYS,
+                &supervision::FOREIGN_KEYS,
+                &control::FOREIGN_KEYS,
+            ],
             &egress::FOREIGN_KEYS,
             14,
             |row| row.0,
@@ -1166,7 +1204,7 @@ mod tests {
             )
         })
         .collect();
-        assert_eq!(links.len(), 18);
+        assert_eq!(links.len(), 44);
         assert!(foreign_keys_match(&links, 14));
         let review_event = links
             .iter()
@@ -1206,13 +1244,18 @@ mod tests {
 
     #[test]
     fn owned_egress_manifest_rejects_wrong_format_and_composite_edges() {
-        assert!(!inventory_matches(&[(13, 12, 1, 1)], 14));
-        assert!(!inventory_matches(&[(16, 12, 4, 1)], 15));
-        assert!(!inventory_matches(&[(17, 12, 5, 1)], 14));
+        assert!(!inventory_matches(&[(31, 30, 1)], 30));
+        assert!(!inventory_matches(&[(34, 34, 1)], 35));
+        assert!(!inventory_matches(&[(35, 30, 1)], 30));
 
         let common = FOREIGN_KEYS.map(|(t, n, c, p, r, exact)| (t, n, c, p, r, 1, exact));
         let mut links: Vec<ForeignKey> = expected_in_format(
-            &[&common, &workers::FOREIGN_KEYS, &supervision::FOREIGN_KEYS],
+            &[
+                &common,
+                &workers::FOREIGN_KEYS,
+                &supervision::FOREIGN_KEYS,
+                &control::FOREIGN_KEYS,
+            ],
             &egress::FOREIGN_KEYS,
             15,
             |row| row.0,
@@ -1222,7 +1265,7 @@ mod tests {
             (t.into(), n.into(), c.into(), p.into(), r.into(), pos, exact)
         })
         .collect();
-        assert_eq!(links.len(), 27);
+        assert_eq!(links.len(), 53);
         assert!(foreign_keys_match(&links, 15));
         assert!(!foreign_keys_match(&links, 14));
         let scope_id = links
@@ -1245,6 +1288,7 @@ mod tests {
                     &expected_constraints(&clause),
                     &workers::CONSTRAINTS,
                     &supervision::CONSTRAINTS,
+                    &control::constraints(),
                 ],
                 &egress::CONSTRAINTS,
                 version,
@@ -1261,7 +1305,7 @@ mod tests {
                 )
             })
             .collect();
-            assert_eq!(constraints.len(), if version == 14 { 94 } else { 120 });
+            assert_eq!(constraints.len(), if version == 14 { 167 } else { 193 });
             assert!(constraints_match(&constraints, version));
             assert!(!constraints_match(
                 &constraints,

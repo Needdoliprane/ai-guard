@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 mod audit_manifest;
 mod audit_tables;
+mod control_genesis;
+mod control_manifest;
 mod egress_manifest;
 mod publication;
 #[cfg(test)]
