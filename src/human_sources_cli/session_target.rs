@@ -198,7 +198,7 @@ mod tests {
                 None,
                 Redactor::new(tokens.clone()),
             )?;
-            let digests = tokens
+            let digests: Vec<[u8; 32]> = tokens
                 .iter()
                 .map(|token| Sha256::digest(token.as_bytes()).into())
                 .collect();
