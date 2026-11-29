@@ -17,6 +17,29 @@ Si votre contexte autorise l’envoi et ne propose pas la vue Ressources, ouvrez
 
 L’implémentation actuelle couvre les opérations durables du plan de contrôle et les vues du dashboard. Les tests du composeur du broker utilisent un enfant stdio contrôlé et un vrai Store owned. Le raccord à l’admission supervisée de production et les parcours complets avec runtimes et fournisseurs restent ouverts. [Contrat de session](../../engineering/SESSION_CONTROL.fr.md) · [Gates de qualification](../../engineering/PRODUCTION_READINESS.md)
 
+## Provisionner une cible de session native
+
+Une installation owned native (SQLite 15 créée neuve) ne lance que des cibles de version 2. Une cible de version 2 porte son contenu d'exécution : le broker owned désigné (`broker_id`), le nom du profil privé de ce broker, l'identité opaque de la source autorisée et un gabarit de lancement fermé. Le gabarit fixe la commande, le profil, la référence et l'empreinte de l'image, les limites, le réseau, le preset de sécurité, le fournisseur et la capture de sortie. Le broker ne remplit que la session attribuée par le lancement et l'empreinte de la copie filtrée réelle. La première tranche native admet le fournisseur generic avec le réseau `none`, un preset batch sans logs moteur, sans credential, sans résolution de fournisseur ni egress ; toute autre combinaison est refusée.
+
+1. Arrêter le gateway, le dashboard, l'ingress et les brokers. La commande prend les verrous propriétaires ; un gateway actif la fait refuser.
+2. Écrire un fichier privé (mode `0600`) contenant une commande `ProvisionSessionLaunchTargetV1` : un nouvel `operation_id`, la révision précédente attendue (`0` pour une nouvelle cible) et l'enregistrement de la cible en `version: 2`, avec ses `launchers` humains triés et sa section `execution`. Le fichier ne nomme aucun chemin hôte ni credential.
+3. La publier avec les options explicites des sources owned du gateway :
+
+   ```sh
+   agentsandbox human-sources provision-session-target \
+     --human-sources-manifest /absolute/private/manifest.json \
+     --human-credentials-envelope /absolute/private/technical-credentials.json \
+     --tenants-file /absolute/private/tenants.json \
+     --human-control-config-revision <revision> \
+     --target-file /absolute/private/target.json \
+     --confirm-control-stopped
+   ```
+
+   La sortie standard est le reçu engagé, avec sa séquence et son empreinte d'audit. Relancer le même fichier rend le même reçu (`replayed: true`) ; un contenu différent sous le même `operation_id` est refusé comme conflit. Provisionner une nouvelle révision ferme tout lancement fait sur la précédente avant que son broker ne le réserve.
+4. Redémarrer le gateway. Seul le broker désigné peut lire les lancements de cette cible, par les routes d'exécution owned ; un autre broker, un autre tenant ou une entrée de catalogue de version 1 ne voit rien.
+
+**État actuel :** la commande de provisionnement, la validation de la cible et les lectures broker du matériel et de la boîte de lancements existent avec des tests hors ligne. L'exécution côté broker d'un lancement natif, la réservation supervisée et le reste de la chaîne arrivent dans les tranches suivantes. Linux et l'exécution runtime sont `NOT_RUN`.
+
 ## Préparer et confirmer sur SQLite Legacy
 
 Le CLI Legacy utilise un compte local nominatif et un contexte personnel doté de `launch_session`. L’opérateur provisionne une cible fixe pour ce compte et son organisation. Cette procédure couvre la préparation et la confirmation. L’admission par le broker et le démarrage par le runtime restent ouverts pour ce profil.

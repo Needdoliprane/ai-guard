@@ -17,6 +17,29 @@ If your context grants sending and has no Resources view, open **Sessions** and 
 
 The current implementation covers the durable control-plane operations and the dashboard views. The broker composition exercises a controlled stdio child and a real owned Store in tests. The bridge from supervised production admission and the end-to-end runtime and provider paths remain open. [Session contract](../../engineering/SESSION_CONTROL.md) · [Qualification gates](../../engineering/PRODUCTION_READINESS.md)
 
+## Provision a native session target
+
+A native owned installation (SQLite 15 created fresh) launches only version 2 targets. A version 2 target carries its execution content: the designated owned broker (`broker_id`), that broker's private profile name, the opaque identity of the authorized source, and a closed launch template. The template fixes the command, profile, image reference and digest, limits, network, security preset, provider and output capture. The broker fills in only the session assigned by the launch and the digest of the real filtered copy. The first native slice admits the generic provider with network `none`, a batch preset without engine logs, no credential, no provider resolution and no egress; any other combination is refused.
+
+1. Stop the gateway, dashboard, ingress and brokers. The command takes the owner locks; a running gateway makes it refuse.
+2. Write a private file (mode `0600`) holding one `ProvisionSessionLaunchTargetV1` command: a new `operation_id`, the expected previous revision (`0` for a new target), and the target record at `version: 2` with its sorted human `launchers` and its `execution` section. The file names no host path and no credential.
+3. Publish it with the explicit owned-source options of the gateway:
+
+   ```sh
+   agentsandbox human-sources provision-session-target \
+     --human-sources-manifest /absolute/private/manifest.json \
+     --human-credentials-envelope /absolute/private/technical-credentials.json \
+     --tenants-file /absolute/private/tenants.json \
+     --human-control-config-revision <revision> \
+     --target-file /absolute/private/target.json \
+     --confirm-control-stopped
+   ```
+
+   The standard output is the committed receipt with its audit sequence and hash. Running the same file again returns the same receipt (`replayed: true`); different content under the same `operation_id` is refused as a conflict. Provisioning a new revision closes every launch made on the previous one before its broker reserves it.
+4. Restart the gateway. Only the designated broker can read the launches of this target, through the owned execution routes; another broker, another tenant or a version 1 catalogue entry sees nothing.
+
+**Current state:** the provisioning command, the target validation and the broker reads of the launch material and inbox exist with offline tests. The broker-side execution of a native launch, the supervised reservation and the rest of the chain are delivered in later slices. Linux and runtime execution are `NOT_RUN`.
+
 ## Prepare and confirm on Legacy SQLite
 
 The Legacy CLI uses a local named account and a personal context with `launch_session`. The operator provisions a fixed target for that account and organization. This procedure covers preparation and confirmation. Broker admission and runtime startup remain open for this profile.

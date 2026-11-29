@@ -44,6 +44,8 @@ mod preparation;
 mod review_binding;
 #[cfg(test)]
 mod schema;
+#[cfg(unix)]
+mod session_target;
 #[cfg(test)]
 use activation::load_human_sources_activation;
 #[cfg(test)]
@@ -75,6 +77,9 @@ pub(crate) enum HumanSourcesCommand {
     ProvisionReviewBinding(review_binding::ProvisionReviewBindingArgs),
     /// Offline owned broker identity (proposal): enroll, rotate, revoke, resume, status.
     BrokerIdentity(broker_identity::BrokerIdentityArgs),
+    /// Publish one native session launch target with its execution content, offline.
+    #[cfg(unix)]
+    ProvisionSessionTarget(session_target::ProvisionSessionTargetArgs),
 }
 
 #[cfg(test)]
@@ -107,6 +112,8 @@ pub(crate) async fn run(args: HumanSourcesArgs) -> Result<()> {
             Ok(())
         }
         HumanSourcesCommand::BrokerIdentity(args) => broker_identity::run(args),
+        #[cfg(unix)]
+        HumanSourcesCommand::ProvisionSessionTarget(args) => session_target::run(args),
     }
 }
 
