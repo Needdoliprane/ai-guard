@@ -1,5 +1,30 @@
 # Validation courante
 
+## 29 novembre 2026 — Journal HTTP et contrôle des notices de publication
+
+Le gel `d1bac22b` (arbre `57231e17`) compile les trois cibles de test
+avec Cargo hors ligne en 244,263 s. Les douze sélecteurs Rust et le rejeu
+TypeScript des réponses HTTP passent. Le manifeste privé
+`49212ec50b3f752a339c011158ba06cf033d69a288ea86c14320c6babe1e02f8`
+couvre 53 pièces revérifiées.
+
+Le Journal valide l’ordre des événements reçus, la pagination sans
+chevauchement, les refus hors périmètre, l’invalidation des positions
+après réduction des droits et la reprise du flux SSE sans répétition.
+Quatre réponses issues du routeur Rust sur loopback avec un SQLite de
+recette sont relues par le client TypeScript. Le rejeu confirmé exécute
+un test et passe sans saut sur Node 25.6.1. Le contrôle Chromium du
+rendu et de la reprise clavier reste à exécuter.
+
+Les quatre sélecteurs de publication et les trois de l’exemple de
+prévol passent. Le CLI réel du gel exige un membre `NOTICE` non vide
+dans les archives synthétiques des quatre cibles. Le prévol accepte une
+notice libre et refuse le marqueur du mainteneur. Le workflow de
+publication doit transmettre la notice du commit sélectionné et la
+vérifier avant le tag. Ces tests exercent le CLI, le prévol et le
+câblage du workflow. L’exécution du workflow de publication reste
+ouverte, et la notice du dépôt attend la mention de copyright.
+
 ## 29 novembre 2026 — prévol Store16 composé avec l’installation HTTPS
 
 **PASS 10/10** sur macOS ARM64 au commit `3d6437264836757df94adb99370c81f5ab503b82`,

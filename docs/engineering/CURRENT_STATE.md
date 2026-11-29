@@ -1,5 +1,11 @@
 # Synthèse courante — 29 novembre 2026
 
+Sur `d1bac22b`, le Journal passe cinq sélecteurs du vrai gateway
+Rust et le rejeu d’une réponse paginée et de refus dans le client
+TypeScript. Les sept tests de notices et de gardes de publication
+passent sur le même gel. Chromium et la publication demeurent en cours
+de qualification. [Validation](VALIDATION.md#29-novembre-2026--journal-http-et-contrôle-des-notices-de-publication).
+
 Le candidat intègre l’installation OIDC HTTPS sur sources SQLite neuves.
 Le gel `7963cb65` passe quatre scénarios de préparation et de reprise et
 trois scénarios du vrai CLI de diagnostic. Le HTTPS exige une AC
