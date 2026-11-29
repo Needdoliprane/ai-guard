@@ -280,17 +280,23 @@ fn native_store16_cold_preflight_preserves_the_main_and_all_companion_names() ->
         let expected_header = if case == "wal" { [2, 2] } else { [1, 1] };
         assert_eq!(fs::read(&path)?[18..20], expected_header);
         assert_eq!(before.len(), if case.starts_with('-') { 2 } else { 1 });
-        let Err(error) = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+        let opened = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
             union.request()?,
             &BTreeMap::from([(source_id, limits)]),
-        ) else {
+        );
+        if case == "delete" {
+            // The cold source opens in its rollback journal and closes
+            // without a companion, ready for the next cold preflight.
+            drop(opened?);
+            assert_eq!(sqlite_fixture_entries(&path)?.len(), 1);
+            assert_eq!(fs::read(&path)?[18..20], [1, 1]);
+            assert_eq!(store16_head(&path)?.2, 1);
+            continue;
+        }
+        let Err(error) = opened else {
             anyhow::bail!("SQLite16 cold preflight returned a writer");
         };
         match case {
-            "delete" => assert_eq!(
-                error.downcast_ref(),
-                Some(&NativeStore16StartupRefusal::WriterUnavailable)
-            ),
             "wal" => assert_eq!(
                 error.to_string(),
                 "native SQLite16 preflight requires a cold rollback SQLite16 header"
@@ -417,10 +423,6 @@ fn native_store16_preflight_checks_every_tenant_before_any_writer() -> Result<()
             .ok_or_else(|| anyhow::anyhow!("SQLite16 startup returned a writer"))
     };
     let selected = BTreeMap::from([(a_id, a), (b_id, b)]);
-    assert_eq!(
-        refusal(&selected)?.downcast_ref(),
-        Some(&NativeStore16StartupRefusal::WriterUnavailable)
-    );
 
     // Change only the final source in the actual closure order.
     let last = union.closure.sources[1].source_id;
@@ -444,6 +446,18 @@ fn native_store16_preflight_checks_every_tenant_before_any_writer() -> Result<()
         assert_eq!(before[i].2, 0);
         assert_eq!(store16_head(path)?, before[i]);
         assert_eq!(fs::read(path)?, files[i]);
+    }
+    // With the exact limits, both tenants open through the owned startup.
+    let bundle =
+        HumanOwnedStartupBundle::open_native_sqlite_with_limits(union.request()?, &selected)?;
+    assert_eq!(bundle.stores.len(), 2);
+    drop(bundle);
+    for (i, path) in paths.iter().enumerate() {
+        let (seq, _, revision, journal) = store16_head(path)?;
+        assert_eq!(
+            (seq, revision, journal.as_str()),
+            (before[i].0 + 1, 1, "delete")
+        );
     }
     Ok(())
 }
@@ -501,20 +515,26 @@ fn native_store16_first_incarnation_respects_capacity_and_reopens_its_private_re
             };
             Ok(request)
         };
-        let assert_public_refusal = || -> Result<()> {
+        // Without room for its incarnation, the owned startup refuses the
+        // source before any write.
+        let assert_public_capacity_refusal = || -> Result<()> {
+            let head = store16_head(&path)?;
             let error = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
                 request_at_limit()?,
                 &selected,
             )
             .err()
-            .ok_or_else(|| anyhow::anyhow!("public SQLite16 writer was served"))?;
+            .ok_or_else(|| anyhow::anyhow!("an SQLite16 writer was served past its capacity"))?;
             assert_eq!(
-                error.downcast_ref(),
-                Some(&NativeStore16StartupRefusal::WriterUnavailable)
+                error.to_string(),
+                "audit capacity exhausted; preserve audit and contact operator"
             );
+            assert_eq!(store16_head(&path)?, head);
             Ok(())
         };
-        assert_public_refusal()?;
+        if spare == 0 {
+            assert_public_capacity_refusal()?;
+        }
         let preparation =
             OwnedStartupPreparation::acquire_with_limits(request_at_limit()?, true, &selected)?;
         let source = preparation.owner.source_token(source_id)?;
@@ -573,7 +593,7 @@ fn native_store16_first_incarnation_respects_capacity_and_reopens_its_private_re
         }
         let receipt = result?;
         assert_eq!(receipt.seq, head + 1);
-        assert_public_refusal()?;
+        assert_public_capacity_refusal()?;
         let reopened =
             OwnedStartupPreparation::acquire_with_limits(request_at_limit()?, true, &selected)?;
         let source = reopened.owner.source_token(source_id)?;
@@ -615,11 +635,11 @@ fn native_store16_preflight_refuses_an_inherited_worker_projection_without_writi
             .err()
             .ok_or_else(|| anyhow::anyhow!("SQLite16 preflight returned a writer"))
     };
-    // The valid source provisions the Owner lock and reaches the normal writer refusal.
-    assert_eq!(
-        preflight()?.downcast_ref(),
-        Some(&NativeStore16StartupRefusal::WriterUnavailable)
-    );
+    // The valid source provisions the Owner lock and opens through the owned startup.
+    drop(HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+        union.request()?,
+        &selected,
+    )?);
     let head = store16_head(&path)?;
     {
         let fixture = Connection::open_with_flags(
@@ -949,10 +969,10 @@ fn native_store16_cold_value_budget_refuses_an_oversized_authority_projection() 
             .err()
             .ok_or_else(|| anyhow::anyhow!("SQLite16 preflight returned a writer"))
     };
-    assert_eq!(
-        open()?.downcast_ref(),
-        Some(&NativeStore16StartupRefusal::WriterUnavailable)
-    );
+    drop(HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+        union.request()?,
+        &selected,
+    )?);
     let head = store16_head(&path)?;
     {
         let fixture = Connection::open_with_flags(
@@ -1063,10 +1083,14 @@ fn native_store16_preflight_bounds_supervision_genesis_and_extra_arm() -> Result
                 .err()
                 .ok_or_else(|| anyhow::anyhow!("SQLite16 preflight returned a writer"))
         };
-        assert_eq!(
-            preflight()?.downcast_ref(),
-            Some(&NativeStore16StartupRefusal::WriterUnavailable)
-        );
+        let open_owned = || -> Result<()> {
+            drop(HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+                union.request()?,
+                &selected,
+            )?);
+            Ok(())
+        };
+        open_owned()?;
         let open_fixture = || {
             Connection::open_with_flags(
                 &path,
@@ -1079,10 +1103,7 @@ fn native_store16_preflight_bounds_supervision_genesis_and_extra_arm() -> Result
             Store::append_native16_worker_admission_for_test(&tx)?;
             tx.commit()?;
             fixture.close().map_err(|(_, error)| error)?;
-            assert_eq!(
-                preflight()?.downcast_ref(),
-                Some(&NativeStore16StartupRefusal::WriterUnavailable)
-            );
+            open_owned()?;
         }
         let head = store16_head(&path)?;
         let fixture = open_fixture()?;
@@ -1190,5 +1211,49 @@ fn native_preflight_proof_is_kept_only_for_store15_in_a_mixed_store16_union() ->
     drop(store16_token);
     preparation.owner.begin_close();
     drop(preparation);
+    Ok(())
+}
+
+/// G05 store16-open (d): a native Store16 opens through the owned startup,
+/// receives one incarnation per startup and reopens in its rollback journal
+/// without companions, so each later cold preflight admits it again. The
+/// same union without its tenant limits is still refused before the Owner.
+#[test]
+fn native_store16_opens_through_the_owned_startup_and_reopens_in_its_rollback_journal() -> Result<()>
+{
+    let (_temporary, directory) = private_directory()?;
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 2,
+        max_retained_flows: 5,
+    };
+    let descriptor = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
+    let source_id = descriptor.source_id;
+    let path = descriptor.storage_binding.path();
+    let selected = BTreeMap::from([(source_id, limits)]);
+    let union = StartupTestUnion::new(&directory, vec![descriptor], None)?;
+    let (genesis, _, revision, journal) = store16_head(&path)?;
+    assert_eq!((revision, journal.as_str()), (0, "delete"));
+    for incarnation in [1_i64, 2] {
+        let bundle =
+            HumanOwnedStartupBundle::open_native_sqlite_with_limits(union.request()?, &selected)?;
+        assert_eq!(bundle.stores.len(), 1);
+        assert!(bundle.stores.contains_key(&source_id));
+        drop(bundle);
+        let (seq, _, revision, journal) = store16_head(&path)?;
+        assert_eq!(
+            (seq, revision, journal.as_str()),
+            (genesis + incarnation, incarnation, "delete")
+        );
+        assert_eq!(sqlite_fixture_entries(&path)?.len(), 1);
+        assert_eq!(fs::read(&path)?[18..20], [1, 1]);
+    }
+    let Err(refused) = HumanOwnedStartupBundle::open_native_sqlite(union.request()?) else {
+        anyhow::bail!("SQLite16 without its tenant limits returned a writer");
+    };
+    assert_eq!(
+        refused.to_string(),
+        "native SQLite16 preflight requires explicit tenant limits"
+    );
+    assert_eq!(store16_head(&path)?.2, 2);
     Ok(())
 }

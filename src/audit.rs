@@ -2106,8 +2106,12 @@ impl Store {
             admission.check_event(tx, &event)?;
         }
         let schema = if physical_schema == 16 {
-            // Outside creation, only the verified startup CAS can finance an incarnation.
-            if !matches!(&class, capacity::Class::OwnedIncarnation(_)) {
+            // Outside creation, only the verified startup CAS can finance an
+            // incarnation until the owned startup retains this source. Its
+            // later appends come from the scoped transactions of that source.
+            if !matches!(&class, capacity::Class::OwnedIncarnation(_))
+                && self.review_authority.is_none()
+            {
                 anyhow::ensure!(
                     self.backing.created_here()
                         && tx.query_row(

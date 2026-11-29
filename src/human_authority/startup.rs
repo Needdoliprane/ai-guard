@@ -158,7 +158,6 @@ fn check_setup_publication(
 /// Public, data-free reasons for stopping native SQLite16 before any writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeStore16StartupRefusal {
-    WriterUnavailable,
     AttributedReplayRequired,
     AuthenticationPreflightUnavailable,
 }
@@ -166,9 +165,6 @@ pub enum NativeStore16StartupRefusal {
 impl std::fmt::Display for NativeStore16StartupRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::WriterUnavailable => {
-                "Native SQLite16 catalogue, source binding and inactive E2 history verified. The service writer is unavailable."
-            }
             Self::AttributedReplayRequired => {
                 "Native SQLite16 startup requires attributed replay of E2 activity."
             }
@@ -304,13 +300,13 @@ impl HumanOwnedStartupBundle {
             .sources
             .iter()
             .any(|source| source.kind == HumanSourceKindV1::AuthenticationLedger);
-        let refusal = if has_auth {
-            NativeStore16StartupRefusal::AuthenticationPreflightUnavailable
-        } else {
-            NativeStore16StartupRefusal::WriterUnavailable
-        };
-        preflight.owner.begin_close();
-        Err(refusal.into())
+        if has_auth {
+            preflight.owner.begin_close();
+            return Err(NativeStore16StartupRefusal::AuthenticationPreflightUnavailable.into());
+        }
+        // Every Store16 of the union passed its cold preflight under this
+        // Owner; the owned startup now opens them as it opens a Store15.
+        preflight.open(|| Ok(()))
     }
 }
 

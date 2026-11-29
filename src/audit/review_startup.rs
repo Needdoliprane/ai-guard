@@ -149,10 +149,24 @@ impl OpeningAuthority<'_> {
         tenant: &str,
     ) -> anyhow::Result<()> {
         let required_format = self.bound_descriptor_format(backing, db, tenant)?;
-        if !matches!(required_format, 14 | 15) {
+        if !(matches!(required_format, 14 | 15)
+            || (required_format == 16 && self.admits_native16()))
+        {
             return Err(ReviewAuthorityFailure::Required.into());
         }
         Ok(())
+    }
+
+    /// Only the native owned startup opens a Store16 (G05 store16-open);
+    /// maintenance never does.
+    fn admits_native16(&self) -> bool {
+        matches!(
+            self,
+            Self::Startup {
+                require_native: true,
+                ..
+            }
+        )
     }
 
     fn verify(&self, backing: &StoreStorage, db: &Connection, tenant: &str) -> anyhow::Result<()> {
@@ -175,7 +189,7 @@ impl OpeningAuthority<'_> {
                 _ => false,
             },
             Self::Startup { source, .. } => {
-                matches!(format, 14 | 15)
+                matches!(format, 14..=16)
                     && u32::try_from(format).ok() == Some(source.descriptor().required_format)
             }
         })?;
@@ -561,7 +575,15 @@ fn open_review(
     anyhow::ensure!(max_events <= i64::MAX as u64, "invalid audit capacity");
     authority.check()?;
     let (kind, format, ..) = authority.descriptor_fields();
-    Store::validate_review_startup_profile(kind, format, None)?;
+    // A native Store16 reaches this writer only from the owned startup, whose
+    // cold preflight has checked the configured tenant limits against this
+    // source under the same Owner. The writer replays the limits recorded by
+    // the native genesis (G05 store16-open).
+    let native16 =
+        kind == HumanSourceKindV1::TenantStore && format == 16 && authority.admits_native16();
+    if !native16 {
+        Store::validate_review_startup_profile(kind, format, None)?;
+    }
     let (backing, _initialization) = StoreStorage::open_existing(path)?;
     probe_review(&backing, tenant, &authority, None, probe, |_, _| Ok(()))?;
     let mut db = Connection::open_with_flags(
@@ -574,8 +596,18 @@ fn open_review(
     // its journal mode. The writer's first transaction below verifies the
     // whole contents before the Store exists, so before any effect.
     authority.verify_with(&backing, &db, tenant, Contents::CatalogOnly)?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
+    if native16 {
+        // The next startup's cold preflight reads a rollback-journal main
+        // without companions, so a Store16 keeps its persisted DELETE mode.
+        db.execute_batch(
+            "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;",
+        )?;
+        let journal: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        require(journal == "delete")?;
+    } else {
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
         PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=16777216;")?;
+    }
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     authority.verify(&backing, &tx, tenant)?;
     let state = prepared_review_state(&tx)?;
