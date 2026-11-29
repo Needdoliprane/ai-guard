@@ -206,6 +206,20 @@ pub(in crate::audit) fn inherited_format(db: &Connection) -> anyhow::Result<i64>
     Ok(physical)
 }
 
+/// The first receipt and the E2 limits committed by the genesis of a native
+/// Store16. A Store15 profile or a source without native origin is refused.
+pub(in crate::audit) fn native16_origin(
+    db: &Connection,
+) -> anyhow::Result<(AuthorityReceiptV1, Source16EgressLimitsV1)> {
+    let (creation, first) = read_creation(db)?.context("missing native format16 origin")?;
+    match creation.profile {
+        FreshTenantProfile::Store16(limits) => Ok((first, limits)),
+        FreshTenantProfile::Store15 => {
+            anyhow::bail!("format16 differs from the initial tenant profile")
+        }
+    }
+}
+
 /// Both directions matter: migrated markers cannot describe a native origin.
 pub(super) fn verify_genesis_origin(
     db: &Connection,

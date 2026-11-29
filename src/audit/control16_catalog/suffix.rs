@@ -147,18 +147,27 @@ fn verify_inactive_with(
 
 /// Establish the native E2 origin and its complete audit on this snapshot.
 /// Descriptive readers must still validate the projections they consume.
+/// The caller holds the snapshot: an open read or write transaction.
 pub(in crate::audit) fn verified_audit_prefix(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     first: &AuthorityReceiptV1,
     limits: Source16EgressLimitsV1,
 ) -> anyhow::Result<AuthorityReceiptV1> {
-    verified_audit_prefix_with(tx, limits, |_| Ok(first.clone()))
+    checked_audit_prefix(tx, limits, || Ok(first.clone()))
 }
 
 fn verified_audit_prefix_with(
     tx: &Transaction<'_>,
     limits: Source16EgressLimitsV1,
     source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
+) -> anyhow::Result<AuthorityReceiptV1> {
+    checked_audit_prefix(tx, limits, || source_first(tx))
+}
+
+fn checked_audit_prefix(
+    tx: &Connection,
+    limits: Source16EgressLimitsV1,
+    source_first: impl FnOnce() -> anyhow::Result<AuthorityReceiptV1>,
 ) -> anyhow::Result<AuthorityReceiptV1> {
     // Both the catalogue and the Owner read the inherited genesis. Admit its
     // ordinary tables before applying byte guards to physical columns.
@@ -207,7 +216,7 @@ fn verified_audit_prefix_with(
     )?;
     anyhow::ensure!(complete, SuffixFailure::IncompleteHistory);
     validate_native16_catalog(tx)?;
-    let first = source_first(tx)?;
+    let first = source_first()?;
     let genesis = fresh_tenant::flow_genesis::verify_prefix(tx, &first, limits)?;
     exact(Store::check_integrity(tx)?.valid)?;
     Ok(genesis)

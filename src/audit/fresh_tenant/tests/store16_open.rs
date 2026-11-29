@@ -63,3 +63,54 @@ fn the_catalog_admits_a_native_store16_and_the_legacy_opener_still_refuses_it() 
     assert!(validate_schema(&db, false).is_err());
     Ok(())
 }
+
+/// (b) The complete control validation of a native Store16 replays its
+/// inherited projections after its E2 prefix, in an open transaction and on
+/// an autocommit connection, again after a reopen. It refuses a projection
+/// row that its audit does not prove, and a Store15 under a format 16 header
+/// has no native Store16 origin.
+#[test]
+fn control_validation_replays_a_native_store16_and_refuses_an_unproven_projection()
+-> anyhow::Result<()> {
+    let root = private_directory()?;
+    let path = root.path().join("A.sqlite");
+    store16(&path, "A")?;
+    for _ in 0..2 {
+        let mut db = open_file(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        control::validate(&db)?;
+        let tx = db.transaction()?;
+        control::validate(&tx)?;
+        tx.commit()?;
+    }
+    let mut db = open_file(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = db.transaction()?;
+    assert_eq!(
+        tx.execute(
+            "INSERT INTO worker_mutations(operation_id,worker_id,action,input_hash,event_seq)
+             SELECT ?1,NULL,'fixture',?2,seq FROM events WHERE kind='control.egress_flow.genesis'",
+            rusqlite::params![Uuid::new_v4().to_string(), "ab".repeat(32)],
+        )?,
+        1
+    );
+    let refused = control::validate(&tx)
+        .err()
+        .context("an unproven projection row was admitted")?;
+    assert_eq!(
+        refused.to_string(),
+        "control projection differs from audit: worker_mutations"
+    );
+    tx.rollback()?;
+    control::validate(&db)?;
+    drop(db);
+
+    let forged = root.path().join("B.sqlite");
+    create(&forged, Uuid::new_v4())?;
+    open_file(&forged, OpenFlags::SQLITE_OPEN_READ_WRITE)?.pragma_update(
+        None,
+        "user_version",
+        16,
+    )?;
+    let db = open_file(&forged, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    assert!(control::validate(&db).is_err());
+    Ok(())
+}

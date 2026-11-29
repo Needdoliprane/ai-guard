@@ -303,7 +303,26 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     #[cfg(test)]
     super::content_check_probe::record(super::content_check_probe::Check::Control);
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    validate_projections(db, version, None, false)
+    if version != 16 {
+        return validate_projections(db, version, None, false);
+    }
+    // The E2 prefix and the inherited replay read one SQLite snapshot: the
+    // caller's transaction, or a read transaction opened for this check.
+    if db.is_autocommit() {
+        let tx = Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Deferred)?;
+        validate_native16(&tx)?;
+        tx.rollback()?;
+        return Ok(());
+    }
+    validate_native16(db)
+}
+
+/// A native Store16 replays its inherited projections after its verified E2
+/// prefix, with the limits its own genesis committed (G05 store16-open).
+fn validate_native16(db: &Connection) -> anyhow::Result<()> {
+    let (first, limits) = fresh_tenant::native16_origin(db)?;
+    let genesis = control16_catalog::suffix::verified_audit_prefix(db, &first, limits)?;
+    replay_native16_projections(db, &genesis, false)
 }
 
 /// The constructor replays the inherited ledger before the first flow event.
@@ -929,7 +948,7 @@ pub(in crate::audit) fn verify_native16_projection_rows(
 }
 
 fn replay_native16_projections(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     genesis: &AuthorityReceiptV1,
     bound_supervision: bool,
 ) -> anyhow::Result<()> {
