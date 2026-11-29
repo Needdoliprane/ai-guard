@@ -136,8 +136,10 @@ jobs:
             fi
             rc=0 start=$SECONDS
             timeout --kill-after=10s 900s "$exe" "$selector" --exact --test-threads=1 > "$log" 2>&1 || rc=$?
-            if (( rc == 0 )) && grep -Fxq "test $selector ... ok" "$log" \
-                && grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then
+            # The selector was listed exactly once above, so a zero exit with a one-test
+            # summary is the pass criterion. Tests that write outside libtest's capture
+            # (CLI stdout, direct stderr, other threads) can split the per-test "... ok" line.
+            if (( rc == 0 )) && grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then
               printf 'case=%s target=%s status=PASS seconds=%s selector=%s\n' "$i" "$target" "$((SECONDS - start))" "$selector" >> "$receipt"
               passed=$((passed + 1))
             else
