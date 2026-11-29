@@ -378,12 +378,23 @@ the recipe hold exactly:
 These fixture grants are recipe-only and never part of an installation. The
 fixture account ends the dedicated session, plants a foreign trigger and
 makes the Review projection diverge, which both the opening and
-`--verify-chain` must refuse.
+`--verify-chain` must refuse. MySQL 8.4 enables binary logging by default,
+so the disposable server's administrator sets
+`log_bin_trust_function_creators = 1` for the fixture trigger; this setting
+is recipe-only too. Each recipe publishes its own fresh source: drop and
+recreate both schemas between recipes.
 
 ```sh
-AI_GUARD_MYSQL_OWNED_RUNTIME_QA_CONFIG="$QA_MYSQL_PRIVATE_DIR/runtime-qa.json" \
-  cargo test --locked --offline --test mysql_owned_runtime -- \
+export AI_GUARD_MYSQL_OWNED_RUNTIME_QA_CONFIG="$QA_MYSQL_PRIVATE_DIR/runtime-qa.json"
+cargo test --locked --offline --test mysql_owned_runtime -- \
   --ignored --exact owned_runtime_store_reopens_extends_and_closes_its_epoch --test-threads=1
+# After recreating both schemas:
+cargo test --locked --offline --test mysql_owned_runtime -- --ignored --exact \
+  owned_startup::owned_human_startup_opens_the_mysql_source_and_records_its_incarnation --test-threads=1
+# After recreating both schemas again:
+cargo test --locked --offline --bin agentsandbox -- --ignored --exact \
+  gateway_config::human_sources::tests::mysql_gateway::owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_closed \
+  --test-threads=1
 ```
 
 This recipe covers the Store and the opening of the source by the retained

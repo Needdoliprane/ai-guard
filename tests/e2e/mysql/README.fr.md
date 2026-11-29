@@ -388,12 +388,23 @@ de fixture. Les comptes de la recette détiennent exactement :
 Ces droits de fixture sont propres à la recette et n’appartiennent jamais à
 une installation. Le compte de fixture termine la session dédiée, pose un
 trigger étranger et fait diverger la projection Review, que l’ouverture et
-`--verify-chain` doivent refuser.
+`--verify-chain` doivent refuser. MySQL 8.4 active le journal binaire par
+défaut : l’administrateur du serveur jetable règle donc
+`log_bin_trust_function_creators = 1` pour le trigger de fixture, réglage
+lui aussi propre à la recette. Chaque recette publie sa propre source neuve :
+supprimer et recréer les deux schémas entre deux recettes.
 
 ```sh
-AI_GUARD_MYSQL_OWNED_RUNTIME_QA_CONFIG="$QA_MYSQL_PRIVATE_DIR/runtime-qa.json" \
-  cargo test --locked --offline --test mysql_owned_runtime -- \
+export AI_GUARD_MYSQL_OWNED_RUNTIME_QA_CONFIG="$QA_MYSQL_PRIVATE_DIR/runtime-qa.json"
+cargo test --locked --offline --test mysql_owned_runtime -- \
   --ignored --exact owned_runtime_store_reopens_extends_and_closes_its_epoch --test-threads=1
+# Après avoir recréé les deux schémas :
+cargo test --locked --offline --test mysql_owned_runtime -- --ignored --exact \
+  owned_startup::owned_human_startup_opens_the_mysql_source_and_records_its_incarnation --test-threads=1
+# Après avoir recréé à nouveau les deux schémas :
+cargo test --locked --offline --bin agentsandbox -- --ignored --exact \
+  gateway_config::human_sources::tests::mysql_gateway::owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_closed \
+  --test-threads=1
 ```
 
 Cette recette couvre le Store et l’ouverture de la source par le
