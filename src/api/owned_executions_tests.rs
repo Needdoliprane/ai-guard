@@ -669,14 +669,11 @@ async fn a_launch_closes_when_its_target_grant_deadline_or_initiator_no_longer_a
 }
 
 /// A refusal of the owned proof itself, before any launch data is read: the
-/// binding no longer authenticates, or its grant no longer authorizes.
+/// binding still authenticates, but its grant (revoked, or replaced by a new
+/// incarnation's) no longer authorizes it.
 fn assert_proof_refused(status: StatusCode, body: &Value, context: &str) {
-    let code = body["error"]["code"].as_str().unwrap_or_default();
-    assert!(
-        (status == StatusCode::FORBIDDEN && code == Code::Forbidden.code())
-            || (status == StatusCode::UNAUTHORIZED && code == Code::AuthenticationRequired.code()),
-        "{context}: {status} {body}"
-    );
+    assert_eq!(status, StatusCode::FORBIDDEN, "{context}: {body}");
+    assert_execution_refusal(body, Code::Forbidden, context);
     assert!(body.get("execution").is_none(), "{context}: {body}");
 }
 
