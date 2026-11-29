@@ -2073,8 +2073,13 @@ async fn stream(
                 // gateway stays healthy, a busy poll publishes nothing and moves
                 // no position; the next one repeats every check. A refusal
                 // (401/403) is never skipped, and a closing gateway ends at once.
-                Err((status,_)) if owned && status == StatusCode::SERVICE_UNAVAILABLE && busy < OWNED_STREAM_BUSY_POLLS
-                    && state.owned_human.as_ref().is_some_and(|owned| owned.healthy()) => {busy += 1;},
+                Err((status,Json(_error))) if owned && status == StatusCode::SERVICE_UNAVAILABLE && busy < OWNED_STREAM_BUSY_POLLS
+                    && state.owned_human.as_ref().is_some_and(|owned| owned.healthy()) => {
+                    // Test builds name the skipped refusal so a lane receipt keeps it.
+                    #[cfg(test)]
+                    eprintln!("Error: owned stream poll skipped {_error}");
+                    busy += 1;
+                },
                 Err((status,Json(error))) => {
                     // Still busy after the bound on a healthy gateway: a
                     // disconnection the dashboard reopens from its last

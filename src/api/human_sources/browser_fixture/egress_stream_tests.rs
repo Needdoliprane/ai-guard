@@ -266,6 +266,25 @@ async fn journal() -> Journal {
     }
 }
 
+/// Failure evidence for a missing live batch, phrased so the lane receipt keeps
+/// it: whether a fresh recent read lists the event, and the stream receipts.
+async fn missing_batch(
+    journal: &Journal,
+    bearer: &str,
+    context: &str,
+    event_id: &str,
+    got: String,
+) -> String {
+    let (status, page) = get(&journal.router, bearer, RECENT, Some(context)).await;
+    let listed = page["items"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item["metadata"]["id"] == event_id));
+    format!(
+        "assertion: no live batch; stream={got}; recent status={status} lists_event={listed}; stream_receipts={}",
+        stream_receipts(&journal.connection)
+    )
+}
+
 /// The first recent page of one account: its context and its sealed live start.
 async fn live_start(journal: &Journal, bearer: &str) -> (String, String, Value) {
     let context = personal_context(&journal.router, bearer).await;
@@ -351,12 +370,22 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
         .await
         .unwrap();
     assert_eq!(revoked.state(), EgressPolicyStateV1::RevokeRequested);
-    let (event, batch) = owner_stream
-        .next(Duration::from_secs(30))
-        .await
-        .expect("the new session event is delivered")
-        .expect("the stream stays open");
-    assert_eq!(event, "human_audit", "{batch}");
+    let delivered = owner_stream.next(Duration::from_secs(30)).await;
+    let Ok(Some((event, batch))) = delivered else {
+        let got = format!("{delivered:?}");
+        panic!(
+            "{}",
+            missing_batch(
+                &journal,
+                &journal.owner,
+                &owner_context,
+                revoked.event_id(),
+                got
+            )
+            .await
+        );
+    };
+    assert_eq!(event, "human_audit", "assertion: {batch}");
     assert_eq!(batch["view"], "metadata");
     assert_eq!(batch["context_id"], owner_context.as_str());
     let items = batch["items"].as_array().unwrap();
@@ -445,10 +474,17 @@ async fn owned_stream_withholds_a_batch_read_before_an_identity_change() {
         .egress_revoke_policy(&journal.revoke)
         .await
         .unwrap();
-    tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(30)))
+    let paused = tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(30)))
         .await
-        .unwrap()
-        .expect("the poll read the new batch");
+        .unwrap();
+    if paused.is_err() {
+        drop(release);
+        let got = format!("{:?}", stream.next(Duration::from_secs(5)).await);
+        panic!(
+            "{}",
+            missing_batch(&journal, &journal.owner, &context, revoked.event_id(), got).await
+        );
+    }
     assert_eq!(
         stream_receipts(&journal.connection),
         before + 1,
