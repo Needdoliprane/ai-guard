@@ -327,7 +327,11 @@ impl OwnedTenant {
             RetentionFailure::new(code::RANGE_INVALID, "--max-events must be 1 to 1000000")
         );
         let request = opener(owned, max_events)?;
-        let mut matching = request.configuration.sources.iter().filter(|source| {
+        // The published closure names the tenant sources; acquire verifies
+        // the request against this same manifest before any opening.
+        let closure =
+            crate::human_authority::HumanAuthorityClosureV1::from_bytes(request.manifest.bytes())?;
+        let mut matching = closure.sources.iter().filter(|source| {
             source.kind == HumanSourceKindV1::TenantStore
                 && source.tenant_id.as_deref() == Some(tenant_id)
         });
