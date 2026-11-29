@@ -114,6 +114,25 @@ function workerCorrelationNotice(source: Source<WorkerWindow>): string | null {
   if (source.phase === "forbidden") return "Lecture du registre des workers refusée : correspondance inconnue.";
   return source.value === null ? "Registre des workers non chargé : correspondance inconnue." : null;
 }
+function brokerWorkerDescription(source: Source<WorkerWindow>, count: number): string {
+  const window = source.value;
+  if (!window) {
+    const state = {
+      idle: "Registre des workers non lu",
+      loading: "Lecture du registre des workers en cours",
+      error: "Lecture du registre des workers en échec",
+      forbidden: "Lecture du registre des workers refusée",
+      not_granted: "Registre des workers non accordé",
+      unavailable: "Profil workers indisponible",
+      ready: "Fenêtre de workers absente",
+    }[source.phase];
+    return `${state} : associations inconnues`;
+  }
+  const scope = source.stale ? `dans la dernière fenêtre de workers conservée · données périmées · page la plus ancienne lue le ${clockTime(window.oldestReadAt)}` :
+    "dans la fenêtre de workers chargée";
+  const result = count === 0 ? "Aucune association" : count === 1 ? "1 worker associé" : `${count} workers associés`;
+  return `${result} ${scope}${window.hasMore ? " · autres pages inconnues" : ""}`;
+}
 /** The result line of a list. It can take the focus; it is not a live region: the banner region says its count. */
 function summaryLine() { const node = el("p", "sv-summary"); node.tabIndex = -1; return node; }
 const cadenceLabel = (value: number) => value === 0 ? "Manuel" : value >= 60000 ? `${value / 60000} min` : `${value / 1000} s`;
@@ -433,13 +452,13 @@ export class SupervisionView {
   }
 
   #groups(): FleetGroup[] { return joinFleet(this.#store.state.brokers.value?.items ?? null, this.#store.state.workers.value?.items ?? []); }
-  #brokerRow(group: FleetGroup, item: HumanBroker, windowNote: string, more: boolean) {
-    const heartbeat = item.last_heartbeat; const loaded = !!this.#store.state.workers.value;
+  #brokerRow(group: FleetGroup, item: HumanBroker, description: string) {
+    const heartbeat = item.last_heartbeat;
     const associated = group.workers.length ?
-      el("div", "sv-links", el("p", "", `${group.workers.length} worker(s) associé(s) ${windowNote}`),
+      el("div", "sv-links", el("p", "", description),
         el("p", "muted", "Association historique d’autorité · ne prouve pas l’exécution par ce broker."),
         action("Voir ces workers", `sv-broker-workers-${group.key}`, () => this.#filterBroker(group.key))) :
-      el("p", "muted", loaded ? `Aucune association ${windowNote}${more ? " · autres pages inconnues" : ""}` : windowNote);
+      el("p", "muted", description);
     return tableRow(cell("Broker", el("p", "mono sv-id", item.broker_id), el("p", "muted", `Incarnation ${item.incarnation_id}`)),
       cell("État du bail", badge(brokerStateLabel[item.state], item.state === "current" ? "neutral" : "amber"),
         item.state === "stale" ? el("p", "muted", "Broker déconnecté possible · dernier bail périmé, état runtime inconnu") : null,
@@ -455,15 +474,13 @@ export class SupervisionView {
   }
   #renderBrokers() {
     const state = this.#store.state; const brokers = state.brokers; const groups = this.#groups();
-    const windowNote = state.workers.phase === "unavailable" ? "Profil workers indisponible : associations inconnues" :
-      state.workers.phase === "not_granted" ? "Registre des workers non accordé : associations inconnues" :
-      state.workers.value ? "dans la fenêtre de workers chargée" : "fenêtre de workers non lue : associations inconnues";
-    const more = !!state.workers.value?.hasMore;
     const listed = groups.filter((group) => group.broker);
     const matching = new Set(filterBrokers(listed.map((group) => group.broker!), this.#preferences.brokers.text).map((item) => item.broker_id));
     const shown = listed.filter((group) => matching.has(group.key));
-    syncRows(this.#brokerTable.body, shown.map((group) => ({ key: group.key, signature: `${signatureOf(group.broker!)}\n${group.workers.length}\n${windowNote}\n${more}`,
-      build: () => this.#brokerRow(group, group.broker!, windowNote, more) })));
+    syncRows(this.#brokerTable.body, shown.map((group) => {
+      const description = brokerWorkerDescription(state.workers, group.workers.length);
+      return { key: group.key, signature: `${signatureOf(group.broker!)}\n${description}`, build: () => this.#brokerRow(group, group.broker!, description) };
+    }));
     if (brokers.value) setText(this.#brokerTable.caption, `Brokers enregistrés · évaluation serveur du ${formatBrokerDate(brokers.value.evaluatedAt, true)}${
       brokers.value.profile ? ` · profil ${brokers.value.profile} · compte limité à la page · checkpoints déclarés partiels` : ""}${brokers.value.hasMore ? " · d’autres pages existent, voir le registre Brokers" : ""}`);
     this.#counts.brokers = brokers.value ? `${shownOfLoaded("brokers", shown.length, listed.length)}.` : "";
@@ -672,7 +689,8 @@ export class SupervisionView {
     ];
   }
   #brokerDetail(item: HumanBroker, group: FleetGroup | undefined): (HTMLElement | null)[] {
-    const window = this.#store.state.brokers.value; const heartbeat = item.last_heartbeat; const count = group?.workers.length ?? 0;
+    const state = this.#store.state;
+    const window = state.brokers.value; const heartbeat = item.last_heartbeat; const count = group?.workers.length ?? 0;
     return [
       definition([["État du bail", brokerStateLabel[item.state]], ["Incarnation courante", item.incarnation_id], ["Révision de l’autorisation", item.grant_revision],
         ["Révision du heartbeat", item.heartbeat_revision], ["Autorisation accordée", formatBrokerDate(item.granted_at, true)], ["Expiration de l’autorisation", formatBrokerDate(item.not_after, true)],
@@ -683,9 +701,8 @@ export class SupervisionView {
       ...(item.owned ? [definition([["Profil", "human_broker_registry_owned_v1"], ["Durée du bail autorisée", `${item.owned.lease_seconds} s`],
         ["Horloge", item.owned.clock_uncertain ? "Incertaine pour le heartbeat ou le checkpoint" : "Aucune incertitude signalée par le contrôle"],
         ...checkpointFacts(item).map(([label, value]): [string, string] => [label, label === "Réception du checkpoint" || label === "Expiration du checkpoint" ? formatBrokerDate(value, true) : value])])] : []),
-      el("p", "muted", this.#store.state.workers.phase === "unavailable" ? "Profil workers indisponible : associations et activité inconnues. Les références du checkpoint ne sont pas un inventaire de workers." :
-        this.#store.state.workers.phase === "not_granted" ? "Registre des workers non accordé : associations inconnues." :
-        `${count} worker(s) de la fenêtre chargée portent une association d’autorité vers ce broker. Elle est historique et ne prouve pas l’exécution par ce broker ; l’inventaire runtime reste inconnu.`),
+      el("p", "muted", brokerWorkerDescription(state.workers, count)),
+      count ? el("p", "muted", "Association historique d’autorité · le broker d’exécution et l’inventaire runtime restent inconnus.") : null,
       count ? action("Voir ces workers", "sv-detail-broker-workers", () => this.#filterBroker(item.broker_id)) : null,
       // The receipt changes with every read: on its own line, it is the only part of this detail a refresh replaces.
       window ? el("p", "muted", `Reçu durable de cette lecture : ${window.receipt.audit_event_id} · ${formatBrokerDate(window.receipt.received_at, true)}. Un reçu atteste l’enregistrement de la lecture, pas une exécution.`) : null,
