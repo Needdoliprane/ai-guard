@@ -258,21 +258,24 @@ impl MysqlTarget {
         store.with_owned_source(request)
     }
 
+    /// The operator names exactly the owned source that the gateway registry
+    /// declares; without that declaration no identity is accepted.
     pub(crate) fn validate_owned_source_request(
         &self,
         request: &MysqlOwnedPreparationRequest<'_>,
     ) -> Result<()> {
-        if let Some(expected) = self.owned_source_request(request.tenant_id) {
-            anyhow::ensure!(
-                request.namespace_id == expected.namespace_id
-                    && request.schema_version == expected.schema_version
-                    && request.server_uuid == expected.server_uuid
-                    && request.operation_id == expected.operation_id
-                    && request.installation_id == expected.installation_id
-                    && request.source_id == expected.source_id,
-                MysqlPreparationProfileRefusal::OwnedSourceMismatch
-            );
-        }
+        let expected = self
+            .owned_source_request(request.tenant_id)
+            .ok_or(MysqlPreparationProfileRefusal::OwnedSourceRequired)?;
+        anyhow::ensure!(
+            request.namespace_id == expected.namespace_id
+                && request.schema_version == expected.schema_version
+                && request.server_uuid == expected.server_uuid
+                && request.operation_id == expected.operation_id
+                && request.installation_id == expected.installation_id
+                && request.source_id == expected.source_id,
+            MysqlPreparationProfileRefusal::OwnedSourceMismatch
+        );
         Ok(())
     }
 
@@ -560,6 +563,7 @@ pub(crate) enum MysqlPreparationProfileRefusal {
     SharedGatewayUser,
     TargetMismatch,
     OwnedSourceMismatch,
+    OwnedSourceRequired,
 }
 
 #[cfg(feature = "mysql-storage")]
@@ -576,6 +580,9 @@ impl std::fmt::Display for MysqlPreparationProfileRefusal {
             }
             Self::OwnedSourceMismatch => {
                 "MySQL publication must match the owned source declared in the gateway registry"
+            }
+            Self::OwnedSourceRequired => {
+                "MySQL publication requires the owned source declared as storage.owned_source in the gateway registry"
             }
         })
     }
@@ -1458,6 +1465,16 @@ mod tests {
         assert_eq!(
             refusal.downcast_ref::<MysqlPreparationProfileRefusal>(),
             Some(&MysqlPreparationProfileRefusal::OwnedSourceMismatch)
+        );
+        // Without the gateway's declaration, no publication identity passes.
+        let mut undeclared = target.clone();
+        undeclared.owned_source = None;
+        let refusal = undeclared
+            .validate_owned_source_request(&target.owned_source_request("tenant-a").unwrap())
+            .unwrap_err();
+        assert_eq!(
+            refusal.downcast_ref::<MysqlPreparationProfileRefusal>(),
+            Some(&MysqlPreparationProfileRefusal::OwnedSourceRequired)
         );
 
         operator_storage["owned_source"] = mysql_owned_source_fixture(14);
