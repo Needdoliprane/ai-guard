@@ -114,7 +114,7 @@ async fn fresh_auth5_validates_native_profile_and_one_use_intent_under_the_curre
         )?;
         GatewayState::for_owned_human_sources(
             prepared.bundle,
-            prepared.credentials,
+            prepared.credentials.context("owned envelope")?,
             tenants
                 .iter()
                 .map(|t| {

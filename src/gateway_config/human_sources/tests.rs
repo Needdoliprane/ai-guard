@@ -448,7 +448,7 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
         )?;
         let state = GatewayState::for_owned_human_sources(
             loaded.bundle,
-            loaded.credentials,
+            loaded.credentials.context("owned envelope")?,
             tenants
                 .iter()
                 .map(|tenant| {

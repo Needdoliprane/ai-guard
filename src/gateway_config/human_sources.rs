@@ -149,13 +149,9 @@ fn load_owned_tenants_from_registry(
     Ok((tenants, token_files))
 }
 
-pub struct PreparedOwnedSources {
-    pub bundle: HumanOwnedStartupBundle,
-    pub credentials: PrivateFile,
-}
-
-/// The gateway's opened union. The envelope is absent exactly when every
-/// tenant is an owned MySQL tenant, which has no runner/viewer credential.
+/// The opened union. The envelope is absent exactly when every tenant is an
+/// owned MySQL tenant, which has no runner/viewer credential; a maintenance
+/// opening always has it.
 pub struct OwnedGatewaySources {
     pub bundle: HumanOwnedStartupBundle,
     pub credentials: Option<PrivateFile>,
@@ -232,15 +228,13 @@ impl ResolvedOwnedSources {
 
     /// Maintenance opening: SQLite tenant sources and their envelope only,
     /// without activating the serving execution authority (G11 F).
-    pub(crate) fn open_maintenance(self) -> Result<PreparedOwnedSources> {
+    pub(crate) fn open_maintenance(self) -> Result<OwnedGatewaySources> {
         self.require_file_sources_only()?;
-        let opened = self.open_union(false)?;
-        Ok(PreparedOwnedSources {
-            bundle: opened.bundle,
-            credentials: opened
-                .credentials
-                .context("owned human credential envelope required")?,
-        })
+        anyhow::ensure!(
+            self.credentials.is_some(),
+            "owned human credential envelope required"
+        );
+        self.open_union(false)
     }
 
     /// Gateway opening of the whole union, MySQL tenant sources included,
@@ -434,7 +428,7 @@ pub fn load_owned_sources(
     control_revision: u64,
     mapping_revision: Option<u64>,
     redactor: Redactor,
-) -> Result<PreparedOwnedSources> {
+) -> Result<OwnedGatewaySources> {
     let result = (|| -> Result<_> {
         resolve_owned_sources(
             manifest_path,
