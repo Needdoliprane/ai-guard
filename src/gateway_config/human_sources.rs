@@ -1,9 +1,9 @@
 //! One public configuration digest producer shared with future offline tools.
 //! No DTO, digest, pathname or expected binding is a source authenticator.
 use super::*;
-use agentsandbox::audit::retention::cli::OWNED_STARTUP_REFUSED;
 #[cfg(test)]
 use agentsandbox::human_authority::canonical_public_json_v1;
+use agentsandbox::human_authority::startup::OWNED_STARTUP_REFUSED;
 pub(crate) use agentsandbox::human_authority::{
     ResolvedHumanOidcPublicV1, public_control_digest_v1, public_oidc_digest_v1,
 };

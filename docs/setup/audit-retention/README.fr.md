@@ -123,7 +123,7 @@ Exécuter chaque commande avec le compte de contrôle et les mêmes `--max-event
      --archive-dir "$ARCHIVES/segment-1" --confirm-control-stopped
    ```
 
-   `apply` recalcule le plan dans sa transaction et refuse avec `plan_mismatch` si quoi que ce soit a changé. Il écrit et relit l’archive avant de retirer quoi que ce soit.
+   `apply` recalcule le plan dans sa transaction et refuse avec `plan_mismatch` si quoi que ce soit a changé ; sur une base native, des incarnations de démarrage écrites après la tête planifiée sont le seul changement accepté (voir [Base native V1 d’un tenant](#base-native-v1-dun-tenant)). Il écrit et relit l’archive avant de retirer quoi que ce soit.
    Si la réponse se perd ou si `retention_commit_unconfirmed` apparaît, conserver l’archive et relancer la même commande. Une fois le plan enregistré et l’archive vérifiés, la commande restitue le reçu d’origine sans effectuer une nouvelle récupération. Si le reçu reste indéterminé, exécuter `verify` avec l’archive et examiner son résultat avant de planifier un nouvel `apply`.
 5. **Préserver l’archive.** Copier le répertoire d’archive vers deux emplacements durables et noter son `manifest_sha256` par un autre canal. Supprimer une archive rend son préfixe invérifiable.
 6. **Vérifier**, puis redémarrer le plan de contrôle :
@@ -189,7 +189,7 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 | `policy_invalid` | La politique est mal formée, conserve moins de 24 heures ou liste les classes dans le désordre | Corriger la politique |
 | `nothing_to_reclaim` | Aucun événement de la plage admise n’est encore récupérable | Attendre, ou revoir la politique |
 | `range_invalid` | `--through-seq` est hors de la plage admise | Planifier à nouveau |
-| `plan_mismatch` | La base a changé depuis la relecture du plan | Planifier à nouveau |
+| `plan_mismatch` | La base a changé depuis la relecture du plan : un événement autre qu’une incarnation de démarrage, ou plus de 1 024 d’entre elles, suit la tête planifiée | Planifier à nouveau |
 | `archive_destination_not_new` | Le chemin d’archive existe | Choisir un nouveau chemin |
 | `archive_destination_unavailable` | Le parent manque ou n’est pas un répertoire privé | Créer un parent privé (`0700`) |
 | `archive_destination_reserved` | L’archive partage le parent physique de SQLite et son nom est réservé par SQLite ou contient des caractères hors ASCII | Choisir un nom ASCII en dehors de l’espace de noms SQLite ou un autre parent privé |
@@ -218,5 +218,6 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 - La sélection en lecture seule d’un worker clos pour le scellement **n’est pas servie sur une base native** (`NOT_RUN`) : elle n’a aucun appelant natif, et son refus d’un export en attente attend l’admission native des workers supervisés (éléments d’ingénierie F/R1).
 - `reclaim_referenced_event` reste un refus défensif commun aux deux chemins. Aucun état natif ne l’atteint, car chaque projection référence des événements structurels jamais récupérés ; aucun test ne l’exerce.
 - Chaque commande, y compris en lecture (`plan`, `verify`, `export`, `audit-backup create`), enregistre un événement d’incarnation dans la base du tenant choisi, au-delà de son budget ordinaire. Un autre tenant à son plafond physique absolu ne bloque plus cette maintenance. Un tenant dont la propre base a atteint son plafond physique absolu ne peut pas être ouvert, même seul, car l’ouverture exige cette incarnation ; un mode d’ouverture qui n’en enregistre aucune est un suivi (`NOT_RUN`).
+- Lorsque `apply` accepte un plan examiné à une tête antérieure, son enregistrement de rétention conserve le hash du plan examiné mais pas cette tête : le hash ne peut être recalculé qu’à partir de la sortie `plan` de l’opérateur, à conserver avec l’archive.
 - L’ouverture des sources possédées exige encore l’enveloppe privée des credentials techniques (`--human-credentials-envelope`) que le gateway exige aujourd’hui. Ces commandes n’en utilisent aucun jeton ; l’enveloppe part avec le retrait des credentials techniques partagés (éléments d’ingénierie R19/R20).
 - Un refus d’ouverture des sources possédées est une erreur opérationnelle (code de sortie `1`) dont le message ne nomme aucune valeur privée ; conserver les sources, le manifeste et les credentials, et vérifier les mêmes éléments que pour un refus de démarrage du gateway.

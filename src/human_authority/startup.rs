@@ -313,6 +313,10 @@ impl HumanOwnedStartupBundle {
     }
 }
 
+/// The path-free message of a refused owned opening, shared by the gateway
+/// and the offline maintenance commands.
+pub const OWNED_STARTUP_REFUSED: &str = "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks.";
+
 /// An owned union opened for the offline maintenance of one tenant Store
 /// (`audit-retention`, `audit-backup`). It holds every owner lock of the
 /// union, but only the selected Store is opened, receives an incarnation and

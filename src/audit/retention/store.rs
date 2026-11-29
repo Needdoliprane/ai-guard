@@ -670,6 +670,24 @@ enum PlannedHead {
 /// How many trailing incarnation records a reviewed plan may precede.
 const MAX_TRAILING_INCARNATIONS: usize = 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only lower bound on the walk, to reach its cap with few openings.
+    pub(super) static TRAILING_CAP: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_TRAILING_INCARNATIONS) };
+}
+
+fn trailing_cap() -> usize {
+    #[cfg(test)]
+    {
+        TRAILING_CAP.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_TRAILING_INCARNATIONS
+    }
+}
+
 /// Accept the reviewed plan of `request` against `planned`, the same plan
 /// recomputed at the current head. On an owned source the reviewed plan may
 /// name an earlier head: it is accepted only if that head is still in the
@@ -701,7 +719,7 @@ fn accept_reviewed_plan(
     let keep = i64::try_from(request.policy.keep_recent_events)?;
     let mut candidate = planned.plan.clone();
     let mut following = planned.plan.head_seq;
-    for _ in 0..MAX_TRAILING_INCARNATIONS {
+    for _ in 0..trailing_cap() {
         let kind: String =
             db.query_row("SELECT kind FROM events WHERE seq=?1", [following], |row| {
                 row.get(0)

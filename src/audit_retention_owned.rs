@@ -8,7 +8,8 @@
 //! so no technical token feeds the redaction dictionary here, exactly as on
 //! the historical `--data` path.
 use crate::gateway_config::{human_sources::resolve_owned_sources, load_owned_tenants};
-use agentsandbox::audit::retention::cli::{Completed, OWNED_STARTUP_REFUSED};
+use agentsandbox::audit::retention::cli::Completed;
+use agentsandbox::human_authority::startup::OWNED_STARTUP_REFUSED;
 use agentsandbox::{
     audit::retention::cli::OwnedSourceArgs, human_authority::startup::HumanOwnedStartupRequest,
     redaction::Redactor,

@@ -123,7 +123,7 @@ Run every command as the control account, with the same `--max-events` and `--au
      --archive-dir "$ARCHIVES/segment-1" --confirm-control-stopped
    ```
 
-   `apply` recomputes the plan inside its transaction and refuses with `plan_mismatch` if anything changed. It writes and re-reads the archive before it removes anything.
+   `apply` recomputes the plan inside its transaction and refuses with `plan_mismatch` if anything changed; on a native Store, startup incarnation records written after the planned head are the only accepted change (see [Native V1 tenant Store](#native-v1-tenant-store)). It writes and re-reads the archive before it removes anything.
    If the response is lost or `retention_commit_unconfirmed` is reported, keep the archive and retry the same command. Once the recorded plan and the archive both verify, the command returns the original receipt without reclaiming again. If it cannot confirm the receipt, run `verify` with the archive and review the result before planning another apply.
 5. **Preserve the archive.** Copy the archive directory to two durable locations and record its `manifest_sha256` out of band. Deleting an archive makes its prefix unverifiable.
 6. **Verify**, then restart the control plane:
@@ -189,7 +189,7 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 | `policy_invalid` | The policy is malformed, keeps less than 24 hours or lists classes out of order | Fix the policy |
 | `nothing_to_reclaim` | No event of the admitted range can be reclaimed yet | Wait, or review the policy |
 | `range_invalid` | `--through-seq` is outside the admitted range | Plan again |
-| `plan_mismatch` | The store changed since the plan was reviewed | Plan again |
+| `plan_mismatch` | The store changed since the plan was reviewed: an event other than a startup incarnation record, or more than 1,024 of them, follows the planned head | Plan again |
 | `archive_destination_not_new` | The archive path exists | Choose a new path |
 | `archive_destination_unavailable` | The parent is missing or not a private directory | Create a private parent (`0700`) |
 | `archive_destination_reserved` | The archive shares the physical SQLite parent and its name is reserved by SQLite or uses non-ASCII characters | Choose an ASCII name outside the SQLite namespace or another private parent |
@@ -218,5 +218,6 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 - The read-only selection of a closed worker for sealing is **not served on a native Store** (`NOT_RUN`): it has no native caller, and its refusal of a pending export waits for native supervised worker admission (engineering items F/R1).
 - `reclaim_referenced_event` stays as a defensive refusal shared by both paths. No native state reaches it, because every projection references structural events that are never reclaimed; no test exercises it.
 - Every command, read-only ones included (`plan`, `verify`, `export`, `audit-backup create`), records one incarnation event in the selected tenant Store, beyond its ordinary budget. Another tenant at its absolute physical cap no longer blocks this maintenance. A tenant whose own Store has reached its absolute physical cap cannot be opened, even alone, because the opening needs that incarnation; an opening mode that records none is a follow-up (`NOT_RUN`).
+- When `apply` accepts a plan reviewed at an earlier head, its retention record stores the reviewed plan hash but not that head: the hash can be recomputed only from the operator's `plan` output, which should be kept with the archive.
 - Opening the owned sources still requires the private technical credential envelope (`--human-credentials-envelope`) that the gateway requires today. These commands use no token from it; the envelope leaves with the removal of the shared technical credentials (engineering items R19/R20).
 - A refused opening of the owned sources is an operational error (exit status `1`) whose message names no private value; preserve the sources, manifest and credentials and check the same items as for a refused gateway start.

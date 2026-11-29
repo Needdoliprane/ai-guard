@@ -12,7 +12,7 @@ use super::{
     RetentionReceiptV1, SealBrokerHeadV1,
     failure::refusal,
     ledger,
-    store::{OwnedEpochs, TEST_POINT, TestPoint},
+    store::{OwnedEpochs, RetentionPlanV1, TEST_POINT, TRAILING_CAP, TestPoint},
 };
 use crate::{
     audit::{Store, audit_head, review_authority::ReviewAuthorityFailure},
@@ -654,7 +654,7 @@ fn a_native_backup_proof_refuses_a_resealed_copy_whose_chain_ledger_or_format_di
     );
     reseal(&chain, |_| {});
     assert_eq!(backup_code(&chain, "A"), Some("backup_invalid"));
-    assert!(backup_cause(&chain, "A").contains("chain"));
+    assert!(backup_cause(&chain, "A").starts_with("chain"));
 
     // A retention ledger row that its applied event does not account for.
     let ledger = homes.path().join("backup-ledger");
@@ -1400,4 +1400,129 @@ fn a_backup_manifest_with_a_non_canonical_source_id_is_invalid() {
         backup_code(&directory, "A"),
         Some("backup_manifest_invalid")
     );
+}
+
+/// The kinds of tenant A's events after `seq`, read from its file.
+fn kinds_after(fixture: &NativeFixture, seq: i64) -> Vec<String> {
+    let db = rusqlite::Connection::open_with_flags(
+        fixture.source("A").storage_binding.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let mut statement = db
+        .prepare("SELECT kind FROM events WHERE seq>?1 ORDER BY seq")
+        .unwrap();
+    statement
+        .query_map([seq], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn the_walk_over_trailing_incarnations_stops_at_its_cap() {
+    let (fixture, homes) = closed_installation();
+    let reviewed = offline_plan(&fixture, homes.path());
+    // Two more openings, then apply's own: three incarnations to walk over.
+    drop(fixture.open());
+    drop(fixture.open());
+    TRAILING_CAP.with(|cap| cap.set(2));
+    let first = homes.path().join("segment-cap-2");
+    let (exit, refused) = offline_apply(&fixture, homes.path(), &reviewed, &first);
+    assert_eq!(
+        (exit, refused["code"].as_str()),
+        (2, Some("plan_mismatch")),
+        "{refused}"
+    );
+    assert!(!first.exists());
+    // The next apply's opening makes four; a cap of four reaches the head.
+    TRAILING_CAP.with(|cap| cap.set(4));
+    let (exit, applied) = offline_apply(
+        &fixture,
+        homes.path(),
+        &reviewed,
+        &homes.path().join("segment-cap-4"),
+    );
+    TRAILING_CAP.with(|cap| cap.set(1024));
+    assert_eq!(exit, 0, "{applied}");
+    assert_eq!(segments(&fixture.open(), "A"), 1);
+}
+
+#[test]
+fn the_walk_refuses_a_head_that_the_policy_would_not_have_admitted() {
+    let (fixture, homes) = closed_installation();
+    let policy = policy_file(homes.path());
+    let (exit, planned, _) = offline(
+        &fixture,
+        &[
+            "audit-retention",
+            "plan",
+            "--policy",
+            &policy,
+            "--without-signed-checkpoints",
+            "--confirm-control-stopped",
+        ],
+    );
+    assert_eq!(exit, 0, "{planned}");
+    // A hash forged for the same segment at head = last_seq, which
+    // keep_recent_events (1) never admits; only incarnation records follow
+    // last_seq, so without that bound the walk would reach it.
+    let mut forged: RetentionPlanV1 = serde_json::from_value(planned["plan"].clone()).unwrap();
+    let last = forged.last_seq;
+    assert!(
+        kinds_after(&fixture, last)
+            .iter()
+            .all(|kind| kind == "control.review_authority.incarnation")
+    );
+    let db = rusqlite::Connection::open_with_flags(
+        fixture.source("A").storage_binding.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    forged.head_hash = db
+        .query_row("SELECT hash FROM events WHERE seq=?1", [last], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    drop(db);
+    forged.head_seq = last;
+    let reviewed = (last.to_string(), forged.sha256());
+    let (exit, refused) = offline_apply(
+        &fixture,
+        homes.path(),
+        &reviewed,
+        &homes.path().join("segment-forged"),
+    );
+    assert_eq!(
+        (exit, refused["code"].as_str()),
+        (2, Some("plan_mismatch")),
+        "{refused}"
+    );
+    assert_eq!(segments(&fixture.open(), "A"), 0);
+}
+
+#[test]
+fn an_ordinary_event_right_after_the_planned_head_refuses_plan_mismatch() {
+    let (fixture, homes) = closed_installation();
+    // Plan and an ordinary event in the same opening: no incarnation
+    // separates the planned head from that event.
+    let reviewed = {
+        let opened = fixture.open();
+        let planned = plan(&opened, "A").unwrap();
+        opened.seed_events("A", vec![activity(800)]);
+        assert_eq!(
+            kinds_after(&fixture, planned.plan.head_seq).len(),
+            1,
+            "the ordinary event directly follows the planned head"
+        );
+        (planned.plan.last_seq.to_string(), planned.plan_sha256)
+    };
+    let archive = homes.path().join("segment-right-after");
+    let (exit, refused) = offline_apply(&fixture, homes.path(), &reviewed, &archive);
+    assert_eq!(
+        (exit, refused["code"].as_str()),
+        (2, Some("plan_mismatch")),
+        "{refused}"
+    );
+    assert!(!archive.exists());
 }
