@@ -653,6 +653,16 @@ fn log_presence_stopped(profile: &str, error: PresenceError, secrets: &[String])
     );
 }
 
+fn write_bounded_broker_diagnostic(event: &Value) {
+    if let Ok(mut line) = serde_json::to_vec(event)
+        && line.len() < 256
+    {
+        line.push(b'\n');
+        // A short or failed write cannot change a broker decision or start a retry.
+        let _ = std::io::Write::write(&mut std::io::stderr(), &line);
+    }
+}
+
 /// Run the real leased broker. No service is installed and no business process
 /// is ever executed on the host. SIGINT/SIGTERM closes admissions; the distinct
 /// helper retains every armed stop and its original deadline.
@@ -2324,20 +2334,14 @@ impl Service {
             if let Err(code) = self.require_starts().await {
                 // Best-effort diagnostic only; the existing durable rejection
                 // below remains authoritative. No free-form error is emitted.
-                if let Ok(mut diagnostic) = serde_json::to_vec(&json!({
+                write_bounded_broker_diagnostic(&json!({
                     "version": 1,
                     "component": "broker",
                     "event": "launch_admission_refused",
                     "stage": "start_gate",
                     "operation_id": operation,
                     "reason_code": code,
-                })) && diagnostic.len() < 256
-                {
-                    diagnostic.push(b'\n');
-                    // One bounded, fallible attempt; even a short write must
-                    // not change the refusal or add a retry/owner.
-                    let _ = std::io::Write::write(&mut std::io::stderr(), &diagnostic);
-                }
+                }));
                 return Err(code);
             }
             if job.cancel.current() != preparation_generation {
@@ -3504,12 +3508,12 @@ impl Service {
         let report = Arc::clone(report);
         let stop = stop.clone();
         let (results, mut received) = mpsc::channel(1);
+        let (accepted, diagnostics) = oneshot::channel::<Vec<(Uuid, u64)>>();
         // Every read and its nested blocking work stays off the writer's pool.
         // Expiring the receiver leaves the preparation permit with the owner.
         if std::thread::Builder::new()
             .name("broker-full3-terminal".into())
             .spawn(move || {
-                let _capacity = capacity;
                 let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .max_blocking_threads(1)
@@ -3564,27 +3568,50 @@ impl Service {
                         {
                             continue;
                         }
-                        if !within_budget() || results.send(operation).await.is_err() {
+                        let source = (evidence.operation_id(), evidence.head().revision());
+                        if !within_budget() || results.send(source).await.is_err() {
                             break;
                         }
                     }
                 });
                 // Tokio may still own blocking I/O after an inner timeout.
                 drop(runtime);
+                drop(capacity);
+                // Only observations accepted within the read deadline reach stderr. A
+                // slow operator sink holds neither the recovery permit nor the handoff.
+                if let Ok(observations) = diagnostics.blocking_recv() {
+                    for (operation, revision) in observations {
+                        write_bounded_broker_diagnostic(&json!({
+                            "version": 1,
+                            "component": "broker",
+                            "event": "worker_terminal_observed",
+                            "source": "full3_guardian",
+                            "operation_id": operation,
+                            "source_head_revision": revision,
+                            "native_start": "unknown",
+                        }));
+                    }
+                }
             })
             .is_err()
         {
             return;
         }
-        while let Ok(Some(operation)) = tokio::time::timeout_at(deadline, received.recv()).await {
+        // The fixed recovery report contributes at most one pair per eligible job.
+        let mut observations = Vec::new();
+        while let Ok(Some((operation, revision))) =
+            tokio::time::timeout_at(deadline, received.recv()).await
+        {
             if Instant::now() >= deadline {
                 break;
             }
             if let Some(job) = jobs.known(operation) {
                 // The original START needs reconciliation before publication.
                 job.result(Some(BrokerErrorCodeV1::NeedsReconciliation));
+                observations.push((operation, revision));
             }
         }
+        let _ = accepted.send(observations);
     }
 
     async fn restore_named_import_stops(&self, report: &Arc<StopRecoveryReportV1>) -> bool {
