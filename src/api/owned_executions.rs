@@ -8,11 +8,12 @@
 //! target. Without them it refuses before any body, Store or audit work, like
 //! every other owned target the public router does not admit.
 //!
-//! Refusals are the closed execution envelope only. The launch inbox and the
-//! launch material are wired; a member whose Store operation is not wired in
-//! this build answers `operation_not_available`: it never falls back to a
-//! presence route, a legacy runner route or another member, and it releases
-//! no quota, starts nothing and records nothing.
+//! Refusals are the closed execution envelope only. The launch and STOP
+//! inboxes, the launch material and the provider activity are wired; a member
+//! whose Store operation is not wired in this build answers
+//! `operation_not_available`: it never falls back to a presence route, a
+//! legacy runner route or another member, and it releases no quota, starts
+//! nothing and records nothing.
 use super::*;
 use super::{
     auth::owned_broker_supervision::execution::OwnedBrokerExecutionWork,
@@ -24,6 +25,7 @@ use crate::{
         OwnedExecutionErrorCodeV1 as Code,
     },
     control::session_execution::OwnedLaunchInboxRequestV1,
+    provider_activity::wire::OwnedProviderActivityRequestV1,
 };
 
 pub(super) fn routes() -> Router<GatewayState> {
@@ -133,6 +135,33 @@ async fn operate(
                 .await?;
             published(route, &material)
         }
+        Operation::ProviderActivity => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: OwnedProviderActivityRequestV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            // Pure validation for the routed worker, then the request screen
+            // and the tenant ingestion budget, all before any Store work.
+            request
+                .validate(&worker_id)
+                .map_err(|_| Code::InvalidRequest)?;
+            if !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_ingestion(request.events.len())?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    store
+                        .owned_provider_activity(
+                            access, window, facts, broker, &worker_id, &request,
+                        )
+                        .map(Ok)
+                })
+                .await?;
+            published(route, &result)
+        }
         Operation::InitialDecision
         | Operation::SupervisedReservation
         | Operation::WorkerTransition
@@ -143,8 +172,7 @@ async fn operate(
         | Operation::HelperObservation
         | Operation::HelperCleanup
         | Operation::ExportRequest
-        | Operation::ExecutionEvents
-        | Operation::ProviderActivity => Err(Code::OperationNotAvailable),
+        | Operation::ExecutionEvents => Err(Code::OperationNotAvailable),
     }
 }
 

@@ -292,7 +292,10 @@ async fn enrolled_owned_brokers_are_admitted_and_every_unwired_member_refuses_cl
         for target in targets() {
             if matches!(
                 target.operation(),
-                Operation::LaunchInbox | Operation::LaunchMaterial | Operation::StopInbox
+                Operation::LaunchInbox
+                    | Operation::LaunchMaterial
+                    | Operation::StopInbox
+                    | Operation::ProviderActivity
             ) {
                 // Wired members: their own tests below.
                 continue;
@@ -903,5 +906,148 @@ async fn a_launch_closes_for_every_way_its_initiator_loses_the_right() -> anyhow
         .map(|entry| entry.launch_operation_id)
         .collect();
     assert_eq!(listed, vec![fixture.launches.a_open.operation_id]);
+    Ok(())
+}
+
+/// A provider-activity batch of `count` declared adapter records stamped for
+/// `worker`, as the broker's spool forwards them, with `text` as content.
+fn activity_batch(
+    worker: uuid::Uuid,
+    text: &str,
+    count: u64,
+) -> crate::provider_activity::wire::OwnedProviderActivityRequestV1 {
+    use crate::provider_activity::wire::{
+        OwnedProviderActivityEventV1, OwnedProviderActivityRequestV1,
+    };
+    let attempt = uuid::Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0009).to_string();
+    let session = uuid::Uuid::new_v4().to_string();
+    OwnedProviderActivityRequestV1 {
+        version: 1,
+        attempt_id: attempt.clone(),
+        events: (1..=count)
+            .map(|seq| {
+                let mut event = crate::model::Event::new("message.declared");
+                event.source = "claude-adapter".into();
+                event.provenance = "declared".into();
+                event.coverage = "native".into();
+                event.session_id = Some(session.clone());
+                event.data = json!({"text": text, "activity": {
+                    "version": 1, "channel": "stdout", "record_seq": seq,
+                    "client": "claude-code", "interactive": false,
+                    "client_version_label": null, "worker_id": worker.to_string(),
+                    "attempt_id": attempt, "received_at": "2026-11-29T12:00:00.000Z"
+                }});
+                OwnedProviderActivityEventV1 { seq, event }
+            })
+            .collect(),
+    }
+}
+
+fn activity_path(worker: uuid::Uuid) -> String {
+    Target::worker(Operation::ProviderActivity, worker)
+        .unwrap()
+        .path()
+}
+
+/// The provider-activity member refuses, under the execution envelope and
+/// without appending anything, a body without its JSON media type, an invalid
+/// batch, a batch stamped for another worker, a batch carrying the broker's
+/// own bearer, and a worker that is not in the broker's grant.
+#[tokio::test]
+async fn the_provider_activity_member_refuses_before_any_effect() -> anyhow::Result<()> {
+    let fixture = super::fixture::NativeBrokerFixture::new()?;
+    let router = super::super::control_transport::router(fixture.state.clone());
+    let bearer = &fixture.broker_a.bearer;
+    let worker = uuid::Uuid::new_v4();
+    let path = activity_path(worker);
+    let heads = fixture.audit_heads()?;
+    let request = axum::http::Request::post(&path)
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(serde_json::to_vec(&activity_batch(
+            worker, "declared", 1,
+        ))?))?;
+    let response = router.clone().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), 16_384).await?;
+    assert_execution_refusal(
+        &serde_json::from_slice(&bytes)?,
+        Code::InvalidRequest,
+        "a batch without its JSON media type",
+    );
+    for (body, status, code, context) in [
+        (
+            json!({"version": 1}),
+            StatusCode::BAD_REQUEST,
+            Code::InvalidRequest,
+            "an incomplete batch",
+        ),
+        (
+            serde_json::to_value(activity_batch(uuid::Uuid::new_v4(), "declared", 1))?,
+            StatusCode::BAD_REQUEST,
+            Code::InvalidRequest,
+            "a batch stamped for another worker",
+        ),
+        (
+            serde_json::to_value(activity_batch(worker, bearer, 1))?,
+            StatusCode::BAD_REQUEST,
+            Code::InvalidRequest,
+            "a batch carrying the broker bearer",
+        ),
+        (
+            serde_json::to_value(activity_batch(worker, "declared", 1))?,
+            StatusCode::FORBIDDEN,
+            Code::Forbidden,
+            "a worker outside the broker grant",
+        ),
+    ] {
+        let (actual, answer) = exchange(&router, "POST", &path, bearer, Some(body)).await;
+        assert_eq!(actual, status, "{context}: {answer}");
+        assert_execution_refusal(&answer, code, context);
+        assert_eq!(
+            fixture.audit_heads()?,
+            heads,
+            "{context}: a refusal appends nothing"
+        );
+    }
+    Ok(())
+}
+
+/// Each submitted event takes one slot of the tenant's ingestion budget (200
+/// per second, shared with every other ingestion) after pure validation and
+/// before the Store. The window is held open in this test, without relying on
+/// machine throughput: 137 used slots admit 63 more events, not 64.
+#[tokio::test]
+async fn provider_activity_takes_the_tenant_ingestion_budget_before_the_store() -> anyhow::Result<()>
+{
+    let fixture = super::fixture::NativeBrokerFixture::new()?;
+    let router = super::super::control_transport::router(fixture.state.clone());
+    let bearer = &fixture.broker_a.bearer;
+    let tenant = fixture
+        .state
+        .tenants
+        .iter()
+        .find(|tenant| tenant.tenant_id == super::fixture::TENANT_A)
+        .expect("tenant A serves its broker");
+    let hold = |used: u32| {
+        *tenant.ingestion_rate.lock().unwrap() =
+            (std::time::Instant::now() + Duration::from_secs(60), used);
+    };
+    let worker = uuid::Uuid::new_v4();
+    let path = activity_path(worker);
+    let heads = fixture.audit_heads()?;
+    hold(137);
+    // 137 + 63 = 200 slots: charged, then refused by the Store for this worker.
+    let fits = serde_json::to_value(activity_batch(worker, "declared", 63))?;
+    let (status, answer) = exchange(&router, "POST", &path, bearer, Some(fits)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_execution_refusal(&answer, Code::Forbidden, "a charged batch");
+    hold(137);
+    // 137 + 64 = 201 slots: refused before the Store, as a temporary refusal.
+    let exceeds = serde_json::to_value(activity_batch(worker, "declared", 64))?;
+    let (status, answer) = exchange(&router, "POST", &path, bearer, Some(exceeds)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_execution_refusal(&answer, Code::ExecutionUnavailable, "an exhausted budget");
+    assert_eq!(fixture.audit_heads()?, heads);
     Ok(())
 }

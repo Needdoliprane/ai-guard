@@ -454,17 +454,26 @@ Store ou audit. Les refus emploient l'enveloppe fermée d'exécution
 | `owned_execution_unavailable` | 503 | `retry_same_operation` |
 | `owned_execution_response_withheld` | 503 | `reconcile_same_operation` |
 
-**État actuel :** les routes, bornes, gate et codes existent. Trois des 15
+**État actuel :** les routes, bornes, gate et codes existent. Quatre des 15
 membres sont raccordés au Store : la boîte des lancements et le matériau de
 lancement, qui ne servent que les lancements ouverts désignés pour le broker
-authentifié, et la boîte des STOP (`POST /api/v1/owned/brokers/stop-inbox`, au
+authentifié ; la boîte des STOP (`POST /api/v1/owned/brokers/stop-inbox`, au
 plus 32 par page), qui ne sert que les STOP humains des lancements qui lui sont
-désignés. Les 12 autres répondent `503 owned_execution_operation_not_available`
-à un broker admis. Rien n'est réservé, démarré, arrêté, réglé ou exporté par
-ce profil avant que la tranche de chaque membre n'arrive avec ses tests. Les
-refus du gate, le binding admis et les deux lectures raccordées sont couverts
-par des tests hors ligne sur un gateway préparé nativement ; la recette à trois
-workers et l'exécution runtime sont `NOT_RUN`.
+désignés ; et l'activité fournisseur, qui n'enregistre un lot que pour une
+tentative dont l'autorité d'exécution appartient à la concession courante du
+broker. Avant le Store, ce membre refuse avec `owned_execution_invalid_request`
+un lot invalide pour le worker de la route ou qui contient le bearer du broker
+ou un secret du gateway, puis prend une place par événement dans le budget
+d'ingestion du tenant (200 par seconde, partagé avec toute autre ingestion), et
+refuse avec `owned_execution_unavailable` quand il est épuisé. Les 11 autres
+répondent `503 owned_execution_operation_not_available` à un broker admis. Rien
+n'est réservé, démarré, arrêté, réglé ou exporté par ce profil avant que la
+tranche de chaque membre n'arrive avec ses tests. Les refus du gate, le binding
+admis, les trois lectures raccordées et les refus de l'activité fournisseur sont
+couverts par des tests hors ligne sur un gateway préparé nativement. Un lot
+enregistré exige un worker admis sous la concession du broker, qu'aucun chemin
+natif ne crée avant la réservation owned de worker ; il est `NOT_RUN`, comme la
+recette à trois workers et l'exécution runtime.
 
 ## Page humaine des brokers owned
 

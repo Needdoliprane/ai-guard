@@ -221,6 +221,17 @@ impl OwnedExecutionClient {
         Ok(id)
     }
 
+    /// The broker dictionary of this channel: the control literals, which
+    /// include the owned bearer of its presence, and after `with_secrets` the
+    /// job's provider secrets. A consumer masks what it sends with it.
+    #[allow(
+        dead_code,
+        reason = "the owned provider activity sink of G07 adopts it in its own slice"
+    )]
+    pub(crate) fn redactor(&self) -> &Redactor {
+        &self.redactor
+    }
+
     /// One worker-scoped member exchange for a consumer that owns its typed
     /// request and result (provider activity of G07): the route takes the
     /// worker identity of the request only, and a non-worker member is refused

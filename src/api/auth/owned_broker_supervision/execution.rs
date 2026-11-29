@@ -84,6 +84,24 @@ impl OwnedBrokerExecutionWork {
         self.target
     }
 
+    /// Whether a typed request carries neither this broker's bearer nor a
+    /// gateway secret. Such a request is refused, never stored or masked:
+    /// the Store dictionary covers the gateway secrets but not the bearer.
+    pub(in crate::api) fn screens<T: Serialize>(&self, value: &T) -> bool {
+        serde_json::to_value(value)
+            .is_ok_and(|json| self.identity.redactor.value_unclipped(&json) == json)
+    }
+
+    /// One slot of the tenant's ingestion budget per submitted event, the
+    /// same budget as every other ingestion, taken after pure validation and
+    /// before any Store work. An exhausted budget is a temporary refusal.
+    pub(in crate::api) fn charge_ingestion(&self, events: usize) -> Result<(), ExecutionCode> {
+        self.identity
+            .tenant
+            .ingestion_quota_for(events)
+            .map_err(|_| ExecutionCode::ExecutionUnavailable)
+    }
+
     /// Runs one member in its blocking Store job, in the same discovery
     /// window and checked target transaction as the presence operations. The
     /// job owns `Arc<Self>`, so the permit and the accepted usage outlive an

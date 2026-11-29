@@ -432,17 +432,26 @@ envelope `{"error":{"code","message","retry_action","profile":"broker_execution_
 | `owned_execution_unavailable` | 503 | `retry_same_operation` |
 | `owned_execution_response_withheld` | 503 | `reconcile_same_operation` |
 
-**Current state:** the routes, bounds, gate and codes exist. Three of the 15
+**Current state:** the routes, bounds, gate and codes exist. Four of the 15
 members are wired to the Store: the launch inbox and the launch material,
-which serve only the open launches designated to the authenticated broker,
-and the stop inbox (`POST /api/v1/owned/brokers/stop-inbox`, at most 32 per
-page), which serves only the human STOPs of launches designated to it. The
-other 12 answer `503 owned_execution_operation_not_available` to an admitted
-broker. Nothing reserves, starts, stops, settles or exports through this
-profile until each member's slice lands with its tests. The gate refusals,
-the admitted binding and the two wired reads are covered by offline tests on
-a natively prepared gateway; the three-worker recipe and runtime execution
-are `NOT_RUN`.
+which serve only the open launches designated to the authenticated broker;
+the stop inbox (`POST /api/v1/owned/brokers/stop-inbox`, at most 32 per
+page), which serves only the human STOPs of launches designated to it; and
+the provider activity, which records a batch only for an attempt whose
+execution authority belongs to the broker's current grant. Before the Store,
+that member refuses with `owned_execution_invalid_request` a batch that is
+invalid for the routed worker or that contains the broker's bearer or a
+gateway secret, then takes one slot per event of the tenant's ingestion
+budget (200 per second, shared with every other ingestion), refusing with
+`owned_execution_unavailable` when it is exhausted. The other 11 answer
+`503 owned_execution_operation_not_available` to an admitted broker. Nothing
+reserves, starts, stops, settles or exports through this profile until each
+member's slice lands with its tests. The gate refusals, the admitted binding,
+the three wired reads and the provider-activity refusals are covered by
+offline tests on a natively prepared gateway. A stored batch needs a worker
+admitted under the broker's grant, which no native path creates before the
+owned worker reservation; it is `NOT_RUN`, as are the three-worker recipe
+and runtime execution.
 
 ## Owned human broker page
 

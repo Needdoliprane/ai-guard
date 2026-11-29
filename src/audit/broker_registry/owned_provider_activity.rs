@@ -33,13 +33,6 @@
 //! that the broker's terminal replay delivers what it collected during the
 //! execution. A batch ends at its first coverage record; a coverage record
 //! already stored by an earlier batch is not looked up (limit).
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the execution route that calls this entry belongs to the native-session lot"
-    )
-)]
 use super::*;
 use crate::{
     audit::broker_registry::owned_supervision::{

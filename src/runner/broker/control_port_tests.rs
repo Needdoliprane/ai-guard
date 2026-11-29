@@ -349,6 +349,13 @@ async fn transport_failures_without_a_framed_answer_keep_a_closed_class() {
 async fn the_owned_channel_serves_one_worker_member_on_its_exact_route() {
     let (fake, control) = control(200, receipt());
     let client = control.owned_client().expect("an owned execution channel");
+    assert!(
+        !client
+            .redactor()
+            .text(&format!("before {BEARER} after"))
+            .contains(BEARER),
+        "the channel dictionary masks the owned bearer"
+    );
     let ExecutionControlV1::Owned(same) = &control else {
         panic!("an owned control")
     };
@@ -395,4 +402,25 @@ async fn a_body_over_its_member_bound_is_never_sent() {
         .unwrap_err();
     assert!(error.downcast_ref::<OwnedExecutionRefusal>().is_none());
     assert_eq!(*fake.calls.lock().unwrap(), 0);
+}
+
+/// Handoff H-a: a refusal of the provider-activity member arrives in the
+/// execution profile's own envelope and keeps its closed execution code.
+#[tokio::test]
+async fn a_provider_activity_refusal_keeps_its_execution_code() {
+    let code = OwnedExecutionErrorCodeV1::AuditUnavailable;
+    let (fake, control) = control(code.status(), code.body());
+    let client = control.owned_client().expect("an owned execution channel");
+    let error = client
+        .post_worker::<Value>(Member::ProviderActivity, WORKER, &json!({"version": 1}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<OwnedExecutionRefusal>().unwrap().0,
+        OwnedExecutionRemoteFailureV1::Execution(code)
+    );
+    assert_eq!(
+        fake.calls.lock().unwrap()[0].1,
+        format!("/api/v1/owned/brokers/workers/{WORKER}/provider-activity")
+    );
 }
