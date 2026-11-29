@@ -1,15 +1,19 @@
 //! One public configuration digest producer shared with future offline tools.
 //! No DTO, digest, pathname or expected binding is a source authenticator.
 use super::*;
-pub(crate) use agentsandbox::human_authority::{ResolvedHumanOidcPublicV1, public_oidc_digest_v1};
+#[cfg(test)]
+use agentsandbox::human_authority::canonical_public_json_v1;
+pub(crate) use agentsandbox::human_authority::{
+    ResolvedHumanOidcPublicV1, public_control_digest_v1, public_oidc_digest_v1,
+};
 use agentsandbox::{
     api::validate_owned_technical_credentials_configuration,
-    audit::{AuditCapacityPolicyV1, WorkloadAuditPolicyV1},
     control_fs::{PrivateFile, absolute_path},
     human_authority::{
         HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanConfigurationFileKindV1,
         HumanConfigurationFileV1, HumanOidcConfigurationV1, HumanSourceDescriptorV1,
-        HumanSourceKindV1, HumanSourcesConfigurationV1, canonical_public_json_v1,
+        HumanSourceKindV1, HumanSourcesConfigurationV1, HumanTenantPublicPoliciesV1,
+        ResolvedHumanControlPublicV1, canonical_control_bytes,
         migration::operator::parse_private_token_file,
         startup::{
             HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
@@ -18,13 +22,14 @@ use agentsandbox::{
     },
     redaction::Redactor,
 };
-use serde::Serialize;
 #[cfg(test)]
 use serde_json::Value;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-const CONTROL_DOMAIN: &str = "ai-guard/human-control-public/v1";
+#[cfg(test)]
+const CONTROL_DOMAIN: &str = ResolvedHumanControlPublicV1::DIGEST_DOMAIN;
 #[cfg(test)]
 const OIDC_DOMAIN: &str = ResolvedHumanOidcPublicV1::DIGEST_DOMAIN;
 
@@ -51,29 +56,7 @@ pub(crate) fn native_public_digest(registry: &PrivateFile, revision: u64) -> Res
     public_control_digest_v1(&resolved_control(revision, max_events, &tenants, None)?)
 }
 
-#[derive(Clone, Serialize)]
-pub(crate) struct ResolvedHumanTenantPublicV1 {
-    pub(crate) tenant_id: String,
-    pub(crate) worker_quota: agentsandbox::control::QuotaPolicyV1,
-    pub(crate) audit_capacity_policy: AuditCapacityPolicyV1,
-    pub(crate) workload_audit_policy: WorkloadAuditPolicyV1,
-    pub(crate) relay_retention_policy: agentsandbox::relay::RelayRetentionPolicyV1,
-    pub(crate) held_create_policy:
-        Option<agentsandbox::control::kubernetes_admission::KubernetesHeldCreatePolicyV1>,
-    pub(crate) session_reservation_policy: Option<KubernetesSessionReservationPolicyV2>,
-    pub(crate) session_recovery_policy: Option<KubernetesSessionRecoveryPolicyV2>,
-    pub(crate) session_control_recovery_policy: Option<KubernetesSessionControlRecoveryPolicyV2>,
-}
-#[derive(Clone, Serialize)]
-pub(crate) struct ResolvedHumanControlPublicV1 {
-    pub(crate) version: u32,
-    pub(crate) human_source_mode: &'static str,
-    pub(crate) control_config_revision: u64,
-    pub(crate) max_events: u64,
-    pub(crate) tenants: Vec<ResolvedHumanTenantPublicV1>,
-    pub(crate) oidc: Option<ResolvedHumanOidcPublicV1>,
-}
-
+#[cfg(test)]
 fn digest_public(domain: &str, bytes: &[u8]) -> String {
     let mut digest = Sha256::new();
     digest.update(domain.as_bytes());
@@ -81,93 +64,25 @@ fn digest_public(domain: &str, bytes: &[u8]) -> String {
     digest.update(bytes);
     hex::encode(digest.finalize())
 }
-fn canonical_control_bytes(input: &ResolvedHumanControlPublicV1) -> Result<Vec<u8>> {
-    anyhow::ensure!(
-        input.version == 1
-            && input.human_source_mode == "owned_sources"
-            && input.control_config_revision > 0
-            && (1..=1_000_000).contains(&input.max_events),
-        "invalid public control configuration"
-    );
-    let mut input = input.clone();
-    input.tenants.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id));
-    anyhow::ensure!(
-        !input.tenants.is_empty()
-            && !input
-                .tenants
-                .windows(2)
-                .any(|pair| pair[0].tenant_id == pair[1].tenant_id),
-        "ambiguous public tenant configuration"
-    );
-    canonical_public_json_v1(serde_json::to_value(input)?)
-}
-pub(crate) fn public_control_digest_v1(input: &ResolvedHumanControlPublicV1) -> Result<String> {
-    Ok(digest_public(
-        CONTROL_DOMAIN,
-        &canonical_control_bytes(input)?,
-    ))
-}
+
 pub(crate) fn resolved_control(
     revision: u64,
     max_events: u64,
     tenants: &[ConfiguredTenant],
     oidc: Option<ResolvedHumanOidcPublicV1>,
 ) -> Result<ResolvedHumanControlPublicV1> {
-    let mut public = Vec::new();
-    for tenant in tenants {
-        agentsandbox::tenancy::validate_tenant_id(&tenant.tenant_id)?;
-        tenant.worker_quota.validate()?;
-        let capacity = tenant
-            .audit_capacity_policy
-            .clone()
-            .unwrap_or_else(|| AuditCapacityPolicyV1::resolved(max_events));
-        capacity.validate(max_events)?;
-        let workload = tenant
-            .workload_audit_policy
-            .clone()
-            .unwrap_or_else(|| WorkloadAuditPolicyV1::resolved(max_events, &capacity));
-        workload.validate(max_events, &capacity)?;
-        let retention = tenant.relay_retention_policy.clone().unwrap_or_default();
-        retention.validate()?;
-        public.push(ResolvedHumanTenantPublicV1 {
-            tenant_id: tenant.tenant_id.clone(),
-            worker_quota: tenant.worker_quota.clone(),
-            audit_capacity_policy: capacity,
-            workload_audit_policy: workload,
-            relay_retention_policy: retention,
-            held_create_policy: tenant
-                .held_create_policy
-                .clone()
-                .map(|policy| policy.canonicalized())
-                .transpose()?,
-            session_reservation_policy: tenant
-                .session_reservation_policy
-                .clone()
-                .map(|policy| policy.canonicalized())
-                .transpose()?,
-            session_recovery_policy: tenant
-                .session_recovery_policy
-                .clone()
-                .map(|policy| policy.canonicalized())
-                .transpose()?,
-            session_control_recovery_policy: tenant
-                .session_control_recovery_policy
-                .clone()
-                .map(|policy| policy.canonicalized())
-                .transpose()?,
-        });
-    }
-    public.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id));
-    let result = ResolvedHumanControlPublicV1 {
-        version: 1,
-        human_source_mode: "owned_sources",
-        control_config_revision: revision,
-        max_events,
-        tenants: public,
-        oidc,
-    };
-    canonical_control_bytes(&result)?;
-    Ok(result)
+    let policies = tenants.iter().map(|tenant| HumanTenantPublicPoliciesV1 {
+        tenant_id: &tenant.tenant_id,
+        worker_quota: &tenant.worker_quota,
+        audit_capacity_policy: tenant.audit_capacity_policy.as_ref(),
+        workload_audit_policy: tenant.workload_audit_policy.as_ref(),
+        relay_retention_policy: tenant.relay_retention_policy.as_ref(),
+        held_create_policy: tenant.held_create_policy.as_ref(),
+        session_reservation_policy: tenant.session_reservation_policy.as_ref(),
+        session_recovery_policy: tenant.session_recovery_policy.as_ref(),
+        session_control_recovery_policy: tenant.session_control_recovery_policy.as_ref(),
+    });
+    ResolvedHumanControlPublicV1::resolve(revision, max_events, policies, oidc)
 }
 
 pub fn validate_human_mode(
@@ -474,11 +389,11 @@ pub(crate) fn resolve_owned_sources(
                     control_revision,
                     max_events,
                     tenants,
-                    public.oidc.clone()
+                    public.oidc().cloned()
                 )?)?,
             "resolved control configuration changed"
         );
-        let oidc_configuration = match public.oidc.as_ref() {
+        let oidc_configuration = match public.oidc() {
             Some(oidc) => Some(HumanOidcConfigurationV1 {
                 public_config_digest: public_oidc_digest_v1(oidc)?,
                 mapping_revision: oidc.mapping_revision(),
@@ -524,17 +439,15 @@ pub(crate) fn resolve_owned_sources(
                     );
                     descriptor.storage_binding =
                         observe_human_storage_binding(tenant.storage.sqlite_path()?)?;
-                    let effective = public
-                        .tenants
-                        .iter()
-                        .find(|item| item.tenant_id == tenant.tenant_id)
+                    let (capacity, workload, retention) = public
+                        .tenant_store_policies(&tenant.tenant_id)
                         .context("resolved tenant policy absent")?;
                     HumanOwnedSourceOptions::TenantStore {
                         redactor: redactor.clone(),
                         max_events,
-                        capacity: effective.audit_capacity_policy.clone(),
-                        workload: effective.workload_audit_policy.clone(),
-                        retention: effective.relay_retention_policy.clone(),
+                        capacity: capacity.clone(),
+                        workload: workload.clone(),
+                        retention: retention.clone(),
                     }
                 }
                 HumanSourceKindV1::AuthenticationLedger => {
