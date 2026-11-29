@@ -690,8 +690,15 @@ impl HumanOwnedStartupBundle {
             }
             epoch.validate_source(&source)?;
         }
+        // A selected opening serves offline maintenance of one file source:
+        // MySQL maintenance is refused before this point, so no MySQL source
+        // is opened and the unselected sources keep their options unopened.
         #[cfg(feature = "mysql-storage")]
-        let mysql_stores = open_owned_mysql_sources(&owner, &mut options, &check_preparation)?;
+        let mysql_stores = if selected.is_some() {
+            BTreeMap::new()
+        } else {
+            open_owned_mysql_sources(&owner, &mut options, &check_preparation)?
+        };
         for source in &owner.closure().sources {
             owner.source_token(source.source_id)?;
         }
