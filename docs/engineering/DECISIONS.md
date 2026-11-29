@@ -152,6 +152,10 @@ La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.
 
+## 29 novembre 2026 — interdiction du Legacy jusqu'à la V1 disponible
+
+Le mainteneur demande d'inscrire dans la gouvernance « qu'il est interdit d'avoir du legacy, historique etc. tant que la V1 n'est pas dispo ». Cette décision durcit l'[entrée du jour sur le retrait du Legacy](#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright) : jusqu'à la V1 disponible, le produit ne contient ni Legacy, ni historique, ni compatibilité avec un état antérieur, sous aucune forme (code, tests, fixtures, formats, migrations, adoption, modes, profils, options, alias, chemins « historiques », replis, guides d'usage). Le Legacy encore présent est une dette de retrait, retirée capacité par capacité selon la même entrée ; aucun lot n'en ajoute, n'en étend ni n'en dépend, et la V1 ne peut pas être déclarée disponible tant qu'il en reste. Les enregistrements datés (registre des travaux, décisions, preuves) ne sont pas du produit : ils restent conservés selon l'invariant de non-destruction, sans être présentés comme l'état courant. La politique de compatibilité postérieure à la V1 sera décidée par le mainteneur. Règle sans date dans `AGENTS.md`, §Périmètre V1, et `CLAUDE.md`.
+
 ## 29 novembre 2026 — complément de coordination
 
 Complète l'[entrée du jour](#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright). Le coordinateur unique, Claude Code, porte les affectations, l'intégration, le push, le registre canonique dans le checkout principal et la fermeture des ressources. Les worktrees et branches de Codex sont repris depuis leur état Git, après commit de son travail non commité. Avant toute reprise ou affectation, le coordinateur vérifie qu'aucun autre coordinateur n'écrit encore : date du registre, écritures récentes dans les worktrees, processus Cargo et pushes récents. Un doute se soumet au mainteneur.
