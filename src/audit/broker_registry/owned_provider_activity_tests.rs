@@ -862,11 +862,26 @@ fn a_started_then_terminal_worker_keeps_accepting_its_retained_activity() {
     }
 }
 
+fn descriptor_shortage() -> anyhow::Result<()> {
+    Err(std::io::Error::from_raw_os_error(libc::EMFILE)).context("injected descriptor shortage")
+}
+
 /// Every name check of the Store backing fails with a descriptor shortage,
-/// as a host out of file descriptors does.
+/// as a host out of file descriptors does. The first one an owned
+/// transaction meets is the review-source comparison that precedes it.
 fn starve_descriptors(store: &Store) {
+    store.backing.test_hook.set(descriptor_shortage);
+}
+
+/// Only the Store's own backing check fails: the review-source comparisons,
+/// which run first, still pass, so the shortage reaches the Store's storage
+/// failure handling of the same transaction.
+fn starve_store_check(store: &Store) {
     store.backing.test_hook.set(|| {
-        Err(std::io::Error::from_raw_os_error(libc::EMFILE)).context("injected descriptor shortage")
+        if crate::audit::review_authority::comparison_probe::active().is_some() {
+            return Ok(());
+        }
+        descriptor_shortage()
     });
 }
 
@@ -877,16 +892,22 @@ fn a_suspended_store_is_a_temporary_refusal_and_a_latched_one_waits_for_the_oper
     let a = owned.store(owned.a);
     let before = snapshot(a);
     let request = batch(worker, vec![event(worker, 1, "message.declared", "x")]);
-    // The shortage starts after the gate's authentication: the Store entry
-    // meets it, suspends the Store and refuses as a temporary unavailability.
+    let post_with = |starve: fn(&Store)| {
+        owned.post_with(owned.a, BROKER_A, &worker.worker_id, &request, starve)
+    };
+    // Both shortages start after the gate's authentication. Met by the
+    // review-source comparison, the shortage refuses before the Store's own
+    // storage handling: temporary, neither suspended nor latched.
     assert_eq!(
-        owned.post_with(
-            owned.a,
-            BROKER_A,
-            &worker.worker_id,
-            &request,
-            starve_descriptors
-        ),
+        post_with(starve_descriptors),
+        Err(Code::SupervisionUnavailable)
+    );
+    assert!(a.healthy(), "neither suspended nor latched");
+    assert_eq!(snapshot(a), before);
+    // Met by the Store's own backing check, it suspends the Store and still
+    // refuses as a temporary unavailability, never as an unavailable audit.
+    assert_eq!(
+        post_with(starve_store_check),
         Err(Code::SupervisionUnavailable)
     );
     assert!(
