@@ -8,6 +8,12 @@ passe avec le navigateur complet après le blocage du shell Chromium
 à la connexion. La publication reste à qualifier.
 [Validation](VALIDATION.md#29-novembre-2026--journal-http-et-contrôle-des-notices-de-publication).
 
+Le candidat intègre aussi le harnais de révocation validé sous
+Chromium complet. La réduction des droits retire les données qui ne
+sont plus autorisées et ferme le flux du Journal. La révocation du
+credential local ramène à la connexion.
+[Validation de la révocation](VALIDATION.md#29-novembre-2026--révocation-en-cours-de-consultation).
+
 Le candidat intègre l’installation OIDC HTTPS sur sources SQLite neuves.
 Le gel `7963cb65` passe quatre scénarios de préparation et de reprise et
 trois scénarios du vrai CLI de diagnostic. Le HTTPS exige une AC
@@ -21,6 +27,12 @@ le CLI confirme l’identité sur le gateway et le dashboard. Le témoin
 retrouve les événements des lectures avant et après changement d’instance.
 Les deux piles dédiées sont arrêtées.
 [Validation Compose](VALIDATION.md#29-novembre-2026--installation-et-réouverture-sqlite-sur-docker-et-podman).
+
+Sur SQLite local, deux identités nominatives de recette conservent leurs
+droits sur la même base après redémarrage du gateway. Le premier compte
+reçoit un reçu de lecture. Le second s’authentifie et conserve le refus
+de lecture lié à ses permissions.
+[Validation des deux comptes](VALIDATION.md#29-novembre-2026--deux-identités-après-réouverture-sqlite).
 
 ## Relevé du 28 novembre 2026
 

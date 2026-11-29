@@ -1,5 +1,29 @@
 # Validation courante
 
+## 29 novembre 2026 — deux identités après réouverture SQLite
+
+Sur macOS ARM64, le CLI `133aa095…e61ca90` de `d1bac22b` crée une
+installation native Store15 et provisionne un second compte local par
+le parcours opérateur. Les sources Rust, les manifests Cargo et la
+toolchain sont identiques dans `4f48c2f3`. Le gateway s’exécute sur
+loopback avec les fichiers de l’installation de recette.
+
+Avant et après arrêt ordinaire et redémarrage sur la même base, les
+deux identités restent stables et distinctes. Le compte initial reçoit
+une page de ressources vide avec reçu de lecture. Le compte doté de
+`read_content` seul s’authentifie et reçoit HTTP 403 `permission_denied`
+sur cette lecture. Les droits et la liaison aux credentials concordent
+entre les deux processus. L’inode de la base reste identique et
+`quick_check` retourne `ok`. Le listener et le groupe du gateway sont
+fermés à la vérification.
+
+Le manifeste privé
+`d01547c3cd6fca58b921ed7a9794acf64265e597a40091433fe9203654f3b382`
+couvre la commande et le reçu fermé. Le harnais a relevé le refus HTTP.
+Le RC 1 du CLI est déduit de la propagation de l’erreur. Les parcours
+MySQL TLS et mTLS, la rétention et la restauration gardent leurs propres
+critères G06.
+
 ## 29 novembre 2026 — révocation en cours de consultation
 
 Le scénario `revoked` passe sur `0d87cc5a6178d9c14cde75022b17b062e23f0c3f`
