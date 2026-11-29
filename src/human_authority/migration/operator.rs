@@ -24,9 +24,8 @@ use std::{
 };
 use uuid::Uuid;
 
-pub use crate::human_authority::private_input::{
-    MAX_INPUT_REFERENCES, decode_closed, observe_private_file_binding, parse_private_token_file,
-    validate_absolute_path,
+use crate::human_authority::private_input::{
+    MAX_INPUT_REFERENCES, observe_private_file_binding, validate_absolute_path,
 };
 
 mod identity_markers;

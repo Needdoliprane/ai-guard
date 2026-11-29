@@ -50,6 +50,8 @@ pub use ledger::RetentionAppliedV1;
 pub use policy::{AuditRetentionPolicyV1, MIN_AGE_FLOOR_SECONDS};
 pub use seal::{SEAL_SELECTION_FORMAT, SealBrokerHeadV1, SealProofRefV1, SealedWorkerSelectionV1};
 pub(crate) use store::OwnedAuditIntegrity;
+#[cfg(test)]
+pub(crate) use store::OwnedEpochs;
 pub use store::{
     ArchiveSummaryV1, AuditUsageV1, PlannedRetentionV1, RetentionApplyRequest,
     RetentionInstallReportV1, RetentionLedgerV1, RetentionPlanV1, RetentionReceiptV1,

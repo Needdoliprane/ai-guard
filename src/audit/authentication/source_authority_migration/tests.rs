@@ -296,7 +296,8 @@ fn real_v4_to_v5_migration_preserves_plan_debts_and_receipts() {
     ));
     drop(maintenance);
     let before_startup_refusal = std::fs::read(&fixture.path).unwrap();
-    let (preflight_error, open_error) = fixture.refuse_converted_startup(&plan);
+    let (preflight_error, open_error, after_startup_refusal) =
+        fixture.refuse_converted_startup(plan.as_ref().unwrap());
     assert_eq!(
         preflight_error.downcast_ref::<AuthenticationSourceFailure>(),
         Some(&AuthenticationSourceFailure::NativeOriginRequired)
@@ -306,8 +307,7 @@ fn real_v4_to_v5_migration_preserves_plan_debts_and_receipts() {
         Some(&AuthenticationSourceFailure::NativeOriginRequired)
     );
     assert_eq!(
-        std::fs::read(&fixture.path).unwrap(),
-        before_startup_refusal,
+        after_startup_refusal, before_startup_refusal,
         "refused converted Auth4->Auth5 startup must not alter the ledger bytes"
     );
 }
@@ -489,7 +489,7 @@ impl Fixture {
     fn refuse_converted_startup(
         self,
         plan: &AuthenticationCapacityPlanV1,
-    ) -> (anyhow::Error, anyhow::Error) {
+    ) -> (anyhow::Error, anyhow::Error, Vec<u8>) {
         use crate::human_authority::{
             HumanAuthorityClosureV1, HumanAuthorityMarkerReceiptV1, HumanSourceDescriptorV1,
             HumanSourcesConfigurationV1, OwnedHumanSources,
@@ -548,7 +548,10 @@ impl Fixture {
         )
         .err()
         .expect("converted Auth4->Auth5 ledger must be refused at owned startup");
-        (preflight_error, open_error)
+        drop(source);
+        drop(owner);
+        let after = std::fs::read(&self.path).unwrap();
+        (preflight_error, open_error, after)
     }
 }
 fn binding() -> AuthenticationSessionBindingV1 {
