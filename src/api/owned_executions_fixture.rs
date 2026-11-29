@@ -23,7 +23,7 @@ use crate::{
         },
         startup::HumanOwnedStartupBundle,
     },
-    identity::{ContextModeV1, PrincipalRefV1},
+    identity::{ContextModeV1, HumanCapabilityV1, PrincipalRefV1},
     model::CommandSpec,
 };
 use anyhow::Context;
@@ -182,7 +182,11 @@ impl Catalogue<'_> {
                 membership.revision,
             )
             .map_err(|failure| anyhow::anyhow!("fixture operator context refused: {failure:?}"))?
-            .at_authorization_revision(revision);
+            .at_authorization_revision(revision)
+            // An OIDC context always carries the ceiling of its verified
+            // token; this offline operator's token grants launch_session.
+            .restrict_capabilities([HumanCapabilityV1::LaunchSession].into_iter().collect())
+            .map_err(|failure| anyhow::anyhow!("fixture operator ceiling refused: {failure:?}"))?;
             Ok((scope, generation))
         };
         let expires_at = (chrono::Utc::now() + chrono::Duration::hours(4))
