@@ -1,5 +1,27 @@
 # Validation courante
 
+## 29 novembre 2026 — révocation en cours de consultation
+
+Le scénario `revoked` passe sur `0d87cc5a6178d9c14cde75022b17b062e23f0c3f`
+(arbre `3a58e25b017726975ae1051a5e7099339dd21a95`), avec Playwright 1.64.1
+et Chromium complet 156.0.8078.4 sur macOS ARM64, sandbox actif. Le bundle
+de `d1bac22b` et la pile Rust `9f468e5d…2e9a` sont réutilisés par empreinte.
+La fixture loopback contient 24 workers et 60 événements synthétiques.
+
+- Après réduction des droits, la flotte se recharge et la lecture de la
+  ressource précédemment visible est refusée.
+- Le Journal retire les données devenues interdites et referme le flux SSE.
+- Après révocation du credential local, le dashboard revient à la connexion
+  et termine le flux de la session.
+
+Le contrôle réseau du harnais relève zéro violation au-delà du loopback
+autorisé. RC 0 après fermeture du navigateur et de la fixture. Le groupe de
+processus est vide à la vérification. Le reçu privé
+`addf1769400f9756e71972d265883ebf3bd5ae295673ed9f38c4c1c5a1bcb06b`
+et son journal sont scellés sous le manifeste
+`c0f2d155c2ca98082f92fe9e5aba3980e197c52df1264986522d26a972366f65`.
+G08 reste ouvert au périmètre complet des parcours et runtimes.
+
 ## 29 novembre 2026 — Journal HTTP et contrôle des notices de publication
 
 Le gel `d1bac22b` (arbre `57231e17`) compile les trois cibles de test
