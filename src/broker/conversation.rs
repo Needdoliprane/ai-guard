@@ -177,19 +177,6 @@ pub struct SessionConversationComposerV1<'a> {
     stop_slot_observer: Option<std::sync::mpsc::Sender<()>>,
 }
 
-fn channel_matches_binding(
-    channel: &SessionConversationChannelV1,
-    binding: &SessionConversationBindingV1,
-) -> bool {
-    binding.broker_id.as_deref() == Some(channel.broker_id.as_str())
-        && binding.broker_incarnation.as_deref() == Some(channel.broker_incarnation.as_str())
-        && binding.worker_id.as_deref() == Some(channel.worker_id.as_str())
-        && binding.attempt_id.as_deref() == Some(channel.attempt_id.as_str())
-        && binding.runtime_instance.as_deref() == Some(channel.runtime_instance.as_str())
-        && binding.provider.as_deref() == Some(channel.provider.as_str())
-        && binding.protocol.as_deref() == Some(channel.protocol.as_str())
-}
-
 #[cfg(test)]
 #[path = "conversation_reap_tests.rs"]
 mod reap_tests;
@@ -345,6 +332,13 @@ impl<'a> SessionConversationComposerV1<'a> {
     ) -> anyhow::Result<SessionConversationBindingV1> {
         canonical_uuid(session_id)?;
         channel.validate()?;
+        let command = BindSessionConversationV1 {
+            version: 1,
+            operation_id,
+            session_id: session_id.into(),
+            expected_input_epoch,
+            channel,
+        };
         // Snapshot the currently published slot while holding the same epoch
         // used by bind/STOP publishers. Reap outside both publication guards.
         let observed = {
@@ -361,9 +355,8 @@ impl<'a> SessionConversationComposerV1<'a> {
             self.reap_predecessor(existing)?;
         }
 
-        // Exact replays reuse their already admitted child and native thread.
-        // Resolve this before starting a thread on a newly presented pipe: a
-        // replay after process loss must remain refused, not create an orphan.
+        // Resolve the durable operation before checking the epoch of a fresh
+        // bind or starting a thread. A replay must keep the current local slot.
         {
             let epoch = self.write_epoch()?;
             let access = HumanSourceAccess::write(&epoch, self.source)?;
@@ -382,22 +375,14 @@ impl<'a> SessionConversationComposerV1<'a> {
                 previous.status != SessionConversationStatusV1::Closed,
                 SessionMessageFailureV1::SessionClosed
             );
-            let replay_candidate = previous.status == SessionConversationStatusV1::Active
-                && expected_input_epoch.checked_add(1) == Some(previous.input_epoch)
-                && channel_matches_binding(&channel, &previous);
-            if replay_candidate {
-                let binding = self.store.bind_session_conversation_scoped(
-                    &epoch,
-                    self.source,
-                    &BindSessionConversationV1 {
-                        version: 1,
-                        operation_id,
-                        session_id: session_id.into(),
-                        expected_input_epoch,
-                        channel: channel.clone(),
-                    },
-                )?;
-                anyhow::ensure!(binding == previous, SessionMessageFailureV1::BindingChanged);
+            if let Some(binding) =
+                self.store
+                    .session_conversation_bind_replay(&epoch, self.source, &command)?
+            {
+                anyhow::ensure!(
+                    previous.status == SessionConversationStatusV1::Active && binding == previous,
+                    SessionMessageFailureV1::BindingChanged
+                );
                 let existing = current_slot
                     .cloned()
                     .ok_or(SessionMessageFailureV1::ChannelNotAdmitted)?;
@@ -419,9 +404,9 @@ impl<'a> SessionConversationComposerV1<'a> {
         // Codex app-server thread identity is accepted only from a correlated
         // response on this exact owned child. It is held process-locally and
         // never supplied by the channel DTO or an HTTP request.
-        let thread_id = if channel.provider == "codex" {
+        let thread_id = if command.channel.provider == "codex" {
             anyhow::ensure!(
-                channel.protocol == "codex-app-server-v2",
+                command.channel.protocol == "codex-app-server-v2",
                 SessionMessageFailureV1::ChannelNotAdmitted
             );
             stdio
@@ -446,17 +431,9 @@ impl<'a> SessionConversationComposerV1<'a> {
         let previous = self
             .store
             .session_conversation_binding_read(&access, session_id)?;
-        let binding = self.store.bind_session_conversation_scoped(
-            &epoch,
-            self.source,
-            &BindSessionConversationV1 {
-                version: 1,
-                operation_id,
-                session_id: session_id.into(),
-                expected_input_epoch,
-                channel,
-            },
-        )?;
+        let binding = self
+            .store
+            .bind_session_conversation_scoped(&epoch, self.source, &command)?;
         let current = self
             .store
             .session_conversation_binding_read(&access, session_id)?;

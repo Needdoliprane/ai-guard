@@ -1529,13 +1529,14 @@ fn composition_bind_replay_preserves_current_slot_and_rejects_history() {
     .unwrap();
     let first_id = Uuid::new_v4();
     let second_id = Uuid::new_v4();
-    let bind = |id, epoch, attempt| {
+    let no_thread_proof = format!("expect-thread-id={session_id}");
+    let bind = |id, epoch, attempt, mode| {
         composer.admit_channel(
             id,
             session_id,
             epoch,
             channel_facts(attempt),
-            spawn_fixture("normal"),
+            spawn_fixture(mode),
         )
     };
     let send = |epoch, expected_rpc| {
@@ -1555,28 +1556,39 @@ fn composition_bind_replay_preserves_current_slot_and_rejects_history() {
         assert_eq!(receipts[0].ack.as_ref().unwrap().rpc_id, expected_rpc);
     };
 
-    let first = bind(first_id, 0, "attempt-1").unwrap();
+    let first = bind(first_id, 0, "attempt-1", "normal").unwrap();
     send(1, 1);
-    assert_eq!(bind(first_id, 0, "attempt-1").unwrap(), first);
+    // This replacement pipe refuses thread/start. Replays and refusals must
+    // therefore complete using the durable bind and current in-memory slot.
     assert_eq!(
-        bind(first_id, 1, "attempt-1")
+        bind(first_id, 0, "attempt-1", &no_thread_proof).unwrap(),
+        first
+    );
+    assert_eq!(
+        bind(first_id, 1, "attempt-1", &no_thread_proof)
             .unwrap_err()
             .downcast_ref::<IdentityFailureV1>(),
         Some(&IdentityFailureV1::Conflict)
     );
     assert_eq!(
-        bind(first_id, 0, "different-attempt")
+        bind(first_id, 0, "different-attempt", &no_thread_proof)
             .unwrap_err()
             .downcast_ref::<IdentityFailureV1>(),
         Some(&IdentityFailureV1::Conflict)
+    );
+    assert_eq!(
+        message_failure(
+            &bind(Uuid::new_v4(), 0, "different-attempt", &no_thread_proof).unwrap_err()
+        ),
+        Some(SessionMessageFailureV1::BindingChanged)
     );
     // The original adapter keeps its RPC sequence across both replay and refusal.
     send(1, 2);
 
-    let second = bind(second_id, 1, "attempt-2").unwrap();
+    let second = bind(second_id, 1, "attempt-2", "normal").unwrap();
     assert_eq!(second.input_epoch, 2);
     assert_eq!(
-        message_failure(&bind(first_id, 0, "attempt-1").unwrap_err()),
+        message_failure(&bind(first_id, 0, "attempt-1", &no_thread_proof).unwrap_err()),
         Some(SessionMessageFailureV1::BindingChanged)
     );
     send(2, 1);
@@ -1585,7 +1597,7 @@ fn composition_bind_replay_preserves_current_slot_and_rejects_history() {
     assert_eq!(closed.status, SessionConversationStatusV1::Closed);
     assert_eq!(closed.input_epoch, 2);
     assert_eq!(
-        message_failure(&bind(second_id, 1, "attempt-2").unwrap_err()),
+        message_failure(&bind(second_id, 1, "attempt-2", &no_thread_proof).unwrap_err()),
         Some(SessionMessageFailureV1::SessionClosed)
     );
     assert_eq!(
@@ -1862,10 +1874,10 @@ fn composition_stop_before_json_terminator_keeps_eof_invalid() {
     // On the old 4 KiB chunk boundary the last JSON byte was sent alone
     // before the newline. A peer parsing its last line at EOF accepted it.
     const ORIGINAL_CHUNK_BYTES: usize = 4 * 1024;
-    let received = assert_stop_fences_remaining_conversation_bytes(1, false, |session_id| {
+    let received = assert_stop_fences_remaining_conversation_bytes(1, false, |thread_id| {
         let mut request = TurnRequestV1 {
             rpc_id: 1,
-            thread_id: session_id.into(),
+            thread_id: thread_id.into(),
             text: "x".into(),
         };
         let overhead = request.frame().unwrap().len() - request.text.len();
@@ -1896,7 +1908,7 @@ fn assert_stop_fences_remaining_conversation_bytes(
     let (reader, writer) = std::io::pipe().unwrap();
     let mut peer = eof_fixture::Parser::start(reader);
     let mut channel = spawn_fixture("normal");
-    channel.codex_thread_proof().unwrap();
+    let thread_id = channel.codex_thread_proof().unwrap().thread_id().to_owned();
     let channel = channel.with_stdin_for_test(OwnedFd::from(writer).into());
     let mut composer = SessionConversationComposerV1::new(
         &retained.store,
@@ -1926,7 +1938,7 @@ fn assert_stop_fences_remaining_conversation_bytes(
             channel,
         )
         .unwrap();
-    let content = content(session_id);
+    let content = content(&thread_id);
     send_message(
         &retained,
         &scope,

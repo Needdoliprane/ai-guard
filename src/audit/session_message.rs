@@ -34,6 +34,7 @@ const ENQUEUED_ID_DOMAIN: &[u8] = b"ai-guard:session-message:v1";
 const EMISSION_ID_DOMAIN: &[u8] = b"ai-guard:session-message-emission:v1";
 const TRANSMITTED_ID_DOMAIN: &[u8] = b"ai-guard:session-message-transmitted:v1";
 const ACKNOWLEDGED_ID_DOMAIN: &[u8] = b"ai-guard:session-message-ack:v1";
+const CONVERSATION_BIND_ID_DOMAIN: &[u8] = b"ai-guard:session-conversation-bind:v1";
 
 const CONVERSATIONS_TABLE: &str = "session_conversations";
 const MESSAGES_TABLE: &str = "session_messages";
@@ -348,6 +349,23 @@ fn event_by_id(tx: &Connection, id: &str) -> anyhow::Result<Option<StoredEvent>>
 
 fn message_event_id(domain: &[u8], operation_id: Uuid) -> String {
     super::session_prepare::bound_event_id(domain, operation_id)
+}
+
+fn retained_conversation_bind(
+    tx: &Connection,
+    event_id: &str,
+    input_hash: &str,
+) -> anyhow::Result<Option<SessionConversationBindingV1>> {
+    let Some(stored) = event_by_id(tx, event_id)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        stored.event.kind == CONVERSATION_BOUND_KIND,
+        IdentityFailureV1::Conflict
+    );
+    let record: ConversationChanged = serde_json::from_value(stored.event.data)?;
+    anyhow::ensure!(record.input_hash == input_hash, IdentityFailureV1::Conflict);
+    Ok(Some(record.binding))
 }
 
 /// Verify the projected receipt against at most four indexed event reads in
@@ -1182,6 +1200,25 @@ impl Store {
         Ok(receipt)
     }
 
+    /// Read an exact retained bind for the trusted composer before it opens
+    /// a new thread. A missing receipt cannot create a bind through this port.
+    pub(crate) fn session_conversation_bind_replay(
+        &self,
+        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
+        source: &crate::human_authority::OwnedSourceToken,
+        command: &BindSessionConversationV1,
+    ) -> anyhow::Result<Option<SessionConversationBindingV1>> {
+        command
+            .validate()
+            .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?;
+        let access = HumanSourceAccess::write(epoch, source)?;
+        let input_hash = command.input_hash()?;
+        let event_id = message_event_id(CONVERSATION_BIND_ID_DOMAIN, command.operation_id);
+        self.with_modern_read(&access, |tx| {
+            retained_conversation_bind(tx, &event_id, &input_hash)
+        })
+    }
+
     /// Trusted-control binding of the resolved conversation channel. Offline
     /// and epoch-checked: the expected epoch must equal the retained one and
     /// the binding advances it explicitly. A closed conversation never
@@ -1206,14 +1243,9 @@ impl Store {
             return Err(failure(IdentityFailureV1::MigrationRequired));
         }
         let input_hash = command.input_hash()?;
-        let event_id = message_event_id(
-            b"ai-guard:session-conversation-bind:v1",
-            command.operation_id,
-        );
-        if let Some(stored) = event_by_id(&tx, &event_id)? {
-            let record: ConversationChanged = serde_json::from_value(stored.event.data.clone())?;
-            anyhow::ensure!(record.input_hash == input_hash, IdentityFailureV1::Conflict);
-            return Ok(record.binding);
+        let event_id = message_event_id(CONVERSATION_BIND_ID_DOMAIN, command.operation_id);
+        if let Some(binding) = retained_conversation_bind(&tx, &event_id, &input_hash)? {
+            return Ok(binding);
         }
         let mut binding = conversation_row(&tx, &command.session_id)?
             .ok_or(failure(IdentityFailureV1::NotFound))?;
