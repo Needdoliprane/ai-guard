@@ -20,7 +20,10 @@ use crate::{
             AcceptedJobV1, CancelStopProjectionV1, ControlSecrets, FsExclusions, Journal,
             JournalLimitsV1, JournalScopeV1, JournalStatusV1, RejectionCodeV1, RejectionPhaseV1,
             RejectionReceiptV1, ReservationMode, ReserveResult, StopJobSnapshotV1, canonical,
-            recovery::{Full3StartWorkerStateV1, StopRecoveryReaderV1, StopRecoveryReportV1},
+            recovery::{
+                Full3StartWorkerStateV1, Full3WorkerTerminalEvidenceV1, StopRecoveryReaderV1,
+                StopRecoveryReportV1,
+            },
         },
         lifecycle::{LocalCommandReceiptV1, LocalCommandRequestV1},
         local_ipc::{PrivateListener, read_frame, write_frame},
@@ -349,11 +352,13 @@ struct LegacyTerminalRecoveryProfile {
 }
 
 // Process-local task ownership grants no enforcer or journal capability.
-// Signals need their own bounded registry: the Full job they inhibit may
-// already occupy the last run slot. Both registries retain their own results.
+// Signals need their own capacity when a Full job occupies the last run slot.
+// A post-ACK observation uses neither capacity and is cancelled on shutdown.
 struct FullOwners {
     runs: Arc<retained_audit::OwnerTasks<()>>,
     signals: Arc<retained_audit::OwnerTasks<()>>,
+    observations: Arc<retained_audit::OwnerTasks<()>>,
+    stop_observations: watch::Sender<bool>,
     failed: AtomicBool,
 }
 type FullOwnerSlot = retained_audit::OwnerSlot<()>;
@@ -363,6 +368,8 @@ impl FullOwners {
         Ok(Arc::new(Self {
             runs: retained_audit::OwnerTasks::new(capacity)?,
             signals: retained_audit::OwnerTasks::new(capacity)?,
+            observations: retained_audit::OwnerTasks::new(1)?,
+            stop_observations: watch::channel(false).0,
             failed: AtomicBool::new(false),
         }))
     }
@@ -375,15 +382,47 @@ impl FullOwners {
         self.signals.try_reserve()
     }
 
+    fn observe_cancel(
+        &self,
+        observe: impl FnOnce(watch::Receiver<bool>, tokio::time::Instant) -> Option<(Uuid, u64)>
+        + Send
+        + 'static,
+    ) -> Result<(), retained_audit::OwnerError> {
+        let owner = self.observations.try_reserve()?;
+        let stop = self.stop_observations.subscribe();
+        let deadline = crate::runner::ColdAuditBudget::start().deadline();
+        owner.start(async move {
+            let (done, finished) = oneshot::channel();
+            let Ok(thread) = std::thread::Builder::new()
+                .name("broker-full3-stop-observer".into())
+                .spawn(move || {
+                    let sample = observe(stop, deadline);
+                    let _ = done.send(sample);
+                })
+            else {
+                return Ok(());
+            };
+            let sample = finished.await;
+            if thread.join().is_ok()
+                && let Ok(Some((operation, revision))) = sample
+                && tokio::time::Instant::now() < deadline
+            {
+                submit_guardian_diagnostic(operation, revision);
+            }
+            Ok(())
+        })
+    }
+
     fn close(&self) -> Result<(), retained_audit::OwnerError> {
         let runs = self.runs.close();
         let signals = self.signals.close();
+        let _ = self.observations.close();
+        self.stop_observations.send_replace(true);
         runs.and(signals)
     }
 
     async fn drain(&self) -> Result<(), retained_audit::DrainError> {
-        // Close both admissions before the first await, including when a
-        // caller drains directly. A cancelled observer owns neither handle.
+        // Close every admission before awaiting, including on a direct drain.
         let _ = self.close();
         let runs = self.runs.drain().await;
         if runs.is_err() {
@@ -395,6 +434,9 @@ impl FullOwners {
         if signals.is_err() {
             self.failed.store(true, Ordering::SeqCst);
         }
+        // Join the actual reader before releasing the role. Its optional
+        // diagnostic outcome does not decide whether control traffic drained.
+        let _ = self.observations.drain().await;
         runs.and(signals)
     }
 
@@ -475,6 +517,112 @@ impl DeferredRun {
 struct Response {
     reply: BrokerReplyV1,
     run: Option<DeferredRun>,
+    cancel_observation: Option<DeferredCancelObservation>,
+}
+
+struct DeferredCancelObservation {
+    // Only the projection retained by the acknowledged cache entry survives
+    // the reply. An equal replay creates no extra journal lease while writing.
+    projection: std::sync::Weak<CancelStopProjectionV1>,
+    cancel: CancelGeneration,
+    generation: u64,
+}
+
+impl DeferredCancelObservation {
+    fn acknowledged_projection(&self, service: &Service) -> Option<Arc<CancelStopProjectionV1>> {
+        let projection = self.projection.upgrade()?;
+        let client = service.stop_enforcer.as_ref()?;
+        (self.cancel.current() == self.generation
+            && client.acknowledged_full3_cancel(&projection, self.generation))
+        .then_some(projection)
+    }
+
+    fn start(self, service: &Arc<Service>) {
+        if self.acknowledged_projection(service).is_none() {
+            return;
+        }
+        let active = Arc::downgrade(service);
+        let _ = service
+            .full_owners
+            .observe_cancel(move |stop, deadline| self.observe(active, stop, deadline));
+    }
+
+    fn observe(
+        self,
+        service: std::sync::Weak<Service>,
+        mut stop: watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+    ) -> Option<(Uuid, u64)> {
+        let live = || {
+            !*stop.borrow()
+                && self.cancel.current() == self.generation
+                && tokio::time::Instant::now() < deadline
+        };
+        if !live() {
+            return None;
+        }
+        let evidence = {
+            let projection = self.acknowledged_projection(service.upgrade()?.as_ref())?;
+            Arc::new(
+                projection
+                    .full3_worker_terminal_evidence(self.generation, &live)
+                    .ok()?,
+            )
+        };
+        if !live() {
+            return None;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .ok()?;
+        let observed = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => false,
+                result = tokio::time::timeout_at(deadline, self.read(&service, &evidence, deadline)) => result.unwrap_or(false),
+            }
+        });
+        // Cancellation never detaches nested filesystem I/O from this owner.
+        drop(runtime);
+        (observed
+            && !*stop.borrow()
+            && tokio::time::Instant::now() < deadline
+            && self
+                .acknowledged_projection(service.upgrade()?.as_ref())
+                .is_some())
+        .then_some((evidence.operation_id(), evidence.head().revision()))
+    }
+
+    async fn read(
+        &self,
+        service: &std::sync::Weak<Service>,
+        evidence: &Arc<Full3WorkerTerminalEvidenceV1>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let mut delay = Duration::from_millis(250);
+        while self.cancel.current() == self.generation && tokio::time::Instant::now() < deadline {
+            let observation = {
+                let Some(client) = service
+                    .upgrade()
+                    .and_then(|service| service.stop_enforcer.clone())
+                else {
+                    return false;
+                };
+                client.read_full3_terminal_observation(evidence).await
+            };
+            match observation {
+                Ok(observed) => return guardian_terminal_matches(evidence, &observed),
+                Err(EnforcerError::NotReady) => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(4));
+                }
+                Err(_) => break,
+            }
+        }
+        false
+    }
 }
 struct AuthorizedRequest {
     profile: ControlProfileV1,
@@ -484,7 +632,11 @@ struct AuthorizedRequest {
 }
 impl Response {
     fn reply(reply: BrokerReplyV1) -> Self {
-        Self { reply, run: None }
+        Self {
+            reply,
+            run: None,
+            cancel_observation: None,
+        }
     }
 }
 
@@ -654,13 +806,73 @@ fn log_presence_stopped(profile: &str, error: PresenceError, secrets: &[String])
 }
 
 fn write_bounded_broker_diagnostic(event: &Value) {
+    write_bounded_broker_line(std::io::stderr(), event);
+}
+
+fn write_bounded_broker_line(mut output: impl std::io::Write, event: &Value) {
     if let Ok(mut line) = serde_json::to_vec(event)
         && line.len() < 256
     {
         line.push(b'\n');
         // A short or failed write cannot change a broker decision or start a retry.
-        let _ = std::io::Write::write(&mut std::io::stderr(), &line);
+        let _ = output.write(&line);
     }
+}
+
+fn guardian_terminal_matches(
+    evidence: &Full3WorkerTerminalEvidenceV1,
+    observed: &crate::runtime::ContainerObservation,
+) -> bool {
+    legacy_worker_terminal::validate_worker_terminal_observation(
+        evidence.worker(),
+        &evidence.operation_id().to_string(),
+        evidence.authority().kind,
+        evidence.owned().handle.id(),
+        &evidence.owned().observation,
+        observed,
+    )
+    .is_ok()
+}
+
+fn log_full3_guardian_terminal(output: impl std::io::Write, operation: Uuid, revision: u64) {
+    write_bounded_broker_line(
+        output,
+        &json!({
+            "version": 1,
+            "component": "broker",
+            "event": "worker_terminal_observed",
+            "source": "full3_guardian",
+            "operation_id": operation,
+            "source_head_revision": revision,
+            "native_start": "unknown",
+        }),
+    );
+}
+
+fn submit_guardian_diagnostic(operation: Uuid, revision: u64) {
+    // The operator's stderr may block. Only these two diagnostic fields
+    // reach this process-wide, single pending write. It has no service owner.
+    static WRITER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+        std::sync::Mutex::new(None);
+    let Ok(mut writer) = WRITER.try_lock() else {
+        return;
+    };
+    if writer.as_ref().is_some_and(|thread| !thread.is_finished()) {
+        return;
+    }
+    if let Some(previous) = writer.take() {
+        let _ = previous.join();
+    }
+    *writer = std::thread::Builder::new()
+        .name("broker-diagnostic-output".into())
+        .spawn(move || {
+            use std::os::fd::AsFd;
+            // A blocked sink must also leave Rust's process-wide stderr lock free.
+            if let Ok(output) = std::io::stderr().as_fd().try_clone_to_owned() {
+                log_full3_guardian_terminal(std::fs::File::from(output), operation, revision);
+            }
+        })
+        .ok();
 }
 
 /// Run the real leased broker. No service is installed and no business process
@@ -1928,7 +2140,7 @@ impl Service {
                 code: BrokerErrorCodeV1::InvalidInput,
             }),
         };
-        let _ = write_frame(
+        let reply_written = write_frame(
             &mut stream,
             &ReplyEnvelopeV1 {
                 version: 1,
@@ -1937,10 +2149,15 @@ impl Service {
             FRAME_BYTES,
             WRITE_TIMEOUT,
         )
-        .await;
+        .await
+        .is_ok();
         // Client disappearance does not cancel a durable accepted job.
         if let Some(run) = response.run {
             let _ = run.start();
+        }
+        // A partial or failed ACK write leaves STOP durable and skips the diagnostic.
+        if reply_written && let Some(observation) = response.cancel_observation {
+            observation.start(&self);
         }
     }
     async fn dispatch(
@@ -2427,6 +2644,7 @@ impl Service {
             .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
         Ok(Response {
             reply: accepted(&accepted_job, false),
+            cancel_observation: None,
             run: Some(DeferredRun {
                 owner,
                 executor,
@@ -2663,6 +2881,7 @@ impl Service {
         })?;
         Ok(Response {
             reply: command_ack(operation, &acknowledgement),
+            cancel_observation: None,
             run: Some(DeferredRun {
                 owner,
                 executor,
@@ -2743,18 +2962,34 @@ impl Service {
                 .map_err(jobs::journal_error)?
                 .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?
         };
+        let projection = Arc::new(projection);
+        let generation = job.cancel.current();
         let acknowledgement = self
-            .deliver_cancel(writer.scope(), projection, &job.cancel)
+            .deliver_cancel(writer.scope(), Arc::clone(&projection), &job.cancel)
             .await
             .inspect_err(|code| job.result(Some(*code)))?;
-        Ok(Response::reply(command_ack(operation, &acknowledgement)))
+        let mut response = Response::reply(command_ack(operation, &acknowledgement));
+        if jobs
+            .writer
+            .get()
+            .is_some_and(ProfileWriterCapabilities::is_stop_only)
+            && self.stop_enforcer.is_some()
+        {
+            response.cancel_observation = Some(DeferredCancelObservation {
+                projection: Arc::downgrade(&projection),
+                cancel: job.cancel.clone(),
+                generation,
+            });
+        }
+        Ok(response)
     }
     async fn deliver_cancel(
         &self,
         scope: &JournalScopeV1,
-        projection: CancelStopProjectionV1,
+        projection: impl Into<Arc<CancelStopProjectionV1>>,
         cancel: &CancelGeneration,
     ) -> Result<LocalCommandReceiptV1, BrokerErrorCodeV1> {
+        let projection = projection.into();
         #[cfg(test)]
         let operation = projection.operation_id();
         if canonical(scope).map_err(jobs::journal_error)?
@@ -2763,7 +2998,6 @@ impl Service {
             return Err(BrokerErrorCodeV1::Conflict);
         }
         let receipt = projection.receipt().clone();
-        let projection = Arc::new(projection);
         async {
             // Handler control-flow only, after the real confirmed projection.
             // This seam supplies no runtime observation or terminal fact.
@@ -2907,6 +3141,7 @@ impl Service {
             job.result(Some(*code));
         })?;
         Ok(Response {
+            cancel_observation: None,
             reply: BrokerReplyV1::CommandAcknowledged {
                 operation_id: operation,
                 command_id: command,
@@ -3556,16 +3791,7 @@ impl Service {
                         let Ok(observed) = observed else {
                             continue;
                         };
-                        if legacy_worker_terminal::validate_worker_terminal_observation(
-                            evidence.worker(),
-                            &operation.to_string(),
-                            evidence.authority().kind,
-                            evidence.owned().handle.id(),
-                            &evidence.owned().observation,
-                            &observed,
-                        )
-                        .is_err()
-                        {
+                        if !guardian_terminal_matches(&evidence, &observed) {
                             continue;
                         }
                         let source = (evidence.operation_id(), evidence.head().revision());
@@ -3581,15 +3807,7 @@ impl Service {
                 // slow operator sink holds neither the recovery permit nor the handoff.
                 if let Ok(observations) = diagnostics.blocking_recv() {
                     for (operation, revision) in observations {
-                        write_bounded_broker_diagnostic(&json!({
-                            "version": 1,
-                            "component": "broker",
-                            "event": "worker_terminal_observed",
-                            "source": "full3_guardian",
-                            "operation_id": operation,
-                            "source_head_revision": revision,
-                            "native_start": "unknown",
-                        }));
+                        log_full3_guardian_terminal(std::io::stderr(), operation, revision);
                     }
                 }
             })
@@ -4745,6 +4963,56 @@ async fn complete_acceptance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn post_cancel_observation_joins_its_reader_on_shutdown() {
+        let timeout = Duration::from_secs(5);
+        let owners = FullOwners::new(1).unwrap();
+        let mut closing = owners.stop_observations.subscribe();
+        let (entered, reading) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let exited = Arc::new(AtomicBool::new(false));
+        let reader_exited = Arc::clone(&exited);
+        owners
+            .observe_cancel(move |stop, _| {
+                entered.send(()).unwrap();
+                released.recv_timeout(timeout).unwrap();
+                assert!(*stop.borrow());
+                reader_exited.store(true, Ordering::SeqCst);
+                None
+            })
+            .unwrap();
+        tokio::time::timeout(timeout, reading)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            owners.observe_cancel(|_, _| None),
+            Err(retained_audit::OwnerError::Busy)
+        ));
+        drop(owners.try_reserve().unwrap());
+        drop(owners.try_reserve_signal().unwrap());
+        let shutdown = Arc::clone(&owners);
+        let draining = tokio::spawn(async move { shutdown.drain().await });
+        tokio::time::timeout(timeout, closing.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(*closing.borrow());
+        assert!(matches!(
+            owners.observe_cancel(|_, _| None),
+            Err(retained_audit::OwnerError::Closed)
+        ));
+        assert!(!draining.is_finished());
+        release.send(()).unwrap();
+        tokio::time::timeout(timeout, draining)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(exited.load(Ordering::SeqCst));
+        assert!(!owners.has_failure());
+    }
 
     fn material(literals: Vec<String>) -> Material {
         Material {
