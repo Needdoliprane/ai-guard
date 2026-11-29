@@ -367,18 +367,26 @@ fn fixture_lock_waits_for_forked_descriptor_holders() {
     let name = directory.path().join(".ai-guard-sqlite-open.lock");
     let holder = fs::File::open(&name).unwrap();
     acquire_fixture_lock(&holder);
-    let spawner = std::thread::spawn(|| {
+    // The child reports from pre_exec, so the parent drops its descriptor only
+    // after the fork provably happened while the lock was held.
+    let (mut forked, signal) = std::io::pipe().unwrap();
+    let spawner = std::thread::spawn(move || {
+        let signal_fd = signal.as_raw_fd();
         let mut command = std::process::Command::new("/usr/bin/true");
-        // SAFETY: usleep is async-signal-safe; it only widens the fork-to-exec window.
+        // SAFETY: write and usleep are async-signal-safe; usleep only widens
+        // the fork-to-exec window.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                libc::write(signal_fd, [1u8].as_ptr().cast(), 1);
                 libc::usleep(500_000);
                 Ok(())
             });
         }
         command.status().unwrap();
+        drop(signal);
     });
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    let mut byte = [0u8; 1];
+    std::io::Read::read_exact(&mut forked, &mut byte).unwrap();
     drop(holder);
     let probe = fs::File::open(&name).unwrap();
     // SAFETY: probe is a private nonblocking test descriptor.
