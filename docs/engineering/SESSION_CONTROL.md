@@ -18,7 +18,7 @@ Keep initiator, effective broker actor and causality distinct. A normal instruct
 
 ### Stop a session
 
-`StopSession` is granted by default to the session initiator and may be assigned by a tenant administrator. Rust enforces it with the same revalidation as the other capabilities immediately before the effect, and the audit records it. Read, content, administration, tenant membership and ApproveLaunch do not imply it. Stopping keeps priority over a queued instruction.
+`StopSession` is granted by default to the session initiator and may be assigned by a tenant administrator. Rust enforces it with the same revalidation as the other capabilities immediately before the effect, and the audit records it. `StopSession` goes through its audit event and is not covered by the access-removal exception: with the audit unavailable, the request returns HTTP 503 `audit_unavailable` without effect, and the fallback is the local emergency stop below ([follow-up of 29 November](DECISIONS.md#29-novembre-2026--gouvernance-des-agents-simplifiée)). Read, content, administration, tenant membership and ApproveLaunch do not imply it. Stopping keeps priority over a queued instruction.
 
 The only exception to named identity is the **local emergency stop** over the broker's private IPC. It is reserved to the broker's OS user when the gateway is unavailable. It records `CancelRequested` in the broker journal with the `trusted_control_local` (`declared`) attribution, reconciled with the central audit when the gateway returns. It only stops: never start, export or approval. [Decision of 29 November](DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright)
 

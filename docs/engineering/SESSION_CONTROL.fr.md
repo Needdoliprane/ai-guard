@@ -18,7 +18,7 @@ Distinguer initiateur, acteur broker effectif et causalité. Une consigne normal
 
 ### Arrêter une session
 
-`StopSession` est accordée par défaut à l'initiateur de la session et peut être attribuée par un administrateur du tenant. Rust l'applique avec la même revalidation que les autres capacités juste avant l'effet, et l'audit la trace. Lecture, contenu, administration, appartenance au tenant et ApproveLaunch ne la donnent pas implicitement. L'arrêt reste prioritaire sur une consigne en attente.
+`StopSession` est accordée par défaut à l'initiateur de la session et peut être attribuée par un administrateur du tenant. Rust l'applique avec la même revalidation que les autres capacités juste avant l'effet, et l'audit la trace. `StopSession` passe par son événement d'audit et ne relève pas de l'exception de retrait d'accès : avec un audit indisponible, la requête répond HTTP 503 `audit_unavailable`, sans effet, et le repli est l'arrêt local d'urgence ci-dessous ([suite du 29 novembre](DECISIONS.md#29-novembre-2026--gouvernance-des-agents-simplifiée)). Lecture, contenu, administration, appartenance au tenant et ApproveLaunch ne la donnent pas implicitement. L'arrêt reste prioritaire sur une consigne en attente.
 
 Seule exception à l'identité nominative, l'**arrêt local d'urgence** passe par l'IPC privé du broker. Il est réservé à l'utilisateur OS du broker lorsque le gateway est indisponible. Il inscrit `CancelRequested` au journal du broker avec l'attribution `trusted_control_local` (`declared`), rapprochée de l'audit central au retour du gateway. Il ne permet que l'arrêt : jamais de démarrage, d'export ni d'approbation. [Décision du 29 novembre](DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright)
 
