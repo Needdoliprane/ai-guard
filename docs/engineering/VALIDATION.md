@@ -35,6 +35,14 @@ résultats sont rattachés à ce gel. L’artefact et les métadonnées
 sont scellés en quatre pièces sous
 `3832984b2c61cb80dd6b6520157539134aec179cf21066b4c4a83a83c2d8f40d`.
 
+Le [prévol moteur 46242850216](https://github.com/Needdoliprane/ai-guard/actions/runs/46242850216)
+passe la liaison au paquet historique `1c9e8e01` sur les deux jobs.
+Le daemon Docker rootless sort avec RC 1 et la classe
+`permission_denied`. Le premier `podman info` rend RC 2 avec la
+classe `runtime_panic`. Les deux sont des échecs de prévol, avant
+construction d’image et export. Manifeste privé, quatre pièces,
+`8f32efa357328486fa780ea4600b244e3e3091ac1687e5686368292d61dbcaeb`.
+
 ## 29 novembre 2026 — ACK STOP et observation du gardien Full3
 
 Sur la composition `a05036cf` (arbre `58f9c4ac`), la compilation
@@ -53,6 +61,14 @@ Manifeste privé des deux résultats, 28 pièces vérifiées,
 `bd98d3e7e2b561bb505f90d503119902d1f167cf141fb493ad28257e319fa865`.
 Les fichiers G09 vérifiés arrivent dans `58f8d51b`. Le terminal
 utilise un échantillon synthétique et le règlement moteur reste ouvert.
+
+Sur le donneur `8e127bf3`, le build passe et le sélecteur
+d’admission renvoie à nouveau 503. Le résultat `audit_unavailable`
+suit une intention Auth5 écrite et deux entrées dans le port de
+lecture du tenant. Le test voisin atteint ensuite un type de refus
+différent de `PermissionDenied`. Ces observations précisent le
+diagnostic. Le raccord d’admission reste en correction. Manifeste
+privé, 29 pièces, `70af6d415bce226eb9b1ca4999c4f058a01bf3cd08d32c0ceab79233a716d05d`.
 
 ## 29 novembre 2026 — profil CLI et intention native Auth5
 
