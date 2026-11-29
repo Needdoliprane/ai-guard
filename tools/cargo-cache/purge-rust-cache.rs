@@ -1,5 +1,6 @@
 //! Standalone macOS tool. Install the executable under the repository's `.git/cache-tools`.
 //! Usage: purge-rust-cache plan|apply [--worktree-targets] ROOTS.tsv PRESERVE.txt [ALLOW-DIRECT.txt]
+//!        purge-rust-cache plan|apply --shared-build ROOTS.tsv PRESERVE.txt
 //! ROOTS has one absolute target path and decimal inode per line, separated by a tab.
 //! The other manifests have one absolute path per line. A protected directory protects its subtree.
 
@@ -23,7 +24,8 @@ use std::slice;
 use std::time::{Duration, Instant};
 
 const STANDARD: [&str; 5] = ["deps", "build", ".fingerprint", "incremental", "examples"];
-const LOCKS: [&str; 3] = [".cargo-build-lock", ".cargo-artifact-lock", ".cargo-lock"];
+const BUILD_LOCK: &str = ".cargo-build-lock";
+const LOCKS: [&str; 3] = [BUILD_LOCK, ".cargo-artifact-lock", ".cargo-lock"];
 const NOFOLLOW: i32 = 0x100;
 const DIRECTORY: i32 = 0x100000;
 const CLOEXEC: i32 = 0x1000000;
@@ -436,7 +438,7 @@ fn git_path(checkout: &Path, field: &str) -> Result<PathBuf> {
 
 // Recognize the locally installed, two-line Cargo configuration. Reject a different
 // configuration before deciding which directory is shared. Never invoke Cargo.
-fn build_directory(checkout: &Path, primary: &Path) -> Result<PathBuf> {
+fn configured_build_directory(checkout: &Path, primary: &Path) -> Result<Option<PathBuf>> {
     let boundary = if checkout.starts_with(primary) {
         primary
     } else {
@@ -472,24 +474,24 @@ fn build_directory(checkout: &Path, primary: &Path) -> Result<PathBuf> {
                 .map(Path::new)
                 .filter(|p| normal(p))
                 .ok_or_else(|| bad("expected an absolute literal Cargo build-dir"))?;
-            return Ok(path.to_owned());
+            return Ok(Some(path.to_owned()));
         }
     }
-    Err(bad(
-        "missing managed Cargo build-dir configuration for this worktree",
-    ))
+    Ok(None)
 }
 
-// The workspace contract places shared build directories immediately under cargo-cache.
-// Resolve a link from the cache back to a worktree as well as links in the other direction.
-// Only immediate entries and path ancestors are inspected, never build artifacts.
+fn build_directory(checkout: &Path, primary: &Path) -> Result<PathBuf> {
+    configured_build_directory(checkout, primary)?
+        .ok_or_else(|| bad("missing managed Cargo build-dir configuration for this worktree"))
+}
+
 #[derive(Default)]
-struct SharedDirs {
+struct ProtectedDirs {
     roots: HashSet<DirId>,
     ancestors: HashSet<DirId>,
 }
 
-impl SharedDirs {
+impl ProtectedDirs {
     fn protect(&mut self, path: &Path) -> Result<()> {
         let canonical = fs::canonicalize(path)?;
         self.roots.insert(dir_id(&anchored_dir(&canonical)?)?);
@@ -499,7 +501,8 @@ impl SharedDirs {
         Ok(())
     }
 
-    fn load(common: &Path) -> Result<Self> {
+    // Inspect only immediate cache entries and physical ancestors, never build artifacts.
+    fn shared(common: &Path) -> Result<Self> {
         let parent = fs::canonicalize(common.join("cargo-cache"))?;
         let mut shared = Self::default();
         shared.protect(&parent)?;
@@ -513,16 +516,40 @@ impl SharedDirs {
         Ok(shared)
     }
 
-    fn disjoint(&self, path: &Path) -> Result<()> {
+    fn protect_existing(&mut self, path: &Path) -> Result<()> {
+        match fs::canonicalize(path) {
+            Ok(physical) => self.protect(&physical),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn overlaps(&self, path: &Path) -> Result<bool> {
         if self.ancestors.contains(&dir_id(&anchored_dir(path)?)?) {
-            return Err(bad("target overlaps the shared Cargo build directory"));
+            return Ok(true);
         }
         for p in path.ancestors() {
             if self.roots.contains(&dir_id(&anchored_dir(p)?)?) {
-                return Err(bad("target overlaps the shared Cargo build directory"));
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Legacy(&'a Path),
+    WorktreeTargets,
+    SharedBuild,
+}
+
+impl Scope<'_> {
+    fn overlap_error(self) -> &'static str {
+        match self {
+            Self::SharedBuild => "shared build directory overlaps a final Cargo target",
+            _ => "target overlaps the shared Cargo build directory",
+        }
     }
 }
 
@@ -532,42 +559,68 @@ struct RepositoryTargets<'a> {
     build_dir: PathBuf,
     primary_ancestors: HashSet<DirId>,
     registered: HashSet<PathBuf>,
-    shared: SharedDirs,
+    configured_shared: HashSet<PathBuf>,
+    protected: ProtectedDirs,
 }
 
 impl<'a> RepositoryTargets<'a> {
-    fn load(common: &'a Path, legacy: bool) -> Result<Self> {
+    fn load(common: &'a Path, scope: Scope<'_>) -> Result<Self> {
         let primary = common
             .parent()
             .ok_or_else(|| bad("missing main checkout"))?;
         let build_dir = build_directory(primary, primary)?;
-        if build_dir.parent() != Some(common.join("cargo-cache").as_path()) {
+        let cache_parent = common.join("cargo-cache");
+        if build_dir.parent() != Some(cache_parent.as_path()) {
             return Err(bad(
                 "configured build-dir is outside the repository's shared cargo-cache",
             ));
         }
-        let mut shared = SharedDirs::load(common)?;
-        shared.protect(&build_dir)?;
-        for variable in ["CARGO_BUILD_DIR", "CARGO_BUILD_BUILD_DIR"] {
-            if let Some(value) = env::var_os(variable) {
-                let path = Path::new(&value);
-                if !normal(path) {
-                    return Err(bad(format!("expected an absolute {variable} path")));
-                }
-                shared.protect(path)?;
-            }
-        }
         let registered = worktrees(common)?;
-        if legacy {
-            // A temporary target has no owning checkout. Protect every registered
-            // checkout's explicit build directory before it can enter this selection.
-            for checkout in &registered {
-                let declared = build_directory(checkout, primary)?;
-                if declared != build_dir {
-                    shared.protect(&declared)?;
+        let mut configured_shared = HashSet::new();
+        let protected = if matches!(scope, Scope::SharedBuild) {
+            let mut finals = ProtectedDirs::default();
+            configured_shared.insert(build_dir.clone());
+            for checkout in registered.iter().map(PathBuf::as_path).chain([primary]) {
+                if let Some(declared) = configured_build_directory(checkout, primary)?
+                    && declared.parent() == Some(cache_parent.as_path())
+                {
+                    configured_shared.insert(declared);
+                }
+                finals.protect_existing(&checkout.join("target"))?;
+            }
+            for variable in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
+                if let Some(value) = env::var_os(variable) {
+                    let path = Path::new(&value);
+                    if !normal(path) {
+                        return Err(bad(format!("expected an absolute {variable} path")));
+                    }
+                    finals.protect_existing(path)?;
                 }
             }
-        }
+            finals
+        } else {
+            let mut shared = ProtectedDirs::shared(common)?;
+            shared.protect(&build_dir)?;
+            for variable in ["CARGO_BUILD_DIR", "CARGO_BUILD_BUILD_DIR"] {
+                if let Some(value) = env::var_os(variable) {
+                    let path = Path::new(&value);
+                    if !normal(path) {
+                        return Err(bad(format!("expected an absolute {variable} path")));
+                    }
+                    shared.protect(path)?;
+                }
+            }
+            if matches!(scope, Scope::Legacy(_)) {
+                // A temporary target has no owning checkout.
+                for checkout in &registered {
+                    let declared = build_directory(checkout, primary)?;
+                    if declared != build_dir {
+                        shared.protect(&declared)?;
+                    }
+                }
+            }
+            shared
+        };
         let mut primary_ancestors = HashSet::new();
         let device = dir_id(&anchored_dir(common)?)?.0;
         for path in primary.ancestors() {
@@ -582,8 +635,16 @@ impl<'a> RepositoryTargets<'a> {
             build_dir,
             primary_ancestors,
             registered,
-            shared,
+            configured_shared,
+            protected,
         })
+    }
+
+    fn verify_disjoint(&self, path: &Path, scope: Scope<'_>) -> Result<()> {
+        if self.protected.overlaps(path)? {
+            return Err(bad(scope.overlap_error()));
+        }
+        Ok(())
     }
 
     fn verify(&self, target: &Path) -> Result<()> {
@@ -652,10 +713,16 @@ fn validate(
     base: &Path,
     device: u64,
     repo: &RepositoryTargets<'_>,
-    legacy: bool,
+    scope: Scope<'_>,
 ) -> Result<()> {
+    if matches!(scope, Scope::SharedBuild) && !repo.configured_shared.contains(&root.path) {
+        return Err(bad(format!(
+            "expected an explicitly configured shared Cargo build-dir: {}",
+            root.path.display()
+        )));
+    }
     if !normal(&root.path)
-        || (legacy && !namespace(&root.path, base))
+        || (matches!(scope, Scope::Legacy(_)) && !namespace(&root.path, base))
         || fs::canonicalize(&root.path)?.as_os_str() != root.path.as_os_str()
     {
         return Err(bad(format!(
@@ -663,18 +730,24 @@ fn validate(
             root.path.display()
         )));
     }
-    repo.shared.disjoint(&root.path)?;
+    repo.verify_disjoint(&root.path, scope)?;
     let handle = anchored_dir(&root.path)?;
-    if legacy {
-        let owner = anchored_dir(
-            root.path
-                .parent()
-                .ok_or_else(|| bad("missing legacy target parent"))?,
-        )?;
-        verify_parent(&handle, &owner)?;
-        verify_parent(&owner, &anchored_dir(base)?)?;
-    } else {
-        repo.verify(&root.path)?;
+    match scope {
+        Scope::Legacy(_) => {
+            let owner = anchored_dir(
+                root.path
+                    .parent()
+                    .ok_or_else(|| bad("missing legacy target parent"))?,
+            )?;
+            verify_parent(&handle, &owner)?;
+            verify_parent(&owner, &anchored_dir(base)?)?;
+        }
+        Scope::WorktreeTargets => repo.verify(&root.path)?,
+        Scope::SharedBuild => {
+            let parent = anchored_dir(&repo.common.join("cargo-cache"))?;
+            verify_parent(&parent, &anchored_dir(repo.common)?)?;
+            verify_parent(&handle, &parent)?;
+        }
     }
     let m = handle.metadata()?;
     if (m.dev(), m.ino()) != (device, root.ino) {
@@ -695,7 +768,7 @@ fn validate(
     if lines.next() != Some(TAG) {
         return Err(bad("invalid CACHEDIR.TAG signature"));
     }
-    if !legacy && lines.next() != Some(CARGO_TAG) {
+    if !matches!(scope, Scope::Legacy(_)) && lines.next() != Some(CARGO_TAG) {
         return Err(bad("missing Cargo CACHEDIR.TAG creator line"));
     }
     Ok(())
@@ -771,7 +844,7 @@ struct Policy<'a> {
     direct: &'a HashSet<PathBuf>,
     keep_parents: &'a HashSet<PathBuf>,
     dev: u64,
-    shared: &'a SharedDirs,
+    protected: &'a ProtectedDirs,
     preserved_ids: HashSet<DirId>,
     preserved_parent_ids: HashSet<DirId>,
 }
@@ -825,10 +898,10 @@ fn collect(
     }
     if m.is_dir() {
         verify_parent(&h, dir)?;
-        if policy.shared.roots.contains(&(m.dev(), m.ino()))
-            || policy.shared.ancestors.contains(&(m.dev(), m.ino()))
+        if policy.protected.roots.contains(&(m.dev(), m.ino()))
+            || policy.protected.ancestors.contains(&(m.dev(), m.ino()))
         {
-            return Err(bad("directory overlaps the shared Cargo build directory"));
+            return Err(bad("directory overlaps a protected Cargo directory"));
         }
         let mut empty = true;
         for sub in names(&h)? {
@@ -854,8 +927,8 @@ fn collect(
     });
     Ok(true)
 }
-fn consumers(roots: &[Root], worktrees: bool) -> Result<()> {
-    if worktrees {
+fn consumers(roots: &[Root], guarded: bool) -> Result<()> {
+    if guarded {
         // +D matches files by device and inode, including a descriptor opened via another name.
         // macOS lsof 4.91 returns 1 even with matches when some +D entries are idle.
         // Each profile has an open lock descriptor in this process in both modes.
@@ -869,7 +942,9 @@ fn consumers(roots: &[Root], worktrees: bool) -> Result<()> {
                 1024 * 1024,
             )?;
             if !matches!(q.status.code(), Some(0 | 1)) || !q.stderr.is_empty() {
-                return Err(bad("could not verify open files under worktree target"));
+                return Err(bad(
+                    "could not verify open files under the selected Cargo root",
+                ));
             }
             let mut own_process = false;
             let mut own_file = false;
@@ -950,7 +1025,12 @@ fn profiles(root: &Root) -> Result<Vec<PathBuf>> {
     }
     Ok(found)
 }
-fn lock_profiles(profiles: &[PathBuf], device: u64, acquire: bool) -> Result<Vec<File>> {
+fn lock_profiles(
+    profiles: &[PathBuf],
+    device: u64,
+    acquire: bool,
+    shared_build: bool,
+) -> Result<Vec<File>> {
     let mut held = Vec::new();
     for p in profiles {
         let dir = anchored_dir(p)?;
@@ -969,7 +1049,11 @@ fn lock_profiles(profiles: &[PathBuf], device: u64, acquire: bool) -> Result<Vec
                     }
                     held.push(f);
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if shared_build && n == BUILD_LOCK {
+                        return Err(bad(format!("no Cargo build lock under {}", p.display())));
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1044,27 +1128,31 @@ fn run(
     keep: &HashSet<PathBuf>,
     direct: &HashSet<PathBuf>,
     common: &Path,
-    legacy_base: Option<&Path>,
+    scope: Scope<'_>,
 ) -> Result<()> {
-    let legacy = legacy_base.is_some();
-    let base = legacy_base.unwrap_or(common);
+    let legacy = matches!(scope, Scope::Legacy(_));
+    let shared_build = matches!(scope, Scope::SharedBuild);
+    let base = match scope {
+        Scope::Legacy(base) => base,
+        _ => common,
+    };
     let dev = fs::metadata(base)?.dev();
-    let repo = RepositoryTargets::load(common, legacy)?;
+    let repo = RepositoryTargets::load(common, scope)?;
     let mut identities = HashSet::new();
     let mut ps = Vec::new();
     for r in roots {
-        validate(r, base, dev, &repo, legacy)?;
+        validate(r, base, dev, &repo, scope)?;
         let found = profiles(r)?;
         if !identities.insert((dev, r.ino)) {
             return Err(bad("duplicate physical target"));
         }
         if !legacy && found.is_empty() {
-            return Err(bad("worktree target has no Cargo profiles"));
+            return Err(bad("selected root has no Cargo profiles"));
         }
         let target = anchored_dir(&r.path)?;
         for p in &found {
             verify_parent(&anchored_dir(p)?, &target)?;
-            repo.shared.disjoint(p)?;
+            repo.verify_disjoint(p, scope)?;
         }
         ps.extend(found);
     }
@@ -1072,7 +1160,7 @@ fn run(
         return Err(bad("no Cargo profiles in selection"));
     }
     let held = if apply || !legacy {
-        lock_profiles(&ps, dev, apply)?
+        lock_profiles(&ps, dev, apply, shared_build)?
     } else {
         Vec::new()
     };
@@ -1086,7 +1174,7 @@ fn run(
         direct,
         keep_parents: &keep_parents,
         dev,
-        shared: &repo.shared,
+        protected: &repo.protected,
         preserved_ids: existing_ids(keep)?,
         preserved_parent_ids: existing_ids(&keep_parents)?,
     };
@@ -1119,6 +1207,11 @@ fn run(
         .filter(|e| !e.directory)
         .map(|e| e.id.bytes)
         .sum();
+    if shared_build {
+        for root in roots {
+            println!("shared_build_root={:?} inode={}", root.path, root.ino);
+        }
+    }
     println!(
         "mode={} roots={} files={} dirs={} logical_bytes={} allocated_kib_by_name={} preserved_or_special={}",
         if apply { "apply" } else { "plan" },
@@ -1132,20 +1225,18 @@ fn run(
     if !apply {
         return Ok(());
     }
-    let current = RepositoryTargets::load(common, legacy)?;
+    let current = RepositoryTargets::load(common, scope)?;
     for r in roots {
-        validate(r, base, dev, &current, legacy)?;
+        validate(r, base, dev, &current, scope)?;
     }
     for p in &ps {
-        current.shared.disjoint(p)?;
+        current.verify_disjoint(p, scope)?;
     }
     for e in plan.entries.iter().filter(|e| e.directory) {
-        if current.shared.roots.contains(&(e.id.dev, e.id.ino))
-            || current.shared.ancestors.contains(&(e.id.dev, e.id.ino))
+        if current.protected.roots.contains(&(e.id.dev, e.id.ino))
+            || current.protected.ancestors.contains(&(e.id.dev, e.id.ino))
         {
-            return Err(bad(
-                "planned directory overlaps the shared Cargo build directory",
-            ));
+            return Err(bad(scope.overlap_error()));
         }
     }
     consumers(roots, !legacy)?;
@@ -1182,31 +1273,35 @@ fn run(
 fn main() -> std::process::ExitCode {
     let mut args: Vec<_> = env::args_os().collect();
     let res = (|| {
-        let worktree = args.get(2).is_some_and(|s| s == "--worktree-targets");
-        if worktree {
+        let scope = match args.get(2).and_then(|s| s.to_str()) {
+            Some("--worktree-targets") => Scope::WorktreeTargets,
+            Some("--shared-build") => Scope::SharedBuild,
+            _ => Scope::Legacy(Path::new("/private/tmp")),
+        };
+        if !matches!(scope, Scope::Legacy(_)) {
             args.remove(2);
         }
-        if !(args.len() == 4 || args.len() == 5) || (args[1] != "plan" && args[1] != "apply") {
+        let direct_allowed = !matches!(scope, Scope::SharedBuild);
+        if !(args.len() == 4 || (direct_allowed && args.len() == 5))
+            || (args[1] != "plan" && args[1] != "apply")
+        {
             return Err(bad(
-                "usage: purge-rust-cache plan|apply [--worktree-targets] ROOTS.tsv PRESERVE.txt [ALLOW-DIRECT.txt]",
+                "usage: purge-rust-cache plan|apply [--worktree-targets] ROOTS.tsv PRESERVE.txt [ALLOW-DIRECT.txt]\n       purge-rust-cache plan|apply --shared-build ROOTS.tsv PRESERVE.txt",
             ));
         }
         let roots = roots_tsv(Path::new(&args[2]))?;
-        let keep = path_set(Path::new(&args[3]))?;
+        let mut keep = path_set(Path::new(&args[3]))?;
+        if matches!(scope, Scope::SharedBuild) {
+            keep.insert(fs::canonicalize(&args[2])?);
+            keep.insert(fs::canonicalize(&args[3])?);
+        }
         let allow = if args.len() == 5 {
             path_set(Path::new(&args[4]))?
         } else {
             HashSet::new()
         };
         let common = installation_git_dir()?;
-        run(
-            args[1] == "apply",
-            &roots,
-            &keep,
-            &allow,
-            &common,
-            (!worktree).then_some(Path::new("/private/tmp")),
-        )
+        run(args[1] == "apply", &roots, &keep, &allow, &common, scope)
     })();
     match res {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -1408,6 +1503,24 @@ mod tests {
         fn check(&self, mode: &str, target: &Path, opt: bool) -> Output {
             self.run(mode, target, fs::metadata(target).unwrap().ino(), opt)
         }
+
+        fn shared_plan(&self, roots: &[&Path]) -> Command {
+            let list = self.scratch.join("roots.tsv");
+            let mut lines = String::new();
+            for root in roots {
+                let ino = fs::metadata(root).unwrap().ino();
+                lines.push_str(&format!("{}\t{ino}\n", root.display()));
+            }
+            fs::write(&list, lines).unwrap();
+            let mut cmd = Command::new(&self.tool);
+            cmd.current_dir(&self.main)
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET_DIR")
+                .args(["plan", "--shared-build"])
+                .arg(list)
+                .arg(self.scratch.join("keep.txt"));
+            cmd
+        }
     }
 
     impl Drop for GitFixture {
@@ -1460,6 +1573,76 @@ mod tests {
         assert_eq!(fs::read(kept).unwrap(), b"evidence");
         assert_eq!(fs::read(target.join("CACHEDIR.TAG")).unwrap(), tag);
         assert_eq!(fs::read(index_path).unwrap(), index);
+    }
+
+    #[test]
+    fn shared_plan_cannot_select_adjacent_targets_or_undesignated_cache() {
+        let f = GitFixture::new("shared-selection", false);
+        let primary_target = f.main.join("target");
+        let linked_target = f.target();
+        let unrelated = f.main.join(".git/cargo-cache/other");
+        cargo_target(&primary_target);
+        cargo_target(&unrelated);
+        fs::write(f.shared.join("debug/.cargo-build-lock"), []).unwrap();
+        let intermediate = f.shared.join("debug/deps/candidate.o");
+        let evidence = f.shared.join("debug/deps/proof");
+        let direct = f.shared.join("debug/final.o");
+        let linked_evidence = linked_target.join("qa-evidence");
+        fs::write(&evidence, "evidence").unwrap();
+        fs::write(&linked_evidence, "linked evidence").unwrap();
+        fs::write(&direct, "outside intermediate directories").unwrap();
+        fs::write(
+            f.scratch.join("keep.txt"),
+            format!("{}\n", evidence.display()),
+        )
+        .unwrap();
+
+        let output = accepted(f.shared_plan(&[&f.shared]).output().unwrap());
+        assert!(output.contains(&format!("shared_build_root={:?}", f.shared)));
+        assert!(output.contains("mode=plan roots=1 files=1 dirs=0 logical_bytes=9 "));
+        for excluded in [&primary_target, &linked_target, &unrelated] {
+            let output = f.shared_plan(&[&f.shared, excluded]).output().unwrap();
+            assert!(output.stdout.is_empty());
+            refused(output, "explicitly configured shared Cargo build-dir");
+            assert_eq!(
+                fs::read(excluded.join("debug/deps/candidate.o")).unwrap(),
+                b"candidate"
+            );
+        }
+        refused(
+            f.shared_plan(&[&f.shared])
+                .arg(f.scratch.join("direct.txt"))
+                .output()
+                .unwrap(),
+            "usage:",
+        );
+        assert_eq!(fs::read(intermediate).unwrap(), b"candidate");
+        assert_eq!(fs::read(evidence).unwrap(), b"evidence");
+        assert_eq!(fs::read(linked_evidence).unwrap(), b"linked evidence");
+        assert!(direct.is_file());
+    }
+
+    #[test]
+    fn shared_plan_requires_build_lock_and_rejects_final_target_alias() {
+        let f = GitFixture::new("shared-guard", false);
+        refused(
+            f.shared_plan(&[&f.shared]).output().unwrap(),
+            "no Cargo build lock",
+        );
+        fs::write(f.shared.join("debug/.cargo-build-lock"), []).unwrap();
+        let candidate = f.shared.join("debug/deps/candidate.o");
+        let open = File::open(&candidate).unwrap();
+        refused(
+            f.shared_plan(&[&f.shared]).output().unwrap(),
+            "active consumer pid",
+        );
+        drop(open);
+        symlink(f.shared.join("debug/deps"), f.main.join("target")).unwrap();
+        refused(
+            f.shared_plan(&[&f.shared]).output().unwrap(),
+            "overlaps a final Cargo target",
+        );
+        assert_eq!(fs::read(candidate).unwrap(), b"candidate");
     }
 
     #[test]
@@ -1725,7 +1908,7 @@ mod tests {
             &ks,
             &al,
             &common,
-            Some(&repo.scratch),
+            Scope::Legacy(&repo.scratch),
         )
         .unwrap();
         assert!(trash.is_file() && dirout.is_file());
@@ -1733,7 +1916,7 @@ mod tests {
             Identity::get(&before).ino,
             fs::metadata(&trash).unwrap().ino()
         );
-        run(true, &[r], &ks, &al, &common, Some(&repo.scratch)).unwrap();
+        run(true, &[r], &ks, &al, &common, Scope::Legacy(&repo.scratch)).unwrap();
         assert!(
             !trash.exists()
                 && !dirout.exists()
@@ -1759,10 +1942,20 @@ mod tests {
             path: r.path.clone(),
             ino: r.ino + 1,
         };
-        assert!(run(false, &[wrong], &a, &a, &common, Some(scope)).is_err());
+        assert!(run(false, &[wrong], &a, &a, &common, Scope::Legacy(scope)).is_err());
         let locked = File::open(root.join("debug/.cargo-lock")).unwrap();
         locked.try_lock().unwrap();
-        assert!(run(true, std::slice::from_ref(&r), &a, &a, &common, Some(scope)).is_err());
+        assert!(
+            run(
+                true,
+                std::slice::from_ref(&r),
+                &a,
+                &a,
+                &common,
+                Scope::Legacy(scope)
+            )
+            .is_err()
+        );
         drop(locked);
         let alias = scope.join("ag-v1-alias");
         std::os::unix::fs::symlink(root.parent().unwrap(), &alias).unwrap();
@@ -1776,11 +1969,11 @@ mod tests {
                 &a,
                 &a,
                 &common,
-                Some(scope)
+                Scope::Legacy(scope)
             )
             .is_err()
         );
         fs::write(root.join("CACHEDIR.TAG"), "invalid").unwrap();
-        assert!(run(false, &[r], &a, &a, &common, Some(scope)).is_err());
+        assert!(run(false, &[r], &a, &a, &common, Scope::Legacy(scope)).is_err());
     }
 }
