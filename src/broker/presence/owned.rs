@@ -438,13 +438,19 @@ impl PreparedOwnedPresence {
     /// nothing by itself; the control plane authenticates every member.
     pub(crate) fn execution_channel(
         &self,
-    ) -> Result<(super::http::Client, String, OwnedBrokerSubjectV2)> {
+    ) -> Result<(
+        super::http::Client,
+        String,
+        OwnedBrokerSubjectV2,
+        BrokerAuthorityV1,
+    )> {
         let client =
             super::http::Client::build(&self.scope.gateway, self.ca.as_ref(), &self.bearer)?;
         Ok((
             client,
             self.pins.gateway_origin.clone(),
             self.pins.enrolled.clone(),
+            self.pins.authority.clone(),
         ))
     }
     /// The configured journal directories, opened read-only by `load`. The

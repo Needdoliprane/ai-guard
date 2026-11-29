@@ -94,6 +94,9 @@ impl OwnedExecutionTransport for crate::broker::presence::http::Client {
 pub(crate) struct OwnedExecutionClient {
     transport: Arc<dyn OwnedExecutionTransport>,
     redactor: Redactor,
+    /// The enrolled broker authority, the runtime authority of every launch
+    /// this binding prepares (decision of 29 November 2026, point 4).
+    authority: Option<Uuid>,
 }
 
 impl fmt::Debug for OwnedExecutionClient {
@@ -107,7 +110,14 @@ impl OwnedExecutionClient {
         Self {
             transport,
             redactor,
+            authority: None,
         }
+    }
+
+    /// The same channel carrying its enrolled broker authority.
+    pub(crate) fn with_enrolled_authority(mut self, authority: Uuid) -> Self {
+        self.authority = Some(authority);
+        self
     }
 
     /// Exact member exchange: the shared contract fixes the method, the path
@@ -211,7 +221,17 @@ impl ExecutionControlV1 {
             Self::Owned(client) => Self::Owned(Arc::new(OwnedExecutionClient {
                 transport: Arc::clone(&client.transport),
                 redactor: client.redactor.union(&Redactor::new(secrets)),
+                authority: client.authority,
             })),
+        }
+    }
+
+    /// The enrolled broker authority of an owned channel, which the launch
+    /// preparation uses as its runtime authority; none for the runner.
+    pub(crate) fn enrolled_authority(&self) -> Option<Uuid> {
+        match self {
+            Self::Runner(_) => None,
+            Self::Owned(client) => client.authority,
         }
     }
 

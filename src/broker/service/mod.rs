@@ -254,11 +254,14 @@ struct OwnedProfileExecution {
 impl OwnedProfileExecution {
     /// Bind the enrolled subject to the operator profile it serves: the same
     /// tenant, control namespace and canonical gateway origin, or nothing.
+    /// Its enrolled authority, of the profile's runtime and spelled as one
+    /// canonical UUID, is the runtime authority of every launch it prepares.
     fn new(
         profile: &profile::ControlProfileV1,
         transport: Arc<dyn crate::runner::broker::OwnedExecutionTransport>,
         enrolled_origin: &str,
         subject: &crate::broker_registry::owned_supervision::OwnedBrokerSubjectV2,
+        authority: &crate::broker_registry::BrokerAuthorityV1,
         literals: Vec<String>,
     ) -> Result<Self> {
         ensure!(
@@ -270,10 +273,12 @@ impl OwnedProfileExecution {
         );
         let broker_id = Uuid::parse_str(&subject.broker_id)?;
         ensure!(!broker_id.is_nil(), "owned execution binding has no broker");
+        let enrolled = enrolled_authority(profile, authority)?;
         let client = crate::runner::broker::OwnedExecutionClient::new(
             transport,
             crate::redaction::Redactor::new(literals),
-        );
+        )
+        .with_enrolled_authority(enrolled);
         Ok(Self {
             client: Arc::new(client),
             broker_id,
@@ -417,6 +422,27 @@ impl VerifiedProfile {
             source,
         )
     }
+}
+
+/// The enrolled authority of an owned execution binding as its runtime
+/// authority: one canonical non-nil UUID, of the profile's runtime kind.
+fn enrolled_authority(
+    profile: &profile::ControlProfileV1,
+    authority: &crate::broker_registry::BrokerAuthorityV1,
+) -> Result<Uuid> {
+    use crate::{broker_registry::BrokerRuntimeKindV1 as Kind, runtime::RuntimeKind};
+    let id = Uuid::parse_str(&authority.authority_id)
+        .map_err(|_| anyhow!("an owned execution authority is one canonical UUID"))?;
+    ensure!(
+        !id.is_nil()
+            && id.hyphenated().to_string() == authority.authority_id
+            && matches!(
+                (profile.runtime, authority.runtime_kind),
+                (RuntimeKind::Docker, Kind::Docker) | (RuntimeKind::Podman, Kind::Podman)
+            ),
+        "owned execution authority differs from its broker profile runtime"
+    );
+    Ok(id)
 }
 
 /// The control authority of one job context: the historical runner

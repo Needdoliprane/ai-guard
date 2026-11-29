@@ -205,7 +205,7 @@ mod tests {
             maintenance.enroll(BrokerEnrollmentRequestV1 {
                 tenant_id: TENANT.into(),
                 broker: BrokerSelectionV1::Existing(broker_id),
-                authority_id: format!("{label}-authority"),
+                authority_id: Uuid::new_v4().to_string(),
                 runtime_kind: runtime,
                 lease_seconds: 60,
                 grant_not_after: (chrono::Utc::now() + chrono::Duration::days(30))

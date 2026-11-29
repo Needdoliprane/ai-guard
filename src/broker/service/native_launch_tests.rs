@@ -617,3 +617,62 @@ async fn the_source_identity_names_only_a_mapped_target_of_an_owned_profile() {
     );
     assert_eq!(fixture.calls(), 0, "nothing is read from the control plane");
 }
+
+#[test]
+fn an_owned_channel_carries_only_a_canonical_enrolled_authority_of_its_runtime() {
+    use crate::broker_registry::{BrokerAuthorityV1, BrokerRuntimeKindV1 as Kind};
+    let directory = tempfile::tempdir().unwrap();
+    let mut profile: ControlProfileV1 = serde_json::from_value({
+        let mut wire = profile_wire(directory.path());
+        let object = wire.as_object_mut().unwrap();
+        for key in [
+            "owned_execution",
+            "launch_sources",
+            "prearmed_start_profile",
+            "presence_file",
+        ] {
+            object.remove(key);
+        }
+        wire
+    })
+    .unwrap();
+    profile.owned_execution = true;
+    let id = Uuid::new_v4();
+    let authority = |authority_id: String, runtime_kind| BrokerAuthorityV1 {
+        authority_id,
+        runtime_kind,
+    };
+    assert_eq!(
+        crate::broker::service::enrolled_authority(
+            &profile,
+            &authority(id.to_string(), Kind::Docker)
+        )
+        .unwrap(),
+        id
+    );
+    for refused in [
+        authority("tenant-a-local-docker".into(), Kind::Docker),
+        authority(id.to_string().to_uppercase(), Kind::Docker),
+        authority(Uuid::nil().to_string(), Kind::Docker),
+        authority(id.to_string(), Kind::Podman),
+        authority(id.to_string(), Kind::Kubernetes),
+    ] {
+        assert!(
+            crate::broker::service::enrolled_authority(&profile, &refused).is_err(),
+            "{}",
+            refused.authority_id
+        );
+    }
+    // The authority survives the per-job secret union of the channel.
+    let gateway: Arc<dyn crate::runner::broker::OwnedExecutionTransport> =
+        Arc::new(FixtureGateway {
+            responses: BTreeMap::new(),
+            calls: Mutex::new(Vec::new()),
+        });
+    let control = crate::runner::broker::ExecutionControlV1::Owned(Arc::new(
+        crate::runner::broker::OwnedExecutionClient::new(gateway, Redactor::new(Vec::new()))
+            .with_enrolled_authority(id),
+    ))
+    .with_secrets(vec!["job-secret".into()]);
+    assert_eq!(control.enrolled_authority(), Some(id));
+}

@@ -55,11 +55,11 @@ pub(super) fn owned_execution_channel(
     profile: &ControlProfileV1,
     literals: Vec<String>,
 ) -> Result<OwnedProfileExecution> {
-    let (client, origin, subject) = presence
+    let (client, origin, subject, authority) = presence
         .execution_channel()
         .map_err(|_| anyhow!("owned execution channel is unavailable"))?;
     let transport: Arc<dyn crate::runner::broker::OwnedExecutionTransport> = Arc::new(client);
-    OwnedProfileExecution::new(profile, transport, &origin, &subject, literals)
+    OwnedProfileExecution::new(profile, transport, &origin, &subject, &authority, literals)
 }
 
 /// The exact reserved document of one native launch. Only its hash is

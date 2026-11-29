@@ -447,7 +447,9 @@ fn enrollment_request(
     BrokerEnrollmentRequestV1 {
         tenant_id: tenant.into(),
         broker: BrokerSelectionV1::Existing(broker_id),
-        authority_id: format!("{tenant}-local-docker"),
+        // An owned execution broker enrolls one canonical UUID authority,
+        // the runtime authority of every launch it prepares.
+        authority_id: Uuid::new_v4().to_string(),
         runtime_kind: BrokerRuntimeKindV1::Docker,
         lease_seconds: 60,
         grant_not_after: not_after,
