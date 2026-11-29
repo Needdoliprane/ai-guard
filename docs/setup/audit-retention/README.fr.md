@@ -8,8 +8,10 @@ Ce guide décrit la commande de maintenance hors ligne `agentsandbox audit-reten
 
 | Déploiement | Ce que fournit ce guide | Preuve exécutée |
 |---|---|---|
-| Base SQLite d’un tenant au format 13, sur des chemins hôte du compte de contrôle | Toutes les commandes ci-dessous | Tests logiciels sur macOS ARM64 uniquement (voir l’ingénierie) |
-| Base SQLite au format 14 ou 15 (sources humaines possédées) | **Pas encore servie** : ces bases s’ouvrent par l’union des sources possédées, que cette commande n’ouvre pas | `NOT_RUN` |
+| Base SQLite native V1 d’un tenant au format 15, créée neuve et ouverte par ses sources possédées, sur des chemins hôte du compte de contrôle | `plan`, `apply`, `verify` et `export` avec les [options des sources possédées](#base-native-v1-dun-tenant). La capacité existe dès la création de la base ; `install` la refuse | Tests logiciels uniquement (voir l’ingénierie) ; pas une qualification à l’exécution |
+| Base SQLite native au format 16 | **Pas encore servie** : l’écrivain de service SQLite16 natif n’est pas disponible, ses sources possédées ne peuvent donc pas être ouvertes pour la rétention | `BLOCKED` |
+| Base SQLite au format 13 (`--data`) | Toutes les commandes ci-dessous, par le chemin historique. La V1 ne crée aucune base au format 13 ; ce chemin part avec le retrait du Legacy | Tests logiciels sur macOS ARM64 uniquement (voir l’ingénierie) |
+| Base SQLite au format 14 | **Non servie** : le format 14 sort du produit | `NOT_APPLICABLE` |
 | Base MySQL d’un tenant (mot de passe, ou mot de passe et mTLS) | **Pas encore servie** : la parité est un lot distinct encore ouvert | `NOT_RUN` |
 | Installation Compose dont la base est dans le volume `audit_data` | Un CLI hôte ne peut pas ouvrir ce volume ; aucune procédure de conteneur ponctuel n’est encore fournie | `NOT_RUN` |
 
@@ -39,7 +41,7 @@ Les événements du cycle de vie des workers sont structurels. Dans les bases me
 
 ## Ce que la base vivante enregistre
 
-- **Le marqueur de capacité** `control.audit_retention.genesis`, ajouté une fois par `install`.
+- **Le marqueur de capacité** `control.audit_retention.genesis`. Une base native V1 l’enregistre, avec la table du registre, dans sa transaction de création. Une base au format 13 le reçoit une fois par `install`.
 - **Un événement `control.audit_retention.applied` par segment**, dans la chaîne elle-même. Il désigne l’archive (`archive_id`, SHA-256 de son manifeste et de ses événements), la plage, le hash de borne, les nombres et octets récupérés par classe, et le segment précédent. Les points de contrôle signés pris ensuite signent donc aussi l’enregistrement de rétention.
 - **La table de registre** `audit_retention_segments`, comparée à ces événements à chaque démarrage.
 - **Un instantané** des vues historiques du dashboard (agents, sandboxes, compteurs de synthèse) à chaque borne, pour que ces vues continuent de montrer l’historique complet.
@@ -63,7 +65,33 @@ Il n’existe aucune politique implicite. Créer un fichier privé (`0600`, au p
 
 Le plancher de 24 heures existe parce qu’un identifiant d’événement récupéré n’est plus dans la base vivante : un producteur qui le réessaierait plus tard ne serait pas reconnu comme doublon. Après une rétention, la base refuse tout événement ordinaire déclaré à l’horizon archivé ou avant (`event_predates_archive`), et `verify` signale un identifiant réutilisé (`duplicate_event_id`).
 
-## Procédure
+## Base native V1 d’un tenant
+
+Une base native est choisie par `--tenant-id` parmi les sources possédées de l’installation, désignées par les mêmes fichiers privés que pour le gateway. `--data` et ces options s’excluent.
+
+```sh
+OWNED=(--human-sources-manifest "$MANIFEST" --human-credentials-envelope "$ENVELOPE"
+  --tenants-file "$TENANTS" --human-control-config-revision "$CONTROL_REVISION")
+# Avec OIDC sélectionné, ajouter : --oidc-config "$OIDC" --human-oidc-mapping-revision "$MAPPING_REVISION"
+```
+
+L’ouverture des sources possédées enregistre une incarnation de démarrage dans chaque source, comme un démarrage du gateway, et prend les verrous du propriétaire : un gateway en marche fait refuser la commande. Chaque commande sur une base native exige donc `--confirm-control-stopped` ; `plan`, `verify` et `export` n’ont aucun effet de rétention mais ne sont pas en lecture seule. Passer le `--max-events` du gateway ; le plafond de charge utile est celui de la configuration possédée, `--audit-max-bytes` est donc refusé avec ces options.
+
+```sh
+agentsandbox audit-retention plan --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
+  --checkpoint-dir "$CHECKPOINTS" --confirm-control-stopped
+agentsandbox audit-retention apply --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
+  --through-seq "$LAST_SEQ" --expect-plan "$PLAN_SHA256" --checkpoint-dir "$CHECKPOINTS" \
+  --archive-dir "$ARCHIVES/segment-1" --confirm-control-stopped
+agentsandbox audit-retention verify --tenant-id "$TENANT" "${OWNED[@]}" \
+  --archive-dir "$ARCHIVES/segment-1" --confirm-control-stopped
+agentsandbox audit-retention export --tenant-id "$TENANT" "${OWNED[@]}" \
+  --archive-dir "$EXPORTS/2026-11" --confirm-control-stopped
+```
+
+Chaque commande s’exécute dans la transaction vérifiée de la source possédée du tenant : `apply` sous l’epoch d’écriture du propriétaire, les autres sous un epoch de lecture. Les étapes de revue, de conservation et de vérification de la procédure ci-dessous sont les mêmes ; sauter `install`.
+
+## Procédure pour une base au format 13
 
 Exécuter chaque commande avec le compte de contrôle et les mêmes `--max-events` et `--audit-max-bytes` que le gateway. `install` et `apply` exigent `--confirm-control-stopped` : arrêter d’abord le gateway, le dashboard et les brokers du tenant. C’est une attestation de l’opérateur, pas un fencing à l’exécution ; les commandes tiennent aussi le verrou d’écriture SQLite pendant toute leur transaction.
 
@@ -136,7 +164,10 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 
 | Code | Sens | Que faire |
 |---|---|---|
-| `retention_capability_missing` | `install` n’a pas été exécuté | Exécuter `install` |
+| `retention_capability_missing` | `install` n’a pas été exécuté sur une base au format 13 | Exécuter `install` |
+| `retention_native_store` | `install` visait une base native, qui porte la capacité dès sa création | Utiliser `plan` et `apply` avec les options des sources possédées |
+| `control_stop_attestation_required` | Une commande sur sources possédées sans `--confirm-control-stopped` | Arrêter le gateway, le dashboard et les brokers, puis la passer |
+| `owned_tenant_source_missing` | Les sources possédées n’ont aucune base de tenant pour `--tenant-id` | Vérifier le tenant et le manifeste |
 | `retention_capability_present` | `install` a déjà été exécuté | Rien |
 | `retention_requires_format` | La base n’est pas au format 13 à 15 | Migrer d’abord |
 | `policy_invalid` | La politique est mal formée, conserve moins de 24 heures ou liste les classes dans le désordre | Corriger la politique |
@@ -160,4 +191,5 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 - Les audits de lecture humaine récupérés sont vérifiés comme octets chaînés ; ils ne sont pas revalidés contre la projection d’identité à leur position.
 - La capacité en événements compte les événements stockés ; la longueur de la chaîne continue de croître. Les budgets d’audit des lectures humaines et des workloads repartent à chaque borne de segment.
 - Cette version ne récupère jamais d’événement structurel ; voir plus haut.
-- Les formats 14 et 15, MySQL et le volume Compose ne sont pas encore servis.
+- Le format 16, MySQL et le volume Compose ne sont pas encore servis ; le format 14 sort du produit.
+- Un refus d’ouverture des sources possédées est une erreur opérationnelle (code de sortie `1`) dont le message ne nomme aucune valeur privée ; conserver les sources, le manifeste et les credentials, et vérifier les mêmes éléments que pour un refus de démarrage du gateway.

@@ -8,8 +8,10 @@ This guide describes the offline maintenance command `agentsandbox audit-retenti
 
 | Deployment | What this guide delivers | Executed evidence |
 |---|---|---|
-| SQLite tenant store at format 13, on host paths of the control account | Every command below | Software tests on macOS ARM64 only (see engineering) |
-| SQLite store at format 14 or 15 (owned human sources) | **Not served yet**: these stores are opened through the owned-source union, which this command does not open | `NOT_RUN` |
+| Native V1 SQLite tenant Store at format 15, created fresh and opened through its owned sources, on host paths of the control account | `plan`, `apply`, `verify` and `export` with the [owned-source options](#native-v1-tenant-store). The capability exists from the Store's creation; `install` refuses it | Software tests only (see engineering); not a runtime qualification |
+| Native SQLite Store at format 16 | **Not served yet**: the native SQLite16 service writer is not available, so its owned sources cannot be opened for retention | `BLOCKED` |
+| SQLite store at format 13 (`--data`) | Every command below, on the historical path. V1 creates no format 13 store; this path leaves with the Legacy removal | Software tests on macOS ARM64 only (see engineering) |
+| SQLite store at format 14 | **Not served**: format 14 leaves the product | `NOT_APPLICABLE` |
 | MySQL tenant store (password or password + mTLS) | **Not served yet**: parity is a separate open lot | `NOT_RUN` |
 | Compose installation whose store lives in the `audit_data` volume | A host CLI cannot open that volume; a one-shot container procedure is not provided yet | `NOT_RUN` |
 
@@ -39,7 +41,7 @@ Worker lifecycle events are structural. In stores measured during development th
 
 ## What the live store records
 
-- **The capability marker** `control.audit_retention.genesis`, appended once by `install`.
+- **The capability marker** `control.audit_retention.genesis`. A native V1 Store records it, with the ledger table, in its creation transaction. A format 13 store receives it once from `install`.
 - **One `control.audit_retention.applied` event per segment**, in the hash chain itself. It names the archive (`archive_id`, SHA-256 of its manifest and events), the range, the boundary hash, the reclaimed counts and bytes by class, and the previous segment. Signed checkpoints taken afterwards therefore sign the retention record too.
 - **The ledger table** `audit_retention_segments`, checked against those events at every start.
 - **A snapshot** of the legacy dashboard views (agents, sandboxes, overview counters) at each boundary, so these views keep showing the complete history.
@@ -63,7 +65,33 @@ There is no implicit policy. Create a private file (`0600`, at most 16 KiB):
 
 The 24-hour floor exists because a reclaimed event identifier is no longer in the live store: a producer that retried it later would not be recognised as a duplicate. After retention, the store refuses any ordinary event declared at or before the archived horizon (`event_predates_archive`), and `verify` reports a reused identifier (`duplicate_event_id`).
 
-## Procedure
+## Native V1 tenant Store
+
+A native Store is selected by `--tenant-id` among the owned sources of the installation, named by the same private files as the gateway. `--data` and these options are exclusive.
+
+```sh
+OWNED=(--human-sources-manifest "$MANIFEST" --human-credentials-envelope "$ENVELOPE"
+  --tenants-file "$TENANTS" --human-control-config-revision "$CONTROL_REVISION")
+# With OIDC selected, also: --oidc-config "$OIDC" --human-oidc-mapping-revision "$MAPPING_REVISION"
+```
+
+Opening the owned sources records a startup incarnation in every source, as a gateway start does, and holds the owner locks: a running gateway makes the command refuse. Every command on a native Store therefore requires `--confirm-control-stopped`; `plan`, `verify` and `export` have no retention effect but are not read-only. Pass the gateway's `--max-events`; the payload cap is the one of the owned configuration, so `--audit-max-bytes` is refused with these options.
+
+```sh
+agentsandbox audit-retention plan --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
+  --checkpoint-dir "$CHECKPOINTS" --confirm-control-stopped
+agentsandbox audit-retention apply --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
+  --through-seq "$LAST_SEQ" --expect-plan "$PLAN_SHA256" --checkpoint-dir "$CHECKPOINTS" \
+  --archive-dir "$ARCHIVES/segment-1" --confirm-control-stopped
+agentsandbox audit-retention verify --tenant-id "$TENANT" "${OWNED[@]}" \
+  --archive-dir "$ARCHIVES/segment-1" --confirm-control-stopped
+agentsandbox audit-retention export --tenant-id "$TENANT" "${OWNED[@]}" \
+  --archive-dir "$EXPORTS/2026-11" --confirm-control-stopped
+```
+
+Each command runs inside the checked transaction of the tenant's owned source: `apply` under the owner's write epoch, the others under a read epoch. The review, preservation and verification steps of the procedure below are the same; skip `install`.
+
+## Procedure for a format 13 store
 
 Run every command as the control account, with the same `--max-events` and `--audit-max-bytes` as the gateway. `install` and `apply` require `--confirm-control-stopped`: stop the gateway, dashboard and brokers of the tenant first. This is an operator attestation, not runtime fencing; the commands also hold the SQLite write lock for their whole transaction.
 
@@ -136,7 +164,10 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 
 | Code | Meaning | What to do |
 |---|---|---|
-| `retention_capability_missing` | `install` was not run | Run `install` |
+| `retention_capability_missing` | `install` was not run on a format 13 store | Run `install` |
+| `retention_native_store` | `install` targeted a native Store, which carries the capability from its creation | Use `plan` and `apply` with the owned-source options |
+| `control_stop_attestation_required` | An owned-source command without `--confirm-control-stopped` | Stop the gateway, dashboard and brokers, then pass it |
+| `owned_tenant_source_missing` | The owned sources hold no tenant Store for `--tenant-id` | Check the tenant and the manifest |
 | `retention_capability_present` | `install` was already run | Nothing |
 | `retention_requires_format` | The store is not at format 13 to 15 | Migrate first |
 | `policy_invalid` | The policy is malformed, keeps less than 24 hours or lists classes out of order | Fix the policy |
@@ -160,4 +191,5 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 - Reclaimed human read audits are verified as chained bytes; they are not re-validated against the identity projection at their position.
 - Event capacity counts stored events; the chain length keeps growing. Human read and workload audit budgets restart at each segment boundary.
 - Structural events are never reclaimed by this version; see above.
-- Formats 14 and 15, MySQL and the Compose volume are not served yet.
+- Format 16, MySQL and the Compose volume are not served yet; format 14 leaves the product.
+- A refused opening of the owned sources is an operational error (exit status `1`) whose message names no private value; preserve the sources, manifest and credentials and check the same items as for a refused gateway start.
