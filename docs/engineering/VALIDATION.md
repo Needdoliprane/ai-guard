@@ -18,11 +18,10 @@ un test et passe sans saut sur Node 25.6.1.
 Le scénario Chromium `journal-older-recovery` démarre sur le même gel
 avec Playwright 1.64.1 et le shell Chromium 156.0.8078.4 sur macOS
 ARM64, sandbox actif. Il échoue en 29,414 s à
-`journal_older_two_pages` (RC 1), avant le 503 injecté. La reprise
-clavier et la fermeture du flux n’ont donc pas été exercées par ce
-passage. Le reçu privé atteste ce résultat sous
-`b55507fb…ec3f8fa`. L’état de page expurgé reste disponible pour le
-diagnostic.
+`journal_older_two_pages` (RC 1). La capture expurgée montre que
+l’écran de connexion est resté visible. Le scénario n’a atteint
+ni le Journal ni le 503 injecté. Le reçu privé atteste ce résultat
+sous `b55507fb…ec3f8fa`, dans le manifeste `ee92e718…ea95`.
 
 Les quatre sélecteurs de publication et les trois de l’exemple de
 prévol passent. Le CLI réel du gel exige un membre `NOTICE` non vide
