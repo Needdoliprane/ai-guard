@@ -780,3 +780,55 @@ async fn drain_error_does_not_release_owner_retained_by_a_real_epoch() {
     drop(epoch);
     assert!(weak.upgrade().is_none());
 }
+
+#[test]
+fn native_store16_cold_value_budget_refuses_an_oversized_authority_projection() -> Result<()> {
+    let (_temporary, directory) = private_directory()?;
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 1,
+        max_retained_flows: 2,
+    };
+    let source = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
+    let path = source.storage_binding.path();
+    let selected = BTreeMap::from([(source.source_id, limits)]);
+    let union = StartupTestUnion::new(&directory, vec![source], None)?;
+    let open = || -> Result<anyhow::Error> {
+        HumanOwnedStartupBundle::open_native_sqlite_with_limits(union.request()?, &selected)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("SQLite16 preflight returned a writer"))
+    };
+    assert_eq!(
+        open()?.downcast_ref(),
+        Some(&NativeStore16StartupRefusal::WriterUnavailable)
+    );
+    let head = store16_head(&path)?;
+    {
+        let fixture = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let oversized = serde_json::to_string(&"x".repeat(512 * 1024))?;
+        assert_eq!(
+            fixture.execute(
+                "UPDATE review_authority_meta SET snapshot_json=?1 WHERE singleton=1",
+                [oversized],
+            )?,
+            1
+        );
+    }
+    assert_eq!(store16_head(&path)?, head);
+    let before = fixture_directory_entries(&directory)?;
+    let error = open()?;
+    assert_eq!(
+        error.to_string(),
+        "native SQLite16 cold preflight exceeded the SQLite value byte budget"
+    );
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::TooBig)
+    );
+    assert_eq!(fixture_directory_entries(&directory)?, before);
+    Ok(())
+}
