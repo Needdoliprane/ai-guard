@@ -313,6 +313,54 @@ impl HumanOwnedStartupBundle {
     }
 }
 
+/// An owned union opened for the offline maintenance of one tenant Store
+/// (`audit-retention`, `audit-backup`). It holds every owner lock of the
+/// union, but only the selected Store is opened, receives an incarnation and
+/// is retained; the other sources stay untouched under the held locks. It
+/// exposes no gateway handoff and never runs native activation: the inner
+/// startup bundle is private and offers no path to it.
+pub struct HumanOwnedMaintenanceBundle {
+    bundle: HumanOwnedStartupBundle,
+    source_id: Uuid,
+}
+
+impl HumanOwnedMaintenanceBundle {
+    pub(crate) fn owner(&self) -> &OwnedHumanSources {
+        &self.bundle.owner
+    }
+
+    pub(crate) fn source_id(&self) -> Uuid {
+        self.source_id
+    }
+
+    pub(crate) fn store(&self) -> Result<&Store> {
+        self.bundle
+            .stores
+            .get(&self.source_id)
+            .ok_or_else(|| anyhow::anyhow!("maintenance tenant Store absent"))
+    }
+}
+
+impl HumanOwnedStartupBundle {
+    /// Offline maintenance of one native SQLite tenant Store: the same
+    /// acquire as `open_native_sqlite` (every owner lock, union preflight),
+    /// then only `source_id` is opened. A tenant at its capacity elsewhere in
+    /// the union therefore no longer blocks this tenant's maintenance.
+    pub fn open_native_sqlite_for_maintenance(
+        request: HumanOwnedStartupRequest,
+        source_id: Uuid,
+    ) -> Result<HumanOwnedMaintenanceBundle> {
+        let preparation = OwnedStartupPreparation::acquire(request, true)?;
+        ensure!(
+            preparation.owner.source_token(source_id)?.descriptor().kind
+                == HumanSourceKindV1::TenantStore,
+            "maintenance requires a tenant Store of the union"
+        );
+        let bundle = preparation.open_selected(Some(source_id), || Ok(()))?;
+        Ok(HumanOwnedMaintenanceBundle { bundle, source_id })
+    }
+}
+
 /// Holds the same exclusive installation from read-only preflight through
 /// startup. Local enrollment can verify a published receipt without starting it.
 pub(crate) struct OwnedStartupPreparation {
@@ -497,10 +545,20 @@ impl OwnedStartupPreparation {
     }
 
     fn open(self, check_preparation: impl Fn() -> Result<()>) -> Result<HumanOwnedStartupBundle> {
+        self.open_selected(None, check_preparation)
+    }
+
+    /// `selected` opens only that source; `None` opens the whole union.
+    fn open_selected(
+        self,
+        selected: Option<Uuid>,
+        check_preparation: impl Fn() -> Result<()>,
+    ) -> Result<HumanOwnedStartupBundle> {
         let result = HumanOwnedStartupBundle::open_owned(
             self.owner.clone(),
             self.sources,
             self.require_native,
+            selected,
             check_preparation,
         );
         if result.is_err() {
@@ -515,10 +573,15 @@ impl HumanOwnedStartupBundle {
         owner: OwnedHumanSources,
         mut options: BTreeMap<Uuid, HumanOwnedSourceOptions>,
         require_native: bool,
+        selected: Option<Uuid>,
         check_preparation: impl Fn() -> Result<()>,
     ) -> Result<Self> {
         let mut opened = Vec::new();
-        for descriptor in &owner.closure().sources {
+        for descriptor in
+            owner.closure().sources.iter().filter(|descriptor| {
+                selected.is_none_or(|source_id| descriptor.source_id == source_id)
+            })
+        {
             check_preparation()?;
             let source = owner.source_token(descriptor.source_id)?;
             let configuration = options
