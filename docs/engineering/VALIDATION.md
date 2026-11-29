@@ -1,5 +1,32 @@
 # Validation courante
 
+## 29 novembre 2026 — installation HTTPS neuve et diagnostic CLI
+
+**PASS 7/7** sur le gel `7963cb65a45c9218e453845c52cd771719414fba`,
+arbre `e9087263621af4608f4bbfcd9153aef2916baaaa`, macOS ARM64. Les deux
+harnais Cargo ont été compilés hors ligne avec `mysql-storage`. Les
+sept sélecteurs ont chacun été listés et exécutés avec `--exact`.
+
+- Bibliothèque, 4/4. Le HTTPS sans CA explicite est refusé avant toute
+  création. Un staging HTTPS historique conserve ses fichiers et ses
+  empreintes, au chemin de préparation et au chemin final. Le parcours
+  HTTPS neuf publie directement deux Store15 et une Auth5. Le parcours
+  HTTP de démonstration conserve son comportement de reprise.
+- CLI de diagnostic, 3/3. Les refus du bloc gateway indiquent leurs
+  champs et leur source dans `oidc.json`. L’HTTP de démonstration produit
+  l’avertissement attendu. Les répertoires réservés aux credentials et
+  aux clés restent hors lecture, avec calibration des dates d’accès.
+  Ce témoin a été rejoué sur le même harnais avec sortie visible pour
+  vérifier que la calibration n’a pas été sautée.
+
+Reçu bibliothèque `826ac668dce8005e878f19a168cc56c781645872b272bc4e7588b09c2e4a40fd`.
+Reçu CLI `f46a1aab8dc5a19d256c8663aaaea0461e7be1030007094e1f7ae39d73df801b`.
+Manifeste privé `25f0a7aceb5725e65c660d00a1ed14d9bf529c0c1f54d4ec951b8507156013f2`.
+Manifeste de calibration `1b463c94c55bfac61ec8e512984cb0115d226686b191ec20ba91d81adbf188d5`.
+
+La connexion à un IdP réel et le démarrage du gateway sur une pile
+déployée avec ce profil HTTPS gardent leur qualification propre.
+
 ## 29 novembre 2026 — préparation SQLite native avec OIDC HTTPS
 
 **PASS 7/7** sur macOS ARM64 au gel
