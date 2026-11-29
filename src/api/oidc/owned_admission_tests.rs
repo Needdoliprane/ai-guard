@@ -632,3 +632,260 @@ async fn owned_native_identity_resources_and_logout_withdraw_only_the_exact_sess
     );
     Ok(())
 }
+
+/// Tenant A holds an OIDC launcher (LaunchSession) and a member without it;
+/// tenant B holds its own launcher. The `launcher` claim maps LaunchSession,
+/// so the claim ceiling and the membership are checked separately.
+fn prepare_launch(root: &std::path::Path) -> anyhow::Result<(String, String)> {
+    let config: Value = serde_json::from_str(include_str!(
+        "../../../docs/setup/sso/examples/gateway.https.json"
+    ))?;
+    let mut provider = config["gateway"].clone();
+    provider["provider"]["api_audience"] = json!("guard-api");
+    provider["mapping"]["default_capabilities"] = json!([]);
+    provider["mapping"]["rules"] = json!([
+        {"claim_path":["roles"],"equals":"reader","capabilities":["read_metadata"]},
+        {"claim_path":["roles"],"equals":"launcher","capabilities":["read_metadata","launch_session"]}
+    ]);
+    let issuer = provider["provider"]["issuer"].as_str().unwrap().to_owned();
+    let client = provider["provider"]["cli_client_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let identity = |subject: &str, name: &str, capabilities: Value| json!({"principal":{"kind":"human_oidc","issuer":issuer,"subject":subject},"display_name":name,"capabilities":capabilities});
+    let manifest = json!({"version":2,"gateway":provider,"authentication_policy":config["authentication_audit"]["policy"],
+        "capacity_plan":config["authentication_audit"]["capacity_plan"],"ca_bundle_pem":include_str!("../../../tests/diagnose_support/fixtures/public-test-root.pem"),
+        "tenants":[
+            {"tenant_id":"tenant-a","organization_id":"org-a","identities":[
+                identity("launcher", "Fixture Launcher", json!(["read_metadata","launch_session"])),
+                identity("member", "Fixture Member", json!(["read_metadata"]))]},
+            {"tenant_id":"tenant-b","organization_id":"org-b","identities":[
+                identity("b-launcher", "Fixture B Launcher", json!(["read_metadata","launch_session"]))]}]});
+    crate::setup::prepare_owned_gateway_fixture(root, manifest)?;
+    Ok((issuer, client))
+}
+
+/// The single personal context offered to an admitted OIDC session.
+async fn personal_context(public: &Router, token: &str) -> anyhow::Result<Value> {
+    let (status, identity) = call(public, "/api/v1/human/identity", Some(token), None).await?;
+    assert_eq!(status, StatusCode::OK, "identity {identity}");
+    let contexts = identity["contexts"].as_array().unwrap();
+    assert_eq!(contexts.len(), 1);
+    Ok(contexts[0].clone())
+}
+
+fn availability(context: &Value, operation: &str) -> Value {
+    context["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["operation"] == operation)
+        .unwrap()["availability"]
+        .clone()
+}
+
+#[tokio::test]
+async fn owned_oidc_human_launches_only_with_launch_session_ceiling_acl_and_own_tenant()
+-> anyhow::Result<()> {
+    let files = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare_launch(&root)?;
+    let token = |subject: &str, roles: &[&str], id: &str| {
+        controlled::signed_token(&issuer, &client, subject, None, roles, id, 300)
+    };
+    let principal = |subject: &str| PrincipalRefV1::HumanOidc {
+        issuer: issuer.clone(),
+        subject: subject.into(),
+    };
+    let launcher = token("launcher", &["launcher"], "launcher");
+    // Same principal, but a claim ceiling without LaunchSession.
+    let launcher_as_reader = token("launcher", &["reader"], "launcher-reader");
+    // Claim ceiling with LaunchSession, membership without it.
+    let member = token("member", &["launcher"], "member");
+    let other_tenant = token("b-launcher", &["launcher"], "b-launcher");
+    let state = crate::setup::open_owned_gateway_fixture(&root)?;
+    state
+        .oidc
+        .as_ref()
+        .unwrap()
+        .provider
+        .cache_test_signing_keys(&controlled::public_jwks())?;
+    let public = crate::api::gateway_router(state.clone());
+    let native = Router::new()
+        .nest("/auth/oidc", crate::api::oidc::routes())
+        .with_state(state.clone());
+    for bearer in [&launcher, &launcher_as_reader, &member, &other_tenant] {
+        admit_native_session(&public, &native, bearer).await?;
+    }
+    let launcher_context = personal_context(&public, &launcher).await?;
+    assert_eq!(launcher_context["tenant_id"], "tenant-a");
+    for operation in ["session_launch_prepare", "session_launch"] {
+        assert_eq!(availability(&launcher_context, operation), "available");
+    }
+    let reader_context = personal_context(&public, &launcher_as_reader).await?;
+    let member_context = personal_context(&public, &member).await?;
+    for context in [&reader_context, &member_context] {
+        assert_eq!(context["tenant_id"], "tenant-a");
+        assert_ne!(availability(context, "session_launch"), "available");
+    }
+    let other_context = personal_context(&public, &other_tenant).await?;
+    assert_eq!(other_context["tenant_id"], "tenant-b");
+
+    // Offline catalog provisioning on A only; both A principals pass the ACL,
+    // so the refusals below come from the capability, not the target.
+    let target = Uuid::new_v4();
+    {
+        let owned = state.owned_human.as_ref().unwrap();
+        let (index, tenant) = state
+            .tenants
+            .iter()
+            .enumerate()
+            .find(|(_, tenant)| tenant.tenant_id == "tenant-a")
+            .unwrap();
+        let mut launchers = vec![principal("launcher"), principal("member")];
+        launchers.sort();
+        let command = crate::control::session_control::ProvisionSessionLaunchTargetV1 {
+            version: 1,
+            operation_id: Uuid::new_v4(),
+            expected_revision: 0,
+            target: crate::control::session_control::SessionLaunchTargetRecordV1 {
+                version: 1,
+                launch_target_id: target,
+                revision: 1,
+                tenant_id: "tenant-a".into(),
+                organization_scope: launcher_context["organization_scope"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+                active: true,
+                launchers,
+            },
+        };
+        let epoch = owned.owner.try_write_epoch()?;
+        tenant
+            .store
+            .sqlite()?
+            .provision_session_launch_target_scoped(&epoch, &owned.sources[index], &command)?;
+    }
+    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let prepare_body = |operation: Uuid| {
+        Some(
+            json!({"version":1,"operation_id":operation,"launch_target_id":target,
+            "expected_target_revision":1,"expires_at":expires_at}),
+        )
+    };
+    let prepare_path = "/api/v1/human/owned/sessions/prepare";
+    let context_id = |context: &Value| context["id"].as_str().unwrap().to_owned();
+
+    // Refusals first: none of them may retain a preparation.
+    for (bearer, context) in [
+        (&launcher_as_reader, &reader_context),
+        (&member, &member_context),
+    ] {
+        let (status, body) = call_with_context(
+            &public,
+            prepare_path,
+            Some(bearer),
+            prepare_body(Uuid::new_v4()),
+            Some(&context_id(context)),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "permission_denied");
+    }
+    // Tenant B's proof cannot borrow A's context, nor reach A's target from B.
+    let (status, body) = call_with_context(
+        &public,
+        prepare_path,
+        Some(&other_tenant),
+        prepare_body(Uuid::new_v4()),
+        Some(&context_id(&launcher_context)),
+    )
+    .await?;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    let (status, body) = call_with_context(
+        &public,
+        prepare_path,
+        Some(&other_tenant),
+        prepare_body(Uuid::new_v4()),
+        Some(&context_id(&other_context)),
+    )
+    .await?;
+    assert_ne!(status, StatusCode::OK, "{body}");
+
+    // The authorized OIDC launcher prepares, re-reads and launches.
+    let operation = Uuid::new_v4();
+    let (status, prepared) = call_with_context(
+        &public,
+        prepare_path,
+        Some(&launcher),
+        prepare_body(operation),
+        Some(&context_id(&launcher_context)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    assert_eq!(prepared["replayed"], false);
+    let (status, reread) = call_with_context(
+        &public,
+        &format!("/api/v1/human/owned/sessions/preparations/{operation}"),
+        Some(&launcher),
+        None,
+        Some(&context_id(&launcher_context)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{reread}");
+    assert_eq!(reread["input_hash"], prepared["input_hash"]);
+    let launch = json!({"version":1,"operation_id":Uuid::new_v4(),"launch_target_id":target,
+        "expected_target_revision":1,"preparation_operation_id":operation,
+        "preparation_input_hash":prepared["input_hash"]});
+    let (status, launched) = call_with_context(
+        &public,
+        "/api/v1/human/owned/sessions/launch",
+        Some(&launcher),
+        Some(launch.clone()),
+        Some(&context_id(&launcher_context)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{launched}");
+    assert_eq!(launched["replayed"], false);
+    assert!(!launched["session_id"].as_str().unwrap().is_empty());
+    // A member without LaunchSession cannot consume the launcher's preparation.
+    let (status, _) = call_with_context(
+        &public,
+        "/api/v1/human/owned/sessions/launch",
+        Some(&member),
+        Some(launch),
+        Some(&context_id(&member_context)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    drop((public, native, state));
+    let db = rusqlite::Connection::open_with_flags(
+        root.join("tenants/tenant-a/audit.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let (preparations, launcher_key): (i64, String) = db.query_row(
+        "SELECT COUNT(*), MIN(principal_key) FROM session_preparations",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(
+        preparations, 1,
+        "only the authorized preparation is retained"
+    );
+    assert_eq!(launcher_key, principal("launcher").key()?);
+    let tenant_b = rusqlite::Connection::open_with_flags(
+        root.join("tenants/tenant-b/audit.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let retained: i64 =
+        tenant_b.query_row("SELECT COUNT(*) FROM session_preparations", [], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(retained, 0);
+    Ok(())
+}
