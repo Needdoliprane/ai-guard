@@ -110,6 +110,19 @@ Sur la restauration, le mainteneur tranche : « pas de rétro-compatibilité, on
 
 Pour la déconnexion owned, le mainteneur retient la révocation d'abord. Une action qui retire un accès, comme une déconnexion ou une révocation, n'est jamais bloquée par un audit indisponible. La session locale et ses contextes sont retirés et la réponse indique `audit: unavailable`. L'événement de clôture est rattrapé au retour de l'audit. La règle « un audit indisponible bloque l'action » reste entière pour toute action qui ouvre, étend ou exerce un accès.
 
+Sur les formats natifs, les mutations d'identité ne sont plus attribuées
+à `LegacyControl{Runner}`. Un acteur fermé `TrustedControl`
+(composants `Installer` et `SessionLaunch`, attribution déclarée) le
+remplace. Ce n'est jamais un credential, et aucun chemin
+d'authentification ne le produit. `LegacyControl` est refusé en écriture
+et au rejeu sur Store15/16. L'opérateur initial est par défaut
+administrateur du tenant : lecture et gestion des appartenances et des
+grants, lecture de la configuration, capacités personnelles d'usage.
+La liste exacte est inscrite au manifeste d'installation et à l'audit.
+La création en ligne de comptes et de credentials par un humain reste
+un écart ouvert : ils sont provisionnés hors ligne par le contrôle de
+confiance.
+
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.
