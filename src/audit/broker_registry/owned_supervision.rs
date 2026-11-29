@@ -230,6 +230,19 @@ pub(super) fn classify(store: &Store, error: &anyhow::Error) -> Code {
             WorkloadFailureV1::ClockRegression => Code::ClockUncertain,
         };
     }
+    // A worker bearer on a broker route fails the workload checks with a
+    // relay refusal: it is forbidden, never an unavailable supervision.
+    if let Some(failure) = error.downcast_ref::<crate::relay::RelayFailure>() {
+        use crate::relay::RelayFailure;
+        return match failure {
+            RelayFailure::Forbidden | RelayFailure::NotFound | RelayFailure::Expired => {
+                Code::Forbidden
+            }
+            RelayFailure::InvalidRequest => Code::InvalidRequest,
+            RelayFailure::Conflict => Code::SequenceConflict,
+            RelayFailure::RateLimited | RelayFailure::Capacity => Code::SupervisionUnavailable,
+        };
+    }
     if error.downcast_ref::<AuditCapacityFailureV1>().is_some() {
         return Code::AuditUnavailable;
     }
@@ -851,5 +864,44 @@ impl Store {
         let result = self.persist_broker_change_checked(&tx, &clock, change, None)?;
         self.commit_authorized(tx, &clock)?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod relay_classification_tests {
+    use super::*;
+    use crate::relay::RelayFailure;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The closed mapping of a relay refusal, which a worker bearer raises on
+    /// a broker route: forbidden, invalid, conflict or unavailable, never the
+    /// generic unavailable supervision of an unclassified error.
+    #[test]
+    fn a_relay_refusal_keeps_its_closed_supervision_code() {
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = Store::open(
+            &directory.path().join("audit.sqlite"),
+            crate::redaction::Redactor::new(Vec::new()),
+            100,
+        )
+        .unwrap();
+        for (failure, code) in [
+            (RelayFailure::Forbidden, Code::Forbidden),
+            (RelayFailure::NotFound, Code::Forbidden),
+            (RelayFailure::Expired, Code::Forbidden),
+            (RelayFailure::InvalidRequest, Code::InvalidRequest),
+            (RelayFailure::Conflict, Code::SequenceConflict),
+            (RelayFailure::RateLimited, Code::SupervisionUnavailable),
+            (RelayFailure::Capacity, Code::SupervisionUnavailable),
+        ] {
+            assert_eq!(
+                classify(&store, &anyhow::Error::from(failure)),
+                code,
+                "{failure:?}"
+            );
+        }
     }
 }
