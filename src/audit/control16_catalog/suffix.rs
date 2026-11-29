@@ -140,9 +140,10 @@ fn verified_audit_prefix_with(
     )?;
     // A retained chain may verify cryptographically with archived gaps. Until
     // archived records are replayed, such a chain cannot establish inactivity.
+    // SQLite can count the bytes of a direct column without loading its text.
     let complete: bool = tx.query_row(
         "SELECT COUNT(*)=MAX(seq) AND MIN(seq) IS 1 AND
-            NOT EXISTS(SELECT 1 FROM main.events NOT INDEXED WHERE length(CAST(payload AS BLOB))>131072)
+            NOT EXISTS(SELECT 1 FROM main.events NOT INDEXED WHERE octet_length(payload)>131072)
          FROM main.events NOT INDEXED",
         [],
         |r| r.get(0),
