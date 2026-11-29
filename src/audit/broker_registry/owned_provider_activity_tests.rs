@@ -678,11 +678,18 @@ fn every_refusal_has_its_exact_code_and_precedes_any_write() {
             Code::InvalidRequest,
         ),
         (
+            // Masking clips each string at 32 KiB with an explicit marker, so
+            // the 128 KiB event bound is crossed by several fields together.
             "an event above the persisted bound",
             owned.a,
             BROKER_A,
             claude,
-            edit(&|request| request.events[0].event.data["text"] = json!("x".repeat(140 * 1024))),
+            edit(&|request| {
+                let data = request.events[0].event.data.as_object_mut().unwrap();
+                for key in ["text", "part_a", "part_b", "part_c", "part_d"] {
+                    data.insert(key.into(), json!("x".repeat(30_000)));
+                }
+            }),
             Code::InvalidRequest,
         ),
         (
