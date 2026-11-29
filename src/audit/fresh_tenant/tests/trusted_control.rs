@@ -694,6 +694,7 @@ fn a_native_launch_grant_is_attributed_to_its_installation_launch_component() ->
                 organization_scope: "org-a".into(),
                 active: true,
                 launchers: vec![launcher.principal.clone()],
+                execution: None,
             },
         },
     )?;

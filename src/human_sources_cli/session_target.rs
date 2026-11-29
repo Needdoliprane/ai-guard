@@ -134,10 +134,10 @@ mod tests {
         let installation = crate::gateway_config::human_sources::initialize_native_owned_sqlite(
             &root.path().join("installation"),
             TENANT,
-            Some(InitialOwnedOperator {
-                name: "Initial operator",
-                organization: "local-org",
-            }),
+            Some(InitialOwnedOperator::administrator(
+                "Initial operator",
+                "local-org",
+            )),
         )?;
         let database = installation
             .registry
