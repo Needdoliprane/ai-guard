@@ -3,7 +3,9 @@
 use super::*;
 use crate::{
     broker_registry::owned_supervision::OwnedBrokerOperationV2,
-    control::kubernetes_session::owned::OwnedKubernetesSessionOperationV2,
+    control::kubernetes_session::owned::{
+        OwnedKubernetesSessionOperationV2, OwnedKubernetesSessionTargetV2,
+    },
     control::session_control::LEGACY_NAMED_ADMISSION_REQUEST_BYTES,
     control::{MutationResultV1, WorkerMutationV1},
     control_transport::{
@@ -91,21 +93,23 @@ impl OwnedBrokerRoute {
 }
 
 /// Produced only here after owned authentication of a Kubernetes session
-/// target classified by its exact method and path.
-#[derive(Clone, Copy)]
-pub(super) struct OwnedKubernetesSessionRoute(OwnedKubernetesSessionOperationV2);
+/// target classified by its exact method and complete `/api/v1` path. The
+/// handler reads this classification: inside the `/api/v1` nest it sees the
+/// target with its prefix stripped.
+#[derive(Clone)]
+pub(super) struct OwnedKubernetesSessionRoute(OwnedKubernetesSessionTargetV2);
 impl OwnedKubernetesSessionRoute {
-    pub(super) fn operation(self) -> OwnedKubernetesSessionOperationV2 {
-        self.0
+    pub(super) fn operation(&self) -> OwnedKubernetesSessionOperationV2 {
+        self.0.operation
+    }
+    /// Canonical reservation segment of the exact classified target.
+    pub(super) fn reservation_id(&self) -> Option<&str> {
+        self.0.reservation_id.as_deref()
     }
 }
 
 pub(super) fn owned_kubernetes_session_request(request: &Request) -> bool {
-    let Some(route) = request
-        .extensions()
-        .get::<OwnedKubernetesSessionRoute>()
-        .copied()
-    else {
+    let Some(route) = request.extensions().get::<OwnedKubernetesSessionRoute>() else {
         return false;
     };
     let operation = route.operation();
@@ -115,7 +119,7 @@ pub(super) fn owned_kubernetes_session_request(request: &Request) -> bool {
             request.method().as_str(),
             request.uri().path(),
         )
-        .is_some_and(|target| target.operation == operation)
+        .is_some_and(|target| target == route.0)
         && request
             .extensions()
             .get::<axum::extract::MatchedPath>()
@@ -279,11 +283,11 @@ async fn gate(
 ) -> Response {
     let owned_broker =
         OwnedBrokerOperationV2::classify(request.method().as_str(), request.uri().path());
-    let owned_session = OwnedKubernetesSessionOperationV2::classify(
+    let owned_session_target = OwnedKubernetesSessionOperationV2::classify(
         request.method().as_str(),
         request.uri().path(),
-    )
-    .map(|target| target.operation);
+    );
+    let owned_session = owned_session_target.as_ref().map(|target| target.operation);
     let source15_cleanup = source15_cleanup_route(request.method(), request.uri().path());
     if source15_cleanup && matches!(mount, Mount::PublicNest)
         || state.owned_human.is_none()
@@ -501,8 +505,9 @@ async fn gate(
             .extensions
             .insert(Arc::new(identity.accept(route, operation)));
         None
-    } else if let (Some(route), Some(identity)) = (owned_session, owned_session_identity) {
-        parts.extensions.insert(OwnedKubernetesSessionRoute(route));
+    } else if let (Some(target), Some(identity)) = (owned_session_target, owned_session_identity) {
+        let route = target.operation;
+        parts.extensions.insert(OwnedKubernetesSessionRoute(target));
         parts.extensions.insert(Arc::new(
             identity.accept_kubernetes_session(route, operation),
         ));

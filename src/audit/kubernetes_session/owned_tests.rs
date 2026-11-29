@@ -499,6 +499,16 @@ fn an_inactive_source_refuses_new_effects_and_keeps_replay_cleanup_and_settlemen
         crate::control::kubernetes_session::effects::KubernetesSessionEffectRequestV2 {
             object_uid: Some("33333333-3333-4333-8333-333333333333".into()),
             object_resource_version: Some("44".into()),
+            // A release is valid only with its armed durable deadline (R3),
+            // so that the lease, not the request shape, refuses it.
+            deadline: Some(
+                crate::control::kubernetes_session::effects::KubernetesSessionDeadlineArmV2 {
+                    version: 1,
+                    arm_id: Uuid::new_v4().to_string(),
+                    deadline_at: "2026-11-21T19:10:00.000Z".into(),
+                    enforcer_receipt_sha256: "c".repeat(64),
+                },
+            ),
             ..effect(
                 &intent,
                 2,

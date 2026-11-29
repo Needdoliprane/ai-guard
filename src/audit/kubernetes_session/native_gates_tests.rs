@@ -110,6 +110,9 @@ impl Native {
             },
             supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
         };
+        // The closure lists its sources in ascending identifier order, as
+        // native setup publishes them; `descriptors` keeps the tenant order.
+        closure.sources.sort_by_key(|source| source.source_id);
         closure.closure_digest = closure.compute_digest()?;
         let manifest =
             directory.persistent_create("manifest.json", &serde_json::to_vec(&closure)?)?;

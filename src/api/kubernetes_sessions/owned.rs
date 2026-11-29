@@ -58,26 +58,27 @@ struct Admitted {
 }
 
 /// The private marker and retained work of this operation, with its exact
-/// method, path and no query; then the browser-origin screen and the body
-/// already bounded by the gate. A request without them never reaches a
-/// session entry.
+/// method and no query; then the browser-origin screen and the body already
+/// bounded by the gate. The marker carries the gate's classification of the
+/// complete target: this nested handler sees the path without its `/api/v1`
+/// prefix and never classifies it again. A request without them never
+/// reaches a session entry.
 async fn admit(operation: Operation, request: Request) -> Result<Admitted, Response> {
     let (parts, body) = request.into_parts();
     let marker = parts
         .extensions
         .get::<OwnedKubernetesSessionRoute>()
-        .copied();
+        .cloned();
     let work = parts
         .extensions
         .get::<Arc<OwnedKubernetesSessionWork>>()
         .cloned();
-    let target = Operation::classify(parts.method.as_str(), parts.uri.path());
-    let (Some(marker), Some(work), Some(target)) = (marker, work, target) else {
+    let (Some(marker), Some(work)) = (marker, work) else {
         return Err(human_sources::unavailable().into_response());
     };
     if marker.operation() != operation
         || work.operation() != operation
-        || target.operation != operation
+        || parts.method.as_str() != operation.method()
         || parts.uri.query().is_some()
     {
         return Err(human_sources::unavailable().into_response());
@@ -96,7 +97,7 @@ async fn admit(operation: Operation, request: Request) -> Result<Admitted, Respo
     }
     Ok(Admitted {
         work,
-        reservation_id: target.reservation_id,
+        reservation_id: marker.reservation_id().map(str::to_owned),
         body,
     })
 }
