@@ -983,3 +983,64 @@ fn native_store16_cold_value_budget_refuses_an_oversized_authority_projection() 
     assert_eq!(fixture_directory_entries(&directory)?, before);
     Ok(())
 }
+
+#[test]
+fn native_store16_preflight_bounds_projection_cells_and_excess_rows_before_writing() -> Result<()> {
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 1,
+        max_retained_flows: 2,
+    };
+    let wide_hash = "é".repeat(64);
+    assert_eq!(wide_hash.chars().count(), 64);
+    assert_eq!(wide_hash.len(), 128);
+    for (change, refusal) in [
+        (
+            "UPDATE workers SET snapshot_hash=?1",
+            "control projection cell type or byte length differs from audit: workers",
+        ),
+        (
+            // Decoding every row as a Rust Value would encounter the invalid text.
+            "INSERT INTO worker_mutations(operation_id,worker_id,action,input_hash,event_seq)
+             VALUES('00000000-0000-4000-8000-000000000001',NULL,?1,CAST(X'FF' AS TEXT),1)",
+            "control projection differs from audit: worker_mutations",
+        ),
+        (
+            "UPDATE control_meta SET genesis_hash=?1 WHERE singleton=1",
+            "native E2 control genesis projection has invalid storage bounds",
+        ),
+    ] {
+        let (_temporary, directory) = private_directory()?;
+        let source = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
+        let source_id = source.source_id;
+        let path = source.storage_binding.path();
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        {
+            let mut db = Connection::open_with_flags(&path, flags)?;
+            let tx = db.transaction()?;
+            Store::append_native16_worker_admission_for_test(&tx)?;
+            tx.commit()?;
+        }
+        let union = StartupTestUnion::new(&directory, vec![source], None)?;
+        {
+            let request = union.request()?;
+            let owner = OwnedHumanSources::acquire(request.manifest, request.configuration)?;
+            Store::preflight_native_review_startup(&owner.source_token(source_id)?, Some(limits))?;
+        }
+
+        let head = store16_head(&path)?;
+        let db = Connection::open_with_flags(&path, flags)?;
+        assert_eq!(db.execute(change, [&wide_hash])?, 1);
+        db.close().map_err(|(_, error)| error)?;
+        let before = fixture_directory_entries(&directory)?;
+        let Err(error) = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+            union.request()?,
+            &BTreeMap::from([(source_id, limits)]),
+        ) else {
+            anyhow::bail!("native startup accepted a divergent projection");
+        };
+        assert_eq!(error.to_string(), refusal);
+        assert_eq!(fixture_directory_entries(&directory)?, before);
+        assert_eq!(store16_head(&path)?, head);
+    }
+    Ok(())
+}
