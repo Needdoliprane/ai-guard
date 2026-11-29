@@ -169,7 +169,16 @@ preuve, sa provenance et l'identité de l'opérateur. Il exige une
 grants et de `StopSession`. Elle est accordée par défaut à l'opérateur
 initial, comme les autres capacités d'administration, et attribuable par
 un administrateur du tenant. Un worker `Reserved`, sans objet runtime,
-est réglé dans la transaction même de révocation de son broker.
+est réglé juste après la révocation de son broker, dans une transaction
+distincte qui ne bloque jamais la révocation, puis rattrapé à
+l'ouverture suivante si ce règlement a échoué.
+
+Précision du coordinateur, le même jour, en application de ces règles :
+`StopSession` est une capacité personnelle d'usage. Elle fait partie du
+jeu par défaut de l'opérateur initial, qui ne la contenait pas faute
+d'exister encore. Sans elle, le plafond de délégation empêcherait un
+administrateur du tenant de l'attribuer (`AGENTS.md`, §Sessions).
+L'export et les approbations restent sur option.
 
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
