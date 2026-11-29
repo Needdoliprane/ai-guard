@@ -732,7 +732,6 @@ fn open_owned_mysql_sources(
         ),
     >,
 > {
-    use crate::mysql_storage::audit::OwnedIncarnationRequestV1;
     let mut opened = BTreeMap::new();
     for descriptor in &owner.closure().mysql_sources {
         check_preparation()?;
@@ -752,18 +751,12 @@ fn open_owned_mysql_sources(
             HumanAuthorityFailure::StorageBindingMismatch
         );
         let epoch = owner.try_write_epoch()?;
-        epoch.validate_mysql_source(&token)?;
-        let closure = token.closure();
-        tenant.block(store.append_owned_incarnation(&OwnedIncarnationRequestV1 {
-            operation_id: Uuid::new_v4(),
-            closure_id: closure.closure_id,
-            closure_revision: closure.closure_revision,
-            closure_digest: closure.closure_digest.clone(),
-            control_config_public_digest: closure.configuration.public_config_digest.clone(),
-            owner_incarnation: token.incarnation(),
-            expected_revision: state.revision,
-        }))?;
-        epoch.validate_mysql_source(&token)?;
+        tenant.block(store.append_owned_incarnation(
+            &epoch,
+            &token,
+            Uuid::new_v4(),
+            state.revision,
+        ))?;
         opened.insert(descriptor.source_id, (token, tenant));
     }
     ensure!(options.is_empty(), "human startup source union differs");

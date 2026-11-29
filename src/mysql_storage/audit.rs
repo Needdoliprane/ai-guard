@@ -443,18 +443,6 @@ async fn require_transactional_schema(tx: &mut Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-/// One opening of an owned source, from its retained closure and owner.
-#[derive(Clone, Debug)]
-pub struct OwnedIncarnationRequestV1 {
-    pub operation_id: Uuid,
-    pub closure_id: Uuid,
-    pub closure_revision: u64,
-    pub closure_digest: String,
-    pub control_config_public_digest: String,
-    pub owner_incarnation: Uuid,
-    pub expected_revision: u64,
-}
-
 /// The verified creation anchor and current Review revision of a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnedAuthorityStateV1 {
@@ -1989,31 +1977,35 @@ impl MysqlAuditStore {
     /// replay after a lost acknowledgement returns the same receipt.
     pub async fn append_owned_incarnation(
         &self,
-        request: &OwnedIncarnationRequestV1,
+        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
+        token: &crate::human_authority::OwnedMysqlSourceToken,
+        operation_id: Uuid,
+        expected_revision: u64,
     ) -> Result<OwnedIncarnationReceiptV1> {
-        ensure!(
-            self.owned_source.is_some(),
-            "MySQL Review incarnation requires an owned source"
-        );
-        let next = request
-            .expected_revision
+        // The retained owner, under its write epoch, supplies every recorded
+        // fact; the caller only names the operation and the revision it read.
+        epoch.validate_mysql_source(token)?;
+        self.require_owned_binding(token.descriptor()?)?;
+        let next = expected_revision
             .checked_add(1)
             .context("MySQL Review incarnation revision is outside its range")?;
+        let closure = token.closure();
         let input = OwnedIncarnationInputV1 {
-            closure_id: request.closure_id,
-            closure_revision: request.closure_revision,
-            closure_digest: request.closure_digest.clone(),
-            control_config_public_digest: request.control_config_public_digest.clone(),
-            owner_incarnation: request.owner_incarnation,
+            closure_id: closure.closure_id,
+            closure_revision: closure.closure_revision,
+            closure_digest: closure.closure_digest.clone(),
+            control_config_public_digest: closure.configuration.public_config_digest.clone(),
+            owner_incarnation: token.incarnation(),
         };
         let (stored, replayed) = self
             .write(Mutation::AppendIncarnation {
-                operation_id: request.operation_id,
+                operation_id,
                 input,
-                expected_revision: request.expected_revision,
+                expected_revision,
             })
             .await?;
         let stored = stored.context("MySQL Review incarnation receipt missing")?;
+        epoch.validate_mysql_source(token)?;
         Ok(OwnedIncarnationReceiptV1 {
             revision: next,
             seq: stored.seq,
@@ -2886,6 +2878,78 @@ mod tests {
                 class == BusinessRefusal
             );
         }
+    }
+
+    #[test]
+    fn the_owned_binding_refuses_any_swapped_target_or_identity() -> Result<()> {
+        use crate::human_authority::{
+            HumanAuthorityMarkerReceiptV1, HumanMysqlSourceDescriptorV1, MysqlSourceBindingV1,
+        };
+        let namespace = Uuid::from_u128(1);
+        let request = MysqlOwnedPreparationRequest {
+            tenant_id: "tenant-a",
+            namespace_id: namespace,
+            schema_version: 15,
+            server_uuid: Uuid::from_u128(2),
+            operation_id: Uuid::from_u128(3),
+            installation_id: Uuid::from_u128(4),
+            source_id: Uuid::from_u128(5),
+        };
+        let store = MysqlAuditStore::new(
+            MysqlEndpoint {
+                host: "db.internal",
+                port: 3306,
+                database: "tenant_a",
+                username: "gateway_a",
+            },
+            MysqlCredentials {
+                password: "fixture-password",
+                ca_pem: b"-----BEGIN CERTIFICATE-----\n",
+                client_identity: None,
+            },
+            "tenant-a",
+            namespace,
+            Redactor::new(Vec::new()),
+            100,
+        )?
+        .with_owned_source(request)?;
+        let exact = HumanMysqlSourceDescriptorV1 {
+            source_id: Uuid::from_u128(5),
+            installation_id: Uuid::from_u128(4),
+            durable_namespace_id: namespace,
+            tenant_id: "tenant-a".into(),
+            storage_binding: MysqlSourceBindingV1 {
+                server_uuid: Uuid::from_u128(2),
+                schema: "tenant_a".into(),
+                host: "DB.internal".into(),
+                port: 3306,
+            },
+            required_format: 15,
+            authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
+                seq: 2,
+                hash: "a".repeat(64),
+            },
+        };
+        store.require_owned_binding(&exact)?;
+        for change in 0..9 {
+            let mut descriptor = exact.clone();
+            match change {
+                0 => descriptor.storage_binding.host = "db2.internal".into(),
+                1 => descriptor.storage_binding.port = 3307,
+                2 => descriptor.storage_binding.schema = "tenant_b".into(),
+                3 => descriptor.storage_binding.server_uuid = Uuid::from_u128(9),
+                4 => descriptor.required_format = 14,
+                5 => descriptor.source_id = Uuid::from_u128(6),
+                6 => descriptor.installation_id = Uuid::from_u128(7),
+                7 => descriptor.durable_namespace_id = Uuid::from_u128(8),
+                _ => descriptor.tenant_id = "tenant-b".into(),
+            }
+            assert!(
+                store.require_owned_binding(&descriptor).is_err(),
+                "change {change} must be refused"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

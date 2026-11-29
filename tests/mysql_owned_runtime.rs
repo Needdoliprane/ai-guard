@@ -12,8 +12,8 @@ use agentsandbox::{
     model::{Event, StoredEvent},
     mysql_storage::{
         MysqlClientIdentity, MysqlCredentials, MysqlEndpoint, MysqlOwnedPreparationRequest,
-        audit::{MysqlAuditStore, OwnedIncarnationRequestV1},
-        is_transport_failure, publish_owned_fresh_source, verify_owned_audit_chain,
+        audit::MysqlAuditStore, is_transport_failure, publish_owned_fresh_source,
+        verify_owned_audit_chain,
     },
     redaction::Redactor,
 };
@@ -311,20 +311,6 @@ async fn witness_rows(conn: &mut Conn, database: &str) -> Result<Vec<(i64, Strin
         .await?)
 }
 
-/// One gateway opening of the source. The closure facts are fixed fixtures;
-/// the owner incarnation changes at each opening.
-fn incarnation(operation: Uuid, owner: Uuid, expected_revision: u64) -> OwnedIncarnationRequestV1 {
-    OwnedIncarnationRequestV1 {
-        operation_id: operation,
-        closure_id: Uuid::from_u128(0x6060),
-        closure_revision: 1,
-        closure_digest: "c".repeat(64),
-        control_config_public_digest: "d".repeat(64),
-        owner_incarnation: owner,
-        expected_revision,
-    }
-}
-
 fn qa_event(kind: &str) -> Event {
     let mut event = Event::new(kind);
     event.source = "qa".into();
@@ -494,15 +480,26 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
         );
         step("startup verified at seq 5; rival Store refused: lock_already_held");
 
-        // 4b. The opening records its Review incarnation; an exact replay
-        // after a lost acknowledgement returns the same receipt.
-        let opening = incarnation(Uuid::new_v4(), Uuid::new_v4(), 0);
-        let first_opening = store.append_owned_incarnation(&opening).await?;
+        // 4b. A retained owner records this opening as a Review incarnation;
+        // an exact replay after a lost acknowledgement returns the same receipt.
+        let anchor = store.owned_authority_state().await?;
+        let installation =
+            owned_startup::Installation::new(&config, profile, ids, &anchor.anchor_hash, |_| {})?;
+        let owner = installation.owner()?;
+        let token = owner.mysql_source_token(ids.source)?;
+        let operation = Uuid::new_v4();
+        let epoch = owner.try_write_epoch()?;
+        let first_opening = store
+            .append_owned_incarnation(&epoch, &token, operation, 0)
+            .await?;
         ensure!(
             first_opening.revision == 1 && first_opening.seq == 6 && !first_opening.replayed,
             "the first incarnation must follow the fresh prefix"
         );
-        let replayed = store.append_owned_incarnation(&opening).await?;
+        let replayed = store
+            .append_owned_incarnation(&epoch, &token, operation, 0)
+            .await?;
+        drop(epoch);
         ensure!(
             replayed.replayed
                 && replayed.seq == first_opening.seq
@@ -525,6 +522,7 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
         );
         ensure!(store.head().await? == 7);
         drop(store);
+        drop((token, owner));
         let released = wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
         step(&format!(
             "first event seq 7, replay identical; lock released {released:?} after drop"
@@ -544,17 +542,21 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
             same_receipt(&first, &replay),
             "replay after reopen returned another receipt"
         );
+        let owner = installation.owner()?;
+        let token = owner.mysql_source_token(ids.source)?;
+        let epoch = owner.try_write_epoch()?;
         let second_opening = store
-            .append_owned_incarnation(&incarnation(Uuid::new_v4(), Uuid::new_v4(), 1))
+            .append_owned_incarnation(&epoch, &token, Uuid::new_v4(), 1)
             .await?;
         ensure!(
             second_opening.revision == 2 && second_opening.seq == 8,
             "the second incarnation must follow the reopened head"
         );
         let stale = store
-            .append_owned_incarnation(&incarnation(Uuid::new_v4(), Uuid::new_v4(), 1))
+            .append_owned_incarnation(&epoch, &token, Uuid::new_v4(), 1)
             .await
             .expect_err("a stale expected revision must be refused");
+        drop((epoch, token, owner));
         ensure!(
             classify(&stale) == "conflict" && store.head().await? == 8,
             "stale incarnation: {}",
@@ -748,7 +750,7 @@ mod owned_startup {
             HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanAuthorityMarkerReceiptV1,
             HumanConfigurationFileKindV1, HumanConfigurationFileV1, HumanMysqlSourceDescriptorV1,
             HumanSourcesConfigurationV1, HumanStorageProfileV1, MAX_HUMAN_MANIFEST_BYTES,
-            MysqlSourceBindingV1,
+            MysqlSourceBindingV1, OwnedHumanSources,
             startup::{
                 HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
                 observe_human_storage_binding,
@@ -770,7 +772,7 @@ mod owned_startup {
         Ok(())
     }
 
-    struct Installation {
+    pub(super) struct Installation {
         _root: tempfile::TempDir,
         manifest: PathBuf,
         control: PathBuf,
@@ -782,7 +784,7 @@ mod owned_startup {
     impl Installation {
         /// One closure with a single MySQL source; `mutate` alters the
         /// descriptor before the digest is computed.
-        fn new(
+        pub(super) fn new(
             config: &Config,
             profile: &Profile,
             ids: Ids,
@@ -853,25 +855,37 @@ mod owned_startup {
             })
         }
 
+        fn configured(&self) -> Result<HumanSourcesConfigurationV1> {
+            Ok(HumanSourcesConfigurationV1::with_mysql_sources(
+                Vec::new(),
+                vec![self.descriptor.clone()],
+                self.configuration.clone(),
+                vec![
+                    (
+                        HumanConfigurationFileKindV1::ControlConfiguration,
+                        PrivateFile::open(&self.control, 4096)?,
+                    ),
+                    (
+                        HumanConfigurationFileKindV1::TechnicalCredentials,
+                        PrivateFile::open(&self.credentials, 4096)?,
+                    ),
+                ],
+            )?)
+        }
+
+        /// The retained owner of this closure, without opening any Store.
+        pub(super) fn owner(&self) -> Result<OwnedHumanSources> {
+            Ok(OwnedHumanSources::acquire(
+                PrivateFile::open(&self.manifest, MAX_HUMAN_MANIFEST_BYTES as u64)?,
+                self.configured()?,
+            )?)
+        }
+
         fn request(&self, store: MysqlAuditStore) -> Result<HumanOwnedStartupRequest> {
             let tenant = Arc::new(MysqlTenant::new(store, tokio::runtime::Handle::current()));
             Ok(HumanOwnedStartupRequest {
                 manifest: PrivateFile::open(&self.manifest, MAX_HUMAN_MANIFEST_BYTES as u64)?,
-                configuration: HumanSourcesConfigurationV1::with_mysql_sources(
-                    Vec::new(),
-                    vec![self.descriptor.clone()],
-                    self.configuration.clone(),
-                    vec![
-                        (
-                            HumanConfigurationFileKindV1::ControlConfiguration,
-                            PrivateFile::open(&self.control, 4096)?,
-                        ),
-                        (
-                            HumanConfigurationFileKindV1::TechnicalCredentials,
-                            PrivateFile::open(&self.credentials, 4096)?,
-                        ),
-                    ],
-                )?,
+                configuration: self.configured()?,
                 sources: BTreeMap::from([(
                     self.descriptor.source_id,
                     HumanOwnedSourceOptions::MysqlTenantStore { tenant },
