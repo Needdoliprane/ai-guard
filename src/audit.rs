@@ -241,6 +241,8 @@ mod kubernetes_policy_tests;
 #[cfg(test)]
 mod kubernetes_session_migration_tests;
 #[cfg(test)]
+mod native_test_seed;
+#[cfg(test)]
 pub(crate) mod read_test_observer;
 mod relay;
 mod relay_admission;
