@@ -659,9 +659,16 @@ fn append_initial_result(
     record: AuthenticationRecordV1,
 ) -> anyhow::Result<AuthenticationReceiptV1> {
     match owned {
-        Some(owned) => oidc
-            .audit
-            .append_typed_owned(&owned.epoch, owned.source, record),
+        Some(owned) => {
+            let result = oidc
+                .audit
+                .append_typed_owned(&owned.epoch, owned.source, record);
+            #[cfg(test)]
+            owned.observe_for_test(|stamp| {
+                stamp.refusal_receipt = Some(crate::audit::read_test_observer::outcome(&result))
+            });
+            result
+        }
         None => oidc.audit.append_typed(record),
     }
 }
@@ -1029,8 +1036,17 @@ fn install_until(
     );
     match owned {
         Some(owned) => {
-            oidc.audit
-                .admit_session_owned(&owned.epoch, owned.source, terminal, binding.clone())
+            let result = oidc.audit.admit_session_owned(
+                &owned.epoch,
+                owned.source,
+                terminal,
+                binding.clone(),
+            );
+            #[cfg(test)]
+            owned.observe_for_test(|stamp| {
+                stamp.admission_receipt = Some(crate::audit::read_test_observer::outcome(&result))
+            });
+            result
         }
         None => oidc.audit.admit_session(terminal, binding.clone()),
     }

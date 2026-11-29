@@ -79,6 +79,9 @@ impl CandidateIndex {
 }
 
 pub(super) struct OwnedHumanGateway {
+    #[cfg(test)]
+    pub(super) admission_observation:
+        std::sync::Mutex<crate::audit::read_test_observer::OwnedAdmissionObservation>,
     pub(super) owner: OwnedHumanSources,
     pub(super) sources: Vec<OwnedSourceToken>,
     discovery_generations: Vec<arc_swap::ArcSwap<HumanDiscoveryGeneration>>,
@@ -211,8 +214,22 @@ pub(super) struct OwnedInitialAdmission<'a> {
 }
 
 impl OwnedInitialAdmission<'_> {
+    #[cfg(test)]
+    pub(super) fn observe_for_test(
+        &self,
+        stamp: impl FnOnce(&mut crate::audit::read_test_observer::OwnedAdmissionObservation),
+    ) {
+        stamp(&mut self.gateway.admission_observation.lock().unwrap());
+    }
+
     pub(super) fn check(&self) -> ApiResult<()> {
-        self.epoch.check().map_err(|_| unavailable())?;
+        self.epoch.check().map_err(|_error| {
+            #[cfg(test)]
+            self.observe_for_test(|stamp| {
+                stamp.owner_epoch_failure = Some(format!("owner/{_error:?}"))
+            });
+            unavailable()
+        })?;
         self.gateway.check()
     }
 
@@ -239,7 +256,13 @@ impl OwnedInitialAdmission<'_> {
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::HumanProfileSnapshotV1> {
         self.read_store(index, |source, expected| {
-            store.modern_human_profile_at_generation(source, expected, principal, redactor)
+            let result =
+                store.modern_human_profile_at_generation(source, expected, principal, redactor);
+            #[cfg(test)]
+            self.observe_for_test(|stamp| {
+                stamp.audited_profile = Some(crate::audit::read_test_observer::outcome(&result))
+            });
+            result
         })
     }
 
@@ -962,6 +985,8 @@ impl GatewayState {
             None
         };
         let owned = Arc::new(OwnedHumanGateway {
+            #[cfg(test)]
+            admission_observation: Default::default(),
             owner: bundle.owner.clone(),
             sources,
             discovery_generations,

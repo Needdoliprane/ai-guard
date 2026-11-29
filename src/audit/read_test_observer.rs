@@ -10,6 +10,66 @@ use std::{
     thread::{self, ThreadId},
 };
 
+/// Closed diagnostic for fixture assertions. Never format a general Error,
+/// SQLite message, bound value or report from a provider.
+pub(crate) fn error_class(error: &anyhow::Error) -> String {
+    use super::{
+        authentication::{AuthenticationAuditFailureV1, AuthenticationSourceFailure},
+        review_access::ReviewAccessFailure,
+        review_authority::ReviewAuthorityFailure,
+    };
+    use crate::{human_authority::HumanAuthorityFailure, identity::IdentityFailureV1};
+    if let Some(failure) = error.downcast_ref::<HumanAuthorityFailure>() {
+        return format!("owner/{failure:?}");
+    }
+    if let Some(failure) = error.downcast_ref::<AuthenticationSourceFailure>() {
+        return format!("authentication_source/{failure:?}");
+    }
+    if let Some(failure) = error.downcast_ref::<AuthenticationAuditFailureV1>() {
+        return format!("authentication_audit/{failure:?}");
+    }
+    if let Some(failure) = error.downcast_ref::<ReviewAccessFailure>() {
+        return format!("store_access/{failure:?}");
+    }
+    if let Some(failure) = error.downcast_ref::<ReviewAuthorityFailure>() {
+        return format!("store_source/{failure:?}");
+    }
+    if let Some(failure) = error.downcast_ref::<super::AuditCapacityFailureV1>() {
+        return format!("store_capacity/{failure:?}");
+    }
+    if let Some(failure) = error.downcast_ref::<IdentityFailureV1>() {
+        return format!("identity/{failure:?}");
+    }
+    if error.is::<super::HumanDiscoveryStale>() {
+        return "discovery_stale".into();
+    }
+    if let Some(rusqlite::Error::SqliteFailure(code, _)) = error.downcast_ref::<rusqlite::Error>() {
+        return format!("sqlite/{:?}", code.code);
+    }
+    if let Some(failure) = error.downcast_ref::<std::io::Error>() {
+        return format!("io/{:?}", failure.kind());
+    }
+    if let Some(failure) = error.downcast_ref::<serde_json::Error>() {
+        return format!("json/{:?}", failure.classify());
+    }
+    "unclassified".into()
+}
+
+pub(crate) fn outcome<T>(result: &anyhow::Result<T>) -> String {
+    match result {
+        Ok(_) => "confirmed".into(),
+        Err(error) => error_class(error),
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct OwnedAdmissionObservation {
+    pub(crate) audited_profile: Option<String>,
+    pub(crate) owner_epoch_failure: Option<String>,
+    pub(crate) refusal_receipt: Option<String>,
+    pub(crate) admission_receipt: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Call {
     BeginChecked,

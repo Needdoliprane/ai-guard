@@ -80,10 +80,16 @@ fn head(store: &Store) -> i64 {
     audit_head(&store.db.lock().unwrap()).unwrap().0
 }
 
+#[track_caller]
 fn assert_identity_failure<T>(result: anyhow::Result<T>, expected: IdentityFailureV1) {
+    let error = result
+        .err()
+        .expect("the scoped operation unexpectedly succeeded");
     assert_eq!(
-        result.err().unwrap().downcast_ref::<IdentityFailureV1>(),
-        Some(&expected)
+        error.downcast_ref::<IdentityFailureV1>(),
+        Some(&expected),
+        "scoped refusal class {}",
+        crate::audit::read_test_observer::error_class(&error)
     );
 }
 

@@ -141,8 +141,22 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
             if positive.0 != StatusCode::CREATED {
                 let code = positive.1["error"]["code"].as_str();
                 let committed = head().ok().and_then(|records| records.checked_sub(before));
+                let stages = std::mem::take(&mut *owned.admission_observation.lock().unwrap());
+                drop((public, native, oidc, state));
+                let db = rusqlite::Connection::open_with_flags(
+                    root.join("tenants/tenant-a/audit.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                );
+                let identity_receipts = db.and_then(|db| {
+                    db.query_row(
+                        "SELECT COUNT(*) FROM events WHERE kind='control.identity.access' AND json_extract(payload,'$.data.action')='identity'",
+                        [],
+                        |row| row.get::<_, u64>(0),
+                    )
+                }).ok();
                 panic!(
-                    "expected 201, got {}, admission error code {code:?}, committed Auth5 records {committed:?}, checked tenant reads {checked_reads}",
+                    "expected 201, got {}, admission error code {code:?}, committed Auth5 records {committed:?}, checked tenant reads {checked_reads}, committed tenant identity receipts {identity_receipts:?}, admission stages {stages:?}",
                     positive.0
                 );
             }
