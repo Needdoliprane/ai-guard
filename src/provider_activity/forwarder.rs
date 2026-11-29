@@ -8,12 +8,14 @@
 //! - temporary: the same batch is retried with a bounded backoff;
 //! - waiting for the operator (for example an exhausted audit): reported once,
 //!   then retried at a slow cadence until the operator restores the audit or
-//!   the run ends, so delivery resumes without restarting the session;
+//!   the run's drain ends;
 //! - deterministic (forbidden, invalid, conflicting, outside the contract):
 //!   reported once, then the run stops. The spool keeps the batch and its
-//!   marker; the backlog bound then makes the gated hooks refuse. Once the
-//!   operator removes the cause, a later run of the same session, such as the
-//!   broker's terminal replay of retained activity, delivers it.
+//!   marker; the backlog bound then makes the gated hooks refuse.
+//!
+//! What remains in the spool after a run's drain is replayed only when the
+//! broker drives the same unsettled job to its terminal phase again without a
+//! live session (the terminal replay); nothing else redelivers it.
 use super::{
     collector::{ActivityCollector, DeliveryCursor},
     spool::SpooledEvent,
