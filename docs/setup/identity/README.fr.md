@@ -57,10 +57,10 @@ confiance. Par défaut, le compte initial est l’administrateur du tenant :
 une appartenance locale avec `read_metadata`, `read_content`,
 `read_tenant_metadata`, `manage_memberships`, `manage_grants`,
 `read_broker_registry`, `read_worker_registry`, `read_memberships`,
-`read_configuration`, `launch_session` et `send_session_message`.
-`human identity` propose un contexte personnel (`read_metadata`,
-`read_content`, `launch_session`, `send_session_message`) et un contexte
-d’administration avec les onze. `--initial-operator-capabilities` enregistre
+`read_configuration`, `launch_session`, `send_session_message` et
+`settle_execution`. `human identity` propose un contexte personnel
+(`read_metadata`, `read_content`, `launch_session`, `send_session_message`)
+et un contexte d’administration avec les douze. `--initial-operator-capabilities` enregistre
 à la place un ensemble exact et explicite de capacités connues, séparées par
 des virgules (par exemple
 `read-metadata,launch-session,approve-launch,approve-egress`) ; une valeur

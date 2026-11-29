@@ -56,9 +56,10 @@ By default the initial account is the tenant administrator: one local
 membership with `read_metadata`, `read_content`, `read_tenant_metadata`,
 `manage_memberships`, `manage_grants`, `read_broker_registry`,
 `read_worker_registry`, `read_memberships`, `read_configuration`,
-`launch_session` and `send_session_message`. `human identity` offers a
-personal context (`read_metadata`, `read_content`, `launch_session`,
-`send_session_message`) and an administration context with all eleven.
+`launch_session`, `send_session_message` and `settle_execution`. `human
+identity` offers a personal context (`read_metadata`, `read_content`,
+`launch_session`, `send_session_message`) and an administration context
+with all twelve.
 `--initial-operator-capabilities` records instead an exact, explicit
 comma-separated set of known capabilities (for example
 `read-metadata,launch-session,approve-launch,approve-egress`); an unknown value
