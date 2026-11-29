@@ -2,7 +2,7 @@
 //! checked without using a broker credential. An active history also requires
 //! the attributed flow, channel, refusal and native clock replays.
 use crate::audit::{
-    AuthorityReceiptV1, EVENTS_SCHEMA, Store, egress, fresh_tenant,
+    AuthorityReceiptV1, EVENTS_SCHEMA, Store, control, egress, fresh_tenant,
     normalized_native16_inherited_schema, validate_native16_catalog,
 };
 use crate::control::egress_flow::Source16EgressLimitsV1;
@@ -100,16 +100,21 @@ fn verify_inactive_suffix(
 
 /// The only complete case on this profile today is an E2 ledger with no
 /// post-genesis activity. Other audit families may legitimately have advanced.
-/// The caller separately verifies its retained source binding and the inherited
-/// application ledgers before service. This reader grants no authority.
+/// An inactive E2 suffix also requires an exact replay of the inherited control
+/// projections. The caller verifies its retained source binding on this snapshot.
 pub(in crate::audit) fn verify_owned_inactive_suffix(
     tx: &Transaction<'_>,
     limits: Source16EgressLimitsV1,
     source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
 ) -> anyhow::Result<()> {
     let genesis = verified_audit_prefix_with(tx, limits, source_first)?;
-    egress::validate(tx)?;
-    verify_activity(tx, &genesis, limits)
+    if let Err(refusal) = verify_activity(tx, &genesis, limits) {
+        // Keep the E1 validation and its refusal precedence for rejected E2 histories.
+        egress::validate(tx)?;
+        return Err(refusal);
+    }
+    // The inherited replay includes E1. The catalogue and chain were verified above.
+    control::verify_native16_inherited_projections(tx, &genesis)
 }
 
 /// Establish the native E2 origin and its complete audit on this snapshot.

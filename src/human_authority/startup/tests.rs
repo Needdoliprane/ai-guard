@@ -448,6 +448,53 @@ fn native_store16_preflight_checks_every_tenant_before_any_writer() -> Result<()
 }
 
 #[test]
+fn native_store16_preflight_refuses_an_inherited_worker_projection_without_writing() -> Result<()> {
+    let (_temporary, directory) = private_directory()?;
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 2,
+        max_retained_flows: 5,
+    };
+    let source = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
+    let path = source.storage_binding.path();
+    let selected = BTreeMap::from([(source.source_id, limits)]);
+    let union = StartupTestUnion::new(&directory, vec![source], None)?;
+    let preflight = || -> Result<anyhow::Error> {
+        HumanOwnedStartupBundle::open_native_sqlite_with_limits(union.request()?, &selected)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("SQLite16 preflight returned a writer"))
+    };
+    // The valid source provisions the Owner lock and reaches the normal writer refusal.
+    assert_eq!(
+        preflight()?.downcast_ref(),
+        Some(&NativeStore16StartupRefusal::WriterUnavailable)
+    );
+    let head = store16_head(&path)?;
+    {
+        let fixture = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        assert_eq!(
+            fixture.execute(
+                "INSERT INTO worker_mutations(operation_id,worker_id,action,input_hash,event_seq)
+             SELECT ?1,NULL,'fixture',?2,seq FROM events WHERE kind='control.egress_flow.genesis'",
+                rusqlite::params![Uuid::new_v4().to_string(), "ab".repeat(32)],
+            )?,
+            1
+        );
+    }
+    assert_eq!(store16_head(&path)?, head);
+    let before = fixture_directory_entries(&directory)?;
+    let error = preflight()?;
+    assert_eq!(
+        error.to_string(),
+        "control projection differs from audit: worker_mutations"
+    );
+    assert_eq!(fixture_directory_entries(&directory)?, before);
+    Ok(())
+}
+
+#[test]
 fn native_store16_bounds_event_bytes_before_decoding_the_source_anchor() -> Result<()> {
     let limits = Source16EgressLimitsV1 {
         max_open_flows: 1,

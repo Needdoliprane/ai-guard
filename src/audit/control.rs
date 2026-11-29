@@ -737,6 +737,33 @@ fn validate_projections(
     Ok(())
 }
 
+/// Replay the inherited projections on the read transaction that verified the E2 genesis.
+pub(in crate::audit) fn verify_native16_inherited_projections(
+    tx: &Transaction<'_>,
+    genesis: &AuthorityReceiptV1,
+) -> anyhow::Result<()> {
+    invalid(tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Read)?;
+    // The inherited replay dispatches on canonical, case-sensitive names.
+    let kinds: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM events WHERE lower(kind)='control'
+                   OR (lower(kind) GLOB 'control.*' AND kind<>lower(kind)))",
+        [],
+        |row| row.get(0),
+    )?;
+    invalid(kinds)?;
+    validate_projections(tx, fresh_tenant::inherited_format(tx)?, Some(genesis))?;
+    let early_worker: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_mutations WHERE event_seq<=?1)",
+        [genesis.seq],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !early_worker,
+        "worker activity precedes native E2 initialization"
+    );
+    Ok(())
+}
+
 /// A reader of inherited worker snapshots for a single checked SQLite read
 /// transaction. A later phase must supply its own historical Arm and channel.
 pub(in crate::audit) struct Native16WorkerHistory<'view, 'db> {
@@ -755,25 +782,7 @@ impl<'view, 'db> Native16WorkerHistory<'view, 'db> {
         limits: Source16EgressLimitsV1,
     ) -> anyhow::Result<Self> {
         let genesis = control16_catalog::suffix::verified_audit_prefix(tx, first, limits)?;
-        invalid(tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Read)?;
-        // The inherited replay dispatches on canonical, case-sensitive names.
-        let kinds: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM events WHERE lower(kind)='control'
-                       OR (lower(kind) GLOB 'control.*' AND kind<>lower(kind)))",
-            [],
-            |row| row.get(0),
-        )?;
-        invalid(kinds)?;
-        validate_projections(tx, fresh_tenant::inherited_format(tx)?, Some(&genesis))?;
-        let early_worker: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM worker_mutations WHERE event_seq<=?1)",
-            [genesis.seq],
-            |row| row.get(0),
-        )?;
-        anyhow::ensure!(
-            !early_worker,
-            "worker activity precedes native E2 initialization"
-        );
+        verify_native16_inherited_projections(tx, &genesis)?;
         let anchor = review_authority::replay(tx)?.anchor;
         Ok(Self {
             tx,
