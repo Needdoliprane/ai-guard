@@ -129,12 +129,17 @@ pub enum HumanCapabilityV1 {
     /// tenant. Delegable by an organization administrator who holds it, never
     /// beyond it. Requires the marker.
     ApproveEgress,
+    /// Personal right to stop a session in the caller's context, with that
+    /// session's ACL. The session's initiator may always stop its own session
+    /// without it; a tenant administrator may grant it. Separate from
+    /// LaunchSession, SendSessionMessage and every read. Requires the marker.
+    StopSession,
 }
 
 impl HumanCapabilityV1 {
     /// Every capability, in wire order: the single list other lists are
     /// checked against (CLI flags, dashboard parser, guides).
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::ReadMetadata,
         Self::ReadContent,
         Self::Export,
@@ -149,6 +154,7 @@ impl HumanCapabilityV1 {
         Self::LaunchSession,
         Self::SendSessionMessage,
         Self::ApproveEgress,
+        Self::StopSession,
     ];
     /// The initial operator's capabilities when the installer names none
     /// (decision of 29 November 2026), in wire order: the tenant administrator
@@ -190,6 +196,7 @@ impl HumanCapabilityV1 {
                 | Self::LaunchSession
                 | Self::SendSessionMessage
                 | Self::ApproveEgress
+                | Self::StopSession
         )
     }
     /// Only trusted authenticated/offline control may introduce or reactivate
