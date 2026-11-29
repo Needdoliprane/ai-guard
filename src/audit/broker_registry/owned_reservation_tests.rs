@@ -117,6 +117,9 @@ impl NativeOwnedForTest {
             },
             supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
         };
+        // The closure requires its sources in identifier order; random
+        // identifiers are otherwise unordered about one time in two.
+        closure.sources.sort_by_key(|source| source.source_id);
         closure.closure_digest = closure.compute_digest().unwrap();
         let manifest = root
             .persistent_create("manifest.json", &serde_json::to_vec(&closure).unwrap())
