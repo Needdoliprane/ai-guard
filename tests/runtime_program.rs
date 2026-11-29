@@ -454,6 +454,14 @@ async fn new_podman_run_requires_explicit_socket_on_client_only_platforms() {
     assert!(!config.exists());
 }
 
+const NATIVE_UP_ARGS: [&str; 5] = [
+    "--initialize-new",
+    "--initial-operator-name",
+    "Fixture Operator",
+    "--initial-operator-organization",
+    "Fixture Organization",
+];
+
 #[tokio::test]
 async fn operators_keep_the_original_docker_endpoint_when_context_changes_after_preflight() {
     let temporary = tempfile::tempdir().unwrap();
@@ -478,17 +486,27 @@ async fn operators_keep_the_original_docker_endpoint_when_context_changes_after_
         if matches!(action, "up" | "down") {
             command.arg("--config-dir").arg(&config);
         }
+        if action == "up" {
+            command.args(NATIVE_UP_ARGS);
+        }
         let output = tokio::time::timeout(Duration::from_secs(20), command.output())
             .await
             .unwrap()
             .unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
             output.status.success(),
             action != "up",
-            "{action}: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "{action}: {diagnostic}"
         );
-        let calls = fs::read_to_string(program.with_extension("calls")).unwrap();
+        if action == "up" {
+            assert!(
+                diagnostic.contains("local initialization or recovery failed"),
+                "{diagnostic}"
+            );
+        }
+        let calls = fs::read_to_string(program.with_extension("calls"))
+            .unwrap_or_else(|error| panic!("{action}: missing engine call record: {error}"));
         let effects = calls
             .lines()
             .filter(|line| line.starts_with("effect "))
@@ -503,6 +521,21 @@ async fn operators_keep_the_original_docker_endpoint_when_context_changes_after_
                 .all(|line| line.starts_with("effect unix:///first-fixture.sock ")),
             "{action}: context changed destination: {calls}"
         );
+        if action == "up" {
+            assert_eq!(effects, ["effect unix:///first-fixture.sock compose"]);
+            let compose = calls
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Vec<String>>(line).ok())
+                .find(|args| args.iter().any(|arg| arg == "compose"))
+                .expect("native initialization must reach the selected engine");
+            assert!(
+                compose.ends_with(
+                    &["run", "--rm", "--no-deps", "-T", "native-init"].map(str::to_owned)
+                )
+            );
+            assert!(config.join("native-local/request.json").is_file());
+            assert!(!config.join("native-local/source.json").exists());
+        }
         assert_eq!(
             fs::read_to_string(program.with_extension("context")).unwrap(),
             "unix:///second-fixture.sock"
@@ -542,19 +575,32 @@ async fn operators_refuse_an_engine_id_change_before_build_or_compose_effects() 
         if action != "build" {
             command.arg("--config-dir").arg(&config);
         }
+        if action == "up" {
+            command.args(NATIVE_UP_ARGS);
+        }
         let output = tokio::time::timeout(Duration::from_secs(20), command.output())
             .await
             .unwrap()
             .unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success(),
             "{action}: changed engine accepted"
         );
-        let calls = fs::read_to_string(program.with_extension("calls")).unwrap();
+        assert!(
+            diagnostic.contains("Docker engine authority changed"),
+            "{action}: {diagnostic}"
+        );
+        let calls = fs::read_to_string(program.with_extension("calls"))
+            .unwrap_or_else(|error| panic!("{action}: missing engine call record: {error}"));
         assert!(
             !calls.lines().any(|line| line.starts_with("effect ")),
             "{action}: effect before identity validation: {calls}"
         );
+        if action == "up" {
+            assert!(config.join("native-local/request.json").is_file());
+            assert!(!config.join("native-local/source.json").exists());
+        }
     }
 }
 
