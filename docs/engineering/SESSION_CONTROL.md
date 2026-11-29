@@ -54,7 +54,7 @@ A session has a single STOP. Its audit event (`control.session_stop.requested`) 
 
 A gateway STOP is not an access-removal action under the audit exception: its effect channel is its audit event. When that event cannot be appended, the route answers `503 audit_unavailable` and nothing is requested. The documented fallback is then the broker's local emergency STOP: a cancellation over the broker's private IPC, admitted only for the broker's own OS user on an owned profile, attributed `trusted_control_local` (declared) and reconciled with the central audit when the gateway returns.
 
-**Current state:** the gateway STOP, its replay validation and the `StopInbox` member exist with offline tests. The broker's consumption of the `StopInbox` and the local emergency STOP are the next slice. Stopping a running worker on a real runtime is `NOT_RUN`.
+**Current state:** the gateway STOP, its replay validation, the `StopInbox` member, the broker's poller and the local emergency STOP exist with offline tests. The tests cover a launch never accepted, not the cancellation of an accepted job: that needs the Full3 guardian. Stopping a running worker on a real runtime, a foreign peer refused by the private listener and the reconciliation of a local STOP with the central audit are `NOT_RUN`.
 
 ## Durability, bounded work and truthful status
 

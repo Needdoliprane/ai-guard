@@ -676,3 +676,86 @@ fn an_owned_channel_carries_only_a_canonical_enrolled_authority_of_its_runtime()
     .with_secrets(vec!["job-secret".into()]);
     assert_eq!(control.enrolled_authority(), Some(id));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_local_emergency_stop_takes_the_durable_stop_path_without_a_key() {
+    let launch_id = Uuid::new_v4();
+    let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
+    let cancel = |operation_id| BrokerCommandV1::Cancel {
+        operation_id,
+        command_id: Uuid::new_v4(),
+    };
+    // The historical keyed envelope never reaches it on an owned profile.
+    assert_eq!(
+        fixture
+            .send(1, "runner-key", cancel(Uuid::new_v4()))
+            .await
+            .err(),
+        Some(BrokerErrorCodeV1::Unauthorized)
+    );
+    // Without a key, Cancel enters the durable STOP path itself: an unknown
+    // job is refused by that path, never as an authentication refusal, and
+    // nothing is reserved for it.
+    let unknown = Uuid::new_v4();
+    let refused = fixture
+        .send(OWNED_ENVELOPE_VERSION, "", cancel(unknown))
+        .await
+        .err();
+    assert!(
+        !matches!(
+            refused,
+            Some(BrokerErrorCodeV1::Unauthorized | BrokerErrorCodeV1::Forbidden)
+        ),
+        "{refused:?}"
+    );
+    let jobs = fixture.service.profile_jobs(PROFILE).unwrap();
+    if let Some(writer) = jobs.writer.get().and_then(ProfileWriterCapabilities::full) {
+        assert!(writer.status(unknown).await.unwrap().is_none());
+    }
+    assert_eq!(
+        fixture.calls(),
+        0,
+        "a local STOP reads nothing from the gateway"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_human_stop_of_a_never_accepted_launch_needs_no_cancellation() {
+    let launch_id = Uuid::new_v4();
+    let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
+    // The launch is reserved here and rejected at the closed start gate.
+    assert!(matches!(
+        fixture
+            .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
+            .await,
+        Ok(BrokerReplyV1::Rejected { .. })
+    ));
+    let stop = |launch_operation_id| crate::control::session_stop::OwnedStopInboxEntryV1 {
+        stop_operation_id: Uuid::new_v4(),
+        stop_id: Uuid::new_v4().to_string(),
+        launch_operation_id,
+        session_id: Uuid::new_v4(),
+        stop_audit_seq: 1,
+    };
+    for entry in [stop(launch_id), stop(Uuid::new_v4())] {
+        assert_eq!(fixture.service.native_stop(PROFILE, &entry).await, Ok(()));
+    }
+    // The rejection stays the job's durable outcome; no cancellation exists.
+    assert!(matches!(
+        fixture
+            .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
+            .await,
+        Ok(BrokerReplyV1::Rejected { replayed: true, .. })
+    ));
+    // One STOP has one cancellation command, distinct from its operation.
+    let operation = Uuid::new_v4();
+    assert_eq!(
+        native_stop_command(operation),
+        native_stop_command(operation)
+    );
+    assert_ne!(native_stop_command(operation), operation);
+    assert_ne!(
+        native_stop_command(operation),
+        native_stop_command(Uuid::new_v4())
+    );
+}

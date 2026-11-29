@@ -54,7 +54,7 @@ Une session a un seul STOP. Son événement d'audit (`control.session_stop.reque
 
 Un STOP par le gateway n'est pas une action de retrait d'accès au sens de l'exception d'audit : son canal d'effet est son événement d'audit. Si cet événement ne peut pas être ajouté, la route répond `503 audit_unavailable` et rien n'est demandé. Le repli documenté est alors le STOP local d'urgence du broker : une annulation par l'IPC privé du broker, admise seulement pour l'utilisateur système du broker sur un profil owned, attribuée `trusted_control_local` (déclarée) et rapprochée de l'audit central au retour du gateway.
 
-**État actuel :** le STOP du gateway, sa validation au rejeu et le membre `StopInbox` existent avec des tests hors ligne. La consommation de la `StopInbox` par le broker et le STOP local d'urgence sont la tranche suivante. L'arrêt d'un worker en cours sur un vrai runtime est `NOT_RUN`.
+**État actuel :** le STOP du gateway, sa validation au rejeu, le membre `StopInbox`, le relevé du broker et le STOP local d'urgence existent avec des tests hors ligne. Les tests couvrent un lancement jamais accepté, pas l'annulation d'un job accepté : elle exige le gardien Full3. L'arrêt d'un worker en cours sur un vrai runtime, le refus d'un pair étranger par l'écoute privée et le rapprochement d'un STOP local avec l'audit central sont `NOT_RUN`.
 
 ## Durabilité, bornes et statuts fidèles
 

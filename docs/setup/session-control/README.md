@@ -46,7 +46,7 @@ The initiator of a native session, or a holder of `stop_session` with a `metadat
 
 If the gateway answers `503 audit_unavailable`, nothing was requested. Use the broker's local emergency STOP on the broker host ([session control](../../engineering/SESSION_CONTROL.md#stopping-a-native-session)).
 
-**Current state:** the gateway STOP and the broker's `StopInbox` read exist with offline tests; the broker's consumption of it and the local emergency STOP are the next slice.
+**Current state:** the gateway STOP, the broker's `StopInbox` read, its polling and the local emergency STOP exist with offline tests; stopping a running worker on a real runtime is `NOT_RUN`.
 
 ## Prepare and confirm on Legacy SQLite
 

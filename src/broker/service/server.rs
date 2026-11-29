@@ -1290,6 +1290,17 @@ pub async fn serve_selected_owned(
     {
         service.fenced.store(true, Ordering::SeqCst);
     }
+    // The owned inbox poller ends with the presence tasks at shutdown.
+    if service
+        .registry
+        .owned_executions
+        .get()
+        .is_some_and(|channels| !channels.is_empty())
+    {
+        let poller = Arc::clone(&service);
+        let shutdown = presence_shutdown.subscribe();
+        presence_tasks.spawn(async move { poller.owned_poll_loop(shutdown).await });
+    }
     // An autonomous reconciler uses only the configured private runner key,
     // never as a substitute for an unauthenticated user's request.
     let reconciler_service = Arc::clone(&service);
