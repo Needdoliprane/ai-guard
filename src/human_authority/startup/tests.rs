@@ -154,6 +154,149 @@ fn source_state(path: &Path) -> Result<(u32, i64)> {
     ))
 }
 
+fn fresh_store16(
+    directory: &Directory,
+    tenant: &str,
+    installation: Uuid,
+    limits: Source16EgressLimitsV1,
+) -> Result<HumanSourceDescriptorV1> {
+    Store::create_fresh_owned_tenant_with_profile(
+        &directory.path().join(format!("{tenant}.sqlite")),
+        tenant,
+        installation,
+        Redactor::new(vec![]),
+        MAX_EVENTS,
+        AuditCapacityPolicyV1::resolved(MAX_EVENTS),
+        crate::audit::fresh_tenant::FreshTenantProfile::Store16(limits),
+    )
+}
+
+fn store16_head(path: &Path) -> Result<(i64, String, i64, String)> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let (seq, hash, revision) = db.query_row(
+        "SELECT e.seq,e.hash,r.incarnation_revision FROM events e,review_authority_meta r
+         WHERE e.seq=(SELECT MAX(seq) FROM events) AND r.singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok((
+        seq,
+        hash,
+        revision,
+        db.pragma_query_value(None, "journal_mode", |row| row.get(0))?,
+    ))
+}
+
+#[test]
+fn native_store16_preflight_checks_every_tenant_before_any_writer() -> Result<()> {
+    let (_temporary, directory) = private_directory()?;
+    let installation = Uuid::new_v4();
+    let a = Source16EgressLimitsV1 {
+        max_open_flows: 3,
+        max_retained_flows: 11,
+    };
+    let b = Source16EgressLimitsV1 {
+        max_open_flows: 7,
+        max_retained_flows: 23,
+    };
+    let a_source = fresh_store16(&directory, "A", installation, a)?;
+    let b_source = fresh_store16(&directory, "B", installation, b)?;
+    let (a_id, b_id) = (a_source.source_id, b_source.source_id);
+    let paths = [
+        a_source.storage_binding.path(),
+        b_source.storage_binding.path(),
+    ];
+    let before = [store16_head(&paths[0])?, store16_head(&paths[1])?];
+    let files = [fs::read(&paths[0])?, fs::read(&paths[1])?];
+    let union = StartupTestUnion::new(&directory, vec![a_source, b_source], None)?;
+    let refusal = |limits: &BTreeMap<Uuid, Source16EgressLimitsV1>| -> Result<anyhow::Error> {
+        HumanOwnedStartupBundle::open_native_sqlite_with_limits(union.request()?, limits)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("SQLite16 startup returned a writer"))
+    };
+    let selected = BTreeMap::from([(a_id, a), (b_id, b)]);
+    assert_eq!(
+        refusal(&selected)?.downcast_ref(),
+        Some(&NativeStore16StartupRefusal::WriterUnavailable)
+    );
+
+    // Change only the final source in the actual closure order.
+    let last = union.closure.sources[1].source_id;
+    let mut wrong_last = selected.clone();
+    wrong_last.insert(last, if last == a_id { b } else { a });
+    let swapped = BTreeMap::from([(a_id, b), (b_id, a)]);
+    for limits in [wrong_last, swapped] {
+        assert!(refusal(&limits)?.chain().any(
+            |cause| cause.to_string() == "E2 genesis differs from the initial tenant authority"
+        ));
+    }
+    let mut extra = selected.clone();
+    extra.insert(Uuid::new_v4(), a);
+    for limits in [BTreeMap::from([(a_id, a)]), extra] {
+        assert_eq!(
+            refusal(&limits)?.to_string(),
+            "SQLite16 limits differ from the tenant source union"
+        );
+    }
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(before[i].2, 0);
+        assert_eq!(store16_head(path)?, before[i]);
+        assert_eq!(fs::read(path)?, files[i]);
+    }
+    Ok(())
+}
+
+#[test]
+fn native_store16_and_auth5_refuse_before_either_source_is_opened_for_writing() -> Result<()> {
+    let (_temporary, directory) = private_directory()?;
+    let installation = Uuid::new_v4();
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 1,
+        max_retained_flows: 2,
+    };
+    let store = fresh_store16(&directory, "A", installation, limits)?;
+    let source_id = store.source_id;
+    let (policy, plan) = native_authentication::policy_and_capacity();
+    let auth = AuthenticationAudit::create_fresh_owned_source(
+        &directory.path().join("authentication.sqlite"),
+        installation,
+        policy,
+        plan,
+        Redactor::new(vec![]),
+    )?;
+    let paths = [
+        store.storage_binding.path(),
+        auth.descriptor().storage_binding.path(),
+    ];
+    let before = [fs::read(&paths[0])?, fs::read(&paths[1])?];
+    let oidc = HumanOidcConfigurationV1 {
+        public_config_digest: "cd".repeat(32),
+        mapping_revision: 1,
+    };
+    let union = StartupTestUnion::new(
+        &directory,
+        vec![store, auth.descriptor().clone()],
+        Some(oidc),
+    )?;
+    let Err(refusal) = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+        union.request()?,
+        &BTreeMap::from([(source_id, limits)]),
+    ) else {
+        anyhow::bail!("SQLite16 startup returned an authentication writer");
+    };
+    assert_eq!(
+        refusal.downcast_ref(),
+        Some(&NativeStore16StartupRefusal::AuthenticationPreflightUnavailable)
+    );
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(fs::read(path)?, before[i]);
+    }
+    Ok(())
+}
+
 #[test]
 fn native_startup_refuses_an_adopted_store15_in_a_mixed_union() -> Result<()> {
     let mut adopted_fixture = Store::owned_control_fixture_for_test(15);

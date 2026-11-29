@@ -2,9 +2,10 @@
 //! wrapper publishes a business Store before its actual incarnation is retained.
 use super::review_authority::{self as authority, AuthorityReceiptV1, ReviewAuthorityFailure};
 use super::*;
+use crate::control::Source16EgressLimitsV1;
 use crate::human_authority::{
     HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedSourceToken,
-    maintenance::HumanMaintenanceSourceToken,
+    maintenance::HumanMaintenanceSourceToken, startup::NativeStore16StartupRefusal,
 };
 
 fn require(value: bool) -> anyhow::Result<()> {
@@ -51,16 +52,17 @@ impl OpeningAuthority<'_> {
         }
     }
 
-    fn physical(
+    /// Return the descriptor's format after verifying the retained physical binding.
+    fn bound_descriptor_format(
         &self,
         backing: &StoreStorage,
         db: &Connection,
         tenant: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<u32> {
         self.check()?;
         storage::verify_connection_main(backing, db)?;
         let (path, identity) = backing.identity_key();
-        let (kind, required_format, expected_tenant, binding) = match self {
+        let (kind, format, expected_tenant, binding) = match self {
             Self::Maintenance(token) => {
                 let d = token.descriptor();
                 (
@@ -83,14 +85,27 @@ impl OpeningAuthority<'_> {
         // A foreign argument is an admission refusal, never proof that the
         // correctly retained owner's durable source has become corrupt.
         if kind != HumanSourceKindV1::TenantStore
-            || !matches!(required_format, 14 | 15)
             || expected_tenant != Some(tenant)
             || path != binding.path()
             || identity.physical_identity() != (binding.source_device, binding.source_inode)
         {
             return Err(ReviewAuthorityFailure::Required.into());
         }
-        self.check()
+        self.check()?;
+        Ok(format)
+    }
+
+    fn physical(
+        &self,
+        backing: &StoreStorage,
+        db: &Connection,
+        tenant: &str,
+    ) -> anyhow::Result<()> {
+        let required_format = self.bound_descriptor_format(backing, db, tenant)?;
+        if !matches!(required_format, 14 | 15) {
+            return Err(ReviewAuthorityFailure::Required.into());
+        }
+        Ok(())
     }
 
     fn verify(&self, backing: &StoreStorage, db: &Connection, tenant: &str) -> anyhow::Result<()> {
@@ -112,11 +127,10 @@ impl OpeningAuthority<'_> {
             Self::Startup { .. } => None,
         };
         verify_store_contents(db, tenant, in_place_anchor.is_some())?;
-        let namespace = authority::namespace(db)?;
         match self {
             Self::Maintenance(token) => {
                 let d = token.descriptor();
-                require(namespace == d.durable_namespace_id)?;
+                require(authority::namespace(db)? == d.durable_namespace_id)?;
                 if let Some(expected) = in_place_anchor {
                     // In-place maintenance of an adopted source: the plan
                     // keeps every source, format and the active closure, so
@@ -160,23 +174,7 @@ impl OpeningAuthority<'_> {
                 source,
                 require_native,
             } => {
-                let d = source.descriptor();
-                let snapshot = authority::replay(db)?;
-                let native = fresh_tenant::native_backing_is_proven(db, backing)?;
-                anyhow::ensure!(
-                    native || !*require_native,
-                    "native SQLite tenant genesis required"
-                );
-                require(
-                    namespace == d.durable_namespace_id
-                        && snapshot.anchor.installation_id == d.installation_id
-                        && snapshot.anchor.source_id == source.source_id()
-                        && snapshot.anchor.kind == d.kind
-                        && snapshot.anchor.tenant_id == tenant
-                        && snapshot.anchor.durable_namespace_id == d.durable_namespace_id
-                        && snapshot.anchor_receipt.seq == d.authority_marker_receipt.seq
-                        && snapshot.anchor_receipt.hash == d.authority_marker_receipt.hash,
-                )?;
+                verified_startup_snapshot(db, backing, tenant, source, *require_native)?;
                 // An existing incarnation may belong to a previous process.
                 // Only retain(), under WRITE, requires this owner's incarnation.
             }
@@ -185,10 +183,38 @@ impl OpeningAuthority<'_> {
     }
 }
 
+fn verified_startup_snapshot(
+    db: &Connection,
+    backing: &StoreStorage,
+    tenant: &str,
+    source: &OwnedSourceToken,
+    require_native: bool,
+) -> anyhow::Result<authority::AuthoritySnapshot> {
+    let d = source.descriptor();
+    let snapshot = authority::replay(db)?;
+    let native = fresh_tenant::native_backing_is_proven(db, backing)?;
+    anyhow::ensure!(
+        native || !require_native,
+        "native SQLite tenant genesis required"
+    );
+    require(
+        authority::namespace(db)? == d.durable_namespace_id
+            && snapshot.anchor.installation_id == d.installation_id
+            && snapshot.anchor.source_id == source.source_id()
+            && snapshot.anchor.kind == d.kind
+            && snapshot.anchor.tenant_id == tenant
+            && snapshot.anchor.durable_namespace_id == d.durable_namespace_id
+            && snapshot.anchor_receipt.seq == d.authority_marker_receipt.seq
+            && snapshot.anchor_receipt.hash == d.authority_marker_receipt.hash,
+    )?;
+    Ok(snapshot)
+}
+
 fn probe_review<T>(
     backing: &StoreStorage,
     tenant: &str,
     authority: &OpeningAuthority<'_>,
+    native16_limits: Option<Source16EgressLimitsV1>,
     observe: impl FnOnce(&Transaction<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     // Inspect the exact real source read-only before the first SQLite open
@@ -201,12 +227,47 @@ fn probe_review<T>(
     probe.execute_batch("PRAGMA trusted_schema=OFF;")?;
     let result = {
         let tx = Transaction::new_unchecked(&probe, rusqlite::TransactionBehavior::Deferred)?;
-        authority.verify(backing, &tx, tenant)?;
+        if let Some(limits) = native16_limits {
+            let OpeningAuthority::Startup {
+                source,
+                require_native: true,
+            } = authority
+            else {
+                return Err(ReviewAuthorityFailure::Required.into());
+            };
+            require(authority.bound_descriptor_format(backing, &tx, tenant)? == 16)?;
+            // Check the exact catalogue before reading its application tables.
+            validate_native16_catalog(&tx)?;
+            Store::validate_metadata(&tx, tenant)?;
+            let snapshot = verified_startup_snapshot(&tx, backing, tenant, source, true)?;
+            let first = snapshot
+                .anchor
+                .first_receipt
+                .as_ref()
+                .ok_or(ReviewAuthorityFailure::Mismatch)?;
+            control16_catalog::suffix::verify_inactive_suffix(&tx, first, limits).map_err(
+                |error| {
+                    if error.downcast_ref()
+                        == Some(&control16_catalog::suffix::SuffixFailure::AttributedReplayRequired)
+                    {
+                        NativeStore16StartupRefusal::AttributedReplayRequired.into()
+                    } else {
+                        error
+                    }
+                },
+            )?;
+        } else {
+            authority.verify(backing, &tx, tenant)?;
+        }
         let result = observe(&tx)?;
         tx.commit()?;
         result
     };
-    authority.physical(backing, &probe, tenant)?;
+    if native16_limits.is_some() {
+        require(authority.bound_descriptor_format(backing, &probe, tenant)? == 16)?;
+    } else {
+        authority.physical(backing, &probe, tenant)?;
+    }
     probe.close().map_err(|(_, error)| error)?;
     authority.check()?;
     Ok(result)
@@ -223,7 +284,7 @@ fn open_review(
     anyhow::ensure!(max_events <= i64::MAX as u64, "invalid audit capacity");
     authority.check()?;
     let (backing, _initialization) = StoreStorage::open_existing(path)?;
-    probe_review(&backing, tenant, &authority, |_| Ok(()))?;
+    probe_review(&backing, tenant, &authority, None, |_| Ok(()))?;
     let mut db = Connection::open_with_flags(
         backing.path(),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -941,8 +1002,11 @@ impl Store {
         })
     }
 
-    pub(crate) fn preflight_native_review_startup(source: &OwnedSourceToken) -> anyhow::Result<()> {
-        Self::probe_native_review(source, |_| Ok(()))
+    pub(crate) fn preflight_native_review_startup(
+        source: &OwnedSourceToken,
+        limits: Option<Source16EgressLimitsV1>,
+    ) -> anyhow::Result<()> {
+        Self::probe_native_review_with_limits(source, limits, |_| Ok(()))
     }
 
     /// Confirm exactly the three already published receipts in the same
@@ -974,6 +1038,14 @@ impl Store {
         source: &OwnedSourceToken,
         observe: impl FnOnce(&Transaction<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        Self::probe_native_review_with_limits(source, None, observe)
+    }
+
+    fn probe_native_review_with_limits<T>(
+        source: &OwnedSourceToken,
+        limits: Option<Source16EgressLimitsV1>,
+        observe: impl FnOnce(&Transaction<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let authority = OpeningAuthority::Startup {
             source,
             require_native: true,
@@ -987,7 +1059,7 @@ impl Store {
         validate_tenant_id(tenant)?;
         let (backing, _initialization) =
             StoreStorage::open_existing(&descriptor.storage_binding.path())?;
-        probe_review(&backing, tenant, &authority, observe)
+        probe_review(&backing, tenant, &authority, limits, observe)
     }
 
     pub(crate) fn open_review_startup_for_tenant(

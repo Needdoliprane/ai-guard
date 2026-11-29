@@ -9,6 +9,7 @@ use crate::{
             AuthenticationReviewStartup,
         },
     },
+    control::Source16EgressLimitsV1,
     redaction::Redactor,
 };
 use anyhow::{Result, ensure};
@@ -70,6 +71,32 @@ pub struct HumanOwnedStartupRequest {
     pub sources: BTreeMap<Uuid, HumanOwnedSourceOptions>,
 }
 
+/// Public, data-free reasons for stopping native SQLite16 before any writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeStore16StartupRefusal {
+    WriterUnavailable,
+    AttributedReplayRequired,
+    AuthenticationPreflightUnavailable,
+}
+
+impl std::fmt::Display for NativeStore16StartupRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::WriterUnavailable => {
+                "Native SQLite16 tenant preflight passed. The service writer is unavailable."
+            }
+            Self::AttributedReplayRequired => {
+                "Native SQLite16 startup requires attributed replay of E2 activity."
+            }
+            Self::AuthenticationPreflightUnavailable => {
+                "Native SQLite16 startup with Auth5 requires a read-only authentication preflight."
+            }
+        })
+    }
+}
+
+impl std::error::Error for NativeStore16StartupRefusal {}
+
 /// No public owner/Store getter: only the adopted gateway constructor consumes
 /// this result. An intermediate source is never published after partial CAS.
 pub struct HumanOwnedStartupBundle {
@@ -88,14 +115,72 @@ enum Opening {
 
 impl HumanOwnedStartupBundle {
     pub fn open(request: HumanOwnedStartupRequest) -> Result<Self> {
-        OwnedStartupPreparation::acquire(request, false)?.open(|| Ok(()))
+        OwnedStartupPreparation::acquire(request, false, &BTreeMap::new())?.open(|| Ok(()))
     }
 
     /// Open an owned union whose tenant SQLite Stores were initialized natively.
     /// All Store origins are checked under the Owner before opening any database
     /// read-write. Existing authentication sources use their usual validation.
     pub fn open_native_sqlite(request: HumanOwnedStartupRequest) -> Result<Self> {
-        OwnedStartupPreparation::acquire(request, true)?.open(|| Ok(()))
+        OwnedStartupPreparation::acquire(request, true, &BTreeMap::new())?.open(|| Ok(()))
+    }
+
+    /// Use the private tenant limits resolved for this exact source union.
+    pub fn open_native_sqlite_with_limits(
+        request: HumanOwnedStartupRequest,
+        limits: &BTreeMap<Uuid, Source16EgressLimitsV1>,
+    ) -> Result<Self> {
+        let expected: BTreeSet<_> = request
+            .configuration
+            .sources
+            .iter()
+            .filter(|source| {
+                source.kind == HumanSourceKindV1::TenantStore && source.required_format == 16
+            })
+            .map(|source| source.source_id)
+            .collect();
+        ensure!(
+            expected == limits.keys().copied().collect(),
+            "SQLite16 limits differ from the tenant source union"
+        );
+        if limits.is_empty() {
+            return Self::open_native_sqlite(request);
+        }
+        for value in limits.values() {
+            value.validate()?;
+        }
+        for source in &request.configuration.sources {
+            let options = request.sources.get(&source.source_id);
+            ensure!(
+                matches!(
+                    (source.kind, source.required_format, options),
+                    (
+                        HumanSourceKindV1::TenantStore,
+                        16,
+                        Some(HumanOwnedSourceOptions::TenantStore { .. })
+                    ) | (
+                        HumanSourceKindV1::AuthenticationLedger,
+                        5,
+                        Some(HumanOwnedSourceOptions::AuthenticationLedger { .. })
+                    )
+                ),
+                "configured source options differ from the SQLite16 profile"
+            );
+        }
+        let preflight = OwnedStartupPreparation::acquire(request, true, limits)?;
+        let has_auth = preflight
+            .owner
+            .closure()
+            .sources
+            .iter()
+            .any(|source| source.kind == HumanSourceKindV1::AuthenticationLedger);
+        let refusal = if has_auth {
+            NativeStore16StartupRefusal::AuthenticationPreflightUnavailable
+        } else {
+            NativeStore16StartupRefusal::WriterUnavailable
+        };
+        preflight.owner.begin_close();
+        Err(refusal.into())
     }
 }
 
@@ -112,7 +197,7 @@ impl OwnedStartupPreparation {
         request: HumanOwnedStartupRequest,
         source_id: Uuid,
     ) -> Result<(Self, OwnedSourceToken)> {
-        let preparation = Self::acquire(request, true)?;
+        let preparation = Self::acquire(request, true, &BTreeMap::new())?;
         let source = preparation.owner.source_token(source_id)?;
         ensure!(
             source.descriptor().kind == HumanSourceKindV1::TenantStore,
@@ -130,7 +215,11 @@ impl OwnedStartupPreparation {
         Ok(epoch)
     }
 
-    fn acquire(request: HumanOwnedStartupRequest, require_native: bool) -> Result<Self> {
+    fn acquire(
+        request: HumanOwnedStartupRequest,
+        require_native: bool,
+        limits: &BTreeMap<Uuid, Source16EgressLimitsV1>,
+    ) -> Result<Self> {
         // Check exact source set and resolve all policy constraints before
         // SQLite. The owner retains manifest/configuration/physical locks.
         let expected: BTreeSet<_> = request
@@ -166,7 +255,10 @@ impl OwnedStartupPreparation {
             for descriptor in &owner.closure().sources {
                 if descriptor.kind == HumanSourceKindV1::TenantStore {
                     let source = owner.source_token(descriptor.source_id)?;
-                    Store::preflight_native_review_startup(&source)?;
+                    Store::preflight_native_review_startup(
+                        &source,
+                        limits.get(&descriptor.source_id).copied(),
+                    )?;
                 }
             }
         }

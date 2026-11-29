@@ -15,7 +15,7 @@ use agentsandbox::{
         migration::operator::parse_private_token_file,
         startup::{
             HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
-            observe_human_storage_binding,
+            NativeStore16StartupRefusal, observe_human_storage_binding,
         },
     },
     redaction::Redactor,
@@ -299,9 +299,10 @@ impl ResolvedOwnedSources {
         if require_compose_binding {
             agentsandbox::operations::native_compose::verify_expected_local_source(&self.manifest)?;
         }
-        let (request, credentials) = self.into_startup_request().map_err(owned_startup_refused)?;
-        let bundle =
-            HumanOwnedStartupBundle::open_native_sqlite(request).map_err(owned_startup_refused)?;
+        let (request, credentials, limits) =
+            self.into_startup_parts().map_err(owned_startup_refused)?;
+        let bundle = HumanOwnedStartupBundle::open_native_sqlite_with_limits(request, &limits)
+            .map_err(owned_startup_refused)?;
         Ok(PreparedOwnedSources {
             bundle,
             credentials,
@@ -313,6 +314,17 @@ impl ResolvedOwnedSources {
             self.source16_egress_limits.is_empty(),
             "Owned SQLite16 startup requires verification of the E2 catalogue and limits"
         );
+        let (request, credentials, _) = self.into_startup_parts()?;
+        Ok((request, credentials))
+    }
+
+    fn into_startup_parts(
+        self,
+    ) -> Result<(
+        HumanOwnedStartupRequest,
+        PrivateFile,
+        BTreeMap<uuid::Uuid, Source16EgressLimitsV1>,
+    )> {
         for file in &self.token_files {
             file.revalidate()?;
         }
@@ -323,7 +335,7 @@ impl ResolvedOwnedSources {
             configuration,
             sources: self.options,
         };
-        Ok((request, self.credentials))
+        Ok((request, self.credentials, self.source16_egress_limits))
     }
 
     /// Maintenance cannot rely on the later gateway credential registry.
@@ -398,7 +410,10 @@ pub(crate) fn resolved_oidc(
     Ok(public)
 }
 
-fn owned_startup_refused(_: anyhow::Error) -> anyhow::Error {
+fn owned_startup_refused(error: anyhow::Error) -> anyhow::Error {
+    if let Some(refusal) = error.downcast_ref::<NativeStore16StartupRefusal>() {
+        return (*refusal).into();
+    }
     anyhow::anyhow!(
         "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks."
     )
