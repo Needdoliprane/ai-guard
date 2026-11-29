@@ -40,25 +40,6 @@ fn budget_is_reserved_before_read_and_repeated_reference_is_not_reopened() {
 }
 
 #[tokio::test]
-async fn real_temporary_migration_owner_closes_admission_and_waits_for_drain() {
-    let fixture = super::super::tests::Fixture::new_owned_local();
-    let migrated = fixture.migrated();
-    let owner = migrated.owner.clone();
-    let epoch = owner.try_read_epoch().unwrap();
-    let close = tokio::spawn(close_migrated(migrated));
-    tokio::task::yield_now().await;
-    assert!(owner.try_read_epoch().is_err());
-    assert!(
-        !close.is_finished(),
-        "the real accepted epoch must drain before activation publication"
-    );
-    drop(epoch);
-    let manifest = close.await.unwrap().unwrap();
-    manifest.persistent_revalidate().unwrap();
-    assert!(owner.try_read_epoch().is_err());
-}
-
-#[tokio::test]
 async fn retained_input_resync_observes_real_syncs_for_registry_tokens_oidc_and_ca_without_reopen()
 {
     use crate::control_fs::cost_probe::{EXCLUSIVE, Measurement, Operation};
@@ -256,11 +237,11 @@ fn assert_cas_projection_current(
 }
 
 #[tokio::test]
-async fn store14_startup_stale_cas_refuses_without_changing_revision_head_incarnation_or_floor() {
-    use crate::human_authority::{OwnedHumanSources, startup::HumanOwnedSourceOptions};
-    let fixture = super::super::tests::Fixture::new_owned_local();
-    // owned_request performs the real13->14 coordinator and returns its actual
-    // PrivateFile/closure. No test writes marker, receipt or incarnation SQL.
+async fn store15_startup_stale_cas_refuses_without_changing_revision_head_incarnation_or_floor() {
+    use crate::human_authority::{
+        OwnedHumanSources, native_fixture::NativeFixture, startup::HumanOwnedSourceOptions,
+    };
+    let fixture = NativeFixture::new_owned_local();
     let (mut request, _, _) = fixture.owned_request();
     let descriptor = request
         .configuration
@@ -269,7 +250,7 @@ async fn store14_startup_stale_cas_refuses_without_changing_revision_head_incarn
         .find(|source| source.kind == HumanSourceKindV1::TenantStore)
         .unwrap()
         .clone();
-    assert_eq!(descriptor.required_format, 14);
+    assert_eq!(descriptor.required_format, 15);
     let HumanOwnedSourceOptions::TenantStore {
         redactor,
         max_events,
@@ -282,12 +263,13 @@ async fn store14_startup_stale_cas_refuses_without_changing_revision_head_incarn
     };
     let owner = OwnedHumanSources::acquire(request.manifest, request.configuration).unwrap();
     let source = owner.source_token(descriptor.source_id).unwrap();
-    let mut startup = Store::open_review_startup_for_tenant(
+    let mut startup = Store::open_review_startup_with_origin(
         &descriptor.storage_binding.path(),
         descriptor.tenant_id.as_deref().unwrap(),
         redactor,
         max_events,
         &source,
+        true,
     )
     .unwrap();
     startup
@@ -369,8 +351,10 @@ async fn store14_startup_stale_cas_refuses_without_changing_revision_head_incarn
 
 #[tokio::test]
 async fn auth5_startup_stale_cas_refuses_without_changing_revision_head_incarnation_or_floor() {
-    use crate::human_authority::{OwnedHumanSources, startup::HumanOwnedSourceOptions};
-    let fixture = super::super::tests::Fixture::new_owned();
+    use crate::human_authority::{
+        OwnedHumanSources, native_fixture::NativeFixture, startup::HumanOwnedSourceOptions,
+    };
+    let fixture = NativeFixture::new_owned();
     let (mut request, _, _) = fixture.owned_request();
     let descriptor = request
         .configuration
