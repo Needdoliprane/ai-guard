@@ -8,7 +8,7 @@ use crate::control::egress_flow::{
     PhaseRequestV1, QuiescenceDescriptionV1, ReductionTargetV1, UtcTimeV1, ValidateV1,
 };
 use crate::model::Event;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -299,7 +299,7 @@ impl Reduction {
     }
 }
 
-pub(super) fn verify(tx: &Transaction<'_>, genesis: &AuthorityReceiptV1) -> anyhow::Result<()> {
+pub(super) fn verify(tx: &Connection, genesis: &AuthorityReceiptV1) -> anyhow::Result<()> {
     let source = Source::from_genesis(tx, genesis)?;
     let mut bindings = Bindings::new(&source);
     let mut query = tx.prepare(

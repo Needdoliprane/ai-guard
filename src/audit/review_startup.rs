@@ -39,15 +39,13 @@ pub(super) fn verify_store_contents(
 ) -> anyhow::Result<()> {
     verify_catalog(db, in_place)?;
     Store::validate_metadata(db, tenant)?;
-    // A canonical Source16 kind also reaches the older control record parser.
-    // Preserve its historical diagnostics for all other control records.
-    let integrity = match Store::check_integrity(db) {
-        Err(error) if error.is::<ReservedSource16Event>() => return Err(error),
-        result => result,
-    };
-    // On an open transaction the chain was just hashed on this snapshot.
-    control::validate_after_chain(db)?;
-    require(integrity?.valid)
+    // Check the chain before control replay so a canonical Source16 kind on an
+    // older schema reports ReservedSource16Event, and never skip Store16's
+    // chain check unless check_integrity verified the chain as valid.
+    let integrity = Store::check_integrity(db)?;
+    require(integrity.valid)?;
+    // On an open transaction the valid chain was just hashed on this snapshot.
+    control::validate_after_chain(db)
 }
 
 enum OpeningAuthority<'a> {
@@ -591,10 +589,6 @@ fn open_review(
     )?;
     db.busy_timeout(std::time::Duration::ZERO)?;
     db.execute_batch("PRAGMA trusted_schema=OFF;")?;
-    // This check only binds the writer to the same source before it selects
-    // its journal mode. The writer's first transaction below verifies the
-    // whole contents before the Store exists, so before any effect.
-    authority.verify_with(&backing, &db, tenant, Contents::CatalogOnly)?;
     if native16 {
         // The next startup's cold preflight reads a rollback-journal main
         // without companions, so a Store16 keeps its persisted DELETE mode.
@@ -606,7 +600,12 @@ fn open_review(
         let journal: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
         let synchronous: i64 = db.pragma_query_value(None, "synchronous", |r| r.get(0))?;
         require(journal == "delete" && synchronous == NATIVE16_SYNCHRONOUS_EXTRA)?;
+        authority.verify(&backing, &db, tenant)?;
     } else {
+        // This check only binds the writer to the same source before it selects
+        // its journal mode. The writer's first transaction below verifies the
+        // whole contents before the Store exists, so before any effect.
+        authority.verify_with(&backing, &db, tenant, Contents::CatalogOnly)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
         PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=16777216;")?;
     }

@@ -329,8 +329,9 @@ fn validate_checked(db: &Connection, chain_checked: bool) -> anyhow::Result<()> 
     validate_native16(db, chain_checked)
 }
 
-/// A native Store16 replays its inherited projections after its verified E2
-/// prefix, with the limits its own genesis committed (G05 store16-open).
+/// A native Store16 replays its inherited projections after verifying its E2
+/// prefix and inactive E2 suffix, with the limits its own genesis committed
+/// (G05 store16-open).
 fn validate_native16(db: &Connection, chain_checked: bool) -> anyhow::Result<()> {
     let (first, limits) = fresh_tenant::native16_origin(db)?;
     let genesis = if chain_checked {
@@ -338,6 +339,7 @@ fn validate_native16(db: &Connection, chain_checked: bool) -> anyhow::Result<()>
     } else {
         control16_catalog::suffix::verified_audit_prefix(db, &first, limits)?
     };
+    control16_catalog::suffix::verify_inactive_activity(db, &genesis, limits)?;
     replay_native16_projections(db, &genesis, false)
 }
 

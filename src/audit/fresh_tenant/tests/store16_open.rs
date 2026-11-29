@@ -86,6 +86,14 @@ fn control_validation_replays_a_native_store16_and_refuses_an_unproven_projectio
     for _ in 0..2 {
         let mut db = open_file(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         control::validate(&db)?;
+        let (first, limits) = crate::audit::fresh_tenant::native16_origin(&db)?;
+        assert_eq!(
+            crate::audit::control16_catalog::suffix::verified_audit_prefix(&db, &first, limits)
+                .err()
+                .context("verified_audit_prefix admitted an autocommit connection")?
+                .downcast_ref(),
+            Some(&crate::audit::control16_catalog::suffix::SuffixFailure::ProjectionMismatch)
+        );
         let tx = db.transaction()?;
         control::validate(&tx)?;
         // After a chain check in the same transaction the chain is not
@@ -96,6 +104,19 @@ fn control_validation_replays_a_native_store16_and_refuses_an_unproven_projectio
         control::validate_after_chain(&db)?;
     }
     let mut db = open_file(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = db.transaction()?;
+    assert_eq!(
+        tx.execute("UPDATE events SET hash=?1 WHERE seq=1", ["0".repeat(64)])?,
+        1
+    );
+    let broken_chain = crate::audit::review_startup::verify_store_contents(&tx, "A", false)
+        .err()
+        .context("verify_store_contents admitted a broken Store16 chain")?;
+    assert_eq!(
+        broken_chain.downcast_ref(),
+        Some(&review_authority::ReviewAuthorityFailure::Mismatch)
+    );
+    tx.rollback()?;
     let tx = db.transaction()?;
     assert_eq!(
         tx.execute(
@@ -560,5 +581,221 @@ fn a_native_store16_carries_the_session_preparation_capability() -> anyhow::Resu
             );
         }
     }
+    Ok(())
+}
+
+/// An unproven row in any of the nine non-meta E2 projection tables must be
+/// refused by direct control validation, verify_store_contents, a live
+/// Store16's checked transaction revalidation, and reopen; unscoped legacy
+/// Store::integrity() stays closed with ReviewAuthorityFailure::Required.
+#[test]
+fn control_validation_and_live_store16_refuse_an_unproven_e2_projection_row() -> anyhow::Result<()>
+{
+    use crate::audit::control16_catalog::suffix::SuffixFailure;
+    let native = Native::create_store16(&[TENANT])?;
+    let source = native.descriptor.source_id;
+    let path = native.descriptor.storage_binding.path();
+    let bundle = native.open()?;
+    let store = &bundle.stores[&source];
+    // Unscoped legacy integrity stays closed on Store16 without latching.
+    assert_eq!(
+        store
+            .integrity()
+            .err()
+            .context("legacy integrity admitted a native Store16")?
+            .downcast_ref(),
+        Some(&review_authority::ReviewAuthorityFailure::Required)
+    );
+    assert!(store.healthy());
+    {
+        let token = bundle.owner.source_token(source)?;
+        let epoch = bundle.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, &token)?;
+        store.with_modern_read(&access, |_| Ok(()))?;
+    }
+    {
+        let mut external = open_file(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = external.transaction()?;
+        let genesis_seq: i64 = tx.query_row(
+            "SELECT genesis_seq FROM egress_flow_meta WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            tx.execute(
+                "INSERT INTO egress_flow_heads(
+                     flow_operation_id,broker_id,incarnation_id,session_id,
+                     flow_id,phase_revision,state_json,event_seq
+                 ) VALUES (?1,?2,?3,?4,1,1,'{}',?5)",
+                rusqlite::params![
+                    Uuid::new_v4().to_string(),
+                    Uuid::new_v4().to_string(),
+                    Uuid::new_v4().to_string(),
+                    Uuid::new_v4().to_string(),
+                    genesis_seq
+                ],
+            )?,
+            1
+        );
+        tx.commit()?;
+    }
+    {
+        let mut reader = open_file(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let refused = control::validate(&reader)
+            .err()
+            .context("control::validate admitted an unproven E2 projection row")?;
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&SuffixFailure::ProjectionMismatch)
+        );
+        let tx = reader.transaction()?;
+        assert!(Store::check_integrity(&tx)?.valid);
+        let refused = control::validate_after_chain(&tx)
+            .err()
+            .context("control::validate_after_chain admitted an unproven E2 projection row")?;
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&SuffixFailure::ProjectionMismatch)
+        );
+        let refused = crate::audit::review_startup::verify_store_contents(&tx, TENANT, false)
+            .err()
+            .context("verify_store_contents admitted an unproven E2 projection row")?;
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&SuffixFailure::ProjectionMismatch)
+        );
+        tx.rollback()?;
+    }
+    {
+        let token = bundle.owner.source_token(source)?;
+        let epoch = bundle.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, &token)?;
+        let refused = store
+            .with_modern_read(&access, |_| Ok(()))
+            .err()
+            .context("live Store16 checked transaction admitted an unproven E2 projection row")?;
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&SuffixFailure::ProjectionMismatch)
+        );
+        assert!(!store.healthy());
+    }
+    assert_eq!(
+        store
+            .integrity()
+            .err()
+            .context("legacy integrity admitted a native Store16")?
+            .downcast_ref(),
+        Some(&review_authority::ReviewAuthorityFailure::Required)
+    );
+    drop(bundle);
+    native.assert_cold();
+    let reopened = native
+        .open()
+        .err()
+        .context("owned startup reopened a Store16 with an unproven E2 projection row")?;
+    assert_eq!(
+        reopened.downcast_ref(),
+        Some(&SuffixFailure::ProjectionMismatch)
+    );
+    Ok(())
+}
+
+/// A post-genesis E2 audit event on a native Store16 must be refused by direct
+/// control validation, verify_store_contents, a live Store16's checked
+/// transaction revalidation (with AttributedReplayRequired and a latched
+/// unhealthy store), and reopen (mapped to NativeStore16StartupRefusal);
+/// unscoped legacy Store::integrity() stays closed with Required.
+#[test]
+fn control_validation_and_live_store16_refuse_a_post_genesis_e2_event() -> anyhow::Result<()> {
+    use crate::audit::control16_catalog::suffix::{SuffixFailure, tests::append_fixture};
+    use crate::human_authority::startup::NativeStore16StartupRefusal;
+    let native = Native::create_store16(&[TENANT])?;
+    let source = native.descriptor.source_id;
+    let path = native.descriptor.storage_binding.path();
+    let bundle = native.open()?;
+    let store = &bundle.stores[&source];
+    assert_eq!(
+        store
+            .integrity()
+            .err()
+            .context("legacy integrity admitted a native Store16")?
+            .downcast_ref(),
+        Some(&review_authority::ReviewAuthorityFailure::Required)
+    );
+    assert!(store.healthy());
+    {
+        let token = bundle.owner.source_token(source)?;
+        let epoch = bundle.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, &token)?;
+        store.with_modern_read(&access, |_| Ok(()))?;
+    }
+    {
+        let mut external = open_file(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = external.transaction()?;
+        let mut event = crate::model::Event::new("control.egress_context.refused");
+        event.coverage = "native".into();
+        append_fixture(&tx, event)?;
+        tx.commit()?;
+    }
+    {
+        let mut reader = open_file(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let refused = control::validate(&reader)
+            .err()
+            .context("control::validate admitted a post-genesis E2 event")?;
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&SuffixFailure::AttributedReplayRequired)
+        );
+        let tx = reader.transaction()?;
+        assert!(Store::check_integrity(&tx)?.valid);
+        let refused = control::validate_after_chain(&tx)
+            .err()
+            .context("control::validate_after_chain admitted a post-genesis E2 event")?;
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&SuffixFailure::AttributedReplayRequired)
+        );
+        let refused = crate::audit::review_startup::verify_store_contents(&tx, TENANT, false)
+            .err()
+            .context("verify_store_contents admitted a post-genesis E2 event")?;
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&SuffixFailure::AttributedReplayRequired)
+        );
+        tx.rollback()?;
+    }
+    {
+        let token = bundle.owner.source_token(source)?;
+        let epoch = bundle.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, &token)?;
+        let refused = store
+            .with_modern_read(&access, |_| Ok(()))
+            .err()
+            .context("live Store16 checked transaction admitted a post-genesis E2 event")?;
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&SuffixFailure::AttributedReplayRequired)
+        );
+        assert!(!store.healthy());
+    }
+    assert_eq!(
+        store
+            .integrity()
+            .err()
+            .context("legacy integrity admitted a native Store16")?
+            .downcast_ref(),
+        Some(&review_authority::ReviewAuthorityFailure::Required)
+    );
+    drop(bundle);
+    native.assert_cold();
+    let reopened = native
+        .open()
+        .err()
+        .context("owned startup reopened a Store16 with a post-genesis E2 event")?;
+    assert_eq!(
+        reopened.downcast_ref(),
+        Some(&NativeStore16StartupRefusal::AttributedReplayRequired)
+    );
     Ok(())
 }

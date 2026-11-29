@@ -10,7 +10,7 @@ use crate::control::review_binding::{
     ReviewBindingRevocationReasonV1, ReviewBindingSnapshotV1, RevokeRunnerReviewBindingV1,
 };
 use anyhow::Context;
-use rusqlite::OpenFlags;
+use rusqlite::{OpenFlags, Transaction};
 
 #[test]
 fn runner_reduction_binding_uses_the_last_real_revision_before_the_report() -> anyhow::Result<()> {

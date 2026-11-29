@@ -122,13 +122,27 @@ fn verify_inactive_with(
     inherited: impl FnOnce(&Transaction<'_>, &AuthorityReceiptV1) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let genesis = verified_audit_prefix_with(tx, limits, source_first)?;
-    if let Err(refusal) = verify_activity(tx, &genesis, limits) {
+    verify_inactive_activity(tx, &genesis, limits)?;
+    // The inherited replay includes E1. The catalogue and chain were verified above.
+    inherited(tx, &genesis)
+}
+
+/// Require an inactive E2 suffix on the same open snapshot that verified
+/// `genesis`: reject any post-genesis E2 event (preserving E1 refusal
+/// precedence and allocation/reduction diagnostics before
+/// `AttributedReplayRequired`) and any row in the nine non-meta E2 tables.
+pub(in crate::audit) fn verify_inactive_activity(
+    tx: &Connection,
+    genesis: &AuthorityReceiptV1,
+    limits: Source16EgressLimitsV1,
+) -> anyhow::Result<()> {
+    exact(!tx.is_autocommit())?;
+    if let Err(refusal) = verify_activity(tx, genesis, limits) {
         // Keep the E1 validation and its refusal precedence for rejected E2 histories.
         egress::validate(tx)?;
         return Err(refusal);
     }
-    // The inherited replay includes E1. The catalogue and chain were verified above.
-    inherited(tx, &genesis)
+    Ok(())
 }
 
 /// Establish the native E2 origin and its complete audit on this snapshot.
@@ -150,7 +164,6 @@ pub(in crate::audit) fn verified_audit_prefix_on_checked_chain(
     first: &AuthorityReceiptV1,
     limits: Source16EgressLimitsV1,
 ) -> anyhow::Result<AuthorityReceiptV1> {
-    exact(!tx.is_autocommit())?;
     checked_audit_prefix(tx, limits, false, || Ok(first.clone()))
 }
 
@@ -168,6 +181,7 @@ fn checked_audit_prefix(
     check_chain: bool,
     source_first: impl FnOnce() -> anyhow::Result<AuthorityReceiptV1>,
 ) -> anyhow::Result<AuthorityReceiptV1> {
+    exact(!tx.is_autocommit())?;
     // Both the catalogue and the Owner read the inherited genesis. Admit its
     // ordinary tables before applying byte guards to physical columns.
     let (_, _, control_meta_sql) = control::SCHEMA
@@ -238,7 +252,7 @@ pub(in crate::audit) fn check_separate_event(
 }
 
 fn verify_activity(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     genesis: &AuthorityReceiptV1,
     limits: Source16EgressLimitsV1,
 ) -> anyhow::Result<()> {
