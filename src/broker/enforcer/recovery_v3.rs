@@ -2105,6 +2105,75 @@ impl RetainedRestore {
 }
 
 impl EnforcerStopClient {
+    /// Cheap preflight before scanning the V5 prefix. An equal replay may
+    /// have its own projection while the cache still holds the original.
+    pub(in crate::broker) fn acknowledged_full3_cancel(
+        &self,
+        projection: &Arc<CancelStopProjectionV1>,
+        generation: u64,
+    ) -> bool {
+        if self.0.protocol != StopProtocol::V3
+            || !matches!(&self.0.affinity, StopAffinity::ExistingFull3(_))
+        {
+            return false;
+        }
+        let Ok(cache) = self.0.cache.try_lock() else {
+            return false;
+        };
+        Self::cached_full3_cancel(&cache, projection, generation)
+    }
+
+    fn cached_full3_cancel(
+        cache: &StopCache,
+        projection: &Arc<CancelStopProjectionV1>,
+        generation: u64,
+    ) -> bool {
+        if projection.incomplete() || generation == u64::MAX {
+            return false;
+        }
+        let mut workers = projection.stops().iter().enumerate().filter(|(_, stop)| {
+            matches!(&stop.arm().subject, crate::control::ArmSubjectV1::Worker)
+        });
+        let Some((index, worker)) = workers.next() else {
+            return false;
+        };
+        let (Some(binding), Some(prefix), None, None) = (
+            worker.full3_registration_binding(),
+            projection.cancel_prefix_for_stop(index),
+            worker.retirement(),
+            workers.next(),
+        ) else {
+            return false;
+        };
+        let Ok((epoch, entry)) = super::legacy_terminal::acknowledged_restore_for_latch(
+            cache,
+            &worker.arm().operation_id,
+        ) else {
+            return false;
+        };
+        let request = &entry.retained.request;
+        let matches_receipt = |known: &CancelReferenceV1, receipt: &LocalCommandReceiptV1| {
+            known.command_id == receipt.command_id()
+                && known.input_hash == receipt.input_hash()
+                && &known.confirmed_head == receipt.head()
+        };
+        epoch == binding.original_epoch()
+            && matches!(&entry.retained.owner, StopOwner::Cancel(owner) if Arc::ptr_eq(owner, projection))
+            && request.cancel_generation == generation
+            && request.source.job_id == projection.operation_id()
+            && &request.source.confirmed_head == prefix.head()
+            && request
+                .durable_cancel
+                .as_ref()
+                .is_some_and(|known| matches_receipt(known, projection.receipt()))
+            && request.cancel_prefix.len() == prefix.receipts().len()
+            && request
+                .cancel_prefix
+                .iter()
+                .zip(prefix.receipts())
+                .all(|(known, receipt)| matches_receipt(known, receipt))
+    }
+
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(in crate::broker) fn check_terminal_projection_owner_for_test(
         projection: &Arc<CancelStopProjectionV1>,
@@ -2134,6 +2203,22 @@ impl EnforcerStopClient {
         let mut cache = StopCache::default();
         let key = Self::retain_in(&mut cache, 1, retain(projection, generation)).unwrap();
         Self::retain_in(&mut cache, 1, retain(separately_read, generation)).unwrap();
+        assert!(!Self::cached_full3_cancel(&cache, projection, generation));
+        let epoch = evidence.binding().original_epoch();
+        cache.epoch = Some(epoch);
+        let entry = cache.entries.get_mut(&key).unwrap();
+        entry.acknowledged = Some((epoch, entry.revision));
+        assert!(Self::cached_full3_cancel(&cache, projection, generation));
+        assert!(!Self::cached_full3_cancel(
+            &cache,
+            separately_read,
+            generation
+        ));
+        assert!(!Self::cached_full3_cancel(
+            &cache,
+            projection,
+            generation + 1
+        ));
         // Equal replays keep the original owner. Bytes and generation alone cannot replace it.
         let retained = &cache.entries[&key].retained;
         assert!(retained.owns_full3_terminal_evidence(evidence));
@@ -2178,18 +2263,13 @@ impl EnforcerStopClient {
             .affinity
             .check(&arm_id, &registration_hash, Some(binding))?;
 
-        let (epoch, version, revision, retained) = {
+        let expected_binding =
+            serde_json::to_vec(&Some(binding)).map_err(|_| EnforcerError::InvalidInput)?;
+        let (epoch, version, revision, generation, original_request, original_report) = {
             let cache = self.0.cache.lock().map_err(|_| EnforcerError::Unhealthy)?;
             let (epoch, entry) =
                 super::legacy_terminal::acknowledged_restore_for_latch(&cache, &arm_id)?;
             let request = &entry.retained.request;
-            let retained_binding_matches = match &entry.retained.binding {
-                Some(known) => {
-                    serde_json::to_vec(known).map_err(|_| EnforcerError::InvalidInput)?
-                        == serde_json::to_vec(binding).map_err(|_| EnforcerError::InvalidInput)?
-                }
-                None => false,
-            };
             if epoch != binding.original_epoch()
                 || request.registration_hash != registration_hash
                 || request.source.scope_hash != scope_hash
@@ -2199,7 +2279,9 @@ impl EnforcerStopClient {
                 || request.durable_cancel.as_ref() != Some(&expected_cancel)
                 || request.cancel_prefix.last() != Some(&expected_cancel)
                 || !entry.retained.owns_full3_terminal_evidence(evidence)
-                || !retained_binding_matches
+                || serde_json::to_vec(&entry.retained.binding)
+                    .map_err(|_| EnforcerError::InvalidInput)?
+                    != expected_binding
             {
                 return Err(EnforcerError::Conflict);
             }
@@ -2208,14 +2290,19 @@ impl EnforcerStopClient {
                 epoch,
                 cache.observation_version,
                 entry.revision,
-                entry.retained.clone(),
+                request.cancel_generation,
+                request.semantic_bytes()?,
+                match &entry.retained.owner {
+                    StopOwner::Report(report) => Some(Arc::clone(report)),
+                    StopOwner::Cancel(_) => None,
+                },
             )
         };
 
         let root = self.0.root.clone();
         let key = self.0.capability;
         let affinity = self.0.affinity.clone();
-        let initial_owner = retained.owner.clone();
+        let initial_report = original_report.clone();
         let initial_evidence = std::sync::Arc::clone(evidence);
         let result = tokio::time::timeout(IO_TIMEOUT * 2, async {
             let initial_root = root.clone();
@@ -2228,7 +2315,11 @@ impl EnforcerStopClient {
                 if capability(&initial_root, false)? != key {
                     return Err(EnforcerError::Unauthorized);
                 }
-                initial_owner.revalidate()?;
+                if let Some(report) = initial_report {
+                    report
+                        .revalidate()
+                        .map_err(|_| EnforcerError::UnsafeFilesystem)?;
+                }
                 initial_evidence
                     .revalidate()
                     .map_err(|_| EnforcerError::UnsafeFilesystem)
@@ -2261,7 +2352,7 @@ impl EnforcerStopClient {
             };
             if value.arm_id != arm_id
                 || value.registration_hash != registration_hash
-                || value.generation != retained.request.cancel_generation
+                || value.generation != generation
                 || !matches!(
                     value.phase,
                     SlotPhaseV1::Stopping | SlotPhaseV1::Quarantined
@@ -2274,7 +2365,6 @@ impl EnforcerStopClient {
 
             let checked_root = root.clone();
             let checked_affinity = affinity.clone();
-            let checked_owner = retained.owner.clone();
             let checked_evidence = std::sync::Arc::clone(evidence);
             tokio::task::spawn_blocking(move || {
                 checked_root
@@ -2290,7 +2380,11 @@ impl EnforcerStopClient {
                 if capability(&checked_root, false)? != key {
                     return Err(EnforcerError::Unauthorized);
                 }
-                checked_owner.revalidate()?;
+                if let Some(report) = original_report {
+                    report
+                        .revalidate()
+                        .map_err(|_| EnforcerError::UnsafeFilesystem)?;
+                }
                 checked_evidence
                     .revalidate()
                     .map_err(|_| EnforcerError::UnsafeFilesystem)
@@ -2303,11 +2397,10 @@ impl EnforcerStopClient {
             if latest_epoch != epoch
                 || cache.observation_version != version
                 || latest.revision != revision
-                || latest.retained.request.semantic_bytes()? != retained.request.semantic_bytes()?
+                || latest.retained.request.semantic_bytes()? != original_request
                 || serde_json::to_vec(&latest.retained.binding)
                     .map_err(|_| EnforcerError::InvalidInput)?
-                    != serde_json::to_vec(&retained.binding)
-                        .map_err(|_| EnforcerError::InvalidInput)?
+                    != expected_binding
                 || !latest.retained.owns_full3_terminal_evidence(evidence)
             {
                 return Err(EnforcerError::Conflict);

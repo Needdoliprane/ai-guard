@@ -39,6 +39,33 @@ pub struct StopRecoveryReaderV1 {
     control: ControlSecrets,
     synchronize_reads: bool,
 }
+
+/// A post-ACK diagnostic borrows the confirmed reader and its lock. It cannot
+/// publish or confirm a STOP. Check its cooperative budget between reads.
+struct RecoveryRead<'a> {
+    reader: &'a StopRecoveryReaderV1,
+    proceed: Option<&'a dyn Fn() -> bool>,
+}
+
+impl std::ops::Deref for RecoveryRead<'_> {
+    type Target = StopRecoveryReaderV1;
+    fn deref(&self) -> &Self::Target {
+        self.reader
+    }
+}
+
+impl RecoveryRead<'_> {
+    fn check_budget(&self) -> JournalResult<()> {
+        if self.proceed.is_some_and(|proceed| !proceed()) {
+            return Err(JournalError::Interrupted);
+        }
+        Ok(())
+    }
+
+    fn synchronize(&self) -> bool {
+        self.proceed.is_none() && self.reader.synchronize_reads
+    }
+}
 /// Retains the existing exclusive lease while stop targets are restored. One
 /// profile actor can then inherit that same FD before this report is dropped;
 /// admission never releases and reacquires the lease or grants a fresh start.
@@ -105,7 +132,12 @@ pub(in crate::broker) struct Full3WorkerTerminalEvidenceV1 {
 
 enum Full3TerminalSource {
     Startup(Arc<StopRecoveryReportV1>),
-    DeliveredCancel(Arc<CancelStopProjectionV1>, u64),
+    DeliveredCancel {
+        // Only the adopted projection may keep the STOP writer's lease alive.
+        owner: std::sync::Weak<CancelStopProjectionV1>,
+        generation: u64,
+        scope: JournalScopeV1,
+    },
 }
 
 /// Facts at a confirmed V5 head. The native START outcome is still unknown.
@@ -220,7 +252,7 @@ impl Full3WorkerTerminalEvidenceV1 {
     pub(in crate::broker) fn scope(&self) -> &JournalScopeV1 {
         match &self.source {
             Full3TerminalSource::Startup(report) => report.scope(),
-            Full3TerminalSource::DeliveredCancel(projection, _) => projection.scope(),
+            Full3TerminalSource::DeliveredCancel { scope, .. } => scope,
         }
     }
 
@@ -269,8 +301,8 @@ impl Full3WorkerTerminalEvidenceV1 {
         projection: &Arc<CancelStopProjectionV1>,
         generation: u64,
     ) -> bool {
-        matches!(&self.source, Full3TerminalSource::DeliveredCancel(owner, captured)
-            if Arc::ptr_eq(owner, projection) && *captured == generation)
+        matches!(&self.source, Full3TerminalSource::DeliveredCancel { owner, generation: captured, .. }
+            if owner.ptr_eq(&Arc::downgrade(projection)) && *captured == generation)
     }
 
     pub(in crate::broker) fn revalidate(&self) -> JournalResult<()> {
@@ -280,13 +312,15 @@ impl Full3WorkerTerminalEvidenceV1 {
                 fscheck(self.directory.revalidate())?;
                 report.revalidate_full3_observation_lease()
             }
-            Full3TerminalSource::DeliveredCancel(projection, _) => {
-                projection.revalidate()?;
+            Full3TerminalSource::DeliveredCancel { owner, .. } => {
+                let projection = owner.upgrade().ok_or(JournalError::Interrupted)?;
+                let read = projection.confirmed_diagnostic(&|| true);
+                read.check_shared()?;
                 fscheck(self.directory.revalidate())?;
                 // The STOP writer remains live. A later journal publication replaces
                 // this exact current.json and makes the sampled head ineligible.
                 fscheck(self.head_pointer.persistent_revalidate())?;
-                projection.revalidate()
+                read.check_shared()
             }
         }
     }
@@ -539,7 +573,7 @@ impl StopJobSnapshotV1 {
         ) else {
             return Ok(None);
         };
-        let recovered = self.reader.read_full3_worker_claim_before_stop(
+        let recovered = self.reader.ordinary().read_full3_worker_claim_before_stop(
             self.operation_id,
             &self.head,
             command,
@@ -597,11 +631,20 @@ impl StopJobSnapshotV1 {
 }
 
 impl CancelStopProjectionV1 {
+    fn confirmed_diagnostic<'a>(&'a self, proceed: &'a dyn Fn() -> bool) -> RecoveryRead<'a> {
+        RecoveryRead {
+            reader: &self.reader,
+            proceed: Some(proceed),
+        }
+    }
+
     pub(in crate::broker) fn full3_worker_terminal_evidence(
         self: &Arc<Self>,
         generation: u64,
+        proceed: &dyn Fn() -> bool,
     ) -> JournalResult<Full3WorkerTerminalEvidenceV1> {
-        self.revalidate()?;
+        let read = self.confirmed_diagnostic(proceed);
+        read.check_shared()?;
         if self.incomplete() || generation == u64::MAX {
             return Err(JournalError::Interrupted);
         }
@@ -625,8 +668,7 @@ impl CancelStopProjectionV1 {
         {
             return Err(JournalError::Conflict);
         }
-        let recovered = self
-            .reader
+        let recovered = read
             .read_full3_worker_claim_before_stop(
                 self.operation_id(),
                 prefix.head(),
@@ -636,7 +678,11 @@ impl CancelStopProjectionV1 {
             )?
             .ok_or(JournalError::Interrupted)?;
         Full3WorkerTerminalEvidenceV1::from_running(
-            Full3TerminalSource::DeliveredCancel(Arc::clone(self), generation),
+            Full3TerminalSource::DeliveredCancel {
+                owner: Arc::downgrade(self),
+                generation,
+                scope: self.scope().clone(),
+            },
             self.operation_id(),
             prefix.head(),
             recovered,
@@ -1937,6 +1983,7 @@ impl StopRecoveryReportV1 {
         }
         let recovered = self
             .reader
+            .ordinary()
             .read_full3_worker_claim_before_stop(
                 operation,
                 head,
@@ -1951,6 +1998,15 @@ impl StopRecoveryReportV1 {
 }
 
 impl StopRecoveryReaderV1 {
+    fn ordinary(&self) -> RecoveryRead<'_> {
+        RecoveryRead {
+            reader: self,
+            proceed: None,
+        }
+    }
+}
+
+impl RecoveryRead<'_> {
     /// A matching claim still pending in the checkpoint preceding STOP has no pre-STOP ACK.
     fn read_full3_worker_claim_before_stop(
         &self,
@@ -2202,7 +2258,16 @@ pub(crate) async fn check_full3_terminal_after_delivered_cancel(
             .map_err(|failure| failure.error())?,
     );
     let generation = 1;
-    let evidence = projection.full3_worker_terminal_evidence(generation)?;
+    let calls = std::cell::Cell::new(0_usize);
+    let expires = || {
+        calls.set(calls.get() + 1);
+        calls.get() < 12
+    };
+    assert!(matches!(
+        projection.full3_worker_terminal_evidence(generation, &expires),
+        Err(JournalError::Interrupted)
+    ));
+    let evidence = projection.full3_worker_terminal_evidence(generation, &|| true)?;
     let reconstructed = Arc::new(
         writer
             .cancel_stop_projection(operation, command)
@@ -2237,13 +2302,24 @@ pub(crate) async fn check_full3_terminal_after_delivered_cancel(
     assert!(evidence.revalidate().is_err());
     assert!(
         projection
-            .full3_worker_terminal_evidence(generation)
+            .full3_worker_terminal_evidence(generation, &|| true)
             .is_err()
     );
-    let fresh = next.full3_worker_terminal_evidence(generation + 1)?;
+    let fresh = next.full3_worker_terminal_evidence(generation + 1, &|| true)?;
     assert_eq!(fresh.head(), next.receipt().head());
     assert_ne!(fresh.cancel_receipt().command_id(), command);
     assert_eq!(canonical(fresh.worker())?, canonical(expected_worker)?);
+    let current_head = fresh.head().clone();
+    drop(next);
+    assert!(matches!(fresh.revalidate(), Err(JournalError::Interrupted)));
+    assert_eq!(
+        writer
+            .recovery_status(operation)
+            .await?
+            .ok_or(JournalError::Interrupted)?
+            .head(),
+        &current_head,
+    );
     Ok(())
 }
 
@@ -2570,6 +2646,13 @@ impl StopRecoveryReaderV1 {
     }
 
     fn check_shared(&self) -> JournalResult<()> {
+        self.ordinary().check_shared()
+    }
+}
+
+impl RecoveryRead<'_> {
+    fn check_shared(&self) -> JournalResult<()> {
+        self.check_budget()?;
         fscheck(self.lock.persistent_revalidate())?;
         fscheck(self.namespace.revalidate())?;
         fscheck(self.directory.revalidate())?;
@@ -2582,9 +2665,11 @@ impl StopRecoveryReaderV1 {
         if canonical(&scope)? != file.bytes() || scope.0 != self.scope.0 {
             return Err(JournalError::Conflict);
         }
-        Ok(())
+        self.check_budget()
     }
+}
 
+impl StopRecoveryReaderV1 {
     pub fn scan(self) -> StopRecoveryReportV1 {
         let mut report = StopRecoveryReportV1 {
             reader: Arc::new(self),
@@ -2740,14 +2825,36 @@ impl StopRecoveryReaderV1 {
         name: &str,
         max: u64,
     ) -> JournalResult<Option<PrivateFile>> {
+        self.ordinary().read_file(directory, name, max)
+    }
+
+    fn read_job(
+        &self,
+        operation_id: Uuid,
+        usage: &mut Usage,
+        blobs: &mut RecoveryBlobBytes,
+    ) -> JournalResult<(Option<RecoveredJobV1>, Option<String>, bool)> {
+        self.ordinary().read_job(operation_id, usage, blobs)
+    }
+}
+
+impl RecoveryRead<'_> {
+    fn read_file(
+        &self,
+        directory: &Directory,
+        name: &str,
+        max: u64,
+    ) -> JournalResult<Option<PrivateFile>> {
+        self.check_budget()?;
         let file = fscheck(directory.persistent_read(name, max, &self.exclusions.0))?;
-        if self.synchronize_reads
+        if self.synchronize()
             && let Some(file) = &file
         {
             // Live delivery must not mistake a visible, unknown-outcome
             // metadata publication for a durable Cancel. No blob is read.
             io(file.persistent_sync())?;
         }
+        self.check_budget()?;
         Ok(file)
     }
     fn read_record<T: DeserializeOwned + Serialize>(
@@ -2787,6 +2894,7 @@ impl StopRecoveryReaderV1 {
         let mut binding_entries = None;
         let mut launch_entries = None;
         for entry in &inventory.entries {
+            self.check_budget()?;
             if entry.name == crate::runtime::launch_profile::DIRECTORY {
                 // Also covers a launch parent substituted by a regular file.
                 blobs.observe(entry.bytes);
@@ -2807,6 +2915,7 @@ impl StopRecoveryReaderV1 {
                                 partial |= items.incomplete;
                                 usage.add(0, items.visited, true, &self.limits)?;
                                 for item in &items.entries {
+                                    self.check_budget()?;
                                     blobs.observe(item.bytes);
                                     if item.directory {
                                         partial = true;
@@ -2883,7 +2992,7 @@ impl StopRecoveryReaderV1 {
                 }
                 let rejected_hash = digest("ai-guard:broker-rejection:v1", file.bytes());
                 fscheck(job.revalidate())?;
-                if self.synchronize_reads {
+                if self.synchronize() {
                     io(job.sync())?;
                     io(self.jobs.sync())?;
                     io(self.directory.sync())?;
@@ -3036,6 +3145,7 @@ impl StopRecoveryReaderV1 {
                 pending_arms += usize::from(arm.is_some_and(|arm| arm.receipt().is_none()));
             }
             for (index, operation) in value.supervision().operations().iter().enumerate() {
+                self.check_budget()?;
                 // WorkerClaim and HelperClaim already require a prior ACKed Arm
                 // in V2 validation. Its older generic StartClaim mutation does
                 // not: retain that uncovered execution as incomplete as well.
@@ -3132,7 +3242,7 @@ impl StopRecoveryReaderV1 {
             }
         }
         fscheck(job.revalidate())?;
-        if self.synchronize_reads {
+        if self.synchronize() {
             io(job.sync())?;
             io(self.jobs.sync())?;
             io(self.directory.sync())?;
