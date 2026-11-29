@@ -19,7 +19,9 @@ use super::{
     snapshot::{self, SnapshotFold},
 };
 use crate::{
-    audit::{Store, audit_head, capacity, control, validate_schema},
+    api::AuthenticatedAuditViewer,
+    audit::review_authority::ReviewAuthorityFailure,
+    audit::{HumanSourceAccess, Integrity, Store, audit_head, capacity, control, validate_schema},
     broker_registry::{format_time, parse_time},
     model::{Event, event_kind_in_namespace},
 };
@@ -169,6 +171,38 @@ pub struct RetentionLedgerV1 {
     pub last: Option<RetentionSegmentSummaryV1>,
     /// Every segment, oldest first; bounded by the number of retention runs.
     pub segment_list: Vec<RetentionSegmentSummaryV1>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OwnedAuditIntegrity {
+    tenant_id: String,
+    #[serde(flatten)]
+    integrity: Integrity,
+    stored_events: i64,
+    retention: RetentionLedgerV1,
+}
+
+impl OwnedAuditIntegrity {
+    pub(crate) fn checked_retention(self) -> anyhow::Result<(String, RetentionLedgerV1)> {
+        crate::tenancy::validate_tenant_id(&self.tenant_id)?;
+        crate::control::hash(&self.integrity.head_hash).context("invalid owned audit head hash")?;
+        let reclaimed = u64::try_from(self.retention.reclaimed_events)?;
+        let stored = u64::try_from(self.stored_events)?;
+        anyhow::ensure!(
+            self.integrity.event_count.checked_sub(reclaimed) == Some(stored),
+            "owned audit event count differs from its retention ledger"
+        );
+        if self.retention.segments == 0 {
+            anyhow::ensure!(
+                self.retention.last.is_none()
+                    && self.retention.archived_through_seq == 0
+                    && self.retention.reclaimed_events == 0
+                    && self.retention.reclaimed_bytes == 0,
+                "the empty owned retention ledger reports an archived prefix"
+            );
+        }
+        Ok((self.tenant_id, self.retention))
+    }
 }
 
 pub const VERIFICATION_FORMAT: &str = "ai-guard.audit.retention-verification.v1";
@@ -1016,6 +1050,38 @@ impl Store {
             &written.manifest,
             &written.manifest_sha256,
         ))
+    }
+
+    /// Read the verified head and its retention accounting from the same owned snapshot.
+    pub(crate) fn owned_audit_integrity(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        viewer: &AuthenticatedAuditViewer<'_>,
+    ) -> anyhow::Result<OwnedAuditIntegrity> {
+        let HumanSourceAccess::Read { source, .. } = access else {
+            return Err(ReviewAuthorityFailure::Required.into());
+        };
+        let descriptor = source.descriptor();
+        anyhow::ensure!(
+            descriptor.required_format == 15 && viewer.matches(self.tenant_id(), source),
+            ReviewAuthorityFailure::Required
+        );
+        self.with_modern_read(access, |tx| {
+            // The checked transaction verifies the source, retained prefix and any
+            // changes since its last validated chain before exposing this head.
+            let (head, head_hash) = audit_head(tx)?;
+            Ok(OwnedAuditIntegrity {
+                tenant_id: self.tenant_id().to_owned(),
+                integrity: Integrity {
+                    valid: true,
+                    event_count: u64::try_from(head)?,
+                    head_hash,
+                    error: None,
+                },
+                stored_events: ledger::stored_events(tx, head)?,
+                retention: ledger_of(tx)?,
+            })
+        })
     }
 
     /// Ledger summary for integrity reports and the dashboard.

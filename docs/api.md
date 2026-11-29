@@ -86,7 +86,7 @@ Gateway et proxy dashboard refusent les champs Authorization multiples, y compri
 | `GET /api/agents` | Viewer ou runner | `{items:[...]}` ; relations connues et provenance |
 | `GET /api/sandboxes` | Viewer ou runner | `{items:[...]}` ; informations réellement recueillies |
 | `GET /api/export` | Viewer ou runner | JSONL ou tableau JSON, borné par la tête de l'audit au début. Après une [rétention](setup/audit-retention/README.fr.md), l'en-tête `ai-guard-audit-retention` et un premier enregistrement typé `ai-guard.audit.retention-notice.v1` nomment le préfixe archivé hors ligne / After retention, a header and a leading typed notice name the archived prefix |
-| `GET /api/integrity` | Viewer ou runner | Résultat de contrôle, longueur de chaîne vérifiée (`event_count`) et hash de tête ; `stored_events` et `retention` (segments, `archived_through_seq`, événements et octets récupérés, dernière archive) / verified chain length, stored events and the retention ledger |
+| `GET /api/integrity` ou `GET /api/v1/integrity` | Viewer du tenant sur SQLite Store15 en mode `owned_sources`. Viewer ou runner sur le profil historique | État de la chaîne, longueur vérifiée (`event_count`) et empreinte de tête (`head_hash`). SQLite fournit aussi `stored_events` et `retention` (segments, `archived_through_seq`, événements et octets récupérés, dernière archive). Store15 possédée ajoute `tenant_id`. |
 | `POST /api/workers/reservations` | Runner | Admission fraîche, réservation et reçu d'audit durables |
 | `POST /api/workers/{id}/transitions` | Runner | Mutation CAS du worker et reçu d'audit ; aucun appel moteur dans le gateway |
 | `GET /api/workers` | Viewer ou runner | Page `{items,next_cursor}` des workers du tenant |
@@ -94,6 +94,10 @@ Gateway et proxy dashboard refusent les champs Authorization multiples, y compri
 | `GET /api/workers/operations/{id}` | Viewer ou runner, gateway uniquement | Reçu durable d'une opération du tenant |
 | `GET /api/quota` | Viewer ou runner | Politique et réservations CPU/RAM/workers tenues |
 | `GET /api/usage` | Viewer ou runner | Page `{items,next_cursor}` d'allocations terminales, `billable=false` |
+
+Sur Store15 en mode `owned_sources`, utiliser le GET exact sans chaîne de requête. Le credential du viewer détermine `tenant_id`. La tête, le nombre d’événements stockés et le registre de rétention proviennent du même instantané. Le gateway refuse un credential humain (401), le runner (403), HEAD et toute chaîne de requête (503).
+
+On an owned SQLite Store15, use either exact GET path without a query string. The tenant viewer selects the source. Its `tenant_id`, verified chain head, stored event count and retention ledger describe the same snapshot. A human credential receives 401, a runner receives 403, and HEAD or a query string receives 503.
 
 Sur `GET /api/events` et `GET /api/v1/events`, une date non RFC3339 ou une recherche de plus de 256 octets renvoie `400`. Une lecture du journal indisponible renvoie `503`. Une page réussie contient `items` et `next_cursor`.
 

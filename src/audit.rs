@@ -298,7 +298,7 @@ impl std::fmt::Display for ReservedSource16Event {
 
 impl std::error::Error for ReservedSource16Event {}
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Integrity {
     pub valid: bool,
     pub event_count: u64,

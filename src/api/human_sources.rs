@@ -133,6 +133,75 @@ pub(super) fn unavailable() -> (StatusCode, Json<Value>) {
         "contact_operator",
     )
 }
+
+/// Created only after authenticating the technical viewer against the configuration
+/// checked at startup and revalidated under its own source's read epoch.
+pub(crate) struct AuthenticatedAuditViewer<'a> {
+    tenant_id: &'a str,
+    source: &'a OwnedSourceToken,
+}
+
+impl AuthenticatedAuditViewer<'_> {
+    pub(crate) fn matches(&self, tenant_id: &str, source: &OwnedSourceToken) -> bool {
+        self.tenant_id == tenant_id
+            && self.source.same_owner_and_source(source)
+            && source.descriptor().tenant_id.as_deref() == Some(tenant_id)
+    }
+}
+
+pub(super) async fn viewer_integrity(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<crate::audit::retention::OwnedAuditIntegrity>> {
+    let owned = state.owned_human.as_ref().ok_or_else(unavailable)?;
+    let (tenant, binding) = state.control_binding(&headers, false)?;
+    if binding.role != CredentialRole::Viewer {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "Identité de consultation requise.",
+        ));
+    }
+    let token = bearer(&headers).ok_or_else(unavailable)?;
+    let digest = Sha256::digest(token.as_bytes()).into();
+    if !owned.technical_candidate(&digest)? {
+        return Err(unavailable());
+    }
+    let usage = owned.admit()?;
+    let job = owned.clone();
+    let report = store_io::run_retaining(
+        state.io.clone(),
+        Some(tenant.io.clone()),
+        store_io::Lane::Read,
+        true,
+        usage,
+        move || {
+            if !job.technical_candidate(&digest)? {
+                return Err(unavailable());
+            }
+            let store = tenant.store.sqlite_api()?;
+            let source = job
+                .sources
+                .get(binding.tenant_index)
+                .ok_or_else(unavailable)?;
+            if source.descriptor().required_format != 15 {
+                return Err(unavailable());
+            }
+            job.read(binding.tenant_index, store, |access| {
+                let viewer = AuthenticatedAuditViewer {
+                    tenant_id: &tenant.tenant_id,
+                    source,
+                };
+                store.owned_audit_integrity(access, &viewer)
+            })
+        },
+    )
+    .await?;
+    if !owned.healthy() {
+        return Err(unavailable());
+    }
+    Ok(Json(report))
+}
+
 impl OwnedHumanGateway {
     pub(super) fn admit(self: &Arc<Self>) -> ApiResult<Arc<HumanOwnedUsage>> {
         self.check()?;
@@ -1023,6 +1092,13 @@ pub(super) async fn route_gate(
         || super::control_transport::owned_broker_request(&request)
         || super::control_transport::owned_policy_request(&request)
         || super::control_transport::owned_policy_inspection_request(&request)
+        || request.method() == "GET"
+            && matches!(path, "/api/integrity" | "/api/v1/integrity")
+            && request.uri().query().is_none()
+            && owned
+                .sources
+                .iter()
+                .any(|source| source.descriptor().required_format == 15)
         || request.method() == "GET"
             && (OWNED_HUMAN_GET_PATHS.contains(&path)
                 || matches!(

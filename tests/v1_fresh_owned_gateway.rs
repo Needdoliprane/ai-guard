@@ -548,7 +548,9 @@ async fn fresh_owned_gateway_reopens_the_audited_local_operator() -> Result<()> 
         durable_resources_read(&readonly(&database)?, &receipt, membership, context)? == committed,
         "gateway restart changed the original resource audit sequence or hash"
     );
+    let audit = verify_reopened_audit(&gateway, &database, &installation).await;
     gateway.stop().await?;
+    audit?;
     ensure!(
         reopened.principal == first.principal
             && reopened.authentication.credential_id == first.authentication.credential_id,
@@ -560,5 +562,96 @@ async fn fresh_owned_gateway_reopens_the_audited_local_operator() -> Result<()> 
     );
     let reopened = fs::metadata(&database)?;
     ensure!((reopened.dev(), reopened.ino()) == (physical.dev(), physical.ino()));
+    Ok(())
+}
+
+async fn verify_reopened_audit(
+    gateway: &Gateway,
+    database: &Path,
+    installation: &Installation,
+) -> Result<()> {
+    let registry: serde_json::Value =
+        serde_json::from_slice(&fs::read(&installation.tenants_file)?)?;
+    let tenant = &registry["tenants"][0];
+    ensure!(tenant["tenant_id"] == TENANT);
+    let viewer = Path::new(
+        tenant["viewer_token_file"]
+            .as_str()
+            .context("missing viewer file")?,
+    );
+    let (head, hash, stored, capability, segments): (i64, String, i64, bool, i64) =
+        readonly(database)?.query_row(
+            "SELECT seq,hash,(SELECT COUNT(*) FROM events),
+                EXISTS(SELECT 1 FROM events WHERE kind='control.audit_retention.genesis'),
+                (SELECT COUNT(*) FROM events WHERE kind='control.audit_retention.applied')
+         FROM events ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+    let report: serde_json::Value = serde_json::from_slice(
+        &run(
+            cli()
+                .args([
+                    "verify-audit",
+                    "--gateway",
+                    &gateway.origin,
+                    "--viewer-token-file",
+                ])
+                .arg(viewer),
+            "verify the reopened Store15 audit with its viewer",
+        )
+        .await?,
+    )?;
+    ensure!(
+        report["valid"] == true
+            && report["tenant_id"] == TENANT
+            && report["event_count"] == head
+            && report["head_hash"] == hash
+            && report["stored_events"] == stored
+            && report["retention"]["capability"] == capability
+            && report["retention"]["segments"] == segments,
+        "the viewer report differs from the reopened tenant audit"
+    );
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let uri = format!("{}/api/integrity", gateway.origin);
+    let viewer_token = fs::read_to_string(viewer)?;
+    let wrong_scope = http
+        .get(&uri)
+        .query(&[("tenant_id", "tenant-b")])
+        .bearer_auth(&viewer_token)
+        .send()
+        .await?;
+    ensure!(wrong_scope.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let human = http
+        .get(&uri)
+        .bearer_auth(fs::read_to_string(
+            &installation.initial_operator.credential_file,
+        )?)
+        .send()
+        .await?;
+    ensure!(human.status() == reqwest::StatusCode::UNAUTHORIZED);
+    let runner_file = tenant["runner_token_file"]
+        .as_str()
+        .context("missing runner file")?;
+    let runner = http
+        .get(&uri)
+        .bearer_auth(fs::read_to_string(runner_file)?)
+        .send()
+        .await?;
+    ensure!(runner.status() == reqwest::StatusCode::FORBIDDEN);
+    let head = http.head(&uri).bearer_auth(&viewer_token).send().await?;
+    ensure!(head.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
 }
