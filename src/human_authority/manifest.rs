@@ -105,10 +105,10 @@ impl MysqlSourceBindingV1 {
             && !["information_schema", "mysql", "performance_schema", "sys"]
                 .iter()
                 .any(|reserved| self.schema.eq_ignore_ascii_case(reserved));
-        let valid_host = !self.host.is_empty()
-            && self.host.len() <= 253
-            && self.host == self.host.trim()
-            && !self.host.contains('\0');
+        // The same server-name rule as the MySQL connection, which verifies
+        // the certificate against this exact name.
+        let valid_host = self.host.len() <= 253
+            && tokio_rustls::rustls::pki_types::ServerName::try_from(self.host.as_str()).is_ok();
         if self.server_uuid.is_nil() || !valid_schema || !valid_host || self.port == 0 {
             return Err(HumanAuthorityFailure::InvalidManifest);
         }
@@ -592,7 +592,7 @@ mod mysql_source_tests {
         };
         assert!(check(Vec::new(), vec![valid.clone()]).is_ok());
         let mut refused = Vec::new();
-        for change in 0..9 {
+        for change in 0..12 {
             let mut source = valid.clone();
             match change {
                 0 => source.required_format = 16,
@@ -600,6 +600,9 @@ mod mysql_source_tests {
                 2 => source.storage_binding.schema = "mysql".into(),
                 3 => source.storage_binding.port = 0,
                 4 => source.storage_binding.server_uuid = Uuid::nil(),
+                9 => source.storage_binding.host = "db internal".into(),
+                10 => source.storage_binding.host = "db.internal/x".into(),
+                11 => source.storage_binding.host = String::new(),
                 5 => source.installation_id = Uuid::from_u128(3),
                 6 => source.authority_marker_receipt.hash = "B".repeat(64),
                 7 => source.tenant_id = "Tenant B".into(),
