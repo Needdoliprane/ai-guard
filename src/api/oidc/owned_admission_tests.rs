@@ -148,13 +148,14 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                         | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
                 );
-                let identity_receipts = db.and_then(|db| {
+                let count = db.and_then(|db| {
                     db.query_row(
                         "SELECT COUNT(*) FROM events WHERE kind='control.identity.access' AND json_extract(payload,'$.data.action')='identity'",
                         [],
-                        |row| row.get::<_, u64>(0),
+                        |row| row.get::<_, i64>(0),
                     )
-                }).ok();
+                });
+                let identity_receipts = count.ok().and_then(|count| u64::try_from(count).ok());
                 panic!(
                     "expected 201, got {}, admission error code {code:?}, committed Auth5 records {committed:?}, checked tenant reads {checked_reads}, committed tenant identity receipts {identity_receipts:?}, admission stages {stages:?}",
                     positive.0
