@@ -1,7 +1,10 @@
 //! Transactional audit for a prepared MySQL target.
 use super::{
     MysqlCredentials, MysqlEndpoint, MysqlProbeError, broker_registry, connect_options, decision,
-    driver_error, event_read::Selection, identity, open_verified, owned_origin::OwnedAuditLock,
+    driver_error,
+    event_read::Selection,
+    identity, open_verified,
+    owned_origin::{MysqlOwnedPreparationRequest, OwnedAuditLock, OwnedAuditSource},
     supervision, worker, workload,
 };
 use crate::{
@@ -301,13 +304,17 @@ pub(super) fn decode_event_columns(
     })
 }
 
-async fn binding(tx: &mut Transaction<'_>, query: &str) -> Result<Binding> {
+async fn binding(
+    tx: &mut Transaction<'_>,
+    query: &str,
+    expected: ExpectedAuditBinding<'_>,
+) -> Result<Binding> {
     let row = tx
         .query_first::<Row, _>(query)
         .await
         .map_err(driver_error)?
         .context("MySQL audit schema was not prepared")?;
-    Binding::decode(row, ExpectedAuditBinding::Legacy)
+    Binding::decode(row, expected)
 }
 
 fn read_snapshot_options() -> TxOpts {
@@ -371,7 +378,7 @@ impl RetainedOwnedAudit<'_> {
             .map_err(driver_error)?;
         let checked = async {
             self.ownership.verify(&mut tx).await?;
-            let bound = binding(&mut tx, STATE).await?;
+            let bound = binding(&mut tx, STATE, ExpectedAuditBinding::Legacy).await?;
             self.store.verify_binding(&bound)?;
             ensure!(
                 bound.head == self.head,
@@ -428,6 +435,7 @@ pub struct MysqlAuditStore {
     redactor: Redactor,
     max_events: i64,
     capacity_policy: AuditCapacityPolicyV1,
+    owned_source: Option<OwnedAuditSource>,
     confirmed: Mutex<Confirmed>,
     control_collision_candidates: BTreeMap<String, [u8; 32]>,
     known_control_collisions: ArcSwap<BTreeMap<[u8; 32], ControlCollision>>,
@@ -436,6 +444,37 @@ pub struct MysqlAuditStore {
 struct Confirmed {
     head: AuditHead,
     origin: Option<supervision::Witness>,
+    connection: ConnectionState,
+}
+
+enum ConnectionState {
+    Legacy,
+    Pending,
+    Retained(AuditConnection),
+    Unavailable,
+}
+
+struct AuditConnection {
+    conn: Conn,
+    ownership: Option<OwnedAuditLock>,
+}
+
+impl AuditConnection {
+    fn retain(self, confirmed: &mut Confirmed) {
+        if self.ownership.is_some() {
+            confirmed.connection = ConnectionState::Retained(self);
+        }
+    }
+}
+
+async fn require_ownership(
+    ownership: Option<&OwnedAuditLock>,
+    connection: &mut impl Queryable,
+) -> Result<()> {
+    if let Some(ownership) = ownership {
+        ownership.verify(connection).await?;
+    }
+    Ok(())
 }
 
 struct VerifiedPrefix {
@@ -448,7 +487,8 @@ struct VerifiedPrefix {
 
 type ReadObserver<'a> = dyn FnMut(&StoredEvent, &str) -> Result<()> + Send + 'a;
 
-enum WorkerRead<'a> {
+enum ReadProjection<'a> {
+    ControlProjections,
     Quota(&'a QuotaPolicyV1),
     Operation(&'a str, &'a mut Option<MutationReceiptV1>),
     One(&'a str, &'a mut Option<WorkerV1>),
@@ -642,13 +682,35 @@ impl MysqlAuditStore {
             redactor,
             max_events,
             capacity_policy: AuditCapacityPolicyV1::resolved(max_events as u64),
+            owned_source: None,
             confirmed: Mutex::new(Confirmed {
                 head: AuditHead::empty(),
                 origin: None,
+                connection: ConnectionState::Legacy,
             }),
             control_collision_candidates: BTreeMap::new(),
             known_control_collisions: ArcSwap::from_pointee(BTreeMap::new()),
         })
+    }
+
+    /// Bind an unopened Store to the exact owned publication selected by the
+    /// control. Startup verifies it after attaching redaction and collision
+    /// candidates. That verification acquires the dedicated SQL session once.
+    pub fn with_owned_source(mut self, request: MysqlOwnedPreparationRequest<'_>) -> Result<Self> {
+        let confirmed = self.confirmed.get_mut();
+        ensure!(
+            confirmed.head.seq == 0 && matches!(&confirmed.connection, ConnectionState::Legacy),
+            "MySQL owned source requires an unopened Store"
+        );
+        self.owned_source = Some(OwnedAuditSource::new(
+            request,
+            &self.tenant,
+            Uuid::parse_str(&self.namespace)?,
+            &self.database,
+            &self.redactor,
+        )?);
+        confirmed.connection = ConnectionState::Pending;
+        Ok(self)
     }
 
     pub fn tenant_id(&self) -> &str {
@@ -726,6 +788,66 @@ impl MysqlAuditStore {
         Ok(connection)
     }
 
+    /// Remove the owned session before any SQL I/O. If the operation is
+    /// cancelled or authority cannot be proved, only a new Store can reopen.
+    async fn take_connection(
+        &self,
+        confirmed: &mut Confirmed,
+        startup: bool,
+    ) -> Result<AuditConnection> {
+        match std::mem::replace(&mut confirmed.connection, ConnectionState::Unavailable) {
+            ConnectionState::Legacy => {
+                confirmed.connection = ConnectionState::Legacy;
+                Ok(AuditConnection {
+                    conn: self.connect().await?,
+                    ownership: None,
+                })
+            }
+            ConnectionState::Pending if startup => {
+                let source = self
+                    .owned_source
+                    .as_ref()
+                    .context("MySQL owned source is missing")?;
+                let mut conn = self.connect().await?;
+                let ownership =
+                    OwnedAuditLock::acquire(&mut conn, source.server(), &self.database).await?;
+                Ok(AuditConnection {
+                    conn,
+                    ownership: Some(ownership),
+                })
+            }
+            ConnectionState::Pending => {
+                confirmed.connection = ConnectionState::Pending;
+                anyhow::bail!("MySQL owned source has not completed startup verification")
+            }
+            ConnectionState::Retained(connection) => Ok(connection),
+            ConnectionState::Unavailable => {
+                anyhow::bail!(
+                    "MySQL owned audit session is unavailable; restart and verify the source"
+                )
+            }
+        }
+    }
+
+    fn expected_binding(&self) -> ExpectedAuditBinding<'_> {
+        match &self.owned_source {
+            Some(source) => ExpectedAuditBinding::Owned {
+                version: source.version(),
+                tenant: &self.tenant,
+                namespace: &self.namespace,
+            },
+            None => ExpectedAuditBinding::Legacy,
+        }
+    }
+
+    fn require_retained_head(&self, head: &AuditHead, confirmed: &AuditHead) -> Result<()> {
+        ensure!(
+            self.owned_source.is_none() || confirmed.seq == 0 || head == confirmed,
+            "MySQL owned audit head changed outside the retained session"
+        );
+        Ok(())
+    }
+
     fn verify_binding(&self, bound: &Binding) -> Result<()> {
         ensure!(
             bound.tenant.as_deref() == Some(self.tenant.as_str())
@@ -775,6 +897,10 @@ impl MysqlAuditStore {
             ): ProjectedEventColumns = decode_row(row)?;
             let encoded = decode_event_columns((seq, id, received, prev, hash, payload))?;
             head = encoded.verify_next_head(head)?;
+            let anchor = self.owned_source.as_ref().filter(|_| head.seq == 2);
+            if let Some(source) = anchor {
+                source.require_anchor(&encoded, &self.redactor)?;
+            }
             let EncodedEvent {
                 stored,
                 payload,
@@ -783,8 +909,10 @@ impl MysqlAuditStore {
             if let Some(observer) = observer.as_deref_mut() {
                 observer(&stored, &payload)?;
             }
-            if head.seq == 1 {
-                self.require_genesis(&stored.event)?;
+            if head.seq == 1 || anchor.is_some() {
+                if head.seq == 1 {
+                    self.require_genesis(&stored.event)?;
+                }
                 ensure!(
                     request_id.is_none() && phase.is_none() && request_hash.is_none(),
                     DecisionFailure::AmbiguousHistory
@@ -892,6 +1020,10 @@ impl MysqlAuditStore {
             "MySQL audit head mismatch"
         );
         ensure!(
+            self.owned_source.is_none() || head.seq >= 2,
+            "MySQL owned audit creation anchor is missing"
+        );
+        ensure!(
             retains_confirmed_prefix,
             "MySQL audit does not extend its confirmed prefix"
         );
@@ -933,13 +1065,21 @@ impl MysqlAuditStore {
             Some(registry) => Some(registry.verify(tx).await?),
             None => None,
         };
-        Ok(VerifiedPrefix {
+        let prefix = VerifiedPrefix {
             head,
             boundary,
             identity,
             workload,
             broker_registry,
-        })
+        };
+        if self.owned_source.is_some() {
+            prefix.control_projections()?;
+            ensure!(
+                prefix.broker_registry.is_some(),
+                "MySQL owned broker registry is missing"
+            );
+        }
+        Ok(prefix)
     }
 
     async fn verify_bound_origin(
@@ -966,7 +1106,11 @@ impl MysqlAuditStore {
     /// Verify the bound audit and both control identity projections in the
     /// same read-only snapshot. This checks storage prerequisites for control.
     pub async fn verify_control_projections(&self) -> Result<AuditHead> {
-        let (prefix, _, _) = self.read_verified(None, None).await?;
+        let startup = self
+            .owned_source
+            .as_ref()
+            .map(|_| ReadProjection::ControlProjections);
+        let (prefix, _, _) = self.read_verified(startup, None).await?;
         prefix
             .control_projections()
             .map_err(|error| RequiredAuditVerificationFailed::tag(error, true))?;
@@ -983,7 +1127,7 @@ impl MysqlAuditStore {
         head_hash: &str,
     ) -> Result<AuditHead> {
         ensure!(
-            !server.is_nil() && head_seq > 0,
+            self.owned_source.is_none() && !server.is_nil() && head_seq > 0,
             "invalid MySQL owned audit expectation"
         );
         crate::control::hash(head_hash)?;
@@ -1049,7 +1193,7 @@ impl MysqlAuditStore {
             .map_err(driver_error)?;
         let verified = async {
             ownership.verify(&mut tx).await?;
-            let bound = binding(&mut tx, STATE).await?;
+            let bound = binding(&mut tx, STATE, ExpectedAuditBinding::Legacy).await?;
             require_transactional_schema(&mut tx).await?;
             let prefix = self.verify_bound(&mut tx, bound, confirmed, None).await?;
             prefix.control_projections()?;
@@ -1224,7 +1368,7 @@ impl MysqlAuditStore {
     pub async fn worker_quota(&self, policy: &QuotaPolicyV1) -> Result<QuotaUsageV1> {
         policy.validate()?;
         let (_, usage, _) = self
-            .read_verified(Some(WorkerRead::Quota(policy)), None)
+            .read_verified(Some(ReadProjection::Quota(policy)), None)
             .await?;
         usage.context("MySQL worker quota is unavailable")
     }
@@ -1250,7 +1394,7 @@ impl MysqlAuditStore {
     pub async fn worker_operation(&self, id: &str) -> Result<Option<MutationReceiptV1>> {
         uuid(id)?;
         let mut receipt = None;
-        self.read_verified(Some(WorkerRead::Operation(id, &mut receipt)), None)
+        self.read_verified(Some(ReadProjection::Operation(id, &mut receipt)), None)
             .await?;
         Ok(receipt)
     }
@@ -1259,7 +1403,7 @@ impl MysqlAuditStore {
     pub async fn worker(&self, id: &str) -> Result<Option<WorkerV1>> {
         uuid(id)?;
         let mut worker = None;
-        self.read_verified(Some(WorkerRead::One(id, &mut worker)), None)
+        self.read_verified(Some(ReadProjection::One(id, &mut worker)), None)
             .await?;
         Ok(worker)
     }
@@ -1272,7 +1416,7 @@ impl MysqlAuditStore {
         }
         let mut workers = Vec::new();
         self.read_verified(
-            Some(WorkerRead::Page {
+            Some(ReadProjection::Page {
                 cursor: cursor.unwrap_or(""),
                 limit,
                 workers: &mut workers,
@@ -1295,7 +1439,7 @@ impl MysqlAuditStore {
         }
         let mut allocations = Vec::new();
         self.read_verified(
-            Some(WorkerRead::UsagePage {
+            Some(ReadProjection::UsagePage {
                 cursor: cursor.unwrap_or(""),
                 limit,
                 allocations: &mut allocations,
@@ -1308,7 +1452,7 @@ impl MysqlAuditStore {
 
     async fn read_verified(
         &self,
-        worker_read: Option<WorkerRead<'_>>,
+        projection: Option<ReadProjection<'_>>,
         observer: Option<&mut ReadObserver<'_>>,
     ) -> Result<(VerifiedPrefix, Option<QuotaUsageV1>, bool)> {
         let mut proof_pending = true;
@@ -1316,13 +1460,24 @@ impl MysqlAuditStore {
             let verification_failure = |error| RequiredAuditVerificationFailed::tag(error, true);
             let mut confirmed = self.confirmed.lock().await;
             let prior = confirmed.origin.take();
-            let mut conn = self.connect().await.map_err(verification_failure)?;
-            let mut tx = conn
+            let startup = matches!(&projection, Some(ReadProjection::ControlProjections));
+            let mut connection = self
+                .take_connection(&mut confirmed, startup)
+                .await
+                .map_err(verification_failure)?;
+            let ownership = connection.ownership.as_ref();
+            require_ownership(ownership, &mut connection.conn)
+                .await
+                .map_err(verification_failure)?;
+            let mut tx = connection
+                .conn
                 .start_transaction(read_snapshot_options())
                 .await
                 .map_err(|error| verification_failure(driver_error(error).into()))?;
-            let bound = binding(&mut tx, STATE)
+            let bound = binding(&mut tx, STATE, self.expected_binding())
                 .await
+                .map_err(verification_failure)?;
+            self.require_retained_head(&bound.head, &confirmed.head)
                 .map_err(verification_failure)?;
             require_transactional_schema(&mut tx)
                 .await
@@ -1332,17 +1487,17 @@ impl MysqlAuditStore {
                 .await
                 .map_err(verification_failure)?;
             proof_pending = false;
-            let usage = match worker_read {
-                Some(WorkerRead::Quota(policy)) => Some(worker::usage(&mut tx, policy).await?),
-                Some(WorkerRead::Operation(id, receipt)) => {
+            let usage = match projection {
+                Some(ReadProjection::Quota(policy)) => Some(worker::usage(&mut tx, policy).await?),
+                Some(ReadProjection::Operation(id, receipt)) => {
                     *receipt = worker::operation_receipt(&mut tx, id).await?;
                     None
                 }
-                Some(WorkerRead::One(id, selected)) => {
+                Some(ReadProjection::One(id, selected)) => {
                     *selected = worker::find(&mut tx, id).await?;
                     None
                 }
-                Some(WorkerRead::Page {
+                Some(ReadProjection::Page {
                     cursor,
                     limit,
                     workers,
@@ -1350,7 +1505,7 @@ impl MysqlAuditStore {
                     *workers = worker::page(&mut tx, cursor, limit).await?;
                     None
                 }
-                Some(WorkerRead::UsagePage {
+                Some(ReadProjection::UsagePage {
                     cursor,
                     limit,
                     allocations,
@@ -1358,18 +1513,30 @@ impl MysqlAuditStore {
                     *allocations = worker::usage_page(&mut tx, cursor, limit).await?;
                     None
                 }
-                None => None,
+                Some(ReadProjection::ControlProjections) | None => None,
             };
-            tx.rollback().await.map_err(driver_error)?;
+            require_ownership(ownership, &mut tx)
+                .await
+                .map_err(verification_failure)?;
+            tx.rollback().await.map_err(|error| {
+                RequiredAuditVerificationFailed::tag(
+                    driver_error(error).into(),
+                    self.owned_source.is_some(),
+                )
+            })?;
             let retained = origin.is_some();
             confirmed.head = prefix.head.clone();
             confirmed.origin = origin;
             self.publish_control_collisions(&prefix);
+            connection.retain(&mut confirmed);
             Ok((prefix, usage, retained))
         })
         .await;
         result.map_err(|_| {
-            RequiredAuditVerificationFailed::tag(MysqlProbeError::TimedOut.into(), proof_pending)
+            RequiredAuditVerificationFailed::tag(
+                MysqlProbeError::TimedOut.into(),
+                proof_pending || self.owned_source.is_some(),
+            )
         })?
     }
 
@@ -1655,14 +1822,20 @@ impl MysqlAuditStore {
         let deadline = Instant::now() + DEADLINE;
         let initialize_supervised = matches!(&operation, Mutation::InitializeSupervised);
         let batch = matches!(&operation, Mutation::AppendBatch { .. });
-        let mut proof_pending = CONTROL_GUARD.try_with(|_| ()).is_ok();
+        let owned = self.owned_source.is_some();
+        let mut proof_pending = owned || CONTROL_GUARD.try_with(|_| ()).is_ok();
         let verification_failure =
             |error| RequiredAuditVerificationFailed::tag(error, proof_pending);
         let mut confirmed = timeout_at(deadline, self.confirmed.lock())
             .await
             .map_err(|_| verification_failure(MysqlProbeError::TimedOut.into()))?;
         let mut origin = confirmed.origin.take();
-        let mut conn = timeout_at(deadline, self.connect())
+        let mut connection = timeout_at(deadline, self.take_connection(&mut confirmed, false))
+            .await
+            .map_err(|_| verification_failure(MysqlProbeError::TimedOut.into()))?
+            .map_err(verification_failure)?;
+        let ownership = connection.ownership.as_ref();
+        timeout_at(deadline, require_ownership(ownership, &mut connection.conn))
             .await
             .map_err(|_| verification_failure(MysqlProbeError::TimedOut.into()))?
             .map_err(verification_failure)?;
@@ -1670,7 +1843,7 @@ impl MysqlAuditStore {
         options
             .with_readonly(false)
             .with_isolation_level(IsolationLevel::RepeatableRead);
-        let mut tx = timeout_at(deadline, conn.start_transaction(options))
+        let mut tx = timeout_at(deadline, connection.conn.start_transaction(options))
             .await
             .map_err(|_| verification_failure(MysqlProbeError::TimedOut.into()))?
             .map_err(|error| verification_failure(driver_error(error).into()))?;
@@ -1688,6 +1861,9 @@ impl MysqlAuditStore {
                     &mut proof_pending,
                 )
                 .await?;
+            require_ownership(ownership, &mut tx)
+                .await
+                .map_err(|error| RequiredAuditVerificationFailed::tag(error, true))?;
             if let Some(clock) = workload_clock {
                 clock.check_commit_time()?;
             }
@@ -1700,17 +1876,36 @@ impl MysqlAuditStore {
                 // after a confirmed rollback, including a failed projection.
                 let proof_failed = error.is::<RequiredAuditVerificationFailed>();
                 match timeout_at(deadline, tx.rollback()).await {
-                    Ok(Ok(())) => confirmed.origin = origin,
-                    Ok(Err(rollback)) if batch => {
+                    Ok(Ok(())) => {
+                        confirmed.origin = origin;
+                        if let Some(ownership) = ownership
+                            && !proof_failed
+                            && !super::is_transport_failure(&error)
+                        {
+                            timeout_at(deadline, ownership.verify(&mut connection.conn))
+                                .await
+                                .map_err(|_| {
+                                    RequiredAuditVerificationFailed::tag(
+                                        MysqlProbeError::TimedOut.into(),
+                                        true,
+                                    )
+                                })?
+                                .map_err(|error| {
+                                    RequiredAuditVerificationFailed::tag(error, true)
+                                })?;
+                            connection.retain(&mut confirmed);
+                        }
+                    }
+                    Ok(Err(rollback)) if owned || batch => {
                         return Err(RequiredAuditVerificationFailed::tag(
                             driver_error(rollback).into(),
-                            proof_failed,
+                            owned || proof_failed,
                         ));
                     }
-                    Err(_) if batch => {
+                    Err(_) if owned || batch => {
                         return Err(RequiredAuditVerificationFailed::tag(
                             MysqlProbeError::TimedOut.into(),
-                            proof_failed,
+                            owned || proof_failed,
                         ));
                     }
                     _ => {}
@@ -1720,7 +1915,7 @@ impl MysqlAuditStore {
             Err(_) => {
                 return Err(RequiredAuditVerificationFailed::tag(
                     MysqlProbeError::TimedOut.into(),
-                    proof_pending,
+                    owned || proof_pending,
                 ));
             }
         };
@@ -1742,6 +1937,7 @@ impl MysqlAuditStore {
             .map_err(|_| CommitUncertain)?;
         confirmed.head = prepared.head;
         confirmed.origin = origin;
+        connection.retain(&mut confirmed);
         Ok((prepared.stored, prepared.replayed))
     }
 
@@ -1758,8 +1954,10 @@ impl MysqlAuditStore {
         let control_guard = CONTROL_GUARD.try_with(|digest| *digest).ok();
         let verification_failure =
             |error| RequiredAuditVerificationFailed::tag(error, *proof_pending);
-        let bound = binding(tx, LOCK_STATE)
+        let bound = binding(tx, LOCK_STATE, self.expected_binding())
             .await
+            .map_err(verification_failure)?;
+        self.require_retained_head(&bound.head, confirmed)
             .map_err(verification_failure)?;
         require_transactional_schema(tx)
             .await
@@ -1783,14 +1981,14 @@ impl MysqlAuditStore {
             .await
             .map_err(verification_failure)?;
         *origin = retained;
-        if let Some(digest) = control_guard {
-            let collision = prefix
-                .control_credential_presence(&digest)
-                .map_err(verification_failure)?;
-            *proof_pending = false;
-            if let Some(collision) = collision {
-                return Err(ControlGuardRefused(collision).into());
-            }
+        let collision = control_guard
+            .map(|digest| prefix.control_credential_presence(&digest))
+            .transpose()
+            .map_err(verification_failure)?
+            .flatten();
+        *proof_pending = false;
+        if let Some(collision) = collision {
+            return Err(ControlGuardRefused(collision).into());
         }
         let mut head = prefix.head;
         let (event, kind) = match operation {
@@ -1833,7 +2031,10 @@ impl MysqlAuditStore {
                 let replayed = head.seq == initial_seq;
                 if !replayed {
                     self.confirm_pending_head(tx, &head, confirmed, origin)
-                        .await?;
+                        .await
+                        .map_err(|error| {
+                            RequiredAuditVerificationFailed::tag(error, self.owned_source.is_some())
+                        })?;
                 }
                 return Ok(PreparedWrite {
                     stored: None,
@@ -2060,7 +2261,10 @@ impl MysqlAuditStore {
             _ => {}
         }
         self.confirm_pending_head(tx, &head, confirmed, origin)
-            .await?;
+            .await
+            .map_err(|error| {
+                RequiredAuditVerificationFailed::tag(error, self.owned_source.is_some())
+            })?;
         Ok(PreparedWrite {
             stored: Some(stored),
             head,
@@ -2081,7 +2285,7 @@ impl MysqlAuditStore {
         )
         .await
         .map_err(driver_error)?;
-        let persisted = binding(tx, STATE).await?;
+        let persisted = binding(tx, STATE, self.expected_binding()).await?;
         let prior = origin.take();
         let (durable, retained) = self
             .verify_bound_origin(tx, persisted, prior, confirmed, None)
@@ -2155,7 +2359,7 @@ impl MysqlAuditStore {
             "UPDATE ai_guard_audit_state SET tenant_id=?,namespace_id=?,head_seq=?,head_hash=?,payload_bytes=? WHERE singleton=1",
             (&self.tenant, &self.namespace, head.seq, &head.hash, head.payload_bytes),
         ).await.map_err(driver_error)?;
-        let persisted = binding(tx, STATE).await?;
+        let persisted = binding(tx, STATE, ExpectedAuditBinding::Legacy).await?;
         let durable = self.verify_bound(tx, persisted, confirmed, None).await?;
         ensure!(
             durable.head == head,
@@ -2212,6 +2416,68 @@ impl MysqlAuditStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn owned_audit_refuses_operations_before_startup_and_after_loss() -> Result<()> {
+        let namespace = Uuid::from_u128(1);
+        let store = MysqlAuditStore::new(
+            MysqlEndpoint {
+                host: "127.0.0.1",
+                port: 1,
+                database: "audit_a",
+                username: "fixture_writer",
+            },
+            MysqlCredentials {
+                password: "fixture-password",
+                ca_pem: b"-----BEGIN CERTIFICATE-----\n",
+                client_identity: None,
+            },
+            "tenant_a",
+            namespace,
+            Redactor::new(Vec::new()),
+            100,
+        )?
+        .with_owned_source(MysqlOwnedPreparationRequest {
+            tenant_id: "tenant_a",
+            namespace_id: namespace,
+            schema_version: 15,
+            server_uuid: Uuid::from_u128(2),
+            operation_id: Uuid::from_u128(3),
+            installation_id: Uuid::from_u128(4),
+            source_id: Uuid::from_u128(5),
+        })?;
+
+        for error in [
+            store.verify().await.err(),
+            store.append(Event::new("qa.mysql.owned")).await.err(),
+        ] {
+            assert_eq!(
+                error
+                    .context("operation unexpectedly completed")?
+                    .to_string(),
+                "MySQL owned source has not completed startup verification"
+            );
+        }
+        let mut confirmed = store.confirmed.lock().await;
+        assert!(matches!(&confirmed.connection, ConnectionState::Pending));
+        // Exercise the closed state without needing a SQL session in this test.
+        confirmed.connection = ConnectionState::Unavailable;
+        drop(confirmed);
+
+        for error in [
+            store.verify_control_projections().await.err(),
+            store.verify().await.err(),
+            store.append(Event::new("qa.mysql.owned")).await.err(),
+        ] {
+            assert_eq!(
+                error
+                    .context("operation unexpectedly completed")?
+                    .to_string(),
+                "MySQL owned audit session is unavailable; restart and verify the source"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn audit_binding_keeps_the_selected_format_and_scope() -> Result<()> {

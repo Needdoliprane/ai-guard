@@ -132,7 +132,7 @@ pub struct MysqlOwnedPreparationRequest<'a> {
 }
 
 impl MysqlOwnedPreparationRequest<'_> {
-    fn anchor(&self, database: &str) -> FreshAnchorRequestV1 {
+    pub(super) fn anchor(&self, database: &str) -> FreshAnchorRequestV1 {
         FreshAnchorRequestV1 {
             operation_id: self.operation_id,
             schema_version: self.schema_version,

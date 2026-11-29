@@ -1,5 +1,11 @@
-use super::{audit::decode_row, driver_error, supervision::server_uuid};
+use super::{
+    audit::{EncodedEvent, decode_row},
+    driver_error,
+    supervision::server_uuid,
+};
+use crate::redaction::Redactor;
 use anyhow::{Context, Result, bail, ensure};
+use fresh_anchor::{ConfiguredTenantNamespace, FreshAnchorRequestV1};
 use mysql_async::{Conn, Row, prelude::Queryable};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -11,6 +17,60 @@ pub use preparation::{
     MysqlOwnedPreparationRefusal, MysqlOwnedPreparationRequest, preflight_owned_preparation,
     publish_owned_fresh_source, verify_owned_audit_chain, verify_owned_fresh_source,
 };
+
+/// The exact origin configured by the control, independent of rows read from SQL.
+pub(super) struct OwnedAuditSource(FreshAnchorRequestV1);
+
+impl OwnedAuditSource {
+    pub(super) fn new(
+        request: MysqlOwnedPreparationRequest<'_>,
+        tenant: &str,
+        namespace: Uuid,
+        database: &str,
+        redactor: &Redactor,
+    ) -> Result<Self> {
+        let anchor = request.anchor(database);
+        anchor.plan(
+            request.schema_version,
+            request.server_uuid,
+            database,
+            ConfiguredTenantNamespace {
+                tenant_id: tenant,
+                namespace_id: namespace,
+            },
+            redactor,
+        )?;
+        Ok(Self(anchor))
+    }
+
+    pub(super) fn server(&self) -> Uuid {
+        self.0.server_uuid
+    }
+
+    pub(super) fn version(&self) -> u16 {
+        self.0.schema_version
+    }
+
+    /// Replay verifies the link before comparing the exact stored creation fact.
+    pub(super) fn require_anchor(&self, encoded: &EncodedEvent, redactor: &Redactor) -> Result<()> {
+        let request = &self.0;
+        let draft = request.plan(
+            request.schema_version,
+            request.server_uuid,
+            &request.schema,
+            ConfiguredTenantNamespace {
+                tenant_id: &request.tenant_id,
+                namespace_id: request.namespace_id,
+            },
+            redactor,
+        )?;
+        ensure!(
+            draft.matches_recorded_fact(encoded)?,
+            "MySQL fresh anchor differs from the configured origin"
+        );
+        Ok(())
+    }
+}
 
 /// Cooperative ownership of a physical schema on one dedicated SQL session.
 /// Only this session can prove or release the lock.
