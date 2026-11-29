@@ -6,8 +6,7 @@ use crate::control::Source16EgressLimitsV1;
 use crate::control_fs::Directory;
 use crate::human_authority::{
     HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedSourceToken, SourceStorageBindingV1,
-    maintenance::HumanMaintenanceSourceToken,
-    startup::{HumanOwnedSourceOptions, NativeStore16StartupRefusal, OwnedStartupPreparation},
+    maintenance::HumanMaintenanceSourceToken, startup::NativeStore16StartupRefusal,
 };
 use rusqlite::limits::Limit;
 use std::{
@@ -484,7 +483,7 @@ fn probe_review_connection<T>(
         let tx = Transaction::new_unchecked(&probe, rusqlite::TransactionBehavior::Deferred)?;
         let snapshot = if let Some((source, limits)) = native16 {
             Some(verify_native16_snapshot(
-                &tx, backing, tenant, source, limits, false,
+                &tx, backing, tenant, source, limits,
             )?)
         } else {
             authority.verify_with(backing, &tx, tenant, contents)?;
@@ -510,7 +509,6 @@ fn verify_native16_snapshot(
     tenant: &str,
     source: &OwnedSourceToken,
     limits: Source16EgressLimitsV1,
-    for_incarnation_write: bool,
 ) -> anyhow::Result<authority::AuthoritySnapshot> {
     let authority = OpeningAuthority::Startup {
         source,
@@ -529,20 +527,17 @@ fn verify_native16_snapshot(
         snapshot = Some(verified);
         Ok(first)
     };
-    let result = if for_incarnation_write {
-        control16_catalog::suffix::verify_owned_incarnation_suffix(tx, limits, source_first)
-    } else {
-        control16_catalog::suffix::verify_owned_inactive_suffix(tx, limits, source_first)
-    };
-    result.map_err(|error| {
-        if error.downcast_ref()
-            == Some(&control16_catalog::suffix::SuffixFailure::AttributedReplayRequired)
-        {
-            NativeStore16StartupRefusal::AttributedReplayRequired.into()
-        } else {
-            error
-        }
-    })?;
+    control16_catalog::suffix::verify_owned_inactive_suffix(tx, limits, source_first).map_err(
+        |error| {
+            if error.downcast_ref()
+                == Some(&control16_catalog::suffix::SuffixFailure::AttributedReplayRequired)
+            {
+                NativeStore16StartupRefusal::AttributedReplayRequired.into()
+            } else {
+                error
+            }
+        },
+    )?;
     snapshot.ok_or_else(|| ReviewAuthorityFailure::Mismatch.into())
 }
 
@@ -934,7 +929,6 @@ pub(crate) struct ReviewStoreStartup {
     store: Store,
     source: OwnedSourceToken,
     require_native: bool,
-    first_native16: Option<(Source16EgressLimitsV1, InitializationGuard)>,
 }
 
 /// Minted by the owned incarnation CAS, after verifying this transaction.
@@ -1142,25 +1136,7 @@ impl ReviewStoreStartup {
         db.busy_timeout(std::time::Duration::ZERO)?;
         self.same_source(epoch, source)?;
         let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
-        if let Some((limits, _)) = &self.first_native16 {
-            require(expected_revision == 0)?;
-            let snapshot = verify_native16_snapshot(
-                &tx,
-                &self.store.backing,
-                self.store.tenant_id(),
-                source,
-                *limits,
-                true,
-            )?;
-            if snapshot.incarnation_revision() == 0 {
-                let at_genesis: bool = tx.query_row(
-                    "SELECT kind='control.egress_flow.genesis' FROM events ORDER BY seq DESC LIMIT 1",
-                    [], |row| row.get(0))?;
-                require(at_genesis)?;
-            }
-        } else {
-            self.verify_startup(&tx)?;
-        }
+        self.verify_startup(&tx)?;
         // The contents of this snapshot are verified now, by the check above
         // or by its marker; only this append changes them before COMMIT.
         let version: i64 = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
@@ -1177,30 +1153,15 @@ impl ReviewStoreStartup {
             &admission,
             expected_revision,
         )?;
-        if self.first_native16.is_some() {
-            let snapshot = verified_startup_snapshot(
-                &tx,
-                &self.store.backing,
-                self.store.tenant_id(),
-                source,
-                true,
-            )?;
-            snapshot.require_current_incarnation_for_startup(source)?;
-            require(
-                snapshot.incarnation_revision() == 1
-                    && snapshot.incarnation_receipt() == Some(&receipt),
-            )?;
-        } else {
-            // This transaction began on a checked snapshot, and its appender
-            // has checked its own row, quota and time floor. The source,
-            // catalog and authority replay now cover the incarnation.
-            self.authority().verify_with(
-                &self.store.backing,
-                &tx,
-                self.store.tenant_id(),
-                Contents::CatalogOnly,
-            )?;
-        }
+        // This transaction began on a checked snapshot, and its appender
+        // has checked its own row, quota and time floor. The source,
+        // catalog and authority replay now cover the incarnation.
+        self.authority().verify_with(
+            &self.store.backing,
+            &tx,
+            self.store.tenant_id(),
+            Contents::CatalogOnly,
+        )?;
         let head = audit_head(&tx)?;
         // append_incarnation uses the actual Store append/capacity APIs, so
         // acquire their cache only after that append has released it.
@@ -1216,13 +1177,8 @@ impl ReviewStoreStartup {
         tx.commit()?;
         lease.floor = head;
         capacity.publish(prefix);
-        if self.first_native16.is_none() {
-            // As a checked commit: the verified snapshot plus this append.
-            self.store.validated.publish(version, changes);
-        }
-        // A first native16 incarnation publishes nothing: `retain` refuses
-        // that Store, so no checked transaction ever reads these markers, and
-        // a later opening validates its own connection from the start.
+        // As a checked commit: the verified snapshot plus this append.
+        self.store.validated.publish(version, changes);
         #[cfg(test)]
         after_commit();
         self.same_source(epoch, source)?;
@@ -1230,30 +1186,9 @@ impl ReviewStoreStartup {
         // the known commit. No synthetic Transaction/DTO installs authority.
         let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)?;
         lease.verify(&self.store.backing, &tx)?;
-        if let Some((limits, _)) = &self.first_native16 {
-            let snapshot = verify_native16_snapshot(
-                &tx,
-                &self.store.backing,
-                self.store.tenant_id(),
-                source,
-                *limits,
-                false,
-            )?;
-            snapshot.require_current_incarnation_for_startup(source)?;
-            require(
-                snapshot.incarnation_revision() == 1
-                    && snapshot.incarnation_receipt() == Some(&receipt),
-            )?;
-        } else {
-            self.verify_startup(&tx)?;
-            require_current_incarnation(&tx, source)?;
-            authority::RetainedReviewAuthority::retain_in_transaction(
-                &self.store,
-                &tx,
-                epoch,
-                source,
-            )?;
-        }
+        self.verify_startup(&tx)?;
+        require_current_incarnation(&tx, source)?;
+        authority::RetainedReviewAuthority::retain_in_transaction(&self.store, &tx, epoch, source)?;
         workload::capture_control_time(&tx)?;
         self.same_source(epoch, source)?;
         tx.commit()?;
@@ -1268,9 +1203,6 @@ impl ReviewStoreStartup {
         epoch: &HumanSourcesWriteEpoch,
         source: &OwnedSourceToken,
     ) -> anyhow::Result<Store> {
-        if self.first_native16.is_some() {
-            return Err(ReviewAuthorityFailure::Required.into());
-        }
         self.same_source(epoch, source)?;
         let retained = {
             let db = self
@@ -1560,15 +1492,24 @@ impl Store {
         source: &OwnedSourceToken,
         require_native: bool,
     ) -> anyhow::Result<ReviewStoreStartup> {
-        Self::open_review_startup_with_preparation(
+        let authority = OpeningAuthority::Startup {
+            source,
+            require_native,
+        };
+        let store = open_review(
             path,
             tenant_id,
             redactor,
             max_events,
-            source,
+            authority,
+            Contents::Full,
+        )?;
+        source.revalidate_authority()?;
+        Ok(ReviewStoreStartup {
+            store,
+            source: source.clone(),
             require_native,
-            None,
-        )
+        })
     }
 
     /// The native Store15 opener after the union preflight of this exact
@@ -1605,109 +1546,7 @@ impl Store {
             store,
             source: source.clone(),
             require_native: true,
-            first_native16: None,
         })
-    }
-
-    pub(crate) fn open_review_startup_with_preparation(
-        path: &Path,
-        tenant_id: &str,
-        redactor: Redactor,
-        max_events: u64,
-        source: &OwnedSourceToken,
-        require_native: bool,
-        preparation: Option<&OwnedStartupPreparation>,
-    ) -> anyhow::Result<ReviewStoreStartup> {
-        let authority = OpeningAuthority::Startup {
-            source,
-            require_native,
-        };
-        let Some(preparation) = preparation else {
-            let store = open_review(
-                path,
-                tenant_id,
-                redactor,
-                max_events,
-                authority,
-                Contents::Full,
-            )?;
-            source.revalidate_authority()?;
-            return Ok(ReviewStoreStartup {
-                store,
-                source: source.clone(),
-                require_native,
-                first_native16: None,
-            });
-        };
-        let (limits, options) = preparation.first_incarnation_options(source)?;
-        let HumanOwnedSourceOptions::TenantStore {
-            redactor,
-            max_events: configured_max,
-            capacity,
-            workload,
-            retention,
-        } = options
-        else {
-            return Err(ReviewAuthorityFailure::Required.into());
-        };
-        let descriptor = source.descriptor();
-        source.revalidate_authority()?;
-        Self::validate_review_startup_profile(
-            descriptor.kind,
-            descriptor.required_format,
-            Some(limits),
-        )?;
-        require(
-            require_native
-                && max_events == *configured_max
-                && path == descriptor.storage_binding.path()
-                && descriptor.tenant_id.as_deref() == Some(tenant_id),
-        )?;
-        validate_tenant_id(tenant_id)?;
-        anyhow::ensure!(max_events <= i64::MAX as u64, "invalid audit capacity");
-        let (backing, guard) = StoreStorage::open_for_native16_preflight(path)?;
-        let mut state = probe_review(
-            &backing,
-            tenant_id,
-            &authority,
-            Some(limits),
-            Contents::Full,
-            |tx, _| prepared_review_state(tx),
-        )?;
-        // The immutable connection and raw main descriptor have both closed.
-        let db = Connection::open_with_flags(
-            backing.path(),
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        db.busy_timeout(std::time::Duration::ZERO)?;
-        db.execute_batch(
-            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
-        )?;
-        require(authority.bound_descriptor_format(&backing, &db, tenant_id)? == 16)?;
-        let journal: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-        require(journal == "delete")?;
-        state.validated_data_version = db.pragma_query_value(None, "data_version", |r| r.get(0))?;
-        let store = Store::from_prepared_connection(
-            backing,
-            db,
-            tenant_id,
-            redactor.clone(),
-            max_events,
-            state,
-        );
-        source.revalidate_authority()?;
-        let mut startup = ReviewStoreStartup {
-            store,
-            source: source.clone(),
-            require_native,
-            first_native16: Some((limits, guard)),
-        };
-        startup.configure_owned_read_policies(
-            capacity.clone(),
-            workload.clone(),
-            retention.clone(),
-        )?;
-        Ok(startup)
     }
 
     #[cfg(test)]

@@ -115,20 +115,6 @@ pub(in crate::audit) fn verify_owned_inactive_suffix(
     )
 }
 
-pub(in crate::audit) fn verify_owned_incarnation_suffix(
-    tx: &Transaction<'_>,
-    limits: Source16EgressLimitsV1,
-    source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
-) -> anyhow::Result<()> {
-    exact(tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Write)?;
-    verify_inactive_with(
-        tx,
-        limits,
-        source_first,
-        control::verify_native16_projection_rows,
-    )
-}
-
 fn verify_inactive_with(
     tx: &Transaction<'_>,
     limits: Source16EgressLimitsV1,

@@ -463,8 +463,7 @@ fn native_store16_preflight_checks_every_tenant_before_any_writer() -> Result<()
 }
 
 #[test]
-fn native_store16_first_incarnation_respects_capacity_and_reopens_its_private_receipt() -> Result<()>
-{
+fn native_store16_incarnation_respects_capacity_through_the_owned_startup() -> Result<()> {
     for spare in [0_u64, 1] {
         let (_temporary, directory) = private_directory()?;
         let limits = Source16EgressLimitsV1 {
@@ -534,83 +533,36 @@ fn native_store16_first_incarnation_respects_capacity_and_reopens_its_private_re
         };
         if spare == 0 {
             assert_public_capacity_refusal()?;
-        }
-        let preparation =
-            OwnedStartupPreparation::acquire_with_limits(request_at_limit()?, true, &selected)?;
-        let source = preparation.owner.source_token(source_id)?;
-        let owner_id = source.incarnation();
-        let operation_id = Uuid::new_v4();
-        let before = fixture_directory_entries(&directory)?;
-        let startup = Store::open_review_startup_with_preparation(
-            &path,
-            "A",
-            Redactor::new(vec![]),
-            max_events,
-            &source,
-            true,
-            Some(&preparation),
-        )?;
-        let result = startup.append_incarnation(
-            &preparation.owner.try_write_epoch()?,
-            &source,
-            operation_id,
-            0,
-        );
-        if let Ok(receipt) = &result {
-            assert_eq!(
-                startup.append_incarnation(
-                    &preparation.owner.try_write_epoch()?,
-                    &source,
-                    operation_id,
-                    0
-                )?,
-                *receipt
-            );
-            assert_eq!(
-                startup
-                    .append_incarnation(
-                        &preparation.owner.try_write_epoch()?,
-                        &source,
-                        Uuid::new_v4(),
-                        1
-                    )
-                    .unwrap_err()
-                    .to_string(),
-                "human source authority differs from durable source"
-            );
-        }
-        drop(startup);
-        drop(source);
-        preparation.owner.begin_close();
-        drop(preparation);
-        if spare == 0 {
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "audit capacity exhausted; preserve audit and contact operator"
-            );
-            assert_eq!(fixture_directory_entries(&directory)?, before);
             continue;
         }
-        let receipt = result?;
-        assert_eq!(receipt.seq, head + 1);
+        // One spare event: the startup records exactly its incarnation, then
+        // the next startup has no room left and refuses before any write.
+        let bundle = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+            request_at_limit()?,
+            &selected,
+        )?;
+        let owner_id = bundle.owner.source_token(source_id)?.incarnation();
+        drop(bundle);
+        let (seq, hash, revision, journal) = store16_head(&path)?;
+        assert_eq!((seq, revision, journal.as_str()), (head + 1, 1, "delete"));
         assert_public_capacity_refusal()?;
         let reopened =
             OwnedStartupPreparation::acquire_with_limits(request_at_limit()?, true, &selected)?;
         let source = reopened.owner.source_token(source_id)?;
         assert_ne!(source.incarnation(), owner_id);
-        assert_eq!(
-            Store::preflight_native_review_startup(&source, Some(limits))?,
-            Some(receipt.clone())
-        );
-        assert_eq!(
-            store16_head(&path)?,
-            (receipt.seq, receipt.hash.clone(), 1, "delete".to_owned())
-        );
+        let receipt = Store::preflight_native_review_startup(&source, Some(limits))?
+            .ok_or_else(|| anyhow::anyhow!("the incarnation receipt is missing"))?;
+        assert_eq!((receipt.seq, receipt.hash.clone()), (seq, hash));
+        drop(source);
+        reopened.owner.begin_close();
+        drop(reopened);
         let db = read()?;
         let (prev, bytes, owner): (String, i64, String) = db.query_row(
             "SELECT prev_hash,octet_length(payload),json_extract(payload,'$.data.record.owner_incarnation')
-             FROM events WHERE kind='control.review_authority.incarnation' AND id=?1 AND seq=?2 AND hash=?3",
-            rusqlite::params![operation_id.to_string(), receipt.seq, receipt.hash], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+             FROM events WHERE kind='control.review_authority.incarnation' AND seq=?1 AND hash=?2",
+            rusqlite::params![receipt.seq, receipt.hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         assert_eq!(prev, previous_hash);
         assert_eq!(owner, owner_id.to_string());
         assert!(bytes > 0);

@@ -368,7 +368,6 @@ pub(crate) struct OwnedStartupPreparation {
     owner: OwnedHumanSources,
     sources: BTreeMap<Uuid, HumanOwnedSourceOptions>,
     require_native: bool,
-    native16_limits: BTreeMap<Uuid, Source16EgressLimitsV1>,
     /// The union preflight's read-only full content checks, by native Store15 tenant source.
     preflights: BTreeMap<Uuid, NativeContentsPreflight>,
 }
@@ -512,37 +511,8 @@ impl OwnedStartupPreparation {
             owner,
             sources: request.sources,
             require_native,
-            native16_limits: limits.clone(),
             preflights,
         })
-    }
-
-    pub(crate) fn first_incarnation_options(
-        &self,
-        source: &OwnedSourceToken,
-    ) -> Result<(Source16EgressLimitsV1, &HumanOwnedSourceOptions)> {
-        let sources = &self.owner.closure().sources;
-        ensure!(
-            self.require_native
-                && sources.len() == self.native16_limits.len()
-                && sources
-                    .iter()
-                    .all(|d| d.kind == HumanSourceKindV1::TenantStore && d.required_format == 16)
-                && self
-                    .owner
-                    .source_token(source.source_id())?
-                    .same_owner_and_source(source),
-            "first SQLite16 incarnation requires the preflighted tenant source union"
-        );
-        let limits = self
-            .native16_limits
-            .get(&source.source_id())
-            .ok_or_else(|| anyhow::anyhow!("missing SQLite16 tenant limits"))?;
-        let options = self
-            .sources
-            .get(&source.source_id())
-            .ok_or_else(|| anyhow::anyhow!("missing SQLite16 tenant options"))?;
-        Ok((*limits, options))
     }
 
     pub(crate) fn open_for_local_reader(
