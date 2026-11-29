@@ -216,14 +216,22 @@ fn designated(
             && record.launch_target_id == receipt.launch_target_id,
         "session launch target projection differs from its record"
     );
-    let Some(execution) = record.execution.clone() else {
-        return Ok(Err(ExecutionCode::NotFound));
-    };
-    if execution.broker_id.to_string() != broker.broker_id || record.tenant_id != tenant {
+    // The revision the launch engaged, not the target's current one, names
+    // the broker that may learn anything about it: a broker designated by a
+    // later revision gets the same answer as for an unknown launch.
+    if record.tenant_id != tenant || !engaged_designates(tx, tenant, launch, broker)? {
         return Ok(Err(ExecutionCode::NotFound));
     }
     if record.revision != receipt.target_revision || !record.active {
         return Ok(Err(ExecutionCode::LaunchClosed));
+    }
+    // The engaged revision is the current one here, so it designates this
+    // broker; a record that says otherwise is refused as unknown.
+    let Some(execution) = record.execution.clone() else {
+        return Ok(Err(ExecutionCode::NotFound));
+    };
+    if execution.broker_id.to_string() != broker.broker_id {
+        return Ok(Err(ExecutionCode::NotFound));
     }
     // A session's committed STOP closes its launch before any reservation.
     if crate::audit::owned_session_stop::session_stopped(tx, Uuid::parse_str(&receipt.session_id)?)?

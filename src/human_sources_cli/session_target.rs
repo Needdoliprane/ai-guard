@@ -101,7 +101,7 @@ mod tests {
         },
         human_authority::broker_identity::{
             BrokerEnrollmentRequestV1, BrokerIdentityBackupV1, BrokerIdentityMaintenance,
-            BrokerSelectionV1,
+            BrokerRevocationRequestV1, BrokerRevocationScopeV1, BrokerSelectionV1,
         },
         identity::{IdentityFailureV1, PrincipalRefV1},
         model::CommandSpec,
@@ -161,6 +161,62 @@ mod tests {
         /// Enroll one broker granted for `runtime` in a maintenance session
         /// of the stopped union, after a fresh backup, as an operator would.
         fn enroll(&self, broker_id: Uuid, runtime: BrokerRuntimeKindV1, label: &str) -> Result<()> {
+            self.enroll_until(
+                broker_id,
+                runtime,
+                label,
+                chrono::Utc::now() + chrono::Duration::days(30),
+            )
+        }
+
+        /// The same enrollment, with a grant valid until `not_after`.
+        fn enroll_until(
+            &self,
+            broker_id: Uuid,
+            runtime: BrokerRuntimeKindV1,
+            label: &str,
+            not_after: chrono::DateTime<chrono::Utc>,
+        ) -> Result<()> {
+            let (maintenance, backup, plans) = self.maintenance(label)?;
+            maintenance.enroll(BrokerEnrollmentRequestV1 {
+                tenant_id: TENANT.into(),
+                broker: BrokerSelectionV1::Existing(broker_id),
+                authority_id: Uuid::new_v4().to_string(),
+                runtime_kind: runtime,
+                lease_seconds: 60,
+                grant_not_after: not_after.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                credential_expires_at: None,
+                gateway_origin: "http://127.0.0.1:18787".into(),
+                replace_active_grant: false,
+                backup,
+                plan_dir: plans.join("plan"),
+            })?;
+            Ok(())
+        }
+
+        /// Revoke one broker's grant in its own maintenance session; its
+        /// binding stays, no longer granted.
+        fn revoke_grant(&self, broker_id: Uuid, label: &str) -> Result<()> {
+            let (maintenance, backup, plans) = self.maintenance(label)?;
+            maintenance.revoke(BrokerRevocationRequestV1 {
+                tenant_id: TENANT.into(),
+                broker_id,
+                scope: BrokerRevocationScopeV1::Grant,
+                backup,
+                plan_dir: plans.join("plan"),
+            })?;
+            Ok(())
+        }
+
+        /// A maintenance session of the stopped union, after a fresh backup.
+        fn maintenance(
+            &self,
+            label: &str,
+        ) -> Result<(
+            BrokerIdentityMaintenance,
+            BrokerIdentityBackupV1,
+            std::path::PathBuf,
+        )> {
             let backups = self.root.path().join(format!("backups-{label}"));
             private_directory(&backups)?;
             let backup = backups.join("tenant.sqlite");
@@ -203,24 +259,14 @@ mod tests {
                 .map(|token| Sha256::digest(token.as_bytes()).into())
                 .collect();
             let maintenance = BrokerIdentityMaintenance::open(prepared.bundle, digests)?;
-            maintenance.enroll(BrokerEnrollmentRequestV1 {
-                tenant_id: TENANT.into(),
-                broker: BrokerSelectionV1::Existing(broker_id),
-                authority_id: Uuid::new_v4().to_string(),
-                runtime_kind: runtime,
-                lease_seconds: 60,
-                grant_not_after: (chrono::Utc::now() + chrono::Duration::days(30))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                credential_expires_at: None,
-                gateway_origin: "http://127.0.0.1:18787".into(),
-                replace_active_grant: false,
-                backup: BrokerIdentityBackupV1 {
+            Ok((
+                maintenance,
+                BrokerIdentityBackupV1 {
                     path: backup,
                     sha256,
                 },
-                plan_dir: plans.join("plan"),
-            })?;
-            Ok(())
+                plans,
+            ))
         }
 
         /// Last event of the tenant's audit chain other than the incarnation
@@ -477,6 +523,34 @@ mod tests {
         let error = native.refused("other-tenant.json", &other)?;
         assert_eq!(identity_failure(&error), None);
         assert!(format!("{error}").contains("the target tenant is absent from the owned registry"));
+        Ok(())
+    }
+
+    /// Review L4 (29 November 2026): provisioning requires the designated
+    /// broker's current grant, so a revoked grant and an expired one are
+    /// refused like an unenrolled broker, with nothing published.
+    #[test]
+    fn a_revoked_or_expired_broker_grant_admits_no_provisioning() -> Result<()> {
+        let native = native_installation()?;
+        let revoked = Uuid::new_v4();
+        native.enroll(revoked, BrokerRuntimeKindV1::Docker, "revoked")?;
+        native.revoke_grant(revoked, "revoked-grant")?;
+        let expired = Uuid::new_v4();
+        let deadline = chrono::Utc::now() + chrono::Duration::seconds(2);
+        native.enroll_until(expired, BrokerRuntimeKindV1::Docker, "expired", deadline)?;
+        if let Ok(remaining) =
+            (deadline - chrono::Utc::now() + chrono::Duration::milliseconds(200)).to_std()
+        {
+            std::thread::sleep(remaining);
+        }
+        for (broker, name) in [(revoked, "revoked.json"), (expired, "expired.json")] {
+            let error = native.refused(name, &command(Uuid::new_v4(), 2, 1, broker)?)?;
+            assert_eq!(
+                identity_failure(&error),
+                Some(IdentityFailureV1::PermissionDenied),
+                "{name}"
+            );
+        }
         Ok(())
     }
 }

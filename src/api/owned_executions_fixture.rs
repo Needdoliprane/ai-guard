@@ -69,6 +69,9 @@ pub(crate) struct FixtureLaunches {
     pub(crate) a_expiring: SessionLaunchReceiptV1,
     /// Tenant A, a Podman template designating broker A, granted for Docker.
     pub(crate) a_wrong_runtime: SessionLaunchReceiptV1,
+    /// Tenant A, launched on revision 1 designating broker A, then
+    /// re-provisioned at revision 2 designating the second tenant-A broker.
+    pub(crate) a_redesignated: SessionLaunchReceiptV1,
 }
 
 /// Deadline of the expiring launch, after its commit.
@@ -85,6 +88,24 @@ pub(crate) enum FollowUp {
     /// The catalogue also provisions local humans and one native session per
     /// tenant, for the STOP tests; no maintenance follows.
     LocalSessions,
+    /// Enroll a second owned broker in tenant A, `broker_a2`.
+    SecondBrokerA,
+    /// The catalogue also commits one launch per way its initiator loses the
+    /// right afterwards; no maintenance follows.
+    InitiatorVariants,
+}
+
+/// Launches of tenant A designating broker A whose initiator, a local human,
+/// lost the right after committing them, one per way.
+pub(crate) struct InitiatorVariants {
+    /// The initiator's account was deactivated.
+    pub(crate) account_inactive: SessionLaunchReceiptV1,
+    /// The initiator's membership was deactivated.
+    pub(crate) membership_inactive: SessionLaunchReceiptV1,
+    /// The initiator's membership moved to another organization.
+    pub(crate) organization_changed: SessionLaunchReceiptV1,
+    /// The target was re-provisioned without the initiator among its launchers.
+    pub(crate) launcher_removed: SessionLaunchReceiptV1,
 }
 
 /// One local human of the fixture: its principal and private bearer.
@@ -118,9 +139,13 @@ pub(crate) struct NativeBrokerFixture {
     pub(crate) broker_b: EnrolledBroker,
     /// Broker A's bearer of the replacing incarnation, after that follow-up.
     pub(crate) broker_a_replaced: Option<EnrolledBroker>,
+    /// A second broker of tenant A, after `FollowUp::SecondBrokerA`.
+    pub(crate) broker_a2: Option<EnrolledBroker>,
     pub(crate) launches: FixtureLaunches,
     /// Local humans and their sessions, with `FollowUp::LocalSessions`.
     pub(crate) local: Option<LocalSessions>,
+    /// With `FollowUp::InitiatorVariants`.
+    pub(crate) initiators: Option<InitiatorVariants>,
 }
 
 fn operator(issuer: &str, subject: &str) -> anyhow::Result<PrincipalRefV1> {
@@ -391,6 +416,16 @@ impl Catalogue<'_> {
     /// Withdraw launch_session from this operator's membership, through the
     /// trusted offline control, as an operator changing the membership would.
     fn withdraw_launch_session(&self) -> anyhow::Result<()> {
+        self.change_membership(|membership| {
+            membership.capabilities = [HumanCapabilityV1::ReadMetadata].into_iter().collect();
+        })
+    }
+
+    /// Change this principal's membership through the trusted offline control.
+    fn change_membership(
+        &self,
+        edit: impl FnOnce(&mut crate::identity::MembershipV1),
+    ) -> anyhow::Result<()> {
         use crate::identity::IdentityChangeV1;
         let (token, store) = self.source()?;
         let membership = {
@@ -404,11 +439,30 @@ impl Catalogue<'_> {
         };
         let mut changed = membership.clone();
         changed.revision = membership.revision + 1;
-        changed.capabilities = [HumanCapabilityV1::ReadMetadata].into_iter().collect();
+        edit(&mut changed);
         let mutation = fixture_mutation(IdentityChangeV1::Membership {
             expected_revision: membership.revision,
             membership: changed,
         });
+        let epoch = self.bundle.owner.try_write_epoch()?;
+        store.mutate_identity_scoped(&epoch, &token, &mutation)?;
+        Ok(())
+    }
+
+    /// Deactivate this local principal's account, provisioned at revision 1.
+    fn deactivate_account(&self, display_name: &str) -> anyhow::Result<()> {
+        use crate::identity::{HumanAccountV1, IdentityChangeV1};
+        let mutation = fixture_mutation(IdentityChangeV1::Account {
+            expected_revision: 1,
+            account: HumanAccountV1 {
+                version: 1,
+                principal: self.principal.clone(),
+                display_name: display_name.into(),
+                revision: 2,
+                active: false,
+            },
+        });
+        let (token, store) = self.source()?;
         let epoch = self.bundle.owner.try_write_epoch()?;
         store.mutate_identity_scoped(&epoch, &token, &mutation)?;
         Ok(())
@@ -475,6 +529,31 @@ fn fixture_mutation(
     }
 }
 
+/// A new local launcher of `tenant` who launches its own new target
+/// designating `broker`: its catalogue session, the target and the launch.
+fn local_launch<'a>(
+    tenant: &Catalogue<'a>,
+    name: &str,
+    broker: Uuid,
+) -> anyhow::Result<(Catalogue<'a>, Uuid, SessionLaunchReceiptV1)> {
+    let launcher = tenant.provision_local(
+        name,
+        &[
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::ReadMetadata,
+        ],
+    )?;
+    let owner = Catalogue {
+        bundle: tenant.bundle,
+        tenant: tenant.tenant,
+        principal: launcher.principal,
+    };
+    let target = Uuid::new_v4();
+    owner.provision(target, 1, Some(execution(broker, "local-a")))?;
+    let launch = owner.launch(target, 1)?;
+    Ok((owner, target, launch))
+}
+
 fn execution(broker_id: Uuid, profile: &str) -> SessionExecutionTargetV1 {
     SessionExecutionTargetV1 {
         version: 1,
@@ -488,10 +567,13 @@ fn execution(broker_id: Uuid, profile: &str) -> SessionExecutionTargetV1 {
 fn catalogue(
     root: &Path,
     issuer: &str,
-    broker_a: Uuid,
-    broker_b: Uuid,
-    local: bool,
-) -> anyhow::Result<(FixtureLaunches, Option<LocalSessions>)> {
+    [broker_a, broker_b, broker_a2]: [Uuid; 3],
+    follow_up: FollowUp,
+) -> anyhow::Result<(
+    FixtureLaunches,
+    Option<LocalSessions>,
+    Option<InitiatorVariants>,
+)> {
     let (bundle, _technical) = crate::setup::open_owned_maintenance_fixture(root)?;
     let a = Catalogue {
         bundle: &bundle,
@@ -550,7 +632,11 @@ fn catalogue(
     podman.template.runtime_kind = RuntimeKindV1::Podman;
     a.provision(wrong_runtime, 1, Some(podman))?;
     let a_wrong_runtime = a.launch(wrong_runtime, 1)?;
-    let local = if local {
+    let redesignated = Uuid::new_v4();
+    a.provision(redesignated, 1, Some(execution(broker_a, "local-a")))?;
+    let a_redesignated = a.launch(redesignated, 1)?;
+    a.provision(redesignated, 2, Some(execution(broker_a2, "local-a2")))?;
+    let local = if follow_up == FollowUp::LocalSessions {
         use HumanCapabilityV1::{LaunchSession, ReadMetadata, StopSession};
         let local_session = |catalogue: &Catalogue<'_>,
                              launcher: &LocalHuman,
@@ -594,6 +680,28 @@ fn catalogue(
     } else {
         None
     };
+    let initiators = if follow_up == FollowUp::InitiatorVariants {
+        let (owner, _, account_inactive) = local_launch(&a, "initiator deactivated", broker_a)?;
+        owner.deactivate_account("Fixture initiator deactivated")?;
+        let (owner, _, membership_inactive) =
+            local_launch(&a, "initiator membership deactivated", broker_a)?;
+        owner.change_membership(|membership| membership.active = false)?;
+        let (owner, _, organization_changed) =
+            local_launch(&a, "initiator moved to another organization", broker_a)?;
+        owner.change_membership(|membership| membership.organization_scope = "org-z".into())?;
+        let (_, target, launcher_removed) =
+            local_launch(&a, "initiator removed from launchers", broker_a)?;
+        // Re-provisioned by the operator: its launchers list only them.
+        a.provision(target, 2, Some(execution(broker_a, "local-a")))?;
+        Some(InitiatorVariants {
+            account_inactive,
+            membership_inactive,
+            organization_changed,
+            launcher_removed,
+        })
+    } else {
+        None
+    };
     // Last, so that its few seconds start as late as possible.
     let expiring = Uuid::new_v4();
     a.provision(expiring, 1, Some(execution(broker_a, "local-a")))?;
@@ -613,8 +721,10 @@ fn catalogue(
             a_deactivated,
             a_expiring,
             a_wrong_runtime,
+            a_redesignated,
         },
         local,
+        initiators,
     ))
 }
 
@@ -747,15 +857,15 @@ impl NativeBrokerFixture {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(std::env::temp_dir().canonicalize()?)?;
         let (root, issuer) = prepare_root(files.path())?;
-        let (broker_a_id, broker_b_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let (broker_a_id, broker_b_id, broker_a2_id) =
+            (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         // Offline catalogue: targets, preparations and launches are committed
         // before the enrollment session and before any gateway start.
-        let (launches, local) = catalogue(
+        let (launches, local, initiators) = catalogue(
             &root,
             &issuer,
-            broker_a_id,
-            broker_b_id,
-            follow_up == FollowUp::LocalSessions,
+            [broker_a_id, broker_b_id, broker_a2_id],
+            follow_up,
         )?;
         let backups = files.path().join("backups");
         let plans = files.path().join("plans");
@@ -784,7 +894,11 @@ impl NativeBrokerFixture {
         let broker_b = enrolled(&plans.join("b"), broker_b_id)?;
         // A follow-up is its own maintenance session: its backup is taken
         // once the previous session is closed, as an operator would.
-        let broker_a_replaced = if matches!(follow_up, FollowUp::None | FollowUp::LocalSessions) {
+        let mut broker_a2 = None;
+        let broker_a_replaced = if matches!(
+            follow_up,
+            FollowUp::None | FollowUp::LocalSessions | FollowUp::InitiatorVariants
+        ) {
             None
         } else {
             let later = files.path().join("backups-follow-up");
@@ -805,6 +919,16 @@ impl NativeBrokerFixture {
                         backup,
                         plan_dir: plans.join("b-revoked"),
                     })?;
+                    None
+                }
+                FollowUp::SecondBrokerA => {
+                    maintenance.enroll(enrollment_request(
+                        TENANT_A,
+                        broker_a2_id,
+                        backup,
+                        plans.join("a2"),
+                    ))?;
+                    broker_a2 = Some(enrolled(&plans.join("a2"), broker_a2_id)?);
                     None
                 }
                 _ => {
@@ -832,8 +956,10 @@ impl NativeBrokerFixture {
             broker_a,
             broker_b,
             broker_a_replaced,
+            broker_a2,
             launches,
             local,
+            initiators,
         })
     }
 

@@ -474,6 +474,11 @@ async fn launch_material_reaches_only_the_designated_broker_of_the_engaged_revis
         let (actual, body) = exchange(&router, "GET", &material_path(launch), bearer, None).await;
         assert_eq!(actual, status, "{context}: {body}");
         assert_execution_refusal(&body, code, context);
+        assert_eq!(
+            fixture.audit_heads()?,
+            heads,
+            "{context}: a refusal appends nothing"
+        );
     }
 
     let (status, body) = exchange(
@@ -631,6 +636,11 @@ async fn a_launch_closes_when_its_target_grant_deadline_or_initiator_no_longer_a
             exchange(&router, "GET", &material_path(launch.operation_id), a, None).await;
         assert_eq!(actual, status, "{context}: {body}");
         assert_execution_refusal(&body, code, context);
+        assert_eq!(
+            fixture.audit_heads()?,
+            heads,
+            "{context}: a refusal appends nothing"
+        );
     }
     // None of them is listed; the open launch still is.
     let (status, body) = exchange(
@@ -684,6 +694,7 @@ async fn a_revoked_grant_reads_no_launch_while_the_other_tenant_still_does() -> 
     let router = super::super::control_transport::router(fixture.state.clone());
     let launches = &fixture.launches;
     let b = &fixture.broker_b.bearer;
+    let heads = fixture.audit_heads()?;
     let (status, body) = exchange(
         &router,
         "GET",
@@ -693,6 +704,7 @@ async fn a_revoked_grant_reads_no_launch_while_the_other_tenant_still_does() -> 
     )
     .await;
     assert_proof_refused(status, &body, "material read with a revoked grant");
+    assert_eq!(fixture.audit_heads()?, heads, "a revoked material read");
     let (status, body) = exchange(
         &router,
         "POST",
@@ -702,6 +714,7 @@ async fn a_revoked_grant_reads_no_launch_while_the_other_tenant_still_does() -> 
     )
     .await;
     assert_proof_refused(status, &body, "inbox read with a revoked grant");
+    assert_eq!(fixture.audit_heads()?, heads, "a revoked inbox read");
     let (status, body) = exchange(
         &router,
         "GET",
@@ -729,6 +742,7 @@ async fn a_replaced_incarnation_serves_launches_only_to_its_new_binding() -> any
         replaced.enrollment["subject"]["incarnation_id"],
         fixture.broker_a.enrollment["subject"]["incarnation_id"]
     );
+    let heads = fixture.audit_heads()?;
     let (status, body) = exchange(
         &router,
         "GET",
@@ -738,6 +752,11 @@ async fn a_replaced_incarnation_serves_launches_only_to_its_new_binding() -> any
     )
     .await;
     assert_proof_refused(status, &body, "material read by the replaced incarnation");
+    assert_eq!(
+        fixture.audit_heads()?,
+        heads,
+        "a replaced incarnation's read"
+    );
     let (status, body) = exchange(
         &router,
         "GET",
@@ -751,5 +770,134 @@ async fn a_replaced_incarnation_serves_launches_only_to_its_new_binding() -> any
         body["execution"]["broker_id"],
         fixture.broker_a.broker_id.to_string()
     );
+    Ok(())
+}
+
+/// Review L1 (29 November 2026): only the broker designated by the revision a
+/// launch engaged learns anything about it. A second broker of the same
+/// tenant, designated by a later revision, gets the answer of an unknown
+/// launch and lists nothing of the first broker; no read appends anything.
+#[tokio::test]
+async fn a_broker_designated_after_a_launch_learns_nothing_of_it() -> anyhow::Result<()> {
+    use super::fixture::{FollowUp, NativeBrokerFixture};
+    use crate::control::session_execution::OwnedLaunchInboxPageV1;
+    let fixture = NativeBrokerFixture::with(FollowUp::SecondBrokerA)?;
+    let router = super::super::control_transport::router(fixture.state.clone());
+    let launches = &fixture.launches;
+    let a = &fixture.broker_a.bearer;
+    let a2 = &fixture
+        .broker_a2
+        .as_ref()
+        .expect("the follow-up enrolls a second tenant-A broker")
+        .bearer;
+    let heads = fixture.audit_heads()?;
+    for (launch, bearer, status, code, context) in [
+        (
+            launches.a_redesignated.operation_id,
+            a2,
+            StatusCode::NOT_FOUND,
+            Code::NotFound,
+            "a broker designated by a later revision",
+        ),
+        (
+            launches.a_open.operation_id,
+            a2,
+            StatusCode::NOT_FOUND,
+            Code::NotFound,
+            "a launch of another broker of the same tenant",
+        ),
+        (
+            launches.a_redesignated.operation_id,
+            a,
+            StatusCode::CONFLICT,
+            Code::LaunchClosed,
+            "the engaged broker of a re-designated target",
+        ),
+    ] {
+        let (actual, body) = exchange(&router, "GET", &material_path(launch), bearer, None).await;
+        assert_eq!(actual, status, "{context}: {body}");
+        assert_execution_refusal(&body, code, context);
+        assert_eq!(
+            fixture.audit_heads()?,
+            heads,
+            "{context}: a refusal appends nothing"
+        );
+    }
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &inbox_path(),
+        a2,
+        Some(json!({"version": 1, "after_seq": null, "limit": 32})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: OwnedLaunchInboxPageV1 = serde_json::from_value(body)?;
+    assert!(
+        page.entries.is_empty(),
+        "the second broker lists no launch of the first"
+    );
+    assert_eq!(fixture.audit_heads()?, heads);
+    Ok(())
+}
+
+/// Review L4: each way the initiator loses the right after the launch closes
+/// it, as a refusal that appends nothing; none of them is listed.
+#[tokio::test]
+async fn a_launch_closes_for_every_way_its_initiator_loses_the_right() -> anyhow::Result<()> {
+    use super::fixture::{FollowUp, NativeBrokerFixture};
+    use crate::control::session_execution::OwnedLaunchInboxPageV1;
+    let fixture = NativeBrokerFixture::with(FollowUp::InitiatorVariants)?;
+    let router = super::super::control_transport::router(fixture.state.clone());
+    let variants = fixture
+        .initiators
+        .as_ref()
+        .expect("the catalogue commits the initiator variants");
+    let a = &fixture.broker_a.bearer;
+    let heads = fixture.audit_heads()?;
+    for (launch, context) in [
+        (
+            &variants.account_inactive,
+            "the initiator's account was deactivated",
+        ),
+        (
+            &variants.membership_inactive,
+            "the initiator's membership was deactivated",
+        ),
+        (
+            &variants.organization_changed,
+            "the initiator's membership moved to another organization",
+        ),
+        (
+            &variants.launcher_removed,
+            "the target no longer lists the initiator among its launchers",
+        ),
+    ] {
+        let (status, body) =
+            exchange(&router, "GET", &material_path(launch.operation_id), a, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{context}: {body}");
+        assert_execution_refusal(&body, Code::LaunchClosed, context);
+        assert_eq!(
+            fixture.audit_heads()?,
+            heads,
+            "{context}: a refusal appends nothing"
+        );
+    }
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &inbox_path(),
+        a,
+        Some(json!({"version": 1, "after_seq": null, "limit": 32})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: OwnedLaunchInboxPageV1 = serde_json::from_value(body)?;
+    let listed: Vec<_> = page
+        .entries
+        .iter()
+        .map(|entry| entry.launch_operation_id)
+        .collect();
+    assert_eq!(listed, vec![fixture.launches.a_open.operation_id]);
     Ok(())
 }
