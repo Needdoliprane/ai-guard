@@ -56,6 +56,7 @@ pub(crate) struct NativeOwnedForTest {
     pub(crate) bundle: Option<HumanOwnedStartupBundle>,
     pub(crate) installation: Uuid,
     pub(crate) initiator: PrincipalRefV1,
+    membership_id: String,
 }
 
 impl NativeOwnedForTest {
@@ -131,6 +132,7 @@ impl NativeOwnedForTest {
                 installation_id: installation.to_string(),
                 account_id: Uuid::new_v4().to_string(),
             },
+            membership_id: Uuid::new_v4().to_string(),
         };
         native.open();
         native.enroll_initiator();
@@ -226,10 +228,7 @@ impl NativeOwnedForTest {
     fn membership(&self, revision: u64, capabilities: &[HumanCapabilityV1]) -> MembershipV1 {
         MembershipV1 {
             version: 1,
-            membership_id: format!(
-                "{}",
-                Uuid::new_v5(&self.installation, b"g05-e3-initiator-membership")
-            ),
+            membership_id: self.membership_id.clone(),
             principal: self.initiator.clone(),
             tenant_id: "A".into(),
             organization_scope: ORGANIZATION.into(),
