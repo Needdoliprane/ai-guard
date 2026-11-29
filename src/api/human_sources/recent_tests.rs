@@ -73,28 +73,28 @@ mod extended {
 
     const RECENT: &str = "/api/v1/human/events/recent";
 
-    fn change(change: IdentityChangeV1) -> IdentityMutationV1 {
+    fn installer_change(installation: uuid::Uuid, change: IdentityChangeV1) -> IdentityMutationV1 {
         IdentityMutationV1 {
             version: 1,
             operation_id: uuid::Uuid::new_v4().to_string(),
-            actor: PrincipalRefV1::LegacyControl {
-                credential_id: "synthetic-recent-fixture-control".into(),
-                role: LegacyControlRoleV1::Runner,
-            },
+            actor: PrincipalRefV1::trusted_control(
+                installation,
+                crate::identity::TrustedControlComponentV1::Installer,
+            ),
             change,
         }
     }
 
     fn grant(
-        fixture: &Fixture,
+        fixture: &NativeFixture,
         tenant: &str,
         resource: &str,
         owner: &PrincipalRefV1,
         shared: bool,
     ) {
-        fixture
-            .legacy_store(tenant)
-            .mutate_identity(&change(IdentityChangeV1::ResourceGrant {
+        fixture.mutate_identity(
+            tenant,
+            IdentityChangeV1::ResourceGrant {
                 expected_revision: 0,
                 grant: ResourceGrantV1 {
                     version: 1,
@@ -116,19 +116,19 @@ mod extended {
                         Vec::new()
                     },
                 },
-            }))
-            .unwrap();
+            },
+        );
     }
 
-    fn append(fixture: &Fixture, tenant: &str, resource: &str) -> String {
+    fn append(fixture: &NativeFixture, tenant: &str, resource: &str) -> String {
         let mut event = Event::new("fixture.owned-recent");
         event.session_id = Some(resource.into());
         event.data = json!({"private_note":"synthetic-recent-content-must-stay-private"});
-        fixture.legacy_store(tenant).append(event).unwrap().event.id
+        fixture.seed_events(tenant, vec![event])[0].event.id.clone()
     }
 
-    fn seeded(administration: bool) -> (Fixture, Vec<String>, Vec<String>) {
-        let fixture = Fixture::new_owned();
+    fn seeded(administration: bool) -> (NativeFixture, Vec<String>, Vec<String>) {
+        let fixture = NativeFixture::new_owned();
         let PrincipalRefV1::HumanLocal {
             installation_id, ..
         } = fixture.principal()
@@ -139,9 +139,9 @@ mod extended {
             installation_id: installation_id.clone(),
             account_id: uuid::Uuid::new_v4().to_string(),
         };
-        let store = fixture.legacy_store("B");
-        store
-            .mutate_identity(&change(IdentityChangeV1::Account {
+        fixture.mutate_identity(
+            "B",
+            IdentityChangeV1::Account {
                 expected_revision: 0,
                 account: HumanAccountV1 {
                     version: 1,
@@ -150,12 +150,13 @@ mod extended {
                     revision: 1,
                     active: true,
                 },
-            }))
-            .unwrap();
+            },
+        );
         // Resource ownership requires a real active organization membership,
         // even when the other owner has no capability or reader credential.
-        store
-            .mutate_identity(&change(IdentityChangeV1::Membership {
+        fixture.mutate_identity(
+            "B",
+            IdentityChangeV1::Membership {
                 expected_revision: 0,
                 membership: MembershipV1 {
                     version: 1,
@@ -167,24 +168,29 @@ mod extended {
                     active: true,
                     capabilities: BTreeSet::new(),
                 },
-            }))
-            .unwrap();
+            },
+        );
         if administration {
-            let mut membership = store
-                .identity_memberships(fixture.principal())
-                .unwrap()
+            let mut membership = fixture
+                .open()
+                .read("B", |store, access| {
+                    store
+                        .identity_memberships_scoped(access, fixture.principal())
+                        .unwrap()
+                })
                 .remove(0);
             let expected_revision = membership.revision;
             membership.revision += 1;
             membership
                 .capabilities
                 .insert(HumanCapabilityV1::ReadTenantMetadata);
-            store
-                .mutate_identity(&change(IdentityChangeV1::Membership {
+            fixture.mutate_identity(
+                "B",
+                IdentityChangeV1::Membership {
                     expected_revision,
                     membership,
-                }))
-                .unwrap();
+                },
+            );
         }
         // Grants require an already observed resource in this tenant's audit.
         let owned_old = append(&fixture, "B", "recent-owned-b");
@@ -211,7 +217,7 @@ mod extended {
         (fixture, visible, vec![foreign])
     }
 
-    fn state(fixture: &Fixture) -> GatewayState {
+    fn state(fixture: &NativeFixture) -> GatewayState {
         state_from_fixture(fixture)
     }
 
@@ -410,7 +416,10 @@ mod extended {
                     axum::http::Request::builder()
                         .method(method)
                         .uri(path)
-                        .header("authorization", format!("Bearer {}", Fixture::bearer("B")))
+                        .header(
+                            "authorization",
+                            format!("Bearer {}", NativeFixture::bearer("B")),
+                        )
                         .header("x-aiguard-context", &context)
                         .body(Body::empty())
                         .unwrap(),
@@ -533,7 +542,8 @@ mod extended {
             }
         }
         let bundle =
-            crate::human_authority::startup::HumanOwnedStartupBundle::open(request).unwrap();
+            crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite(request)
+                .unwrap();
         let state = GatewayState::for_owned_human_sources(
             bundle,
             credentials,
@@ -571,7 +581,7 @@ mod extended {
         use super::*;
 
         async fn committed_race(revoke: bool) {
-            let fixture = Fixture::new_owned();
+            let fixture = NativeFixture::new_owned();
             append(&fixture, "B", "recent-postcommit-b");
             grant(
                 &fixture,
@@ -617,7 +627,7 @@ mod extended {
                 let owned = state.owned_human.as_ref().unwrap();
                 let epoch = owned.owner.try_write_epoch().unwrap();
                 let access = HumanSourceAccess::write(&epoch, &owned.sources[1]).unwrap();
-                let digest: [u8; 32] = Sha256::digest(Fixture::bearer("B").as_bytes()).into();
+                let digest: [u8; 32] = Sha256::digest(NativeFixture::bearer("B").as_bytes()).into();
                 let mut binding = state.tenants[1]
                     .store
                     .sqlite()
@@ -635,10 +645,13 @@ mod extended {
                     .mutate_identity_scoped(
                         &epoch,
                         &owned.sources[1],
-                        &change(IdentityChangeV1::Credential {
-                            expected_revision,
-                            binding,
-                        }),
+                        &installer_change(
+                            owned.owner.closure().installation_id,
+                            IdentityChangeV1::Credential {
+                                expected_revision,
+                                binding,
+                            },
+                        ),
                     )
                     .unwrap();
                 drop(epoch);
@@ -685,7 +698,7 @@ mod extended {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn owned_recent_aborted_waiter_keeps_committed_work_usage_until_release_and_drain() {
-            let fixture = Fixture::new_owned();
+            let fixture = NativeFixture::new_owned();
             append(&fixture, "B", "recent-cancel-b");
             grant(&fixture, "B", "recent-cancel-b", fixture.principal(), false);
             let state = state(&fixture);

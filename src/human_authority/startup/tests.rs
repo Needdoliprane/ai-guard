@@ -1,5 +1,5 @@
 use super::*;
-use crate::human_authority::migration::tests::Fixture;
+use crate::human_authority::native_fixture::NativeFixture;
 use rusqlite::{Connection, OpenFlags};
 use std::{
     fs,
@@ -817,7 +817,7 @@ fn native_startup_preflights_the_last_store_before_preparing_the_first_writer() 
 
 #[test]
 fn exact_union_is_required_before_any_new_incarnation() {
-    let fixture = Fixture::new_owned_local();
+    let fixture = NativeFixture::new_owned_local();
     let (mut request, _, _) = fixture.owned_request();
     let path = request.configuration.sources[0].storage_binding.path();
     let read_revision = || {
@@ -831,14 +831,21 @@ fn exact_union_is_required_before_any_new_incarnation() {
             .unwrap()
     };
     let before = read_revision();
-    request.sources.remove(&Uuid::from_u128(2));
-    assert!(HumanOwnedStartupBundle::open(request).is_err());
+    let second = request
+        .configuration
+        .sources
+        .iter()
+        .find(|source| source.tenant_id.as_deref() == Some("B"))
+        .unwrap()
+        .source_id;
+    request.sources.remove(&second);
+    assert!(HumanOwnedStartupBundle::open_native_sqlite(request).is_err());
     assert_eq!(read_revision(), before);
 }
 
 #[test]
 fn later_source_busy_cannot_append_an_incarnation_in_first_source() {
-    let fixture = Fixture::new_owned_local();
+    let fixture = NativeFixture::new_owned_local();
     let (request, _, _) = fixture.owned_request();
     let first = request.configuration.sources[0].storage_binding.path();
     let second = request.configuration.sources[1].storage_binding.path();
@@ -852,7 +859,7 @@ fn later_source_busy_cannot_append_an_incarnation_in_first_source() {
         .unwrap();
     let busy = rusqlite::Connection::open(second).unwrap();
     busy.execute_batch("BEGIN IMMEDIATE").unwrap();
-    assert!(HumanOwnedStartupBundle::open(request).is_err());
+    assert!(HumanOwnedStartupBundle::open_native_sqlite(request).is_err());
     let after: i64 = first_db
         .query_row(
             "SELECT incarnation_revision FROM review_authority_meta WHERE singleton=1",
@@ -867,7 +874,7 @@ fn later_source_busy_cannot_append_an_incarnation_in_first_source() {
 
 #[test]
 fn configured_auth_capacity_mismatch_refuses_before_first_incarnation() {
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     let (mut request, _, _) = fixture.owned_request();
     let first = request
         .configuration
@@ -898,7 +905,7 @@ fn configured_auth_capacity_mismatch_refuses_before_first_incarnation() {
     if let HumanOwnedSourceOptions::AuthenticationLedger { capacity_plan, .. } = options {
         capacity_plan.unscoped.max_records += 1;
     }
-    assert!(HumanOwnedStartupBundle::open(request).is_err());
+    assert!(HumanOwnedStartupBundle::open_native_sqlite(request).is_err());
     let after: i64 = db
         .query_row(
             "SELECT incarnation_revision FROM review_authority_meta WHERE singleton=1",
@@ -911,7 +918,7 @@ fn configured_auth_capacity_mismatch_refuses_before_first_incarnation() {
 
 #[tokio::test]
 async fn drain_error_does_not_release_owner_retained_by_a_real_epoch() {
-    let fixture = Fixture::new_owned_local();
+    let fixture = NativeFixture::new_owned_local();
     let (bundle, _, _) = fixture.owned_startup();
     let owner = bundle.owner.clone();
     let weak = Arc::downgrade(&owner.owner);

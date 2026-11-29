@@ -1,55 +1,21 @@
-//! Real migrated sources and borrowed epochs; no format-14 authority is
-//! manufactured by SQL. Execution belongs to the separately admitted QA.
+//! Native Store15 sources of a fresh installation and borrowed epochs; no
+//! authority is manufactured by SQL. Execution belongs to the admitted QA.
 use super::*;
-use crate::human_authority::migration::{MigratedHumanSources, tests::Fixture};
-
-fn source_id(bundle: &MigratedHumanSources, tenant: &str) -> uuid::Uuid {
-    bundle
-        .owner()
-        .closure()
-        .sources
-        .iter()
-        .find(|source| source.tenant_id.as_deref() == Some(tenant))
-        .unwrap()
-        .source_id
-}
+use crate::human_authority::native_fixture::{NativeFixture, NativeOpened};
 
 fn read<T>(
-    bundle: &MigratedHumanSources,
+    bundle: &NativeOpened,
     tenant: &str,
     work: impl FnOnce(&Store, &HumanSourceAccess<'_>) -> T,
 ) -> T {
-    let id = source_id(bundle, tenant);
-    let token = bundle.owner().source_token(id).unwrap();
-    let epoch = bundle.owner().try_read_epoch().unwrap();
-    let access = HumanSourceAccess::read(&epoch, &token).unwrap();
-    work(bundle.store(id).unwrap(), &access)
+    bundle.read(tenant, work)
 }
 
-fn mutation(change: IdentityChangeV1) -> IdentityMutationV1 {
-    IdentityMutationV1 {
-        version: 1,
-        operation_id: uuid::Uuid::new_v4().to_string(),
-        actor: PrincipalRefV1::LegacyControl {
-            credential_id: "synthetic-scoped-reader-control".into(),
-            role: LegacyControlRoleV1::Runner,
-        },
-        change,
-    }
+fn mutate(bundle: &NativeOpened, tenant: &str, change: IdentityChangeV1) {
+    bundle.mutate_identity(tenant, change);
 }
 
-fn mutate(bundle: &MigratedHumanSources, tenant: &str, change: IdentityChangeV1) {
-    let id = source_id(bundle, tenant);
-    let token = bundle.owner().source_token(id).unwrap();
-    let epoch = bundle.owner().try_write_epoch().unwrap();
-    bundle
-        .store(id)
-        .unwrap()
-        .mutate_identity_scoped(&epoch, &token, &mutation(change))
-        .unwrap();
-}
-
-fn scope(bundle: &MigratedHumanSources, principal: &PrincipalRefV1) -> AuthorizedScopeV1 {
+fn scope(bundle: &NativeOpened, principal: &PrincipalRefV1) -> AuthorizedScopeV1 {
     read(bundle, "A", |store, access| {
         let members = store
             .identity_memberships_scoped(access, principal)
@@ -94,9 +60,9 @@ fn assert_identity_failure<T>(result: anyhow::Result<T>, expected: IdentityFailu
 }
 
 #[test]
-fn scoped_identity_and_authentication_reads_require_the_migrated_source() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
+fn scoped_identity_and_authentication_reads_require_the_owned_source() {
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
     let principal = fixture.principal();
     let missing = ResourceRefV1 {
         kind: ResourceKindV1::Project,
@@ -141,13 +107,13 @@ fn scoped_identity_and_authentication_reads_require_the_migrated_source() {
         );
         assert!(
             store
-                .local_credential_binding_scoped(access, &[0xad; 32])
+                .local_credential_binding_scoped(access, &NativeFixture::bearer_digest("A"))
                 .unwrap()
                 .is_some()
         );
         assert_eq!(
             store
-                .authenticate_local_digest_scoped(access, &[0xad; 32])
+                .authenticate_local_digest_scoped(access, &NativeFixture::bearer_digest("A"))
                 .unwrap()
                 .unwrap()
                 .principal,
@@ -162,7 +128,7 @@ fn scoped_identity_and_authentication_reads_require_the_migrated_source() {
     });
     // The unscoped refusals and head checks need no borrowed read epoch: head
     // is a direct durable read and the unscoped calls must simply refuse.
-    let store = bundle.store(source_id(&bundle, "A")).unwrap();
+    let store = bundle.store("A");
     assert_eq!(
         head(store),
         before,
@@ -173,14 +139,22 @@ fn scoped_identity_and_authentication_reads_require_the_migrated_source() {
     assert!(store.identity_memberships(principal).is_err());
     assert!(store.identity_resource_grant(&missing).is_err());
     assert!(store.identity_authorization_revision().is_err());
-    assert!(store.local_credential_binding(&[0xad; 32]).is_err());
-    assert!(store.authenticate_local_digest(&[0xad; 32]).is_err());
+    assert!(
+        store
+            .local_credential_binding(&NativeFixture::bearer_digest("A"))
+            .is_err()
+    );
+    assert!(
+        store
+            .authenticate_local_digest(&NativeFixture::bearer_digest("A"))
+            .is_err()
+    );
     assert_eq!(head(store), before);
 }
 
 #[test]
 fn scoped_human_reads_preserve_resource_acl_redaction_and_atomic_receipts() {
-    let fixture = Fixture::new();
+    let fixture = NativeFixture::new_owned();
     let principal = fixture.principal();
     let resource = ResourceRefV1 {
         kind: ResourceKindV1::Project,
@@ -189,8 +163,8 @@ fn scoped_human_reads_preserve_resource_acl_redaction_and_atomic_receipts() {
     let mut event = Event::new("synthetic.scoped.observation");
     event.project_id = Some(resource.resource_id.clone());
     event.data = json!({"visible": "synthetic-content-token"});
-    let event_id = fixture.legacy_store("A").append(event).unwrap().event.id;
-    let bundle = fixture.migrated();
+    let bundle = fixture.open();
+    let event_id = bundle.seed_events("A", vec![event])[0].event.id.clone();
     mutate(
         &bundle,
         "A",
@@ -314,10 +288,10 @@ fn scoped_human_reads_preserve_resource_acl_redaction_and_atomic_receipts() {
 
 #[test]
 fn scoped_reads_refuse_other_source_tenant_and_drain_accepted_epoch_on_close() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
     let current = scope(&bundle, fixture.principal());
-    let a = bundle.store(source_id(&bundle, "A")).unwrap();
+    let a = bundle.store("A");
     read(&bundle, "B", |b, access| {
         let before = head(a);
         assert!(a.human_account_scoped(access, fixture.principal()).is_err());
@@ -331,10 +305,7 @@ fn scoped_reads_refuse_other_source_tenant_and_drain_accepted_epoch_on_close() {
         );
         assert_eq!(head(a), before);
     });
-    let token = bundle
-        .owner()
-        .source_token(source_id(&bundle, "A"))
-        .unwrap();
+    let token = bundle.owner().source_token(bundle.source_id("A")).unwrap();
     let epoch = bundle.owner().try_read_epoch().unwrap();
     let access = HumanSourceAccess::read(&epoch, &token).unwrap();
     let before = head(a);
@@ -374,8 +345,8 @@ fn scoped_reads_refuse_other_source_tenant_and_drain_accepted_epoch_on_close() {
 
 #[test]
 fn scoped_human_reads_revalidate_revision_permissions_and_credential_revocation() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
     let principal = fixture.principal();
     let old_scope = scope(&bundle, principal);
     let previous = read(&bundle, "A", |store, access| {
@@ -388,7 +359,7 @@ fn scoped_human_reads_revalidate_revision_permissions_and_credential_revocation(
                 .unwrap()
                 .remove(0),
             store
-                .local_credential_binding_scoped(access, &[0xad; 32])
+                .local_credential_binding_scoped(access, &NativeFixture::bearer_digest("A"))
                 .unwrap()
                 .unwrap(),
         )
@@ -475,13 +446,13 @@ fn scoped_human_reads_revalidate_revision_permissions_and_credential_revocation(
     read(&bundle, "A", |store, access| {
         assert!(
             !store
-                .local_credential_binding_scoped(access, &[0xad; 32])
+                .local_credential_binding_scoped(access, &NativeFixture::bearer_digest("A"))
                 .unwrap()
                 .unwrap()
                 .active
         );
         assert_identity_failure(
-            store.authenticate_local_digest_scoped(access, &[0xad; 32]),
+            store.authenticate_local_digest_scoped(access, &NativeFixture::bearer_digest("A")),
             IdentityFailureV1::IdentityRevoked,
         );
     });
@@ -489,10 +460,10 @@ fn scoped_human_reads_revalidate_revision_permissions_and_credential_revocation(
 
 #[test]
 fn scoped_reads_refuse_expired_epoch_without_a_read_receipt() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
-    let id = source_id(&bundle, "A");
-    let store = bundle.store(id).unwrap();
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
+    let id = bundle.source_id("A");
+    let store = bundle.store("A");
     let expected = read(&bundle, "A", |store, access| {
         store.modern_discovery_generation(access).unwrap()
     });

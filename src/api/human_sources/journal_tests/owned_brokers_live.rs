@@ -2,30 +2,37 @@
 use super::races::{connection, snapshot, state};
 use super::*;
 use crate::{
+    audit::{OwnedBrokerWindow, OwnedRetainedSourceFacts},
     broker_registry::{
-        BrokerAuthorityV1, BrokerCheckpointSnapshotV1, BrokerCheckpointV1, BrokerGrantMutationV1,
-        BrokerJobCheckpointV1, BrokerRuntimeKindV1,
+        BrokerAuthorityV1, BrokerCheckpointSnapshotV1, BrokerGrantMutationV1,
+        BrokerJobCheckpointV1, BrokerRuntimeKindV1, owned_supervision::OwnedCheckpointPendingV2,
     },
-    workload::{AuthenticatedWorkload, WorkloadBindingIssueV1, WorkloadSubjectV1},
+    human_authority::native_fixture::NativeOpened,
+    workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
 };
 use std::collections::BTreeSet;
 
 type Snapshot = (i64, String, i64, i64);
 
-fn membership(fixture: &Fixture, capability: HumanCapabilityV1) -> MembershipV1 {
-    let store = fixture.legacy_store("B");
-    let mut members = store.identity_memberships(fixture.principal()).unwrap();
+fn membership(fixture: &NativeFixture, capability: HumanCapabilityV1) -> MembershipV1 {
+    let opened = fixture.open();
+    let mut members = opened.read("B", |store, access| {
+        store
+            .identity_memberships_scoped(access, fixture.principal())
+            .unwrap()
+    });
     assert_eq!(members.len(), 1);
     let mut member = members.remove(0);
     let previous = member.revision;
     member.revision += 1;
     member.capabilities.insert(capability);
-    store
-        .mutate_identity(&change(IdentityChangeV1::Membership {
+    opened.mutate_identity(
+        "B",
+        IdentityChangeV1::Membership {
             expected_revision: previous,
             membership: member.clone(),
-        }))
-        .unwrap();
+        },
+    );
     member
 }
 
@@ -37,57 +44,103 @@ struct SeededBroker {
     checkpoint_expires_at: Option<String>,
 }
 
-fn seed_broker(fixture: &Fixture, tenant: &str, number: u128, checkpoint: bool) -> SeededBroker {
-    let store = fixture.legacy_store(tenant);
+/// Publish one checkpoint through the owned broker window, as the broker does,
+/// and return the receipt and the committed observation.
+fn owned_checkpoint(
+    opened: &NativeOpened,
+    tenant: &str,
+    token: &str,
+    snapshot: BrokerCheckpointSnapshotV1,
+    operation: &str,
+) -> (
+    crate::broker_registry::BrokerMutationReceiptV1,
+    (String, String),
+) {
+    let source = opened
+        .owner()
+        .source_token(opened.source_id(tenant))
+        .unwrap();
+    let epoch = opened.owner().try_read_epoch().unwrap();
+    let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+    let store = opened.store(tenant);
+    let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+    let window = OwnedBrokerWindow::new(store.modern_discovery_generation(&access).unwrap(), token);
+    let broker = store
+        .owned_window_authenticate(&access, &window, &facts)
+        .unwrap();
+    let identity = store
+        .owned_broker_self_view(&access, &window, &facts, &broker)
+        .unwrap()
+        .identity;
+    let pending =
+        OwnedCheckpointPendingV2::prepare(&identity, 0, snapshot, operation.into()).unwrap();
+    let published = store
+        .owned_broker_checkpoint(&access, &window, &facts, &broker, &pending.request())
+        .unwrap();
+    let observed = store
+        .owned_broker_checkpoint_self(&access, &window, &facts, &broker)
+        .unwrap()
+        .view
+        .checkpoint
+        .unwrap();
+    (
+        published.result.receipt,
+        (observed.received_at, observed.lease_expires_at),
+    )
+}
+
+fn seed_broker(
+    fixture: &NativeFixture,
+    tenant: &str,
+    number: u128,
+    checkpoint: bool,
+) -> SeededBroker {
+    let opened = fixture.open();
     let broker_id = uuid::Uuid::from_u128(number).to_string();
     let credential_id = uuid::Uuid::new_v4().to_string();
     let incarnation_id = uuid::Uuid::new_v4().to_string();
     let token = format!("synthetic-owned-live-broker-{}", uuid::Uuid::new_v4());
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
     let binding_operation = uuid::Uuid::new_v4().to_string();
-    store
-        .issue_workload_binding(&WorkloadBindingIssueV1 {
-            version: 1,
-            operation_id: binding_operation.clone(),
-            credential_id: credential_id.clone(),
-            expected_revision: 0,
-            subject: WorkloadSubjectV1::Broker {
-                broker_id: broker_id.clone(),
-                incarnation_id: incarnation_id.clone(),
-            },
-            sha256_digest: digest.clone(),
-            expires_at: "2100-01-01T00:00:00.000Z".into(),
-        })
-        .unwrap();
     let authority = BrokerAuthorityV1 {
         authority_id: format!("synthetic-owned-live-host-{number}"),
         runtime_kind: BrokerRuntimeKindV1::Docker,
     };
     let grant_operation = uuid::Uuid::new_v4().to_string();
-    let grant = store
-        .mutate_broker_grant(&BrokerGrantMutationV1 {
-            version: 1,
-            operation_id: grant_operation.clone(),
-            broker_id: broker_id.clone(),
-            expected_revision: None,
-            credential_id: credential_id.clone(),
-            incarnation_id: incarnation_id.clone(),
-            authorities: vec![authority.clone()],
-            lease_seconds: 300,
-            not_after: "2100-01-01T00:00:00.000Z".into(),
-        })
-        .unwrap();
-    let AuthenticatedWorkload::Broker(identity) =
-        store.authenticate_workload_token(&token).unwrap().unwrap()
-    else {
-        panic!("the real workload binding must authenticate as Broker");
+    let grant_mutation = BrokerGrantMutationV1 {
+        version: 1,
+        operation_id: grant_operation.clone(),
+        broker_id: broker_id.clone(),
+        expected_revision: None,
+        credential_id: credential_id.clone(),
+        incarnation_id: incarnation_id.clone(),
+        authorities: vec![authority.clone()],
+        lease_seconds: 300,
+        not_after: "2100-01-01T00:00:00.000Z".into(),
     };
+    let binding = WorkloadBindingIssueV1 {
+        version: 1,
+        operation_id: binding_operation.clone(),
+        credential_id: credential_id.clone(),
+        expected_revision: 0,
+        subject: WorkloadSubjectV1::Broker {
+            broker_id: broker_id.clone(),
+            incarnation_id: incarnation_id.clone(),
+        },
+        sha256_digest: digest.clone(),
+        expires_at: "2100-01-01T00:00:00.000Z".into(),
+    };
+    let (grant, _) = opened.write(tenant, |store, epoch, source| {
+        store
+            .seed_fixture_owned_broker_scoped(epoch, source, &grant_mutation, &binding)
+            .unwrap()
+    });
     let mut seeded = SeededBroker {
         broker_id,
-        incarnation_id: incarnation_id.clone(),
+        incarnation_id,
         private_values: vec![
             credential_id,
-            token,
+            token.clone(),
             digest,
             binding_operation,
             grant_operation,
@@ -103,41 +156,30 @@ fn seed_broker(fixture: &Fixture, tenant: &str, number: u128, checkpoint: bool) 
         let job = uuid::Uuid::new_v4().to_string();
         let operation = uuid::Uuid::new_v4().to_string();
         let hash = "bc".repeat(32);
-        let result = store
-            .broker_checkpoint(
-                &identity,
-                &BrokerCheckpointV1 {
-                    version: 1,
-                    operation_id: operation.clone(),
-                    incarnation_id,
-                    previous_sequence: 0,
-                    sequence: 1,
-                    snapshot: BrokerCheckpointSnapshotV1 {
-                        version: 1,
-                        authority,
-                        jobs: vec![BrokerJobCheckpointV1 {
-                            job_id: job.clone(),
-                            revision: 7,
-                            checkpoint_hash: hash.clone(),
-                        }],
-                        has_more: true,
-                    },
-                },
-            )
-            .unwrap();
-        let observed = store
-            .broker_checkpoint_for_identity(&identity)
-            .unwrap()
-            .checkpoint
-            .unwrap();
-        seeded.checkpoint_received_at = Some(observed.received_at);
-        seeded.checkpoint_expires_at = Some(observed.lease_expires_at);
+        let (receipt, (received_at, expires_at)) = owned_checkpoint(
+            &opened,
+            tenant,
+            &token,
+            BrokerCheckpointSnapshotV1 {
+                version: 1,
+                authority,
+                jobs: vec![BrokerJobCheckpointV1 {
+                    job_id: job.clone(),
+                    revision: 7,
+                    checkpoint_hash: hash.clone(),
+                }],
+                has_more: true,
+            },
+            &operation,
+        );
+        seeded.checkpoint_received_at = Some(received_at);
+        seeded.checkpoint_expires_at = Some(expires_at);
         seeded.private_values.extend([
             job,
             operation,
             hash,
-            result.receipt.input_hash,
-            result.receipt.audit_hash,
+            receipt.input_hash,
+            receipt.audit_hash,
         ]);
     }
     seeded
@@ -235,7 +277,7 @@ fn committed_receipt(
 async fn owned_brokers_returns_nonempty_whitelisted_pages_with_real_scoped_audit_receipts() {
     // Breaks on an empty/default DTO, wrong source index, missing audit,
     // credential/checkpoint leakage or broken keyset continuation.
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     let member = membership(&fixture, HumanCapabilityV1::ReadBrokerRegistry);
     let first = seed_broker(&fixture, "B", 10, true);
     let second = seed_broker(&fixture, "B", 20, false);
@@ -470,7 +512,7 @@ async fn owned_brokers_returns_nonempty_whitelisted_pages_with_real_scoped_audit
 }
 
 async fn refused_read(capability: HumanCapabilityV1, mode: &str) {
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     membership(&fixture, capability);
     let broker = seed_broker(&fixture, "B", 10, true);
     let state = state(&fixture);

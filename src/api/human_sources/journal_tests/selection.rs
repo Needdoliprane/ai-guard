@@ -5,7 +5,7 @@ use super::*;
 async fn owned_events_metadata_cursor_is_query_bound() {
     // Removing context/query binding or ACL-before-pagination would expose a
     // different selection or skip/repeat an authorized event.
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     let first = seed_event(&fixture, "B", "owned-page-first-b", fixture.principal());
     let second = seed_event(&fixture, "B", "owned-page-second-b", fixture.principal());
     let state = state(&fixture);
@@ -39,7 +39,10 @@ async fn owned_events_metadata_cursor_is_query_bound() {
         .clone()
         .oneshot(
             axum::http::Request::get("/api/v1/human/identity")
-                .header("authorization", format!("Bearer {}", Fixture::bearer("A")))
+                .header(
+                    "authorization",
+                    format!("Bearer {}", NativeFixture::bearer("A")),
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -75,7 +78,7 @@ async fn owned_events_metadata_cursor_is_query_bound() {
 #[tokio::test]
 async fn owned_events_metadata_refuses_unadopted_views_and_routes() {
     // Keep content, live, export and HEAD outside the owned metadata routes.
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     let event_id = seed_event(&fixture, "B", "owned-closed-b", fixture.principal());
     let state = state(&fixture);
     let router = gateway_router(state.clone());
@@ -103,7 +106,10 @@ async fn owned_events_metadata_refuses_unadopted_views_and_routes() {
         let request = axum::http::Request::builder()
             .method(method)
             .uri(&path)
-            .header("authorization", format!("Bearer {}", Fixture::bearer("B")))
+            .header(
+                "authorization",
+                format!("Bearer {}", NativeFixture::bearer("B")),
+            )
             .header("x-aiguard-context", &context)
             .body(Body::from_stream(futures_util::stream::pending::<
                 Result<axum::body::Bytes, std::io::Error>,
@@ -159,7 +165,7 @@ async fn owned_events_metadata_refuses_unadopted_views_and_routes() {
 
 #[tokio::test]
 async fn owned_events_metadata_does_not_query_neighbor_while_neighbor_locked() {
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     seed_event(&fixture, "B", "owned-contention-b", fixture.principal());
     let state = state(&fixture);
     let router = gateway_router(state.clone());
@@ -214,7 +220,7 @@ async fn owned_events_metadata_does_not_query_neighbor_while_neighbor_locked() {
 
 #[tokio::test]
 async fn owned_events_metadata_budget_exhaustion_is_429_without_publication() {
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     seed_event(&fixture, "B", "owned-budget-b", fixture.principal());
     let (mut request, credentials, tokens) = fixture.owned_request();
     for options in request.sources.values_mut() {
@@ -227,7 +233,9 @@ async fn owned_events_metadata_budget_exhaustion_is_429_without_publication() {
             capacity.human_principal.events = 2;
         }
     }
-    let bundle = crate::human_authority::startup::HumanOwnedStartupBundle::open(request).unwrap();
+    let bundle =
+        crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite(request)
+            .unwrap();
     let state = GatewayState::for_owned_human_sources(
         bundle,
         credentials,
