@@ -4,19 +4,10 @@
 //! check on both paths. Real private fixtures; no owner or SQLite is mocked.
 use super::*;
 use crate::audit::authentication::{durable, source_authority};
-use crate::audit::read_test_observer::error_class;
-use crate::control_fs::cost_probe::{EXCLUSIVE, Measurement, Operation};
+use crate::audit::read_test_observer::{error_class, manifest_revalidations, substitute_inode};
+use crate::control_fs::cost_probe::EXCLUSIVE;
 
 const MANIFEST: &str = "authority.json";
-
-/// Give the file at `name` a new inode under the same pathname.
-fn substitute(directory: &Path, name: &str) -> Result<()> {
-    let original = directory.join(name);
-    std::fs::rename(&original, directory.join(format!("{name}.preserved")))?;
-    std::fs::copy(directory.join(format!("{name}.preserved")), &original)?;
-    std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
 
 /// The removed shape: `physical` keeps its own owner revalidations inside the
 /// epoch's two checks.
@@ -51,17 +42,14 @@ fn auth5_framed_check_runs_two_owner_revalidations_against_four_through_physical
     let db = durable::connection(&f.audit.inner.backing, true)?;
     let manifest = f._temporary.path().join(MANIFEST);
     let _exclusive = EXCLUSIVE.blocking_lock();
-    let count = |run: &dyn Fn() -> Result<()>| -> Result<u64> {
-        let probe = Measurement::start(&manifest).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        run()?;
-        Ok(probe
-            .finish()
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?
-            .metric(Operation::Revalidate)
-            .calls)
-    };
-    assert_eq!(count(&|| framed(&access, &f, &db))?, 2);
-    assert_eq!(count(&|| unframed(&access, &f, &db))?, 4);
+    assert_eq!(
+        manifest_revalidations(&manifest, || framed(&access, &f, &db))?,
+        2
+    );
+    assert_eq!(
+        manifest_revalidations(&manifest, || unframed(&access, &f, &db))?,
+        4
+    );
     Ok(())
 }
 
@@ -80,7 +68,7 @@ fn auth5_manifest_substituted_inside_the_comparison_is_refused_on_both_paths() -
         f.audit.inner.backing.test_hook.set(move || {
             if !done {
                 done = true;
-                substitute(&hooked, MANIFEST)?;
+                substitute_inode(&hooked, MANIFEST)?;
             }
             Ok(())
         });
@@ -122,7 +110,7 @@ fn auth5_manifest_substituted_before_the_call_is_refused_before_the_comparison()
         observed.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     });
-    substitute(f._temporary.path(), MANIFEST)?;
+    substitute_inode(f._temporary.path(), MANIFEST)?;
     let error = framed(&access, &f, &db)
         .err()
         .context("a substituted manifest must be refused")?;

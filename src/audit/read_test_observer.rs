@@ -107,3 +107,31 @@ pub(crate) fn observe(store: &Store) -> mpsc::Receiver<Observation> {
     );
     receiver
 }
+
+/// Give the file at `name` a new inode under the same pathname, keeping the
+/// original as `<name>.preserved`.
+pub(crate) fn substitute_inode(directory: &std::path::Path, name: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let original = directory.join(name);
+    let preserved = directory.join(format!("{name}.preserved"));
+    std::fs::rename(&original, &preserved)?;
+    std::fs::copy(&preserved, &original)?;
+    std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Owner manifest revalidations made by `run`. The caller holds the cost
+/// probe's `EXCLUSIVE` guard.
+pub(crate) fn manifest_revalidations(
+    manifest: &std::path::Path,
+    run: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<u64> {
+    use crate::control_fs::cost_probe::{Measurement, Operation};
+    let probe = Measurement::start(manifest).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    run()?;
+    Ok(probe
+        .finish()
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?
+        .metric(Operation::Revalidate)
+        .calls)
+}

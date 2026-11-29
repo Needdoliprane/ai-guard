@@ -845,10 +845,14 @@ pub(super) mod comparison_probe {
     pub(in crate::audit) fn started() -> u32 {
         STARTED.with(Cell::get)
     }
-    /// Step marker: a checked begin took its capacity lock since `reset`.
+    /// Step marker, set by a checked begin right after it takes its capacity
+    /// lock and cleared by `reset`: a fault can then target the first
+    /// comparison of that begin's verification step without counting.
     pub(in crate::audit) fn mark_capacity_lock() {
         CAPACITY_LOCKED.with(|locked| locked.set(true));
     }
+    /// Whether this thread's checked begin has taken its capacity lock since
+    /// `reset`.
     pub(in crate::audit) fn capacity_locked() -> bool {
         CAPACITY_LOCKED.with(Cell::get)
     }
