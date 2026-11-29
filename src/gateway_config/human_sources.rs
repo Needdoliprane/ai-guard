@@ -118,7 +118,14 @@ pub fn load_owned_tenants(path: &Path) -> Result<Vec<ConfiguredTenant>> {
         let (tenants, _) = load_owned_tenants_from_registry(&file)?;
         Ok(tenants)
     })();
-    result.map_err(|_:anyhow::Error|anyhow::anyhow!("Owned human tenant configuration invalid or unavailable; preserve existing sources and check private configuration files"))
+    result.map_err(|error| {
+        if error.is::<super::MysqlOwnedSourceDescriptorRequired>() {
+            return super::MysqlOwnedSourceDescriptorRequired.into();
+        }
+        anyhow::anyhow!(
+            "Owned human tenant configuration invalid or unavailable; preserve existing sources and check private configuration files"
+        )
+    })
 }
 
 fn load_owned_tenants_from_registry(

@@ -223,8 +223,35 @@ server selected the expected operator username.
 Obtain the expected server UUID independently from a trusted administrative
 session on the intended server (`SELECT @@GLOBAL.server_uuid`). Assign the
 operation, installation and source UUIDs once and retain them with the chosen
-format. Use canonical lowercase, hyphenated, non-nil UUIDs. The example selects
-format 15. Use `--schema-version 14` for format 14.
+format. Use canonical lowercase, hyphenated, non-nil UUIDs.
+
+For an owned source declaration in the gateway registry, set
+`storage.owned_source` on the selected MySQL tenant. Replace the example
+values with the UUIDs assigned to your source and its expected server UUID.
+The tenant ID, database and namespace come from the same registry entry.
+
+```json
+{
+  "schema_version": 15,
+  "server_uuid": "00000000-0000-4000-8000-000000000001",
+  "operation_id": "00000000-0000-4000-8000-000000000002",
+  "installation_id": "00000000-0000-4000-8000-000000000003",
+  "source_id": "00000000-0000-4000-8000-000000000004"
+}
+```
+
+The format is either 14 or 15. Set `storage.authentication.mode` to
+`password` for TLS with a password or `password_and_mtls` for TLS with a
+password and client certificate. Both modes require the configured CA and
+server name verification. The transport choice is independent of the format.
+
+The operator's registry can omit `owned_source`. If it declares the
+descriptor, its values must match the gateway registry exactly. Existing QA
+registries that omit it in both files still use the explicit CLI arguments.
+When the gateway registry declares it, use the same format and UUIDs in the
+arguments below. The CLI checks them before opening a MySQL connection.
+For a format 14 destination, set `schema_version` to 14 and pass
+`--schema-version 14`.
 
 ```sh
 agentsandbox prepare-mysql-owned \
@@ -255,8 +282,11 @@ foreign nonempty schema without changing the inspected state.
 [CLI receipt and separate libtest evidence](OWNED_PREPARATION.md#recettes-physiques)
 
 The operator handles any historical data transfer when changing storage.
-Owned gateway admission, its owner epoch, restoration and the application
-tests SQL-04 through SQL-06 still require separate evidence.
+Gateway startup with this MySQL owned profile remains refused while the
+runtime catalogue and retained authority are unavailable. The offline
+diagnostic reports `registry.mysql_owned_unavailable`. A publication or
+verification receipt covers the operator command. Gateway startup, the
+owner epoch, restoration and SQL-04 through SQL-06 require separate checks.
 
 ## What this preflight does not cover
 

@@ -224,8 +224,37 @@ Obtenir l’UUID serveur attendu indépendamment, depuis une session
 d’administration de confiance sur le serveur visé (`SELECT @@GLOBAL.server_uuid`).
 Attribuer une fois les UUID de l’opération, de l’installation et de la source,
 puis les conserver avec le format choisi. Utiliser des UUID canoniques non nuls,
-en minuscules et avec tirets. L’exemple sélectionne le format 15. Pour le
-format 14, utiliser `--schema-version 14`.
+en minuscules et avec tirets.
+
+Pour déclarer la source owned dans le registre du gateway, ajouter
+`storage.owned_source` sur le tenant MySQL sélectionné. Remplacer les valeurs
+d’exemple par les UUID attribués à la source et l’UUID du serveur attendu.
+Le tenant, la base et le namespace viennent de la même entrée du registre.
+
+```json
+{
+  "schema_version": 15,
+  "server_uuid": "00000000-0000-4000-8000-000000000001",
+  "operation_id": "00000000-0000-4000-8000-000000000002",
+  "installation_id": "00000000-0000-4000-8000-000000000003",
+  "source_id": "00000000-0000-4000-8000-000000000004"
+}
+```
+
+Le format est 14 ou 15. Choisir `password` dans
+`storage.authentication.mode` pour TLS avec mot de passe ou
+`password_and_mtls` pour TLS avec mot de passe et certificat client.
+Les deux modes exigent l’AC configurée et la vérification du nom du serveur.
+Le choix du transport reste indépendant du format.
+
+Le registre opérateur peut omettre `owned_source`. S’il le déclare, ses
+valeurs doivent correspondre exactement au registre du gateway. Les
+registres de recette qui l’omettent dans les deux fichiers continuent
+d’utiliser les arguments explicites du CLI. Si le registre du gateway le
+déclare, utiliser le même format et les mêmes UUID dans les arguments
+ci-dessous. Le CLI les compare avant d’ouvrir une connexion MySQL. Pour une
+cible au format 14, définir `schema_version` à 14 et passer
+`--schema-version 14`.
 
 ```sh
 agentsandbox prepare-mysql-owned \
@@ -257,6 +286,10 @@ l’état contrôlé.
 [Reçu du CLI et preuve distincte du libtest](OWNED_PREPARATION.md#recettes-physiques)
 
 L’opérateur prend en charge tout transfert d’historique lors d’un changement
-de stockage. L’admission par le gateway owned, l’epoch du propriétaire,
-la restauration et les tests applicatifs SQL-04 à SQL-06 exigent encore
-des preuves distinctes.
+de stockage. Le démarrage du gateway sur ce profil MySQL owned reste
+refusé tant que le catalogue d’exécution et l’autorité retenue sont
+indisponibles. Le diagnostic hors ligne affiche
+`registry.mysql_owned_unavailable`. Le reçu de publication ou de
+vérification couvre la commande opérateur. Le démarrage du gateway, l’epoch
+du propriétaire, la restauration et SQL-04 à SQL-06 exigent des contrôles
+distincts.

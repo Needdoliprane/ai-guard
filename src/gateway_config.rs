@@ -56,7 +56,7 @@ pub fn refuse_owned_sources_on_mysql(tenants: &[ConfiguredTenant], owned: bool) 
             || !tenants
                 .iter()
                 .any(|tenant| matches!(tenant.storage, ConfiguredStorage::Mysql(_))),
-        "owned human sources are not available on a MySQL tenant yet; the configured owned source cannot be served"
+        "owned human sources are not available on a MySQL tenant yet. Gateway admission requires the runtime catalogue and retained authority"
     );
     #[cfg(not(feature = "mysql-storage"))]
     let _ = (tenants, owned);
@@ -479,6 +479,19 @@ impl std::fmt::Display for MysqlPreparationProfileRefusal {
 #[cfg(feature = "mysql-storage")]
 impl std::error::Error for MysqlPreparationProfileRefusal {}
 
+#[derive(Debug)]
+struct MysqlOwnedSourceDescriptorRequired;
+
+impl std::fmt::Display for MysqlOwnedSourceDescriptorRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "MySQL storage in owned_sources mode requires storage.owned_source in the private tenant registry",
+        )
+    }
+}
+
+impl std::error::Error for MysqlOwnedSourceDescriptorRequired {}
+
 /// Validate both private registry snapshots before opening authentication
 /// material. Only the selected operator profile supplies it.
 #[cfg(feature = "mysql-storage")]
@@ -509,18 +522,18 @@ pub(crate) fn load_mysql_preparation_target(
         MysqlPreparationProfileRefusal::TargetMismatch
     );
     anyhow::ensure!(
-        operator
-            .owned_source
-            .is_none_or(|source| Some(source) == gateway.owned_source),
-        MysqlPreparationProfileRefusal::OwnedSourceMismatch
-    );
-    anyhow::ensure!(
         !gateway_profiles.values().any(|runtime| {
             runtime.host.eq_ignore_ascii_case(&operator.host)
                 && runtime.port == operator.port
                 && runtime.username == operator.username
         }),
         MysqlPreparationProfileRefusal::SharedUser
+    );
+    anyhow::ensure!(
+        operator
+            .owned_source
+            .is_none_or(|source| Some(source) == gateway.owned_source),
+        MysqlPreparationProfileRefusal::OwnedSourceMismatch
     );
 
     let directory = operator_file
@@ -623,10 +636,13 @@ fn load_registry_bytes(
         .any(|tenant| matches!(tenant.storage.as_ref(), Some(TenantStorageFiles::MySql(_))))
     {
         for profile in mysql_gateway_profiles(&registry)?.into_values() {
-            anyhow::ensure!(
-                profile.owned_source.is_some() == owned_sources,
-                "A MySQL tenant must declare storage.owned_source exactly in owned_sources mode"
-            );
+            match (profile.owned_source.is_some(), owned_sources) {
+                (false, true) => return Err(MysqlOwnedSourceDescriptorRequired.into()),
+                (true, false) => {
+                    anyhow::bail!("MySQL storage.owned_source requires explicit owned_sources mode")
+                }
+                _ => {}
+            }
         }
     }
     let parent = path
@@ -1232,7 +1248,7 @@ mod tests {
             assert!(
                 refusal
                     .to_string()
-                    .contains("exactly in owned_sources mode")
+                    .contains("requires explicit owned_sources mode")
             );
             let tenants = load_registry_bytes(&registry, &bytes, true, |path| {
                 Ok(path.file_name().unwrap().to_str().unwrap().to_owned())
@@ -1272,9 +1288,28 @@ mod tests {
                     .iter()
                     .map(|refusal| refusal.code)
                     .collect::<Vec<_>>(),
-                [agentsandbox::diagnostics::catalogue::FindingCode::RegistryMySqlUnavailable]
+                [agentsandbox::diagnostics::catalogue::FindingCode::RegistryMySqlOwnedUnavailable]
             );
         }
+    }
+
+    #[cfg(feature = "mysql-storage")]
+    #[test]
+    fn mysql_owned_tenant_loader_preserves_the_missing_descriptor_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("gateway.json");
+        write_mysql_preparation_registry(
+            &registry,
+            &[("tenant-a", mysql_preparation_storage("gateway_a"))],
+        );
+        let error = load_owned_tenants(&registry)
+            .err()
+            .expect("owned MySQL declaration requires publication identity");
+        assert!(error.is::<MysqlOwnedSourceDescriptorRequired>());
+        assert_eq!(
+            error.to_string(),
+            "MySQL storage in owned_sources mode requires storage.owned_source in the private tenant registry"
+        );
     }
 
     #[cfg(feature = "mysql-storage")]
@@ -1622,11 +1657,14 @@ mod tests {
         let mut unknown_owned_field = owned;
         unknown_owned_field["owned_source"]["namespace"] =
             json!("00000000-0000-4000-8000-000000000009");
-        use TenantStorageRefusal::{InvalidMySqlProfile, InvalidSelection, MySqlUnavailable};
+        use TenantStorageRefusal::{
+            InvalidMySqlProfile, InvalidSelection, MySqlOwnedUnavailable, MySqlUnavailable,
+        };
 
         let mut check = |data, storage, cause| {
             let code = match cause {
                 Some(MySqlUnavailable) => FindingCode::RegistryMySqlUnavailable,
+                Some(MySqlOwnedUnavailable) => FindingCode::RegistryMySqlOwnedUnavailable,
                 Some(_) => FindingCode::RegistryStorageInvalid,
                 None => FindingCode::RegistryJsonInvalid,
             };
@@ -1669,6 +1707,9 @@ mod tests {
         {
             check(None, Some(mysql.clone()), Some(MySqlUnavailable));
             check(None, Some(mtls.clone()), Some(MySqlUnavailable));
+            let mut owned = mysql.clone();
+            owned["owned_source"] = mysql_owned_source_fixture(15);
+            check(None, Some(owned), Some(MySqlOwnedUnavailable));
         }
         check(
             Some(json!("b.sqlite")),

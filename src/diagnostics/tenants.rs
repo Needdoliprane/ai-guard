@@ -56,6 +56,7 @@ fn fields(refusal: &Refusal) -> &'static [&'static str] {
         (FindingCode::RegistryStorageInvalid | FindingCode::RegistryMySqlUnavailable, _) => {
             &["tenants[].storage"]
         }
+        (FindingCode::RegistryMySqlOwnedUnavailable, _) => &["tenants[].storage.owned_source"],
         (FindingCode::RegistryReferenceEmpty, _) => &[
             "tenants[].data",
             "tenants[].storage.path",

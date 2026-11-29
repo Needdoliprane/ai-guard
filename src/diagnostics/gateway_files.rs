@@ -252,6 +252,7 @@ pub enum TenantStorageRefusal {
     EmptySqlitePath,
     InvalidMySqlProfile,
     MySqlUnavailable,
+    MySqlOwnedUnavailable,
 }
 
 impl std::fmt::Display for TenantStorageRefusal {
@@ -262,6 +263,9 @@ impl std::fmt::Display for TenantStorageRefusal {
             Self::InvalidMySqlProfile => "Profil de stockage MySQL invalide",
             Self::MySqlUnavailable => {
                 "Ce gateway refuse le profil MySQL tant que les transactions nécessaires sont indisponibles"
+            }
+            Self::MySqlOwnedUnavailable => {
+                "Ce gateway refuse la source MySQL owned tant que le catalogue et l’autorité retenue sont indisponibles"
             }
         })
     }
@@ -336,8 +340,12 @@ pub fn storage_for_gateway<'a>(
 ) -> Result<SelectedTenantStorage<'a>, TenantStorageRefusal> {
     let selected = select_tenant_storage(data, storage)?;
     #[cfg(not(feature = "mysql-storage"))]
-    if matches!(selected, SelectedTenantStorage::MySql(_)) {
-        return Err(TenantStorageRefusal::MySqlUnavailable);
+    if let SelectedTenantStorage::MySql(profile) = &selected {
+        return Err(if profile.owned_source.is_some() {
+            TenantStorageRefusal::MySqlOwnedUnavailable
+        } else {
+            TenantStorageRefusal::MySqlUnavailable
+        });
     }
     Ok(selected)
 }
@@ -762,10 +770,9 @@ pub fn inspect_registry(path: &Path, max_events: u64) -> RegistryInspection {
         let data = match storage_for_gateway(tenant.data.as_deref(), tenant.storage.as_ref()) {
             Ok(SelectedTenantStorage::Sqlite(path)) => resolve(path),
             Ok(SelectedTenantStorage::MySql(profile)) => {
-                // This inspection has no owned-source activation inputs, and
-                // the ordinary gateway still refuses MySQL in owned mode.
+                // The configured profile lacks an active gateway path.
                 if profile.owned_source.is_some() {
-                    refuse(FindingCode::RegistryMySqlUnavailable, None);
+                    refuse(FindingCode::RegistryMySqlOwnedUnavailable, None);
                 }
                 // Same private references the gateway opens at startup.
                 for reference in [Some(&profile.password_file), Some(&profile.ca_file)]
@@ -793,6 +800,9 @@ pub fn inspect_registry(path: &Path, max_events: u64) -> RegistryInspection {
                     }
                     TenantStorageRefusal::EmptySqlitePath => FindingCode::RegistryReferenceEmpty,
                     TenantStorageRefusal::MySqlUnavailable => FindingCode::RegistryMySqlUnavailable,
+                    TenantStorageRefusal::MySqlOwnedUnavailable => {
+                        FindingCode::RegistryMySqlOwnedUnavailable
+                    }
                 };
                 refuse(code, None);
                 None

@@ -261,6 +261,22 @@ async fn check_registry_target(
 ) -> Result<()> {
     let registry = decode_tenant_registry(&read_tenant_registry_file(path)?)?;
     let profile = select_mysql_target(&registry, tenant)?;
+    if let Some(source) = profile.owned_source {
+        // The historical owned-origin preflight also uses the Legacy reader.
+        let RegistryVerification::OwnedPreparation {
+            server,
+            schema_version,
+        } = &verification
+        else {
+            bail!(
+                "This binding probe requires a Legacy MySQL profile. Use prepare-mysql-owned --verify-chain to verify a published owned source."
+            );
+        };
+        ensure!(
+            *server == source.server_uuid && *schema_version == source.schema_version as u16,
+            "MySQL owned preparation preflight must match the server UUID and format in the registry"
+        );
+    }
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -430,6 +446,55 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[tokio::test]
+    async fn legacy_probe_refuses_an_owned_registry_before_opening_material() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tenants.json");
+        let mut fixture = registry();
+        let server = Uuid::parse_str("00000000-0000-4000-8000-000000000001")?;
+        fixture["tenants"][1]["storage"]["owned_source"] = json!({
+            "schema_version": 15,
+            "server_uuid": server,
+            "operation_id": "00000000-0000-4000-8000-000000000002",
+            "installation_id": "00000000-0000-4000-8000-000000000003",
+            "source_id": "00000000-0000-4000-8000-000000000004"
+        });
+        std::fs::write(&path, serde_json::to_vec(&fixture)?)?;
+        for verification in [
+            RegistryVerification::Binding,
+            RegistryVerification::ControlProjections,
+            RegistryVerification::OwnedOrigin {
+                server,
+                head_seq: 3,
+                head_hash: "ab".repeat(32),
+            },
+        ] {
+            let error = check_registry_target(&path, "b", verification)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("This binding probe requires a Legacy MySQL profile")
+            );
+        }
+        let error = check_registry_target(
+            &path,
+            "b",
+            RegistryVerification::OwnedPreparation {
+                server,
+                schema_version: 14,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "MySQL owned preparation preflight must match the server UUID and format in the registry"
+        );
+        Ok(())
     }
 
     #[test]
