@@ -667,9 +667,10 @@ protection before runtime persistence remains open.
 
 ## 12. R2 broker HTTP and pre-effect CLI
 
-These commands prepare, inspect and abandon reservations before any runtime
-effect, using the existing schema11–13 ledger. The native Source17 broker
-path remains unavailable: it requires `AuthenticatedExecutionBroker`,
+`prepare`, `status` and `abandon` cover the pre-effect reservation lifecycle
+using the existing schema 11–13 ledger. `observe-workspace` reads the exact
+PVC by HTTPS GET after the Store confirms the first CREATE.
+The native Source17 broker path remains unavailable: it requires `AuthenticatedExecutionBroker`,
 current grants/source/policy and their same-transaction revalidation, and is
 refused before reading the HTTP body. A shared `runner` is not a substitute
 broker or cloud identity. Production execution remains unavailable. None of the

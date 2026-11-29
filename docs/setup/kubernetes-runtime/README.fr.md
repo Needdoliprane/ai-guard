@@ -725,9 +725,10 @@ par le runtime reste ouverte.
 
 ## 12. HTTP broker R2 et CLI avant effet
 
-Ces commandes préparent, inspectent et abandonnent des réservations avant tout
-effet runtime, avec le ledger existant des schémas11–13. Le chemin broker natif
-Source17 reste indisponible : il exige `AuthenticatedExecutionBroker`,
+`prepare`, `status` et `abandon` couvrent le cycle de réservation avant effet
+avec le registre existant des schémas 11 à 13. `observe-workspace` lit le PVC
+exact par GET HTTPS après confirmation du premier CREATE par le Store.
+Le chemin broker natif Source17 reste indisponible : il exige `AuthenticatedExecutionBroker`,
 les grants/source/policy courants et leur revalidation dans la même
 transaction, et il est refusé avant lecture du corps HTTP. Un `runner` partagé
 n'est pas une identité broker ou cloud de remplacement. L'exécution en
