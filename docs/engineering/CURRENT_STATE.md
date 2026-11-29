@@ -35,6 +35,12 @@ de lecture lié à ses permissions. `verify-audit` retourne HTTP 503 avec
 le viewer de ce Store15. Le raccord au lecteur de la chaîne reste ouvert.
 [Validation des deux comptes](VALIDATION.md#29-novembre-2026--deux-identités-après-réouverture-sqlite).
 
+L’observation terminale Full3 après STOP est intégrée. Les tests à
+sélecteur exact vérifient la jointure du lecteur à l’arrêt et le rejeu
+du STOP après réouverture du journal de fixture. Le dernier verdict
+moteur G09 est FAIL.
+[Validation de l’arrêt Full3](VALIDATION.md#29-novembre-2026--arrêt-du-lecteur-terminal-full3).
+
 ## Relevé du 28 novembre 2026
 
 Le candidat local `660da49b` vérifie l’empreinte d’incarnation

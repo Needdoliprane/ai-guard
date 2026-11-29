@@ -1,5 +1,25 @@
 # Validation courante
 
+## 29 novembre 2026 — arrêt du lecteur terminal Full3
+
+Le gel `da1aebc11193ae1b848d62bada2197db3251fd9d` (arbre `48081625`)
+compile le harnais de bibliothèque en 7 min 20 s sur macOS ARM64.
+Les deux sélecteurs exacts utilisent le même exécutable, SHA-256
+`d45e5793…e8bc6b`.
+
+| Sélecteur | Résultat |
+|---|---|
+| `post_cancel_observation_joins_its_reader_on_shutdown` | RC 0, un test en 0,01 s. Une seule place de lecture indépendante. La fermeture attend le retour du lecteur. |
+| `full3_worker_claim_and_stop_survive_journal_reopen` | RC 0, un test en 268,66 s. Le STOP durable reste lisible après réouverture. Le contrôle refuse une tête ou un propriétaire divergent et conserve le quota et l’usage. |
+
+Les deux groupes sont vides après terminaison. Le manifeste privé
+`ec889fb04bdb0e1802403911cd63c93e5997b452c86fa30de36ba62a28b7be8e`
+scelle 15 pièces. Le second test utilise un Store SQLite supervisé
+de fixture au schéma 3 et un moteur synthétique. La lecture terminale
+reste un diagnostic `native_start=unknown` et son délai est coopératif.
+Le reçu natif de START et les parcours Docker et Podman après
+redémarrage gardent les critères G09 de qualification moteur.
+
 ## 29 novembre 2026 — diagnostic du registre SQLite natif
 
 Sur une installation native neuve, le reçu RED `27fed942…10bf`
