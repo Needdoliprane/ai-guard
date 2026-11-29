@@ -29,10 +29,13 @@ use crate::{
     human_authority::{OwnedSourceToken, startup::HumanOwnedStartupBundle},
     policy::Policy,
     relay::RelayEndpointV1,
+    workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
 };
 use uuid::Uuid;
 
-// The included fixture (`seed`) names these through `use super::*`.
+// The included fixture (`seed`) names these, and `Policy`, `RelayEndpointV1`,
+// `WorkloadBindingIssueV1` and `WorkloadSubjectV1` above, through
+// `use super::*`.
 const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
