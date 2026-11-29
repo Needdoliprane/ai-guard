@@ -133,9 +133,9 @@ pub enum HumanCapabilityV1 {
     /// session's ACL. Separate from LaunchSession, SendSessionMessage and
     /// every read. Requires the marker. Like every capability, an
     /// administrator can grant it only if it holds it itself (delegation
-    /// ceiling). Target, not enforced yet: no stop route reads it before the
-    /// native stop slice (T7), which will also let a session's initiator stop
-    /// its own session without it.
+    /// ceiling). The native session STOP reads it from a personal context,
+    /// with a `metadata` share on the session grant; a session's initiator
+    /// stops its own session without it.
     StopSession,
 }
 
