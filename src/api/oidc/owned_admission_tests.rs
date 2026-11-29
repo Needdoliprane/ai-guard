@@ -2241,3 +2241,97 @@ async fn an_unread_charged_tenant_never_holds_back_every_tenant() -> anyhow::Res
     );
     Ok(())
 }
+
+/// An OIDC preparation is bound to the admitted session it was made from: it
+/// never outlives that session, and after a logout another session of the
+/// same person can neither re-read, replay nor consume it.
+#[tokio::test]
+async fn an_oidc_preparation_belongs_to_its_session_and_never_outlives_it() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let (first, first_context) = fixture
+        .admit("launcher", &["launcher"], "bound-first")
+        .await?;
+    fixture.provision_target(&["launcher"])?;
+    let operation = Uuid::new_v4();
+    let (status, prepared) = fixture.prepare(&first, &first_context, operation).await?;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    // Asked for ten minutes, retained for at most the session's own five.
+    let session_deadline = fixture
+        .state
+        .oidc
+        .as_ref()
+        .unwrap()
+        .registry
+        .lock()
+        .unwrap()
+        .sessions
+        .values()
+        .find(|session| session.proof.digest == raw_digest(&first))
+        .map(|session| session.proof.expires_at)
+        .unwrap();
+    let retained = chrono::DateTime::parse_from_rfc3339(prepared["expires_at"].as_str().unwrap())?;
+    let requested = chrono::DateTime::parse_from_rfc3339(&fixture.expires_at)?;
+    assert!(retained < requested, "{prepared}");
+    assert!(retained.timestamp() <= session_deadline, "{prepared}");
+    let preparation = format!("/api/v1/human/owned/sessions/preparations/{operation}");
+    let (status, _) = call_with_context(
+        &fixture.public,
+        &preparation,
+        Some(&first),
+        None,
+        Some(&first_context),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, closed) = call(
+        &fixture.native,
+        "/auth/oidc/logout",
+        Some(&first),
+        Some(json!({"version":1,"authentication_id":fixture.session_id(&first),"generation":1})),
+    )
+    .await?;
+    assert_eq!(
+        (status, closed["audit"].clone()),
+        (StatusCode::OK, json!("recorded"))
+    );
+    let (second, second_context) = fixture
+        .admit("launcher", &["launcher"], "bound-second")
+        .await?;
+    let audited = tenant_a_audit(&fixture.root)?;
+    let refused = (StatusCode::FORBIDDEN, json!("permission_denied"));
+    assert_eq!(
+        error_code(
+            &call_with_context(
+                &fixture.public,
+                &preparation,
+                Some(&second),
+                None,
+                Some(&second_context)
+            )
+            .await?
+        ),
+        refused
+    );
+    assert_eq!(
+        error_code(&fixture.prepare(&second, &second_context, operation).await?),
+        refused
+    );
+    let launch = json!({"version":1,"operation_id":Uuid::new_v4(),"launch_target_id":fixture.target,
+        "expected_target_revision":1,"preparation_operation_id":operation,
+        "preparation_input_hash":prepared["input_hash"]});
+    assert_eq!(
+        error_code(
+            &call_with_context(
+                &fixture.public,
+                OWNED_LAUNCH_PATH,
+                Some(&second),
+                Some(launch),
+                Some(&second_context)
+            )
+            .await?
+        ),
+        refused
+    );
+    assert_eq!(tenant_a_audit(&fixture.root)?, audited);
+    Ok(())
+}

@@ -677,6 +677,7 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         request: &crate::control::session_control::SessionLaunchPrepareRequestV1,
+        initiator: &crate::audit::session_prepare::LaunchInitiator,
         still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> ApiResult<crate::control::session_control::SessionPrepareReceiptV1> {
         self.change_delegated_identity(
@@ -689,6 +690,7 @@ impl OwnedHumanGateway {
                     scope,
                     request,
                     expected,
+                    initiator,
                     still_authorized,
                 )
             },
@@ -710,6 +712,7 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         request: &crate::control::session_control::SessionLaunchRequestV1,
+        initiator: &crate::audit::session_prepare::LaunchInitiator,
         still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> ApiResult<crate::control::session_control::SessionLaunchReceiptV1> {
         self.change_delegated_identity(
@@ -722,6 +725,7 @@ impl OwnedHumanGateway {
                     scope,
                     request,
                     expected,
+                    initiator,
                     still_authorized,
                 )
             },
@@ -735,9 +739,10 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         operation_id: &str,
+        initiator: &crate::audit::session_prepare::LaunchInitiator,
     ) -> ApiResult<crate::control::session_control::SessionPrepareReceiptV1> {
         self.read(index, store, |access| {
-            store.modern_session_preparation(access, scope, operation_id)
+            store.modern_session_preparation(access, scope, operation_id, initiator)
         })
     }
 

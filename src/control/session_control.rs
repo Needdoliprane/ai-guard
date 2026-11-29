@@ -92,6 +92,24 @@ impl SessionLaunchPrepareRequestV1 {
     }
 }
 
+/// The admitted OIDC session a launch preparation or launch comes from: the
+/// gateway's authentication id and generation of that session. It is declared
+/// by the gateway from the verified proof, never a credential; a local proof
+/// has none. A preparation is re-read and consumed only from this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcInitiatorSessionV1 {
+    pub authentication_id: Uuid,
+    pub generation: u32,
+}
+
+impl OidcInitiatorSessionV1 {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        invalid(!self.authentication_id.is_nil() && self.generation > 0)?;
+        Ok(())
+    }
+}
+
 /// The durable receipt of one retained preparation. It links the operation,
 /// the authenticated initiator and the target revision to the mandatory audit
 /// event. It confers no grant, reservation or start claim by itself.

@@ -12,9 +12,10 @@
 //! nominative grant through the existing identity grant producer.
 use super::*;
 use crate::control::session_control::{
-    ProvisionSessionLaunchTargetV1, SessionConversationBindingV1, SessionConversationStatusV1,
-    SessionLaunchPrepareRequestV1, SessionLaunchReceiptV1, SessionLaunchRequestV1,
-    SessionLaunchTargetRecordV1, SessionLaunchTargetSelectionV1, SessionPrepareReceiptV1,
+    OidcInitiatorSessionV1, ProvisionSessionLaunchTargetV1, SessionConversationBindingV1,
+    SessionConversationStatusV1, SessionLaunchPrepareRequestV1, SessionLaunchReceiptV1,
+    SessionLaunchRequestV1, SessionLaunchTargetRecordV1, SessionLaunchTargetSelectionV1,
+    SessionPrepareReceiptV1,
 };
 use crate::identity::{
     AuthorizedScopeV1, ContextModeV1, HumanCapabilityV1, IdentityChangeV1, IdentityFailureV1,
@@ -174,7 +175,8 @@ pub(super) fn validate_capability(
     Ok(())
 }
 
-/// The closed payload of one retained preparation event.
+/// The closed payload of one retained preparation event. An OIDC preparation
+/// names the admitted session it was made from; a local one names none.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prepared {
@@ -187,6 +189,62 @@ struct Prepared {
     target_revision: u64,
     input_hash: String,
     expires_at: String,
+    #[serde(default)]
+    initiator_session: Option<OidcInitiatorSessionV1>,
+}
+
+/// Who prepares, re-reads or launches, beyond the authorized scope: the
+/// admitted OIDC session of an OIDC proof (`None` for a local proof), and for
+/// a preparation the latest instant that session's authority lasts.
+pub(crate) struct LaunchInitiator {
+    pub oidc_session: Option<OidcInitiatorSessionV1>,
+    /// OIDC only: the earlier of the context expiry and the session deadline.
+    /// A preparation never outlives it.
+    pub not_after: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl LaunchInitiator {
+    /// A local proof: no session binding and the caller's own deadline.
+    pub(crate) const LOCAL: Self = Self {
+        oidc_session: None,
+        not_after: None,
+    };
+
+    /// An OIDC principal must name its admitted session, a local one none.
+    fn validate(&self, current: &AuthorizedScopeV1) -> anyhow::Result<()> {
+        let oidc = matches!(current.principal(), PrincipalRefV1::HumanOidc { .. });
+        anyhow::ensure!(
+            oidc == self.oidc_session.is_some()
+                && (oidc || self.not_after.is_none())
+                && self
+                    .oidc_session
+                    .as_ref()
+                    .is_none_or(|session| session.validate().is_ok()),
+            IdentityFailureV1::InvalidRequest
+        );
+        Ok(())
+    }
+}
+
+/// A retained preparation is re-read and consumed only from the session it
+/// was made from: the same admitted OIDC session, or a local proof for a local
+/// preparation. Another session of the same person is refused.
+fn require_initiator_session(
+    recorded: Option<&OidcInitiatorSessionV1>,
+    initiator: Option<&OidcInitiatorSessionV1>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(recorded == initiator, IdentityFailureV1::PermissionDenied);
+    Ok(())
+}
+
+/// The recorded session of one retained preparation, from its audit event.
+fn prepared_session(event: &StoredEvent) -> anyhow::Result<Option<OidcInitiatorSessionV1>> {
+    anyhow::ensure!(
+        event.event.kind == PREPARED_KIND,
+        IdentityFailureV1::Conflict
+    );
+    let record: Prepared = serde_json::from_value(event.event.data.clone())?;
+    Ok(record.initiator_session)
 }
 
 /// The closed payload of one committed launch event. It carries the session id
@@ -209,6 +267,9 @@ struct Launched {
     input_hash: String,
     grant_operation_id: String,
     conversation: SessionConversationBindingV1,
+    /// The admitted OIDC session that launched it; absent for a local proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initiator_session: Option<OidcInitiatorSessionV1>,
 }
 
 /// Replay validation of one `control.session_prepare.*` event inside the
@@ -247,6 +308,10 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
                 && record.conversation.session_id == record.session_id
                 && record.conversation.status == SessionConversationStatusV1::Prepared
                 && chrono::DateTime::parse_from_rfc3339(&record.conversation.expires_at).is_ok()
+                && record
+                    .initiator_session
+                    .as_ref()
+                    .is_none_or(|session| session.validate().is_ok())
                 && stored.event.session_id.as_deref() == Some(record.session_id.as_str()),
             "invalid session launch record"
         );
@@ -279,7 +344,11 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
                     && !record.membership_id.is_empty()
                     && !record.organization_scope.is_empty()
                     && !record.input_hash.is_empty()
-                    && chrono::DateTime::parse_from_rfc3339(&record.expires_at).is_ok(),
+                    && chrono::DateTime::parse_from_rfc3339(&record.expires_at).is_ok()
+                    && record
+                        .initiator_session
+                        .as_ref()
+                        .is_none_or(|session| session.validate().is_ok()),
                 "invalid session preparation record"
             );
         }
@@ -524,9 +593,15 @@ impl Store {
         request: &SessionLaunchPrepareRequestV1,
         expected: HumanDiscoveryGeneration,
     ) -> anyhow::Result<(SessionPrepareReceiptV1, Option<HumanDiscoveryGeneration>)> {
-        self.modern_session_launch_prepare_guarded(epoch, source, scope, request, expected, &|| {
-            Ok::<(), anyhow::Error>(())
-        })
+        self.modern_session_launch_prepare_guarded(
+            epoch,
+            source,
+            scope,
+            request,
+            expected,
+            &LaunchInitiator::LOCAL,
+            &|| Ok::<(), anyhow::Error>(()),
+        )
     }
 
     /// Retain one nominative launch preparation on the owned source under its
@@ -549,6 +624,7 @@ impl Store {
         scope: &AuthorizedScopeV1,
         request: &SessionLaunchPrepareRequestV1,
         expected: HumanDiscoveryGeneration,
+        initiator: &LaunchInitiator,
         still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<(SessionPrepareReceiptV1, Option<HumanDiscoveryGeneration>)> {
         request
@@ -567,10 +643,17 @@ impl Store {
         // Authorization is revalidated before any replay disclosure: a revoked
         // caller never receives the retained receipt.
         let current = authorize_prepare(&tx, scope, &self.tenant_id)?;
+        initiator.validate(&current)?;
         let clock = workload::capture_control_time(&tx)?;
-        let expires_at = chrono::DateTime::parse_from_rfc3339(&request.expires_at)
+        let requested = chrono::DateTime::parse_from_rfc3339(&request.expires_at)
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?
             .with_timezone(&chrono::Utc);
+        // An OIDC preparation never outlives its context or its session; a
+        // local one keeps the caller's deadline.
+        let (expires_at, retained_expiry) = match initiator.not_after {
+            Some(limit) if limit < requested => (limit, crate::broker_registry::format_time(limit)),
+            _ => (requested, request.expires_at.clone()),
+        };
         anyhow::ensure!(expires_at > clock.at(), IdentityFailureV1::InvalidRequest);
         let input_hash = request.input_hash()?;
         let operation_id = request.operation_id.to_string();
@@ -584,7 +667,14 @@ impl Store {
             anyhow::ensure!(row.input_hash == input_hash, IdentityFailureV1::Conflict);
             let event = stored_event(&tx, row.event_seq)?;
             anyhow::ensure!(event.hash == row.event_hash, IdentityFailureV1::Conflict);
-            return Ok((preparation_receipt(request, &event, true), None));
+            require_initiator_session(
+                prepared_session(&event)?.as_ref(),
+                initiator.oidc_session.as_ref(),
+            )?;
+            return Ok((
+                preparation_receipt(request, &event, &row.expires_at, true),
+                None,
+            ));
         }
         // A new preparation resolves the current catalog target; an exact replay
         // above serves the retained receipt even if the target has since advanced.
@@ -610,8 +700,11 @@ impl Store {
             "launch_target_id": request.launch_target_id.to_string(),
             "target_revision": target.revision,
             "input_hash": input_hash,
-            "expires_at": request.expires_at,
+            "expires_at": retained_expiry,
         });
+        if let Some(session) = &initiator.oidc_session {
+            event.data["initiator_session"] = serde_json::to_value(session)?;
+        }
         let original = serde_json::to_value(&event)?;
         let (event, payload) = self.prepare_event(event)?;
         anyhow::ensure!(
@@ -629,7 +722,7 @@ impl Store {
                 current.organization_scope(),
                 request.launch_target_id.to_string(),
                 target.revision as i64,
-                request.expires_at,
+                retained_expiry,
                 stored.seq,
                 stored.hash,
             ],
@@ -637,7 +730,10 @@ impl Store {
         // Prepare changes no identity authorization revision and no workload
         // binding: the discovery generation is unchanged, so no rebuild.
         self.commit_authorized_guarded(tx, &clock, still_authorized)?;
-        Ok((preparation_receipt(request, &stored, false), None))
+        Ok((
+            preparation_receipt(request, &stored, &retained_expiry, false),
+            None,
+        ))
     }
 
     /// Test-only: `modern_session_launch_guarded` with a guard that always
@@ -651,9 +747,15 @@ impl Store {
         request: &SessionLaunchRequestV1,
         expected: HumanDiscoveryGeneration,
     ) -> anyhow::Result<(SessionLaunchReceiptV1, Option<HumanDiscoveryGeneration>)> {
-        self.modern_session_launch_guarded(epoch, source, scope, request, expected, &|| {
-            Ok::<(), anyhow::Error>(())
-        })
+        self.modern_session_launch_guarded(
+            epoch,
+            source,
+            scope,
+            request,
+            expected,
+            &LaunchInitiator::LOCAL,
+            &|| Ok::<(), anyhow::Error>(()),
+        )
     }
 
     /// Commit one retained preparation as a real nominative session launch on
@@ -683,6 +785,7 @@ impl Store {
         scope: &AuthorizedScopeV1,
         request: &SessionLaunchRequestV1,
         expected: HumanDiscoveryGeneration,
+        initiator: &LaunchInitiator,
         still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<(SessionLaunchReceiptV1, Option<HumanDiscoveryGeneration>)> {
         request
@@ -705,6 +808,7 @@ impl Store {
         // Authorization is revalidated before any replay disclosure: a revoked
         // caller never receives the retained receipt.
         let current = authorize_prepare(&tx, scope, &self.tenant_id)?;
+        initiator.validate(&current)?;
         let clock = workload::capture_control_time(&tx)?;
         let input_hash = request.input_hash()?;
         let operation_id = request.operation_id.to_string();
@@ -720,6 +824,10 @@ impl Store {
                 &launched.principal_key,
                 &launched.membership_id,
                 &launched.organization_scope,
+            )?;
+            require_initiator_session(
+                launched.initiator_session.as_ref(),
+                initiator.oidc_session.as_ref(),
             )?;
             anyhow::ensure!(row.input_hash == input_hash, IdentityFailureV1::Conflict);
             let mut receipt: SessionLaunchReceiptV1 = serde_json::from_str(&row.receipt_json)?;
@@ -755,6 +863,11 @@ impl Store {
             preparation_event.hash == preparation.event_hash,
             IdentityFailureV1::Conflict
         );
+        // Consumed only from the session it was prepared in.
+        require_initiator_session(
+            prepared_session(&preparation_event)?.as_ref(),
+            initiator.oidc_session.as_ref(),
+        )?;
         // One preparation commits at most one launch.
         anyhow::ensure!(
             consumed_by_launch(&tx, &preparation_operation_id)?.is_none(),
@@ -819,6 +932,7 @@ impl Store {
             input_hash: input_hash.clone(),
             grant_operation_id: grant_operation_id.clone(),
             conversation: conversation.clone(),
+            initiator_session: initiator.oidc_session,
         })?;
         let original = serde_json::to_value(&event)?;
         let (event, payload) = self.prepare_event(event)?;
@@ -916,11 +1030,13 @@ impl Store {
         access: &HumanSourceAccess<'_>,
         scope: &AuthorizedScopeV1,
         operation_id: &str,
+        initiator: &LaunchInitiator,
     ) -> anyhow::Result<SessionPrepareReceiptV1> {
         crate::control::session_control::canonical_uuid(operation_id)
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?;
         self.with_modern_read(access, |tx| {
             let current = authorize_prepare(tx, scope, &self.tenant_id)?;
+            initiator.validate(&current)?;
             let row =
                 preparation_row(tx, operation_id)?.ok_or(failure(IdentityFailureV1::NotFound))?;
             authorize_receipt_initiator(
@@ -931,6 +1047,11 @@ impl Store {
             )?;
             let event = stored_event(tx, row.event_seq)?;
             anyhow::ensure!(event.hash == row.event_hash, IdentityFailureV1::Conflict);
+            // Re-read only from the session it was prepared in.
+            require_initiator_session(
+                prepared_session(&event)?.as_ref(),
+                initiator.oidc_session.as_ref(),
+            )?;
             Ok(SessionPrepareReceiptV1 {
                 version: 1,
                 operation_id: crate::control::session_control::canonical_uuid(operation_id)?,
@@ -1054,9 +1175,12 @@ fn stored_event(tx: &Connection, seq: i64) -> anyhow::Result<StoredEvent> {
     )?)
 }
 
+/// The receipt of one retained preparation, with its retained deadline (the
+/// caller's, or the earlier OIDC context or session limit).
 fn preparation_receipt(
     request: &SessionLaunchPrepareRequestV1,
     event: &StoredEvent,
+    expires_at: &str,
     replayed: bool,
 ) -> SessionPrepareReceiptV1 {
     SessionPrepareReceiptV1 {
@@ -1066,7 +1190,7 @@ fn preparation_receipt(
         launch_target_id: request.launch_target_id,
         target_revision: request.expected_target_revision,
         input_hash: request.input_hash().unwrap_or_default(),
-        expires_at: request.expires_at.clone(),
+        expires_at: expires_at.to_owned(),
         audit_seq: event.seq,
         audit_hash: event.hash.clone(),
         replayed,

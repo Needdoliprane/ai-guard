@@ -1312,6 +1312,39 @@ async fn session_prepare_body(
     Ok(request)
 }
 
+/// The launch initiator of a proof: an admitted OIDC session names itself by
+/// its authentication id and generation, and a preparation made from it never
+/// outlives the earlier of its context expiry and its session deadline. A
+/// local proof names no session and keeps the caller's deadline.
+fn launch_initiator(
+    proof: &VerifiedHuman,
+    context: Option<&RegisteredContext>,
+) -> ApiResult<crate::audit::session_prepare::LaunchInitiator> {
+    let HumanProofSource::Oidc(session) = &proof.source else {
+        return Ok(crate::audit::session_prepare::LaunchInitiator::LOCAL);
+    };
+    let authentication_id = uuid::Uuid::parse_str(&session.authentication_id)
+        .map_err(|_| invalid_session_prepare_request())?;
+    let deadline = chrono::DateTime::from_timestamp(session.expires_at, 0)
+        .ok_or_else(invalid_session_prepare_request)?;
+    let not_after = match context {
+        Some(context) => {
+            let context = chrono::DateTime::parse_from_rfc3339(&context.expires_at)
+                .map_err(|_| invalid_session_prepare_request())?
+                .with_timezone(&chrono::Utc);
+            Some(deadline.min(context))
+        }
+        None => None,
+    };
+    Ok(crate::audit::session_prepare::LaunchInitiator {
+        oidc_session: Some(crate::control::session_control::OidcInitiatorSessionV1 {
+            authentication_id,
+            generation: session.generation,
+        }),
+        not_after,
+    })
+}
+
 /// `POST /api/v1/human/owned/sessions/prepare`: retain one nominative launch
 /// preparation on the caller's own owned source. The personal launch context is
 /// revalidated inside the transaction; the mandatory audit receipt and the
@@ -1341,9 +1374,11 @@ pub(super) async fn session_launch_prepare(
         // A local proof keeps its own source; an admitted OIDC proof uses the
         // registered context's tenant, already matched to this proof.
         let source = owned_context_source(&state, &proof, &tenant)?;
-        let receipt = owned.session_launch_prepare(source, store, &scope, &prepare, &|| {
-            session_still_authorized(&state, &proof, &context)
-        })?;
+        let initiator = launch_initiator(&proof, Some(context.as_ref()))?;
+        let receipt =
+            owned.session_launch_prepare(source, store, &scope, &prepare, &initiator, &|| {
+                session_still_authorized(&state, &proof, &context)
+            })?;
         Ok(Json(receipt))
     })
     .await
@@ -1402,7 +1437,8 @@ pub(super) async fn session_launch(
         // A local proof keeps its own source; an admitted OIDC proof uses the
         // registered context's tenant, already matched to this proof.
         let source = owned_context_source(&state, &proof, &tenant)?;
-        let receipt = owned.session_launch(source, store, &scope, &launch, &|| {
+        let initiator = launch_initiator(&proof, None)?;
+        let receipt = owned.session_launch(source, store, &scope, &launch, &initiator, &|| {
             session_still_authorized(&state, &proof, &context)
         })?;
         Ok(Json(receipt))
@@ -1434,7 +1470,9 @@ pub(super) async fn session_preparation(
         // A local proof keeps its own source; an admitted OIDC proof uses the
         // registered context's tenant, already matched to this proof.
         let source = owned_context_source(&state, &proof, &tenant)?;
-        let receipt = owned.session_preparation(source, store, &scope, &operation_id)?;
+        let initiator = launch_initiator(&proof, None)?;
+        let receipt =
+            owned.session_preparation(source, store, &scope, &operation_id, &initiator)?;
         Ok(Json(receipt))
     })
     .await
