@@ -68,17 +68,26 @@ pub use super::supervision::MysqlSupervisionOrigin;
 pub use crate::audit::BatchConflict;
 
 pub(crate) const DEADLINE: Duration = Duration::from_secs(8);
+/// Bound on the full verification of an owned source at its opening, outside
+/// any owner epoch. Later operations verify only their delta under
+/// `DEADLINE`.
+pub(crate) const OPENING_DEADLINE: Duration = Duration::from_secs(120);
 // The gateway's CredentialIndex admits one runner and one viewer for at most 256 tenants.
 const MAX_CONTROL_COLLISION_CANDIDATES: usize = 512;
 const GENESIS: &str = "control.mysql.audit.genesis";
 const STATE: &str = "SELECT schema_version,tenant_id,namespace_id,head_seq,head_hash,payload_bytes FROM ai_guard_audit_state WHERE singleton=1";
 const LOCK_STATE: &str = "SELECT schema_version,tenant_id,namespace_id,head_seq,head_hash,payload_bytes FROM ai_guard_audit_state WHERE singleton=1 FOR UPDATE";
-pub(super) const EVENTS: &str =
-    "SELECT e.seq,e.event_id,e.received_at,e.prev_hash,e.hash,e.payload,
+macro_rules! events_select {
+    () => {
+        "SELECT e.seq,e.event_id,e.received_at,e.prev_hash,e.hash,e.payload,
     d.request_id,d.human_approved,d.request_hash,
     EXISTS(SELECT 1 FROM ai_guard_worker w WHERE w.request_id=d.request_id)
     FROM ai_guard_audit_event e
-    LEFT JOIN ai_guard_audit_decision d ON e.seq=d.event_seq ORDER BY e.seq ASC";
+    LEFT JOIN ai_guard_audit_decision d ON e.seq=d.event_seq"
+    };
+}
+const EVENTS_SELECT: &str = events_select!();
+pub(super) const EVENTS: &str = concat!(events_select!(), " ORDER BY e.seq ASC");
 const EVENT_BY_ID: &str = "SELECT seq,event_id,received_at,prev_hash,hash,payload FROM ai_guard_audit_event WHERE event_id=?";
 const FIRST_EVENT: &str =
     "SELECT seq,event_id,received_at,prev_hash,hash,payload FROM ai_guard_audit_event WHERE seq=1";
@@ -490,6 +499,9 @@ struct Confirmed {
     head: AuditHead,
     origin: Option<supervision::Witness>,
     connection: ConnectionState,
+    /// The replay at the last verified head of an owned Store. Taken by each
+    /// operation and put back only when it succeeds or keeps the session.
+    replay: Option<Box<ChainReplay>>,
 }
 
 enum ConnectionState {
@@ -521,6 +533,56 @@ async fn require_ownership(
     }
     Ok(())
 }
+
+/// The accumulators of one chain replay, kept by an owned Store at its last
+/// verified head so that later operations verify only the rows after it.
+/// Memory only; dropped with the session when the epoch closes.
+#[derive(Clone)]
+struct ChainReplay {
+    head: AuditHead,
+    decisions: decision::ProjectionReplay,
+    legacy_worker_events: u64,
+    supervised_worker_events: u64,
+    boundary: Option<StoredEvent>,
+    metadata: Option<supervision::Boundary>,
+    identity: Option<identity::Replay>,
+    workload: Option<workload::Replay>,
+    broker_registry: Option<broker_registry::Replay>,
+    control_time_floor: Option<DateTime<Utc>>,
+    authority: Option<OwnedAuthoritySnapshotV1>,
+}
+
+impl ChainReplay {
+    async fn open(tx: &mut Transaction<'_>) -> Result<Self> {
+        Ok(Self {
+            head: AuditHead::empty(),
+            decisions: decision::ProjectionReplay::default(),
+            legacy_worker_events: 0,
+            supervised_worker_events: 0,
+            boundary: None,
+            metadata: supervision::metadata(tx).await?,
+            identity: identity::Replay::open(tx).await?,
+            workload: workload::Replay::open(tx).await?,
+            broker_registry: broker_registry::Replay::open(tx).await?,
+            control_time_floor: None,
+            authority: None,
+        })
+    }
+}
+
+/// An owned MySQL source changed outside its retained session: the head,
+/// the last row or the payload bytes differ from what this Store verified
+/// and committed. The epoch closes; reopen and verify the source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnedSnapshotChanged;
+impl fmt::Display for OwnedSnapshotChanged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "MySQL owned audit changed outside the retained session; reopen and verify the source",
+        )
+    }
+}
+impl std::error::Error for OwnedSnapshotChanged {}
 
 struct VerifiedPrefix {
     head: AuditHead,
@@ -859,6 +921,7 @@ impl MysqlAuditStore {
                 head: AuditHead::empty(),
                 origin: None,
                 connection: ConnectionState::Legacy,
+                replay: None,
             }),
             control_collision_candidates: BTreeMap::new(),
             known_control_collisions: ArcSwap::from_pointee(BTreeMap::new()),
@@ -1031,7 +1094,7 @@ impl MysqlAuditStore {
     fn require_retained_head(&self, head: &AuditHead, confirmed: &AuditHead) -> Result<()> {
         ensure!(
             self.owned_source.is_none() || confirmed.seq == 0 || head == confirmed,
-            "MySQL owned audit head changed outside the retained session"
+            OwnedSnapshotChanged
         );
         Ok(())
     }
@@ -1045,28 +1108,155 @@ impl MysqlAuditStore {
         Ok(())
     }
 
+    /// Full verification of the bound chain from its first row: every link and
+    /// payload, then every projection table.
     async fn verify_bound(
         &self,
         tx: &mut Transaction<'_>,
         bound: Binding,
         confirmed: &AuditHead,
-        mut observer: Option<&mut ReadObserver<'_>>,
+        observer: Option<&mut ReadObserver<'_>>,
+    ) -> Result<VerifiedPrefix> {
+        Ok(self.replay_bound(tx, bound, confirmed, observer).await?.0)
+    }
+
+    /// `verify_bound`, also returning for an owned Store the replay state at
+    /// the verified head, from which its later operations resume.
+    async fn replay_bound(
+        &self,
+        tx: &mut Transaction<'_>,
+        bound: Binding,
+        confirmed: &AuditHead,
+        observer: Option<&mut ReadObserver<'_>>,
+    ) -> Result<(VerifiedPrefix, Option<ChainReplay>)> {
+        self.verify_binding(&bound)?;
+        let mut replay = ChainReplay::open(tx).await?;
+        let mut retains_confirmed_prefix = confirmed.seq == 0;
+        self.replay_rows(
+            tx,
+            &mut replay,
+            None,
+            confirmed,
+            &mut retains_confirmed_prefix,
+            observer,
+        )
+        .await?;
+        replay.decisions.verify_count(tx).await?;
+        ensure!(
+            replay.head.seq > 0 && replay.head == bound.head,
+            "MySQL audit head mismatch"
+        );
+        ensure!(
+            retains_confirmed_prefix,
+            "MySQL audit does not extend its confirmed prefix"
+        );
+        let retained = self.owned_source.is_some().then(|| replay.clone());
+        Ok((self.finish_replay(tx, replay, true).await?, retained))
+    }
+
+    /// Delta verification of an owned Store under its source lock. The audit
+    /// state row and the last row must still be exactly the confirmed head,
+    /// which already includes this Store's own commits. Only the rows after
+    /// the retained replay are read and verified, and the projections are
+    /// finished in memory. Any change it cannot explain closes the epoch. An
+    /// in-place change of an older row by another session with DML rights
+    /// is not seen here: the next opening verifies the whole chain.
+    async fn resume_bound(
+        &self,
+        tx: &mut Transaction<'_>,
+        bound: Binding,
+        confirmed: &AuditHead,
+        retained: &mut ChainReplay,
     ) -> Result<VerifiedPrefix> {
         self.verify_binding(&bound)?;
-        let mut head = AuditHead::empty();
-        let mut decisions = decision::ProjectionReplay::default();
-        let mut legacy_worker_events = 0;
-        let mut supervised_worker_events = 0;
-        let mut retains_confirmed_prefix = confirmed.seq == 0;
-        let mut boundary = None;
-        let metadata = supervision::metadata(tx).await?;
-        let mut identity = identity::Replay::open(tx).await?;
-        let mut workload = workload::Replay::open(tx).await?;
-        let mut broker_registry = broker_registry::Replay::open(tx).await?;
-        let mut control_time_floor = None;
-        let mut authority = None;
+        let last = tx
+            .query_first::<Option<i64>, _>("SELECT MAX(seq) FROM ai_guard_audit_event")
+            .await
+            .map_err(driver_error)?
+            .flatten();
+        ensure!(
+            bound.head == *confirmed
+                && last == Some(confirmed.seq)
+                && retained.head.seq <= confirmed.seq,
+            OwnedSnapshotChanged
+        );
+        let mut next = retained.clone();
+        let after = next.head.seq;
+        let mut retains_confirmed_prefix = true;
+        self.replay_rows(
+            tx,
+            &mut next,
+            Some(after),
+            confirmed,
+            &mut retains_confirmed_prefix,
+            None,
+        )
+        .await?;
+        ensure!(
+            next.head == *confirmed && retains_confirmed_prefix,
+            OwnedSnapshotChanged
+        );
+        *retained = next.clone();
+        self.finish_replay(tx, next, false).await
+    }
+
+    /// Decode, without verifying again, the rows up to a head that a full or
+    /// delta verification has just proved, for a read that lists them.
+    async fn observe_verified_rows(
+        &self,
+        tx: &mut Transaction<'_>,
+        head: &AuditHead,
+        observer: &mut ReadObserver<'_>,
+    ) -> Result<()> {
         let mut result = tx
             .query_iter(EVENTS)
+            .await
+            .map_err(driver_error)
+            .context("MySQL audit chain query failed")?;
+        let mut last = 0;
+        while let Some(row) = result.next().await.map_err(driver_error)? {
+            let (seq, id, received, prev, hash, payload, _, _, _, _): ProjectedEventColumns =
+                decode_row(row)?;
+            let encoded = decode_event_columns((seq, id, received, prev, hash, payload))?;
+            ensure!(encoded.stored.seq == last + 1, OwnedSnapshotChanged);
+            last = encoded.stored.seq;
+            observer(&encoded.stored, &encoded.payload)?;
+        }
+        result.drop_result().await.map_err(driver_error)?;
+        ensure!(last == head.seq, OwnedSnapshotChanged);
+        Ok(())
+    }
+
+    /// Replay the rows after `after` (all rows when `None`) into `replay`.
+    async fn replay_rows(
+        &self,
+        tx: &mut Transaction<'_>,
+        replay: &mut ChainReplay,
+        after: Option<i64>,
+        confirmed: &AuditHead,
+        retains_confirmed_prefix: &mut bool,
+        mut observer: Option<&mut ReadObserver<'_>>,
+    ) -> Result<()> {
+        let ChainReplay {
+            head,
+            decisions,
+            legacy_worker_events,
+            supervised_worker_events,
+            boundary,
+            metadata,
+            identity,
+            workload,
+            broker_registry,
+            control_time_floor,
+            authority,
+        } = replay;
+        let query = match after {
+            None => EVENTS.to_owned(),
+            // The bound is this Store's own retained sequence, never input.
+            Some(seq) => format!("{EVENTS_SELECT} WHERE e.seq > {seq} ORDER BY e.seq ASC"),
+        };
+        let mut result = tx
+            .query_iter(query)
             .await
             .map_err(driver_error)
             .context("MySQL audit chain query failed")?;
@@ -1084,12 +1274,12 @@ impl MysqlAuditStore {
                 worker_request,
             ): ProjectedEventColumns = decode_row(row)?;
             let encoded = decode_event_columns((seq, id, received, prev, hash, payload))?;
-            head = encoded.verify_next_head(head)?;
+            *head = encoded.verify_next_head(head.clone())?;
             let anchor = self.owned_source.as_ref().filter(|_| head.seq == 2);
             if let Some(source) = anchor {
                 source.require_anchor(&encoded, &self.redactor)?;
                 // Review incarnations chain from this creation anchor.
-                authority = Some(OwnedAuthoritySnapshotV1::new(
+                *authority = Some(OwnedAuthoritySnapshotV1::new(
                     source.source_id(),
                     AuthorityReceiptV1 {
                         seq: head.seq,
@@ -1126,13 +1316,13 @@ impl MysqlAuditStore {
                         && request_hash.is_none(),
                     "MySQL supervision boundary differs from its audit event"
                 );
-                boundary = Some(stored);
+                *boundary = Some(stored);
             } else if stored.event.kind == worker::KIND {
                 ensure!(
                     request_id.is_none() && phase.is_none() && request_hash.is_none(),
                     DecisionFailure::AmbiguousHistory
                 );
-                legacy_worker_events += 1;
+                *legacy_worker_events += 1;
             } else if stored.event.kind == supervision_admission::KIND {
                 ensure!(
                     boundary
@@ -1144,7 +1334,7 @@ impl MysqlAuditStore {
                     request_id.is_none() && phase.is_none() && request_hash.is_none(),
                     DecisionFailure::AmbiguousHistory
                 );
-                supervised_worker_events += 1;
+                *supervised_worker_events += 1;
             } else if workload::is_event(&stored.event.kind) {
                 ensure!(
                     request_id.is_none() && phase.is_none() && request_hash.is_none(),
@@ -1153,7 +1343,7 @@ impl MysqlAuditStore {
                 workload
                     .as_mut()
                     .context("MySQL workload event requires a prepared capability")?
-                    .observe(&stored, &self.tenant, &self.namespace, control_time_floor)?;
+                    .observe(&stored, &self.tenant, &self.namespace, *control_time_floor)?;
             } else if broker_registry::is_event(&stored.event.kind) {
                 ensure!(
                     request_id.is_none() && phase.is_none() && request_hash.is_none(),
@@ -1162,7 +1352,7 @@ impl MysqlAuditStore {
                 broker_registry
                     .as_mut()
                     .context("MySQL broker registry event requires a prepared capability")?
-                    .observe(&stored, &self.tenant, &self.namespace, control_time_floor)?;
+                    .observe(&stored, &self.tenant, &self.namespace, *control_time_floor)?;
             } else if identity::is_event(&stored.event.kind) {
                 ensure!(
                     request_id.is_none() && phase.is_none() && request_hash.is_none(),
@@ -1198,19 +1388,38 @@ impl MysqlAuditStore {
             }
             if workload.is_some() || broker_registry.is_some() {
                 ensure!(received.timestamp() > 0, WorkloadFailureV1::InvalidRequest);
-                control_time_floor =
+                *control_time_floor =
                     Some(control_time_floor.map_or(received, |floor| received.max(floor)));
             }
             if head.seq == confirmed.seq {
-                retains_confirmed_prefix = head == *confirmed;
+                *retains_confirmed_prefix = *head == *confirmed;
             }
         }
         result.drop_result().await.map_err(driver_error)?;
-        decisions.verify_count(tx).await?;
-        ensure!(
-            head.seq > 0 && head == bound.head,
-            "MySQL audit head mismatch"
-        );
+        Ok(())
+    }
+
+    /// Finish a replay into a verified prefix. A full verification compares
+    /// every projection table; the owned delta path finishes in memory.
+    async fn finish_replay(
+        &self,
+        tx: &mut Transaction<'_>,
+        replay: ChainReplay,
+        full: bool,
+    ) -> Result<VerifiedPrefix> {
+        let ChainReplay {
+            head,
+            decisions,
+            legacy_worker_events,
+            supervised_worker_events,
+            boundary,
+            metadata,
+            identity,
+            workload,
+            broker_registry,
+            control_time_floor,
+            authority,
+        } = replay;
         ensure!(
             self.owned_source.is_none() || head.seq >= 2,
             "MySQL owned audit creation anchor is missing"
@@ -1222,10 +1431,6 @@ impl MysqlAuditStore {
             owned_authority::require_unused_projections(tx, source.version()).await?;
         }
         ensure!(
-            retains_confirmed_prefix,
-            "MySQL audit does not extend its confirmed prefix"
-        );
-        ensure!(
             boundary.is_some() == metadata.is_some(),
             "MySQL supervision boundary is missing"
         );
@@ -1233,34 +1438,39 @@ impl MysqlAuditStore {
             boundary.is_none() || legacy_worker_events == 0,
             "legacy worker execution crosses the MySQL supervision boundary"
         );
-        worker::verify_projections(
-            tx,
-            &self.namespace,
-            legacy_worker_events + supervised_worker_events,
-            decisions.worker_history(),
-        )
-        .await?;
+        if full {
+            worker::verify_projections(
+                tx,
+                &self.namespace,
+                legacy_worker_events + supervised_worker_events,
+                decisions.worker_history(),
+            )
+            .await?;
+        }
         let identity = match identity {
-            Some(identity) => Some(
+            Some(identity) if full => Some(
                 identity
                     .verify(tx, &self.control_collision_candidates)
                     .await?,
             ),
+            Some(identity) => Some(identity.trusted(&self.control_collision_candidates)?),
             None => None,
         };
         let workload = match workload {
-            Some(workload) => Some(
-                workload
-                    .verify(
-                        tx,
-                        control_time_floor.context("MySQL workload audit time floor is missing")?,
-                    )
-                    .await?,
-            ),
+            Some(workload) => {
+                let floor =
+                    control_time_floor.context("MySQL workload audit time floor is missing")?;
+                Some(if full {
+                    workload.verify(tx, floor).await?
+                } else {
+                    workload.trusted(floor)?
+                })
+            }
             None => None,
         };
         let broker_registry = match broker_registry {
-            Some(registry) => Some(registry.verify(tx).await?),
+            Some(registry) if full => Some(registry.verify(tx).await?),
+            Some(registry) => Some(registry.trusted()),
             None => None,
         };
         let prefix = VerifiedPrefix {
@@ -1289,12 +1499,30 @@ impl MysqlAuditStore {
         head: &AuditHead,
         observer: Option<&mut ReadObserver<'_>>,
     ) -> Result<(VerifiedPrefix, Option<supervision::Witness>)> {
-        let prefix = self.verify_bound(tx, bound, head, observer).await?;
+        let (prefix, _, origin) = self
+            .replay_bound_origin(tx, bound, prior, head, observer)
+            .await?;
+        Ok((prefix, origin))
+    }
+
+    async fn replay_bound_origin(
+        &self,
+        tx: &mut Transaction<'_>,
+        bound: Binding,
+        prior: Option<supervision::Witness>,
+        head: &AuditHead,
+        observer: Option<&mut ReadObserver<'_>>,
+    ) -> Result<(
+        VerifiedPrefix,
+        Option<ChainReplay>,
+        Option<supervision::Witness>,
+    )> {
+        let (prefix, replay) = self.replay_bound(tx, bound, head, observer).await?;
         let origin = match prior {
             Some(prior) if prior.retained(tx, prefix.boundary.as_ref()).await? => Some(prior),
             _ => None,
         };
-        Ok((prefix, origin))
+        Ok((prefix, replay, origin))
     }
 
     pub async fn verify(&self) -> Result<AuditHead> {
@@ -1657,10 +1885,17 @@ impl MysqlAuditStore {
         let mut proof_pending = true;
         // As for writes, the budget starts once the session is held.
         let mut confirmed = self.lock_confirmed().await?;
-        let result = timeout_at(Instant::now() + DEADLINE, async {
+        let startup = matches!(&projection, Some(ReadProjection::ControlProjections));
+        // Only an owned opening verifies the whole chain; it has its own bound.
+        let budget = if startup && self.owned_source.is_some() {
+            OPENING_DEADLINE
+        } else {
+            DEADLINE
+        };
+        let result = timeout_at(Instant::now() + budget, async {
             let verification_failure = |error| RequiredAuditVerificationFailed::tag(error, true);
             let prior = confirmed.origin.take();
-            let startup = matches!(&projection, Some(ReadProjection::ControlProjections));
+            let mut retained = confirmed.replay.take();
             let mut connection = self
                 .take_connection(&mut confirmed, startup)
                 .await
@@ -1690,10 +1925,39 @@ impl MysqlAuditStore {
                     .await
                     .map_err(verification_failure)?;
             }
-            let (prefix, origin) = self
-                .verify_bound_origin(&mut tx, bound, prior, &confirmed.head, observer)
-                .await
-                .map_err(verification_failure)?;
+            let (prefix, origin) = match retained.as_deref_mut() {
+                Some(replay) if !startup => {
+                    let prefix = self
+                        .resume_bound(&mut tx, bound, &confirmed.head, replay)
+                        .await
+                        .map_err(verification_failure)?;
+                    if let Some(observer) = observer {
+                        self.observe_verified_rows(&mut tx, &prefix.head, observer)
+                            .await
+                            .map_err(verification_failure)?;
+                    }
+                    let origin = match prior {
+                        Some(prior)
+                            if prior
+                                .retained(&mut tx, prefix.boundary.as_ref())
+                                .await
+                                .map_err(verification_failure)? =>
+                        {
+                            Some(prior)
+                        }
+                        _ => None,
+                    };
+                    (prefix, origin)
+                }
+                _ => {
+                    let (prefix, replay, origin) = self
+                        .replay_bound_origin(&mut tx, bound, prior, &confirmed.head, observer)
+                        .await
+                        .map_err(verification_failure)?;
+                    retained = replay.map(Box::new);
+                    (prefix, origin)
+                }
+            };
             proof_pending = false;
             let usage = match projection {
                 Some(ReadProjection::Quota(policy)) => Some(worker::usage(&mut tx, policy).await?),
@@ -1732,12 +1996,13 @@ impl MysqlAuditStore {
                     self.owned_source.is_some(),
                 )
             })?;
-            let retained = origin.is_some();
+            let witnessed = origin.is_some();
             confirmed.head = prefix.head.clone();
             confirmed.origin = origin;
+            confirmed.replay = retained;
             self.publish_control_collisions(&prefix);
             connection.retain(&mut confirmed);
-            Ok((prefix, usage, retained))
+            Ok((prefix, usage, witnessed))
         })
         .await;
         result.map_err(|_| {
@@ -2134,6 +2399,7 @@ impl MysqlAuditStore {
         let verification_failure =
             |error| RequiredAuditVerificationFailed::tag(error, proof_pending);
         let mut origin = confirmed.origin.take();
+        let mut retained = confirmed.replay.take();
         let mut connection = timeout_at(deadline, self.take_connection(&mut confirmed, false))
             .await
             .map_err(|_| verification_failure(MysqlProbeError::TimedOut.into()))?
@@ -2162,6 +2428,7 @@ impl MysqlAuditStore {
                     operation,
                     &confirmed.head,
                     &mut origin,
+                    &mut retained,
                     &mut workload_clock,
                     &mut proof_pending,
                 )
@@ -2198,6 +2465,7 @@ impl MysqlAuditStore {
                                 .map_err(|error| {
                                     RequiredAuditVerificationFailed::tag(error, true)
                                 })?;
+                            confirmed.replay = retained;
                             connection.retain(&mut confirmed);
                         }
                         if !owned || retain {
@@ -2252,6 +2520,9 @@ impl MysqlAuditStore {
             .map_err(|_| uncertain_commit(owned))?;
         confirmed.head = prepared.head;
         confirmed.origin = origin;
+        // The replay stays at the head it verified; the next operation
+        // verifies this commit's rows as its delta.
+        confirmed.replay = retained;
         connection.retain(&mut confirmed);
         Ok((prepared.stored, prepared.replayed))
     }
@@ -2262,6 +2533,7 @@ impl MysqlAuditStore {
         operation: Mutation<'_>,
         confirmed: &AuditHead,
         origin: &mut Option<supervision::Witness>,
+        replay: &mut Option<Box<ChainReplay>>,
         workload_clock: &mut Option<workload::ControlClock>,
         proof_pending: &mut bool,
     ) -> Result<PreparedWrite> {
@@ -2291,10 +2563,34 @@ impl MysqlAuditStore {
                 .prepare_bootstrap(tx, bound.head, confirmed, supervised)
                 .await;
         }
-        let (prefix, retained) = self
-            .verify_bound_origin(tx, bound, prior, confirmed, None)
-            .await
-            .map_err(verification_failure)?;
+        let (prefix, retained) = match replay.as_deref_mut() {
+            Some(chain) => {
+                let prefix = self
+                    .resume_bound(tx, bound, confirmed, chain)
+                    .await
+                    .map_err(verification_failure)?;
+                let origin = match prior {
+                    Some(prior)
+                        if prior
+                            .retained(tx, prefix.boundary.as_ref())
+                            .await
+                            .map_err(verification_failure)? =>
+                    {
+                        Some(prior)
+                    }
+                    _ => None,
+                };
+                (prefix, origin)
+            }
+            None => {
+                let (prefix, chain, origin) = self
+                    .replay_bound_origin(tx, bound, prior, confirmed, None)
+                    .await
+                    .map_err(verification_failure)?;
+                *replay = chain.map(Box::new);
+                (prefix, origin)
+            }
+        };
         *origin = retained;
         let collision = control_guard
             .map(|digest| prefix.control_credential_presence(&digest))
@@ -2665,6 +2961,20 @@ impl MysqlAuditStore {
         .await
         .map_err(driver_error)?;
         let persisted = binding(tx, STATE, self.expected_binding()).await?;
+        if self.owned_source.is_some() {
+            // Owned delta path: this transaction appended exactly these rows
+            // after a verified head; the next operation verifies them.
+            let last = tx
+                .query_first::<Option<i64>, _>("SELECT MAX(seq) FROM ai_guard_audit_event")
+                .await
+                .map_err(driver_error)?
+                .flatten();
+            ensure!(
+                persisted.head == *head && last == Some(head.seq),
+                "MySQL audit persistence differs from prepared event"
+            );
+            return Ok(());
+        }
         let prior = origin.take();
         let (durable, retained) = self
             .verify_bound_origin(tx, persisted, prior, confirmed, None)

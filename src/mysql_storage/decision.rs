@@ -119,7 +119,7 @@ pub(super) fn verify_projection(
 
 /// Collect the indexed receipts needed by worker replay as the verified
 /// audit prefix is streamed. This does not open a second snapshot.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ProjectionReplay {
     indexed: u64,
     workers: worker::DecisionHistory,

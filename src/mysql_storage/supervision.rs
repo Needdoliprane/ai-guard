@@ -13,6 +13,7 @@ pub struct MysqlSupervisionOrigin {
     pub fresh_origin_retained: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Boundary {
     seq: i64,
     hash: String,

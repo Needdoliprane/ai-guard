@@ -71,6 +71,7 @@ async fn schema_counts(tx: &mut Transaction<'_>) -> Result<(u64, u64)> {
     decode_row(row)
 }
 
+#[derive(Clone)]
 pub(super) struct Replay {
     genesis_seq: i64,
     genesis_hash: String,
@@ -515,6 +516,22 @@ impl Replay {
 
     /// The audit stream is drained and the worker projections have been
     /// verified in this transaction before querying historical worker state.
+    /// The projection rebuilt in memory after a full verification, extended
+    /// only by rows this owned Store committed under its source lock. The
+    /// tables and the issued workers are not read again; the next opening
+    /// verifies them in full.
+    pub(super) fn trusted(self, time_floor: DateTime<Utc>) -> Result<Verified> {
+        ensure!(self.seen_genesis, "MySQL workload genesis is missing");
+        let mut projection = Projection::default();
+        for (sequence, record) in &self.records {
+            projection.apply(record, *sequence)?;
+        }
+        Ok(Verified {
+            projection,
+            time_floor,
+        })
+    }
+
     pub(super) async fn verify(
         self,
         tx: &mut Transaction<'_>,

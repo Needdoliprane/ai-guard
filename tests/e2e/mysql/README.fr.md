@@ -345,6 +345,27 @@ Review autre qu’une incarnation ou un événement egress dans la chaîne est
 refusé. Un contrôle en échec
 n’écrit rien et la source reste fermée.
 
+L’ouverture vérifie toute la chaîne et chaque table de projection, hors de
+tout epoch du propriétaire, en 120 secondes au plus. Les opérations suivantes
+du même Store ne vérifient que leur delta dans le budget de 8 secondes : sous
+le verrou de la source, la ligne d’état de l’audit et la dernière ligne
+doivent être exactement la tête que ce Store a vérifiée et validée, seules
+les lignes qu’il a ajoutées depuis sont rejouées, et les projections sont
+terminées en mémoire. Tout autre changement de la tête, de la dernière ligne
+ou des octets de payload est refusé avec `OwnedSnapshotChanged` et ferme
+l’epoch.
+
+Limites publiées de cette vérification :
+
+- Une modification en place d’une ligne ancienne ou d’une projection par une
+  autre session disposant de droits DML n’est pas vue par le Store ouvert.
+  L’ouverture suivante la refuse.
+- Un droit, un trigger, un event ou une routine ajoutés après une ouverture
+  ne sont vus qu’à l’ouverture suivante.
+- Une copie plus ancienne du schéma restaurée sur le même UUID de serveur
+  n’est pas détectée : la V1 ne conserve aucun témoin de tête vérifiée hors
+  de la base.
+
 La session dédiée attend au plus 8 secondes un verrou de ligne ou de
 métadonnées extérieur. À l’annulation d’une opération ou à l’abandon de la
 session par le Store, celui-ci envoie `COM_QUIT` sous 2 secondes et ferme la

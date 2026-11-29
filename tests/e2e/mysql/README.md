@@ -337,6 +337,24 @@ no egress policy yet: `runner_review_bindings` and, in format 15, the five
 than an incarnation or an egress event in the chain is refused. A failed check
 writes nothing and the source stays closed.
 
+The opening verifies the whole chain and every projection table, outside
+any owner epoch, within 120 seconds. Later operations of the same Store
+verify only their delta within the 8-second budget: under the source lock,
+the audit state row and the last row must still be exactly the head that
+this Store verified and committed, only the rows it appended since are
+replayed, and the projections are finished in memory. Any other change of
+the head, the last row or the payload bytes is refused with
+`OwnedSnapshotChanged` and closes the epoch.
+
+Published limits of this verification:
+
+- An in-place change of an older row or projection by another session with
+  DML rights is not seen by the open Store. The next opening refuses it.
+- A grant, trigger, event or routine added after an opening is seen only by
+  the next opening.
+- A restored older copy of the schema on the same server UUID is not
+  detected: V1 keeps no verified-head witness outside the base.
+
 The dedicated session waits at most 8 seconds for an outside row or
 metadata lock. When an operation is cancelled or the Store drops the session,
 the Store sends `COM_QUIT` within 2 seconds and closes the socket. The

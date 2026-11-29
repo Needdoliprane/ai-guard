@@ -53,6 +53,7 @@ async fn schema_counts(tx: &mut Transaction<'_>) -> Result<(u64, u64)> {
     decode_row(row)
 }
 
+#[derive(Clone)]
 pub(super) struct Replay(prepared_broker_admin::Replay);
 pub(super) struct Verified(prepared_broker_admin::Replay);
 
@@ -108,6 +109,13 @@ impl Replay {
     ) -> Result<()> {
         self.0
             .observe(stored, tenant, namespace, previous_time_floor)
+    }
+
+    /// The registry replayed after a full verification, extended only by rows
+    /// this owned Store committed under its source lock; the next opening
+    /// compares the tables in full.
+    pub(super) fn trusted(self) -> Verified {
+        Verified(self.0)
     }
 
     pub(super) async fn verify(self, tx: &mut Transaction<'_>) -> Result<Verified> {

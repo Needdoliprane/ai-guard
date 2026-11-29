@@ -12,8 +12,8 @@ use agentsandbox::{
     model::{Event, StoredEvent},
     mysql_storage::{
         MysqlClientIdentity, MysqlCredentials, MysqlEndpoint, MysqlOwnedPreparationRequest,
-        audit::MysqlAuditStore, is_transport_failure, publish_owned_fresh_source,
-        verify_owned_audit_chain,
+        audit::{MysqlAuditStore, OwnedSnapshotChanged},
+        is_transport_failure, publish_owned_fresh_source, verify_owned_audit_chain,
     },
     redaction::Redactor,
 };
@@ -728,6 +728,93 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
         .await?;
         ensure!(chain.head_seq == 9 && chain.head_hash == second.hash);
         step("divergent Review projection refused by the opening and by History; restored");
+
+        // 12. After its full opening, the Store verifies only its delta under
+        // the owned lock. A head changed by another session closes the epoch;
+        // an in-place change of an older row is found by the next opening.
+        let changed = |error: &anyhow::Error| {
+            error
+                .chain()
+                .any(|cause| cause.is::<OwnedSnapshotChanged>())
+        };
+        let state = |delta: &str| {
+            format!(
+                "UPDATE `{}`.ai_guard_audit_state SET payload_bytes = payload_bytes {delta} \
+                 WHERE singleton = 1",
+                profile.database
+            )
+        };
+        let store = config.runtime_store(profile, &runtime, ids)?;
+        ensure!(store.verify_control_projections().await?.seq == 9);
+        ensure!(store.head().await? == 9 && store.head().await? == 9);
+        admin_conn.query_drop(state("+ 1")).await?;
+        let refused = store
+            .head()
+            .await
+            .expect_err("a head changed by another session must be refused");
+        let closed = store
+            .head()
+            .await
+            .expect_err("the closed epoch must refuse without a new session");
+        admin_conn.query_drop(state("- 1")).await?;
+        ensure!(
+            changed(&refused) && classify(&closed) == "epoch_closed",
+            "changed head: {}, then {}",
+            classify(&refused),
+            classify(&closed)
+        );
+        drop(store);
+        wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+        step("delta reads at seq 9; a head changed by another session closed the epoch");
+
+        let received: Vec<u8> = admin_conn
+            .query_first(format!(
+                "SELECT received_at FROM `{}`.ai_guard_audit_event WHERE seq = 7",
+                profile.database
+            ))
+            .await?
+            .context("event 7 is missing")?;
+        let mut altered = received.clone();
+        let last = altered.len() - 2;
+        altered[last] = if altered[last] == b'1' { b'2' } else { b'1' };
+        let rewrite = |value: &[u8]| {
+            format!(
+                "UPDATE `{}`.ai_guard_audit_event SET received_at = X'{}' WHERE seq = 7",
+                profile.database,
+                hex::encode(value)
+            )
+        };
+        let store = config.runtime_store(profile, &runtime, ids)?;
+        ensure!(store.verify_control_projections().await?.seq == 9);
+        admin_conn.query_drop(rewrite(&altered)).await?;
+        let live = store.head().await;
+        drop(store);
+        wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+        let reopened = config
+            .runtime_store(profile, &runtime, ids)?
+            .verify_control_projections()
+            .await;
+        wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+        admin_conn.query_drop(rewrite(&received)).await?;
+        ensure!(
+            live.as_ref().is_ok_and(|seq| *seq == 9),
+            "the live Store verifies only its delta"
+        );
+        let refused = reopened
+            .err()
+            .context("the next opening must find the in-place change")?;
+        ensure!(
+            format!("{refused:#}").contains("chain mismatch"),
+            "in-place change at reopening: {}",
+            classify(&refused)
+        );
+        let store = config.runtime_store(profile, &runtime, ids)?;
+        ensure!(store.verify_control_projections().await?.seq == 9);
+        drop(store);
+        wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+        step(
+            "in-place change of seq 7 unseen by the live Store, refused by the next opening; restored",
+        );
     }
 
     ensure!(

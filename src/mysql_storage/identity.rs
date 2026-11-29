@@ -68,6 +68,7 @@ async fn schema_counts(tx: &mut Transaction<'_>) -> Result<(u64, u64)> {
     decode_row(row)
 }
 
+#[derive(Clone)]
 pub(super) struct Replay {
     genesis_seq: i64,
     genesis_hash: String,
@@ -244,6 +245,35 @@ impl Replay {
                 "MySQL identity projection contains unexpected rows: {table}"
             );
             records.drop_result().await.map_err(driver_error)?;
+        }
+        Ok(Verified {
+            projection: self.projection,
+            known_digests,
+        })
+    }
+}
+
+impl Replay {
+    /// The projection replayed after a full verification, extended only by
+    /// rows this owned Store committed under its source lock. The tables are
+    /// not read again: an in-place change by another session is found at the
+    /// next opening, which verifies them in full.
+    pub(super) fn trusted(self, candidates: &BTreeMap<String, [u8; 32]>) -> Result<Verified> {
+        ensure!(self.seen_genesis, "MySQL identity genesis is missing");
+        let mut known_digests = BTreeSet::new();
+        if !candidates.is_empty() {
+            let mut projection = self.projection.rows(self.genesis_seq, &self.genesis_hash)?;
+            for row in projection
+                .remove(CREDENTIALS_TABLE)
+                .context("missing identity projection")?
+            {
+                let Some(ProjectionCell::Text(digest)) = row.get(CREDENTIAL_DIGEST_COLUMN) else {
+                    anyhow::bail!("invalid MySQL identity credential digest column");
+                };
+                if let Some(candidate) = candidates.get(digest) {
+                    known_digests.insert(*candidate);
+                }
+            }
         }
         Ok(Verified {
             projection: self.projection,
