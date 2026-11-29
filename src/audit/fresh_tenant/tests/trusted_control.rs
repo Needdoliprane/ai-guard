@@ -94,12 +94,15 @@ fn open_refusal(config: &Configuration, source_id: Uuid) -> anyhow::Result<Strin
     Ok(format!("{error:#}"))
 }
 
-/// The integrity or anchor refusals a tampered control genesis may meet.
-const GENESIS_REFUSALS: [&str; 4] = [
+/// The integrity or anchor refusals a tampered control genesis may meet: the
+/// origin reader, the chain, and the review authority's durable-source
+/// comparison (`ReviewAuthorityFailure::Mismatch`).
+const GENESIS_REFUSALS: [&str; 5] = [
     "tenant control genesis differs from its chained digest",
     "integrity violation",
     "audit integrity failure",
     "tenant genesis origins differ",
+    "human source authority differs from durable source",
 ];
 
 fn legacy_runner() -> PrincipalRefV1 {
@@ -343,7 +346,7 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
             GENESIS_REFUSALS
                 .iter()
                 .any(|expected| refusal.contains(expected)),
-            "{case}: {refusal}"
+            "assertion: {case} met an unnamed refusal: {refusal}"
         );
     }
     tamper(&genesis_payload, &genesis_hash, &genesis_hash)?;
