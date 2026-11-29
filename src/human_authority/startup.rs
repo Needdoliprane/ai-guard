@@ -64,6 +64,13 @@ pub enum HumanOwnedSourceOptions {
         policy: AuthenticationAuditPolicyV1,
         capacity_plan: AuthenticationCapacityPlanV1,
     },
+    /// An owned MySQL tenant source. The trusted loader builds the unopened
+    /// Store from the private registry; startup checks it against the
+    /// retained closure, opens it and records its Review incarnation.
+    #[cfg(feature = "mysql-storage")]
+    MysqlTenantStore {
+        tenant: std::sync::Arc<crate::tenant_store::MysqlTenant>,
+    },
 }
 
 pub struct HumanOwnedStartupRequest {
@@ -178,6 +185,15 @@ impl std::error::Error for NativeStore16StartupRefusal {}
 pub struct HumanOwnedStartupBundle {
     pub(crate) owner: OwnedHumanSources,
     pub(crate) stores: BTreeMap<Uuid, Store>,
+    /// Opened owned MySQL tenant sources, each with its retained token.
+    #[cfg(feature = "mysql-storage")]
+    pub(crate) mysql_stores: BTreeMap<
+        Uuid,
+        (
+            OwnedMysqlSourceToken,
+            std::sync::Arc<crate::tenant_store::MysqlTenant>,
+        ),
+    >,
     pub(crate) authentication: Option<AuthenticationAudit>,
     pub(crate) gateway_oidc: Option<(ResolvedHumanOidcPublicV1, PrivateFile)>,
     pub(crate) transferred: bool,
@@ -354,10 +370,22 @@ impl OwnedStartupPreparation {
             .sources
             .iter()
             .map(|source| source.source_id)
+            .chain(
+                request
+                    .configuration
+                    .mysql_sources
+                    .iter()
+                    .map(|source| source.source_id),
+            )
             .collect();
         ensure!(
             expected == request.sources.keys().copied().collect(),
             "human startup source union differs"
+        );
+        #[cfg(not(feature = "mysql-storage"))]
+        ensure!(
+            request.configuration.mysql_sources.is_empty(),
+            "owned MySQL sources require the mysql-storage feature"
         );
         for options in request.sources.values() {
             if let HumanOwnedSourceOptions::TenantStore {
@@ -558,15 +586,18 @@ impl HumanOwnedStartupBundle {
             };
             opened.push((source, opening, configuration, floor));
         }
-        let maximum = opened
-            .iter()
-            .map(|(_, _, _, floor)| *floor)
-            .max()
-            .ok_or_else(|| anyhow::anyhow!("empty human source union"))?;
-        ensure!(
-            chrono::Utc::now() >= maximum,
-            "human startup clock below durable floor"
-        );
+        // A MySQL source checks its own durable control time floor in the
+        // replay of its chain; file sources keep their shared floor here.
+        match opened.iter().map(|(_, _, _, floor)| *floor).max() {
+            Some(maximum) => ensure!(
+                chrono::Utc::now() >= maximum,
+                "human startup clock below durable floor"
+            ),
+            None => ensure!(
+                !owner.closure().mysql_sources.is_empty(),
+                "empty human source union"
+            ),
+        }
         let mut stores = BTreeMap::new();
         let mut authentication = None;
         for (source, opening, configuration, _) in opened {
@@ -592,12 +623,16 @@ impl HumanOwnedStartupBundle {
             }
             epoch.validate_source(&source)?;
         }
+        #[cfg(feature = "mysql-storage")]
+        let mysql_stores = open_owned_mysql_sources(&owner, &mut options, &check_preparation)?;
         for source in &owner.closure().sources {
             owner.source_token(source.source_id)?;
         }
         Ok(Self {
             owner,
             stores,
+            #[cfg(feature = "mysql-storage")]
+            mysql_stores,
             authentication,
             gateway_oidc: None,
             transferred: false,
@@ -677,6 +712,63 @@ impl HumanOwnedStartupBundle {
 /// write); the tenant stays inactive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ActivationFailed;
+
+/// Open each owned MySQL tenant source of the closure: the Store must target
+/// exactly the retained binding, its startup verification acquires the
+/// source's named lock and proves the catalogue and chain, its creation anchor
+/// must equal the closure's receipt, and the owner then records its Review
+/// incarnation under the write epoch.
+#[cfg(feature = "mysql-storage")]
+fn open_owned_mysql_sources(
+    owner: &OwnedHumanSources,
+    options: &mut BTreeMap<Uuid, HumanOwnedSourceOptions>,
+    check_preparation: &impl Fn() -> Result<()>,
+) -> Result<
+    BTreeMap<
+        Uuid,
+        (
+            OwnedMysqlSourceToken,
+            std::sync::Arc<crate::tenant_store::MysqlTenant>,
+        ),
+    >,
+> {
+    use crate::mysql_storage::audit::OwnedIncarnationRequestV1;
+    let mut opened = BTreeMap::new();
+    for descriptor in &owner.closure().mysql_sources {
+        check_preparation()?;
+        let token = owner.mysql_source_token(descriptor.source_id)?;
+        let Some(HumanOwnedSourceOptions::MysqlTenantStore { tenant }) =
+            options.remove(&descriptor.source_id)
+        else {
+            anyhow::bail!("source options kind differs");
+        };
+        let store = tenant.store();
+        store.require_owned_binding(descriptor)?;
+        tenant.block(store.verify_control_projections())?;
+        let state = tenant.block(store.owned_authority_state())?;
+        ensure!(
+            state.anchor_seq == descriptor.authority_marker_receipt.seq
+                && state.anchor_hash == descriptor.authority_marker_receipt.hash,
+            HumanAuthorityFailure::StorageBindingMismatch
+        );
+        let epoch = owner.try_write_epoch()?;
+        epoch.validate_mysql_source(&token)?;
+        let closure = token.closure();
+        tenant.block(store.append_owned_incarnation(&OwnedIncarnationRequestV1 {
+            operation_id: Uuid::new_v4(),
+            closure_id: closure.closure_id,
+            closure_revision: closure.closure_revision,
+            closure_digest: closure.closure_digest.clone(),
+            control_config_public_digest: closure.configuration.public_config_digest.clone(),
+            owner_incarnation: token.incarnation(),
+            expected_revision: state.revision,
+        }))?;
+        epoch.validate_mysql_source(&token)?;
+        opened.insert(descriptor.source_id, (token, tenant));
+    }
+    ensure!(options.is_empty(), "human startup source union differs");
+    Ok(opened)
+}
 
 impl Drop for HumanOwnedStartupBundle {
     fn drop(&mut self) {

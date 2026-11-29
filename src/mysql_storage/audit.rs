@@ -455,6 +455,14 @@ pub struct OwnedIncarnationRequestV1 {
     pub expected_revision: u64,
 }
 
+/// The verified creation anchor and current Review revision of a source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedAuthorityStateV1 {
+    pub anchor_seq: i64,
+    pub anchor_hash: String,
+    pub revision: u64,
+}
+
 /// The committed incarnation event and the revision it established.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnedIncarnationReceiptV1 {
@@ -2011,6 +2019,50 @@ impl MysqlAuditStore {
             seq: stored.seq,
             hash: stored.hash,
             replayed,
+        })
+    }
+
+    /// Check that this unopened or opened Store targets exactly the MySQL
+    /// source of a retained closure: endpoint, canonical schema, server,
+    /// format, source, installation, namespace and tenant.
+    pub fn require_owned_binding(
+        &self,
+        descriptor: &crate::human_authority::HumanMysqlSourceDescriptorV1,
+    ) -> Result<()> {
+        let source = self
+            .owned_source
+            .as_ref()
+            .context("MySQL owned binding requires an owned source")?;
+        let binding = &descriptor.storage_binding;
+        ensure!(
+            binding
+                .host
+                .eq_ignore_ascii_case(self.options.ip_or_hostname())
+                && binding.port == self.options.tcp_port()
+                && binding.schema == self.database
+                && binding.server_uuid == source.server()
+                && descriptor.required_format == u32::from(source.version())
+                && descriptor.source_id == source.source_id()
+                && descriptor.installation_id == source.installation_id()
+                && descriptor.durable_namespace_id.to_string() == self.namespace
+                && descriptor.tenant_id == self.tenant,
+            "MySQL owned Store differs from the retained source binding"
+        );
+        Ok(())
+    }
+
+    /// The creation anchor and Review revision recalculated from the verified
+    /// chain, for the owner that records the next incarnation.
+    pub async fn owned_authority_state(&self) -> Result<OwnedAuthorityStateV1> {
+        let (prefix, _, _) = self.read_verified(None, None).await?;
+        let authority = prefix
+            .authority
+            .as_ref()
+            .context("MySQL Review incarnation requires an owned source")?;
+        Ok(OwnedAuthorityStateV1 {
+            anchor_seq: authority.anchor().seq,
+            anchor_hash: authority.anchor().hash.clone(),
+            revision: authority.revision(),
         })
     }
 

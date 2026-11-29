@@ -1009,6 +1009,10 @@ pub(crate) mod owned_mysql {
                 .map_or(0, |(record, _)| record.revision)
         }
 
+        pub(crate) fn anchor(&self) -> &AuthorityReceiptV1 {
+            &self.anchor
+        }
+
         pub(crate) fn incarnation_receipt(&self) -> Option<&AuthorityReceiptV1> {
             self.incarnation.as_ref().map(|(_, receipt)| receipt)
         }

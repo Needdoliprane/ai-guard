@@ -57,6 +57,10 @@ impl OwnedAuditSource {
         self.0.source_id
     }
 
+    pub(super) fn installation_id(&self) -> Uuid {
+        self.0.installation_id
+    }
+
     /// Replay verifies the link before comparing the exact stored creation fact.
     pub(super) fn require_anchor(&self, encoded: &EncodedEvent, redactor: &Redactor) -> Result<()> {
         let request = &self.0;
