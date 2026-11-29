@@ -118,6 +118,16 @@ fn prepare(
     budget: u64,
     with_membership_operator: bool,
 ) -> anyhow::Result<(String, String)> {
+    prepare_with(root, budget, with_membership_operator, |_, _| {})
+}
+
+/// `prepare`, then `tweak(manifest, issuer)` before the fixture is written.
+fn prepare_with(
+    root: &std::path::Path,
+    budget: u64,
+    with_membership_operator: bool,
+    tweak: impl FnOnce(&mut Value, &str),
+) -> anyhow::Result<(String, String)> {
     let config: Value = serde_json::from_str(include_str!(
         "../../../docs/setup/sso/examples/gateway.https.json"
     ))?;
@@ -158,6 +168,7 @@ fn prepare(
             .push(operator);
     }
     manifest["capacity_plan"]["tenants"][0]["capacity"]["max_records"] = json!(budget);
+    tweak(&mut manifest, &issuer);
     crate::setup::prepare_owned_gateway_fixture(root, manifest)?;
     Ok((issuer, client))
 }
@@ -859,6 +870,8 @@ const OWNED_LAUNCH_PATH: &str = "/api/v1/human/owned/sessions/launch";
 
 /// Admitted OIDC sessions on a launch fixture, with one target provisioned on
 /// tenant A's offline catalog for both A launchers and the A member.
+type LogoutSlot = std::sync::Arc<std::sync::Mutex<Option<Result<Value, StatusCode>>>>;
+
 struct LaunchFixture {
     _files: tempfile::TempDir,
     root: std::path::PathBuf,
@@ -996,6 +1009,64 @@ impl LaunchFixture {
             Some(context),
         )
         .await
+    }
+
+    /// The registered session id of an admitted bearer.
+    fn session_id(&self, bearer: &str) -> Uuid {
+        self.state
+            .oidc
+            .as_ref()
+            .unwrap()
+            .registry
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .find(|session| session.proof.digest == raw_digest(bearer))
+            .map(|session| session.binding.session_id)
+            .unwrap()
+    }
+
+    /// Run the real owned logout of `bearer` inside the next owned Store
+    /// transaction, after the handler's checks, while that operation holds the
+    /// owner write epoch. Returns the slot that receives the logout response.
+    fn logout_at_commit(&self, bearer: &str) -> LogoutSlot {
+        let id = self.session_id(bearer);
+        let logged_out = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let state = self.state.clone();
+        let raw = bearer.to_owned();
+        let slot = logged_out.clone();
+        *self.state.human.before_session_commit.lock().unwrap() = Some(Box::new(move || {
+            let owned = state.owned_human.as_ref().unwrap();
+            let oidc = state.oidc.as_ref().unwrap();
+            let body: Logout =
+                serde_json::from_value(json!({"version":1,"authentication_id":id,"generation":1}))
+                    .unwrap();
+            let response = owned_native_logout(
+                &state,
+                owned,
+                oidc,
+                &axum::http::HeaderMap::new(),
+                body,
+                Some(&raw),
+                None,
+            );
+            *slot.lock().unwrap() = Some(response.map(|json| json.0).map_err(|e| e.0));
+        }));
+        logged_out
+    }
+
+    /// Retained launches of one tenant, read from its file.
+    fn launches(&self, tenant: &str) -> anyhow::Result<i64> {
+        let db = rusqlite::Connection::open_with_flags(
+            self.root.join(format!("tenants/{tenant}/audit.sqlite")),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        Ok(
+            db.query_row("SELECT COUNT(*) FROM session_launches", [], |row| {
+                row.get(0)
+            })?,
+        )
     }
 
     /// Retained preparations of one tenant, read from its file.
@@ -1175,40 +1246,8 @@ async fn owned_logout_landing_inside_a_prepare_rolls_it_back() -> anyhow::Result
         .admit("launcher", &["launcher"], "race-launcher")
         .await?;
     fixture.provision_target(&["launcher"])?;
-    let oidc = fixture.state.oidc.as_ref().unwrap().clone();
-    let id = oidc
-        .registry
-        .lock()
-        .unwrap()
-        .sessions
-        .values()
-        .find(|session| session.proof.digest == raw_digest(&launcher))
-        .map(|session| session.binding.session_id)
-        .unwrap();
-    // The real owned logout runs after the handler's checks, inside the Store
-    // transaction, while this prepare holds the owner write epoch.
-    let logged_out = std::sync::Arc::new(std::sync::Mutex::new(None));
-    {
-        let state = fixture.state.clone();
-        let raw = launcher.clone();
-        let logged_out = logged_out.clone();
-        *fixture.state.human.before_session_commit.lock().unwrap() = Some(Box::new(move || {
-            let owned = state.owned_human.as_ref().unwrap();
-            let oidc = state.oidc.as_ref().unwrap();
-            let body: Logout =
-                serde_json::from_value(json!({"version":1,"authentication_id":id,"generation":1}))
-                    .unwrap();
-            let response = owned_native_logout(
-                &state,
-                owned,
-                oidc,
-                &axum::http::HeaderMap::new(),
-                body,
-                Some(&raw),
-            );
-            *logged_out.lock().unwrap() = Some(response.map(|json| json.0).map_err(|e| e.0));
-        }));
-    }
+    let id = fixture.session_id(&launcher);
+    let logged_out = fixture.logout_at_commit(&launcher);
     let audited = tenant_a_audit(&fixture.root)?;
     assert_eq!(
         error_code(&fixture.prepare(&launcher, &context, Uuid::new_v4()).await?),
@@ -1274,7 +1313,7 @@ async fn admitted_oidc_bearer_is_refused_on_every_owned_route_outside_the_allowl
         crate::api::human::OWNED_OIDC_ROUTES
             .iter()
             .any(|(allowed, route)| {
-                allowed == method && template.strip_prefix("/api/v1") == Some(*route)
+                allowed == method && template.strip_prefix(crate::api::API_PREFIX) == Some(*route)
             })
     };
     // The routes table drives every human route; the session journey routes
@@ -1295,8 +1334,13 @@ async fn admitted_oidc_bearer_is_refused_on_every_owned_route_outside_the_allowl
     }
     for (method, template) in [
         ("POST", "/api/v1/human/owned/sessions/messages"),
+        ("POST", "/api/v1/human/admin/grants"),
         (
             "GET",
+            "/api/v1/human/owned/sessions/messages/{operation_id}",
+        ),
+        (
+            "HEAD",
             "/api/v1/human/owned/sessions/messages/{operation_id}",
         ),
         (
@@ -1336,7 +1380,330 @@ async fn admitted_oidc_bearer_is_refused_on_every_owned_route_outside_the_allowl
             );
         }
     }
+    // Control: without any bearer the routes that the owned route gate admits
+    // answer an authentication refusal, so the 503 above is the bearer gate's.
+    for (method, path) in [
+        ("GET", "/api/v1/human/events"),
+        ("POST", "/api/v1/human/owned/sessions/messages"),
+    ] {
+        let mut request = Request::builder().method(method).uri(path);
+        let body = if method == "POST" {
+            request = request.header("content-type", "application/json");
+            Body::from("{}")
+        } else {
+            Body::empty()
+        };
+        let response = fixture.public.clone().oneshot(request.body(body)?).await?;
+        assert_ne!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method} {path} is refused before authentication"
+        );
+    }
     assert_eq!(tenant_a_audit(&fixture.root)?, audited);
     assert_eq!(records()?, authenticated);
+    Ok(())
+}
+
+/// One owned fixture with its public and native routers.
+async fn owned_routers(
+    root: &std::path::Path,
+) -> anyhow::Result<(GatewayState, std::sync::Arc<OidcGateway>, Router, Router)> {
+    let state = crate::setup::open_owned_gateway_fixture(root)?;
+    let oidc = state.oidc.as_ref().unwrap().clone();
+    oidc.provider
+        .cache_test_signing_keys(&controlled::public_jwks())?;
+    let public = crate::api::gateway_router(state.clone());
+    let native = Router::new()
+        .nest("/auth/oidc", crate::api::oidc::routes())
+        .with_state(state.clone());
+    Ok((state, oidc, public, native))
+}
+
+fn owned_tempdir() -> anyhow::Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?)
+}
+
+/// An owed close holds back only the owned admissions of its own tenants, and
+/// a close whose durable session cannot settle is kept, never dropped.
+#[tokio::test]
+async fn an_owed_close_holds_back_only_its_own_tenants_admissions() -> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare_with(&root, 16, false, |manifest, issuer| {
+        manifest["tenants"][1]["identities"] = json!([{
+            "principal":{"kind":"human_oidc","issuer":issuer,"subject":"reader-b"},
+            "display_name":"Fixture B Reader","capabilities":["read_metadata"]}]);
+    })?;
+    let token = |subject: &str, id: &str| {
+        controlled::signed_token(&issuer, &client, subject, None, &["reader"], id, 300)
+    };
+    let (_state, oidc, public, native) = owned_routers(&root).await?;
+    let first = token("reader", "owed-a");
+    admit_native_session(&public, &native, &first).await?;
+    {
+        let mut registry = oidc.registry.lock().unwrap();
+        let session = registry
+            .sessions
+            .values()
+            .find(|session| session.proof.digest == raw_digest(&first))
+            .unwrap();
+        // A durable session that does not exist cannot settle.
+        let mut binding = session.binding.clone();
+        binding.session_id = Uuid::new_v4();
+        let tenants = session
+            .registry_tenants
+            .as_ref()
+            .map(|tenants| tenants.keys().collect());
+        let intention = record(
+            &oidc,
+            Action::Logout,
+            binding.session_id,
+            &binding.client_id,
+            Some(binding.principal.clone()),
+            None,
+            Uuid::new_v4(),
+        );
+        owe_owned_close(
+            &mut registry,
+            OwnedCloseDebt {
+                binding,
+                intention,
+                tenants,
+                since: Instant::now(),
+                reason: CloseDebtReason::InFlight,
+            },
+        );
+    }
+    admit_native_session(&public, &native, &token("reader-b", "free-b")).await?;
+    let ticket = call(
+        &public,
+        "/auth/oidc/native-intent",
+        None,
+        Some(json!({"version":1,"action":{"kind":"login"}})),
+    )
+    .await?
+    .1;
+    let refused = call(
+        &native,
+        "/auth/oidc/admit",
+        Some(&token("reader", "held-a")),
+        Some(json!({"version":1,"intent_id":ticket["intent_id"]})),
+    )
+    .await?;
+    assert_eq!(
+        error_code(&refused),
+        (StatusCode::SERVICE_UNAVAILABLE, json!("audit_unavailable"))
+    );
+    {
+        let registry = oidc.registry.lock().unwrap();
+        assert_eq!(registry.owned_close_debt.len(), 1);
+        let status = owned_close_debt_status(&registry);
+        assert_eq!(status["count"], 1);
+        assert_eq!(status["last_failure"], "durable_state_unsettled");
+        assert_eq!(status["latched"], false);
+    }
+    oidc.registry.lock().unwrap().owned_close_debt.clear();
+    admit_native_session(&public, &native, &token("reader", "after-a")).await?;
+    Ok(())
+}
+
+/// A concurrent read epoch only delays an owned logout: its close is recorded,
+/// not owed, while the reader releases the gate within the bounded wait.
+#[tokio::test]
+async fn owned_logout_waits_briefly_for_a_concurrent_read_epoch() -> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 16, false)?;
+    let first =
+        controlled::signed_token(&issuer, &client, "reader", None, &["reader"], "wait", 300);
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    let session = admit_native_session(&public, &native, &first).await?;
+    let id = Uuid::parse_str(session["authentication_id"].as_str().unwrap())?;
+    let owned = state.owned_human.as_ref().unwrap();
+    let reader = owned.owner.try_read_epoch()?;
+    let (logout, ()) = tokio::join!(
+        call(
+            &native,
+            "/auth/oidc/logout",
+            Some(&first),
+            Some(json!({"version":1,"authentication_id":id,"generation":1})),
+        ),
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drop(reader);
+        }
+    );
+    let (status, closed) = logout?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(closed["audit"], "recorded", "{closed}");
+    assert!(oidc.registry.lock().unwrap().owned_close_debt.is_empty());
+    owned.inspect_authentication_for_test(|audit, access| {
+        assert_eq!(
+            audit.session_current_owned(access, id)?.unwrap().state,
+            SessionState::Closed {
+                reason: Reason::UserRequested
+            }
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// An expired owned bearer is refused from memory, before any Auth5 read:
+/// with the exclusive gate held, a read would answer 503 instead.
+#[tokio::test]
+async fn an_expired_owned_bearer_is_refused_before_any_auth5_read() -> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 16, false)?;
+    let first = controlled::signed_token(
+        &issuer,
+        &client,
+        "reader",
+        None,
+        &["reader"],
+        "expired",
+        300,
+    );
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    admit_native_session(&public, &native, &first).await?;
+    oidc.registry
+        .lock()
+        .unwrap()
+        .sessions
+        .values_mut()
+        .find(|session| session.proof.digest == raw_digest(&first))
+        .unwrap()
+        .proof
+        .deadline = Instant::now();
+    let gate = state
+        .owned_human
+        .as_ref()
+        .unwrap()
+        .owner
+        .try_write_epoch()?;
+    let refused = call(&public, "/api/v1/human/identity", Some(&first), None).await?;
+    drop(gate);
+    assert_eq!(
+        error_code(&refused),
+        (StatusCode::UNAUTHORIZED, json!("credential_invalid"))
+    );
+    Ok(())
+}
+
+/// The owned profile serves no native refresh: an admitted session's refresh
+/// is refused before any registry or ledger change.
+#[tokio::test]
+async fn an_admitted_owned_session_cannot_start_a_native_refresh() -> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 16, false)?;
+    let first = controlled::signed_token(
+        &issuer,
+        &client,
+        "reader",
+        None,
+        &["reader"],
+        "refresh",
+        300,
+    );
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    let session = admit_native_session(&public, &native, &first).await?;
+    let id = Uuid::parse_str(session["authentication_id"].as_str().unwrap())?;
+    let owned = state.owned_human.as_ref().unwrap();
+    let records = || {
+        owned.inspect_authentication_for_test(|audit, access| {
+            Ok(audit.verify_owned(access)?.records)
+        })
+    };
+    let before = records()?;
+    let (status, _) = call(
+        &public,
+        "/auth/oidc/native-intent",
+        Some(&first),
+        Some(
+            json!({"version":1,"action":{"kind":"refresh","authentication_id":id,"generation":1}}),
+        ),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    {
+        let registry = oidc.registry.lock().unwrap();
+        let session = registry.sessions.get(&id.to_string()).unwrap();
+        assert!(!session.rotating && session.pending_refresh.is_none());
+    }
+    assert_eq!(records()?, before);
+    Ok(())
+}
+
+/// A logout landing inside a launch rolls the launch back: no launch row, no
+/// grant and no audit event; the preparation stays retained.
+#[tokio::test]
+async fn owned_logout_landing_inside_a_launch_rolls_it_back() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let (launcher, context) = fixture
+        .admit("launcher", &["launcher"], "launch-race")
+        .await?;
+    fixture.provision_target(&["launcher"])?;
+    let operation = Uuid::new_v4();
+    let (status, prepared) = fixture.prepare(&launcher, &context, operation).await?;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let logged_out = fixture.logout_at_commit(&launcher);
+    let audited = tenant_a_audit(&fixture.root)?;
+    let launch = json!({"version":1,"operation_id":Uuid::new_v4(),"launch_target_id":fixture.target,
+        "expected_target_revision":1,"preparation_operation_id":operation,
+        "preparation_input_hash":prepared["input_hash"]});
+    assert_eq!(
+        error_code(
+            &call_with_context(
+                &fixture.public,
+                OWNED_LAUNCH_PATH,
+                Some(&launcher),
+                Some(launch),
+                Some(&context),
+            )
+            .await?
+        ),
+        (StatusCode::FORBIDDEN, json!("context_revoked"))
+    );
+    assert_eq!(
+        logged_out.lock().unwrap().take(),
+        Some(Ok(
+            json!({"version":1,"local_session":"closed","provider_logout":"not_attempted","audit":"unavailable"})
+        ))
+    );
+    assert_eq!(tenant_a_audit(&fixture.root)?, audited);
+    assert_eq!(fixture.launches("tenant-a")?, 0);
+    assert_eq!(
+        fixture.preparations("tenant-a")?,
+        vec![fixture.principal("launcher").key()?]
+    );
+    Ok(())
+}
+
+/// The registry is re-checked immediately before COMMIT: an OIDC session
+/// withdrawn there is its own refusal, distinct from a revoked local identity.
+#[tokio::test]
+async fn an_oidc_session_withdrawn_just_before_commit_is_its_own_refusal() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let (launcher, context) = fixture
+        .admit("launcher", &["launcher"], "withdrawn")
+        .await?;
+    fixture.provision_target(&["launcher"])?;
+    let key = fixture.session_id(&launcher).to_string();
+    let oidc = fixture.state.oidc.as_ref().unwrap().clone();
+    *fixture.state.human.before_session_commit.lock().unwrap() = Some(Box::new(move || {
+        oidc.registry.lock().unwrap().sessions.remove(&key);
+    }));
+    let audited = tenant_a_audit(&fixture.root)?;
+    assert_eq!(
+        error_code(&fixture.prepare(&launcher, &context, Uuid::new_v4()).await?),
+        (StatusCode::UNAUTHORIZED, json!("oidc_session_closed"))
+    );
+    assert_eq!(tenant_a_audit(&fixture.root)?, audited);
+    assert!(fixture.preparations("tenant-a")?.is_empty());
     Ok(())
 }

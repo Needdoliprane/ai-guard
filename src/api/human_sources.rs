@@ -374,6 +374,33 @@ impl OwnedHumanGateway {
             source,
         })
     }
+    /// Wait, bounded and fairly, for the exclusive epoch of an owned
+    /// authentication write. A logout takes it before its blocking close so
+    /// that concurrent reads, which only delay it, do not turn the close into
+    /// a debt. `None` keeps the non-waiting path of `authentication_write`.
+    pub(super) async fn authentication_write_epoch(
+        &self,
+    ) -> Option<crate::human_authority::HumanSourcesWriteEpoch> {
+        self.check().ok()?;
+        self.authentication.as_ref()?;
+        self.owner.write_epoch().await.ok()
+    }
+    pub(super) fn authentication_write_with(
+        &self,
+        epoch: Option<crate::human_authority::HumanSourcesWriteEpoch>,
+    ) -> ApiResult<OwnedAuthenticationWrite<'_>> {
+        let Some(epoch) = epoch else {
+            return self.authentication_write();
+        };
+        self.check()?;
+        let (_, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
+        AuthenticationSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
+        Ok(OwnedAuthenticationWrite {
+            gateway: self,
+            epoch,
+            source,
+        })
+    }
     fn begin_close(&self) {
         self.coverage.store(CLOSING, Ordering::Release);
         self.usages.fetch_or(CLOSED, Ordering::AcqRel);

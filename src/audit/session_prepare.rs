@@ -520,6 +520,7 @@ impl Store {
     /// together. Prepare creates no grant, reservation or claim. An exact replay
     /// returns the original receipt to the still-authorized initiator. Divergent
     /// intent under the same operation is a conflict; revocation closes the replay.
+    #[cfg(test)]
     pub(crate) fn modern_session_launch_prepare(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
@@ -647,6 +648,7 @@ impl Store {
     /// This proves the durable launch authority and grant. The supervised worker
     /// admission and the runtime-observed start are the broker's separate effect,
     /// reconciled against this binding; they are not fabricated here.
+    #[cfg(test)]
     pub(crate) fn modern_session_launch(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,

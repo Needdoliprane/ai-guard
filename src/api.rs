@@ -1043,7 +1043,7 @@ fn gateway_base_router(state: GatewayState) -> Router {
         .route("/api/v1/status", get(gateway_build_status))
         .nest("/auth/oidc", oidc::routes())
         .nest(
-            "/api/v1",
+            API_PREFIX,
             routes
                 .clone()
                 .route("/control/events", post(ingest_control_event))
@@ -1078,6 +1078,9 @@ async fn gateway_build_status() -> Json<crate::build_identity::BuildStatusV1> {
         crate::build_identity::Component::Gateway,
     ))
 }
+
+/// Mount point of the versioned gateway API, shared by the human route checks.
+pub(super) const API_PREFIX: &str = "/api/v1";
 
 async fn gateway_health(State(state): State<GatewayState>) -> (StatusCode, Json<Value>) {
     let available = state.valid_credentials

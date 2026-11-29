@@ -107,9 +107,28 @@ pub(super) fn failure(
         Json(json!({"error":{"code":code,"message":message,"retry_action":retry}})),
     )
 }
+/// An admitted OIDC session left the registry (logout) before this operation
+/// committed. Distinct from a revoked local identity.
+#[derive(Debug)]
+pub(super) struct OidcSessionClosed;
+impl std::fmt::Display for OidcSessionClosed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the OIDC session was closed before commit")
+    }
+}
+impl std::error::Error for OidcSessionClosed {}
+
 pub(super) fn store_failure(error: anyhow::Error) -> (StatusCode, Json<Value>) {
     if let Some(response) = super::audit_capacity_failure(&error) {
         return response;
+    }
+    if error.downcast_ref::<OidcSessionClosed>().is_some() {
+        return failure(
+            StatusCode::UNAUTHORIZED,
+            "oidc_session_closed",
+            "The OIDC session was closed before this operation committed; nothing was recorded.",
+            "authenticate",
+        );
     }
     match error.downcast_ref::<IdentityFailureV1>() {
         Some(IdentityFailureV1::MigrationRequired) => failure(
@@ -524,7 +543,7 @@ enum OwnedBearer {
     LocalOrAdmittedOidc,
 }
 /// Mount point of `routes()` in the gateway router.
-const HUMAN_API_PREFIX: &str = "/api/v1";
+const HUMAN_API_PREFIX: &str = super::API_PREFIX;
 const IDENTITY_ROUTE: &str = "/human/identity";
 const RESOURCES_ROUTE: &str = "/human/resources";
 const SESSION_PREPARE_ROUTE: &str = "/human/owned/sessions/prepare";
@@ -550,6 +569,7 @@ fn owned_oidc_route(method: &axum::http::Method, matched: &str) -> bool {
             .any(|(allowed, route)| allowed == method && *route == path)
     })
 }
+#[cfg(test)]
 fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<VerifiedHuman> {
     authenticate_request(state, headers, OwnedBearer::LocalOnly)
 }
@@ -1028,13 +1048,17 @@ fn session_still_authorized(
     context
         .ensure_valid()
         .map_err(|_| IdentityFailureV1::ContextRevoked)?;
+    // Linearization point: the registry is re-checked immediately before
+    // COMMIT. A logout that removes the session after this check, while the
+    // COMMIT itself runs, does not undo this one committed operation; it closes
+    // every later one.
     if let HumanProofSource::Oidc(session) = &proof.source
         && !state
             .oidc
             .as_ref()
             .is_some_and(|oidc| oidc.owned_session_admitted(session))
     {
-        return Err(IdentityFailureV1::IdentityRevoked.into());
+        return Err(OidcSessionClosed.into());
     }
     Ok(())
 }

@@ -90,8 +90,12 @@ session vérifiée que pour les tests et une activation future. Une telle
 session lit l’identité et les ressources, prépare et lance des sessions
 avec l’autorisation du mode local ; messages et conversation restent
 réservés au credential local. La déconnexion retire d’abord l’accès,
-même sans audit disponible, et la clôture est inscrite avant la prochaine
-admission owned. [Session OIDC
+même sans audit disponible ou avec l’epoch d’écriture occupé ; la clôture
+est alors due et inscrite par la prochaine admission ou déconnexion owned.
+Seules les admissions du tenant qui la doit l’attendent. Un redémarrage
+perd une clôture due (la session durable reste `Active` jusqu’à la
+réconciliation au démarrage, écart ouvert), et un epoch occupé peut
+élargir cet écart. [Session OIDC
 admise](../../api.md#session-oidc-native-admise-sur-un-profil-owned--admitted-native-oidc-session-on-an-owned-profile)
 
 ## Référence SSO et procédures historiques
@@ -516,6 +520,25 @@ Un nouveau travail est refusé avec `429 capacity_exhausted` lorsque sa borne de
 Read admet quatre leases Store simultanés par tenant pour les profils/pages et une source humaine connue. Source et contexte sélectionné doivent tous deux obtenir leur admission ; s'il s'agit du même Store, le segment réutilise son permis vivant. Les métadonnées initiales de résolution/collision ont une borne Discovery distincte de quatre sondes par tenant consulté. Le pool partagé d'authentification initiale admet seize tâches. Les sondes Discovery voisines effectuées dans des segments Control, Read ou cleanup conservent la borne globale de leur appelant ; elles ne repassent pas par le pool initial. Leur borne Discovery par Store reste applicable. Une sonde refusée reste indisponible, sans prouver l'absence d'un binding. Les collisions lisibles restent vérifiées dynamiquement ; un voisin indisponible ne donne aucune authentification implicite de la source. Le runner résolu utilise son lease Control existant pour son propre Store sans dépendre de la capacité Discovery de sa source. Ces classes sont distinctes : quatre permis Read ne couvrent pas toutes les I/O d'authentification.
 
 Le gateway réserve avant mutation une capacité bornée de complétion/nettoyage du refresh, y compris pour les tâches qui attendront un worker bloquant. La complétion normale réutilise cette réserve. Si le traitement du refresh par le gateway est annulé, la génération pending/rotating reste refusée pendant le nettoyage différé. Celui-ci vérifie session, génération, opération et reçu d'audit exacts pour qu'une tâche retardée ne ferme pas une rotation plus récente. Un arrêt du runtime peut empêcher une tâche en queue de s'exécuter : l'annulation ne garantit pas de résultat terminal durable et ne déclenche aucun accès SQLite synchrone de secours. L'autorité pending reste inutilisable. Après redémarrage, les admissions vivantes sont perdues : reconnectez-vous avec un nouveau token sans réutiliser une ancienne génération pending. Ces mécanismes ne purgent ni ne réparent un audit plein.
+
+### Capacité de clôture des sessions (parts V4)
+
+Dès sa première intention durable, une admission vérifiée réserve dans la
+part de son tenant la clôture de la session qu’elle peut ouvrir : deux
+enregistrements (l’intention Logout ou Expiration et son terminal) et la
+borne exacte de ces deux entrées, calculée depuis l’émetteur, le client et le
+principal de la session (quelques kilo-octets pour une identité ordinaire).
+La session admise conserve cette réserve jusqu’au début de sa clôture ; la
+promesse terminale de la clôture réserve alors cette même borne au lieu des
+32 768 octets généraux. Les admissions et renouvellements suivants ne
+peuvent donc jamais prendre la place dont une déconnexion a besoin. Une
+admission refusée la libère. Le coût d’une session sur sa durée de vie ne
+change pas ; seule la concurrence de pointe change : chaque session ouverte
+retient deux enregistrements et sa borne de clôture. La réouverture
+reconstruit ces réserves depuis l’historique validé, sans changement de
+format. Dimensionner `max_records` et `max_serialized_bytes`
+pour les sessions ouvertes simultanément attendues, en plus de leur
+historique engagé.
 
 ### Capacité d'audit terminal du refresh
 

@@ -50,6 +50,13 @@ struct Session {
     // It never authorizes a request and is unrelated to GatewayState indices.
     registry_tenants: Option<VerifiedRegistryTenants>,
 }
+/// Expiry, absolute deadline, created age and idle bound of one session.
+fn session_fresh(session: &Session) -> bool {
+    session.proof.expires_at > chrono::Utc::now().timestamp()
+        && session.proof.deadline > Instant::now()
+        && session.created.elapsed() < Duration::from_secs(3600)
+        && session.used.elapsed() < Duration::from_secs(900)
+}
 struct PendingRefresh {
     record: AuthenticationRecordV1,
     receipt: AuthenticationReceiptV1,
@@ -120,12 +127,15 @@ struct Registry {
     native: HashMap<Uuid, NativeIntent>,
     rate: Option<gateway::StartWindow>,
     tenant_limits: Option<RegistryTenantLimits>,
-    /// Owned logout closes not yet recorded in Auth5. Access was removed first
-    /// (revocation-first logout); each close is settled before new access opens.
+    /// Owned logout closes not yet recorded in Auth5, registered when access
+    /// is removed (revocation-first logout). Only the admissions of an owing
+    /// tenant wait for them.
     owned_close_debt: Vec<gateway::OwnedCloseDebt>,
-    /// A full debt could not retain a close: owned admissions stay refused for
-    /// the life of this process.
-    owned_close_debt_overflow: bool,
+    /// Tenants whose close could not even be retained (beyond the bound):
+    /// their owned admissions stay refused for the life of this process.
+    owned_close_latched: Vec<registry::RegistryTenantKey>,
+    owned_close_latched_all: bool,
+    owned_close_last_failure: Option<gateway::CloseDebtReason>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -385,15 +395,17 @@ impl OidcGateway {
     ) -> ApiResult<OidcHumanProof> {
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         // Unknown input cannot select an Auth5 source or a tenant. Without an
-        // admitted session in this process it is an invalid credential, told
-        // apart from an outage, and decided before any source is read.
+        // admitted session in this process, or once it has expired, it is an
+        // invalid credential, told apart from an outage, and decided before
+        // any source is read. An expired owned session keeps its registry slot
+        // until its logout or a restart: there is no owned reap.
         if !self
             .registry
             .lock()
             .map_err(|_| audit_unavailable())?
             .sessions
             .values()
-            .any(|s| s.proof.digest == digest)
+            .any(|session| session.proof.digest == digest && session_fresh(session))
         {
             return Err(credential_invalid());
         }
@@ -414,11 +426,7 @@ impl OidcGateway {
             .values_mut()
             .find(|session| session.proof.digest == digest)
             .ok_or_else(credential_invalid)?;
-        if session.proof.expires_at <= chrono::Utc::now().timestamp()
-            || session.proof.deadline <= Instant::now()
-            || session.created.elapsed() >= Duration::from_secs(3600)
-            || session.used.elapsed() >= Duration::from_secs(900)
-        {
+        if !session_fresh(session) {
             return Err(credential_invalid());
         }
         if session.proof.mapping_revision != self.config.mapping.revision {
@@ -565,16 +573,21 @@ async fn status(State(state): State<GatewayState>, headers: HeaderMap) -> ApiRes
         .await
 }
 fn status_sync(State(state): State<GatewayState>, headers: HeaderMap) -> ApiResult<Response> {
-    let response = Json(match &state.oidc {
-        Some(oidc) => json!({"version":1,"enabled":true,"issuer":oidc.config.provider.issuer,"provider_label":oidc.config.provider_label}),
+    let mut body = match &state.oidc {
+        Some(oidc) => {
+            json!({"version":1,"enabled":true,"issuer":oidc.config.provider.issuer,"provider_label":oidc.config.provider_label})
+        }
         None => json!({"version":1,"enabled":false}),
-    }).into_response();
+    };
     if let Some(oidc) = &state.oidc {
         if !public_status_origin(&headers, &oidc.config.web_origin) {
             return Err(origin_denied());
         }
         let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
-        gateway::reap(oidc, &mut registry)?;
+        // Owned sessions are never reaped through the legacy ledger.
+        if state.owned_human.is_none() {
+            gateway::reap(oidc, &mut registry)?;
+        }
         if registry.transactions.len()
             + registry.deliveries.len()
             + registry.native.len()
@@ -583,10 +596,14 @@ fn status_sync(State(state): State<GatewayState>, headers: HeaderMap) -> ApiResu
         {
             return Err(capacity());
         }
+        if state.owned_human.is_some() {
+            // Counts, ages and a reason only: never a session or a person.
+            body["owned_close_debt"] = gateway::owned_close_debt_status(&registry);
+        }
         drop(registry);
         correlation_cookie(&headers)?;
     }
-    Ok(response)
+    Ok(Json(body).into_response())
 }
 async fn cli_profile(State(state): State<GatewayState>) -> ApiResult<Json<Value>> {
     if state.owned_human.is_some() && state.oidc.is_some() {
