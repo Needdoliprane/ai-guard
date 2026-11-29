@@ -82,8 +82,7 @@ fn legacy_runner() -> PrincipalRefV1 {
     }
 }
 
-/// Read through the Store's own connection: a second SQLite handle on the
-/// file while the owned startup holds it would disturb the owner itself.
+/// The audit head and identity operation count, on the Store's own connection.
 fn head(store: &Store) -> anyhow::Result<(i64, i64)> {
     let db = store.db.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
     Ok(db.query_row(
@@ -140,6 +139,9 @@ fn native_identity_writes_admit_only_the_installer_of_this_installation() -> any
     let after = head(store)?;
     assert!(receipt.audit_seq > before.0 && after.0 >= receipt.audit_seq);
     assert_eq!(after.1, before.1 + 1);
+    // The source token keeps the owner, and its lock, alive: release both
+    // before the reopen below acquires the owner again.
+    drop(token);
     drop(opened);
 
     // The attributed record is the exact declared installer, and the owned
