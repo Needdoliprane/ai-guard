@@ -26,6 +26,8 @@ pub(crate) mod classify;
 pub mod cli;
 pub mod failure;
 pub(crate) mod ledger;
+#[cfg(test)]
+mod native_tests;
 pub mod policy;
 mod seal;
 pub(crate) mod snapshot;
