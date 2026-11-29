@@ -1399,7 +1399,22 @@ fn assert_replay_refuses_forged_settlement(
         let tx = store
             .begin_checked_scoped(&mut db, access, StoreOperationClass::Business)
             .unwrap();
-        store.persist_supervision_record(&tx, &record).unwrap();
+        // Append the forged event and its control projection directly,
+        // bypassing write-time `overlay.apply`, to exercise audit replay.
+        let event = admission_codec::event(&record, Some(&worker.launch.session_id)).unwrap();
+        let (prepared, payload) = store.prepare_event(event).unwrap();
+        admission_codec::require_prepared(&prepared, &record, &store.redactor).unwrap();
+        let stored = store.append_in_transaction(&tx, prepared, payload).unwrap();
+        let mutation_row = mutation_row_for(&stored, &record).unwrap();
+        store
+            .write_control_projection(
+                &tx,
+                record.worker_record.as_ref().unwrap(),
+                false,
+                &stored,
+                mutation_row,
+            )
+            .unwrap();
         let error = validate(&tx).unwrap_err();
         assert_eq!(
             error.downcast_ref::<ControlFailure>(),
