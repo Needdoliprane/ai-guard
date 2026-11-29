@@ -399,12 +399,9 @@ pub(crate) fn prepare_oidc_from_retained(
 ) -> Result<PreparedOidcFile> {
     use agentsandbox::control_fs::absolute_path;
     let path = held.path().to_owned();
-    let file: OidcFile = agentsandbox::human_authority::migration::operator::decode_closed(
-        held.bytes(),
-        1_048_576,
-        256,
-    )
-    .context("Invalid OIDC gateway file")?;
+    let file: OidcFile =
+        agentsandbox::human_authority::private_input::decode_closed(held.bytes(), 1_048_576, 256)
+            .context("Invalid OIDC gateway file")?;
     anyhow::ensure!(
         matches!(
             (

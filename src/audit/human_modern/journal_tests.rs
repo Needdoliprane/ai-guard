@@ -1,29 +1,18 @@
 //! Targeted real checked-Store behavior. All execution remains NOT_RUN.
 use super::*;
-use crate::human_authority::migration::{MigratedHumanSources, tests::Fixture};
+use crate::human_authority::native_fixture::{NativeFixture, NativeOpened};
 
-fn change(change: IdentityChangeV1) -> IdentityMutationV1 {
-    IdentityMutationV1 {
-        version: 1,
-        operation_id: uuid::Uuid::new_v4().to_string(),
-        actor: PrincipalRefV1::LegacyControl {
-            credential_id: "synthetic-journal-store-control".into(),
-            role: LegacyControlRoleV1::Runner,
-        },
-        change,
-    }
-}
-
-fn fixture() -> (Fixture, String, String) {
-    let fixture = Fixture::new();
-    let store = fixture.legacy_store("B");
+fn fixture() -> (NativeFixture, String, String) {
+    let fixture = NativeFixture::new_owned();
+    let opened = fixture.open();
     let mut ids = Vec::new();
     for resource in ["store-first-b", "store-second-b"] {
         let mut event = Event::new("fixture.owned-journal");
         event.session_id = Some(resource.into());
-        ids.push(store.append(event).unwrap().event.id);
-        store
-            .mutate_identity(&change(IdentityChangeV1::ResourceGrant {
+        ids.push(opened.seed_events("B", vec![event])[0].event.id.clone());
+        opened.mutate_identity(
+            "B",
+            IdentityChangeV1::ResourceGrant {
                 expected_revision: 0,
                 grant: ResourceGrantV1 {
                     version: 1,
@@ -38,27 +27,15 @@ fn fixture() -> (Fixture, String, String) {
                     active: true,
                     shares: Vec::new(),
                 },
-            }))
-            .unwrap();
+            },
+        );
     }
+    drop(opened);
     (fixture, ids.remove(0), ids.remove(0))
 }
 
-fn read<T>(
-    bundle: &MigratedHumanSources,
-    work: impl FnOnce(&Store, &HumanSourceAccess<'_>) -> T,
-) -> T {
-    let descriptor = bundle
-        .owner()
-        .closure()
-        .sources
-        .iter()
-        .find(|source| source.tenant_id.as_deref() == Some("B"))
-        .unwrap();
-    let source = bundle.owner().source_token(descriptor.source_id).unwrap();
-    let epoch = bundle.owner().try_read_epoch().unwrap();
-    let access = HumanSourceAccess::read(&epoch, &source).unwrap();
-    work(bundle.store(descriptor.source_id).unwrap(), &access)
+fn read<T>(opened: &NativeOpened, work: impl FnOnce(&Store, &HumanSourceAccess<'_>) -> T) -> T {
+    opened.read("B", work)
 }
 
 fn scope(
@@ -94,7 +71,7 @@ fn metadata() -> HumanEventFilterV1 {
 #[test]
 fn metadata_events_rejects_non_list_filters_before_read_audit() {
     let (fixture, _, _) = fixture();
-    let bundle = fixture.migrated();
+    let bundle = fixture.open();
     read(&bundle, |store, access| {
         let scope = scope(store, access, fixture.principal());
         let before = audit_head(&store.db.lock().unwrap()).unwrap();
@@ -155,7 +132,7 @@ fn metadata_events_rejects_non_list_filters_before_read_audit() {
 #[test]
 fn metadata_events_retains_requested_snapshot_upper_bound() {
     let (fixture, first, second) = fixture();
-    let bundle = fixture.migrated();
+    let bundle = fixture.open();
     // Fresh owner epoch per phase; the two-second bound is never reused.
     let (scope, upper) = read(&bundle, |store, access| {
         let scope = scope(store, access, fixture.principal());
@@ -207,7 +184,7 @@ fn metadata_events_retains_requested_snapshot_upper_bound() {
 #[test]
 fn metadata_events_own_busy_restores_timeout_and_preserves_health() {
     let (fixture, _, _) = fixture();
-    let bundle = fixture.migrated();
+    let bundle = fixture.open();
     // Each phase acquires a fresh owner epoch so the production two-second
     // bound is never reused across the whole scenario; the Busy mechanism
     // (held store lock / immediate connection) and every assertion are kept.
@@ -298,20 +275,12 @@ fn metadata_events_own_busy_restores_timeout_and_preserves_health() {
 #[test]
 fn metadata_events_sqlite_audit_full_preserves_head_quota_and_usage() {
     let (fixture, _, _) = fixture();
-    let bundle = fixture.migrated();
+    let bundle = fixture.open();
     // Profile auditing and scope resolution precede the logical page cap.
     let scope = read(&bundle, |store, access| {
         scope(store, access, fixture.principal())
     });
-    let source_id = bundle
-        .owner()
-        .closure()
-        .sources
-        .iter()
-        .find(|source| source.tenant_id.as_deref() == Some("B"))
-        .unwrap()
-        .source_id;
-    let store = bundle.store(source_id).unwrap();
+    let store = bundle.store("B");
     store
         .db
         .lock()

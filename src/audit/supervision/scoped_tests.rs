@@ -1,6 +1,7 @@
-//! Real full-union migration; no SQL creates a positive modern authority.
+//! Owned supervision reads and access-epoch refusals on native Stores;
+//! claim-backup checks remain on the legacy control fixture until slice 2.
 use super::*;
-use crate::human_authority::{HumanAuthorityFailure, migration::tests::Fixture};
+use crate::human_authority::{HumanAuthorityFailure, native_fixture::NativeFixture};
 use crate::{
     policy::Policy,
     relay::RelayEndpointV1,
@@ -290,22 +291,12 @@ fn assert_owned_claim_backup(format: u32, case: ClaimBackupCase) {
 }
 
 #[test]
-fn migrated_supervision_reads_require_matching_live_source_and_keep_legacy_closed() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
-    let source_id = |tenant: &str| {
-        bundle
-            .owner()
-            .closure()
-            .sources
-            .iter()
-            .find(|source| source.tenant_id.as_deref() == Some(tenant))
-            .unwrap()
-            .source_id
-    };
-    let a = source_id("A");
-    let b = source_id("B");
-    let store = bundle.store(a).unwrap();
+fn owned_supervision_reads_require_matching_live_source_and_keep_unscoped_closed() {
+    let fixture = NativeFixture::new_owned_local();
+    let bundle = fixture.open();
+    let a = bundle.source_id("A");
+    let b = bundle.source_id("B");
+    let store = bundle.store("A");
     let token = bundle.owner().source_token(a).unwrap();
     let other = bundle.owner().source_token(b).unwrap();
     let epoch = bundle.owner().try_read_epoch().unwrap();
@@ -313,12 +304,12 @@ fn migrated_supervision_reads_require_matching_live_source_and_keep_legacy_close
     let foreign = HumanSourceAccess::read(&epoch, &other).unwrap();
     let head = audit_head(&store.db.lock().unwrap()).unwrap();
     let state = store.supervision_state_scoped(&access).unwrap();
-    assert_eq!(state.schema_version, 14);
+    assert_eq!(state.schema_version, 15);
     assert_eq!(
         state.protocols,
         vec![SupervisionProtocolV1::BrokerSupervisionV1]
     );
-    // Opening a migrated source does not recreate execution authority.
+    // Opening a native source does not activate execution authority on its own.
     assert!(!state.active);
     assert!(
         store
@@ -344,17 +335,10 @@ fn migrated_supervision_reads_require_matching_live_source_and_keep_legacy_close
 
 #[test]
 fn expired_supervision_access_refuses_before_any_durable_change() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
-    let source_id = bundle
-        .owner()
-        .closure()
-        .sources
-        .iter()
-        .find(|source| source.tenant_id.as_deref() == Some("A"))
-        .unwrap()
-        .source_id;
-    let store = bundle.store(source_id).unwrap();
+    let fixture = NativeFixture::new_owned_local();
+    let bundle = fixture.open();
+    let source_id = bundle.source_id("A");
+    let store = bundle.store("A");
     let token = bundle.owner().source_token(source_id).unwrap();
     let epoch = bundle.owner().try_write_epoch().unwrap();
     let access = HumanSourceAccess::write(&epoch, &token).unwrap();

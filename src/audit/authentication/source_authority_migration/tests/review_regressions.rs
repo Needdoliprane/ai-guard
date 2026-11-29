@@ -77,7 +77,7 @@ fn run_owned_operation(
 #[test]
 fn expiry_inside_last_backing_check_refuses_append_retry_read_and_backup() {
     for operation in ["append", "retry", "read", "backup"] {
-        let f = Fixture::new(8).activate();
+        let f = OwnedFixture::native(8);
         let first_binding = binding();
         let first_record = AuthenticationRecordV1 {
             principal: None,

@@ -1,28 +1,15 @@
 //! Actual modern recent entrance after the verified Router baseline RED.
 //! These GREEN candidates remain NOT_RUN until Root admits the composed QA.
 use super::*;
-use crate::human_authority::migration::{MigratedHumanSources, tests::Fixture};
+use crate::human_authority::native_fixture::{NativeFixture, NativeOpened};
 
-fn read<T>(
-    bundle: &MigratedHumanSources,
-    work: impl FnOnce(&Store, &HumanSourceAccess<'_>) -> T,
-) -> T {
-    let source = bundle
-        .owner()
-        .closure()
-        .sources
-        .iter()
-        .find(|source| source.tenant_id.as_deref() == Some("B"))
-        .unwrap();
-    let token = bundle.owner().source_token(source.source_id).unwrap();
-    let epoch = bundle.owner().try_read_epoch().unwrap();
-    let access = HumanSourceAccess::read(&epoch, &token).unwrap();
-    work(bundle.store(source.source_id).unwrap(), &access)
+fn read<T>(opened: &NativeOpened, work: impl FnOnce(&Store, &HumanSourceAccess<'_>) -> T) -> T {
+    opened.read("B", work)
 }
 
 fn scoped<T>(
-    fixture: &Fixture,
-    bundle: &MigratedHumanSources,
+    fixture: &NativeFixture,
+    bundle: &NativeOpened,
     work: impl FnOnce(&Store, &HumanSourceAccess<'_>, &AuthorizedScopeV1) -> T,
 ) -> T {
     read(bundle, |store, access| {
@@ -66,8 +53,8 @@ fn snapshot(store: &Store) -> (i64, String, i64, i64) {
 
 #[test]
 fn modern_recent_own_sqlite_busy_rolls_back_and_restores_713_then_recovers() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
     scoped(&fixture, &bundle, |store, access, scope| {
         store
             .db
@@ -124,8 +111,8 @@ fn modern_recent_own_sqlite_busy_rolls_back_and_restores_713_then_recovers() {
 
 #[test]
 fn modern_recent_own_mutex_refuses_without_waiting_or_changing_713() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
     scoped(&fixture, &bundle, |store, access, scope| {
         let held = store.db.lock().unwrap();
         held.busy_timeout(std::time::Duration::from_millis(713))
@@ -160,19 +147,11 @@ fn modern_recent_own_mutex_refuses_without_waiting_or_changing_713() {
 
 #[test]
 fn modern_recent_real_audit_full_rolls_back_restores_713_and_latches_unavailable() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
     // Resolve and audit the profile once, before bounding SQLite allocation.
     let scope = scoped(&fixture, &bundle, |_, _, scope| (*scope).clone());
-    let source_id = bundle
-        .owner()
-        .closure()
-        .sources
-        .iter()
-        .find(|source| source.tenant_id.as_deref() == Some("B"))
-        .unwrap()
-        .source_id;
-    let store = bundle.store(source_id).unwrap();
+    let store = bundle.store("B");
     // This positive control uses a fresh epoch and the real checked route.
     read(&bundle, |store, access| {
         let page = store

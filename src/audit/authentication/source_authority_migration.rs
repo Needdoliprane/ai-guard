@@ -158,7 +158,16 @@ fn open_review_prepared(
     let probe_tx = probe.transaction_with_behavior(TransactionBehavior::Deferred)?;
     check(&backing, &probe_tx)?;
     let preflight = if modern_only {
-        format::replay_review(&probe_tx, installation, &policy, &redactor, None)?
+        let checked = format::replay_review(&probe_tx, installation, &policy, &redactor, None)?;
+        let snapshot = checked
+            .authority
+            .as_ref()
+            .ok_or(AuthenticationSourceFailure::Required)?;
+        ensure!(
+            snapshot.is_native(),
+            AuthenticationSourceFailure::NativeOriginRequired
+        );
+        checked
     } else {
         let v: i64 = probe_tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         match v {
@@ -234,11 +243,15 @@ fn replay_descriptor(
         Some(&state.floor),
     )?;
     authority::exact(checked.verified.namespace_id == descriptor.durable_namespace_id)?;
-    checked
+    let snapshot = checked
         .authority
         .as_ref()
-        .ok_or(AuthenticationSourceFailure::Required)?
-        .match_descriptor(descriptor)?;
+        .ok_or(AuthenticationSourceFailure::Required)?;
+    ensure!(
+        snapshot.is_native(),
+        AuthenticationSourceFailure::NativeOriginRequired
+    );
+    snapshot.match_descriptor(descriptor)?;
     verify_connection_main(&audit.backing, &tx)?;
     tx.commit()?;
     Ok(checked)
@@ -1034,6 +1047,53 @@ impl AuthenticationAudit {
             token: token.clone(),
         })
     }
+    /// Read-only preflight of an owned AuthenticationLedger before any source
+    /// in the union opens read-write. Refuses V4 ledgers (`Format`) and
+    /// converted Auth4→Auth5 ledgers (`NativeOriginRequired`), and checks the
+    /// configured capacity plan and descriptor anchor.
+    pub(crate) fn preflight_native_review_startup(
+        source: &OwnedSourceToken,
+        policy: &AuthenticationAuditPolicyV1,
+        capacity: &AuthenticationCapacityPlanV1,
+        redactor: &Redactor,
+    ) -> Result<()> {
+        source.revalidate_authority()?;
+        let descriptor = source.descriptor();
+        let installation = descriptor.installation_id;
+        authority::exact(
+            descriptor.kind == HumanSourceKindV1::AuthenticationLedger
+                && descriptor.tenant_id.is_none()
+                && descriptor.required_format == 5,
+        )?;
+        capacity.validate()?;
+        format::validate_policy(installation, policy, redactor)?;
+        let (backing, _initialization) =
+            StoreStorage::open_existing(&descriptor.storage_binding.path())?;
+        let db = modern_connection(&backing, true, Duration::ZERO)?;
+        let tx = Transaction::new_unchecked(&db, TransactionBehavior::Deferred)?;
+        authority::physical(&backing, &tx, source)?;
+        let checked = format::replay_review(&tx, installation, policy, redactor, None)?;
+        quick(&tx)?;
+        let snapshot = checked
+            .authority
+            .as_ref()
+            .ok_or(AuthenticationSourceFailure::Required)?;
+        ensure!(
+            snapshot.is_native(),
+            AuthenticationSourceFailure::NativeOriginRequired
+        );
+        authority::exact(
+            checked.verified.namespace_id == descriptor.durable_namespace_id
+                && checked.budget.plan.as_ref() == Some(capacity),
+        )?;
+        snapshot.match_anchor(source)?;
+        authority::physical(&backing, &tx, source)?;
+        tx.commit()?;
+        authority::physical(&backing, &db, source)?;
+        db.close().map_err(|(_, error)| error)?;
+        source.revalidate_authority().map_err(Into::into)
+    }
+
     pub(crate) fn open_review_startup(
         path: &Path,
         installation_id: Uuid,

@@ -407,7 +407,7 @@ fn read_token(path: &Path) -> Result<String> {
     );
     let mut token = String::new();
     file.take(1025).read_to_string(&mut token)?;
-    agentsandbox::human_authority::migration::operator::parse_private_token_file(token.as_bytes())
+    agentsandbox::human_authority::private_input::parse_private_token_file(token.as_bytes())
 }
 fn validate_bind(addr: SocketAddr, container: bool) -> Result<()> {
     anyhow::ensure!(
@@ -1693,6 +1693,41 @@ mod tests {
         }
         assert!(help.contains("human-sources"));
         assert!(help.contains("audit-retention"));
+    }
+
+    #[test]
+    fn v1_human_sources_offers_no_source_adoption() {
+        let help = Cli::command()
+            .find_subcommand_mut("human-sources")
+            .expect("human-sources command")
+            .render_long_help()
+            .to_string();
+        for command in [
+            "prepare",
+            "check",
+            "apply",
+            "resume-prepare",
+            "resume",
+            "upgrade-egress",
+            "human-rights",
+        ] {
+            let Err(error) = Cli::try_parse_from(["agentsandbox", "human-sources", command]) else {
+                panic!("source adoption command accepted: human-sources {command}");
+            };
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+            assert!(
+                !help
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(command)),
+                "adoption command in help: {command}"
+            );
+        }
+        let Err(error) =
+            Cli::try_parse_from(["agentsandbox", "gateway", "--human-sources-activation"])
+        else {
+            panic!("gateway accepted a source adoption activation");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]

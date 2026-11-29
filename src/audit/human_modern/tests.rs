@@ -1,36 +1,32 @@
-//! Execution remains NOT_RUN until the frozen source is admitted to QA.
+//! Native owned Stores A and B from a fresh installation; the fixture person
+//! holds one local credential and one metadata/content membership per tenant.
 use super::*;
-use crate::human_authority::migration::MigratedHumanSources;
-use crate::human_authority::migration::tests::Fixture;
+use crate::human_authority::native_fixture::{NativeFixture, NativeOpened};
 
 fn read<T>(
-    bundle: &MigratedHumanSources,
+    opened: &NativeOpened,
     tenant: &str,
     work: impl FnOnce(&Store, &HumanSourceAccess<'_>) -> T,
 ) -> T {
-    let descriptor = bundle
+    let token = opened
         .owner()
-        .closure()
-        .sources
-        .iter()
-        .find(|source| source.tenant_id.as_deref() == Some(tenant))
+        .source_token(opened.source_id(tenant))
         .unwrap();
-    let token = bundle.owner().source_token(descriptor.source_id).unwrap();
-    let epoch = bundle.owner().try_read_epoch().unwrap();
+    let epoch = opened.owner().try_read_epoch().unwrap();
     let access = HumanSourceAccess::read(&epoch, &token).unwrap();
-    work(bundle.store(descriptor.source_id).unwrap(), &access)
+    work(opened.store(tenant), &access)
 }
 
 #[test]
 fn mutex_a_stays_locked_until_b_authentication_and_profile_receipt_commit() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
-    let a = bundle.store(uuid::Uuid::from_u128(1)).unwrap();
+    let fixture = NativeFixture::new_owned();
+    let opened = fixture.open();
+    let a = opened.store("A");
     let held = a.db.lock().unwrap();
-    read(&bundle, "B", |store, access| {
+    read(&opened, "B", |store, access| {
         let before = audit_head(&store.db.lock().unwrap()).unwrap().0;
         let credential = store
-            .modern_authenticate_local_digest(access, &[0xad; 32])
+            .modern_authenticate_local_digest(access, &NativeFixture::bearer_digest("B"))
             .unwrap()
             .unwrap();
         let profile = store
@@ -45,12 +41,12 @@ fn mutex_a_stays_locked_until_b_authentication_and_profile_receipt_commit() {
 
 #[test]
 fn sqlite_a_immediate_lock_remains_held_until_b_authentication_and_receipt() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
-    let a = bundle.store(uuid::Uuid::from_u128(1)).unwrap();
+    let fixture = NativeFixture::new_owned();
+    let opened = fixture.open();
+    let a = opened.store("A");
     let connection = rusqlite::Connection::open(a.backing.path()).unwrap();
     connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-    read(&bundle, "A", |store, access| {
+    read(&opened, "A", |store, access| {
         let error = store
             .modern_human_profile(access, fixture.principal(), &Redactor::new(vec![]))
             .err()
@@ -61,9 +57,9 @@ fn sqlite_a_immediate_lock_remains_held_until_b_authentication_and_receipt() {
         );
         assert!(store.healthy());
     });
-    read(&bundle, "B", |store, access| {
+    read(&opened, "B", |store, access| {
         let credential = store
-            .modern_authenticate_local_digest(access, &[0xad; 32])
+            .modern_authenticate_local_digest(access, &NativeFixture::bearer_digest("B"))
             .unwrap()
             .unwrap();
         let profile = store
@@ -77,9 +73,9 @@ fn sqlite_a_immediate_lock_remains_held_until_b_authentication_and_receipt() {
 
 #[test]
 fn own_sqlite_busy_refuses_without_latching_and_restores_timeout() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
-    read(&bundle, "B", |store, access| {
+    let fixture = NativeFixture::new_owned();
+    let opened = fixture.open();
+    read(&opened, "B", |store, access| {
         store
             .db
             .lock()
@@ -90,7 +86,7 @@ fn own_sqlite_busy_refuses_without_latching_and_restores_timeout() {
         connection.execute_batch("BEGIN IMMEDIATE").unwrap();
         assert!(
             store
-                .modern_authenticate_local_digest(access, &[0xad; 32])
+                .modern_authenticate_local_digest(access, &NativeFixture::bearer_digest("B"))
                 .is_err()
         );
         let timeout: i64 = store
@@ -104,7 +100,7 @@ fn own_sqlite_busy_refuses_without_latching_and_restores_timeout() {
         connection.execute_batch("ROLLBACK").unwrap();
         assert!(
             store
-                .modern_authenticate_local_digest(access, &[0xad; 32])
+                .modern_authenticate_local_digest(access, &NativeFixture::bearer_digest("B"))
                 .unwrap()
                 .is_some()
         );
@@ -113,12 +109,12 @@ fn own_sqlite_busy_refuses_without_latching_and_restores_timeout() {
 
 #[test]
 fn own_mutex_busy_refuses_without_waiting_or_changing_timeout() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
-    read(&bundle, "B", |store, access| {
+    let fixture = NativeFixture::new_owned();
+    let opened = fixture.open();
+    read(&opened, "B", |store, access| {
         let held = store.db.lock().unwrap();
         let error = store
-            .modern_authenticate_local_digest(access, &[0xad; 32])
+            .modern_authenticate_local_digest(access, &NativeFixture::bearer_digest("B"))
             .err()
             .unwrap();
         assert_eq!(

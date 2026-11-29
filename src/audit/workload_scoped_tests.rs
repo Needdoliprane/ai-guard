@@ -1,4 +1,4 @@
-//! Real migrated A/B/authentication sources; no authority is built from SQL.
+//! Native owned A/B/authentication sources; no authority is built from SQL.
 use super::*;
 use crate::{
     broker_registry::{
@@ -7,36 +7,19 @@ use crate::{
     },
     human_authority::{
         HumanAuthorityFailure, HumanAuthorityInvalidationReason,
-        migration::{MigratedHumanSources, tests::Fixture},
+        native_fixture::{NativeFixture, NativeOpened},
     },
 };
 use uuid::Uuid;
 
 const TOKEN: &str = "public-migrated-workload-fixture-token-000000000000";
 
-fn source_id(bundle: &MigratedHumanSources, tenant: &str) -> Uuid {
-    bundle
-        .owner()
-        .closure()
-        .sources
-        .iter()
-        .find(|source| source.tenant_id.as_deref() == Some(tenant))
-        .unwrap()
-        .source_id
-}
-
 fn access<T>(
-    bundle: &MigratedHumanSources,
+    bundle: &NativeOpened,
     tenant: &str,
     operation: impl FnOnce(&Store, &HumanSourceAccess<'_>) -> T,
 ) -> T {
-    let source = bundle
-        .owner()
-        .source_token(source_id(bundle, tenant))
-        .unwrap();
-    let epoch = bundle.owner().try_read_epoch().unwrap();
-    let access = HumanSourceAccess::read(&epoch, &source).unwrap();
-    operation(bundle.store(source.source_id()).unwrap(), &access)
+    bundle.read(tenant, operation)
 }
 
 fn grant() -> BrokerGrantMutationV1 {
@@ -81,7 +64,7 @@ fn heartbeat(grant: &BrokerGrantMutationV1) -> BrokerHeartbeatV1 {
     }
 }
 
-fn identity(bundle: &MigratedHumanSources) -> BrokerIdentityV1 {
+fn identity(bundle: &NativeOpened) -> BrokerIdentityV1 {
     access(bundle, "A", |store, access| {
         match store
             .authenticate_workload_token_scoped(access, TOKEN)
@@ -120,9 +103,9 @@ fn snapshot(store: &Store) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
 }
 
 #[test]
-fn migrated_workload_lifecycle_and_broker_reads_use_real_owned_business_access() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
+fn owned_workload_lifecycle_and_broker_reads_use_real_owned_business_access() {
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
     let grant = grant();
     let issue = issue(&grant);
     let issued = access(&bundle, "A", |store, access| {
@@ -139,7 +122,7 @@ fn migrated_workload_lifecycle_and_broker_reads_use_real_owned_business_access()
         store.mutate_broker_grant_scoped(access, &grant).unwrap();
     });
     let identity = identity(&bundle);
-    let store = bundle.store(source_id(&bundle, "A")).unwrap();
+    let store = bundle.store("A");
     let before = snapshot(store);
     let revoke_workload = WorkloadBindingRevocationV1 {
         version: 1,
@@ -233,7 +216,7 @@ fn migrated_workload_lifecycle_and_broker_reads_use_real_owned_business_access()
         let view = store
             .broker_authenticated_identity_scoped(access, &identity)
             .unwrap();
-        assert_eq!(view.schema_version, 14);
+        assert_eq!(view.schema_version, 15);
         Store::broker_heartbeat_input_hash(&view, &heartbeat(&grant)).unwrap();
         assert_eq!(
             store
@@ -362,9 +345,9 @@ fn migrated_workload_lifecycle_and_broker_reads_use_real_owned_business_access()
 }
 
 #[test]
-fn migrated_broker_revocation_refuses_old_authenticated_heartbeat_replay() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
+fn owned_broker_revocation_refuses_old_authenticated_heartbeat_replay() {
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
     let grant = grant();
     access(&bundle, "A", |store, access| {
         store
@@ -392,7 +375,7 @@ fn migrated_broker_revocation_refuses_old_authenticated_heartbeat_replay() {
                 .replayed
         );
     });
-    let store = bundle.store(source_id(&bundle, "A")).unwrap();
+    let store = bundle.store("A");
     let before = snapshot(store);
     access(&bundle, "A", |store, access| {
         assert!(
@@ -417,13 +400,13 @@ fn migrated_broker_revocation_refuses_old_authenticated_heartbeat_replay() {
 }
 
 #[test]
-fn migrated_workload_and_registry_refuse_foreign_sources_and_legacy_without_mutation() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
+fn owned_workload_and_registry_refuse_foreign_sources_and_unscoped_entries_without_mutation() {
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
     let grant = grant();
     let issue = issue(&grant);
-    let a = bundle.store(source_id(&bundle, "A")).unwrap();
-    let b = bundle.store(source_id(&bundle, "B")).unwrap();
+    let a = bundle.store("A");
+    let b = bundle.store("B");
     let before_a = snapshot(a);
     let before_b = snapshot(b);
     access(&bundle, "B", |_, wrong_access| {
@@ -461,16 +444,13 @@ fn migrated_workload_and_registry_refuse_foreign_sources_and_legacy_without_muta
 }
 
 #[test]
-fn migrated_workload_and_registry_refuse_expired_epoch_without_mutation() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
-    let source = bundle
-        .owner()
-        .source_token(source_id(&bundle, "A"))
-        .unwrap();
+fn owned_workload_and_registry_refuse_expired_epoch_without_mutation() {
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
+    let source = bundle.owner().source_token(bundle.source_id("A")).unwrap();
     let epoch = bundle.owner().try_write_epoch().unwrap();
     let expired_access = HumanSourceAccess::write(&epoch, &source).unwrap();
-    let store = bundle.store(source.source_id()).unwrap();
+    let store = bundle.store("A");
     let before = snapshot(store);
     // Observe the actual fixed lease; never extend or fabricate its deadline.
     std::thread::sleep(
@@ -510,16 +490,13 @@ fn migrated_workload_and_registry_refuse_expired_epoch_without_mutation() {
 }
 
 #[test]
-fn migrated_workload_and_registry_refuse_invalidated_owner_and_closed_admission() {
-    let fixture = Fixture::new();
-    let bundle = fixture.migrated();
-    let source = bundle
-        .owner()
-        .source_token(source_id(&bundle, "A"))
-        .unwrap();
+fn owned_workload_and_registry_refuse_invalidated_owner_and_closed_admission() {
+    let fixture = NativeFixture::new_owned();
+    let bundle = fixture.open();
+    let source = bundle.owner().source_token(bundle.source_id("A")).unwrap();
     let epoch = bundle.owner().try_read_epoch().unwrap();
     let access = HumanSourceAccess::read(&epoch, &source).unwrap();
-    let store = bundle.store(source.source_id()).unwrap();
+    let store = bundle.store("A");
     let before = snapshot(store);
     bundle.owner().begin_close();
     assert!(bundle.owner().try_read_epoch().is_err());

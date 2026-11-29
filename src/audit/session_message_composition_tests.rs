@@ -1,353 +1,49 @@
-//! End-to-end broker composition regressions for SendSessionMessage: a real
-//! adopted owned source (Store14, real maintenance guard, journal and verified
-//! backup), the real durable effect points, and the real broker composition
-//! (`broker::conversation`) driving a controlled stdio fixture child. No
-//! provider, credential or network is involved: real CLI reception stays
-//! NOT_RUN. The fixture child is the same controlled JSON-RPC peer used by the
-//! adapter tests, re-executed from this test binary.
+//! End-to-end broker composition regressions for SendSessionMessage: a native
+//! owned Store15 of a fresh installation (owner, source token and retained
+//! Store as the gateway keeps them), the real durable effect points, and the
+//! real broker composition (`broker::conversation`) driving a controlled stdio
+//! fixture child. No provider, credential or network is involved: real CLI
+//! reception stays NOT_RUN. The fixture child is the same controlled JSON-RPC
+//! peer used by the adapter tests, re-executed from this test binary.
 use super::*;
-use crate::audit::review_authority as authority;
 use crate::broker::conversation::SessionConversationComposerV1;
 use crate::control::session_control::{
     ProvisionSessionLaunchTargetV1, SessionConversationChannelV1, SessionConversationStatusV1,
     SessionLaunchPrepareRequestV1, SessionLaunchTargetRecordV1, SessionMessageStatusV1,
 };
 use crate::control::session_message::StdioConversation;
-use crate::control_fs::{Directory, PrivateFile};
-use crate::human_authority::migration::egress_journal::RetainedSourceIntent;
-use crate::human_authority::{
-    HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanAuthorityMarkerReceiptV1,
-    HumanConfigurationFileKindV1, HumanConfigurationFileV1, HumanSourceDescriptorV1,
-    HumanSourceKindV1, HumanSourcesConfigurationV1, HumanStorageProfileV1, OwnedHumanSources,
-    OwnedSourceToken,
-    maintenance::{
-        HumanMaintenanceResolvedViewV1, HumanMaintenanceSourceToken, HumanMaintenanceSourceV1,
-        HumanMaintenanceViewV1, HumanSourcesMaintenanceConfigurationV1,
-        HumanSourcesMaintenanceGuard, HumanSourcesMaintenancePlanV1,
-    },
-};
+use crate::human_authority::{OwnedHumanSources, OwnedSourceToken, native_fixture::NativeFixture};
 use crate::identity::{AuthorizedScopeV1, ContextModeV1, MembershipV1, PrincipalRefV1};
-use serde_json::json;
 use std::time::Duration;
 use uuid::Uuid;
 
 const FUTURE_DEADLINE: &str = "2126-01-01T00:00:00Z";
 
-fn binding(parent: &Directory, name: &str) -> crate::human_authority::SourceStorageBindingV1 {
-    let (parent_device, parent_inode) = parent.physical_identity().unwrap();
-    let (source_device, source_inode) = parent
-        .private_entry(std::ffi::OsStr::new(name))
-        .unwrap()
-        .unwrap()
-        .physical_identity();
-    crate::human_authority::SourceStorageBindingV1 {
-        parent_path: parent.path().to_owned(),
-        file_name: name.into(),
-        parent_device,
-        parent_inode,
-        source_device,
-        source_inode,
-    }
-}
-
-/// One adopted owned source at format 14 with the identity markers installed,
-/// as the gateway retains it. Single tenant "A"; the neighbor isolation is
-/// proven by the marker fixtures, not repeated here.
+/// A fresh native installation. Tenant "A" carries the composition; the
+/// neighbor isolation is covered by the owned source tests, not repeated here.
 struct Harness {
-    _temporary: tempfile::TempDir,
-    root: Directory,
-    plan: HumanSourcesMaintenancePlanV1,
-    plan_file: PrivateFile,
-    configuration_files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
-    anchors: Vec<authority::AuthorityReceiptV1>,
+    fixture: NativeFixture,
 }
 
 impl Harness {
     fn new() -> Self {
-        let temporary = tempfile::Builder::new()
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
-            .unwrap();
-        let root = Directory::open_existing(temporary.path()).unwrap();
-        let installation_id = Uuid::new_v4();
-        let parent = root.persistent_child("source-0", true).unwrap().unwrap();
-        let store = Store::open_for_tenant(
-            &parent.path().join("tenant.sqlite"),
-            "A",
-            Redactor::new(vec![]),
-            10_000,
-        )
-        .unwrap();
-        for target in 3..=13 {
-            store
-                .migrate_control_version(
-                    &root.path().join(format!("history-0-{target}.sqlite")),
-                    target - 1,
-                    target,
-                )
-                .unwrap();
-        }
-        let namespace = authority::namespace(&store.db.lock().unwrap()).unwrap();
-        drop(store);
-        let sources = vec![HumanMaintenanceSourceV1 {
-            source_id: Uuid::from_u128(1),
-            kind: HumanSourceKindV1::TenantStore,
-            installation_id,
-            durable_namespace_id: namespace,
-            tenant_id: Some("A".into()),
-            storage_binding: binding(&parent, "tenant.sqlite"),
-            required_format: 14,
-        }];
-        let config = root
-            .persistent_child("configuration", true)
-            .unwrap()
-            .unwrap();
-        let control = config
-            .persistent_create("control.json", b"synthetic configuration")
-            .unwrap();
-        let envelope = json!({"version":1,"installation_id":installation_id,"closure_id":Uuid::from_u128(9000),"closure_revision":1,"control_config_public_digest":"ac".repeat(32),"entries":[
-            {"tenant_id":"A","role":"runner","credential_id":Uuid::from_u128(100),"generation":1,"token":"synthetic-A-runner"},
-            {"tenant_id":"A","role":"viewer","credential_id":Uuid::from_u128(101),"generation":1,"token":"synthetic-A-viewer"}
-        ]});
-        let credentials = config
-            .persistent_create("credentials.json", &serde_json::to_vec(&envelope).unwrap())
-            .unwrap();
-        let configuration = HumanAuthorityConfigurationV1 {
-            control_config_revision: 1,
-            public_config_digest: "ac".repeat(32),
-            oidc: None,
-            files: vec![
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                    storage_binding: binding(&config, "control.json"),
-                },
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                    storage_binding: binding(&config, "credentials.json"),
-                },
-            ],
-        };
-        let plan = HumanSourcesMaintenancePlanV1 {
-            version: 1,
-            migration_id: Uuid::new_v4(),
-            installation_id,
-            prior: None,
-            target: HumanMaintenanceViewV1 {
-                sources,
-                configuration,
-            },
-            prior_active_manifest: None,
-            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
-            selected_source_id: None,
-        };
-        let plan_file = config
-            .persistent_create("maintenance.json", &serde_json::to_vec(&plan).unwrap())
-            .unwrap();
-        let configuration_files = vec![
-            (HumanConfigurationFileKindV1::ControlConfiguration, control),
-            (
-                HumanConfigurationFileKindV1::TechnicalCredentials,
-                credentials,
-            ),
-        ];
-        // Adopt format 14 through the real maintenance writer and backup.
-        let target = HumanMaintenanceResolvedViewV1::new(
-            plan.target.sources.clone(),
-            plan.target.configuration.clone(),
-            configuration_files.clone(),
-        )
-        .unwrap();
-        let guard = HumanSourcesMaintenanceGuard::acquire(
-            plan_file.clone(),
-            HumanSourcesMaintenanceConfigurationV1::new(None, target, None),
-        )
-        .unwrap();
-        let token = guard
-            .target_source(plan.target.sources[0].source_id)
-            .unwrap();
-        let backups = root.persistent_child("backups", true).unwrap().unwrap();
-        let opened = Self::open_maintenance(&plan, &token);
-        let receipt = opened
-            .with_review_maintenance_writer(&token, |writer| {
-                let backup =
-                    writer.prepare_backup(&token, &backups.path().join("source-0.sqlite"))?;
-                let receipt = writer.install_format14(&token, &backup)?;
-                writer.commit()?;
-                Ok(receipt)
-            })
-            .unwrap();
-        drop(opened);
-        drop(guard);
         Self {
-            _temporary: temporary,
-            root,
-            plan,
-            plan_file,
-            configuration_files,
-            anchors: vec![receipt],
+            fixture: NativeFixture::new_owned_local(),
         }
     }
 
-    fn source_id(&self) -> Uuid {
-        self.plan.target.sources[0].source_id
-    }
-
-    fn configuration_dir(&self) -> Directory {
-        Directory::open_existing(self.plan_file.path().parent().unwrap()).unwrap()
-    }
-
-    fn open_maintenance(
-        plan: &HumanSourcesMaintenancePlanV1,
-        token: &HumanMaintenanceSourceToken,
-    ) -> crate::audit::review_startup::ReviewStoreMaintenance {
-        let source = &plan.target.sources[0];
-        Store::open_review_maintenance_for_tenant(
-            &source.storage_binding.path(),
-            "A",
-            Redactor::new(vec![]),
-            10_000,
-            token,
-        )
-        .unwrap()
-    }
-
-    fn owner(&self, manifest_name: &str) -> OwnedHumanSources {
-        let source = &self.plan.target.sources[0];
-        let receipt = &self.anchors[0];
-        let descriptors = vec![HumanSourceDescriptorV1 {
-            source_id: source.source_id,
-            kind: source.kind,
-            installation_id: source.installation_id,
-            durable_namespace_id: source.durable_namespace_id,
-            tenant_id: source.tenant_id.clone(),
-            storage_binding: source.storage_binding.clone(),
-            required_format: 14,
-            authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
-                seq: receipt.seq,
-                hash: receipt.hash.clone(),
-            },
-        }];
-        let mut closure = HumanAuthorityClosureV1 {
-            version: 1,
-            installation_id: self.plan.installation_id,
-            closure_id: Uuid::from_u128(9000),
-            closure_revision: 1,
-            closure_digest: String::new(),
-            sources: descriptors.clone(),
-            configuration: self.plan.target.configuration.clone(),
-            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
-            mysql_sources: Vec::new(),
-        };
-        closure.closure_digest = closure.compute_digest().unwrap();
-        let config = self.configuration_dir();
-        let manifest = config
-            .persistent_create(manifest_name, &serde_json::to_vec(&closure).unwrap())
-            .unwrap();
-        OwnedHumanSources::acquire(
-            manifest,
-            HumanSourcesConfigurationV1::new(
-                descriptors,
-                closure.configuration,
-                self.configuration_files.clone(),
-            )
-            .unwrap(),
-        )
-        .unwrap()
-    }
-
-    /// Install the identity markers (human rights + session prepare) through
-    /// the real journaled in-place maintenance path, with verified backup.
-    fn install_markers(&self) {
-        let manifest_name = "active14-composition.json";
-        let closure = {
-            let owner = self.owner(manifest_name);
-            let closure = owner.closure().clone();
-            drop(owner);
-            closure
-        };
-        let configuration = self.configuration_dir();
-        let manifest = PrivateFile::open(
-            &configuration.path().join(manifest_name),
-            crate::human_authority::MAX_HUMAN_MANIFEST_BYTES as u64,
-        )
-        .unwrap();
-        let plan = HumanSourcesMaintenancePlanV1::in_place(
-            Uuid::new_v4(),
-            &closure,
-            binding(&configuration, manifest_name),
-            self.source_id(),
-        );
-        let file = configuration
-            .persistent_create(
-                &format!("in-place-{}.json", plan.migration_id),
-                &serde_json::to_vec(&plan).unwrap(),
-            )
-            .unwrap();
-        let resolve = || {
-            HumanMaintenanceResolvedViewV1::new(
-                plan.target.sources.clone(),
-                plan.target.configuration.clone(),
-                self.configuration_files.clone(),
-            )
-            .unwrap()
-        };
-        let guard = HumanSourcesMaintenanceGuard::acquire(
-            file.clone(),
-            HumanSourcesMaintenanceConfigurationV1::new(Some(resolve()), resolve(), Some(manifest)),
-        )
-        .unwrap();
-        let token = guard.target_source(self.source_id()).unwrap();
-        let journal = self
-            .root
-            .persistent_child("composition-journal", true)
-            .unwrap()
-            .unwrap();
-        let backups = self
-            .root
-            .persistent_child("composition-backup", true)
-            .unwrap()
-            .unwrap();
-        let opened = Self::open_maintenance(&self.plan, &token);
-        let intent = opened
-            .with_review_maintenance_writer(&token, |writer| {
-                let intent = RetainedSourceIntent::prepare_identity_markers(
-                    &token, writer, journal, backups,
-                )?;
-                let backup = intent.prepare_backup(writer)?;
-                backup.install_identity_markers(writer)?;
-                drop(backup);
-                writer.commit()?;
-                Ok(intent)
-            })
-            .unwrap();
-        drop(opened);
-        intent
-            .confirm_identity_markers(Redactor::new(vec![]), 10_000)
-            .unwrap();
-        drop(guard);
-    }
-
-    /// Reopen the source through a fresh owner startup, replaying every event,
-    /// and retain it as the gateway would.
-    fn retained(&self, manifest: &str) -> Retained {
-        let owner = self.owner(manifest);
-        let source = owner.source_token(self.source_id()).unwrap();
-        let descriptor = &self.plan.target.sources[0];
-        let startup = Store::open_review_startup_for_tenant(
-            &descriptor.storage_binding.path(),
-            "A",
-            Redactor::new(vec![]),
-            160,
-            &source,
-        )
-        .unwrap();
-        let epoch = owner.try_write_epoch().unwrap();
-        let revision = startup.current_incarnation_revision(&epoch).unwrap();
-        startup
-            .append_incarnation(&epoch, &source, Uuid::new_v4(), revision)
-            .unwrap();
-        let store = startup.retain(&epoch, &source).unwrap();
-        drop(epoch);
+    /// Open the native union and retain tenant A's Store with its owner and
+    /// source token, as the gateway retains them after startup.
+    fn retained(&self) -> Retained {
+        let opened = self.fixture.open();
+        let source_id = opened.source_id("A");
+        let mut bundle = opened.0;
+        let store = bundle.stores.remove(&source_id).unwrap();
+        let owner = bundle.owner.clone();
+        let source = owner.source_token(source_id).unwrap();
+        // The retained Store now owns the union, as after the gateway transfer.
+        bundle.transferred = true;
+        drop(bundle);
         Retained {
             store,
             source,
@@ -387,10 +83,10 @@ fn provision_membership(retained: &Retained) -> anyhow::Result<(PrincipalRefV1, 
     let mutation = |change| IdentityMutationV1 {
         version: 1,
         operation_id: Uuid::new_v4().to_string(),
-        actor: PrincipalRefV1::LegacyControl {
-            credential_id: "synthetic-offline-control".into(),
-            role: LegacyControlRoleV1::Runner,
-        },
+        actor: PrincipalRefV1::trusted_control(
+            retained.source.descriptor().installation_id,
+            TrustedControlComponentV1::Installer,
+        ),
         change,
     };
     let provision = LocalHumanProvisionV1 {
@@ -630,8 +326,7 @@ fn message_status(store: &Store, operation_id: Uuid) -> String {
 #[test]
 fn conversation_destination_read_requires_the_owner_and_tracks_the_audited_state() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-destination-read.json");
+    let retained = harness.retained();
     let (owner, membership) = provision_membership(&retained).unwrap();
     let (other, other_membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &owner, &membership);
@@ -715,8 +410,7 @@ fn conversation_destination_read_requires_the_owner_and_tracks_the_audited_state
 #[test]
 fn message_receipt_reconciles_delivery_facts_and_retains_ack_after_stop() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-message-receipt.json");
+    let retained = harness.retained();
     let (owner, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &owner, &membership);
     let session = launched_session(&retained, &scope, &owner);
@@ -857,8 +551,7 @@ fn message_receipt_reconciles_delivery_facts_and_retains_ack_after_stop() {
 #[test]
 fn composition_delivers_two_turns_then_stop_closes_right_and_channel() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-two-turns.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -973,8 +666,7 @@ fn composition_delivers_two_turns_then_stop_closes_right_and_channel() {
 #[test]
 fn composition_discordant_id_never_acknowledges_nor_resends() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-discordant.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1030,8 +722,7 @@ fn composition_discordant_id_never_acknowledges_nor_resends() {
 #[test]
 fn composition_cut_after_emission_retains_uncertainty() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-cut.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1125,8 +816,7 @@ fn composition_cut_after_emission_retains_uncertainty() {
 #[test]
 fn composition_duplicate_frames_acknowledge_once() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-duplicate.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1172,8 +862,7 @@ fn composition_duplicate_frames_acknowledge_once() {
 #[test]
 fn composition_stop_races_dispatch_without_emitting_after_close() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-race.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1247,8 +936,7 @@ fn composition_stop_races_dispatch_without_emitting_after_close() {
 #[test]
 fn composition_audit_failure_blocks_emission_and_close() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-audit-failure.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1310,8 +998,7 @@ fn composition_audit_failure_blocks_emission_and_close() {
 #[test]
 fn composition_rebind_never_retargets_a_pinned_message() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-rebind.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1371,8 +1058,7 @@ fn composition_rebind_never_retargets_a_pinned_message() {
 #[test]
 fn composition_bind_failure_leaves_no_channel() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-bind-failure.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1415,8 +1101,7 @@ fn composition_bind_failure_leaves_no_channel() {
 #[test]
 fn composition_refuses_codex_channel_without_native_thread_evidence() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-native-thread-evidence.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1475,8 +1160,7 @@ fn composition_refuses_codex_channel_without_native_thread_evidence() {
 #[test]
 fn composition_dispatches_on_the_native_thread_returned_by_the_admitted_child() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-native-thread-bound.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1515,8 +1199,7 @@ fn composition_dispatches_on_the_native_thread_returned_by_the_admitted_child() 
 #[test]
 fn composition_bind_replay_preserves_current_slot_and_rejects_history() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-bind-replay.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1618,8 +1301,7 @@ fn composition_bind_replay_preserves_current_slot_and_rejects_history() {
 #[test]
 fn composition_bind_replay_requires_explicit_rebind_after_restart() {
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-bind-restart.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1706,8 +1388,7 @@ fn composition_stop_interrupts_pending_provider_read() {
     use std::{sync::mpsc, time::Instant};
 
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-stop-pending-read.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1770,8 +1451,7 @@ fn composition_stop_cancels_pending_ack_while_the_epoch_is_busy() {
     use std::sync::mpsc;
 
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-stop-pending-ack.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);
@@ -1899,8 +1579,7 @@ fn assert_stop_fences_remaining_conversation_bytes(
 
     const WAIT: Duration = Duration::from_secs(5);
     let harness = Harness::new();
-    harness.install_markers();
-    let retained = harness.retained("composition-stop-before-first-byte.json");
+    let retained = harness.retained();
     let (principal, membership) = provision_membership(&retained).unwrap();
     let scope = personal_scope(&retained, &principal, &membership);
     let session = launched_session(&retained, &scope, &principal);

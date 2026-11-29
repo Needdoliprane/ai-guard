@@ -1,6 +1,6 @@
 //! Test-first behavior over real existing APIs. NOT_RUN until admitted QA.
 use super::*;
-use crate::{human_authority::migration::tests::Fixture, model::Event};
+use crate::{human_authority::native_fixture::NativeFixture, model::Event};
 use tower::ServiceExt;
 
 mod dashboard;
@@ -10,6 +10,20 @@ mod owned_workers;
 mod races;
 mod selection;
 
+fn installer_change(installation: uuid::Uuid, change: IdentityChangeV1) -> IdentityMutationV1 {
+    IdentityMutationV1 {
+        version: 1,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        actor: PrincipalRefV1::trusted_control(
+            installation,
+            crate::identity::TrustedControlComponentV1::Installer,
+        ),
+        change,
+    }
+}
+
+/// Legacy control actor retained only for the remaining converted-Store tests
+/// in `owned_admin_reads` and `owned_workers` (removed in legacy-removal slice 2).
 fn change(change: IdentityChangeV1) -> IdentityMutationV1 {
     IdentityMutationV1 {
         version: 1,
@@ -59,36 +73,54 @@ async fn require_invalid_membership_request(response: axum::response::Response) 
     assert!(error.get("audit_seq").is_none());
 }
 
-fn seed_event(fixture: &Fixture, tenant: &str, resource: &str, owner: &PrincipalRefV1) -> String {
-    let store = fixture.legacy_store(tenant);
+fn resource_grant(tenant: &str, resource: &str, owner: &PrincipalRefV1) -> IdentityChangeV1 {
+    IdentityChangeV1::ResourceGrant {
+        expected_revision: 0,
+        grant: ResourceGrantV1 {
+            version: 1,
+            tenant_id: tenant.into(),
+            organization_scope: "synthetic-org".into(),
+            resource: ResourceRefV1 {
+                kind: ResourceKindV1::Session,
+                resource_id: resource.into(),
+            },
+            owner: owner.clone(),
+            revision: 1,
+            active: true,
+            shares: Vec::new(),
+        },
+    }
+}
+
+fn journal_event(resource: &str) -> Event {
     let mut event = Event::new("fixture.owned-journal");
     event.session_id = Some(resource.into());
     event.data = json!({"private_note": "synthetic-private-journal-content"});
-    let id = store.append(event).unwrap().event.id;
-    store
-        .mutate_identity(&change(IdentityChangeV1::ResourceGrant {
-            expected_revision: 0,
-            grant: ResourceGrantV1 {
-                version: 1,
-                tenant_id: tenant.into(),
-                organization_scope: "synthetic-org".into(),
-                resource: ResourceRefV1 {
-                    kind: ResourceKindV1::Session,
-                    resource_id: resource.into(),
-                },
-                owner: owner.clone(),
-                revision: 1,
-                active: true,
-                shares: Vec::new(),
-            },
-        }))
-        .unwrap();
+    event
+}
+
+/// One fixture event and its owner's resource grant, both written under one
+/// owner opening of the native installation.
+fn seed_event(
+    fixture: &NativeFixture,
+    tenant: &str,
+    resource: &str,
+    owner: &PrincipalRefV1,
+) -> String {
+    let opened = fixture.open();
+    let id = opened.seed_events(tenant, vec![journal_event(resource)])[0]
+        .event
+        .id
+        .clone();
+    opened.mutate_identity(tenant, resource_grant(tenant, resource, owner));
     id
 }
 
 async fn get(router: &Router, path: &str, context: Option<&str>) -> (StatusCode, Value) {
-    let mut request = axum::http::Request::get(path)
-        .header("authorization", format!("Bearer {}", Fixture::bearer("B")));
+    let mut request = axum::http::Request::get(path).header(
+        "authorization",
+        format!("Bearer {}", NativeFixture::bearer("B")),
+    );
     if let Some(context) = context {
         request = request.header("x-aiguard-context", context);
     }
@@ -105,60 +137,84 @@ async fn get(router: &Router, path: &str, context: Option<&str>) -> (StatusCode,
 }
 
 #[tokio::test]
-async fn owned_event_page_reports_the_archived_prefix_after_adoption() {
-    use crate::audit::retention::{AuditRetentionPolicyV1, ReclaimClassV1, RetentionApplyRequest};
+async fn owned_event_page_reports_the_archived_prefix() {
+    use crate::audit::retention::{
+        AuditRetentionPolicyV1, OwnedEpochs, ReclaimClassV1, RetentionApplyRequest,
+    };
     use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
 
-    let fixture = Fixture::new_owned_local();
+    let fixture = NativeFixture::new_owned_local();
     let archive_home = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
     let archive_home_path = archive_home.path().canonicalize().unwrap();
-    let store = fixture.legacy_store("B");
-    assert_eq!(store.supervision_state().unwrap().schema_version, 13);
-    store
-        .install_audit_retention(&archive_home_path.join("before.sqlite"))
-        .unwrap();
 
     let resource = "owned-archived-prefix";
-    let first_id = seed_event(&fixture, "B", resource, fixture.principal());
-    let append = |kind: &str| {
-        let mut event = Event::new(kind);
-        event.session_id = Some(resource.into());
-        store.append(event).unwrap()
+    let (first_id, reclaimed, boundary, recent, receipt) = {
+        let opened = fixture.open();
+        let make = |kind: &str| {
+            let mut event = Event::new(kind);
+            event.session_id = Some(resource.into());
+            event
+        };
+        let first_id = opened.seed_events("B", vec![journal_event(resource)])[0]
+            .event
+            .id
+            .clone();
+        opened.mutate_identity("B", resource_grant("B", resource, fixture.principal()));
+        let mut seeded = opened
+            .seed_events(
+                "B",
+                vec![
+                    make("fixture.journal.archived"),
+                    make("fixture.journal.boundary"),
+                    make("fixture.journal.recent"),
+                ],
+            )
+            .into_iter();
+        let reclaimed = seeded.next().unwrap();
+        let boundary = seeded.next().unwrap();
+        let recent = seeded.next().unwrap();
+        let policy = AuditRetentionPolicyV1 {
+            version: 1,
+            min_age_seconds: 86_400,
+            keep_recent_events: 1,
+            max_segment_events: 100_000,
+            classes: vec![ReclaimClassV1::Ordinary],
+        };
+        let now = chrono::Utc::now() + chrono::Duration::days(2);
+        let kept = BTreeSet::new();
+        let source = opened.owner().source_token(opened.source_id("B")).unwrap();
+        let epochs = OwnedEpochs {
+            owner: opened.owner(),
+            source: &source,
+        };
+        let store = opened.store("B");
+        let planned = store
+            .audit_retention_plan_scoped(&epochs, &policy, now, None, &kept)
+            .unwrap();
+        let receipt = store
+            .apply_audit_retention_scoped(
+                &epochs,
+                &RetentionApplyRequest {
+                    policy: &policy,
+                    now,
+                    through_seq: planned.plan.last_seq,
+                    expect_plan_sha256: &planned.plan_sha256,
+                    archive_dir: &archive_home_path.join("archive"),
+                    kept_positions: &kept,
+                },
+            )
+            .unwrap();
+        (first_id, reclaimed, boundary, recent, receipt)
     };
-    let reclaimed = append("fixture.journal.archived");
-    let boundary = append("fixture.journal.boundary");
-    let recent = append("fixture.journal.recent");
-    let policy = AuditRetentionPolicyV1 {
-        version: 1,
-        min_age_seconds: 86_400,
-        keep_recent_events: 1,
-        max_segment_events: 100_000,
-        classes: vec![ReclaimClassV1::Ordinary],
-    };
-    let now = chrono::Utc::now() + chrono::Duration::days(2);
-    let kept = BTreeSet::new();
-    let planned = store
-        .audit_retention_plan(&policy, now, None, &kept)
-        .unwrap();
-    let receipt = store
-        .apply_audit_retention(&RetentionApplyRequest {
-            policy: &policy,
-            now,
-            through_seq: planned.plan.last_seq,
-            expect_plan_sha256: &planned.plan_sha256,
-            archive_dir: &archive_home_path.join("archive"),
-            kept_positions: &kept,
-        })
-        .unwrap();
     assert_eq!(receipt.archive.last_seq, boundary.seq);
     assert!(receipt.reclaimed_events > 0);
 
     let (bundle, credentials, tokens) = fixture.owned_startup();
     assert!(bundle.owner.closure().sources.iter().any(|source| {
-        source.tenant_id.as_deref() == Some("B") && source.required_format == 14
+        source.tenant_id.as_deref() == Some("B") && source.required_format == 15
     }));
     let router = gateway_router(
         GatewayState::for_owned_human_sources(
@@ -208,7 +264,7 @@ async fn owned_event_page_reports_the_archived_prefix_after_adoption() {
 async fn owned_events_metadata_returns_authorized_items_and_committed_scope_receipt() {
     // All history/grants are prepared by existing real Store APIs before the
     // existing owned migration/startup protocol. No modern helper is needed.
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     let PrincipalRefV1::HumanLocal {
         installation_id, ..
     } = fixture.principal()
@@ -219,9 +275,9 @@ async fn owned_events_metadata_returns_authorized_items_and_committed_scope_rece
         installation_id: installation_id.clone(),
         account_id: uuid::Uuid::new_v4().to_string(),
     };
-    fixture
-        .legacy_store("B")
-        .mutate_identity(&change(IdentityChangeV1::Account {
+    fixture.mutate_identity(
+        "B",
+        IdentityChangeV1::Account {
             expected_revision: 0,
             account: HumanAccountV1 {
                 version: 1,
@@ -230,13 +286,13 @@ async fn owned_events_metadata_returns_authorized_items_and_committed_scope_rece
                 revision: 1,
                 active: true,
             },
-        }))
-        .unwrap();
+        },
+    );
     // A resource owner must also be an active member of the grant's
     // organization. This adds no capability, credential or share to the reader.
-    fixture
-        .legacy_store("B")
-        .mutate_identity(&change(IdentityChangeV1::Membership {
+    fixture.mutate_identity(
+        "B",
+        IdentityChangeV1::Membership {
             expected_revision: 0,
             membership: MembershipV1 {
                 version: 1,
@@ -248,8 +304,8 @@ async fn owned_events_metadata_returns_authorized_items_and_committed_scope_rece
                 active: true,
                 capabilities: std::collections::BTreeSet::new(),
             },
-        }))
-        .unwrap();
+        },
+    );
     let visible = seed_event(&fixture, "B", "owned-visible-b", fixture.principal());
     let hidden = seed_event(&fixture, "B", "owned-hidden-b", &other);
     let foreign = seed_event(&fixture, "A", "owned-foreign-a", fixture.principal());

@@ -1,9 +1,9 @@
 use super::*;
-use crate::human_authority::migration::tests::Fixture;
+use crate::human_authority::native_fixture::NativeFixture;
 use tower::ServiceExt;
 
-pub(crate) fn fixture() -> (Fixture, GatewayState) {
-    let fixture = Fixture::new_owned();
+pub(crate) fn fixture() -> (NativeFixture, GatewayState) {
+    let fixture = NativeFixture::new_owned();
     let state = state_from_fixture(&fixture);
     (fixture, state)
 }
@@ -67,7 +67,7 @@ async fn delegated_grant_private_post_requires_an_owned_gateway() {
     assert_eq!(error["error"]["code"], "identity_unavailable");
 }
 
-fn state_from_fixture(fixture: &Fixture) -> GatewayState {
+fn state_from_fixture(fixture: &NativeFixture) -> GatewayState {
     let (bundle, credentials, tokens) = fixture.owned_startup();
     let state = GatewayState::for_owned_human_sources(
         bundle,
@@ -115,7 +115,7 @@ async fn same_incarnation_identity_or_workload_change_requires_rebuild_without_n
                 )
                 .unwrap();
         } else {
-            let digest: [u8; 32] = Sha256::digest(Fixture::bearer("B").as_bytes()).into();
+            let digest = NativeFixture::bearer_digest("B");
             let mut binding = store
                 .sqlite()
                 .unwrap()
@@ -132,10 +132,10 @@ async fn same_incarnation_identity_or_workload_change_requires_rebuild_without_n
                     &IdentityMutationV1 {
                         version: 1,
                         operation_id: uuid::Uuid::new_v4().to_string(),
-                        actor: PrincipalRefV1::LegacyControl {
-                            credential_id: "synthetic-offline-control".into(),
-                            role: LegacyControlRoleV1::Runner,
-                        },
+                        actor: PrincipalRefV1::trusted_control(
+                            owned.owner.closure().installation_id,
+                            crate::identity::TrustedControlComponentV1::Installer,
+                        ),
                         change: IdentityChangeV1::Credential {
                             expected_revision: 1,
                             binding,
@@ -165,7 +165,7 @@ async fn same_incarnation_identity_or_workload_change_requires_rebuild_without_n
 
 #[tokio::test]
 async fn real_exhausted_owned_profile_budget_preserves_429_without_publishing_contexts() {
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     let (mut request, credentials, tokens) = fixture.owned_request();
     for options in request.sources.values_mut() {
         if let crate::human_authority::startup::HumanOwnedSourceOptions::TenantStore {
@@ -177,7 +177,9 @@ async fn real_exhausted_owned_profile_budget_preserves_429_without_publishing_co
             capacity.human_principal.events = 2;
         }
     }
-    let bundle = crate::human_authority::startup::HumanOwnedStartupBundle::open(request).unwrap();
+    let bundle =
+        crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite(request)
+            .unwrap();
     let state = GatewayState::for_owned_human_sources(
         bundle,
         credentials,
@@ -292,30 +294,22 @@ async fn modern_on_bound_error_is_preserved_after_real_cleanup() {
 
 #[tokio::test]
 async fn historical_revoked_neighbor_collision_refuses_even_while_a_sqlite_is_busy() {
-    let fixture = Fixture::new_owned();
-    fixture
-        .legacy_store("A")
-        .mutate_identity(&IdentityMutationV1 {
-            version: 1,
-            operation_id: uuid::Uuid::new_v4().to_string(),
-            actor: PrincipalRefV1::LegacyControl {
-                credential_id: "synthetic-offline-control".into(),
-                role: LegacyControlRoleV1::Runner,
+    let fixture = NativeFixture::new_owned();
+    fixture.mutate_identity(
+        "A",
+        IdentityChangeV1::Credential {
+            expected_revision: 0,
+            binding: LocalCredentialV1 {
+                version: 1,
+                credential_id: uuid::Uuid::new_v4().to_string(),
+                principal: fixture.principal().clone(),
+                sha256_digest: hex::encode(NativeFixture::bearer_digest("B")),
+                revision: 1,
+                active: false,
+                expires_at: None,
             },
-            change: IdentityChangeV1::Credential {
-                expected_revision: 0,
-                binding: LocalCredentialV1 {
-                    version: 1,
-                    credential_id: uuid::Uuid::new_v4().to_string(),
-                    principal: fixture.principal().clone(),
-                    sha256_digest: hex::encode(Sha256::digest(Fixture::bearer("B").as_bytes())),
-                    revision: 1,
-                    active: false,
-                    expires_at: None,
-                },
-            },
-        })
-        .unwrap();
+        },
+    );
     let state = state_from_fixture(&fixture);
     let observed_a =
         crate::audit::read_test_observer::observe(state.tenants[0].store.sqlite().unwrap());
@@ -344,28 +338,19 @@ async fn historical_revoked_neighbor_collision_refuses_even_while_a_sqlite_is_bu
 #[tokio::test]
 async fn real_revoked_and_expired_own_credentials_remain_authentication_refusals() {
     for expired in [false, true] {
-        let fixture = Fixture::new_owned();
-        let store = fixture.legacy_store("B");
-        let digest: [u8; 32] = Sha256::digest(Fixture::bearer("B").as_bytes()).into();
-        let mut binding = store.local_credential_binding(&digest).unwrap().unwrap();
+        let fixture = NativeFixture::new_owned();
+        let mut binding = fixture.local_credential("B");
         binding.revision += 1;
         binding.active = expired;
         binding.expires_at =
             expired.then(|| (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339());
-        store
-            .mutate_identity(&IdentityMutationV1 {
-                version: 1,
-                operation_id: uuid::Uuid::new_v4().to_string(),
-                actor: PrincipalRefV1::LegacyControl {
-                    credential_id: "synthetic-offline-control".into(),
-                    role: LegacyControlRoleV1::Runner,
-                },
-                change: IdentityChangeV1::Credential {
-                    expected_revision: 1,
-                    binding,
-                },
-            })
-            .unwrap();
+        fixture.mutate_identity(
+            "B",
+            IdentityChangeV1::Credential {
+                expected_revision: 1,
+                binding,
+            },
+        );
         let state = state_from_fixture(&fixture);
         let (status, body) = get(&gateway_router(state), "/api/v1/human/identity", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
@@ -381,8 +366,10 @@ async fn real_revoked_and_expired_own_credentials_remain_authentication_refusals
 }
 
 async fn get(router: &Router, path: &str, context: Option<&str>) -> (StatusCode, Value) {
-    let mut builder = axum::http::Request::get(path)
-        .header("authorization", format!("Bearer {}", Fixture::bearer("B")));
+    let mut builder = axum::http::Request::get(path).header(
+        "authorization",
+        format!("Bearer {}", NativeFixture::bearer("B")),
+    );
     if let Some(context) = context {
         builder = builder.header("x-aiguard-context", context);
     }
@@ -550,7 +537,11 @@ async fn modern_route_matrix_closes_before_body_extractors_and_store() {
             {
                 continue;
             }
-            let expected = if *path == HUMAN_OWNED_GRANT_CHANGE_PATH {
+            let expected = if *path == HUMAN_OWNED_GRANT_CHANGE_PATH
+                // Native Store15 sources serve the owned integrity read; it
+                // authenticates before any Store access.
+                || *method == "GET" && ["/api/integrity", "/api/v1/integrity"].contains(path)
+            {
                 StatusCode::UNAUTHORIZED
             } else if [
                 HUMAN_MEMBERSHIP_CHANGE_PATH,
@@ -924,7 +915,7 @@ fn queued_blocking_usage_survives_waiter_abort_and_server_drop_before_epoch() {
 
 #[tokio::test]
 async fn no_oidc_selection_adopts_only_existing_disabled_status_and_profile() {
-    let fixture = Fixture::new_owned_local();
+    let fixture = NativeFixture::new_owned_local();
     let (bundle, credentials, tokens) = fixture.owned_startup();
     let state = GatewayState::for_owned_human_sources(
         bundle,
@@ -1176,7 +1167,7 @@ async fn every_existing_control_alias_and_head_closes_before_body_and_store() {
 
 #[test]
 fn workload_discovery_retains_its_nonzero_source_index_without_neighbor_sql() {
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     let (bundle, credentials, tokens) = fixture.owned_startup();
     let source_id = bundle
         .owner

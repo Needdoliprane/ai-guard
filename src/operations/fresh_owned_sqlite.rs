@@ -10,7 +10,7 @@ use crate::{
         HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanConfigurationFileKindV1,
         HumanConfigurationFileV1, HumanSourceDescriptorV1, HumanSourceKindV1,
         HumanSourcesConfigurationV1, HumanStorageProfileV1,
-        migration::operator::{observe_private_file_binding, validate_absolute_path},
+        private_input::{observe_private_file_binding, validate_absolute_path},
         startup::{
             HumanOwnedSourceOptions, HumanOwnedStartupRequest, observe_human_storage_binding,
         },

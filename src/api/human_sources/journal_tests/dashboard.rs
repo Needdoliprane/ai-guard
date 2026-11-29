@@ -55,7 +55,7 @@ impl Drop for LoopbackGateway {
 async fn owned_dashboard_events_metadata_forwards_exact_get_without_identity_probe() {
     // The real dashboard must forward this exact owned GET once. A hidden
     // identity preflight would append two receipts instead of one.
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     let event = seed_event(&fixture, "B", "owned-dashboard-b", fixture.principal());
     let state = state(&fixture);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -165,7 +165,10 @@ async fn owned_dashboard_events_metadata_forwards_exact_get_without_identity_pro
                 axum::http::Request::builder()
                     .method(method)
                     .uri(&path)
-                    .header("authorization", format!("Bearer {}", Fixture::bearer("B")))
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", NativeFixture::bearer("B")),
+                    )
                     .header("x-aiguard-context", &context)
                     .body(Body::empty())
                     .unwrap(),

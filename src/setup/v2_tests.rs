@@ -228,7 +228,7 @@ mod native_oidc {
             HumanSourceDescriptorV1, HumanSourceKindV1, HumanSourcesConfigurationV1,
             HumanTenantPublicPoliciesV1, OwnedHumanSources, ResolvedHumanControlPublicV1,
             ResolvedHumanOidcPublicV1,
-            migration::operator::parse_private_token_file,
+            private_input::parse_private_token_file,
             public_control_digest_v1, public_oidc_digest_v1,
             startup::{
                 HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,

@@ -2,10 +2,9 @@
 //! No business runtime, external service, debug HTTP route or mock backend.
 #![cfg(test)]
 use super::*;
-use crate::api::human_sources::owned_control_tests::negative::reserve_workload_fixture_worker;
 use crate::audit::identity::projection::Record as IdentityAuditRecord;
-use crate::control::{QuotaPolicyV1, WorkerMutationV1, WorkerStateV1, WorkerTransitionV1};
 use crate::control_fs::{Directory, PrivateFile};
+use crate::human_authority::native_fixture::NativeOpened;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -315,18 +314,6 @@ enum FixtureMode {
 
 enum FixtureSeed {
     Journal(Vec<String>),
-    Worker {
-        worker_id: String,
-        attempt_id: String,
-        session_id: String,
-    },
-    Usage {
-        worker_id: String,
-        attempt_id: String,
-        terminal_observation_id: String,
-        unmeasured_worker_id: String,
-        unmeasured_attempt_id: String,
-    },
     Membership(Box<MembershipSeed>),
     Grant(Box<GrantSeed>),
 }
@@ -343,20 +330,8 @@ struct GrantSeed {
     baseline: IdentityReceiptV1,
 }
 
-fn fixture_identity_mutation(change: IdentityChangeV1) -> IdentityMutationV1 {
-    IdentityMutationV1 {
-        version: 1,
-        operation_id: uuid::Uuid::new_v4().to_string(),
-        actor: PrincipalRefV1::LegacyControl {
-            credential_id: "synthetic-browser-fixture-control".into(),
-            role: LegacyControlRoleV1::Runner,
-        },
-        change,
-    }
-}
-
 fn seed_membership(
-    store: &Store,
+    opened: &NativeOpened,
     administrator: &PrincipalRefV1,
     organization_scope: String,
 ) -> Result<FixtureSeed> {
@@ -370,16 +345,19 @@ fn seed_membership(
         installation_id: installation_id.clone(),
         account_id: uuid::Uuid::new_v4().to_string(),
     };
-    store.mutate_identity(&fixture_identity_mutation(IdentityChangeV1::Account {
-        expected_revision: 0,
-        account: HumanAccountV1 {
-            version: 1,
-            principal: principal.clone(),
-            display_name: MEMBER_DISPLAY_NAME.into(),
-            revision: 1,
-            active: true,
+    opened.mutate_identity(
+        "B",
+        IdentityChangeV1::Account {
+            expected_revision: 0,
+            account: HumanAccountV1 {
+                version: 1,
+                principal: principal.clone(),
+                display_name: MEMBER_DISPLAY_NAME.into(),
+                revision: 1,
+                active: true,
+            },
         },
-    }))?;
+    );
     let member = MembershipV1 {
         version: 1,
         membership_id: uuid::Uuid::new_v4().to_string(),
@@ -395,22 +373,24 @@ fn seed_membership(
         .into_iter()
         .collect(),
     };
-    let baseline =
-        store.mutate_identity(&fixture_identity_mutation(IdentityChangeV1::Membership {
+    let baseline = opened.mutate_identity(
+        "B",
+        IdentityChangeV1::Membership {
             expected_revision: 0,
             membership: member.clone(),
-        }))?;
+        },
+    );
     Ok(FixtureSeed::Membership(Box::new(MembershipSeed {
         member,
         baseline,
     })))
 }
 
-fn seed_grant(store: &Store, administrator: &PrincipalRefV1) -> Result<FixtureSeed> {
+fn seed_grant(opened: &NativeOpened, administrator: &PrincipalRefV1) -> Result<FixtureSeed> {
     use std::collections::BTreeSet;
 
     let FixtureSeed::Membership(member_seed) =
-        seed_membership(store, administrator, "synthetic-org".into())?
+        seed_membership(opened, administrator, "synthetic-org".into())?
     else {
         bail!("grant fixture did not produce its synthetic member");
     };
@@ -421,7 +401,7 @@ fn seed_grant(store: &Store, administrator: &PrincipalRefV1) -> Result<FixtureSe
     let mut event = Event::new("fixture.owned-browser-grant");
     event.session_id = Some(RESOURCE.into());
     event.data = json!({"private_content": PRIVATE_CONTENT});
-    store.append(event)?;
+    opened.seed_events("B", vec![event]);
     let grant = ResourceGrantV1 {
         version: 1,
         tenant_id: "B".into(),
@@ -437,12 +417,13 @@ fn seed_grant(store: &Store, administrator: &PrincipalRefV1) -> Result<FixtureSe
                 .collect::<BTreeSet<_>>(),
         }],
     };
-    let baseline = store.mutate_identity(&fixture_identity_mutation(
+    let baseline = opened.mutate_identity(
+        "B",
         IdentityChangeV1::ResourceGrant {
             expected_revision: 0,
             grant: grant.clone(),
         },
-    ))?;
+    );
     Ok(FixtureSeed::Grant(Box::new(GrantSeed {
         member: member_seed.member,
         resource,
@@ -451,157 +432,104 @@ fn seed_grant(store: &Store, administrator: &PrincipalRefV1) -> Result<FixtureSe
     })))
 }
 
-fn seed_usage(store: &Store) -> Result<FixtureSeed> {
-    // Supply the missing terminal time through the same Store transition.
-    // Runtime observations here belong only to the software fixture.
-    let worker = store.finish_usage_worker_for_test(None).worker;
-    let mut observation = worker
-        .last_observation
-        .context("usage fixture observation absent")?;
-    let started = chrono::DateTime::parse_from_rfc3339(
-        observation
-            .started_at
-            .as_deref()
-            .context("usage fixture start absent")?,
-    )?;
-    observation.finished_at = Some(
-        (started + chrono::Duration::nanoseconds(250_000))
-            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-    );
-    observation.observed_at = chrono::Utc::now().to_rfc3339();
-    let terminal = store.mutate_worker(&WorkerMutationV1 {
-        version: 1,
-        operation_id: uuid::Uuid::new_v4().to_string(),
-        worker_id: worker.worker_id,
-        attempt_id: worker.attempt.attempt_id,
-        expected_revision: worker.revision,
-        transition: WorkerTransitionV1::Observe { observation },
-    })?;
-    ensure!(
-        terminal.worker.state == WorkerStateV1::Terminal && !terminal.worker.quota_held,
-        "usage fixture did not record a terminal allocation"
-    );
-
-    let unmeasured = store.finish_usage_worker_for_test(None).worker;
-    ensure!(
-        unmeasured.state == WorkerStateV1::InDoubt && unmeasured.quota_held,
-        "usage fixture unmeasured attempt did not retain its reservation"
-    );
-    Ok(FixtureSeed::Usage {
-        worker_id: terminal.worker.worker_id,
-        attempt_id: terminal.worker.attempt.attempt_id,
-        terminal_observation_id: terminal.receipt.operation_id,
-        unmeasured_worker_id: unmeasured.worker_id,
-        unmeasured_attempt_id: unmeasured.attempt.attempt_id,
-    })
-}
-
-fn seed(mode: FixtureMode) -> Result<(Fixture, FixtureSeed)> {
-    let fixture = if matches!(
-        mode,
-        FixtureMode::Usage | FixtureMode::Membership | FixtureMode::Grant
-    ) {
-        Fixture::new_owned_with_human_rights()
-    } else {
-        Fixture::new_owned()
-    };
-    let store = fixture.legacy_store("B");
-    let mut membership = store
-        .identity_memberships(fixture.principal())?
-        .into_iter()
-        .find(|member| member.tenant_id == "B" && member.organization_scope == "synthetic-org")
-        .context("synthetic B membership absent")?;
-    let organization_scope = membership.organization_scope.clone();
-    let expected_revision = membership.revision;
-    membership.revision = membership
-        .revision
-        .checked_add(1)
-        .context("synthetic membership revision overflow")?;
-    match mode {
-        FixtureMode::Workers | FixtureMode::Usage => {
-            membership.capabilities = [HumanCapabilityV1::ReadWorkerRegistry]
+fn seed(mode: FixtureMode) -> Result<(NativeFixture, FixtureSeed)> {
+    if matches!(mode, FixtureMode::Workers | FixtureMode::Usage) {
+        bail!("native worker/usage browser fixture seeding awaits native worker execution");
+    }
+    let fixture = NativeFixture::new_owned();
+    let seeded = {
+        let opened = fixture.open();
+        let mut membership = opened
+            .read("B", |store, access| {
+                store.identity_memberships_scoped(access, fixture.principal())
+            })?
+            .into_iter()
+            .find(|member| member.tenant_id == "B" && member.organization_scope == "synthetic-org")
+            .context("synthetic B membership absent")?;
+        let organization_scope = membership.organization_scope.clone();
+        let expected_revision = membership.revision;
+        membership.revision = membership
+            .revision
+            .checked_add(1)
+            .context("synthetic membership revision overflow")?;
+        match mode {
+            FixtureMode::Membership => {
+                membership.capabilities = [
+                    HumanCapabilityV1::ManageMemberships,
+                    HumanCapabilityV1::ReadMemberships,
+                ]
                 .into_iter()
                 .collect();
-        }
-        FixtureMode::Membership => {
-            membership.capabilities = [
-                HumanCapabilityV1::ManageMemberships,
-                HumanCapabilityV1::ReadMemberships,
-            ]
-            .into_iter()
-            .collect();
-        }
-        FixtureMode::Grant => {
-            membership.capabilities = [
-                HumanCapabilityV1::ReadMetadata,
-                HumanCapabilityV1::ReadContent,
-                HumanCapabilityV1::ReadMemberships,
-                HumanCapabilityV1::ManageGrants,
-            ]
-            .into_iter()
-            .collect();
-        }
-        FixtureMode::Journal => {
-            // The Journal tests profile refusal even when the owner holds the right.
-            membership.capabilities.insert(HumanCapabilityV1::Export);
-        }
-    }
-    store.mutate_identity(&fixture_identity_mutation(IdentityChangeV1::Membership {
-        expected_revision,
-        membership,
-    }))?;
-    if mode == FixtureMode::Membership {
-        let seeded = seed_membership(store, fixture.principal(), organization_scope)?;
-        return Ok((fixture, seeded));
-    }
-    if mode == FixtureMode::Grant {
-        let seeded = seed_grant(store, fixture.principal())?;
-        return Ok((fixture, seeded));
-    }
-    if mode != FixtureMode::Journal {
-        let supervision = store.supervision_state()?;
-        ensure!(
-            supervision.schema_version == 13 && supervision.active,
-            "worker fixture requires the active pre-adoption Store"
-        );
-        let seeded = if mode == FixtureMode::Usage {
-            seed_usage(store)?
-        } else {
-            let worker = reserve_workload_fixture_worker(store);
-            FixtureSeed::Worker {
-                worker_id: worker.worker_id,
-                attempt_id: worker.attempt.attempt_id,
-                session_id: worker.launch.session_id,
             }
-        };
-        return Ok((fixture, seeded));
-    }
-    let mut ids = Vec::new();
-    for ordinal in [1, 2] {
-        let mut event = Event::new("fixture.owned-browser");
-        event.session_id = Some(RESOURCE.into());
-        event.data = json!({"private_content": PRIVATE_CONTENT, "ordinal": ordinal});
-        ids.push(store.append(event)?.event.id);
-    }
-    store.mutate_identity(&fixture_identity_mutation(
-        IdentityChangeV1::ResourceGrant {
-            expected_revision: 0,
-            grant: ResourceGrantV1 {
-                version: 1,
-                tenant_id: "B".into(),
-                organization_scope: "synthetic-org".into(),
-                resource: ResourceRefV1 {
-                    kind: ResourceKindV1::Session,
-                    resource_id: RESOURCE.into(),
-                },
-                owner: fixture.principal().clone(),
-                revision: 1,
-                active: true,
-                shares: Vec::new(),
+            FixtureMode::Grant => {
+                membership.capabilities = [
+                    HumanCapabilityV1::ReadMetadata,
+                    HumanCapabilityV1::ReadContent,
+                    HumanCapabilityV1::ReadMemberships,
+                    HumanCapabilityV1::ManageGrants,
+                ]
+                .into_iter()
+                .collect();
+            }
+            FixtureMode::Journal => {
+                // The Journal tests profile refusal even when the owner holds the right.
+                membership.capabilities.insert(HumanCapabilityV1::Export);
+            }
+            FixtureMode::Workers | FixtureMode::Usage => unreachable!(),
+        }
+        opened.mutate_identity(
+            "B",
+            IdentityChangeV1::Membership {
+                expected_revision,
+                membership,
             },
-        },
-    ))?;
-    Ok((fixture, FixtureSeed::Journal(ids)))
+        );
+        match mode {
+            FixtureMode::Membership => {
+                seed_membership(&opened, fixture.principal(), organization_scope)?
+            }
+            FixtureMode::Grant => seed_grant(&opened, fixture.principal())?,
+            FixtureMode::Journal => {
+                let events = [1, 2]
+                    .into_iter()
+                    .map(|ordinal| {
+                        let mut event = Event::new("fixture.owned-browser");
+                        event.session_id = Some(RESOURCE.into());
+                        event.data =
+                            json!({"private_content": PRIVATE_CONTENT, "ordinal": ordinal});
+                        event
+                    })
+                    .collect();
+                let ids = opened
+                    .seed_events("B", events)
+                    .into_iter()
+                    .map(|stored| stored.event.id)
+                    .collect();
+                opened.mutate_identity(
+                    "B",
+                    IdentityChangeV1::ResourceGrant {
+                        expected_revision: 0,
+                        grant: ResourceGrantV1 {
+                            version: 1,
+                            tenant_id: "B".into(),
+                            organization_scope: "synthetic-org".into(),
+                            resource: ResourceRefV1 {
+                                kind: ResourceKindV1::Session,
+                                resource_id: RESOURCE.into(),
+                            },
+                            owner: fixture.principal().clone(),
+                            revision: 1,
+                            active: true,
+                            shares: Vec::new(),
+                        },
+                    },
+                );
+                FixtureSeed::Journal(ids)
+            }
+            FixtureMode::Workers | FixtureMode::Usage => unreachable!(),
+        }
+    };
+    Ok((fixture, seeded))
 }
 
 async fn control(
@@ -937,20 +865,6 @@ async fn serve_owned_browser_fixture() -> Result<()> {
         None,
         Redactor::new(vec![]),
     )?;
-    let state = if mode == FixtureMode::Usage {
-        state.with_worker_quotas(vec![(
-            "B".into(),
-            QuotaPolicyV1 {
-                version: 1,
-                max_active_workers: 5,
-                max_cpu_millis: 7000,
-                max_memory_bytes: 4 * 1024 * 1024 * 1024,
-                max_timeout_seconds: 7200,
-            },
-        )])?
-    } else {
-        state
-    };
     let source = state
         .owned_human
         .as_ref()
@@ -959,8 +873,8 @@ async fn serve_owned_browser_fixture() -> Result<()> {
         .descriptor();
     if mode != FixtureMode::Journal {
         ensure!(
-            source.tenant_id.as_deref() == Some("B") && source.required_format == 14,
-            "administration fixture requires the retained tenant B Store14"
+            source.tenant_id.as_deref() == Some("B") && source.required_format == 15,
+            "administration fixture requires the retained tenant B Store15"
         );
     }
     let database = source.storage_binding.path();
@@ -971,9 +885,9 @@ async fn serve_owned_browser_fixture() -> Result<()> {
         let gateway = servers.bind(gateway_router(state.clone())).await?;
         let dashboard = dashboard_router_with_human_mode(&format!("http://{gateway}"), None, config.dist.clone(), None, true)?;
         let dashboard = servers.bind(dashboard).await?;
-        publish_bytes(&config.root, "BEARER.txt", Fixture::bearer("B").as_bytes())?;
+        publish_bytes(&config.root, "BEARER.txt", NativeFixture::bearer("B").as_bytes())?;
         let mut ready = json!({
-            "version":1,"dashboard_url":format!("http://{dashboard}"),"bearer_b":Fixture::bearer("B"),
+            "version":1,"dashboard_url":format!("http://{dashboard}"),"bearer_b":NativeFixture::bearer("B"),
             "tenant_id":"B",
             "budget_seconds":config.seconds,"commands":"commands","acks":"acks","command_limit":COMMAND_LIMIT
         });
@@ -981,30 +895,6 @@ async fn serve_owned_browser_fixture() -> Result<()> {
             FixtureSeed::Journal(event_ids) => {
                 ready["resource"] = json!({"kind":"session","resource_id":RESOURCE});
                 ready["event_ids"] = json!(event_ids);
-            }
-            FixtureSeed::Worker { worker_id, attempt_id, session_id } => {
-                ready["mode"] = json!("worker_registry");
-                ready["worker"] = json!({"worker_id":worker_id,"attempt_id":attempt_id,"session_id":session_id});
-            }
-            FixtureSeed::Usage {
-                worker_id,
-                attempt_id,
-                terminal_observation_id,
-                unmeasured_worker_id,
-                unmeasured_attempt_id,
-            } => {
-                ready["mode"] = json!("usage");
-                ready["usage"] = json!({
-                    "allocated": {
-                        "worker_id": worker_id,
-                        "attempt_id": attempt_id,
-                        "terminal_observation_id": terminal_observation_id,
-                    },
-                    "unmeasured": {
-                        "worker_id": unmeasured_worker_id,
-                        "attempt_id": unmeasured_attempt_id,
-                    },
-                });
             }
             FixtureSeed::Membership(seed) => {
                 ready["mode"] = json!("membership");

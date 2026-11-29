@@ -110,7 +110,7 @@ impl FreshDirectory {
         provision.persistent_sync()?;
         files.durable_bootstrap()?;
 
-        let bundle = HumanOwnedStartupBundle::open(request)?;
+        let bundle = HumanOwnedStartupBundle::open_native_sqlite(request)?;
         let token = bundle.owner.source_token(source.source_id)?;
         let epoch = bundle.owner.try_write_epoch()?;
         credential.persistent_revalidate()?;

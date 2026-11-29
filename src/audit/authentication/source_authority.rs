@@ -17,6 +17,7 @@ pub(super) const SCHEMA: (&str, &str) = (
 pub(crate) enum AuthenticationSourceFailure {
     Required,
     Mismatch,
+    NativeOriginRequired,
     Busy,
     ClockBackwards,
 }
@@ -25,6 +26,7 @@ impl std::fmt::Display for AuthenticationSourceFailure {
         f.write_str(match self {
             Self::Required => "authentication source authority required",
             Self::Mismatch => "authentication source authority differs from durable source",
+            Self::NativeOriginRequired => "native Auth5 authentication ledger genesis required",
             Self::Busy => "authentication source is busy",
             Self::ClockBackwards => "authentication source clock is below its durable floor",
         })
@@ -203,6 +205,12 @@ impl Snapshot {
                 && digest == hex::encode(Sha256::digest(expected.as_bytes()))
                 && stored_floor == floor,
         )
+    }
+    pub(super) fn is_native(&self) -> bool {
+        self.anchor.version == 2
+            && self.anchor.from_format.is_none()
+            && self.anchor.migration_id.is_none()
+            && self.anchor_receipt.sequence == 3
     }
     pub fn match_anchor(&self, source: &OwnedSourceToken) -> Result<()> {
         self.match_descriptor(source.descriptor())

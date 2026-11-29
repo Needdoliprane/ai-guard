@@ -253,13 +253,13 @@ fn real_v4_to_v5_migration_preserves_plan_debts_and_receipts() {
         .refresh_pending(refresh.clone(), b.generation, b.access_fingerprint)
         .unwrap();
     let logout = intention(&b, AuthenticationActionV1::Logout);
-    let logout_receipt = fixture
+    fixture
         .audit
         .begin_native_logout_during_refresh(
-            logout.clone(),
+            logout,
             b.clone(),
             refresh.operation_id,
-            pending.receipt.clone(),
+            pending.receipt,
         )
         .unwrap();
     let before = fixture.audit.verify().unwrap();
@@ -294,42 +294,21 @@ fn real_v4_to_v5_migration_preserves_plan_debts_and_receipts() {
         AuthenticationSessionStateV1::RefreshPending { .. }
     ));
     drop(maintenance);
-    let owned = fixture.activate();
-    let epoch = owned.owner.try_write_epoch().unwrap();
-    let closed = owned
-        .audit
-        .close_session_owned(
-            &epoch,
-            &owned.source,
-            result(
-                &refresh,
-                pending.receipt.clone(),
-                b.principal.clone(),
-                AuthenticationOutcomeV1::Failed,
-                AuthenticationReasonV1::ProviderUnavailable,
-            ),
-            b.generation,
-            b.access_fingerprint,
-        )
-        .unwrap();
-    owned
-        .audit
-        .record_native_logout_after_refresh_closed_owned(
-            &epoch,
-            &owned.source,
-            result(
-                &logout,
-                logout_receipt,
-                b.principal.clone(),
-                AuthenticationOutcomeV1::Succeeded,
-                AuthenticationReasonV1::UserRequested,
-            ),
-            b,
-            refresh.operation_id,
-            pending.receipt,
-            closed,
-        )
-        .unwrap();
+    let before_startup_refusal = std::fs::read(&fixture.path).unwrap();
+    let (preflight_error, open_error, after_startup_refusal) =
+        fixture.refuse_converted_startup(plan.as_ref().unwrap());
+    assert_eq!(
+        preflight_error.downcast_ref::<AuthenticationSourceFailure>(),
+        Some(&AuthenticationSourceFailure::NativeOriginRequired)
+    );
+    assert_eq!(
+        open_error.downcast_ref::<AuthenticationSourceFailure>(),
+        Some(&AuthenticationSourceFailure::NativeOriginRequired)
+    );
+    assert_eq!(
+        after_startup_refusal, before_startup_refusal,
+        "refused converted Auth4->Auth5 startup must not alter the ledger bytes"
+    );
 }
 // Break: a previously opened legacy handle reaches replay/projection after migration.
 #[test]
@@ -433,8 +412,83 @@ struct OwnedFixture {
     source: OwnedSourceToken,
     audit: AuthenticationAudit,
 }
+impl OwnedFixture {
+    fn native(unscoped_records: u64) -> Self {
+        use crate::human_authority::{
+            HumanAuthorityClosureV1, HumanSourcesConfigurationV1, OwnedHumanSources,
+        };
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root = Directory::open_existing(temporary.path()).unwrap();
+        let source_dir = root.persistent_child("source", true).unwrap().unwrap();
+        let config_dir = root
+            .persistent_child("configuration", true)
+            .unwrap()
+            .unwrap();
+        let installation = Uuid::new_v4();
+        let (policy, plan) = policy_and_capacity(unscoped_records);
+        let path = source_dir.path().join("authentication.sqlite");
+        let fresh = AuthenticationAudit::create_fresh_owned_source(
+            &path,
+            installation,
+            policy.clone(),
+            plan,
+            Redactor::new(vec![]),
+        )
+        .unwrap();
+        let descriptor = fresh.descriptor().clone();
+        let (configuration, files) = private_configuration(&config_dir);
+        let mut closure = HumanAuthorityClosureV1 {
+            version: 1,
+            installation_id: installation,
+            closure_id: Uuid::new_v4(),
+            closure_revision: 1,
+            closure_digest: String::new(),
+            sources: vec![descriptor.clone()],
+            configuration: configuration.clone(),
+            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+            mysql_sources: Vec::new(),
+        };
+        closure.closure_digest = closure.compute_digest().unwrap();
+        let manifest = root
+            .persistent_create("authority.json", &serde_json::to_vec(&closure).unwrap())
+            .unwrap();
+        let owner = OwnedHumanSources::acquire(
+            manifest,
+            HumanSourcesConfigurationV1::new(vec![descriptor.clone()], configuration, files)
+                .unwrap(),
+        )
+        .unwrap();
+        let source = owner.source_token(descriptor.source_id).unwrap();
+        let epoch = owner.try_write_epoch().unwrap();
+        let startup = AuthenticationAudit::open_review_startup(
+            &path,
+            installation,
+            policy,
+            Redactor::new(vec![]),
+            &source,
+        )
+        .unwrap();
+        startup
+            .append_incarnation(&epoch, &source, Uuid::new_v4(), 0)
+            .unwrap();
+        let audit = startup.retain(&epoch, &source).unwrap();
+        drop(epoch);
+        OwnedFixture {
+            _temporary: temporary,
+            owner,
+            source,
+            audit,
+        }
+    }
+}
 impl Fixture {
-    fn activate(self) -> OwnedFixture {
+    fn refuse_converted_startup(
+        self,
+        plan: &AuthenticationCapacityPlanV1,
+    ) -> (anyhow::Error, anyhow::Error, Vec<u8>) {
         use crate::human_authority::{
             HumanAuthorityClosureV1, HumanAuthorityMarkerReceiptV1, HumanSourceDescriptorV1,
             HumanSourcesConfigurationV1, OwnedHumanSources,
@@ -477,26 +531,26 @@ impl Fixture {
         )
         .unwrap();
         let source = owner.source_token(expected.source_id).unwrap();
-        let epoch = owner.try_write_epoch().unwrap();
-        let startup = AuthenticationAudit::open_review_startup(
+        let preflight_error = AuthenticationAudit::preflight_native_review_startup(
+            &source,
+            &self.policy,
+            plan,
+            &Redactor::new(vec![]),
+        )
+        .unwrap_err();
+        let open_error = AuthenticationAudit::open_review_startup(
             &self.path,
             self.installation,
             self.policy,
             Redactor::new(vec![]),
             &source,
         )
-        .unwrap();
-        startup
-            .append_incarnation(&epoch, &source, Uuid::new_v4(), 0)
-            .unwrap();
-        let audit = startup.retain(&epoch, &source).unwrap();
-        drop(epoch);
-        OwnedFixture {
-            _temporary: self.temporary,
-            owner,
-            source,
-            audit,
-        }
+        .err()
+        .expect("converted Auth4->Auth5 ledger must be refused at owned startup");
+        drop(source);
+        drop(owner);
+        let after = std::fs::read(&self.path).unwrap();
+        (preflight_error, open_error, after)
     }
 }
 fn binding() -> AuthenticationSessionBindingV1 {
@@ -592,8 +646,8 @@ fn admit_owned(
 // Break: accepting a foreign epoch/source or permitting a reader to mutate.
 #[test]
 fn v5_requires_exact_source_epoch_and_current_incarnation() {
-    let f = Fixture::new(8).activate();
-    let foreign = Fixture::new(8).activate();
+    let f = OwnedFixture::native(8);
+    let foreign = OwnedFixture::native(8);
     let reader = f.owner.try_read_epoch().unwrap();
     let access = AuthenticationSourceAccess::read(&reader, &f.source).unwrap();
     assert_eq!(f.audit.format_version_owned(&access).unwrap(), 5);
@@ -629,7 +683,7 @@ fn v5_requires_exact_source_epoch_and_current_incarnation() {
 // Break: spending/dropping the independent native logout or refresh terminal promise.
 #[test]
 fn v5_native_logout_and_refresh_keep_existing_capacity_contract() {
-    let f = Fixture::new(8).activate();
+    let f = OwnedFixture::native(8);
     let epoch = f.owner.try_write_epoch().unwrap();
     let b = binding();
     admit_owned(&f, &epoch, &b);
@@ -732,7 +786,7 @@ fn v5_native_logout_and_refresh_keep_existing_capacity_contract() {
 // Break: returning an ACK after the epoch expires, or losing a known committed floor.
 #[test]
 fn v5_commit_floor_survives_late_ack_refusal() {
-    let f = Fixture::new(8).activate();
+    let f = OwnedFixture::native(8);
     let epoch = f.owner.try_write_epoch().unwrap();
     let b = binding();
     let record = AuthenticationRecordV1 {
@@ -790,7 +844,7 @@ fn v5_commit_floor_survives_late_ack_refusal() {
 #[test]
 fn new_owner_requires_real_new_incarnation_before_retention() {
     use crate::human_authority::{HumanSourcesConfigurationV1, OwnedHumanSources};
-    let fixture = Fixture::new(8).activate();
+    let fixture = OwnedFixture::native(8);
     let closure = fixture.source.closure().clone();
     let path = closure.sources[0].storage_binding.path();
     let installation = closure.installation_id;

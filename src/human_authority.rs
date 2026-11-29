@@ -29,6 +29,7 @@ pub use maintenance::broker_identity;
 pub mod migration;
 #[cfg(test)]
 pub(crate) mod native_fixture;
+pub mod private_input;
 pub mod startup;
 
 use crate::control_fs::{

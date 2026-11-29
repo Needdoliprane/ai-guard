@@ -1,7 +1,7 @@
 //! Actual committed receipt races and a real SQLite audit allocation refusal.
 use super::*;
 
-pub(super) fn state(fixture: &Fixture) -> GatewayState {
+pub(super) fn state(fixture: &NativeFixture) -> GatewayState {
     let (bundle, credentials, tokens) = fixture.owned_startup();
     GatewayState::for_owned_human_sources(
         bundle,
@@ -50,7 +50,7 @@ pub(super) async fn context(router: &Router) -> String {
 }
 
 async fn committed_read_race(revoke_credential: bool) {
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     seed_event(&fixture, "B", "owned-race-b", fixture.principal());
     let state = state(&fixture);
     let router = gateway_router(state.clone());
@@ -100,7 +100,7 @@ async fn committed_read_race(revoke_credential: bool) {
         let owned = state.owned_human.as_ref().unwrap();
         let epoch = owned.owner.try_write_epoch().unwrap();
         let access = HumanSourceAccess::write(&epoch, &owned.sources[1]).unwrap();
-        let digest: [u8; 32] = Sha256::digest(Fixture::bearer("B").as_bytes()).into();
+        let digest: [u8; 32] = Sha256::digest(NativeFixture::bearer("B").as_bytes()).into();
         let mut binding = state.tenants[1]
             .store
             .sqlite()
@@ -117,10 +117,13 @@ async fn committed_read_race(revoke_credential: bool) {
             .mutate_identity_scoped(
                 &epoch,
                 &owned.sources[1],
-                &change(IdentityChangeV1::Credential {
-                    expected_revision: 1,
-                    binding,
-                }),
+                &installer_change(
+                    owned.owner.closure().installation_id,
+                    IdentityChangeV1::Credential {
+                        expected_revision: 1,
+                        binding,
+                    },
+                ),
             )
             .unwrap();
         drop(epoch);
@@ -173,7 +176,7 @@ async fn owned_events_metadata_context_close_after_committed_read_refuses_public
 
 #[tokio::test]
 async fn owned_events_metadata_real_audit_full_rolls_back_without_publication() {
-    let fixture = Fixture::new_owned();
+    let fixture = NativeFixture::new_owned();
     seed_event(&fixture, "B", "owned-audit-full-b", fixture.principal());
     let state = state(&fixture);
     let router = gateway_router(state.clone());

@@ -448,8 +448,6 @@ fn migrate_under_maintenance(
             let pending = writer.install(&backups[index])?;
             guard.check()?;
             writer.commit()?;
-            #[cfg(test)]
-            fail_after_commit(index)?;
             // Real re-open and replay after known COMMIT, while all remaining
             // writers and the physical maintenance union remain retained.
             let observed = MaintenanceSource::open(
@@ -552,16 +550,6 @@ fn startup_complete_union(
         .map(|(_, _, _, floor)| *floor)
         .max()
         .ok_or(HumanSourcesMigrationFailure::StartupRefused)?;
-    #[cfg(test)]
-    STARTUP_FLOORS_OBSERVER.with(|observer| {
-        if let Some(observer) = observer.borrow().as_ref() {
-            let floors: Vec<_> = startup
-                .iter()
-                .map(|(source_id, _, _, floor)| (*source_id, *floor))
-                .collect();
-            observer(&floors, maximum);
-        }
-    });
     check_maximum_floor(Utc::now(), maximum)?;
     let mut stores = BTreeMap::new();
     let mut authentication = None;
@@ -613,26 +601,3 @@ fn check_maximum_floor(
         Ok(())
     }
 }
-
-#[cfg(test)]
-thread_local! { static FAIL_AFTER_COMMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
-#[cfg(test)]
-fn fail_after_commit(index: usize) -> Result<()> {
-    FAIL_AFTER_COMMIT.with(|point| {
-        if point.get() == Some(index) {
-            point.set(None);
-            anyhow::bail!("injected after real commit");
-        }
-        Ok(())
-    })
-}
-
-#[cfg(test)]
-type StartupFloorsObserver = dyn Fn(&[(Uuid, DateTime<Utc>)], DateTime<Utc>);
-#[cfg(test)]
-thread_local! {
-    static STARTUP_FLOORS_OBSERVER: std::cell::RefCell<Option<Box<StartupFloorsObserver>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) mod tests;

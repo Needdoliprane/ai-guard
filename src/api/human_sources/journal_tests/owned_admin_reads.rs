@@ -1,28 +1,38 @@
 //! The G08 administration reads on the owned source profile: real owned
-//! Router/Store reads over legacy stores that received the human rights
-//! marker before adoption.
+//! Router/Store reads over native Store15 sources, whose creation installs the
+//! human rights marker.
 use super::{dashboard::LoopbackGateway, *};
+use crate::human_authority::native_fixture::NativeOpened;
 
-fn grant(fixture: &Fixture, capabilities: &[HumanCapabilityV1]) {
-    let store = fixture.legacy_store("B");
-    let mut members = store.identity_memberships(fixture.principal()).unwrap();
+fn memberships(fixture: &NativeFixture, opened: &NativeOpened) -> Vec<MembershipV1> {
+    opened.read("B", |store, access| {
+        store
+            .identity_memberships_scoped(access, fixture.principal())
+            .unwrap()
+    })
+}
+
+fn grant(fixture: &NativeFixture, capabilities: &[HumanCapabilityV1]) {
+    let opened = fixture.open();
+    let mut members = memberships(fixture, &opened);
     assert_eq!(members.len(), 1);
     let mut member = members.remove(0);
     let previous = member.revision;
     member.revision += 1;
     member.capabilities.extend(capabilities.iter().copied());
-    store
-        .mutate_identity(&change(IdentityChangeV1::Membership {
+    opened.mutate_identity(
+        "B",
+        IdentityChangeV1::Membership {
             expected_revision: previous,
             membership: member,
-        }))
-        .unwrap();
+        },
+    );
 }
 
 #[tokio::test]
 async fn owned_sources_serve_the_summary_memberships_and_configuration() {
     use HumanCapabilityV1 as C;
-    let fixture = Fixture::new_owned_with_human_rights();
+    let fixture = NativeFixture::new_owned();
     grant(
         &fixture,
         &[
@@ -134,14 +144,14 @@ async fn owned_sources_serve_the_summary_memberships_and_configuration() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn owned_grant_read_format14_returns_the_existing_grant_and_one_receipt() {
+async fn owned_grant_read_returns_the_existing_grant_and_one_receipt() {
     use super::{
         owned_workers::read,
         races::{connection, snapshot, state},
     };
     use HumanCapabilityV1 as C;
 
-    let fixture = Fixture::new_owned_with_human_rights();
+    let fixture = NativeFixture::new_owned();
     grant(&fixture, &[C::ManageGrants, C::ReadMemberships]);
     let resource = ResourceRefV1 {
         kind: ResourceKindV1::Session,
@@ -153,9 +163,9 @@ async fn owned_grant_read_format14_returns_the_existing_grant_and_one_receipt() 
     let format: u32 = database
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(format, 14);
+    assert_eq!(format, 15, "native Store15");
     let (gateway, dashboard, _front) = membership_dashboard(gateway_router(state)).await;
-    let bearer = Fixture::bearer("B");
+    let bearer = NativeFixture::bearer("B");
     let (status, identity) = read(&dashboard, &bearer, "/api/v1/human/identity", None).await;
     assert_eq!(status, StatusCode::OK);
     let context = identity["contexts"]
@@ -855,7 +865,7 @@ async fn post(
     )
 }
 
-fn seed_organization_member(fixture: &Fixture) -> MembershipV1 {
+fn seed_organization_member(fixture: &NativeFixture) -> MembershipV1 {
     use HumanCapabilityV1 as C;
     let PrincipalRefV1::HumanLocal {
         installation_id, ..
@@ -867,9 +877,10 @@ fn seed_organization_member(fixture: &Fixture) -> MembershipV1 {
         installation_id: installation_id.clone(),
         account_id: uuid::Uuid::new_v4().to_string(),
     };
-    let store = fixture.legacy_store("B");
-    store
-        .mutate_identity(&change(IdentityChangeV1::Account {
+    let opened = fixture.open();
+    opened.mutate_identity(
+        "B",
+        IdentityChangeV1::Account {
             expected_revision: 0,
             account: HumanAccountV1 {
                 version: 1,
@@ -878,11 +889,9 @@ fn seed_organization_member(fixture: &Fixture) -> MembershipV1 {
                 revision: 1,
                 active: true,
             },
-        }))
-        .unwrap();
-    let organization = store.identity_memberships(fixture.principal()).unwrap()[0]
-        .organization_scope
-        .clone();
+        },
+    );
+    let organization = memberships(fixture, &opened)[0].organization_scope.clone();
     let membership = MembershipV1 {
         version: 1,
         membership_id: uuid::Uuid::new_v4().to_string(),
@@ -893,16 +902,17 @@ fn seed_organization_member(fixture: &Fixture) -> MembershipV1 {
         active: true,
         capabilities: [C::ReadMetadata].into_iter().collect(),
     };
-    store
-        .mutate_identity(&change(IdentityChangeV1::Membership {
+    opened.mutate_identity(
+        "B",
+        IdentityChangeV1::Membership {
             expected_revision: 0,
             membership: membership.clone(),
-        }))
-        .unwrap();
+        },
+    );
     membership
 }
 
-fn seed_delegated_membership(fixture: &Fixture) -> MembershipV1 {
+fn seed_delegated_membership(fixture: &NativeFixture) -> MembershipV1 {
     use HumanCapabilityV1 as C;
     let membership = seed_organization_member(fixture);
     grant(
@@ -929,14 +939,14 @@ fn durable_identity_state(database: &rusqlite::Connection) -> (i64, i64) {
 }
 
 #[tokio::test]
-async fn owned_grant_change_format14_returns_one_durable_receipt_and_keeps_the_source_available() {
+async fn owned_grant_change_returns_one_durable_receipt_and_keeps_the_source_available() {
     use super::races::{connection, state};
     use HumanCapabilityV1 as C;
 
     const IDENTITY: &str = "/api/v1/human/identity";
     const GRANTS: &str = "/api/v1/human/admin/grants";
     const OWNED_GRANTS: &str = "/api/v1/human/owned/admin/grants";
-    let fixture = Fixture::new_owned_with_human_rights();
+    let fixture = NativeFixture::new_owned();
     let member = seed_organization_member(&fixture);
     grant(&fixture, &[C::ManageGrants, C::ReadMemberships]);
     let resource = ResourceRefV1 {
@@ -949,10 +959,10 @@ async fn owned_grant_change_format14_returns_one_durable_receipt_and_keeps_the_s
     let format: u32 = database
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(format, 14);
+    assert_eq!(format, 15, "native Store15");
     let (prior_revision, prior_mutations) = durable_identity_state(&database);
     let router = gateway_router(state);
-    let bearer = Fixture::bearer("B");
+    let bearer = NativeFixture::bearer("B");
     let admin_context_id = |identity: &Value| {
         identity["contexts"]
             .as_array()
@@ -1098,12 +1108,11 @@ async fn membership_dashboard(gateway: Router) -> (LoopbackGateway, Router, temp
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_sources_apply_a_delegated_membership_change_under_the_write_epoch() {
     use HumanCapabilityV1 as C;
-    let fixture = Fixture::new_owned_with_human_rights();
-    let bearer = Fixture::bearer("B");
+    let fixture = NativeFixture::new_owned();
+    let bearer = NativeFixture::bearer("B");
     let membership = seed_delegated_membership(&fixture);
-    let store = fixture.legacy_store("B");
     let withheld = C::Export;
-    let administrator = store.identity_memberships(fixture.principal()).unwrap();
+    let administrator = memberships(&fixture, &fixture.open());
     assert_eq!(administrator.len(), 1);
     assert!(
         !administrator[0].capabilities.contains(&withheld),
@@ -1771,65 +1780,5 @@ async fn owned_grant_format15_reads_and_replays_one_durable_admin_change_through
     let grant = verify_read(updated, current, "2", prior_head);
     assert_eq!(grant.shares[0].permissions, [P::Metadata, P::Content]);
     assert_eq!(durable_identity_state(&database), expected_state);
-    gateway.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn owned_dashboard_refuses_legacy_gateway_without_changing_membership_or_audit() {
-    let fixture = Fixture::new_owned_with_human_rights();
-    let membership = seed_delegated_membership(&fixture);
-    let bearer = Fixture::bearer("B");
-    let state = GatewayState::new(
-        Arc::new(fixture.legacy_store("B").sibling().unwrap()),
-        "synthetic-membership-runner".into(),
-        "synthetic-membership-viewer".into(),
-        Policy::default(),
-        None,
-        Redactor::new(vec![]),
-    );
-    assert!(state.owned_human.is_none());
-    let store = state.tenants[0].store.sqlite().unwrap().clone();
-    let router = gateway_router(state);
-    let (status, identity) = get(&router, "/api/v1/human/identity", None).await;
-    assert_eq!(status, StatusCode::OK, "{identity}");
-    let context_id = identity["contexts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|context| context["tenant_id"] == "B" && context["mode"] == "administration")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap();
-    let path = format!(
-        "/api/v1/human/admin/memberships/{}",
-        membership.membership_id
-    );
-    let change = json!({
-        "operation_id": uuid::Uuid::new_v4().to_string(),
-        "expected_revision": "1",
-        "capabilities": ["read_metadata"],
-        "active": false,
-    });
-    let before = store.head().unwrap();
-    let observed = crate::audit::read_test_observer::observe(&store);
-    let (gateway, dashboard, _front) = membership_dashboard(router.clone()).await;
-
-    let (status, failure) = post(&dashboard, &bearer, &path, context_id, &change).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failure}");
-    assert_eq!(failure["error"]["code"], "identity_unavailable");
-    assert!(failure.get("audit_seq").is_none());
-    assert!(
-        observed.try_recv().is_err(),
-        "legacy refused before Store access"
-    );
-    assert_eq!(store.head().unwrap(), before);
-
-    // The same authorized operation is still served by the historical route.
-    let (status, receipt) = post(&router, &bearer, &path, context_id, &change).await;
-    assert_eq!(status, StatusCode::OK, "{receipt}");
-    assert_eq!(receipt["operation_id"], change["operation_id"]);
-    assert_eq!(receipt["membership_id"], membership.membership_id);
-    assert_eq!(receipt["membership_revision"], "2");
-    assert_eq!(store.head().unwrap(), before + 1);
     gateway.close().await;
 }
