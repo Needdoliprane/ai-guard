@@ -134,13 +134,19 @@ pub(in crate::audit) fn current_session_grant(
 /// November 2026 on broker-driven effects): the owner of the nominative
 /// Session grant is an active account with an active membership of the
 /// tenant, in the grant's organization, that still holds `LaunchSession`.
-/// For an OIDC initiator the admitted OIDC session and the launch ceiling
-/// are separate checks of the identity lot, not performed here.
+/// Only a local initiator is admitted for now: the current admitted OIDC
+/// session and its launch ceiling must be re-checked before any effect, and
+/// the identity lot does not expose that check yet. Any other owner is
+/// refused, so an SSO-initiated session cannot drive a reservation or claim.
 pub(in crate::audit) fn require_initiator(
     db: &Connection,
     tenant: &str,
     grant: &ResourceGrantV1,
 ) -> anyhow::Result<()> {
+    permission(matches!(
+        grant.owner,
+        crate::identity::PrincipalRefV1::HumanLocal { .. }
+    ))?;
     let principal = grant.owner.key()?;
     let account: Option<HumanAccountV1> = crate::audit::identity::json_row(
         db,

@@ -446,8 +446,11 @@ HTTP.
 
 Pas encore disponible : le producteur de la décision initiale
 (`security.decision`), la liaison au matériel du lancement et à son gabarit,
-la vérification que la session OIDC d'un initiateur reste admise (lot
-identité) et les sources Store16. L'autorité d'exécution vient de
+et les sources Store16. Tant que le lot identité ne sait pas revérifier
+que la session OIDC d'un initiateur reste admise, sous le plafond
+enregistré au lancement, une session dont le propriétaire est une identité
+OIDC est refusée : la réservation répond `LaunchClosed` et le premier claim
+un conflit. Seuls les initiateurs locaux sont admis. L'autorité d'exécution vient de
 l'activation native après quiescence prouvée (G11). La qualification sur
 moteur réel est `NOT_RUN`.
 

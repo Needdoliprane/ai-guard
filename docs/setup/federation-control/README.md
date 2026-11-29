@@ -421,8 +421,11 @@ verified at the Store level only; their routes belong to the execution set
 and remain `NOT_RUN` over HTTP.
 
 Not available yet: the initial-decision producer (`security.decision`), the
-binding to the launch material and its template, the check that an OIDC
-initiator's session is still admitted (identity lot) and Store16 sources.
+binding to the launch material and its template, and Store16 sources.
+Until the identity lot can re-check that an OIDC initiator's session is
+still admitted, with the ceiling recorded at launch, a session whose owner
+is an OIDC identity is refused: the reservation answers `LaunchClosed` and
+the first claim a conflict. Only local initiators are admitted.
 The execution authority comes from the native activation after proven
 quiescence (G11). Qualification on a real engine is `NOT_RUN`.
 

@@ -1013,3 +1013,43 @@ fn parent_record_decoder_refuses_the_owned_reservation_event() {
     null["attribution"] = Value::Null;
     assert!(admission_codec::record_from(&null).is_err());
 }
+
+/// Until the identity lot exposes the OIDC initiator check, an OIDC owner of
+/// the Session grant is refused before any read: the reservation answers
+/// `LaunchClosed` and the first claim a deterministic `Conflict`.
+#[test]
+fn oidc_initiators_are_refused_at_reservation_and_first_claim() {
+    let native = NativeOwnedForTest::new();
+    let grant = ResourceGrantV1 {
+        version: 1,
+        tenant_id: "A".into(),
+        organization_scope: ORGANIZATION.into(),
+        resource: ResourceRefV1 {
+            kind: ResourceKindV1::Session,
+            resource_id: Uuid::new_v4().to_string(),
+        },
+        owner: PrincipalRefV1::HumanOidc {
+            issuer: "https://issuer.invalid".into(),
+            subject: "initiator".into(),
+        },
+        revision: 1,
+        active: true,
+        shares: vec![],
+    };
+    let db = native.store("A").db.lock().unwrap();
+    let error = owned_admission::require_initiator(&db, "A", &grant).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<BrokerRegistryFailureV1>(),
+        Some(&BrokerRegistryFailureV1::PermissionDenied)
+    );
+    // The claim maps the same refusal to a closed conflict.
+    let claim = owned_admission::closed_as_conflict(error);
+    assert_eq!(
+        claim.downcast_ref::<ControlFailure>(),
+        Some(&ControlFailure::Conflict)
+    );
+    // The local initiator of the fixture still passes.
+    let mut local = grant.clone();
+    local.owner = native.initiator.clone();
+    owned_admission::require_initiator(&db, "A", &local).unwrap();
+}
