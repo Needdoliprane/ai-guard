@@ -1271,13 +1271,10 @@ impl<'a> Execution<'a> {
                         runtime,
                         interruption,
                     };
-                    if boxed_execution_phase(|| self.reconcile_retained_worker_terminal(source))
-                        .await
-                        .is_err()
-                    {
-                        return Err(error);
-                    }
-                    return Ok(ControlFlow::Continue(()));
+                    let reconciliation =
+                        boxed_execution_phase(|| self.reconcile_retained_worker_terminal(source))
+                            .await;
+                    return finish_joined_stop_reconciliation(reconciliation, error);
                 }
             }
         };
@@ -1361,4 +1358,13 @@ impl<'a> Execution<'a> {
         );
         Ok(ControlFlow::Continue(()))
     }
+}
+
+fn finish_joined_stop_reconciliation(
+    reconciliation: Result<()>,
+    interruption: anyhow::Error,
+) -> Result<BatchStep<()>> {
+    // Retain the joined transport as private context while the reporter classifies the cause.
+    reconciliation.context(interruption)?;
+    Ok(ControlFlow::Continue(()))
 }
