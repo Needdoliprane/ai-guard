@@ -130,13 +130,22 @@ impl Drop for HumanOwnedUsage {
     }
 }
 
-/// How long one gateway writer queues for the owner write epoch while the gate
+/// How long one gateway writer polls for the owner write epoch while the gate
 /// is busy: an open stream's poll or a page read holds a read epoch for an
-/// instant. Only the nonblocking acquisition is retried; admission, owner
-/// validity and the epoch's own checks are unchanged, and no Store work starts
-/// before the epoch is held.
-const WRITER_GATE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
-const WRITER_GATE_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+/// instant. The writer runs on a blocking thread, so it repeats the
+/// nonblocking acquisition (the same pattern as the broker conversation
+/// writer) instead of the async queued wait of `write_epoch`. The poll does
+/// not queue: steady overlapping reads can still keep it busy for the whole
+/// bound, which then answers a transient refusal. Admission, owner validity
+/// and the epoch's own checks are unchanged, and no Store work starts before
+/// the epoch is held.
+pub(super) const WRITER_GATE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+const WRITER_GATE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+/// Test builds count the busy polls of every writer, so a regression can wait
+/// until a writer is seen waiting.
+#[cfg(test)]
+pub(super) static WRITER_GATE_BUSY_POLLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// The owner write epoch of one gateway writer, on its blocking thread. A busy
 /// gate is retried until the bounded wait ends; every other failure returns at
@@ -150,8 +159,10 @@ pub(super) fn writer_epoch(
             Err(crate::human_authority::HumanAuthorityFailure::GateBusy)
                 if std::time::Instant::now() < deadline =>
             {
+                #[cfg(test)]
+                WRITER_GATE_BUSY_POLLS.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(
-                    WRITER_GATE_RETRY
+                    WRITER_GATE_POLL
                         .min(deadline.saturating_duration_since(std::time::Instant::now())),
                 );
             }
@@ -160,9 +171,9 @@ pub(super) fn writer_epoch(
     }
 }
 
-/// The retained source stayed busy: a transient refusal. A writer retries the
-/// same operation identifier; a reader reads again. Never a fault to escalate.
-pub(super) fn busy() -> (StatusCode, Json<Value>) {
+/// The owner lock stayed busy: a transient refusal. A writer retries the same
+/// operation identifier; a reader reads again. Never a fault to escalate.
+fn busy() -> (StatusCode, Json<Value>) {
     human::failure(
         StatusCode::SERVICE_UNAVAILABLE,
         "identity_unavailable",

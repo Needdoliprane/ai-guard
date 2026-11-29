@@ -308,11 +308,11 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
         .collect();
     assert!(
         listed.contains(&journal.receipts[1].event_id()),
-        "session policy listed"
+        "assertion: session policy listed"
     );
     assert!(
         !listed.contains(&journal.receipts[0].event_id()),
-        "tenant policy has no session"
+        "assertion: tenant policy has no session"
     );
     let (reader_context, reader_live, reader_page) = live_start(&journal, &journal.reader).await;
     assert!(reader_page["items"].as_array().unwrap().is_empty());
@@ -400,7 +400,7 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
     assert_eq!(
         stream_receipts(&journal.connection),
         before + 1,
-        "exactly the delivered batch has a durable stream receipt"
+        "assertion: exactly the delivered batch has a durable stream receipt"
     );
     // The reader holds no grant on this session: nothing reaches its stream.
     assert!(
@@ -419,8 +419,8 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
         let (event, refusal) = stream
             .next(Duration::from_secs(30))
             .await
-            .unwrap_or_else(|_| panic!("{name}: the next poll observes the change"))
-            .unwrap_or_else(|| panic!("{name}: the refusal precedes the end"));
+            .unwrap_or_else(|_| panic!("assertion: {name}: the next poll observes the change"))
+            .unwrap_or_else(|| panic!("assertion: {name}: the refusal precedes the end"));
         assert_eq!(event, "error", "{name}: {refusal}");
         assert_eq!(
             refusal["error"]["code"], "identity_unavailable",
@@ -433,7 +433,7 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
         assert!(refusal.get("items").is_none());
         assert!(
             matches!(stream.next(Duration::from_secs(5)).await, Ok(None)),
-            "{name}: the stream ends after its refusal"
+            "assertion: {name}: the stream ends after its refusal"
         );
     }
     let response = open(
@@ -466,9 +466,17 @@ async fn owned_stream_withholds_a_batch_read_before_an_identity_change() {
         )
         .await,
     );
-    assert!(stream.next(Duration::from_millis(1_500)).await.is_err());
-    // The next non-empty batch pauses after its checked read committed.
+    assert!(
+        stream.next(Duration::from_millis(1_500)).await.is_err(),
+        "assertion: the live start replays nothing"
+    );
+    // The next non-empty batch pauses after its checked read committed. The
+    // SSE body only advances while it is read, so a task keeps reading it.
     let (reached, release) = crate::api::human::event_read_test_hook::install(&journal.state);
+    let reading = tokio::spawn(async move {
+        let frame = stream.next(Duration::from_secs(60)).await;
+        (stream, frame)
+    });
     let revoked = journal
         .client
         .egress_revoke_policy(&journal.revoke)
@@ -479,7 +487,9 @@ async fn owned_stream_withholds_a_batch_read_before_an_identity_change() {
         .unwrap();
     if paused.is_err() {
         drop(release);
-        let got = format!("{:?}", stream.next(Duration::from_secs(5)).await);
+        crate::api::human::event_read_test_hook::uninstall(&journal.state);
+        let (_, frame) = reading.await.unwrap();
+        let got = format!("{frame:?}");
         panic!(
             "{}",
             missing_batch(&journal, &journal.owner, &context, revoked.event_id(), got).await
@@ -488,24 +498,24 @@ async fn owned_stream_withholds_a_batch_read_before_an_identity_change() {
     assert_eq!(
         stream_receipts(&journal.connection),
         before + 1,
-        "the batch read is audited before any publication"
+        "assertion: the batch read is audited before any publication"
     );
     revoke_credential_out_of_band(&journal.state, &journal.owner).await;
     drop(release);
-    let (event, refusal) = stream
-        .next(Duration::from_secs(30))
-        .await
-        .expect("the paused poll ends")
-        .expect("with a refusal, not a batch");
-    assert_eq!(event, "error", "{refusal}");
+    let (mut stream, frame) = reading.await.unwrap();
+    let Ok(Some((event, refusal))) = frame else {
+        panic!("assertion: the paused poll ends with a refusal, got {frame:?}");
+    };
+    assert_eq!(event, "error", "assertion: {refusal}");
     assert!(
         !refusal.to_string().contains(revoked.event_id()),
-        "the withheld batch never reaches the client"
+        "assertion: the withheld batch never reaches the client"
     );
-    assert!(matches!(
-        stream.next(Duration::from_secs(5)).await,
-        Ok(None)
-    ));
+    let end = stream.next(Duration::from_secs(5)).await;
+    assert!(
+        matches!(end, Ok(None)),
+        "assertion: EOF after the refusal, got {end:?}"
+    );
     assert_eq!(stream_receipts(&journal.connection), before + 1);
     drop(stream);
     drop(router);

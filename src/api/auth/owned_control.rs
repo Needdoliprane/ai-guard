@@ -169,9 +169,13 @@ impl OwnedPolicyWriter {
                     // Accepted work owns the usage/registry/source/operation and
                     // IO permits. An abandoned HTTP future cannot release them.
                     // Same bounded wait as the human writers; a busy gate after
-                    // it stays the existing Busy refusal.
+                    // it stays the existing Busy refusal. The candidate is checked
+                    // again after the wait, before the transaction.
                     let epoch = human_sources::writer_epoch(&owned.owner)
                         .map_err(policy_authority_failure)?;
+                    if !owned.technical_candidate(&identity.digest)? {
+                        return Err(human_sources::unavailable());
+                    }
                     let expected = owned
                         .discovery_generation(identity.index)
                         .ok_or_else(human_sources::unavailable)?;

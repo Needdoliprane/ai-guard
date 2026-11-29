@@ -2069,10 +2069,13 @@ async fn stream(
             match result {
                 Ok((Some((event,has_more)),next)) => {busy = 0;cursor = next;dense = has_more;yield Ok::<_,Infallible>(event);},
                 Ok((None,next)) => {busy = 0;cursor = next;},
-                // The retained owned source never waits for its locks. While the
-                // gateway stays healthy, a busy poll publishes nothing and moves
-                // no position; the next one repeats every check. A refusal
-                // (401/403) is never skipped, and a closing gateway ends at once.
+                // Owned reads never wait for the owner lock or the Store
+                // connection. While the gateway stays healthy, a poll refused
+                // 503 publishes nothing and moves no position; the next one
+                // repeats every check. A refusal (401/403) is never skipped, a
+                // closing gateway ends at once, and after the bound the last
+                // refusal ends the stream with its own class: `retry` for a busy
+                // owner lock, `contact_operator` for a persistent fault.
                 Err((status,Json(_error))) if owned && status == StatusCode::SERVICE_UNAVAILABLE && busy < OWNED_STREAM_BUSY_POLLS
                     && state.owned_human.as_ref().is_some_and(|owned| owned.healthy()) => {
                     // Test builds name the skipped refusal so a lane receipt keeps it.
@@ -2080,16 +2083,7 @@ async fn stream(
                     eprintln!("Error: owned stream poll skipped {_error}");
                     busy += 1;
                 },
-                Err((status,Json(error))) => {
-                    // Still busy after the bound on a healthy gateway: a
-                    // disconnection the dashboard reopens from its last
-                    // delivered position. Any other refusal keeps its own code.
-                    let error = if owned && status == StatusCode::SERVICE_UNAVAILABLE && busy >= OWNED_STREAM_BUSY_POLLS
-                        && state.owned_human.as_ref().is_some_and(|owned| owned.healthy()) {
-                        owned_stream_busy().1.0
-                    } else {
-                        error
-                    };
+                Err((_,Json(error))) => {
                     yield Ok(SseEvent::default().event("error").json_data(error).expect("bounded serializable human error"));
                     break;
                 },
@@ -2106,18 +2100,9 @@ async fn stream(
         .into_response())
 }
 
-/// Consecutive busy owned polls, about one second apart, before the stream
-/// ends with a retryable disconnection.
+/// Consecutive owned polls refused 503, about one second apart, before the
+/// stream ends with the last refusal.
 const OWNED_STREAM_BUSY_POLLS: u32 = 10;
-
-fn owned_stream_busy() -> (StatusCode, Json<Value>) {
-    failure(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "identity_unavailable",
-        "The retained source stayed busy. Reopen the stream from its last delivered position.",
-        "retry",
-    )
-}
 
 fn stream_poll(
     state: &GatewayState,

@@ -2158,51 +2158,73 @@ async fn delegated_change() -> (Fixture, GatewayState, Router, String, String, V
     (fixture, state, router, context, path, body)
 }
 
-/// A read epoch held for an instant (a stream poll, a page read) no longer
-/// refuses an owned writer: it queues within its bounded wait.
+/// A read epoch held by a stream poll or a page read no longer refuses an
+/// owned writer: the writer polls within its bounded wait. The read is released
+/// only once the writer is seen waiting, so the regression proves the wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_delegated_change_waits_for_a_briefly_held_read_epoch() {
+    use std::sync::atomic::Ordering;
     let (_fixture, state, router, context, path, body) = delegated_change().await;
     let owner = state.owned_human.as_ref().unwrap().owner.clone();
+    let polls = super::super::WRITER_GATE_BUSY_POLLS.load(Ordering::Relaxed);
     let (held, observed) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let epoch = owner.try_read_epoch().unwrap();
         held.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut waited = false;
+        while std::time::Instant::now() < deadline {
+            if super::super::WRITER_GATE_BUSY_POLLS.load(Ordering::Relaxed) > polls {
+                waited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         drop(epoch);
+        waited
     });
     observed.recv_timeout(Duration::from_secs(10)).unwrap();
     let (status, receipt) = post(&router, &Fixture::bearer("B"), &path, &context, &body).await;
+    assert!(
+        reader.join().unwrap(),
+        "the writer was seen waiting on the gate"
+    );
     assert_eq!(status, StatusCode::OK, "{receipt}");
     assert_eq!(receipt["membership_revision"], "2");
-    reader.join().unwrap();
 }
 
-/// A write epoch held beyond the bounded wait ends the writer with a
-/// transient refusal and no effect; the same operation then applies once.
+/// A read epoch held beyond the bounded wait ends the writer itself with a
+/// transient refusal and no effect: its authentication reads share the gate,
+/// only the write epoch waits. The same operation then applies once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn owned_delegated_change_times_out_cleanly_against_a_held_write_epoch() {
+async fn owned_delegated_change_times_out_cleanly_against_a_held_read_epoch() {
     let (_fixture, state, router, context, path, body) = delegated_change().await;
     let database = super::races::connection(&state);
     let before = durable_identity_state(&database);
-    let held = state
-        .owned_human
-        .as_ref()
-        .unwrap()
-        .owner
-        .try_write_epoch()
-        .unwrap();
+    let owner = state.owned_human.as_ref().unwrap().owner.clone();
+    let (held, observed) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let reader = std::thread::spawn(move || {
+        let epoch = owner.try_read_epoch().unwrap();
+        held.send(()).unwrap();
+        // Bounded by the epoch's own lifetime; the test releases it earlier.
+        let _ = released.recv_timeout(Duration::from_millis(1_500));
+        drop(epoch);
+    });
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
     let started = std::time::Instant::now();
     let (status, refused) = post(&router, &Fixture::bearer("B"), &path, &context, &body).await;
+    let elapsed = started.elapsed();
+    release.send(()).unwrap();
+    reader.join().unwrap();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
     assert_eq!(refused["error"]["code"], "identity_unavailable");
     assert_eq!(refused["error"]["retry_action"], "retry");
     assert!(
-        started.elapsed() >= Duration::from_millis(250),
-        "the writer waited"
+        elapsed >= super::super::WRITER_GATE_WAIT && elapsed < Duration::from_secs(2),
+        "the writer waited its bound, then answered: {elapsed:?}"
     );
     assert_eq!(durable_identity_state(&database), before, "no effect");
-    drop(held);
     let (status, receipt) = post(&router, &Fixture::bearer("B"), &path, &context, &body).await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
     assert_eq!(receipt["membership_revision"], "2");
