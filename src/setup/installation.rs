@@ -44,6 +44,21 @@ struct AuthenticationCreationV2 {
     namespace_id: Uuid,
     identity: NativeIdentity,
 }
+impl AuthenticationCreationV2 {
+    fn verify(&self, directory: &Directory, preparation: &Preparation) -> Result<()> {
+        ensure!(
+            self.version == 2
+                && self.installation_id == preparation.installation_id
+                && self.input_sha256 == preparation.input_sha256
+                && Some(self.namespace_id) == preparation.authentication_namespace_id
+                && NativeIdentity::entry(directory, "authentication.sqlite")?
+                    == Some(self.identity.clone()),
+            "retained authentication creation binding conflicts"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct AuthenticationOriginV2 {
@@ -79,10 +94,10 @@ fn authentication_fault(point: AuthenticationFault) -> Result<()> {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TenantCompletion {
-    tenant_id: String,
-    control_namespace_uuid: String,
-    receipts: Vec<IdentityReceiptV1>,
+pub(super) struct TenantCompletion {
+    pub(super) tenant_id: String,
+    pub(super) control_namespace_uuid: String,
+    pub(super) receipts: Vec<IdentityReceiptV1>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,15 +232,7 @@ fn authentication_v2(
             creation
         }
     };
-    ensure!(
-        creation.version == 2
-            && creation.installation_id == preparation.installation_id
-            && creation.input_sha256 == preparation.input_sha256
-            && creation.namespace_id == namespace
-            && NativeIdentity::entry(directory, "authentication.sqlite")?
-                == Some(creation.identity.clone()),
-        "retained authentication creation binding conflicts"
-    );
+    creation.verify(directory, preparation)?;
     let expected = AuthenticationStorageIdentityV1::from_checked_entry(
         directory
             .private_entry(OsStr::new("authentication.sqlite"))?
@@ -404,11 +411,79 @@ fn migrate(store: &Store, directory: &Directory) -> Result<()> {
     }
 }
 
-fn registry(preparation: &Preparation) -> serde_json::Value {
+pub(super) fn registry(preparation: &Preparation) -> serde_json::Value {
     serde_json::json!({"version":1,"tenants":preparation.manifest.tenants.iter().map(|tenant| {
         let root = preparation.final_path.join("tenants").join(&tenant.tenant_id);
         serde_json::json!({"tenant_id":tenant.tenant_id,"data":root.join("audit.sqlite"),"runner_token_file":root.join("runner"),"viewer_token_file":root.join("viewer"),"worker_quota":tenant.worker_quota})
     }).collect::<Vec<_>>()})
+}
+
+pub(super) fn installer_actor(namespace: &str) -> PrincipalRefV1 {
+    // Authority is the private filesystem operator scoped to this exact
+    // control namespace, never an input principal or a human login claim.
+    // SAFETY: geteuid only reads this process's effective UID.
+    let uid = unsafe { libc::geteuid() };
+    PrincipalRefV1::LegacyControl {
+        credential_id: format!("offline-filesystem:uid:{uid}:namespace:{namespace}"),
+        role: LegacyControlRoleV1::Runner,
+    }
+}
+
+pub(super) fn identity_mutations(
+    tenant: &SetupTenantV1,
+    identity: &SetupIdentityV1,
+    ids: &IdentityOperations,
+    actor: &PrincipalRefV1,
+) -> [IdentityMutationV1; 2] {
+    [
+        (
+            ids.account,
+            IdentityChangeV1::Account {
+                expected_revision: 0,
+                account: HumanAccountV1 {
+                    version: 1,
+                    principal: identity.principal.clone(),
+                    display_name: identity.display_name.clone(),
+                    revision: 1,
+                    active: true,
+                },
+            },
+        ),
+        (
+            ids.membership,
+            IdentityChangeV1::Membership {
+                expected_revision: 0,
+                membership: MembershipV1 {
+                    version: 1,
+                    membership_id: ids.membership_id.to_string(),
+                    principal: identity.principal.clone(),
+                    tenant_id: tenant.tenant_id.clone(),
+                    organization_scope: tenant.organization_id.clone(),
+                    revision: 1,
+                    active: true,
+                    capabilities: identity.capabilities.iter().copied().collect(),
+                },
+            },
+        ),
+    ]
+    .map(|(operation_id, change)| IdentityMutationV1 {
+        version: 1,
+        operation_id: operation_id.to_string(),
+        actor: actor.clone(),
+        change,
+    })
+}
+
+pub(super) fn oidc_configuration(preparation: &Preparation) -> Result<serde_json::Value> {
+    let mut oidc = serde_json::json!({
+        "version":preparation.manifest.version,"gateway":preparation.manifest.gateway,
+        "authentication_audit":{"path":preparation.final_path.join("authentication.sqlite"),"installation_id":preparation.installation_id,"policy":preparation.manifest.authentication_policy},
+        "ca_bundle_file":preparation.manifest.ca_bundle_pem.as_ref().map(|_| preparation.final_path.join("ca-bundle.pem"))
+    });
+    if let Some(plan) = &preparation.manifest.capacity_plan {
+        oidc["authentication_audit"]["capacity_plan"] = serde_json::to_value(plan)?;
+    }
+    Ok(oidc)
 }
 
 pub(super) fn complete(
@@ -441,53 +516,11 @@ pub(super) fn complete(
             .supervision_state()?
             .control_namespace_uuid
             .context("tenant namespace unavailable")?;
-        // Authority is the private filesystem operator scoped to this exact
-        // control namespace, never an input principal or a human login claim.
-        // SAFETY: geteuid only reads this process's effective UID.
-        let uid = unsafe { libc::geteuid() };
-        let actor = PrincipalRefV1::LegacyControl {
-            credential_id: format!("offline-filesystem:uid:{uid}:namespace:{namespace}"),
-            role: LegacyControlRoleV1::Runner,
-        };
+        let actor = installer_actor(&namespace);
         let mut receipts = Vec::new();
         for (identity, ids) in tenant.identities.iter().zip(&operations.identities) {
-            for (operation_id, change) in [
-                (
-                    ids.account,
-                    IdentityChangeV1::Account {
-                        expected_revision: 0,
-                        account: HumanAccountV1 {
-                            version: 1,
-                            principal: identity.principal.clone(),
-                            display_name: identity.display_name.clone(),
-                            revision: 1,
-                            active: true,
-                        },
-                    },
-                ),
-                (
-                    ids.membership,
-                    IdentityChangeV1::Membership {
-                        expected_revision: 0,
-                        membership: MembershipV1 {
-                            version: 1,
-                            membership_id: ids.membership_id.to_string(),
-                            principal: identity.principal.clone(),
-                            tenant_id: tenant.tenant_id.clone(),
-                            organization_scope: tenant.organization_id.clone(),
-                            revision: 1,
-                            active: true,
-                            capabilities: identity.capabilities.iter().copied().collect(),
-                        },
-                    },
-                ),
-            ] {
-                receipts.push(store.mutate_identity(&IdentityMutationV1 {
-                    version: 1,
-                    operation_id: operation_id.to_string(),
-                    actor: actor.clone(),
-                    change,
-                })?);
+            for mutation in identity_mutations(tenant, identity, ids, &actor) {
+                receipts.push(store.mutate_identity(&mutation)?);
             }
         }
         ensure!(
@@ -506,15 +539,11 @@ pub(super) fn complete(
     if let Some(pem) = &preparation.manifest.ca_bundle_pem {
         exact(directory, "ca-bundle.pem", pem.as_bytes())?;
     }
-    let mut oidc = serde_json::json!({
-        "version":preparation.version,"gateway":preparation.manifest.gateway,
-        "authentication_audit":{"path":preparation.final_path.join("authentication.sqlite"),"installation_id":preparation.installation_id,"policy":preparation.manifest.authentication_policy},
-        "ca_bundle_file":preparation.manifest.ca_bundle_pem.as_ref().map(|_| preparation.final_path.join("ca-bundle.pem"))
-    });
-    if let Some(plan) = &preparation.manifest.capacity_plan {
-        oidc["authentication_audit"]["capacity_plan"] = serde_json::to_value(plan)?;
-    }
-    exact(directory, "oidc.json", &bytes(&oidc)?)?;
+    exact(
+        directory,
+        "oidc.json",
+        &bytes(&oidc_configuration(preparation)?)?,
+    )?;
     exact(
         directory,
         "completion.json",

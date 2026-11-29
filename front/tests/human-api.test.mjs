@@ -4,6 +4,7 @@ import { HumanApiClient, HumanApiError, HumanSuperseded, HUMAN_EXPORT_LIMITS } f
 import { HumanContractError } from "../src/human-model.ts";
 import { identity, page, resource, event, errorResponse, uuid } from "./human-fixtures.mjs";
 import { brokerIdentity, brokerPage, catalogue } from "./human-fixtures.mjs";
+import { eventOf } from "./supervision-fixtures.mjs";
 
 for (const recovery of [
   { name: "events/view", invoke: (client) => client.events({ view: "metadata", resource: resource().resource }),
@@ -371,4 +372,31 @@ test("SSE garde le dernier ID d’un frame complet après interruption d’un ID
     assert.equal(batches, 1); assert.equal(paths.length, 2);
     assert.equal(new URL(paths[1], "http://localhost").searchParams.get("cursor"), "confirmed-opaque");
   } finally { client.close(); }
+});
+
+test("le SSE filtré reprend au dernier lot valide et refuse un lot contenant une autre ressource", async (t) => {
+  const selected = resource().resource;
+  for (const [field, other] of [["resource_id", { ...selected, resource_id: "session-b" }], ["kind", { ...selected, kind: "project" }]]) {
+    await t.test(field, async () => {
+      const requests = []; const delivered = [];
+      const { client } = make(async (path) => {
+        if (identityRoute(path)) return Response.json(identity());
+        const params = new URL(path, "http://localhost").searchParams;
+        requests.push([params.get("resource_kind"), params.get("resource_id"), params.get("cursor")]);
+        if (requests.length > 2) return errorResponse(503, "identity_unavailable");
+        const first = requests.length === 1;
+        const items = first ? [eventOf(1, selected)] : [eventOf(2, selected), eventOf(3, other)];
+        const body = `id: ${first ? "confirmed" : "mixed"}\nevent: human_audit\ndata: ${JSON.stringify(page("context-a", items, { view: "metadata" }))}\n\n`;
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      });
+      try {
+        await client.identity(); client.selectContext("context-a");
+        const stream = client.listen({ view: "metadata", resource: selected, cursor: "start" }, new AbortController().signal,
+          (batch, cursor) => delivered.push([cursor, batch.items.map((item) => item.metadata.resource)]), () => {});
+        await assert.rejects(stream, HumanContractError);
+        assert.deepEqual(delivered, [["confirmed", [selected]]]);
+        assert.deepEqual(requests, [["session", "session-a", "start"], ["session", "session-a", "confirmed"]]);
+      } finally { client.close(); }
+    });
+  }
 });

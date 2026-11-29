@@ -584,28 +584,34 @@ Les neuf derniers sont des limites du build. Ils figurent dans la section `limit
 
 ## Dispositions et commandes qui les lisent
 
-Deux dispositions existent. Les chemins historiques ordinaires lisent la disposition historique ; le gateway lit une installation préparée par son registre et son fichier OIDC. Le contrôle en ligne `verify-audit` accepte aussi un fichier viewer explicite pour un tenant préparé.
+Les commandes historiques lisent la disposition historique. Le gateway lit une installation préparée par son registre et son fichier OIDC. Le contrôle en ligne `verify-audit` accepte aussi un fichier viewer explicite pour un tenant préparé.
 
 | Disposition | Créée par | Reconnue par | Lue par |
 |---|---|---|---|
 | Répertoire de configuration historique | `agentsandbox init` | `secrets` ou `mounted-secrets` | `init`, `up`, `down`, `run`, `worker-status`, `worker-resume`, `worker-stop`, `export-workspace`, `verify-audit` et `providers` |
 | Installation préparée | `agentsandbox setup prepare` | `preparation.json` ou `completion.json` | Le gateway, par `--tenants-file` et `--oidc-config` |
+| Installation OIDC HTTPS native | `agentsandbox setup prepare` avec un manifeste V2 et un bundle d’AC explicite | Le marqueur privé `native-oidc-setup` | Le gateway en mode `owned_sources`, avec le manifeste de clôture, l’enveloppe des credentials techniques, le registre et la configuration OIDC |
 
 Un gateway démarré sans registre sert un seul tenant, nommé `local`. Conserver un répertoire de configuration historique distinct pour les commandes historiques. Pour un tenant préparé, suivre le [guide local](../local/README.fr.md) et `agentsandbox verify-audit --viewer-token-file FILE --gateway URL` ; cette voie en ligne lit le fichier viewer explicite, pas le registre préparé. Un registre donné seul par `--tenants-file` est rapporté comme `hand_written_registry`.
 
 `ai-guard-diagnose` n’ouvre jamais de connexion SQLite. Pour vérifier hors ligne les preuves signées d’un tenant, lancer volontairement `ai-guard-audit-checkpoint verify` avec une ancre tenue indépendamment selon le [guide des checkpoints](../audit-signatures/README.fr.md). La comparaison facultative à la base ouvre un instantané cohérent en lecture seule et peut créer des sidecars SQLite et le fichier de verrou d’ouverture réservé. Ces effets appartiennent à cette opération explicite, pas au diagnostic. Chaîne locale, checkpoint signé et continuité anti-rollback indépendante sont trois contrôles distincts.
 
-`layouts[].kind` vaut `absent`, `historical_config_dir`, `prepared_installation`, `setup_staging_directory`, `mixed`, `hand_written_registry` ou `unrecognized`. `preparation` vaut `complete`, `completion_marker_absent`, `incomplete` ou `no_intent`.
+`layouts[].kind` vaut `absent`, `historical_config_dir`, `prepared_installation`, `setup_staging_directory`, `native_oidc_installation`, `mixed`, `hand_written_registry` ou `unrecognized`. Quand l’état est observé, `preparation` vaut `complete`, `completion_marker_absent`, `incomplete`, `no_intent` ou `publication_visible`. Le champ `preparation` vaut null si le marqueur natif ou le chemin de clôture est indisponible.
+
+La préparation native écrit son marqueur avant l’intention et publie la clôture en dernier. Un fichier `completion.json` à la racine peut subsister après une interruption avant publication. Le diagnostic observe les métadonnées du manifeste de clôture privé et laisse fermés les reçus de préparation, l’enveloppe des credentials et les fichiers de clôture. L’état `publication_visible` rapporte cette observation. Lancer `setup resume` avec les contrôles arrêtés pour confirmer la durabilité et les fichiers conservés.
 
 | Situation | Constat | Action |
 |---|---|---|
 | Le répertoire n'existe pas | `layout.target_absent` | Vérifier d'abord le chemin, ou passer le répertoire d'une installation qui existe ailleurs. Sinon créer une installation par `init` ou `setup prepare`. |
-| Le répertoire ne contient aucune des deux dispositions | `layout.unrecognized` | Donner le répertoire passé à `init`, ou celui créé par `setup prepare`. Quand il contient `tenants.json` ou `oidc.json` sans enregistrement de setup, passer ces fichiers par `--tenants-file` et `--oidc-config` : le répertoire n'est pas inspecté comme une installation. Quand son nom a la forme d'un nom de staging, son registre a été lu pour dire ce qu'est le répertoire, et le message le dit. |
+| Le répertoire ne contient aucune disposition reconnue | `layout.unrecognized` | Donner le répertoire passé à `init`, ou celui créé par `setup prepare`. Quand il contient `tenants.json` ou `oidc.json` sans enregistrement de setup, passer ces fichiers par `--tenants-file` et `--oidc-config` : le répertoire n'est pas inspecté comme une installation. Quand son nom a la forme d'un nom de staging, son registre a été lu pour dire ce qu'est le répertoire, et le message le dit. |
 | Une installation préparée donnée en `--config-dir` | `layout.prepared_passed_as_config_dir` | La passer en `--installation-dir`. |
 | Un répertoire historique donné en `--installation-dir` | `layout.historical_passed_as_installation_dir` | Le passer en `--config-dir`. |
 | Les deux dispositions dans un même répertoire | `layout.mixed` | Préserver le répertoire. Ne pas l'initialiser de nouveau ; employer un répertoire distinct pour les commandes historiques. |
 | Une installation publiée sans son marqueur de complétion | `layout.completion_marker_absent` | Arrêter les contrôles, puis lancer `agentsandbox setup resume --recovery-dir DIR --confirm-control-stopped`. |
 | Un répertoire de staging conservé | `layout.setup_staging_directory` | Arrêter les contrôles, puis lancer le même `setup resume` sur ce répertoire. Ne pas régénérer de credentials. |
+| Le manifeste de clôture natif est absent | `layout.native_oidc_preparation_incomplete` | Préserver le répertoire incomplet et préparer dans une autre destination neuve. |
+| Le manifeste de clôture natif est visible | `layout.native_oidc_publication_visible` | Arrêter les contrôles et lancer `setup resume --recovery-dir DIR --confirm-control-stopped` pour confirmer la publication. |
+| La posture privée du marqueur natif ou du chemin de clôture est indéterminée | `layout.native_oidc_publication_unavailable` | Préserver le répertoire et vérifier propriétaire, permissions et liens. |
 | Un répertoire de staging et son chemin final enregistré existent tous deux | `layout.staging_and_final_both_exist` | Préserver les deux et ne pas reprendre. Établir d'abord lequel détient l'installation. |
 | Un nom de staging sans enregistrement de préparation | `layout.staging_without_intent` | Le préserver et préparer dans une autre destination neuve. |
 | Les fichiers enregistrent des chemins hors du répertoire inspecté | `layout.references_outside_inspected_root` | Le gateway lit les chemins enregistrés. Lancer l'outil là où l'installation est montée à son chemin enregistré. |
@@ -888,6 +894,9 @@ Un code a un seul statut, un seul axe et une seule base. Certains codes ont un s
 |---|---|---|---|---|
 | `layout.historical_config_dir` | `info` | `layout` | `observed` | Le répertoire a la disposition historique créée par `init`. |
 | `layout.prepared_installation` | `info` | `layout` | `observed` | Le répertoire a la disposition publiée par `setup prepare`. |
+| `layout.native_oidc_preparation_incomplete` | `error` | `layout` | `observed` | Le manifeste de clôture natif est absent à son emplacement final. |
+| `layout.native_oidc_publication_visible` | `info` | `layout` | `observed` | Le manifeste de clôture natif est visible. Son contenu et la durabilité de sa publication restent à vérifier. |
+| `layout.native_oidc_publication_unavailable` | `unknown` | `layout` | `observed` | La posture privée du marqueur natif ou du chemin de clôture est indéterminée. |
 | `layout.hand_written_registry` | `info` | `layout` | `observed` | Un registre a été donné seul ; ses références sont résolues comme le gateway les résout. |
 | `layout.target_absent` | `error` | `layout` | `observed` | Le répertoire inspecté n'existe pas. L'action commence par le chemin : un répertoire donné par erreur, ou une installation qui existe ailleurs. |
 | `layout.unrecognized` | `error` | `layout` | `observed` | Le répertoire ne contient aucune des deux dispositions. Un répertoire qui contient `tenants.json` ou `oidc.json` sans enregistrement de setup a son propre message, et une action qui nomme les deux options de fichier. Le message ne dit rien de ce qui a été ouvert : la liste des fichiers lus le dit. Quand le registre d'un répertoire au nom de staging a été lu pour dire ce qu'est le répertoire, le message le dit. |

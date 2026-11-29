@@ -1,5 +1,12 @@
 # Synthèse courante — 29 novembre 2026
 
+Le candidat intègre l’installation OIDC HTTPS sur sources SQLite neuves.
+Le gel `7963cb65` passe quatre scénarios de préparation et de reprise et
+trois scénarios du vrai CLI de diagnostic. Le HTTPS exige une AC
+explicite avant création. La découverte Keycloak réelle et le gateway
+déployé avec l’IdP HTTPS restent à qualifier sur ce candidat.
+[Validation HTTPS](VALIDATION.md#29-novembre-2026--installation-https-neuve-et-diagnostic-cli).
+
 Le gel `be79a9f1` passe l’installation SQLite neuve et la réouverture
 sur Docker Desktop ARM64 et Podman rootless ARM64. Sur chaque volume,
 le CLI confirme l’identité sur le gateway et le dashboard. Le témoin

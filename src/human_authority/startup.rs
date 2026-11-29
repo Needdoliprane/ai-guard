@@ -70,6 +70,81 @@ pub struct HumanOwnedStartupRequest {
     pub sources: BTreeMap<Uuid, HumanOwnedSourceOptions>,
 }
 
+/// A native OIDC installation keeps its databases at their final paths while
+/// setup works. Its retained registry locates the publication root even if the
+/// caller supplies a manifest from elsewhere. This only checks the location;
+/// the Owner and the source openers still verify the files and SQLite facts.
+/// Retain the ordinary published directory for its durability check under the Owner.
+fn check_setup_publication(
+    request: &HumanOwnedStartupRequest,
+    setup_stage: Option<&Directory>,
+) -> Result<Option<Directory>> {
+    let registry = request
+        .configuration
+        .files
+        .get(&HumanConfigurationFileKindV1::ControlConfiguration)
+        .ok_or(HumanAuthorityFailure::ConfigurationMismatch)?;
+    let root = Directory::open_existing(
+        registry
+            .path()
+            .parent()
+            .ok_or(HumanAuthorityFailure::ConfigurationMismatch)?,
+    )?;
+    if root
+        .private_entry(OsStr::new(crate::setup::NATIVE_OIDC_SETUP_MARKER))?
+        .is_none()
+    {
+        ensure!(
+            setup_stage.is_none(),
+            HumanAuthorityFailure::ConfigurationMismatch
+        );
+        return Ok(None);
+    }
+    let control = &request
+        .configuration
+        .configuration
+        .files
+        .iter()
+        .find(|file| file.kind == HumanConfigurationFileKindV1::ControlConfiguration)
+        .ok_or(HumanAuthorityFailure::ConfigurationMismatch)?
+        .storage_binding;
+    let (parent_id, registry_entry) =
+        root.private_entry_same_mount_with_parent(OsStr::new(&control.file_name))?;
+    ensure!(
+        registry.path().as_os_str() == control.path().as_os_str()
+            && parent_id == control.parent_identity()
+            && registry_entry.physical_identity() == control.source_identity(),
+        HumanAuthorityFailure::StorageBindingMismatch
+    );
+    let closure = HumanAuthorityClosureV1::from_bytes(request.manifest.bytes())?;
+    let stage_name = format!("closure-stage-{}", closure.closure_id);
+    let leaf = if setup_stage.is_some() {
+        stage_name.as_str()
+    } else {
+        "closure"
+    };
+    let path = root.path().join(leaf).join("manifest.json");
+    ensure!(
+        request.manifest.path().as_os_str() == path.as_os_str(),
+        HumanAuthorityFailure::ConfigurationMismatch
+    );
+    let directory = root.open_existing_child(leaf)?;
+    root.require_same_mount_child(&directory)?;
+    directory.private_entry_same_mount(OsStr::new("manifest.json"))?;
+    if let Some(stage) = setup_stage {
+        ensure!(
+            stage.path().as_os_str() == directory.path().as_os_str()
+                && stage.physical_identity()? == directory.physical_identity()?,
+            HumanAuthorityFailure::StorageBindingMismatch
+        );
+        root.require_absent_child("closure")?;
+        Ok(None)
+    } else {
+        root.require_absent_child(&stage_name)?;
+        Ok(Some(directory))
+    }
+}
+
 /// No public owner/Store getter: only the adopted gateway constructor consumes
 /// this result. An intermediate source is never published after partial CAS.
 pub struct HumanOwnedStartupBundle {
@@ -96,6 +171,14 @@ impl HumanOwnedStartupBundle {
     /// read-write. Existing authentication sources use their usual validation.
     pub fn open_native_sqlite(request: HumanOwnedStartupRequest) -> Result<Self> {
         OwnedStartupPreparation::acquire(request, true)?.open(|| Ok(()))
+    }
+
+    /// The exclusive preparer supplies the actual directory it created for this closure.
+    pub(crate) fn open_native_oidc_setup(
+        request: HumanOwnedStartupRequest,
+        stage: &Directory,
+    ) -> Result<Self> {
+        OwnedStartupPreparation::acquire_for(request, true, Some(stage))?.open(|| Ok(()))
     }
 }
 
@@ -131,6 +214,14 @@ impl OwnedStartupPreparation {
     }
 
     fn acquire(request: HumanOwnedStartupRequest, require_native: bool) -> Result<Self> {
+        Self::acquire_for(request, require_native, None)
+    }
+
+    fn acquire_for(
+        request: HumanOwnedStartupRequest,
+        require_native: bool,
+        setup_stage: Option<&Directory>,
+    ) -> Result<Self> {
         // Check exact source set and resolve all policy constraints before
         // SQLite. The owner retains manifest/configuration/physical locks.
         let expected: BTreeSet<_> = request
@@ -161,7 +252,19 @@ impl OwnedStartupPreparation {
                 capacity_plan.validate()?;
             }
         }
+        let published = check_setup_publication(&request, setup_stage)?;
         let owner = OwnedHumanSources::acquire(request.manifest, request.configuration)?;
+        if let Some(published) = published {
+            // The final name can be visible after a rename whose parent sync failed.
+            // Confirm that same directory under the physical source locks before SQLite.
+            ensure!(
+                published.physical_identity()?
+                    == owner.owner.manifest_parent.physical_identity()?,
+                HumanAuthorityFailure::StorageBindingMismatch
+            );
+            published.durable_bootstrap()?;
+            owner.owner.revalidate()?;
+        }
         if require_native {
             for descriptor in &owner.closure().sources {
                 if descriptor.kind == HumanSourceKindV1::TenantStore {

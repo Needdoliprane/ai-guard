@@ -212,6 +212,27 @@ catalogue! {
         action: "No action is needed for the layout. The gateway reads this installation through its registry and its OIDC file.",
         commands: &[product(&["setup", "prepare"], &[])],
     }
+    LayoutNativeOidcPreparationIncomplete = "layout.native_oidc_preparation_incomplete" {
+        axis: Layout, status: Error, basis: Observed,
+        consumer: "agentsandbox setup prepare",
+        message: "The native OIDC preparation has no visible closure manifest at its final location.",
+        action: "Preserve this directory and run agentsandbox setup prepare --input MANIFEST --output-dir NEW_DIR with a different new destination.",
+        commands: &[product(&["setup", "prepare"], &["--input", "--output-dir"])],
+    }
+    LayoutNativeOidcPublicationVisible = "layout.native_oidc_publication_visible" {
+        axis: Layout, status: Info, basis: Observed,
+        consumer: "agentsandbox setup resume",
+        message: "The native OIDC closure manifest is visible. Its contents and publication durability are unverified.",
+        action: "Stop the controls, then confirm the retained publication with agentsandbox setup resume --recovery-dir {target} --confirm-control-stopped.",
+        commands: &[product(&["setup", "resume"], &["--recovery-dir", "--confirm-control-stopped"])],
+    }
+    LayoutNativeOidcPublicationUnavailable = "layout.native_oidc_publication_unavailable" {
+        axis: Layout, status: Unknown, basis: Observed,
+        consumer: "agentsandbox setup resume",
+        message: "The native OIDC setup marker or the closure path could not be verified as private.",
+        action: "Preserve the directory. Check the private file and directory ownership, permissions and links before trying agentsandbox setup resume --recovery-dir {target} --confirm-control-stopped.",
+        commands: &[product(&["setup", "resume"], &["--recovery-dir", "--confirm-control-stopped"])],
+    }
     LayoutHandWrittenRegistry = "layout.hand_written_registry" {
         axis: Layout, status: Info, basis: Observed,
         message: "A tenant registry was given alone. Its references are resolved as the gateway resolves them: absolute paths as written, relative paths against the directory of the registry.",

@@ -4741,7 +4741,7 @@ fn key_files_are_reserved_whatever_option_gives_their_directory() {
         "a mixed directory given as an installation",
     );
     let report = mixed_run.run.json();
-    assert_eq!(report["layouts"][0]["kind"], "mixed");
+    assert_eq!(report["layouts"][0]["kind"], "native_oidc_installation");
     assert_eq!(finding(&report, credential_reference)["status"], "error");
     assert!(find(&report, "trust.ca_bundle_invalid").is_none());
     assert_eq!(report["trust"][0]["read"], false);
@@ -8370,7 +8370,10 @@ type GatewayBlockCase<'a> = (&'a str, &'a str, &'a [&'a str], &'a dyn Fn(&mut Va
 #[test]
 fn gateway_block_refusals_name_their_fields() {
     let scenario = Scenario::new();
-    let installation = scenario.prepare("https", &fixtures::manifest_https(&["tenant-a"], None));
+    let installation = scenario.prepare(
+        "https",
+        &fixtures::manifest_https(&["tenant-a"], Some(fixtures::PUBLIC_TEST_ROOT)),
+    );
     let oidc = installation.join("oidc.json");
     let original = fixtures::read_json(&oidc);
     let rule =
@@ -8513,8 +8516,12 @@ fn the_demonstration_transport_is_a_warning() {
     assert!(text.stdout.contains(&format!("  [warning] {code}\n")));
 
     // The normal transport has no such finding.
-    let https = scenario.prepare("https", &fixtures::manifest_https(&["tenant-a"], None));
-    let (_, json, report) = scenario.diagnose_both(["--installation-dir", arg(&https)]);
+    let https = scenario.prepare(
+        "https",
+        &fixtures::manifest_https(&["tenant-a"], Some(fixtures::PUBLIC_TEST_ROOT)),
+    );
+    let (_, json, report) =
+        scenario.diagnose_both(["--oidc-config", arg(&https.join("oidc.json"))]);
     assert_eq!(report["identity"]["sso"]["transport"], "https_only");
     assert!(find(&report, code).is_none());
     assert_eq!(report["summary"]["counts"]["warning"], 0);

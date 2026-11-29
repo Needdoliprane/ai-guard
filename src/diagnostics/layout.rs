@@ -1,14 +1,15 @@
 //! Which layout an inspected directory holds, and what the historical layout
 //! references.
 //!
-//! Two layouts exist. The historical one is created by `agentsandbox init`
+//! The historical layout is created by `agentsandbox init`
 //! (`src/operations.rs`, `initialize_config_directory`) and is the only one
 //! the legacy commands read. The prepared one is published by
 //! `agentsandbox setup prepare` (`src/setup/storage.rs`,
 //! `src/setup/installation.rs`) and is read by the gateway through its
-//! registry and its OIDC file. A layout is recognised from the presence of
-//! fixed entry names and from the name of the directory itself: no directory
-//! is listed, no parent is searched, and no setup record is opened.
+//! registry and its OIDC file. Native OIDC setup reserves its final directory
+//! before publishing a closure inside it. Layout detection uses fixed entry
+//! names and the name of the directory itself. No directory is listed, no
+//! parent is searched, and no setup record is opened.
 
 use super::{
     Context, Draft, Target,
@@ -22,8 +23,11 @@ use super::{
     },
     tenants,
 };
-use crate::control_fs::Directory;
-use std::path::{Path, PathBuf};
+use crate::{control_fs::Directory, setup::NATIVE_OIDC_SETUP_MARKER};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 pub(crate) const REGISTRY_NAME: &str = "tenants.json";
 pub(crate) const OIDC_FILE_NAME: &str = "oidc.json";
@@ -41,6 +45,10 @@ const SETUP_RECORDS: [&str; 3] = [
 const AUTHENTICATION_CREATION_RECORD: &str = "authentication-creation.json";
 const AUTHENTICATION_ORIGIN_RECORD: &str = "authentication-origin.json";
 const AUTHENTICATION_AUDIT: &str = "authentication.sqlite";
+const NATIVE_ENVELOPE: &str = "technical-credentials.json";
+const NATIVE_CLOSURE: &str = "closure";
+const NATIVE_MANIFEST: &str = "manifest.json";
+const NATIVE_SEAL: &str = "setup-completion.json";
 /// Directories that hold nothing but key files or stores: the key sources
 /// and their projections of the historical layout, and the tenant
 /// directories of a prepared installation.
@@ -143,9 +151,25 @@ fn reserve(context: &mut Context, directory: &Path) {
     }
 }
 
+fn reserve_native(context: &mut Context, directory: &Path) {
+    context
+        .never_opened
+        .reserve(&directory.join(NATIVE_CLOSURE));
+    for name in [NATIVE_OIDC_SETUP_MARKER, NATIVE_ENVELOPE] {
+        context.never_opened.add(&directory.join(name));
+    }
+}
+
 /// Classify one directory target and report its layout.
 pub(crate) fn inspect(context: &mut Context, target: &Target, max_events: u64) -> Outcome {
     reserve(context, &target.path);
+    let native_reserved = !matches!(
+        fs_facts::lookup(&target.path.join(NATIVE_OIDC_SETUP_MARKER)),
+        Lookup::Absent
+    );
+    if native_reserved {
+        reserve_native(context, &target.path);
+    }
     let scope = Scope::Input { input: target.name };
     let draft = |code| Draft::new(code, scope.clone()).target(&target.display);
     let mut outcome = Outcome::default();
@@ -179,7 +203,7 @@ pub(crate) fn inspect(context: &mut Context, target: &Target, max_events: u64) -
     }
     // The rule of the control commands for their own directory. Nothing below
     // a refused directory is described.
-    if Directory::open_existing(&target.path).is_err() {
+    let Ok(directory) = Directory::open_existing(&target.path) else {
         context.report(if facts.owner_is_inspector {
             // `lstat` tells the mode of the directory from every other
             // condition of the rule.
@@ -192,6 +216,17 @@ pub(crate) fn inspect(context: &mut Context, target: &Target, max_events: u64) -
             draft(FindingCode::LayoutInspectorIdentityDiffers)
         });
         return outcome;
+    };
+
+    match directory.private_entry(OsStr::new(NATIVE_OIDC_SETUP_MARKER)) {
+        Ok(None) if !native_reserved => {}
+        marker => {
+            if !native_reserved {
+                reserve_native(context, &target.path);
+            }
+            let marker_is_private = marker.is_ok_and(|entry| entry.is_some());
+            return inspect_native(context, target, &directory, marker_is_private, max_events);
+        }
     }
 
     let markers = Markers::observe(&target.path);
@@ -249,7 +284,7 @@ pub(crate) fn inspect(context: &mut Context, target: &Target, max_events: u64) -
 
     let oidc_file = target.path.join(OIDC_FILE_NAME);
     match kind {
-        LayoutKind::Absent => {}
+        LayoutKind::Absent | LayoutKind::NativeOidcInstallation => {}
         // The gateway reads just these two files, and two options of this
         // tool read them as it does: the directory itself is not inspected.
         // A registry that was read above, to tell a staging directory from a
@@ -284,7 +319,7 @@ pub(crate) fn inspect(context: &mut Context, target: &Target, max_events: u64) -
             if preparation == Some(PreparationState::CompletionMarkerAbsent) {
                 context.report(draft(FindingCode::LayoutCompletionMarkerAbsent));
             }
-            describe_setup_records(context, target);
+            describe_setup_records(context, target, false);
             // A published installation without its registry or its OIDC file
             // is reported by the read of that file.
             outcome.installation = Some(Installation {
@@ -315,7 +350,7 @@ pub(crate) fn inspect(context: &mut Context, target: &Target, max_events: u64) -
             } else {
                 FindingCode::LayoutSetupStagingDirectory
             }));
-            describe_setup_records(context, target);
+            describe_setup_records(context, target, false);
             if withheld {
                 report_withheld_registry(context, target);
             }
@@ -328,7 +363,7 @@ pub(crate) fn inspect(context: &mut Context, target: &Target, max_events: u64) -
         LayoutKind::Mixed => {
             context.report(draft(FindingCode::LayoutMixed));
             if as_installation && prepared {
-                describe_setup_records(context, target);
+                describe_setup_records(context, target, false);
                 outcome.installation = Some(Installation {
                     registry: published_registry(
                         context,
@@ -347,6 +382,68 @@ pub(crate) fn inspect(context: &mut Context, target: &Target, max_events: u64) -
         }
     }
     outcome
+}
+
+fn inspect_native(
+    context: &mut Context,
+    target: &Target,
+    directory: &Directory,
+    marker_is_private: bool,
+    max_events: u64,
+) -> Outcome {
+    let draft =
+        |code| Draft::new(code, Scope::Input { input: target.name }).target(&target.display);
+    let (preparation, code) =
+        match marker_is_private.then(|| native_closure_visible(context, directory)) {
+            Some(Ok(true)) => (
+                Some(PreparationState::PublicationVisible),
+                FindingCode::LayoutNativeOidcPublicationVisible,
+            ),
+            Some(Ok(false)) => (
+                Some(PreparationState::Incomplete),
+                FindingCode::LayoutNativeOidcPreparationIncomplete,
+            ),
+            Some(Err(_)) | None => (None, FindingCode::LayoutNativeOidcPublicationUnavailable),
+        };
+    context.report(draft(code));
+    let mut outcome = Outcome {
+        layout: Some(Layout {
+            input: target.name,
+            kind: LayoutKind::NativeOidcInstallation,
+            preparation,
+            oidc_file_version: None,
+        }),
+        ..Outcome::default()
+    };
+    if preparation == Some(PreparationState::PublicationVisible) {
+        if target.name == InputName::InstallationDir {
+            describe_setup_records(context, target, true);
+            let path = target.path.join(REGISTRY_NAME);
+            let withheld = context.never_opened.contains(&path);
+            outcome.installation = Some(Installation {
+                registry: published_registry(context, target, withheld, None, &path, max_events),
+                oidc_file: Some(target.path.join(OIDC_FILE_NAME)),
+                published: true,
+            });
+        } else {
+            context.report(draft(FindingCode::LayoutPreparedPassedAsConfigDir));
+        }
+    }
+    outcome
+}
+
+fn native_closure_visible(context: &mut Context, directory: &Directory) -> anyhow::Result<bool> {
+    // Retain and validate the parent before observing the manifest. A path
+    // lookup alone could follow a symlink in an intermediate component.
+    let Some(closure) = directory.persistent_child(NATIVE_CLOSURE, false)? else {
+        return Ok(false);
+    };
+    for name in [NATIVE_MANIFEST, NATIVE_SEAL] {
+        context.never_opened.add(&closure.path().join(name));
+    }
+    Ok(closure
+        .private_entry(OsStr::new(NATIVE_MANIFEST))?
+        .is_some())
 }
 
 fn report_withheld_registry(context: &mut Context, target: &Target) {
@@ -384,11 +481,15 @@ fn published_registry(
 /// metadata only. The first one holds the generated tokens; none is ever
 /// opened. A creation record that does not exist is not listed: a version 1
 /// preparation writes none.
-fn describe_setup_records(context: &mut Context, target: &Target) {
-    let records = SETUP_RECORDS.into_iter().map(|name| (name, false)).chain([
-        (AUTHENTICATION_CREATION_RECORD, true),
-        (AUTHENTICATION_ORIGIN_RECORD, false),
-    ]);
+fn describe_setup_records(context: &mut Context, target: &Target, native: bool) {
+    let records = SETUP_RECORDS.into_iter().map(|name| (name, false)).chain(
+        [
+            (AUTHENTICATION_CREATION_RECORD, true),
+            (AUTHENTICATION_ORIGIN_RECORD, false),
+        ]
+        .into_iter()
+        .filter(|_| !native),
+    );
     for (name, optional) in records {
         let present = references::facts_only(
             context,
