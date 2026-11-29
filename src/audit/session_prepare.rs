@@ -798,19 +798,18 @@ impl Store {
             active: true,
             shares: vec![],
         };
-        // Store15/16 attribute it to the closed launch component; the legacy
-        // Store14 history keeps its original LegacyControl actor.
-        let format: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        let actor = if format >= 15 {
-            PrincipalRefV1::trusted_control(
-                source.descriptor().installation_id,
+        // A native tenant attributes it to the closed launch component of the
+        // installation that created it; a converted history keeps its original
+        // LegacyControl actor (TODO(legacy-removal): native only).
+        let actor = match super::fresh_tenant::native_installation(&tx)? {
+            Some(installation) => PrincipalRefV1::trusted_control(
+                installation,
                 TrustedControlComponentV1::SessionLaunch,
-            )
-        } else {
-            PrincipalRefV1::LegacyControl {
+            ),
+            None => PrincipalRefV1::LegacyControl {
                 credential_id: LAUNCH_GRANT_ACTOR.into(),
                 role: LegacyControlRoleV1::Runner,
-            }
+            },
         };
         let mutation = IdentityMutationV1 {
             version: 1,

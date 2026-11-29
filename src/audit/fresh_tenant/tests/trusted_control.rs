@@ -2,6 +2,7 @@
 //! declared `TrustedControl` installer of the installation that created it.
 //! Real private SQLite Store15, opened through the owned startup authority.
 use super::*;
+use crate::audit::event_codec;
 use crate::audit::identity::{projection::Record, validate as replay_identity};
 use crate::identity::{
     HumanAccountV1, IdentityChangeV1, IdentityFailureV1, IdentityMutationV1, IdentityReceiptV1,
@@ -183,6 +184,63 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
             .with_context(|| format!("{case} replayed on a native Store"))?;
         assert!(permission_denied(&error), "{case}: {error:#}");
     }
+    // The forged LegacyControl record stays in place: stripping the native
+    // origin from the control genesis cannot turn this tenant into a converted
+    // history, with or without a recomputed genesis digest.
+    let (genesis_seq, received, previous, genesis_hash, genesis_payload): (
+        i64,
+        String,
+        String,
+        String,
+        String,
+    ) = db.query_row(
+        "SELECT e.seq,e.received_at,e.prev_hash,e.hash,e.payload
+         FROM control_meta m JOIN events e ON e.seq=m.genesis_seq WHERE m.singleton=1",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    let mut genesis: Event = serde_json::from_str(&genesis_payload)?;
+    assert!(
+        genesis
+            .data
+            .as_object_mut()
+            .context("control genesis data is not an object")?
+            .remove("fresh_tenant")
+            .is_some()
+    );
+    let stripped = serde_json::to_string(&genesis)?;
+    let rehashed = event_codec::digest(genesis_seq, &received, &previous, &stripped);
+    for (case, hash) in [
+        ("stripped origin", &genesis_hash),
+        ("stripped and rehashed origin", &rehashed),
+    ] {
+        db.execute(
+            "UPDATE events SET payload=?1,hash=?2 WHERE seq=?3",
+            params![stripped, hash, genesis_seq],
+        )?;
+        let error = replay_identity(&db)
+            .err()
+            .with_context(|| format!("{case} admitted a LegacyControl record"))?;
+        assert!(
+            format!("{error:#}").contains("tenant control genesis differs from its chained digest"),
+            "{case}: {error:#}"
+        );
+    }
+    db.execute(
+        "UPDATE events SET payload=?1,hash=?2 WHERE seq=?3",
+        params![genesis_payload, genesis_hash, genesis_seq],
+    )?;
+    assert!(permission_denied(&replay_identity(&db).err().context(
+        "the restored origin admitted a LegacyControl record"
+    )?));
     db.execute(
         "UPDATE events SET payload=?1 WHERE seq=?2",
         params![original, receipt.audit_seq],
@@ -190,5 +248,51 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
     replay_identity(&db)?;
     drop(db);
     assert!(config.open()?.stores[&descriptor.source_id].healthy());
+    Ok(())
+}
+
+/// A Store15 converted from a legacy history (adoption path, outside V1)
+/// keeps its LegacyControl actor and never receives TrustedControl.
+/// TODO(legacy-removal): delete with the converted fixtures.
+#[test]
+fn converted_store15_keeps_legacy_control_and_refuses_trusted_control() -> anyhow::Result<()> {
+    let mut fixture = Store::owned_control_fixture_for_test(15);
+    let (bundle, _, _) = fixture.take_startup();
+    let installation = bundle.owner.closure().installation_id;
+    let (source_id, namespace) = bundle
+        .owner
+        .closure()
+        .sources
+        .iter()
+        .find(|source| source.tenant_id.as_deref() == Some("A"))
+        .map(|source| (source.source_id, source.durable_namespace_id.to_string()))
+        .context("converted tenant A absent")?;
+    let token = bundle.owner.source_token(source_id)?;
+    let store = bundle
+        .stores
+        .get(&source_id)
+        .context("converted Store absent")?;
+    {
+        let db = store.db.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            15
+        );
+        assert_eq!(super::super::native_installation(&db)?, None);
+    }
+    let write = |actor: PrincipalRefV1| -> anyhow::Result<IdentityReceiptV1> {
+        let epoch = bundle.owner.try_write_epoch()?;
+        store.mutate_identity_scoped(&epoch, &token, &mutation(actor, account(&namespace)))
+    };
+    for component in [
+        TrustedControlComponentV1::Installer,
+        TrustedControlComponentV1::SessionLaunch,
+    ] {
+        let error = write(PrincipalRefV1::trusted_control(installation, component))
+            .err()
+            .with_context(|| format!("{component:?} was admitted on a converted Store"))?;
+        assert!(permission_denied(&error), "{component:?}: {error:#}");
+    }
+    write(legacy_runner())?;
     Ok(())
 }
