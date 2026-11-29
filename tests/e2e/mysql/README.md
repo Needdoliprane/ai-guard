@@ -342,15 +342,18 @@ deadlock, a lock wait timeout, a lost or killed session and an uncertain
 commit close the epoch. The same Store then refuses every operation without
 opening a new session. A new Store must reopen and verify the source.
 
-Each opening of the source records a Review incarnation, an event of kind
-`control.review_authority.incarnation` with the record of a native tenant
-Store. The first one chains to the creation anchor at sequence 2, and each
+Each opening of the source by the retained owner of its human source closure
+records a Review incarnation: an event of kind
+`control.review_authority.incarnation` carrying the same `SourceIncarnationV1`
+record as a native SQLite tenant Store, with the closure, its digest, the
+public configuration digest and the owner incarnation. The first one chains to the creation anchor at sequence 2, and each
 later one to its predecessor and to the audit head it extends. A replay with
 the same operation returns the same receipt, and a stale expected revision is
 refused without effect. `review_authority_meta` stays empty until the first
 incarnation. It then holds one row: the anchor and latest incarnation
 receipts, the revision and the authority recalculated from the chain, as
-canonical JSON with its SHA-256. The Store compares this row with the
+canonical JSON with its domain-separated SHA-256
+(`ai-guard:mysql-review-authority-projection:v1`). The Store compares this row with the
 replayed chain at each opening and in each write transaction, and the operator
 `--verify-chain` check applies the same exact comparison.
 

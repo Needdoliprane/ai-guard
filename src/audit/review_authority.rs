@@ -945,7 +945,10 @@ pub(crate) mod owned_mysql {
     };
     use crate::model::{Event, StoredEvent};
     use serde::{Deserialize, Serialize};
-    use sha2::{Digest, Sha256};
+
+    /// Domain of the MySQL Review projection's `snapshot_hash`, distinct from
+    /// the SQLite projection's.
+    pub(crate) const PROJECTION_DOMAIN: &str = "ai-guard:mysql-review-authority-projection:v1";
 
     /// The owner facts recorded by one opening, taken from the retained
     /// closure and owner. They are descriptive; the epoch stays in the owner.
@@ -958,8 +961,9 @@ pub(crate) mod owned_mysql {
         pub(crate) owner_incarnation: uuid::Uuid,
     }
 
-    /// The authority state recalculated from the chain. Its canonical JSON and
-    /// SHA-256 are the `snapshot_json` and `snapshot_hash` of the projection.
+    /// The authority state recalculated from the chain. Its canonical JSON is
+    /// the `snapshot_json` of the projection, and `snapshot_hash` is the
+    /// domain-separated content hash of that JSON (`PROJECTION_DOMAIN`).
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct OwnedAuthoritySnapshotV1 {
@@ -1088,7 +1092,7 @@ pub(crate) mod owned_mysql {
                 return Ok(None);
             };
             let snapshot_json = serde_json::to_string(self)?;
-            let snapshot_hash = hex::encode(Sha256::digest(snapshot_json.as_bytes()));
+            let snapshot_hash = crate::control::content_hash(PROJECTION_DOMAIN, self)?;
             Ok(Some(OwnedAuthorityRowV1 {
                 source_id: self.source_id.to_string(),
                 anchor_seq: self.anchor.seq,
@@ -1114,6 +1118,7 @@ pub(crate) mod owned_mysql {
     mod tests {
         use super::*;
         use crate::audit::event_codec::digest;
+        use sha2::{Digest, Sha256};
 
         fn input(owner: u128) -> OwnedIncarnationInputV1 {
             OwnedIncarnationInputV1 {
@@ -1164,7 +1169,12 @@ pub(crate) mod owned_mysql {
                 ),
                 (2, 7, 1)
             );
-            assert_eq!(
+            let mut domain = Sha256::new();
+            domain.update(PROJECTION_DOMAIN.as_bytes());
+            domain.update([0]);
+            domain.update(row.snapshot_json.as_bytes());
+            assert_eq!(row.snapshot_hash, hex::encode(domain.finalize()));
+            assert_ne!(
                 row.snapshot_hash,
                 hex::encode(Sha256::digest(row.snapshot_json.as_bytes()))
             );

@@ -350,15 +350,19 @@ tuée et un commit incertain ferment l’epoch. Le même Store refuse ensuite
 toute opération sans ouvrir de nouvelle session. Un nouveau Store doit
 rouvrir et vérifier la source.
 
-Chaque ouverture de la source inscrit une incarnation Review, événement de
-kind `control.review_authority.incarnation` portant l’enregistrement d’un
-Store tenant natif. La première se chaîne à l’ancre de création en séquence
+Chaque ouverture de la source par le propriétaire retenu de sa closure de
+sources humaines inscrit une incarnation Review : un événement de kind
+`control.review_authority.incarnation` portant le même enregistrement
+`SourceIncarnationV1` qu’un Store tenant SQLite natif, avec la closure, son
+empreinte, l’empreinte de la configuration publique et l’incarnation du
+propriétaire. La première se chaîne à l’ancre de création en séquence
 2, chaque suivante à sa précédente et à la tête d’audit qu’elle prolonge. Un
 rejeu de la même opération rend le même reçu et une révision attendue
 périmée est refusée sans effet. `review_authority_meta` reste vide jusqu’à
 la première incarnation. Elle porte ensuite une ligne : reçus de l’ancre et
 de la dernière incarnation, révision et autorité recalculée depuis la chaîne,
-en JSON canonique avec son SHA-256. Le Store compare cette ligne à la chaîne
+en JSON canonique avec son SHA-256 séparé par domaine
+(`ai-guard:mysql-review-authority-projection:v1`). Le Store compare cette ligne à la chaîne
 rejouée à chaque ouverture et dans chaque transaction d’écriture, et la
 vérification opérateur `--verify-chain` applique la même comparaison exacte.
 
