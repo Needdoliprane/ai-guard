@@ -138,8 +138,12 @@ error_codes!(
     Conflict,
     Interrupted,
     LimitExceeded,
-    NeedsReconciliation
+    NeedsReconciliation,
+    NotFound
 );
+
+/// Envelope version of an owned execution profile: no credential field.
+pub(super) const OWNED_ENVELOPE_VERSION: u32 = 2;
 
 impl fmt::Display for BrokerErrorCodeV1 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -154,6 +158,7 @@ impl fmt::Display for BrokerErrorCodeV1 {
             Self::Interrupted => "broker preparation was interrupted",
             Self::LimitExceeded => "broker configured capacity is exhausted",
             Self::NeedsReconciliation => "broker operation needs reconciliation",
+            Self::NotFound => "the control plane knows no such operation for this broker",
         })
     }
 }

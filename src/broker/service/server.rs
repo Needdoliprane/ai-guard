@@ -802,12 +802,17 @@ async fn prepare_presence(
     .map_err(|_| anyhow!("broker presence preparation is unavailable"))?
 }
 
-fn log_owned_execution_unavailable(profile: &str, secrets: &[String]) {
+fn log_owned_execution_unavailable(
+    profile: &str,
+    reason: native_launch::OwnedChannelUnavailable,
+    secrets: &[String],
+) {
     let label = Redactor::new(secrets.to_vec()).text(profile);
     eprintln!(
         "{}",
         json!({"component":"broker_owned_execution","event":"binding_unavailable",
-            "profile":label,"retry_action":"contact_operator","runtime_state":"unknown"})
+            "profile":label,"reason_code":reason.code(),
+            "retry_action":"contact_operator","runtime_state":"unknown"})
     );
 }
 
@@ -1209,8 +1214,12 @@ pub async fn serve_selected_owned(
                     service.material.literals.clone(),
                 ) {
                     Ok(channel) => Some(channel),
-                    Err(_) => {
-                        log_owned_execution_unavailable(&profile, &service.material.literals);
+                    Err(reason) => {
+                        log_owned_execution_unavailable(
+                            &profile,
+                            reason,
+                            &service.material.literals,
+                        );
                         None
                     }
                 }

@@ -36,8 +36,7 @@ use crate::{
 };
 use serde::Serialize;
 
-/// Envelope version of an owned execution profile: no credential field.
-pub(super) const OWNED_ENVELOPE_VERSION: u32 = 2;
+pub(super) use crate::broker::service::protocol::OWNED_ENVELOPE_VERSION;
 const NATIVE_JOB_DOMAIN: &[u8] = b"ai-guard:owned-native-launch-job:v1";
 const NATIVE_RESERVATION_KIND: &str = "owned_native_launch";
 
@@ -58,18 +57,42 @@ pub(super) fn native_job_operation(installation: Uuid, profile: &str, launch: Uu
     uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
+/// Closed reason an owned profile serves no execution channel at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OwnedChannelUnavailable {
+    /// The admitted presence binding exposes no execution channel.
+    PresenceChannel,
+    /// The enrolled authority is not one canonical UUID of the profile runtime.
+    EnrolledAuthority,
+    /// The binding's tenant, namespace, origin or broker differ from the profile.
+    ProfileBinding,
+}
+
+impl OwnedChannelUnavailable {
+    pub(super) const fn code(self) -> &'static str {
+        match self {
+            Self::PresenceChannel => "presence_channel",
+            Self::EnrolledAuthority => "enrolled_authority",
+            Self::ProfileBinding => "profile_binding",
+        }
+    }
+}
+
 /// The owned execution channel of one owned execution profile, derived from
 /// its admitted owned presence and bound to the operator profile it serves.
 pub(super) fn owned_execution_channel(
     presence: &crate::broker::presence::owned::PreparedOwnedPresence,
     profile: &ControlProfileV1,
     literals: Vec<String>,
-) -> Result<OwnedProfileExecution> {
+) -> Result<OwnedProfileExecution, OwnedChannelUnavailable> {
     let (client, origin, subject, authority) = presence
         .execution_channel()
-        .map_err(|_| anyhow!("owned execution channel is unavailable"))?;
+        .map_err(|_| OwnedChannelUnavailable::PresenceChannel)?;
+    crate::broker::service::enrolled_authority(profile, &authority)
+        .map_err(|_| OwnedChannelUnavailable::EnrolledAuthority)?;
     let transport: Arc<dyn crate::runner::broker::OwnedExecutionTransport> = Arc::new(client);
     OwnedProfileExecution::new(profile, transport, &origin, &subject, &authority, literals)
+        .map_err(|_| OwnedChannelUnavailable::ProfileBinding)
 }
 
 /// The exact reserved document of one native launch. Only its hash is
@@ -95,7 +118,8 @@ pub(super) fn material_refusal(error: &anyhow::Error) -> BrokerErrorCodeV1 {
                 BrokerErrorCodeV1::Unauthorized
             }
             Remote::Forbidden | Remote::IdentityMismatch => BrokerErrorCodeV1::Forbidden,
-            Remote::InvalidRequest | Remote::NotFound => BrokerErrorCodeV1::InvalidInput,
+            Remote::InvalidRequest => BrokerErrorCodeV1::InvalidInput,
+            Remote::NotFound => BrokerErrorCodeV1::NotFound,
             Remote::LaunchClosed | Remote::OperationConflict | Remote::StateConflict => {
                 BrokerErrorCodeV1::Conflict
             }
@@ -374,10 +398,12 @@ impl Service {
                     .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?,
                 submit: &submit,
             };
+            // A document this broker builds itself: failing to encode it is an
+            // internal fault, never the caller's input.
             let document =
-                serde_json::to_value(&reservation).map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
+                serde_json::to_value(&reservation).map_err(|_| BrokerErrorCodeV1::Unavailable)?;
             self.material.screen(&document, "")?;
-            serde_json::to_vec(&document).map_err(|_| BrokerErrorCodeV1::InvalidInput)?
+            serde_json::to_vec(&document).map_err(|_| BrokerErrorCodeV1::Unavailable)?
         };
         let job = jobs.job(operation)?;
         let preparation_generation = job.cancel.current();

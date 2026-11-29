@@ -65,8 +65,10 @@ pub(crate) struct FixtureLaunches {
     pub(crate) a_initiator_revoked: SessionLaunchReceiptV1,
     /// Tenant A, launched on revision 1, then deactivated at revision 2.
     pub(crate) a_deactivated: SessionLaunchReceiptV1,
-    /// Tenant A, launched with a deadline of a few seconds.
-    pub(crate) a_expiring: SessionLaunchReceiptV1,
+    /// Tenant A, launched with a deadline of a few seconds, closed before the
+    /// fixture returns; only with `FollowUp::ExpiringLaunch`, so that only the
+    /// test needing that deadline waits for it.
+    pub(crate) a_expiring: Option<SessionLaunchReceiptV1>,
     /// Tenant A, a Podman template designating broker A, granted for Docker.
     pub(crate) a_wrong_runtime: SessionLaunchReceiptV1,
     /// Tenant A, launched on revision 1 designating broker A, then
@@ -93,6 +95,9 @@ pub(crate) enum FollowUp {
     /// The catalogue also commits one launch per way its initiator loses the
     /// right afterwards; no maintenance follows.
     InitiatorVariants,
+    /// The catalogue also commits a launch with a deadline of a few seconds,
+    /// and the fixture waits until it has passed; no maintenance follows.
+    ExpiringLaunch,
 }
 
 /// Launches of tenant A designating broker A whose initiator, a local human,
@@ -703,13 +708,17 @@ fn catalogue(
         None
     };
     // Last, so that its few seconds start as late as possible.
-    let expiring = Uuid::new_v4();
-    a.provision(expiring, 1, Some(execution(broker_a, "local-a")))?;
-    let a_expiring = a.launch_within(
-        expiring,
-        1,
-        chrono::Duration::seconds(EXPIRING_LAUNCH_SECONDS),
-    )?;
+    let a_expiring = if follow_up == FollowUp::ExpiringLaunch {
+        let expiring = Uuid::new_v4();
+        a.provision(expiring, 1, Some(execution(broker_a, "local-a")))?;
+        Some(a.launch_within(
+            expiring,
+            1,
+            chrono::Duration::seconds(EXPIRING_LAUNCH_SECONDS),
+        )?)
+    } else {
+        None
+    };
     Ok((
         FixtureLaunches {
             a_open,
@@ -897,7 +906,10 @@ impl NativeBrokerFixture {
         let mut broker_a2 = None;
         let broker_a_replaced = if matches!(
             follow_up,
-            FollowUp::None | FollowUp::LocalSessions | FollowUp::InitiatorVariants
+            FollowUp::None
+                | FollowUp::LocalSessions
+                | FollowUp::InitiatorVariants
+                | FollowUp::ExpiringLaunch
         ) {
             None
         } else {
@@ -941,13 +953,14 @@ impl NativeBrokerFixture {
             }
         };
         let state = crate::setup::open_owned_gateway_fixture(&root)?;
-        // The expiring launch is closed before any test reads it.
-        let deadline =
-            chrono::DateTime::parse_from_rfc3339(&launches.a_expiring.conversation.expires_at)?
+        // The expiring launch is closed before its test reads it.
+        if let Some(expiring) = &launches.a_expiring {
+            let deadline = chrono::DateTime::parse_from_rfc3339(&expiring.conversation.expires_at)?
                 .with_timezone(&chrono::Utc);
-        let remaining = deadline - chrono::Utc::now() + chrono::Duration::milliseconds(200);
-        if let Ok(remaining) = remaining.to_std() {
-            std::thread::sleep(remaining);
+            let remaining = deadline - chrono::Utc::now() + chrono::Duration::milliseconds(200);
+            if let Ok(remaining) = remaining.to_std() {
+                std::thread::sleep(remaining);
+            }
         }
         Ok(Self {
             _files: files,

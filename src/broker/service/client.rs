@@ -1,7 +1,9 @@
 //! Explicit local client. Discovering a missing broker never starts one.
 use super::{
     profile::{Registry, SubmitV1},
-    protocol::{BrokerCommandV1, BrokerReplyV1, EnvelopeV1, ReplyEnvelopeV1},
+    protocol::{
+        BrokerCommandV1, BrokerReplyV1, EnvelopeV1, OWNED_ENVELOPE_VERSION, ReplyEnvelopeV1,
+    },
 };
 use crate::{
     broker::{
@@ -128,8 +130,6 @@ pub async fn request(
     );
     exchange(root, profile_id, 1, credential, command).await
 }
-
-const OWNED_ENVELOPE_VERSION: u32 = 2;
 
 async fn exchange(
     root: &Path,

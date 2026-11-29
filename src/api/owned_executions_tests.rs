@@ -600,8 +600,9 @@ async fn the_launch_inbox_lists_only_open_launches_of_the_authenticated_broker()
 #[tokio::test]
 async fn a_launch_closes_when_its_target_grant_deadline_or_initiator_no_longer_admits_it()
 -> anyhow::Result<()> {
+    use super::fixture::{FollowUp, NativeBrokerFixture};
     use crate::control::session_execution::OwnedLaunchInboxPageV1;
-    let fixture = super::fixture::NativeBrokerFixture::new()?;
+    let fixture = NativeBrokerFixture::with(FollowUp::ExpiringLaunch)?;
     let router = super::super::control_transport::router(fixture.state.clone());
     let launches = &fixture.launches;
     let a = &fixture.broker_a.bearer;
@@ -620,7 +621,10 @@ async fn a_launch_closes_when_its_target_grant_deadline_or_initiator_no_longer_a
             "the target was deactivated after the launch",
         ),
         (
-            &launches.a_expiring,
+            launches
+                .a_expiring
+                .as_ref()
+                .expect("the follow-up commits the expiring launch"),
             StatusCode::CONFLICT,
             Code::LaunchClosed,
             "the launch deadline passed",

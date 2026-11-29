@@ -65,6 +65,24 @@ fn profile_wire(base: &Path) -> serde_json::Value {
     })
 }
 
+/// The resolved operator profile of `profile_wire`, as the registry selects
+/// it for its owned execution, without loading a registry.
+fn owned_operator_profile(base: &Path) -> ControlProfileV1 {
+    let mut wire = profile_wire(base);
+    let object = wire.as_object_mut().unwrap();
+    for key in [
+        "owned_execution",
+        "launch_sources",
+        "prearmed_start_profile",
+        "presence_file",
+    ] {
+        object.remove(key);
+    }
+    let mut profile: ControlProfileV1 = serde_json::from_value(wire).unwrap();
+    profile.owned_execution = true;
+    profile
+}
+
 fn registry_wire(base: &Path) -> serde_json::Value {
     json!({
         "version": 2,
@@ -235,10 +253,12 @@ fn launch(command: Uuid) -> BrokerCommandV1 {
 
 #[test]
 fn a_launch_maps_to_one_job_per_installation_and_profile() {
-    let launch = Uuid::new_v4();
+    // A fixed vector of the derivation, computed independently: the domain,
+    // a zero byte, the installation, the length-prefixed profile and the
+    // launch, hashed with SHA-256 into a version 8 UUID.
+    let launch = id("22222222-2222-4222-8222-222222222222");
     let job = native_job_operation(id(INSTALLATION), PROFILE, launch);
-    assert_eq!(job, native_job_operation(id(INSTALLATION), PROFILE, launch));
-    assert!(!job.is_nil());
+    assert_eq!(job, id("a7fd4de8-6eaa-87f8-b8b2-cee8a4814d0a"));
     for other in [
         native_job_operation(Uuid::new_v4(), PROFILE, launch),
         native_job_operation(id(INSTALLATION), "owned-other", launch),
@@ -252,21 +272,7 @@ fn a_launch_maps_to_one_job_per_installation_and_profile() {
 #[test]
 fn launch_material_must_designate_this_broker_profile_and_launch() {
     let directory = tempfile::tempdir().unwrap();
-    let mut profile: ControlProfileV1 = serde_json::from_value({
-        let mut wire = profile_wire(directory.path());
-        let object = wire.as_object_mut().unwrap();
-        for key in [
-            "owned_execution",
-            "launch_sources",
-            "prearmed_start_profile",
-            "presence_file",
-        ] {
-            object.remove(key);
-        }
-        wire
-    })
-    .unwrap();
-    profile.owned_execution = true;
+    let profile = owned_operator_profile(directory.path());
     let launch = Uuid::new_v4();
     let good = material(launch);
     assert_eq!(
@@ -345,6 +351,10 @@ fn material_read_refusals_keep_their_closed_class() {
         ),
         (
             OwnedExecutionRemoteFailureV1::Execution(Remote::NotFound),
+            BrokerErrorCodeV1::NotFound,
+        ),
+        (
+            OwnedExecutionRemoteFailureV1::Execution(Remote::InvalidRequest),
             BrokerErrorCodeV1::InvalidInput,
         ),
         (
@@ -531,7 +541,7 @@ async fn a_launch_for_another_broker_or_an_unmapped_target_reserves_nothing() {
         (other_broker, BrokerErrorCodeV1::Forbidden),
         (unmapped, BrokerErrorCodeV1::Forbidden),
         (expired, BrokerErrorCodeV1::Conflict),
-        (unknown, BrokerErrorCodeV1::InvalidInput),
+        (unknown, BrokerErrorCodeV1::NotFound),
     ] {
         assert_eq!(
             fixture
@@ -636,21 +646,7 @@ async fn the_source_identity_names_only_a_mapped_target_of_an_owned_profile() {
 fn an_owned_channel_carries_only_a_canonical_enrolled_authority_of_its_runtime() {
     use crate::broker_registry::{BrokerAuthorityV1, BrokerRuntimeKindV1 as Kind};
     let directory = tempfile::tempdir().unwrap();
-    let mut profile: ControlProfileV1 = serde_json::from_value({
-        let mut wire = profile_wire(directory.path());
-        let object = wire.as_object_mut().unwrap();
-        for key in [
-            "owned_execution",
-            "launch_sources",
-            "prearmed_start_profile",
-            "presence_file",
-        ] {
-            object.remove(key);
-        }
-        wire
-    })
-    .unwrap();
-    profile.owned_execution = true;
+    let profile = owned_operator_profile(directory.path());
     let id = Uuid::new_v4();
     let authority = |authority_id: String, runtime_kind| BrokerAuthorityV1 {
         authority_id,
@@ -867,13 +863,13 @@ async fn a_human_stop_of_a_never_accepted_launch_needs_no_cancellation() {
             .await,
         Ok(BrokerReplyV1::Rejected { replayed: true, .. })
     ));
-    // One STOP has one cancellation command, distinct from its operation.
-    let operation = Uuid::new_v4();
+    // One STOP has one cancellation command, distinct from its operation: a
+    // fixed vector of the derivation, computed independently.
+    let operation = id("33333333-3333-4333-8333-333333333333");
     assert_eq!(
         native_stop_command(operation),
-        native_stop_command(operation)
+        id("5525ac9f-3d35-8f2f-bf53-c08f6e203db6")
     );
-    assert_ne!(native_stop_command(operation), operation);
     assert_ne!(
         native_stop_command(operation),
         native_stop_command(Uuid::new_v4())
