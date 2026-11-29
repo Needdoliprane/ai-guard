@@ -110,16 +110,13 @@ fn a_profile_that_does_not_reproduce_the_template_prepares_nothing() {
         &material,
     );
     assert!(error.contains(TEMPLATE), "{error}");
-    // Another policy profile: refused at the plan or at the comparison.
+    // Another policy profile than the launch template.
     let error = refusal(
         options(&paths, &["/bin/true"], "review"),
         operation,
         &material,
     );
-    assert!(
-        error.contains(TEMPLATE) || error.contains("native launch preparation failed"),
-        "{error}"
-    );
+    assert!(error.contains(TEMPLATE), "{error}");
     // The closed batch subset: no interactive run, approval or credential.
     let mut interactive = options(&paths, &["/bin/true"], "strict");
     interactive.interactive = true;

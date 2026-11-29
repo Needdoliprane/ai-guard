@@ -224,9 +224,12 @@ impl OwnedExecutionClient {
     /// The broker dictionary of this channel: the control literals, which
     /// include the owned bearer of its presence, and after `with_secrets` the
     /// job's provider secrets. A consumer masks what it sends with it.
-    #[allow(
-        dead_code,
-        reason = "the owned provider activity sink of G07 adopts it in its own slice"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the owned provider activity sink of G07 adopts it in its own slice"
+        )
     )]
     pub(crate) fn redactor(&self) -> &Redactor {
         &self.redactor
@@ -235,10 +238,17 @@ impl OwnedExecutionClient {
     /// One worker-scoped member exchange for a consumer that owns its typed
     /// request and result (provider activity of G07): the route takes the
     /// worker identity of the request only, and a non-worker member is refused
-    /// before any exchange.
-    #[allow(
-        dead_code,
-        reason = "the owned provider activity sink of G07 adopts it in its own slice"
+    /// before any exchange. This channel is the canonical transport of the
+    /// `ProviderActivity` member: it bounds the request, classifies refusals
+    /// with the execution profile and screens answers with the broker
+    /// dictionary. G07's sink still posts through the presence client's
+    /// `send_bounded` until it adopts this entry.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the owned provider activity sink of G07 adopts it in its own slice"
+        )
     )]
     pub(crate) async fn post_worker<T: DeserializeOwned>(
         &self,
@@ -303,9 +313,12 @@ impl ExecutionControlV1 {
 
     /// The owned channel of this execution, for a consumer whose member is
     /// wired on it (provider activity); `None` on the historical runner path.
-    #[allow(
-        dead_code,
-        reason = "the owned provider activity sink of G07 adopts it in its own slice"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the owned provider activity sink of G07 adopts it in its own slice"
+        )
     )]
     pub(crate) fn owned_client(&self) -> Option<Arc<OwnedExecutionClient>> {
         match self {

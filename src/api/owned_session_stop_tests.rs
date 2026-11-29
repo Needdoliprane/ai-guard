@@ -314,9 +314,8 @@ async fn a_stop_without_its_audit_event_requests_nothing() -> anyhow::Result<()>
         Some(json!({"version": 1, "after_seq": null, "limit": 32})),
     )
     .await;
-    if status == StatusCode::OK {
-        assert_eq!(page["entries"], json!([]), "{page}");
-    }
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["entries"], json!([]), "{page}");
     Ok(())
 }
 
