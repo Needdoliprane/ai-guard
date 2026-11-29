@@ -598,11 +598,12 @@ macro_rules! rejection_enum {
 rejection_enum!(RejectionPhaseV1 {
     SubmissionPreparation
 });
+// `DecisionUnavailable`: an owned launch whose decision member is not
+// available to this broker, rejected durably before any start gate, source
+// or preparation.
 rejection_enum!(RejectionCodeV1 {
     PreparationFailed,
     CancelledBeforeAcceptance,
-    /// An owned launch whose decision member is not available to this broker:
-    /// rejected durably before any start gate, source or preparation.
     DecisionUnavailable
 });
 
