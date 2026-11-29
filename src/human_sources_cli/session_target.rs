@@ -107,6 +107,7 @@ mod tests {
         model::CommandSpec,
         operations::{FreshOwnedSqliteInstallation, InitialOwnedOperator},
     };
+    use clap::Parser;
     use rusqlite::{Connection, OpenFlags, OptionalExtension};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
