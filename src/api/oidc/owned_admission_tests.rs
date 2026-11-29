@@ -1723,6 +1723,98 @@ async fn an_oidc_session_withdrawn_just_before_commit_is_its_own_refusal() -> an
     Ok(())
 }
 
+/// An expired OIDC session that has not yet been swept out of `registry.sessions`
+/// (still present, `!rotating`) must be refused at the pre-COMMIT linearization
+/// point for both prepare and launch, leaving the Store untouched.
+#[tokio::test]
+async fn an_oidc_session_expired_just_before_commit_is_refused() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let (launcher, context) = fixture
+        .admit("launcher", &["launcher"], "expired-at-prepare")
+        .await?;
+    fixture.provision_target(&["launcher"])?;
+    let key = fixture.session_id(&launcher).to_string();
+    let oidc = fixture.state.oidc.as_ref().unwrap().clone();
+    let expire_key = key.clone();
+    *fixture.state.human.before_session_commit.lock().unwrap() = Some(Box::new(move || {
+        let mut registry = oidc.registry.lock().unwrap();
+        let session = registry.sessions.get_mut(&expire_key).unwrap();
+        session.proof.expires_at = chrono::Utc::now().timestamp() - 1;
+    }));
+    let audited = tenant_a_audit(&fixture.root)?;
+    assert_eq!(
+        error_code(&fixture.prepare(&launcher, &context, Uuid::new_v4()).await?),
+        (StatusCode::UNAUTHORIZED, json!("oidc_session_closed"))
+    );
+    assert_eq!(tenant_a_audit(&fixture.root)?, audited);
+    assert!(fixture.preparations("tenant-a")?.is_empty());
+    {
+        let registry = fixture
+            .state
+            .oidc
+            .as_ref()
+            .unwrap()
+            .registry
+            .lock()
+            .unwrap();
+        let session = registry.sessions.get(&key).unwrap();
+        assert!(!session.rotating);
+    }
+
+    // Also prove monotonic deadline expiry just before a launch COMMIT.
+    let (second, second_context) = fixture
+        .admit("launcher", &["launcher"], "expired-at-launch")
+        .await?;
+    let operation = Uuid::new_v4();
+    let (status, prepared) = fixture.prepare(&second, &second_context, operation).await?;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    let second_key = fixture.session_id(&second).to_string();
+    let oidc = fixture.state.oidc.as_ref().unwrap().clone();
+    let deadline_key = second_key.clone();
+    *fixture.state.human.before_session_commit.lock().unwrap() = Some(Box::new(move || {
+        let mut registry = oidc.registry.lock().unwrap();
+        let session = registry.sessions.get_mut(&deadline_key).unwrap();
+        session.proof.deadline = Instant::now();
+    }));
+    let audited_before_launch = tenant_a_audit(&fixture.root)?;
+    let launch = json!({
+        "version": 1,
+        "operation_id": Uuid::new_v4(),
+        "launch_target_id": fixture.target,
+        "expected_target_revision": 1,
+        "preparation_operation_id": operation,
+        "preparation_input_hash": prepared["input_hash"],
+    });
+    assert_eq!(
+        error_code(
+            &call_with_context(
+                &fixture.public,
+                OWNED_LAUNCH_PATH,
+                Some(&second),
+                Some(launch),
+                Some(&second_context),
+            )
+            .await?
+        ),
+        (StatusCode::UNAUTHORIZED, json!("oidc_session_closed"))
+    );
+    assert_eq!(tenant_a_audit(&fixture.root)?, audited_before_launch);
+    assert_eq!(fixture.launches("tenant-a")?, 0);
+    {
+        let registry = fixture
+            .state
+            .oidc
+            .as_ref()
+            .unwrap()
+            .registry
+            .lock()
+            .unwrap();
+        let session = registry.sessions.get(&second_key).unwrap();
+        assert!(!session.rotating);
+    }
+    Ok(())
+}
+
 /// identity_sync retires the contexts it has just registered for an OIDC
 /// session when a source's discovery generation changes under it.
 #[tokio::test]
@@ -2338,6 +2430,184 @@ async fn an_oidc_preparation_belongs_to_its_session_and_never_outlives_it() -> a
         refused
     );
     assert_eq!(tenant_a_audit(&fixture.root)?, audited);
+    Ok(())
+}
+
+/// Another OIDC session of the same person replaying a preparation with
+/// divergent input or attempting to consume a preparation with a wrong hash,
+/// wrong target/revision, or past expiry must uniformly receive
+/// `403 permission_denied` rather than leaking prior-session state as
+/// `409 conflict` or `400 invalid_request`.
+#[tokio::test]
+async fn cross_session_oidc_replay_and_consume_do_not_leak_state() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let (first, first_context) = fixture
+        .admit("launcher", &["launcher"], "oracle-first")
+        .await?;
+    fixture.provision_target(&["launcher"])?;
+    let live_op = Uuid::new_v4();
+    let (status, live_prepared) = fixture.prepare(&first, &first_context, live_op).await?;
+    assert_eq!(status, StatusCode::OK, "{live_prepared}");
+
+    // Also prepare a short-lived preparation and wait for it to genuinely expire.
+    let expiring_op = Uuid::new_v4();
+    let short_deadline = (chrono::Utc::now() + chrono::Duration::seconds(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let (status, expiring_prepared) = call_with_context(
+        &fixture.public,
+        OWNED_PREPARE_PATH,
+        Some(&first),
+        Some(json!({
+            "version": 1,
+            "operation_id": expiring_op,
+            "launch_target_id": fixture.target,
+            "expected_target_revision": 1,
+            "expires_at": short_deadline,
+        })),
+        Some(&first_context),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{expiring_prepared}");
+    let expiring_at =
+        chrono::DateTime::parse_from_rfc3339(expiring_prepared["expires_at"].as_str().unwrap())?
+            .with_timezone(&chrono::Utc);
+    while chrono::Utc::now() <= expiring_at {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Positive control: the original session itself gets `400 invalid_request`
+    // because the preparation has expired.
+    let expired_launch = json!({
+        "version": 1,
+        "operation_id": Uuid::new_v4(),
+        "launch_target_id": fixture.target,
+        "expected_target_revision": 1,
+        "preparation_operation_id": expiring_op,
+        "preparation_input_hash": expiring_prepared["input_hash"],
+    });
+    assert_eq!(
+        error_code(
+            &call_with_context(
+                &fixture.public,
+                OWNED_LAUNCH_PATH,
+                Some(&first),
+                Some(expired_launch),
+                Some(&first_context),
+            )
+            .await?
+        ),
+        (StatusCode::BAD_REQUEST, json!("invalid_request"))
+    );
+
+    let (status, closed) = call(
+        &fixture.native,
+        "/auth/oidc/logout",
+        Some(&first),
+        Some(json!({"version":1,"authentication_id":fixture.session_id(&first),"generation":1})),
+    )
+    .await?;
+    assert_eq!(
+        (status, closed["audit"].clone()),
+        (StatusCode::OK, json!("recorded"))
+    );
+    let (second, second_context) = fixture
+        .admit("launcher", &["launcher"], "oracle-second")
+        .await?;
+    let audited = tenant_a_audit(&fixture.root)?;
+    let refused = (StatusCode::FORBIDDEN, json!("permission_denied"));
+
+    // 1. Cross-session prepare replay with divergent input_hash (different expiry
+    //    and target revision) must return 403 permission_denied, not 409 conflict.
+    let divergent_expiry = (chrono::Utc::now() + chrono::Duration::minutes(20))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert_eq!(
+        error_code(
+            &call_with_context(
+                &fixture.public,
+                OWNED_PREPARE_PATH,
+                Some(&second),
+                Some(json!({
+                    "version": 1,
+                    "operation_id": live_op,
+                    "launch_target_id": fixture.target,
+                    "expected_target_revision": 99,
+                    "expires_at": divergent_expiry,
+                })),
+                Some(&second_context),
+            )
+            .await?
+        ),
+        refused
+    );
+
+    // 2. Cross-session launch with wrong preparation_input_hash -> 403, not 409.
+    assert_eq!(
+        error_code(
+            &call_with_context(
+                &fixture.public,
+                OWNED_LAUNCH_PATH,
+                Some(&second),
+                Some(json!({
+                    "version": 1,
+                    "operation_id": Uuid::new_v4(),
+                    "launch_target_id": fixture.target,
+                    "expected_target_revision": 1,
+                    "preparation_operation_id": live_op,
+                    "preparation_input_hash": "0".repeat(64),
+                })),
+                Some(&second_context),
+            )
+            .await?
+        ),
+        refused
+    );
+
+    // 3. Cross-session launch with wrong target/revision -> 403, not 409.
+    assert_eq!(
+        error_code(
+            &call_with_context(
+                &fixture.public,
+                OWNED_LAUNCH_PATH,
+                Some(&second),
+                Some(json!({
+                    "version": 1,
+                    "operation_id": Uuid::new_v4(),
+                    "launch_target_id": Uuid::new_v4(),
+                    "expected_target_revision": 99,
+                    "preparation_operation_id": live_op,
+                    "preparation_input_hash": live_prepared["input_hash"],
+                })),
+                Some(&second_context),
+            )
+            .await?
+        ),
+        refused
+    );
+
+    // 4. Cross-session launch against an expired preparation -> 403, not 400.
+    assert_eq!(
+        error_code(
+            &call_with_context(
+                &fixture.public,
+                OWNED_LAUNCH_PATH,
+                Some(&second),
+                Some(json!({
+                    "version": 1,
+                    "operation_id": Uuid::new_v4(),
+                    "launch_target_id": fixture.target,
+                    "expected_target_revision": 1,
+                    "preparation_operation_id": expiring_op,
+                    "preparation_input_hash": expiring_prepared["input_hash"],
+                })),
+                Some(&second_context),
+            )
+            .await?
+        ),
+        refused
+    );
+
+    assert_eq!(tenant_a_audit(&fixture.root)?, audited);
+    assert_eq!(fixture.launches("tenant-a")?, 0);
     Ok(())
 }
 

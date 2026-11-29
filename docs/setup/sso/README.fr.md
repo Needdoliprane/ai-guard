@@ -530,7 +530,7 @@ Read admet quatre leases Store simultanés par tenant pour les profils/pages et 
 
 Le gateway réserve avant mutation une capacité bornée de complétion/nettoyage du refresh, y compris pour les tâches qui attendront un worker bloquant. La complétion normale réutilise cette réserve. Si le traitement du refresh par le gateway est annulé, la génération pending/rotating reste refusée pendant le nettoyage différé. Celui-ci vérifie session, génération, opération et reçu d'audit exacts pour qu'une tâche retardée ne ferme pas une rotation plus récente. Un arrêt du runtime peut empêcher une tâche en queue de s'exécuter : l'annulation ne garantit pas de résultat terminal durable et ne déclenche aucun accès SQLite synchrone de secours. L'autorité pending reste inutilisable. Après redémarrage, les admissions vivantes sont perdues : reconnectez-vous avec un nouveau token sans réutiliser une ancienne génération pending. Ces mécanismes ne purgent ni ne réparent un audit plein.
 
-### Capacité de clôture des sessions (parts V4)
+### Capacité de clôture des sessions (parts par tenant)
 
 Dès sa première intention durable, une admission vérifiée réserve dans la
 part de son tenant la clôture de la session qu’elle peut ouvrir : deux

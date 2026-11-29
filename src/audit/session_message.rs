@@ -19,7 +19,7 @@ use crate::control::session_control::{
 };
 use crate::identity::{
     AuthorizedScopeV1, ContextModeV1, HumanCapabilityV1, IdentityFailureV1, MembershipV1,
-    ResourceGrantV1, ResourceKindV1, ResourceRefV1,
+    PrincipalRefV1, ResourceGrantV1, ResourceKindV1, ResourceRefV1,
 };
 use uuid::Uuid;
 
@@ -567,9 +567,38 @@ fn require_emittable_binding(
     Ok(expires_at)
 }
 
+/// Broker effect-point check for a session's nominative grant: the grant must
+/// be active for this tenant and owned by a local human account. The broker
+/// refuses OIDC initiators until control checks that live OIDC session.
+fn require_local_session_grant(
+    tx: &Connection,
+    tenant_id: &str,
+    session_id: &str,
+) -> anyhow::Result<ResourceGrantV1> {
+    let resource = ResourceRefV1 {
+        kind: ResourceKindV1::Session,
+        resource_id: session_id.into(),
+    };
+    let grant: ResourceGrantV1 = identity::json_row(
+        tx,
+        "SELECT payload_json FROM identity_resources WHERE resource_key=?1",
+        &resource.key()?,
+    )?
+    .ok_or(failure(IdentityFailureV1::NotFound))?;
+    anyhow::ensure!(
+        grant.active
+            && grant.resource == resource
+            && grant.tenant_id == tenant_id
+            && matches!(grant.owner, PrincipalRefV1::HumanLocal { .. }),
+        failure(IdentityFailureV1::PermissionDenied)
+    );
+    Ok(grant)
+}
+
 /// Effect-point revalidation of the retained initiator: a revoked identity,
-/// membership or capability, or a changed session owner, closes the emission.
-fn revalidate_initiator(tx: &Connection, row: &MessageRow) -> anyhow::Result<()> {
+/// membership or capability, an inactive or changed session owner, or an OIDC
+/// initiator without live OIDC session checking, closes the emission.
+fn revalidate_initiator(tx: &Connection, tenant_id: &str, row: &MessageRow) -> anyhow::Result<()> {
     let account: crate::identity::HumanAccountV1 = identity::json_row(
         tx,
         "SELECT payload_json FROM identity_accounts WHERE principal_key=?1",
@@ -592,18 +621,9 @@ fn revalidate_initiator(tx: &Connection, row: &MessageRow) -> anyhow::Result<()>
                 .contains(&HumanCapabilityV1::SendSessionMessage),
         failure(IdentityFailureV1::ContextRevoked)
     );
-    let resource = ResourceRefV1 {
-        kind: ResourceKindV1::Session,
-        resource_id: row.session_id.clone(),
-    };
-    let grant: ResourceGrantV1 = identity::json_row(
-        tx,
-        "SELECT payload_json FROM identity_resources WHERE resource_key=?1",
-        &resource.key()?,
-    )?
-    .ok_or(failure(IdentityFailureV1::NotFound))?;
+    let grant = require_local_session_grant(tx, tenant_id, &row.session_id)?;
     anyhow::ensure!(
-        grant.active && grant.owner.key()? == row.principal_key,
+        grant.owner.key()? == row.principal_key,
         failure(IdentityFailureV1::PermissionDenied)
     );
     Ok(())
@@ -611,6 +631,7 @@ fn revalidate_initiator(tx: &Connection, row: &MessageRow) -> anyhow::Result<()>
 
 fn revalidate_emission_binding(
     tx: &Connection,
+    tenant_id: &str,
     row: &MessageRow,
     expected_fingerprint: &str,
     now: chrono::DateTime<chrono::Utc>,
@@ -627,7 +648,7 @@ fn revalidate_emission_binding(
         fingerprint == row.binding_fingerprint && fingerprint == expected_fingerprint,
         SessionMessageFailureV1::BindingChanged
     );
-    revalidate_initiator(tx, row)?;
+    revalidate_initiator(tx, tenant_id, row)?;
     Ok(expires_at)
 }
 
@@ -976,7 +997,13 @@ impl Store {
             SessionMessageFailureV1::EmissionAlreadyIssued
         );
         let clock = workload::capture_control_time(&tx)?;
-        revalidate_emission_binding(&tx, &row, &command.expected_binding_fingerprint, clock.at())?;
+        revalidate_emission_binding(
+            &tx,
+            &self.tenant_id,
+            &row,
+            &command.expected_binding_fingerprint,
+            clock.at(),
+        )?;
         let mut event = Event::new(EMISSION_ISSUED_KIND);
         event.id = issue_id;
         event.timestamp = crate::broker_registry::format_time(clock.at());
@@ -1035,8 +1062,13 @@ impl Store {
             let row = message_row(tx, &emission.operation_id.to_string())?
                 .ok_or(failure(IdentityFailureV1::NotFound))?;
             let clock = workload::capture_control_time(tx)?;
-            let expires_at =
-                revalidate_emission_binding(tx, &row, &emission.binding_fingerprint, clock.at())?;
+            let expires_at = revalidate_emission_binding(
+                tx,
+                &self.tenant_id,
+                &row,
+                &emission.binding_fingerprint,
+                clock.at(),
+            )?;
             anyhow::ensure!(
                 row.session_id == emission.session_id
                     && u64::try_from(row.input_epoch)? == emission.input_epoch
@@ -1250,9 +1282,14 @@ impl Store {
         let mut binding = conversation_row(&tx, &command.session_id)?
             .ok_or(failure(IdentityFailureV1::NotFound))?;
         anyhow::ensure!(
+            binding.tenant_id == self.tenant_id,
+            failure(IdentityFailureV1::NotFound)
+        );
+        anyhow::ensure!(
             binding.status != SessionConversationStatusV1::Closed,
             SessionMessageFailureV1::SessionClosed
         );
+        require_local_session_grant(&tx, &self.tenant_id, &command.session_id)?;
         anyhow::ensure!(
             binding.input_epoch == command.expected_input_epoch,
             SessionMessageFailureV1::BindingChanged
@@ -1378,3 +1415,7 @@ impl Store {
 #[cfg(test)]
 #[path = "session_message_composition_tests.rs"]
 mod composition_tests;
+
+#[cfg(all(test, unix))]
+#[path = "session_message_native15_tests.rs"]
+mod native15_tests;

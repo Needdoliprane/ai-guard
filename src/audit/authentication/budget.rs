@@ -1066,91 +1066,323 @@ mod tests {
         ));
     }
 
+    fn open_native_auth5(
+        manifest: &crate::control_fs::PrivateFile,
+        closure: &crate::human_authority::HumanAuthorityClosureV1,
+        files: &[(
+            crate::human_authority::HumanConfigurationFileKindV1,
+            crate::control_fs::PrivateFile,
+        )],
+        path: &std::path::Path,
+        installation: Uuid,
+        policy: AuthenticationAuditPolicyV1,
+        plan: &AuthenticationCapacityPlanV1,
+    ) -> (
+        crate::human_authority::OwnedHumanSources,
+        crate::human_authority::OwnedSourceToken,
+        AuthenticationAudit,
+    ) {
+        let configured = crate::human_authority::HumanSourcesConfigurationV1::new(
+            closure.sources.clone(),
+            closure.configuration.clone(),
+            files.to_vec(),
+        )
+        .unwrap();
+        let owner =
+            crate::human_authority::OwnedHumanSources::acquire(manifest.clone(), configured)
+                .unwrap();
+        let source = owner.source_token(closure.sources[0].source_id).unwrap();
+        let startup = AuthenticationAudit::open_review_startup(
+            path,
+            installation,
+            policy,
+            Redactor::new(vec![]),
+            &source,
+        )
+        .unwrap();
+        startup.require_capacity_plan(plan).unwrap();
+        let epoch = owner.try_write_epoch().unwrap();
+        let revision = startup
+            .current_incarnation_revision(&epoch, &source)
+            .unwrap();
+        startup
+            .append_incarnation(&epoch, &source, Uuid::new_v4(), revision)
+            .unwrap();
+        let audit = startup.retain(&epoch, &source).unwrap();
+        drop(epoch);
+        (owner, source, audit)
+    }
+
     #[test]
     fn a_full_tenant_part_still_closes_each_admitted_session() {
-        let root = private_dir();
-        let path = root.path().join("closes.sqlite");
+        use crate::control_fs::Directory;
+        use crate::human_authority::{
+            HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanConfigurationFileKindV1,
+            HumanConfigurationFileV1, HumanOidcConfigurationV1, HumanStorageProfileV1,
+            OwnedHumanSources, OwnedSourceToken, startup::observe_human_storage_binding,
+        };
+
+        let temporary = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root = Directory::open_existing(temporary.path()).unwrap();
+        let source_dir = root.persistent_child("source", true).unwrap().unwrap();
+        let config_dir = root
+            .persistent_child("configuration", true)
+            .unwrap()
+            .unwrap();
         let installation = Uuid::new_v4();
-        // Each part holds exactly one admitted session and its held close.
-        let audit = AuthenticationAudit::init_new_v4(
-            &path,
+        // Each tenant part holds exactly one admitted session and its held close.
+        let capacity_plan = plan(cap(4, 300_000), cap(4, 300_000));
+        let fresh = AuthenticationAudit::create_fresh_owned_source(
+            &source_dir.path().join("closes.sqlite"),
             installation,
             policy(),
-            plan(cap(4, 300_000), cap(4, 300_000)),
+            capacity_plan.clone(),
             Redactor::new(vec![]),
         )
         .unwrap();
+        let descriptor = fresh.descriptor().clone();
+        let path = descriptor.storage_binding.path();
+        drop(fresh);
+
+        let kinds = [
+            HumanConfigurationFileKindV1::ControlConfiguration,
+            HumanConfigurationFileKindV1::TechnicalCredentials,
+            HumanConfigurationFileKindV1::OidcConfiguration,
+            HumanConfigurationFileKindV1::OidcTrustBundle,
+        ];
+        let mut files = Vec::new();
+        let mut config_files = Vec::new();
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let name = format!("config-{index}.json");
+            let file = config_dir
+                .persistent_create(&name, b"private synthetic configuration")
+                .unwrap();
+            let storage_binding = observe_human_storage_binding(file.path()).unwrap();
+            files.push((kind, file));
+            config_files.push(HumanConfigurationFileV1 {
+                kind,
+                storage_binding,
+            });
+        }
+        let mut closure = HumanAuthorityClosureV1 {
+            version: 1,
+            installation_id: installation,
+            closure_id: Uuid::new_v4(),
+            closure_revision: 1,
+            closure_digest: String::new(),
+            sources: vec![descriptor],
+            configuration: HumanAuthorityConfigurationV1 {
+                control_config_revision: 1,
+                public_config_digest: "ab".repeat(32),
+                oidc: Some(HumanOidcConfigurationV1 {
+                    public_config_digest: "cd".repeat(32),
+                    mapping_revision: 1,
+                }),
+                files: config_files,
+            },
+            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+        };
+        closure.closure_digest = closure.compute_digest().unwrap();
+        let manifest = root
+            .persistent_create("authority.json", &serde_json::to_vec(&closure).unwrap())
+            .unwrap();
+
+        let admit_owned = |owner: &OwnedHumanSources,
+                           source: &OwnedSourceToken,
+                           audit: &AuthenticationAudit,
+                           session: &AuthenticationSessionBindingV1,
+                           tenant: &str| {
+            let epoch = owner.try_write_epoch().unwrap();
+            let record = initial(session);
+            let pending = audit
+                .begin_verified_initial_with_candidates_owned(
+                    &epoch,
+                    source,
+                    record.clone(),
+                    session.principal.clone(),
+                    session.access_fingerprint,
+                    candidates(session, &[tenant]),
+                )
+                .unwrap();
+            assert!(pending.inserted);
+            audit
+                .admit_session_owned(
+                    &epoch,
+                    source,
+                    terminal(
+                        &record,
+                        pending.receipt,
+                        session.principal.clone(),
+                        AuthenticationOutcomeV1::Succeeded,
+                        AuthenticationReasonV1::Verified,
+                    ),
+                    session.clone(),
+                )
+                .unwrap();
+        };
+        let verify_owned =
+            |owner: &OwnedHumanSources, source: &OwnedSourceToken, audit: &AuthenticationAudit| {
+                let epoch = owner.try_read_epoch().unwrap();
+                let access = AuthenticationSourceAccess::read(&epoch, source).unwrap();
+                audit.verify_owned(&access).unwrap()
+            };
+
+        let (owner, source, audit) = open_native_auth5(
+            &manifest,
+            &closure,
+            &files,
+            &path,
+            installation,
+            policy(),
+            &capacity_plan,
+        );
         let a = binding("held-a");
-        admit(&audit, &a, "tenant-a");
-        let full = audit.verify().unwrap();
+        admit_owned(&owner, &source, &audit, &a, "tenant-a");
+        let full = verify_owned(&owner, &source, &audit);
         // Neither another admission nor a refresh can take A's held close.
         let next = binding("next-a");
-        failure(
+        {
+            let epoch = owner.try_write_epoch().unwrap();
+            failure(
+                audit
+                    .begin_verified_initial_with_candidates_owned(
+                        &epoch,
+                        &source,
+                        initial(&next),
+                        next.principal.clone(),
+                        next.access_fingerprint,
+                        candidates(&next, &["tenant-a"]),
+                    )
+                    .unwrap_err(),
+                AuthenticationAuditFailureV1::Capacity,
+            );
+            failure(
+                audit
+                    .refresh_pending_owned(
+                        &epoch,
+                        &source,
+                        intention(&a, AuthenticationActionV1::Refresh),
+                        1,
+                        a.access_fingerprint,
+                    )
+                    .unwrap_err(),
+                AuthenticationAuditFailureV1::Capacity,
+            );
+        }
+        assert_eq!(verify_owned(&owner, &source, &audit), full);
+        // The close still fits in the full part.
+        {
+            let epoch = owner.try_write_epoch().unwrap();
+            let logout = intention(&a, AuthenticationActionV1::Logout);
+            let receipt = audit
+                .append_typed_owned(&epoch, &source, logout.clone())
+                .unwrap();
             audit
-                .begin_verified_initial_scoped(
-                    initial(&next),
-                    next.principal.clone(),
-                    next.access_fingerprint,
-                    candidates(&next, &["tenant-a"]),
-                )
-                .unwrap_err(),
-            AuthenticationAuditFailureV1::Capacity,
-        );
-        failure(
-            audit
-                .refresh_pending(
-                    intention(&a, AuthenticationActionV1::Refresh),
+                .close_session_owned(
+                    &epoch,
+                    &source,
+                    terminal(
+                        &logout,
+                        receipt,
+                        a.principal.clone(),
+                        AuthenticationOutcomeV1::Succeeded,
+                        AuthenticationReasonV1::UserRequested,
+                    ),
                     1,
                     a.access_fingerprint,
                 )
-                .unwrap_err(),
-            AuthenticationAuditFailureV1::Capacity,
-        );
-        assert_eq!(audit.verify().unwrap(), full);
-        // The close still fits in the full part.
-        let logout = intention(&a, AuthenticationActionV1::Logout);
-        let receipt = audit.append_typed(logout.clone()).unwrap();
-        audit
-            .close_session(
-                terminal(
-                    &logout,
-                    receipt,
-                    a.principal.clone(),
-                    AuthenticationOutcomeV1::Succeeded,
-                    AuthenticationReasonV1::UserRequested,
-                ),
-                1,
-                a.access_fingerprint,
-            )
-            .unwrap();
-        // B's part is untouched, and a reopen rebuilds B's held close.
+                .unwrap();
+        }
+        // B's part is untouched, and a native Auth5 reopen rebuilds B's held close.
         let b = binding("held-b");
-        admit(&audit, &b, "tenant-b");
-        let verified = audit.verify().unwrap();
+        admit_owned(&owner, &source, &audit, &b, "tenant-b");
+        let verified = verify_owned(&owner, &source, &audit);
         drop(audit);
-        let reopened = AuthenticationAudit::open_existing(
+        drop(source);
+        drop(owner);
+
+        let (reopened_owner, reopened_source, reopened) = open_native_auth5(
+            &manifest,
+            &closure,
+            &files,
             &path,
             installation,
             policy(),
-            Redactor::new(vec![]),
-        )
-        .unwrap();
-        assert_eq!(reopened.verify().unwrap(), verified);
-        let next_b = binding("next-b");
-        failure(
-            reopened
-                .begin_verified_initial_scoped(
-                    initial(&next_b),
-                    next_b.principal.clone(),
-                    next_b.access_fingerprint,
-                    candidates(&next_b, &["tenant-b"]),
-                )
-                .unwrap_err(),
-            AuthenticationAuditFailureV1::Capacity,
+            &capacity_plan,
         );
+        // Reopening under native Auth5 appends its new source incarnation record.
+        assert_eq!(
+            verify_owned(&reopened_owner, &reopened_source, &reopened).records,
+            verified.records + 1
+        );
+        let next_b = binding("next-b");
+        {
+            let epoch = reopened_owner.try_write_epoch().unwrap();
+            failure(
+                reopened
+                    .begin_verified_initial_with_candidates_owned(
+                        &epoch,
+                        &reopened_source,
+                        initial(&next_b),
+                        next_b.principal.clone(),
+                        next_b.access_fingerprint,
+                        candidates(&next_b, &["tenant-b"]),
+                    )
+                    .unwrap_err(),
+                AuthenticationAuditFailureV1::Capacity,
+            );
+        }
+        {
+            let epoch = reopened_owner.try_read_epoch().unwrap();
+            let access = AuthenticationSourceAccess::read(&epoch, &reopened_source).unwrap();
+            assert!(matches!(
+                reopened
+                    .session_current_owned(&access, a.session_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                AuthenticationSessionStateV1::Closed { .. }
+            ));
+            assert_eq!(
+                reopened
+                    .session_current_owned(&access, b.session_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                AuthenticationSessionStateV1::Active
+            );
+        }
+        // And B's own close still fits in B's full part after reopen.
+        {
+            let epoch = reopened_owner.try_write_epoch().unwrap();
+            let logout_b = intention(&b, AuthenticationActionV1::Logout);
+            let receipt_b = reopened
+                .append_typed_owned(&epoch, &reopened_source, logout_b.clone())
+                .unwrap();
+            reopened
+                .close_session_owned(
+                    &epoch,
+                    &reopened_source,
+                    terminal(
+                        &logout_b,
+                        receipt_b,
+                        b.principal.clone(),
+                        AuthenticationOutcomeV1::Succeeded,
+                        AuthenticationReasonV1::UserRequested,
+                    ),
+                    1,
+                    b.access_fingerprint,
+                )
+                .unwrap();
+        }
+        let epoch = reopened_owner.try_read_epoch().unwrap();
+        let access = AuthenticationSourceAccess::read(&epoch, &reopened_source).unwrap();
         assert!(matches!(
             reopened
-                .session_current(a.session_id)
+                .session_current_owned(&access, b.session_id)
                 .unwrap()
                 .unwrap()
                 .state,

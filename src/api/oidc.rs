@@ -558,11 +558,8 @@ impl OidcGateway {
                 && (session.binding.kind != SessionKind::NativeCli
                     || proof.mapping_revision != self.config.mapping.revision))
             || session.proof.ceiling != proof.ceiling
-            || session.proof.expires_at <= chrono::Utc::now().timestamp()
-            || session.proof.deadline <= Instant::now()
             || session.rotating
-            || session.created.elapsed() >= SESSION_MAX_AGE
-            || session.used.elapsed() >= SESSION_IDLE
+            || !session_fresh(session)
         {
             return Err(credential_invalid());
         }
@@ -590,8 +587,9 @@ impl OidcGateway {
         Ok(())
     }
 
-    /// The exact admitted session of this proof is still registered: same
-    /// digest and generation, not rotating. Memory only, never a source read.
+    /// The exact admitted session of this proof is still registered and fresh:
+    /// same digest and generation, not rotating, and within its expiry,
+    /// absolute age and idle bounds. Memory only, never a source read.
     pub(super) fn owned_session_admitted(&self, proof: &OidcHumanProof) -> bool {
         self.registry.lock().is_ok_and(|registry| {
             registry
@@ -601,6 +599,7 @@ impl OidcGateway {
                     session.proof.digest == proof.digest
                         && session.proof.generation == proof.generation
                         && !session.rotating
+                        && session_fresh(session)
                 })
         })
     }
@@ -619,6 +618,7 @@ impl OidcGateway {
                 session.proof.digest == proof.digest
                     && session.proof.generation == proof.generation
                     && !session.rotating
+                    && session_fresh(session)
             })
             .ok_or_else(credential_invalid)?;
         let limits = registry

@@ -516,7 +516,7 @@ Read admits four concurrent Store leases per tenant for profiles/pages and a kno
 
 The gateway reserves bounded refresh completion/cleanup capacity before mutation, including tasks that may later queue for a blocking worker. Normal completion reuses that reservation. If gateway refresh processing is cancelled, the pending/rotating generation remains refused during deferred cleanup. Cleanup checks the exact session, generation, operation and audit receipt so a delayed job cannot close a newer rotation. Runtime shutdown may prevent a queued job from running; cancellation does not guarantee a durable terminal record and has no synchronous SQLite fallback. Pending authority must remain unusable. After restart, live admissions are lost: sign in with a new token instead of reusing an old pending generation. These mechanisms do not purge or repair a full audit.
 
-### Session close capacity (V4 parts)
+### Session close capacity (tenant parts)
 
 From its first durable intention, a verified admission reserves in its
 tenant's part the close of the session it may open: two records (the

@@ -644,6 +644,10 @@ impl Store {
         // caller never receives the retained receipt.
         let current = authorize_prepare(&tx, scope, &self.tenant_id)?;
         initiator.validate(&current)?;
+        anyhow::ensure!(
+            initiator.oidc_session.is_some() == initiator.not_after.is_some(),
+            IdentityFailureV1::InvalidRequest
+        );
         let clock = workload::capture_control_time(&tx)?;
         let requested = chrono::DateTime::parse_from_rfc3339(&request.expires_at)
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?
@@ -664,13 +668,13 @@ impl Store {
                 &row.membership_id,
                 &row.organization_scope,
             )?;
-            anyhow::ensure!(row.input_hash == input_hash, IdentityFailureV1::Conflict);
             let event = stored_event(&tx, row.event_seq)?;
             anyhow::ensure!(event.hash == row.event_hash, IdentityFailureV1::Conflict);
             require_initiator_session(
                 prepared_session(&event)?.as_ref(),
                 initiator.oidc_session.as_ref(),
             )?;
+            anyhow::ensure!(row.input_hash == input_hash, IdentityFailureV1::Conflict);
             return Ok((
                 preparation_receipt(request, &event, &row.expires_at, true),
                 None,
@@ -835,7 +839,7 @@ impl Store {
             return Ok((receipt, None));
         }
         // Consume the exact retained preparation. Only its nominative initiator,
-        // in the same membership and organization, may commit it.
+        // in the same membership, organization and OIDC session, may commit it.
         let preparation_operation_id = request.preparation_operation_id.to_string();
         let preparation = preparation_row(&tx, &preparation_operation_id)?
             .ok_or(failure(IdentityFailureV1::NotFound))?;
@@ -844,6 +848,17 @@ impl Store {
             &preparation.principal_key,
             &preparation.membership_id,
             &preparation.organization_scope,
+        )?;
+        let preparation_event = stored_event(&tx, preparation.event_seq)?;
+        anyhow::ensure!(
+            preparation_event.hash == preparation.event_hash,
+            IdentityFailureV1::Conflict
+        );
+        // Consumed only from the session it was prepared in, before revealing
+        // hash, target, revision or expiry state of another session's record.
+        require_initiator_session(
+            prepared_session(&preparation_event)?.as_ref(),
+            initiator.oidc_session.as_ref(),
         )?;
         anyhow::ensure!(
             preparation.input_hash == request.preparation_input_hash,
@@ -858,16 +873,6 @@ impl Store {
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?
             .with_timezone(&chrono::Utc);
         anyhow::ensure!(expires_at > clock.at(), IdentityFailureV1::InvalidRequest);
-        let preparation_event = stored_event(&tx, preparation.event_seq)?;
-        anyhow::ensure!(
-            preparation_event.hash == preparation.event_hash,
-            IdentityFailureV1::Conflict
-        );
-        // Consumed only from the session it was prepared in.
-        require_initiator_session(
-            prepared_session(&preparation_event)?.as_ref(),
-            initiator.oidc_session.as_ref(),
-        )?;
         // One preparation commits at most one launch.
         anyhow::ensure!(
             consumed_by_launch(&tx, &preparation_operation_id)?.is_none(),
