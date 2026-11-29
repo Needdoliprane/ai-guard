@@ -55,7 +55,7 @@ impl<'e> HumanSourceAccess<'e> {
         Ok(Self::Write { epoch, source })
     }
 
-    fn source(&self) -> &OwnedSourceToken {
+    pub(super) fn source(&self) -> &OwnedSourceToken {
         match self {
             Self::Read { source, .. } | Self::Write { source, .. } => source,
         }
@@ -80,20 +80,10 @@ impl<'e> HumanSourceAccess<'e> {
         db: &Connection,
         class: StoreOperationClass,
     ) -> anyhow::Result<()> {
-        self.check(class)?;
-        let retained = store
-            .review_authority
-            .as_ref()
-            .ok_or(ReviewAuthorityFailure::Required)?;
-        if !retained.source_token().same_owner_and_source(self.source()) {
-            return Err(ReviewAuthorityFailure::Required.into());
-        }
         // Exact connection, physical source, marker receipt and incarnation
-        // replay. Both check calls run the complete owner revalidation of the
-        // live epoch, separated from the comparison only by in-memory checks,
-        // so it omits its own repetition. No recursive epoch is acquired.
-        store.compare_review_source_between_epoch_checks(db, self.source())?;
-        self.check(class)
+        // replay inside one frame of this epoch's complete owner revalidation.
+        // No recursive epoch is acquired.
+        store.validate_review_source_framed(db, self, class)
     }
 }
 

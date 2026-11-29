@@ -278,6 +278,25 @@ impl<'e> AuthenticationSourceAccess<'e> {
         }
         Ok(())
     }
+    /// The complete scoped connection check, framed by this live epoch: the
+    /// owner revalidation of `check`, the retained source binding, the physical
+    /// comparison and the same owner revalidation again. The comparison has no
+    /// other caller, so it can never run outside this frame.
+    pub(super) fn validate_connection(
+        &self,
+        retained: Option<&OwnedSourceToken>,
+        backing: &crate::audit::storage::StoreStorage,
+        db: &Connection,
+        write: bool,
+    ) -> Result<()> {
+        self.check(write)?;
+        ensure!(
+            retained.is_some_and(|retained| retained.same_owner_and_source(self.source())),
+            AuthenticationSourceFailure::Required
+        );
+        physical_between_epoch_checks(backing, db, self.source())?;
+        self.check(write)
+    }
 }
 pub(super) fn physical(
     backing: &crate::audit::storage::StoreStorage,
@@ -289,10 +308,10 @@ pub(super) fn physical(
     source.revalidate_authority().map_err(Into::into)
 }
 /// The `physical` comparison without its two owner filesystem revalidations.
-/// Only a caller whose live epoch `validate_source` runs that complete owner
-/// revalidation directly before and after, separated from this call only by
-/// in-memory checks, may use it.
-pub(super) fn physical_between_epoch_checks(
+/// Private: reachable only through `AuthenticationSourceAccess::validate_connection`,
+/// whose live epoch `validate_source` runs that complete owner revalidation
+/// directly before and after, separated from this call only by in-memory checks.
+fn physical_between_epoch_checks(
     backing: &crate::audit::storage::StoreStorage,
     db: &Connection,
     source: &OwnedSourceToken,

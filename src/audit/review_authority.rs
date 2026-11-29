@@ -818,6 +818,7 @@ impl RetainedReviewAuthority {
         match_token(&snapshot, source)
     }
 }
+
 fn invalidate_mismatch<T>(source: &OwnedSourceToken, result: &anyhow::Result<T>) {
     if result.as_ref().is_err_and(|e| {
         e.downcast_ref::<ReviewAuthorityFailure>() == Some(&ReviewAuthorityFailure::Mismatch)
@@ -851,21 +852,31 @@ impl Store {
         invalidate_mismatch(source, &result);
         result
     }
-    /// `HumanSourceAccess::validate_connection` only. Its live epoch
-    /// `validate_source` checks run the complete owner revalidation directly
-    /// before and after this call; repeating it here would only spend the epoch.
-    pub(super) fn compare_review_source_between_epoch_checks(
+    /// The complete scoped connection check, framed by the caller's live epoch:
+    /// the owner revalidation of `access.check`, the retained source binding,
+    /// the exact physical, marker and incarnation comparison, then the same
+    /// owner revalidation again. The private comparison runs only here or
+    /// inside `revalidate`, which keeps its own two owner revalidations, so it
+    /// never runs unframed. Only a compared mismatch latches the owner.
+    pub(super) fn validate_review_source_framed(
         &self,
         db: &Connection,
-        source: &OwnedSourceToken,
+        access: &HumanSourceAccess<'_>,
+        class: StoreOperationClass,
     ) -> anyhow::Result<()> {
+        access.check(class)?;
         let retained = self
             .review_authority
             .as_ref()
             .ok_or(ReviewAuthorityFailure::Required)?;
+        let source = access.source();
+        if !retained.source_token().same_owner_and_source(source) {
+            return Err(ReviewAuthorityFailure::Required.into());
+        }
         let result = retained.compare_on_connection(self, db, source);
         invalidate_mismatch(source, &result);
-        result
+        result?;
+        access.check(class)
     }
 }
 
