@@ -175,7 +175,10 @@ agentsandbox human-sources broker-identity enroll \
 - `--authority-id` est un libellé court (`A-Z a-z 0-9 . _ : -`, au plus
   128 octets) ; `--runtime-kind` vaut `docker` ou `podman`. C'est un périmètre
   déclaré, pas un adaptateur installé ; aucun broker Kubernetes n'est admis
-  par ce profil.
+  par ce profil. Un broker qui servira un [profil d'exécution owned](../broker/README.fr.md#configurer-un-profil-dexécution-owned)
+  exige un UUID en minuscules, avec tirets et non nul (par exemple la sortie
+  de `uuidgen | tr A-Z a-z`), du type de runtime du profil : ce broker l'emploie
+  comme autorité runtime de chaque lancement et refuse tout autre libellé.
 - Le grant expire au plus 366 jours plus tard. `--credential-expires-at` est
   facultatif, jamais après le grant, et vaut le grant par défaut. Les heures
   sont conservées en UTC à la milliseconde.
@@ -442,7 +445,7 @@ Store ou audit. Les refus emploient l'enveloppe fermée d'exécution
 | Code | HTTP | Action de reprise |
 |---|---|---|
 | `owned_execution_authentication_required` | 401 | `contact_operator` |
-| `owned_execution_forbidden` (credential humain ou technique, binding révoqué ou hors périmètre) | 403 | `contact_operator` |
+| `owned_execution_forbidden` (credential humain ou technique, binding révoqué ou hors périmètre, ou concession courante sans autorité du runtime du gabarit de lancement) | 403 | `contact_operator` |
 | `owned_execution_invalid_request`, `owned_execution_protocol_mismatch` | 400 | `contact_operator` |
 | `owned_execution_not_found` (y compris la ressource d'un autre tenant) | 404 | `contact_operator` |
 | `owned_execution_identity_mismatch`, `owned_execution_operation_conflict`, `owned_execution_state_conflict`, `owned_execution_launch_closed`, `owned_execution_clock_uncertain` | 409 | `contact_operator` |

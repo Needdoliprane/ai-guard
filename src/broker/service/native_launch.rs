@@ -185,9 +185,10 @@ pub(super) fn check_material(
 }
 
 impl Service {
-    /// Commands of an owned execution profile: the launch command and the
-    /// read-only journal views. Approval, resume, export, STOP and the
-    /// historical submission each arrive with their own native slice.
+    /// Commands of an owned execution profile: the launch command, the
+    /// read-only journal views and Cancel as the local emergency STOP.
+    /// Approval, resume, export and the historical submission each arrive
+    /// with their own native slice.
     pub(super) async fn owned_dispatch(
         self: &Arc<Self>,
         envelope: EnvelopeV1,

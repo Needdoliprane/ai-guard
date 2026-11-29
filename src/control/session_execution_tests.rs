@@ -178,6 +178,19 @@ fn the_initial_decision_request_is_derived_from_the_material_only() {
     assert!(!request.human_approved);
     assert!(request.approval_hash.is_none());
     assert!(request.provider_resolution.is_none());
+    // Derived labels, not declared by any agent: the gateway names the
+    // project after the target, the sandbox after the session, and the agent
+    // after the template provider and the session.
+    assert_eq!(
+        request.project_id.as_deref(),
+        Some(format!("target-{TARGET}").as_str())
+    );
+    assert_eq!(request.sandbox_id.as_deref(), Some(SESSION));
+    assert_eq!(
+        request.agent_id.as_deref(),
+        Some(format!("generic-{SESSION}").as_str())
+    );
+    assert!(request.trace_id.is_none() && request.execution_mode.is_none());
     assert_eq!(
         request.request_id,
         material.decision_request().unwrap().request_id,

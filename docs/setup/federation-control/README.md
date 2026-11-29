@@ -168,6 +168,10 @@ agentsandbox human-sources broker-identity enroll \
 - `--authority-id` is a short label (`A-Z a-z 0-9 . _ : -`, at most 128
   bytes); `--runtime-kind` is `docker` or `podman`. It is a declared scope,
   not an installed adapter; no Kubernetes broker is admitted by this profile.
+  A broker that will serve an [owned execution profile](../broker/README.md#configure-an-owned-execution-profile)
+  needs a lowercase, hyphenated, non-nil UUID (for example the output of
+  `uuidgen | tr A-Z a-z`) of the profile's runtime kind: that broker uses it
+  as the runtime authority of every launch, and refuses any other label.
 - The grant expires at most 366 days ahead. `--credential-expires-at` is
   optional, never after the grant, and defaults to it. Times are stored as
   millisecond UTC.
@@ -419,7 +423,7 @@ envelope `{"error":{"code","message","retry_action","profile":"broker_execution_
 | Code | HTTP | Retry action |
 |---|---|---|
 | `owned_execution_authentication_required` | 401 | `contact_operator` |
-| `owned_execution_forbidden` (human or technical credential, revoked or out-of-scope binding) | 403 | `contact_operator` |
+| `owned_execution_forbidden` (human or technical credential, revoked or out-of-scope binding, or a current grant that declares no authority of the launch template's runtime) | 403 | `contact_operator` |
 | `owned_execution_invalid_request`, `owned_execution_protocol_mismatch` | 400 | `contact_operator` |
 | `owned_execution_not_found` (also another tenant's resource) | 404 | `contact_operator` |
 | `owned_execution_identity_mismatch`, `owned_execution_operation_conflict`, `owned_execution_state_conflict`, `owned_execution_launch_closed`, `owned_execution_clock_uncertain` | 409 | `contact_operator` |

@@ -213,7 +213,10 @@ impl OwnedLaunchMaterialV1 {
     }
 
     /// The policy input derived by the gateway from this exact material; the
-    /// broker never supplies its own request for the initial decision.
+    /// broker never supplies its own request for the initial decision. Its
+    /// `project_id` (`target-<launch_target_id>`), `sandbox_id` (the session)
+    /// and `agent_id` (`<provider>-<session>`) are labels derived from the
+    /// material, with that provenance; no agent declared them.
     pub fn decision_request(&self) -> anyhow::Result<DecisionRequest> {
         self.validate()?;
         let template = &self.execution.template;
