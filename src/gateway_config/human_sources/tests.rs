@@ -817,10 +817,5 @@ fn owned_startup_refusal_prints_the_typed_store16_cause() {
         NativeStore16StartupRefusal::SqliteCompanionPresent.to_string()
     );
     let other = owned_startup_refused(anyhow::anyhow!("private detail"));
-    assert!(
-        other
-            .to_string()
-            .starts_with("Owned human startup refused.")
-    );
-    assert!(!other.to_string().contains("private detail"));
+    assert_eq!(other.to_string(), OWNED_STARTUP_REFUSED);
 }

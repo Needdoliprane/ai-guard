@@ -201,3 +201,39 @@ fn sqlite16_limits_are_bound_to_both_private_reads_and_the_manifest_digest() -> 
     assert!(fixture.resolve(&changed).is_err());
     Ok(())
 }
+
+/// G05 store16-open (M1): the serving owned gateway refuses a Store16
+/// installation with its typed refusal before any source opens: no owner
+/// lock, SQLite companion, incarnation or activation is written, so a
+/// restarting gateway cannot consume audit capacity it will not serve.
+#[test]
+fn the_serving_gateway_refuses_store16_before_opening_any_source() -> Result<()> {
+    let fixture = Fixture::new([16, 16], [Some((7, 23)), Some((3, 11))])?;
+    let root = fixture
+        .registry
+        .parent()
+        .context("fixture root")?
+        .to_owned();
+    let entries = || -> Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+        let mut entries = fs::read_dir(&root)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), fs::read(entry.path())?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        entries.sort();
+        Ok(entries)
+    };
+    let before = entries()?;
+    let refused = fixture
+        .resolve(&fixture.initial_tenants)?
+        .open_owned_gateway(false)
+        .err()
+        .context("the serving gateway opened a Store16 installation")?;
+    assert_eq!(
+        refused.downcast_ref(),
+        Some(&NativeStore16StartupRefusal::OwnedGatewayUnavailable)
+    );
+    assert_eq!(entries()?, before, "the refused start wrote nothing");
+    Ok(())
+}

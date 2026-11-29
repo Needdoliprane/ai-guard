@@ -163,6 +163,10 @@ pub enum NativeStore16StartupRefusal {
     /// A `-journal`, `-wal` or `-shm` file sits next to a tenant Store16, for
     /// example the rollback journal of a write interrupted by a crash.
     SqliteCompanionPresent,
+    /// The serving owned gateway does not serve a Store16 tenant yet: its
+    /// credential registry still requires the retired technical envelope
+    /// (R19/R20). It refuses before opening any source.
+    OwnedGatewayUnavailable,
 }
 
 impl std::fmt::Display for NativeStore16StartupRefusal {
@@ -173,6 +177,9 @@ impl std::fmt::Display for NativeStore16StartupRefusal {
             }
             Self::AuthenticationPreflightUnavailable => {
                 "Native SQLite16 startup with Auth5 requires a read-only authentication preflight."
+            }
+            Self::OwnedGatewayUnavailable => {
+                "The owned gateway does not serve a native SQLite16 tenant Store in this build. It stopped before opening any source; nothing was written."
             }
             Self::SqliteCompanionPresent => {
                 "Native SQLite16 startup found a SQLite journal, WAL or shared-memory file next to a tenant Store. Stop every consumer, preserve the files and follow the documented recovery before restarting."

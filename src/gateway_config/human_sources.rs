@@ -265,11 +265,16 @@ impl ResolvedOwnedSources {
     }
 
     /// Gateway opening of the whole union, MySQL tenant sources included,
-    /// activating each quiescent native SQLite source (G11 F).
+    /// activating each quiescent native SQLite source (G11 F). A Store16
+    /// tenant is refused before any source opens, so a restarting gateway
+    /// cannot append incarnations or activations it will not serve.
     pub(crate) fn open_owned_gateway(
         self,
         require_compose_binding: bool,
     ) -> Result<OwnedGatewaySources> {
+        if !self.source16_egress_limits.is_empty() {
+            return Err(NativeStore16StartupRefusal::OwnedGatewayUnavailable.into());
+        }
         let opened = self.open_union(require_compose_binding)?;
         // G11 F: the serving gateway activates each quiescent native source;
         // a tenant left inactive is reported with its recovery action.
