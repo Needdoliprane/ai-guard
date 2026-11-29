@@ -80,6 +80,85 @@ pub(in crate::audit) fn append_fixture(tx: &Transaction<'_>, event: Event) -> an
 }
 
 #[test]
+fn native16_audit_capacity_protects_policy_flow_and_channel_slots() -> anyhow::Result<()> {
+    let ledger = Ledger::create()?;
+    let mut writer = ledger.open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = writer.transaction()?;
+    let physical = crate::audit::AuditCapacityV1 {
+        events: 9,
+        bytes: 212_993,
+    };
+    assert_eq!(egress::protected_capacity(&tx, physical)?, physical);
+
+    // Isolate capacity accounting against the real catalog, independently of
+    // the authority checks that admit transitions into these three ledgers.
+    let policy_seq = append_fixture(&tx, Event::new("fixture.policy"))?;
+    let flow_seq = append_fixture(&tx, Event::new("fixture.flow"))?;
+    let channel_seq = append_fixture(&tx, Event::new("fixture.channel"))?;
+    tx.execute(
+        "INSERT INTO egress_policy_revisions VALUES ('tenant','',1,'{}','fixture',?1)",
+        [policy_seq],
+    )?;
+    tx.execute(
+        "INSERT INTO egress_policy_heads VALUES ('tenant','',1,1,'active',?1)",
+        [policy_seq],
+    )?;
+    tx.execute(
+        "INSERT INTO egress_policy_reservations VALUES ('tenant','',1,98304)",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO egress_flow_heads VALUES ('flow','broker','incarnation','session',1,1,'{}',?1)",
+        [flow_seq],
+    )?;
+    tx.execute(
+        "INSERT INTO egress_channel_heads VALUES
+         ('claim','worker','attempt',1,'broker','incarnation',1,1,'claimed','{}',?1)",
+        [channel_seq],
+    )?;
+    for slot in 1..=5 {
+        tx.execute(
+            "INSERT INTO egress_flow_reservations VALUES ('flow',?1,'broker',1,16384)",
+            [slot],
+        )?;
+    }
+    for slot in 1..=2 {
+        tx.execute(
+            "INSERT INTO egress_channel_reservations VALUES ('claim',?1,'broker',1,16384)",
+            [slot],
+        )?;
+    }
+
+    assert_eq!(
+        egress::protected_capacity(&tx, physical)?,
+        crate::audit::AuditCapacityV1 {
+            events: 1,
+            bytes: 1
+        }
+    );
+    for insufficient in [
+        crate::audit::AuditCapacityV1 {
+            events: 7,
+            ..physical
+        },
+        crate::audit::AuditCapacityV1 {
+            bytes: 212_991,
+            ..physical
+        },
+    ] {
+        assert!(matches!(
+            egress::protected_capacity(&tx, insufficient)
+                .unwrap_err()
+                .downcast_ref::<egress::EgressStoreFailure>(),
+            Some(egress::EgressStoreFailure::Capacity)
+        ));
+    }
+    tx.rollback()?;
+    assert_eq!(egress::protected_capacity(&writer, physical)?, physical);
+    Ok(())
+}
+
+#[test]
 fn native_prefix_and_inactive_suffix_survive_a_later_audit_event() -> anyhow::Result<()> {
     let ledger = Ledger::create()?;
     let mut writer = ledger.open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;

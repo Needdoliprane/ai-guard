@@ -50,14 +50,22 @@ pub(super) fn protected_capacity(
     physical: AuditCapacityV1,
 ) -> anyhow::Result<AuditCapacityV1> {
     let format: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if !matches!(format, 15 | 16) {
-        return Ok(physical);
-    }
-    let (events, bytes): (i64, i64) = db.query_row(
-        "SELECT coalesce(sum(events),0),coalesce(sum(bytes),0) FROM egress_policy_reservations",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let reservations = match format {
+        15 => {
+            "SELECT coalesce(sum(events),0),coalesce(sum(bytes),0)
+               FROM egress_policy_reservations"
+        }
+        16 => {
+            "SELECT coalesce(sum(events),0),coalesce(sum(bytes),0) FROM (
+                   SELECT events,bytes FROM egress_policy_reservations
+                   UNION ALL SELECT events,bytes FROM egress_flow_reservations
+                   UNION ALL SELECT events,bytes FROM egress_channel_reservations
+               )"
+        }
+        _ => return Ok(physical),
+    };
+    let (events, bytes): (i64, i64) =
+        db.query_row(reservations, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(AuditCapacityV1 {
         events: physical
             .events
