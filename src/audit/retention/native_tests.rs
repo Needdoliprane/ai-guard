@@ -1526,6 +1526,8 @@ fn retention_pins_and_protects_kubernetes_origin_seq_across_reopen() {
 
     // Cold reopen runs full preflight + writer `validate_metadata` + `check_integrity`
     // + `control::validate` (including `kubernetes_session::validate` on `origin_seq`).
+    // Drop `token` too: `OwnedSourceToken` retains `Arc<Owner>` and its exclusive lock.
+    drop(token);
     drop(bundle);
     let reopened = native.open().unwrap();
     let reopened_store = &reopened.stores[&source_id];
@@ -1537,6 +1539,12 @@ fn retention_pins_and_protects_kubernetes_origin_seq_across_reopen() {
         Store::validate_metadata(&tx, reopened_store.tenant_id()).unwrap();
         assert!(Store::check_integrity(&tx).unwrap().valid);
         control::validate(&tx).unwrap();
+        let segment_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM audit_retention_segments", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(segment_count, 1);
     }
 }
 
