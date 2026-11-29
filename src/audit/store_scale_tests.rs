@@ -530,22 +530,18 @@ fn a_descriptor_shortage_after_a_known_commit_keeps_its_validation() {
     assert!(started.store.healthy());
 }
 
-/// Where a foreign commit lands in the startup's trust window, after the
-/// opener's full check and before the Store is retained.
+/// The startup step that a foreign commit precedes, in the trust window that
+/// runs from the opener's full check until the Store is retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Window {
-    BeforeRevision,
-    BeforeIncarnation,
-    BeforeRetain,
+    Revision,
+    Incarnation,
+    Retain,
 }
 
 #[test]
 fn a_foreign_commit_inside_the_startup_window_is_verified_again() {
-    for window in [
-        Window::BeforeRevision,
-        Window::BeforeIncarnation,
-        Window::BeforeRetain,
-    ] {
+    for window in [Window::Revision, Window::Incarnation, Window::Retain] {
         let fixture = NativeFixture::new_owned_local();
         let stored = fixture.seed_events("A", vec![activity(0, 200)]);
         let (owner, source, startup) = open_startup(&fixture, "A", &mut Phases::default());
@@ -554,23 +550,23 @@ fn a_foreign_commit_inside_the_startup_window_is_verified_again() {
             alter_payload(&other, stored[0].seq);
         };
         let epoch = owner.try_write_epoch().unwrap();
-        if window == Window::BeforeRevision {
+        if window == Window::Revision {
             tamper();
         }
         let checks = content_check_probe::counts();
         let revision = startup.current_incarnation_revision(&epoch);
-        if window == Window::BeforeRevision {
+        if window == Window::Revision {
             assert!(revision.is_err(), "{window:?}");
             assert_eq!(checks_since(checks), FULL, "{window:?}");
             continue;
         }
         let revision = revision.unwrap();
-        if window == Window::BeforeIncarnation {
+        if window == Window::Incarnation {
             tamper();
         }
         let checks = content_check_probe::counts();
         let appended = startup.append_incarnation(&epoch, &source, uuid::Uuid::new_v4(), revision);
-        if window == Window::BeforeIncarnation {
+        if window == Window::Incarnation {
             assert!(appended.is_err(), "{window:?}");
             assert_eq!(checks_since(checks), FULL, "{window:?}");
             continue;
