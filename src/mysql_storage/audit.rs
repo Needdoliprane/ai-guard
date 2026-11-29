@@ -627,32 +627,84 @@ impl RequiredAuditVerificationFailed {
     }
 }
 
-/// A business refusal is eligible for rollback and session reuse only once
-/// the transaction has verified its durable prefix and required authority.
-fn is_verified_business_refusal(error: &anyhow::Error, proof_pending: bool) -> bool {
-    if proof_pending || error.is::<RequiredAuditVerificationFailed>() {
-        return false;
-    }
-    // A SQL or transport failure anywhere in the chain is an exception, even
-    // when a business refusal is its root or its context. Deadlocks and lock
-    // wait timeouts are server errors too: they close the epoch.
-    // `downcast_ref` covers every anyhow context layer; `chain` covers the
-    // standard sources below them.
-    let exceptional = |cause: &(dyn std::error::Error + 'static)| {
-        cause.is::<MysqlProbeError>()
-            || cause.is::<mysql_async::Error>()
-            || cause.is::<CommitUncertain>()
-    };
-    if error.downcast_ref::<MysqlProbeError>().is_some()
-        || error.downcast_ref::<mysql_async::Error>().is_some()
-        || error.downcast_ref::<CommitUncertain>().is_some()
-        || error.chain().any(exceptional)
-    {
-        return false;
-    }
+/// How an owned source treats a failed operation. Only a verified business
+/// refusal keeps the dedicated session after its rollback; every other class
+/// closes the epoch and a new, verified Store must reopen the source. Under the
+/// exclusive source lock, a deadlock or a lock wait timeout means an unexpected
+/// concurrent writer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OwnedFailureClass {
+    BusinessRefusal,
+    ProofPending,
+    VerificationFailed,
+    CommitUncertain,
+    Transport,
+    AccessDenied,
+    PrivilegeRefused,
+    DuplicateKey,
+    LockWaitTimeout,
+    Deadlock,
+    OtherServerCode,
+    Unclassified,
+}
 
+/// The explicit table of MySQL server codes. Any code absent from it is
+/// still a server failure and closes the epoch.
+pub(crate) fn owned_server_code_class(code: u16) -> OwnedFailureClass {
+    match code {
+        1044 | 1045 | 1698 => OwnedFailureClass::AccessDenied,
+        1142 | 1143 | 1227 | 1370 => OwnedFailureClass::PrivilegeRefused,
+        1062 | 1586 => OwnedFailureClass::DuplicateKey,
+        1205 => OwnedFailureClass::LockWaitTimeout,
+        1213 => OwnedFailureClass::Deadlock,
+        _ => OwnedFailureClass::OtherServerCode,
+    }
+}
+
+/// Classify a failure of an owned operation. A SQL or transport failure
+/// anywhere in the chain wins over a business refusal at its root or in its
+/// context: `downcast_ref` covers every anyhow context layer and `chain` the
+/// standard sources below them.
+pub(crate) fn classify_owned_failure(
+    error: &anyhow::Error,
+    proof_pending: bool,
+) -> OwnedFailureClass {
+    if proof_pending {
+        return OwnedFailureClass::ProofPending;
+    }
+    if error.is::<RequiredAuditVerificationFailed>() {
+        return OwnedFailureClass::VerificationFailed;
+    }
+    let probe = error
+        .downcast_ref::<MysqlProbeError>()
+        .copied()
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<MysqlProbeError>().copied())
+        });
+    match probe {
+        Some(MysqlProbeError::ServerRefused(code)) => return owned_server_code_class(code),
+        Some(
+            MysqlProbeError::TransportUnavailable
+            | MysqlProbeError::TimedOut
+            | MysqlProbeError::SessionMismatch
+            | MysqlProbeError::InvalidConfiguration,
+        ) => return OwnedFailureClass::Transport,
+        None => {}
+    }
+    if error.downcast_ref::<mysql_async::Error>().is_some()
+        || error.chain().any(|cause| cause.is::<mysql_async::Error>())
+    {
+        return OwnedFailureClass::OtherServerCode;
+    }
+    if error.downcast_ref::<CommitUncertain>().is_some()
+        || error.chain().any(|cause| cause.is::<CommitUncertain>())
+    {
+        return OwnedFailureClass::CommitUncertain;
+    }
     let cause = error.root_cause();
-    cause.is::<BatchConflict>()
+    let business = cause.is::<BatchConflict>()
         || cause.is::<ControlGuardRefused>()
         || matches!(
             cause.downcast_ref::<ControlFailure>(),
@@ -679,7 +731,18 @@ fn is_verified_business_refusal(error: &anyhow::Error, proof_pending: bool) -> b
             )
         )
         || cause.downcast_ref::<AuditCapacityFailureV1>()
-            == Some(&AuditCapacityFailureV1::OrdinaryWriteBudgetExhausted)
+            == Some(&AuditCapacityFailureV1::OrdinaryWriteBudgetExhausted);
+    if business {
+        OwnedFailureClass::BusinessRefusal
+    } else {
+        OwnedFailureClass::Unclassified
+    }
+}
+
+/// A business refusal is eligible for rollback and session reuse only once
+/// the transaction has verified its durable prefix and required authority.
+fn is_verified_business_refusal(error: &anyhow::Error, proof_pending: bool) -> bool {
+    classify_owned_failure(error, proof_pending) == OwnedFailureClass::BusinessRefusal
 }
 
 tokio::task_local! {
@@ -2713,6 +2776,60 @@ mod tests {
         }
         let business = anyhow::Error::new(ControlFailure::Conflict).context("MySQL worker");
         assert!(is_verified_business_refusal(&business, false));
+    }
+
+    #[test]
+    fn every_owned_failure_class_but_a_verified_refusal_closes_the_epoch() {
+        use OwnedFailureClass::*;
+        for (code, class) in [
+            (1044, AccessDenied),
+            (1045, AccessDenied),
+            (1698, AccessDenied),
+            (1142, PrivilegeRefused),
+            (1143, PrivilegeRefused),
+            (1227, PrivilegeRefused),
+            (1370, PrivilegeRefused),
+            (1062, DuplicateKey),
+            (1586, DuplicateKey),
+            (1205, LockWaitTimeout),
+            (1213, Deadlock),
+            (1146, OtherServerCode),
+            (3024, OtherServerCode),
+        ] {
+            assert_eq!(owned_server_code_class(code), class, "server code {code}");
+            let error = anyhow::Error::new(ControlFailure::Conflict)
+                .context(MysqlProbeError::ServerRefused(code));
+            assert_eq!(classify_owned_failure(&error, false), class);
+            assert!(!is_verified_business_refusal(&error, false));
+        }
+        let conflict = || anyhow::Error::new(ControlFailure::Conflict);
+        for (error, pending, class) in [
+            (conflict(), false, BusinessRefusal),
+            (conflict(), true, ProofPending),
+            (
+                RequiredAuditVerificationFailed::tag(conflict(), true),
+                false,
+                VerificationFailed,
+            ),
+            (conflict().context(CommitUncertain), false, CommitUncertain),
+            (
+                conflict().context(MysqlProbeError::TransportUnavailable),
+                false,
+                Transport,
+            ),
+            (
+                anyhow::Error::new(MysqlProbeError::TimedOut),
+                false,
+                Transport,
+            ),
+            (anyhow!("unclassified storage failure"), false, Unclassified),
+        ] {
+            assert_eq!(classify_owned_failure(&error, pending), class);
+            assert_eq!(
+                is_verified_business_refusal(&error, pending),
+                class == BusinessRefusal
+            );
+        }
     }
 
     #[tokio::test]
