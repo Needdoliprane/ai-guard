@@ -79,7 +79,7 @@ impl Store {
         ) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let proof = OwnedProof::Windowed(scope.window, scope.identity);
-        self.owned_business(scope.access, &proof, mutating, |tx, clock| {
+        self.owned_business_with::<T, anyhow::Error>(scope.access, &proof, mutating, |tx, clock| {
             self.owned_current(tx, clock, scope.facts, scope.identity)?;
             require_owned_schema(tx)?;
             work(tx, clock)

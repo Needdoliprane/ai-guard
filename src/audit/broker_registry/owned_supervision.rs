@@ -399,7 +399,17 @@ impl Store {
     /// supervision entries, or an error that also carries the entry's own
     /// typed refusal (the Kubernetes session port). Every refusal of this
     /// helper is still a closed owned code converted into it.
-    fn owned_transaction<T, E: From<Code>>(
+    fn owned_transaction<T>(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: Option<&OwnedBrokerWindow<'_>>,
+        mutating: bool,
+        work: impl FnOnce(&CheckedTransaction<'_>, &AuthorizedControlTimeV1) -> OwnedChecked<T>,
+    ) -> OwnedChecked<T> {
+        self.owned_transaction_with::<T, Code>(access, window, mutating, work)
+    }
+
+    fn owned_transaction_with<T, E: From<Code>>(
         &self,
         access: &HumanSourceAccess<'_>,
         window: Option<&OwnedBrokerWindow<'_>>,
@@ -432,7 +442,19 @@ impl Store {
     /// re-authenticated from the same bearer in this transaction and must
     /// still be the gate's proof; an offline proof was authenticated by the
     /// maintenance read. Every entry then rebuilds the engaged identity.
-    pub(in crate::audit) fn owned_business<T, E: From<Code>>(
+    pub(super) fn owned_business<T>(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        proof: &OwnedProof<'_>,
+        mutating: bool,
+        work: impl FnOnce(&CheckedTransaction<'_>, &AuthorizedControlTimeV1) -> OwnedChecked<T>,
+    ) -> OwnedChecked<T> {
+        self.owned_business_with::<T, Code>(access, proof, mutating, work)
+    }
+
+    /// `owned_business` for an entry that keeps its own typed refusal next
+    /// to the closed owned codes (the Kubernetes session port).
+    pub(in crate::audit) fn owned_business_with<T, E: From<Code>>(
         &self,
         access: &HumanSourceAccess<'_>,
         proof: &OwnedProof<'_>,
@@ -443,7 +465,7 @@ impl Store {
             OwnedProof::Offline => None,
             OwnedProof::Windowed(window, _) => Some(*window),
         };
-        self.owned_transaction(access, window, mutating, |tx, clock| {
+        self.owned_transaction_with::<T, E>(access, window, mutating, |tx, clock| {
             if let OwnedProof::Windowed(window, claimed) = proof {
                 let current = self.owned_bearer(tx, clock, window.token)?;
                 owned_check(same_broker(&current, claimed), Code::Forbidden)?;

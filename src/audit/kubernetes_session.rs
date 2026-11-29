@@ -16,11 +16,11 @@ pub(super) use migration::initialize_fresh;
 mod model;
 mod mutations;
 #[cfg(test)]
-pub(in crate::audit) mod native_gates_tests;
+pub(crate) mod native_gates_tests;
 mod owned;
 pub(crate) use owned::OwnedSessionScope;
 #[cfg(test)]
-mod owned_tests;
+pub(crate) mod owned_tests;
 mod replay;
 #[cfg(test)]
 pub(crate) mod tests;

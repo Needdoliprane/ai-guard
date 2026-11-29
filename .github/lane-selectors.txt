@@ -5,6 +5,7 @@ lib audit::fresh_tenant::native_activation::tests::a_quiescent_native_store15_is
 lib audit::fresh_tenant::native_activation::tests::a_refused_activation_write_leaves_the_audit_head_and_the_lease_inactive
 lib control::kubernetes_session::owned::tests::every_operation_classifies_only_its_exact_method_and_canonical_target
 lib api::kubernetes_sessions::owned::tests::a_gateway_without_owned_source_refuses_every_owned_session_target_before_its_body
+lib api::kubernetes_sessions::owned::acceptance_tests::owned_port_holds_quota_after_declared_exit_and_settles_one_attempt_exactly_once
 # Regressions of the native catalog, the owned route gate and the owned transaction
 lib audit::fresh_tenant::tests::native_store15_reopens_twice_through_owned_startup
 lib audit::fresh_tenant::tests::existing_or_substituted_tenant_storage_never_becomes_a_fresh_origin

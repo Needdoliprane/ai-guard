@@ -521,3 +521,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "owned_acceptance_tests.rs"]
+mod acceptance_tests;

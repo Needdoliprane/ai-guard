@@ -24,18 +24,19 @@ use crate::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-const TOKEN: &str = "synthetic-owned-kubernetes-session-broker-0000000000";
+pub(crate) const TOKEN: &str = "synthetic-owned-kubernetes-session-broker-0000000000";
 const IMAGE_DIGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-struct Broker {
-    broker_id: Uuid,
-    incarnation_id: Uuid,
-    authority: KubernetesAuthorityV1,
+pub(crate) struct Broker {
+    pub(crate) broker_id: Uuid,
+    pub(crate) incarnation_id: Uuid,
+    pub(crate) credential_id: String,
+    pub(crate) authority: KubernetesAuthorityV1,
 }
 
 /// B1: one Kubernetes authority granted to a new owned broker, then its
 /// workload binding, both through the identity-authority entries.
-fn enroll(bundle: &HumanOwnedStartupBundle, source: Uuid) -> anyhow::Result<Broker> {
+pub(crate) fn enroll(bundle: &HumanOwnedStartupBundle, source: Uuid) -> anyhow::Result<Broker> {
     let token = bundle.owner.source_token(source)?;
     let store = &bundle.stores[&source];
     let authority = KubernetesAuthorityV1::new(
@@ -72,7 +73,7 @@ fn enroll(bundle: &HumanOwnedStartupBundle, source: Uuid) -> anyhow::Result<Brok
         &WorkloadBindingIssueV1 {
             version: 1,
             operation_id: Uuid::new_v4().to_string(),
-            credential_id,
+            credential_id: credential_id.clone(),
             expected_revision: 0,
             subject: WorkloadSubjectV1::Broker {
                 broker_id: broker_id.to_string(),
@@ -85,12 +86,14 @@ fn enroll(bundle: &HumanOwnedStartupBundle, source: Uuid) -> anyhow::Result<Brok
     Ok(Broker {
         broker_id,
         incarnation_id,
+        credential_id,
         authority,
     })
 }
 
-fn intent(
-    native: &Native,
+pub(crate) fn intent(
+    installation_id: Uuid,
+    control_namespace_uuid: Uuid,
     broker: &Broker,
 ) -> anyhow::Result<(
     KubernetesSessionReservationIntentV2,
@@ -100,8 +103,8 @@ fn intent(
     let binding = KubernetesSessionBindingV2::new(
         &broker.authority,
         KubernetesSessionIdsV2 {
-            installation_id: native.descriptor.installation_id,
-            control_namespace_uuid: native.descriptor.durable_namespace_id,
+            installation_id,
+            control_namespace_uuid,
             broker_id: broker.broker_id,
             incarnation_id: broker.incarnation_id,
             session_id: Uuid::new_v4(),
@@ -220,7 +223,11 @@ fn owned_native_reservation_replays_its_receipt_and_holds_quota_until_reopen_ref
         Some(NativeActivationOutcomeV1::Activated { .. })
     ));
     let broker = enroll(&bundle, source)?;
-    let (intent, policy) = intent(&native, &broker)?;
+    let (intent, policy) = intent(
+        native.descriptor.installation_id,
+        native.descriptor.durable_namespace_id,
+        &broker,
+    )?;
     let quota = QuotaPolicyV1::default();
 
     // C1: the owned scope reserves on the native store in one transaction.
@@ -283,7 +290,11 @@ fn owned_native_reservation_replays_its_receipt_and_holds_quota_until_reopen_ref
     online(&bundle, source, |store, scope| {
         store.owned_observe_kubernetes_session(scope, intent.reservation_id())
     })?;
-    let (other, _) = self::intent(&native, &broker)?;
+    let (other, _) = self::intent(
+        native.descriptor.installation_id,
+        native.descriptor.durable_namespace_id,
+        &broker,
+    )?;
     let refused = online(&bundle, source, |store, scope| {
         store.owned_reserve_kubernetes_session(scope, &other, &policy, &quota)
     })

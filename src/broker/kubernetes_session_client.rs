@@ -67,6 +67,9 @@ impl From<HeldCreateClientError> for SessionControlErrorV2 {
 
 pub(crate) struct SessionControlClientV2 {
     transport: HeldCreateControlClient,
+    /// Owned native broker port (G11): the owned control routes, with the
+    /// owned protocol's identity as the bracket of every exchange.
+    owned: bool,
 }
 impl fmt::Debug for SessionControlClientV2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -82,7 +85,42 @@ impl SessionControlClientV2 {
     ) -> Result<Self> {
         Ok(Self {
             transport: HeldCreateControlClient::new(scope, token, ca, known_secrets)?,
+            owned: false,
         })
+    }
+    /// Client of the owned native broker port: the same requests, responses
+    /// and validations on `/control/api/v1/owned/brokers/kubernetes/`, for a
+    /// native tenant Store (format 15 or 16).
+    pub(crate) fn new_owned(
+        scope: HeldCreateClientScope,
+        token: PrivateFile,
+        ca: Option<PrivateFile>,
+        known_secrets: Vec<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            transport: HeldCreateControlClient::new(scope, token, ca, known_secrets)?,
+            owned: true,
+        })
+    }
+    fn reservations(&self) -> String {
+        if self.owned {
+            format!(
+                "/control{}/session-reservations",
+                crate::control::kubernetes_session::owned::OWNED_PREFIX
+            )
+        } else {
+            RESERVATIONS_PATH.into()
+        }
+    }
+    fn protocol_path(&self) -> String {
+        if self.owned {
+            format!(
+                "/control{}/session-reservation-protocol",
+                crate::control::kubernetes_session::owned::OWNED_PREFIX
+            )
+        } else {
+            PROTOCOL_PATH.into()
+        }
     }
     pub(crate) fn scope(&self) -> &HeldCreateClientScope {
         self.transport.expected_scope()
@@ -108,14 +146,24 @@ impl SessionControlClientV2 {
         Ok(())
     }
     async fn identity(&self) -> Result<BrokerIdentityViewV1> {
-        let (status, identity): (_, BrokerIdentityViewV1) = self
-            .transport
-            .exchange("/api/v1/brokers/identity", None)
-            .await?;
+        let (status, identity, schemas): (_, BrokerIdentityViewV1, &[u32]) = if self.owned {
+            let (status, protocol): (_, SessionProtocolV2) =
+                self.transport.exchange(&self.protocol_path(), None).await?;
+            if protocol.version != 2 {
+                return Err(SessionControlErrorV2::Protocol);
+            }
+            (status, protocol.identity, &[15, 16][..])
+        } else {
+            let (status, identity) = self
+                .transport
+                .exchange("/api/v1/brokers/identity", None)
+                .await?;
+            (status, identity, &[11, 12, 13][..])
+        };
         let scope = self.scope();
         if status != StatusCode::OK
             || identity.version != 1
-            || ![11, 12, 13].contains(&identity.schema_version)
+            || !schemas.contains(&identity.schema_version)
         {
             return Err(SessionControlErrorV2::Unavailable);
         }
@@ -136,7 +184,7 @@ impl SessionControlClientV2 {
     pub(crate) async fn protocol(&self) -> Result<SessionProtocolV2> {
         let identity = self.identity().await?;
         let (status, protocol): (_, SessionProtocolV2) =
-            self.transport.exchange(PROTOCOL_PATH, None).await?;
+            self.transport.exchange(&self.protocol_path(), None).await?;
         // `effects_available` only reports whether the tenant's ledger and
         // effect policy are configured; pre-effect commands ignore it.
         if status != StatusCode::OK || protocol.version != 2 || protocol.identity != identity {
@@ -216,7 +264,7 @@ impl SessionControlClientV2 {
         let before = self.protocol().await?.identity;
         let (status, response): (_, KubernetesSessionReservationMutationResponseV2) = self
             .transport
-            .exchange(RESERVATIONS_PATH, Some(bytes))
+            .exchange(&self.reservations(), Some(bytes))
             .await?;
         self.validate_mutation(intent, &response, None)?;
         if status
@@ -244,7 +292,7 @@ impl SessionControlClientV2 {
         let (status, current) = self
             .transport
             .exchange(
-                &format!("{RESERVATIONS_PATH}/{}", intent.reservation_id()),
+                &format!("{}/{}", self.reservations(), intent.reservation_id()),
                 None,
             )
             .await?;
@@ -272,7 +320,8 @@ impl SessionControlClientV2 {
             .transport
             .exchange(
                 &format!(
-                    "{RESERVATIONS_PATH}/{}/confirmations",
+                    "{}/{}/confirmations",
+                    self.reservations(),
                     intent.reservation_id()
                 ),
                 Some(bytes),
@@ -322,13 +371,18 @@ impl SessionControlClientV2 {
         {
             return Err(SessionControlErrorV2::InvalidInput);
         }
+        if self.owned {
+            // Abandonment is not on the owned port yet: refuse before sending.
+            return Err(SessionControlErrorV2::Unavailable);
+        }
         let bytes = self.transport.request_bytes(close)?;
         let before = self.protocol().await?.identity;
         let (status, response): (_, KubernetesSessionReservationMutationResponseV2) = self
             .transport
             .exchange(
                 &format!(
-                    "{RESERVATIONS_PATH}/{}/abandonments",
+                    "{}/{}/abandonments",
+                    self.reservations(),
                     intent.reservation_id()
                 ),
                 Some(bytes),
@@ -356,7 +410,7 @@ impl SessionControlClientV2 {
         request
             .validate()
             .map_err(|_| SessionControlErrorV2::InvalidInput)?;
-        let path = format!("{RESERVATIONS_PATH}/{}/effects", request.reservation_id);
+        let path = format!("{}/{}/effects", self.reservations(), request.reservation_id);
         let (status, ack): (
             _,
             crate::control::kubernetes_session::effects::KubernetesSessionEffectClaimAckV2,
@@ -384,7 +438,8 @@ impl SessionControlClientV2 {
             .validate()
             .map_err(|_| SessionControlErrorV2::InvalidInput)?;
         let path = format!(
-            "{RESERVATIONS_PATH}/{}/effect-results",
+            "{}/{}/effect-results",
+            self.reservations(),
             result.reservation_id
         );
         self.effect_state_exchange(&path, &result.reservation_id, result)
@@ -397,7 +452,11 @@ impl SessionControlClientV2 {
         terminal
             .validate()
             .map_err(|_| SessionControlErrorV2::InvalidInput)?;
-        let path = format!("{RESERVATIONS_PATH}/{}/terminals", terminal.reservation_id);
+        let path = format!(
+            "{}/{}/terminals",
+            self.reservations(),
+            terminal.reservation_id
+        );
         self.effect_state_exchange(&path, &terminal.reservation_id, terminal)
             .await
     }
@@ -409,7 +468,8 @@ impl SessionControlClientV2 {
             .validate()
             .map_err(|_| SessionControlErrorV2::InvalidInput)?;
         let path = format!(
-            "{RESERVATIONS_PATH}/{}/settlements",
+            "{}/{}/settlements",
+            self.reservations(),
             settlement.reservation_id
         );
         self.effect_state_exchange(&path, &settlement.reservation_id, settlement)
@@ -428,7 +488,7 @@ impl SessionControlClientV2 {
         ) = self
             .transport
             .exchange(
-                &format!("{RESERVATIONS_PATH}/{reservation_id}/effects"),
+                &format!("{}/{reservation_id}/effects", self.reservations()),
                 None,
             )
             .await?;
