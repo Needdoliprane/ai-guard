@@ -65,6 +65,30 @@ des erreurs SQL. Un deadlock ou un dépassement d'attente de verrou
 annule la transaction et ferme l'epoch, puisque le verrou exclusif de
 la source exclut tout écrivain concurrent attendu.
 
+L'inventaire du Legacy établit que le gateway owned ne sert encore
+qu'environ trente opérations sur cent dix. La session (réservation,
+lancement, STOP, terminal, export), l'ingestion d'événements et la
+décision, le SSE, le relais, les workloads, les décisions egress, la
+rétention, le SSO complet et MySQL servi par le gateway n'existent que
+par le Legacy. Le mainteneur retient donc un **retrait capacité par
+capacité**. Partent d'abord la fabrique de tests native, l'adoption et
+les conversions hors ligne, puis les migrations du ledger
+d'authentification. Chaque tranche suivante (gardien Legacy, runner
+historique, gateway non owned, front viewer) part dès que sa capacité
+native existe et passe ses tests. Aucun nouveau code ne vise un chemin
+Legacy. Les preuves obtenues sur le chemin Legacy, dont le PASS de G10,
+ne qualifient pas le chemin natif et doivent être rejouées.
+
+Le mainteneur retire aussi **les credentials techniques `runner` et
+`viewer`**, y compris de l'enveloppe privée owned : fichiers de clés
+partagées créés par `init`, connexion dashboard par jeton viewer et
+`--viewer-token-file`. Le contrôle de confiance s'authentifie par le
+binding broker owned et par des identités nominatives d'opérateur. Les
+politiques egress, l'intégrité et les commandes opérateur passent par
+ces identités. Le format SQLite 14, produit seulement par conversion,
+sort du produit ; MySQL owned 14 et 15 reste. Le broker n'emploie que
+le gardien Full3.
+
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.

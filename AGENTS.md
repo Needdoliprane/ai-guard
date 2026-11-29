@@ -23,6 +23,12 @@ Un contrat cible ne décrit pas une fonction disponible. Une preuve historique n
 
 **Stockage V1.** Partir d'une base neuve et initialiser directement le schéma du profil choisi. La recette couvre le premier usage puis la réouverture de cette même base. Les migrations en place, l'adoption de formats historiques et leur reprise sortent du périmètre V1. Les preuves datées restent consultables. Une purge réelle vise uniquement un stockage explicitement désigné comme jetable par le mainteneur. [Décision de stockage V1](docs/engineering/DECISIONS.md#28-novembre-2026--initialisation-native-du-stockage-v1)
 
+**Aucun Legacy dans la V1 (décision du mainteneur du 29 novembre 2026).** Aucune V1 n'est déployée ; aucune compatibilité historique n'est à maintenir. Le chemin produit est natif et owned : stores neufs SQLite 15/16 et MySQL owned 14/15, gateway owned, identité nominative locale ou OIDC, protocoles broker V2 et gardien Full3 seul. Le format SQLite 14, produit seulement par conversion, sort du produit.
+- Le code Legacy est retiré **capacité par capacité**. Chaque capacité qui n'existe aujourd'hui que par le Legacy est reconstruite en natif et testée avant le retrait de sa tranche. Les capacités concernées sont la session, le STOP, le terminal, l'export, l'ingestion, le SSE, le relais, les workloads, l'egress, la rétention, le SSO et MySQL côté gateway. Une entrée supprimée encore appelable devient un refus explicite fail-closed.
+- Aucun nouveau code, test ou correctif ne vise un chemin Legacy. Un critère ou un échec propre au Legacy est `NOT_APPLICABLE` pour la V1 avec cette justification. Une preuve obtenue sur le chemin Legacy, y compris un PASS historique de gate, ne qualifie pas le chemin natif et doit être rejouée.
+- Les credentials techniques partagés `runner` et `viewer` sont retirés, y compris de l'enveloppe privée owned, avec leurs fichiers de clés, la connexion dashboard par jeton viewer et `--viewer-token-file`. Le contrôle de confiance s'authentifie par le binding broker owned et par des identités nominatives d'opérateur ; les lectures passent par des identités humaines autorisées.
+- [Décisions du 29 novembre](docs/engineering/DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright)
+
 ## Qualité du produit attendu
 
 Le produit doit rendre un service complet, compréhensible et agréable à utiliser, sans imposer une infrastructure de supervision externe. Une interface légère peut être aboutie ; une longue liste de fonctionnalités ou un nombre de tests ne remplacent pas la qualité d'un parcours réel.
@@ -103,7 +109,7 @@ Ces consignes s'appliquent aux agents principaux, sous-agents et revues. Les exi
 - TOML, YAML, JSON, Dockerfiles et commandes d'utilisation restent des configurations. Ne pas introduire de logique métier en scripts Python, JavaScript ou shell hors front.
 - Le front est compilé puis servi par un dashboard Rust **dans Docker/Podman** ; aucun serveur Node de production n'est requis.
 - Dashboard, gateway/collecteur et workers sont séparés. Le broker Rust s'exécute dans le périmètre de contrôle de confiance : poste local ou service de plateforme cloud.
-- Le mainteneur a autorisé le 30 octobre la direction [broker permanent et gardien TTY du même binaire Rust](docs/engineering/BROKER_SUPERVISION.md), avec IPC local privé et échéances durables. L'accord couvre code, configurations et tests, sans installation automatique de service OS ni action cloud/PKI. Conserver les plans fournisseurs1/2/3 et leurs bindings ; ne pas présenter la conception approuvée comme une supervision déjà livrée ou qualifiée.
+- Le mainteneur a autorisé le 30 octobre la direction [broker permanent et gardien TTY du même binaire Rust](docs/engineering/BROKER_SUPERVISION.md), avec IPC local privé et échéances durables. L'accord couvre code, configurations et tests, sans installation automatique de service OS ni action cloud/PKI. Conserver les plans fournisseurs1/2/3 et leurs bindings ; ne pas présenter la conception approuvée comme une supervision déjà livrée ou qualifiée. Le broker n'emploie que le gardien Full3 ; une sélection Legacy est refusée explicitement.
 - Aucun socket de moteur, mode privilégié ou montage du projet original dans les conteneurs applicatifs.
 - Chaque session utilise un volume de travail alimenté par copie filtrée ; l'export crée une nouvelle destination. Le projet original n'est jamais réécrit automatiquement.
 - Un client (`tenant`) peut réserver jusqu’à 100 workers dans le profil G10. Chaque worker appartient exclusivement à un client ; un client peut posséder plusieurs conteneurs/pods. Les services de contrôle peuvent être partagés et ne sont pas des workers clients.
@@ -160,7 +166,7 @@ Le mainteneur a autorisé le 15 novembre 2026 deux parcours obligatoires : **cr�
 
 Le contrôle authentifié établit tenant, identité, droits LaunchSession/SendSessionMessage distincts et ACL ; aucune élévation depuis lecture, administration ou ApproveLaunch. Préparation retenue puis lancement de l’intention exacte, audit durable avant effet, binding au vrai worker/tentative/canal, idempotence et incertitude de livraison restent obligatoires. Utiliser les protocoles conversation officiels, sans injection TTY ni repli réseau/legacy ; préserver le réseau None et l’egress Rust approuvé. Aucun credential runner dans le front ou le worker, aucun jeton SSO humain dans le worker ; le navigateur garde seulement son bearer humain en mémoire selon le contrat SSO.
 
-Ce lot cohérent est délégué sur **une branche et un worktree**, avec code et guides EN/FR ; l’orchestrateur Codex garde tests avec Luna, revue de composition, intégration, push et fermeture. Une interface désactivée ou un mock permanent ne constitue pas la livraison des deux parcours.
+Ce lot cohérent est délégué sur **une branche et un worktree**, avec code et guides EN/FR ; le coordinateur garde les tests, la revue de composition, l'intégration, le push et la fermeture. Une interface désactivée ou un mock permanent ne constitue pas la livraison des deux parcours.
 
 ## Trois approches Jev et décision locale
 
@@ -177,7 +183,7 @@ Quel que soit ce moteur, les autorisations centrales, refus d'audit, isolation t
 ## Contrat multi-client et interconnexion
 
 - Le client est choisi à partir d'une identité authentifiée ; aucun header libre, querystring, corps JSON ou label fourni par un worker ne peut choisir son périmètre.
-- Le rôle `runner` est réservé au contrôle de confiance. Le rôle `viewer` consulte son client. L'identité `worker` ne peut utiliser que son relais autorisé, sans accès au registre, aux métriques globales ou aux secrets du contrôle.
+- Le contrôle de confiance agit par le binding broker owned et par des identités nominatives d'opérateur, sans credential technique partagé `runner` ni `viewer`. Les lectures d'un client passent par des identités humaines autorisées de ce client. L'identité `worker` ne peut utiliser que son relais autorisé, sans accès au registre, aux métriques globales ou aux secrets du contrôle.
 - L'autorisation d'un échange est dirigée `source → destination + canal`, bornée dans le temps si configuré et révocable. Même client n'implique pas communication libre. Les échanges entre clients sont refusés.
 - Réservation/quota, état du worker, autorisation du relais, message et mesure terminale s'appuient sur des transactions durables avec audit obligatoire. Les reprises sont idempotentes ; une divergence de contenu pour la même identité est un conflit.
 - Les messages du relais sont des données métier stockées dans la base du client ; l'audit ne duplique pas leur corps. Ne jamais y envoyer des secrets sans un mécanisme de protection explicite.
@@ -212,6 +218,10 @@ Lire `docs/engineering/CLOUD_TENANCY.md`, `docs/engineering/LOCAL_CLOUD_TESTS.md
 ## Méthode de travail
 
 **Tenir le [registre des travaux](docs/engineering/WORK_TRACKING.md) à jour pendant toute intervention.** Au démarrage ou à la reprise, vérifier le lot contre Git, ses preuves et ses exécutions. Inscrire les lots à venir dès qu'ils sont identifiés. Mettre le registre à jour après chaque affectation, changement d'état, validation, intégration et fermeture, puis avant tout relais et toute fin de session. Le coordinateur tient le registre canonique dans le checkout principal et y conserve les décisions et résultats datés transmis par les sous-agents.
+
+**Un seul coordinateur à la fois.** Depuis le 29 novembre 2026, à la demande du mainteneur, Claude Code coordonne seul la V1 : affectations, intégration, push, registre et fermeture des ressources. Codex est arrêté. Ses worktrees et branches sont repris depuis leur état Git, après commit de son travail non commité. Avant toute reprise ou affectation, vérifier qu'aucun autre coordinateur n'écrit encore : date du registre, écritures récentes dans les worktrees, processus Cargo et pushes récents. Un doute se soumet au mainteneur. Luna et GPT-6.2 Astra sont des modèles Codex ; sous Claude Code, le coordinateur choisit l'équivalent disponible et l'indique dans le mandat.
+
+**Compilation parallèle.** Le fichier local `.cargo/config.toml` du checkout principal partage un `build-dir` entre tous les worktrees. Les builds s'y sérialisent et des exécutables de test de sources différentes s'écrasent sous le même nom. Chaque lot compile donc avec son propre `build-dir` et sa propre cible, au moyen d'un sémaphore commun limité en créneaux et en espace disque. L'exécutable est localisé par `--message-format=json` et copié avec son empreinte avant exécution.
 
 Pour chaque changement, identifier le besoin, les fichiers touchés, les risques, le test pertinent et le critère d'acceptation. Examiner l'état Git et préserver le travail existant. Découper en changements relisibles ; ne pas refondre des modules sans nécessité liée au besoin.
 
