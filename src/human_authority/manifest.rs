@@ -84,6 +84,65 @@ pub struct HumanSourceDescriptorV1 {
     pub authority_marker_receipt: HumanAuthorityMarkerReceiptV1,
 }
 
+/// Physical binding of an owned MySQL tenant source. Its exclusive lock is
+/// the server's named lock held by the Store's dedicated session, not a file.
+/// The pair server UUID and canonical schema names the physical target; the
+/// host and port name the configured endpoint that must reach it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MysqlSourceBindingV1 {
+    pub server_uuid: Uuid,
+    pub schema: String,
+    pub host: String,
+    pub port: u16,
+}
+
+impl MysqlSourceBindingV1 {
+    fn validate(&self) -> Result<(), HumanAuthorityFailure> {
+        let valid_schema = !self.schema.is_empty()
+            && self.schema.chars().count() <= 64
+            && !self.schema.contains(['\0', '/', '\\', '.'])
+            && !["information_schema", "mysql", "performance_schema", "sys"]
+                .iter()
+                .any(|reserved| self.schema.eq_ignore_ascii_case(reserved));
+        let valid_host = !self.host.is_empty()
+            && self.host.len() <= 253
+            && self.host == self.host.trim()
+            && !self.host.contains('\0');
+        if self.server_uuid.is_nil() || !valid_schema || !valid_host || self.port == 0 {
+            return Err(HumanAuthorityFailure::InvalidManifest);
+        }
+        Ok(())
+    }
+
+    /// The endpoint key compared without resolving aliases.
+    fn endpoint_key(&self) -> (String, u16, &str) {
+        (
+            self.host.to_ascii_lowercase(),
+            self.port,
+            self.schema.as_str(),
+        )
+    }
+}
+
+/// A tenant source stored in an owned MySQL schema (formats 14 and 15). Its
+/// authority marker receipt is the creation anchor of the publication, at
+/// sequence 2. Only the native owned paths read these descriptors.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanMysqlSourceDescriptorV1 {
+    pub source_id: Uuid,
+    pub installation_id: Uuid,
+    pub durable_namespace_id: Uuid,
+    pub tenant_id: String,
+    pub storage_binding: MysqlSourceBindingV1,
+    pub required_format: u32,
+    pub authority_marker_receipt: HumanAuthorityMarkerReceiptV1,
+}
+
+/// The MySQL fresh anchor follows the audit genesis.
+pub const MYSQL_SOURCE_ANCHOR_SEQ: i64 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HumanConfigurationFileKindV1 {
@@ -170,6 +229,10 @@ pub struct HumanAuthorityClosureV1 {
     pub sources: Vec<HumanSourceDescriptorV1>,
     pub configuration: HumanAuthorityConfigurationV1,
     pub supported_storage_profile: HumanStorageProfileV1,
+    /// Absent from a closure without MySQL sources, so file-only closures
+    /// keep their exact bytes and digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mysql_sources: Vec<HumanMysqlSourceDescriptorV1>,
 }
 
 impl HumanAuthorityClosureV1 {
@@ -212,7 +275,10 @@ impl HumanAuthorityClosureV1 {
             return Err(HumanAuthorityFailure::InvalidManifest);
         }
         self.configuration.validate()?;
-        validate_sources(&self.sources, self.installation_id)?;
+        if !self.sources.is_empty() || self.mysql_sources.is_empty() {
+            validate_sources(&self.sources, self.installation_id)?;
+        }
+        validate_mysql_sources(&self.mysql_sources, &self.sources, self.installation_id)?;
         let authentication_ledgers = self
             .sources
             .iter()
@@ -285,6 +351,56 @@ pub(crate) fn validate_sources(
     Ok(())
 }
 
+/// Validate MySQL tenant sources against each other and against the file
+/// sources of the same closure. Identities, namespaces and tenants are unique
+/// across both lists, and each physical target and endpoint appears once.
+pub(crate) fn validate_mysql_sources(
+    sources: &[HumanMysqlSourceDescriptorV1],
+    file_sources: &[HumanSourceDescriptorV1],
+    installation_id: Uuid,
+) -> Result<(), HumanAuthorityFailure> {
+    if sources.len() + file_sources.len() > MAX_HUMAN_SOURCES {
+        return Err(HumanAuthorityFailure::InvalidManifest);
+    }
+    let mut ids: BTreeSet<_> = file_sources.iter().map(|s| s.source_id).collect();
+    let mut namespaces: BTreeSet<_> = file_sources
+        .iter()
+        .map(|s| s.durable_namespace_id)
+        .collect();
+    let mut tenants: BTreeSet<_> = file_sources
+        .iter()
+        .filter_map(|s| s.tenant_id.as_deref())
+        .collect();
+    let mut targets = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    let mut previous = None;
+    for source in sources {
+        source.storage_binding.validate()?;
+        crate::tenancy::validate_tenant_id(&source.tenant_id)
+            .map_err(|_| HumanAuthorityFailure::InvalidManifest)?;
+        if source.source_id.is_nil()
+            || source.durable_namespace_id.is_nil()
+            || source.installation_id != installation_id
+            || !matches!(source.required_format, 14 | 15)
+            || source.authority_marker_receipt.seq != MYSQL_SOURCE_ANCHOR_SEQ
+            || !valid_digest(&source.authority_marker_receipt.hash)
+            || !ids.insert(source.source_id)
+            || !namespaces.insert(source.durable_namespace_id)
+            || !tenants.insert(source.tenant_id.as_str())
+            || !targets.insert((
+                source.storage_binding.server_uuid,
+                source.storage_binding.schema.as_str(),
+            ))
+            || !endpoints.insert(source.storage_binding.endpoint_key())
+            || previous.is_some_and(|id| id >= source.source_id)
+        {
+            return Err(HumanAuthorityFailure::InvalidManifest);
+        }
+        previous = Some(source.source_id);
+    }
+    Ok(())
+}
+
 pub(crate) fn valid_digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -302,4 +418,168 @@ pub(crate) fn valid_source_filename(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+#[cfg(test)]
+mod mysql_source_tests {
+    use super::*;
+
+    fn file_binding(name: &str, inode: u64) -> SourceStorageBindingV1 {
+        SourceStorageBindingV1 {
+            parent_path: PathBuf::from("/srv/ai-guard/installation"),
+            file_name: name.into(),
+            parent_device: 7,
+            parent_inode: 70,
+            source_device: 7,
+            source_inode: inode,
+        }
+    }
+
+    fn configuration() -> HumanAuthorityConfigurationV1 {
+        HumanAuthorityConfigurationV1 {
+            control_config_revision: 1,
+            public_config_digest: "a".repeat(64),
+            oidc: None,
+            files: vec![
+                HumanConfigurationFileV1 {
+                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                    storage_binding: file_binding("control.json", 71),
+                },
+                HumanConfigurationFileV1 {
+                    kind: HumanConfigurationFileKindV1::TechnicalCredentials,
+                    storage_binding: file_binding("credentials.json", 72),
+                },
+            ],
+        }
+    }
+
+    fn mysql_source(id: u128, tenant: &str, schema: &str) -> HumanMysqlSourceDescriptorV1 {
+        HumanMysqlSourceDescriptorV1 {
+            source_id: Uuid::from_u128(id),
+            installation_id: Uuid::from_u128(1),
+            durable_namespace_id: Uuid::from_u128(id + 100),
+            tenant_id: tenant.into(),
+            storage_binding: MysqlSourceBindingV1 {
+                server_uuid: Uuid::from_u128(9),
+                schema: schema.into(),
+                host: "db.internal".into(),
+                port: 3306,
+            },
+            required_format: 15,
+            authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
+                seq: MYSQL_SOURCE_ANCHOR_SEQ,
+                hash: "b".repeat(64),
+            },
+        }
+    }
+
+    fn closure(
+        sources: Vec<HumanSourceDescriptorV1>,
+        mysql_sources: Vec<HumanMysqlSourceDescriptorV1>,
+    ) -> HumanAuthorityClosureV1 {
+        let mut closure = HumanAuthorityClosureV1 {
+            version: 1,
+            installation_id: Uuid::from_u128(1),
+            closure_id: Uuid::from_u128(2),
+            closure_revision: 1,
+            closure_digest: String::new(),
+            sources,
+            configuration: configuration(),
+            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+            mysql_sources,
+        };
+        if let Ok(digest) = closure.compute_digest() {
+            closure.closure_digest = digest;
+        }
+        closure
+    }
+
+    fn file_source(id: u128, tenant: &str) -> HumanSourceDescriptorV1 {
+        HumanSourceDescriptorV1 {
+            source_id: Uuid::from_u128(id),
+            kind: HumanSourceKindV1::TenantStore,
+            installation_id: Uuid::from_u128(1),
+            durable_namespace_id: Uuid::from_u128(id + 100),
+            tenant_id: Some(tenant.into()),
+            storage_binding: file_binding("events.sqlite", 80 + id as u64),
+            required_format: 15,
+            authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
+                seq: 3,
+                hash: "c".repeat(64),
+            },
+        }
+    }
+
+    #[test]
+    fn a_file_only_closure_keeps_its_bytes_and_a_mysql_closure_binds_the_target() {
+        let file_only = closure(vec![file_source(10, "tenant-a")], Vec::new());
+        let bytes = serde_json::to_vec(&file_only).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("mysql_sources"));
+        assert!(HumanAuthorityClosureV1::from_bytes(&bytes).is_ok());
+
+        let mysql = closure(Vec::new(), vec![mysql_source(20, "tenant-b", "tenant_b")]);
+        let bytes = serde_json::to_vec(&mysql).unwrap();
+        let parsed = HumanAuthorityClosureV1::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed.mysql_sources.len(), 1);
+
+        // The digest covers the physical binding and the anchor receipt.
+        for change in 0..5 {
+            let mut changed = mysql.clone();
+            let source = &mut changed.mysql_sources[0];
+            match change {
+                0 => source.storage_binding.server_uuid = Uuid::from_u128(10),
+                1 => source.storage_binding.schema = "tenant_c".into(),
+                2 => source.storage_binding.host = "db2.internal".into(),
+                3 => source.storage_binding.port = 3307,
+                _ => source.authority_marker_receipt.hash = "d".repeat(64),
+            }
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            assert!(HumanAuthorityClosureV1::from_bytes(&bytes).is_err());
+        }
+        let mixed = closure(
+            vec![file_source(10, "tenant-a")],
+            vec![mysql_source(20, "tenant-b", "tenant_b")],
+        );
+        assert!(mixed.compute_digest().is_ok());
+    }
+
+    #[test]
+    fn mysql_sources_refuse_ambiguous_or_foreign_descriptors() {
+        let valid = mysql_source(20, "tenant-b", "tenant_b");
+        let check = |file: Vec<HumanSourceDescriptorV1>,
+                     mysql: Vec<HumanMysqlSourceDescriptorV1>| {
+            validate_mysql_sources(&mysql, &file, Uuid::from_u128(1))
+        };
+        assert!(check(Vec::new(), vec![valid.clone()]).is_ok());
+        let mut refused = Vec::new();
+        for change in 0..9 {
+            let mut source = valid.clone();
+            match change {
+                0 => source.required_format = 16,
+                1 => source.authority_marker_receipt.seq = 3,
+                2 => source.storage_binding.schema = "mysql".into(),
+                3 => source.storage_binding.port = 0,
+                4 => source.storage_binding.server_uuid = Uuid::nil(),
+                5 => source.installation_id = Uuid::from_u128(3),
+                6 => source.authority_marker_receipt.hash = "B".repeat(64),
+                7 => source.tenant_id = "Tenant B".into(),
+                _ => source.storage_binding.schema = "tenant.b".into(),
+            }
+            refused.push(check(Vec::new(), vec![source]).is_err());
+        }
+        assert!(refused.iter().all(|refused| *refused));
+        // Across both lists: same tenant, same source identity or namespace.
+        assert!(check(vec![file_source(10, "tenant-b")], vec![valid.clone()]).is_err());
+        assert!(check(vec![file_source(20, "tenant-a")], vec![valid.clone()]).is_err());
+        // The same physical target, or the same endpoint, appears once.
+        let twin = mysql_source(21, "tenant-c", "tenant_b");
+        assert!(check(Vec::new(), vec![valid.clone(), twin]).is_err());
+        let mut other_server = mysql_source(21, "tenant-c", "tenant_b");
+        other_server.storage_binding.server_uuid = Uuid::from_u128(11);
+        assert!(check(Vec::new(), vec![valid.clone(), other_server]).is_err());
+        // Canonical order by source identity.
+        let later = mysql_source(21, "tenant-c", "tenant_c");
+        assert!(check(Vec::new(), vec![valid.clone(), later.clone()]).is_ok());
+        assert!(check(Vec::new(), vec![later, valid]).is_err());
+    }
 }

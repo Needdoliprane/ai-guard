@@ -290,6 +290,7 @@ pub(super) fn initialize_native(
             .collect::<Result<_>>()?,
         },
         supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+        mysql_sources: Vec::new(),
     };
     closure.closure_digest = closure.compute_digest()?;
 

@@ -161,6 +161,7 @@ impl From<OwnerFilesystemFailure> for HumanAuthorityFailure {
 /// or SHM. Credential bytes/digests never enter the public configuration digest.
 pub struct HumanSourcesConfigurationV1 {
     sources: Vec<HumanSourceDescriptorV1>,
+    mysql_sources: Vec<HumanMysqlSourceDescriptorV1>,
     configuration: HumanAuthorityConfigurationV1,
     files: BTreeMap<HumanConfigurationFileKindV1, PrivateFile>,
 }
@@ -171,11 +172,26 @@ impl HumanSourcesConfigurationV1 {
         configuration: HumanAuthorityConfigurationV1,
         files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
     ) -> Result<Self, HumanAuthorityFailure> {
+        Self::with_mysql_sources(sources, Vec::new(), configuration, files)
+    }
+
+    /// The same configuration with owned MySQL tenant sources. File sources
+    /// may be absent when every tenant source is a MySQL source.
+    pub fn with_mysql_sources(
+        sources: Vec<HumanSourceDescriptorV1>,
+        mysql_sources: Vec<HumanMysqlSourceDescriptorV1>,
+        configuration: HumanAuthorityConfigurationV1,
+        files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
+    ) -> Result<Self, HumanAuthorityFailure> {
         let installation_id = sources
             .first()
-            .ok_or(HumanAuthorityFailure::InvalidManifest)?
-            .installation_id;
-        manifest::validate_sources(&sources, installation_id)?;
+            .map(|source| source.installation_id)
+            .or_else(|| mysql_sources.first().map(|source| source.installation_id))
+            .ok_or(HumanAuthorityFailure::InvalidManifest)?;
+        if !sources.is_empty() {
+            manifest::validate_sources(&sources, installation_id)?;
+        }
+        manifest::validate_mysql_sources(&mysql_sources, &sources, installation_id)?;
         configuration.validate()?;
         let mut retained = BTreeMap::new();
         if files.len() != configuration.files.len() {
@@ -201,6 +217,7 @@ impl HumanSourcesConfigurationV1 {
         }
         Ok(Self {
             sources,
+            mysql_sources,
             configuration,
             files: retained,
         })
@@ -215,6 +232,15 @@ pub struct OwnedHumanSources {
 /// This token owns the actual retained owner, not just a copied UUID or flag.
 #[derive(Clone)]
 pub struct OwnedSourceToken {
+    owner: Arc<Owner>,
+    source_id: Uuid,
+    incarnation: Uuid,
+}
+
+/// The same retained capability for an owned MySQL tenant source. It has no
+/// file binding: the Store's dedicated session holds the physical lock.
+#[derive(Clone)]
+pub struct OwnedMysqlSourceToken {
     owner: Arc<Owner>,
     source_id: Uuid,
     incarnation: Uuid,
@@ -235,6 +261,7 @@ struct Owner {
     closure: HumanAuthorityClosureV1,
     incarnation: Uuid,
     sources: BTreeMap<Uuid, RetainedSource>,
+    mysql_sources: BTreeMap<Uuid, HumanMysqlSourceDescriptorV1>,
     parents: Vec<RetainedParent>,
     manifest: PrivateFile,
     manifest_parent: Directory,
@@ -288,6 +315,7 @@ opaque_debug!(
     HumanSourcesConfigurationV1,
     OwnedHumanSources,
     OwnedSourceToken,
+    OwnedMysqlSourceToken,
     HumanSourcesReadEpoch,
     HumanSourcesWriteEpoch
 );
@@ -310,10 +338,16 @@ impl OwnedHumanSources {
             .map_err(|_| HumanAuthorityFailure::StorageUnavailable)?;
         let closure = HumanAuthorityClosureV1::from_bytes(manifest_file.bytes())?;
         if closure.sources != configured.sources
+            || closure.mysql_sources != configured.mysql_sources
             || closure.configuration != configured.configuration
         {
             return Err(HumanAuthorityFailure::ConfigurationMismatch);
         }
+        let mysql_sources = closure
+            .mysql_sources
+            .iter()
+            .map(|source| (source.source_id, source.clone()))
+            .collect::<BTreeMap<_, _>>();
         let mut sources = BTreeMap::new();
         let mut directories: BTreeMap<(u64, u64), Directory> = BTreeMap::new();
         let mut protected_identities = Vec::new();
@@ -381,6 +415,17 @@ impl OwnedHumanSources {
             return Err(HumanAuthorityFailure::ConfigurationMismatch);
         }
         protected_identities.push(manifest_identity);
+        // A MySQL source has no file to lock. The manifest directory then
+        // carries this owner's exclusive lock on the host, and each Store
+        // session holds the named lock of its source on the server.
+        if !mysql_sources.is_empty() {
+            let identity = manifest_parent
+                .physical_identity()
+                .map_err(|_| HumanAuthorityFailure::StorageUnavailable)?;
+            directories
+                .entry(identity)
+                .or_insert_with(|| manifest_parent.clone());
+        }
 
         let mut parents = Vec::new();
         // BTreeMap ordering uses physical (device,inode), never path spelling.
@@ -397,6 +442,7 @@ impl OwnedHumanSources {
             closure,
             incarnation: Uuid::new_v4(),
             sources,
+            mysql_sources,
             parents,
             manifest: manifest_file,
             manifest_parent,
@@ -435,6 +481,24 @@ impl OwnedHumanSources {
     #[allow(dead_code)]
     pub(crate) fn invalidate_authority(&self, reason: HumanAuthorityInvalidationReason) {
         self.owner.invalidate_authority(reason);
+    }
+
+    /// The retained capability of one owned MySQL tenant source.
+    pub fn mysql_source_token(
+        &self,
+        source_id: Uuid,
+    ) -> Result<OwnedMysqlSourceToken, HumanAuthorityFailure> {
+        self.owner.check_admission()?;
+        self.owner.revalidate()?;
+        if !self.owner.mysql_sources.contains_key(&source_id) {
+            return Err(HumanAuthorityFailure::SourceMismatch);
+        }
+        self.owner.check_admission()?;
+        Ok(OwnedMysqlSourceToken {
+            owner: self.owner.clone(),
+            source_id,
+            incarnation: self.owner.incarnation,
+        })
     }
 
     pub fn source_token(&self, source_id: Uuid) -> Result<OwnedSourceToken, HumanAuthorityFailure> {
@@ -639,6 +703,34 @@ impl OwnedSourceToken {
     }
 }
 
+impl OwnedMysqlSourceToken {
+    /// Fresh owner and configuration-file validation. The physical target
+    /// is proved by the Store session that holds the source's named lock.
+    pub fn revalidate_authority(&self) -> Result<(), HumanAuthorityFailure> {
+        self.owner.revalidate()
+    }
+
+    pub fn source_id(&self) -> Uuid {
+        self.source_id
+    }
+
+    pub fn incarnation(&self) -> Uuid {
+        self.incarnation
+    }
+
+    /// Expected descriptor; not a checked format, origin or lock receipt.
+    pub fn descriptor(&self) -> Result<&HumanMysqlSourceDescriptorV1, HumanAuthorityFailure> {
+        self.owner
+            .mysql_sources
+            .get(&self.source_id)
+            .ok_or(HumanAuthorityFailure::SourceMismatch)
+    }
+
+    pub fn closure(&self) -> &HumanAuthorityClosureV1 {
+        &self.owner.closure
+    }
+}
+
 impl HumanSourcesReadEpoch {
     pub fn check(&self) -> Result<(), HumanAuthorityFailure> {
         self.lease.check()
@@ -646,6 +738,13 @@ impl HumanSourcesReadEpoch {
 
     pub fn validate_source(&self, token: &OwnedSourceToken) -> Result<(), HumanAuthorityFailure> {
         self.lease.validate_source(token)
+    }
+
+    pub fn validate_mysql_source(
+        &self,
+        token: &OwnedMysqlSourceToken,
+    ) -> Result<(), HumanAuthorityFailure> {
+        self.lease.validate_mysql_source(token)
     }
 }
 
@@ -656,6 +755,13 @@ impl HumanSourcesWriteEpoch {
 
     pub fn validate_source(&self, token: &OwnedSourceToken) -> Result<(), HumanAuthorityFailure> {
         self.lease.validate_source(token)
+    }
+
+    pub fn validate_mysql_source(
+        &self,
+        token: &OwnedMysqlSourceToken,
+    ) -> Result<(), HumanAuthorityFailure> {
+        self.lease.validate_mysql_source(token)
     }
 }
 
@@ -835,6 +941,19 @@ impl EpochLease {
         if !Arc::ptr_eq(&self.owner, &token.owner)
             || self.incarnation != token.incarnation
             || !self.owner.sources.contains_key(&token.source_id)
+        {
+            return Err(HumanAuthorityFailure::SourceMismatch);
+        }
+        self.check()
+    }
+
+    fn validate_mysql_source(
+        &self,
+        token: &OwnedMysqlSourceToken,
+    ) -> Result<(), HumanAuthorityFailure> {
+        if !Arc::ptr_eq(&self.owner, &token.owner)
+            || self.incarnation != token.incarnation
+            || !self.owner.mysql_sources.contains_key(&token.source_id)
         {
             return Err(HumanAuthorityFailure::SourceMismatch);
         }

@@ -190,6 +190,7 @@ fn check_output_sizes(preparation: &Preparation) -> Result<()> {
             files,
         },
         supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+        mysql_sources: Vec::new(),
     })?;
     closure["sources"] = serde_json::Value::Array(sources);
     ensure!(
@@ -718,6 +719,7 @@ pub(super) fn complete(
         sources: create_sources(root, preparation, &inputs)?,
         configuration: inputs.configuration(preparation, &envelope)?,
         supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+        mysql_sources: Vec::new(),
     };
     closure.closure_digest = closure.compute_digest()?;
     check_sources(root, preparation, &closure)?;

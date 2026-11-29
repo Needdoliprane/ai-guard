@@ -518,6 +518,7 @@ fn migrate_under_maintenance(
         sources,
         configuration: plan.target.configuration.clone(),
         supported_storage_profile: plan.supported_storage_profile,
+        mysql_sources: Vec::new(),
     };
     closure.closure_digest = closure.compute_digest()?;
     Ok(closure)
