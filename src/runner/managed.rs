@@ -1665,10 +1665,6 @@ async fn prepare_authority(
     prepare_authority_for_launch(plan, approved, None, None).await
 }
 
-/// The runtime authority of a seed. An owned execution profile uses its
-/// enrolled broker authority for every seed, including each per-operation
-/// minimal Docker seed; a retained seed of another authority is refused and
-/// never rewritten. Without an enrolled authority a new seed draws its own.
 /// The authority a launch specification names: its prepared seed's. For an
 /// owned channel it must be the enrolled broker authority, the one the
 /// supervised reservation checks against the broker's current grant; any
@@ -1680,6 +1676,10 @@ fn launch_spec_authority(seed: &AuthoritySeed, enrolled: Option<Uuid>) -> Result
     );
     Ok(seed.authority_id.to_string())
 }
+/// The runtime authority of a seed. An owned execution profile uses its
+/// enrolled broker authority for every seed, including each per-operation
+/// minimal Docker seed; a retained seed of another authority is refused and
+/// never rewritten. Without an enrolled authority a new seed draws its own.
 fn seed_authority(retained: Option<Uuid>, enrolled: Option<Uuid>) -> Result<Uuid> {
     match (retained, enrolled) {
         (Some(retained), Some(enrolled)) => {

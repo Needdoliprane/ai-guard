@@ -55,11 +55,32 @@ pub(super) enum Pending {
 
 /// Poll state of one inbox of one profile, in memory only: a restart rescans
 /// both inboxes from the start and every step replays from the journal.
-#[derive(Default)]
 pub(super) struct InboxCursor {
     pub(super) after: Option<i64>,
     pub(super) deferred: BTreeMap<i64, Pending>,
     pub(super) last_failure: Option<BrokerErrorCodeV1>,
+    /// Whether the current full deferral list was already reported.
+    pub(super) backlog_reported: bool,
+    limit: usize,
+}
+
+impl Default for InboxCursor {
+    fn default() -> Self {
+        Self::with_limit(MAX_DEFERRED_ENTRIES)
+    }
+}
+
+impl InboxCursor {
+    /// A cursor keeping at most `limit` deferred entries.
+    pub(super) fn with_limit(limit: usize) -> Self {
+        Self {
+            after: None,
+            deferred: BTreeMap::new(),
+            last_failure: None,
+            backlog_reported: false,
+            limit,
+        }
+    }
 }
 
 /// A refusal worth retrying on a later poll for a launch; any other one is
@@ -141,6 +162,10 @@ impl Service {
                 cursor.deferred.insert(seq, pending);
             }
         }
+        // A full list is reported once until room frees up again.
+        if cursor.deferred.len() < cursor.limit {
+            cursor.backlog_reported = false;
+        }
         for _ in 0..OWNED_POLL_PAGES {
             let (entries, next) = match self.read_page(owned, inbox, cursor.after).await {
                 Ok(page) => {
@@ -164,8 +189,11 @@ impl Service {
                 }
                 let outcome = self.settle(profile, &pending).await;
                 if let Some(code) = self.kept(profile, &pending, outcome) {
-                    if cursor.deferred.len() >= MAX_DEFERRED_ENTRIES {
-                        self.inbox_diagnostic("owned_inbox_backlog_full", profile, inbox, code);
+                    if cursor.deferred.len() >= cursor.limit {
+                        if !cursor.backlog_reported {
+                            cursor.backlog_reported = true;
+                            self.inbox_diagnostic("owned_inbox_backlog_full", profile, inbox, code);
+                        }
                         return;
                     }
                     cursor.deferred.insert(seq, pending);

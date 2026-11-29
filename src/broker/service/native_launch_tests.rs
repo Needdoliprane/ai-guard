@@ -1075,6 +1075,46 @@ mod poller_tests {
         assert!(cursor.deferred.is_empty());
     }
 
+    /// A full deferral list stops the page before the entry it cannot keep,
+    /// reports that once, and resumes from that entry once room frees up.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_full_deferral_list_stops_the_page_and_reports_it_once() {
+        let (first, second, never) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let page = json!({
+            "version": 1,
+            "entries": [stop_entry(first, 1), stop_entry(second, 2), stop_entry(never, 3)],
+            "next_after_seq": null,
+        });
+        let fixture = Fixture::with_pages(Vec::new(), vec![(Member::StopInbox, page)]).unwrap();
+        let owned = owned(&fixture);
+        let tickets = [
+            reserve(&fixture, first).await,
+            reserve(&fixture, second).await,
+        ];
+        let mut cursor = InboxCursor::with_limit(1);
+        for _ in 0..2 {
+            fixture
+                .service
+                .poll_inbox(PROFILE, &owned, Inbox::Stop, &mut cursor)
+                .await;
+            assert_eq!(
+                cursor.after,
+                Some(1),
+                "the page stops before the second STOP"
+            );
+            assert_eq!(cursor.deferred.keys().copied().collect::<Vec<_>>(), vec![1]);
+            assert!(cursor.backlog_reported, "the full list is reported, once");
+        }
+        drop(tickets);
+        fixture
+            .service
+            .poll_inbox(PROFILE, &owned, Inbox::Stop, &mut cursor)
+            .await;
+        assert_eq!(cursor.after, Some(3));
+        assert!(cursor.deferred.is_empty());
+        assert!(!cursor.backlog_reported);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_refused_launch_is_skipped_and_the_launch_behind_it_still_runs() {
         let (unknown, open) = (Uuid::new_v4(), Uuid::new_v4());
