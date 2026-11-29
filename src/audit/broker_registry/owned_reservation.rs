@@ -165,6 +165,76 @@ fn admitted_format(current: &OwnedCurrent) -> bool {
         .is_some_and(admits_sqlite_reservation)
 }
 
+/// Outcome of a revocation followed by the settlement of its reserved
+/// workers: the committed revocation and the settlement's own outcome.
+pub(crate) struct OwnedRevocationOutcome {
+    pub(crate) revocation: crate::broker_registry::BrokerMutationResultV1,
+    pub(crate) settlement: Result<usize, OwnedSettlementDiagnosticV1>,
+}
+
+/// The settlement of a revoked broker's reserved workers did not commit:
+/// those workers stay held until the next startup catch-up settles them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnedSettlementDiagnosticV1 {
+    pub(crate) code: Code,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: fail the settlement of revoked reservations before any
+    /// read or write, after the revocation committed.
+    pub(in crate::audit) static FAIL_REVOKED_SETTLEMENT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The revocation that began the broker's current revoked span: its
+/// operation, event and time, or `None` when the broker is not revoked.
+fn revocation_of(
+    db: &Connection,
+    broker_id: &str,
+) -> anyhow::Result<Option<(String, i64, String)>> {
+    let mut statement = db.prepare(
+        "SELECT o.operation_id,o.event_seq,o.result_json,e.received_at
+         FROM broker_registry_operations o JOIN events e ON e.seq=o.event_seq
+         WHERE o.broker_id=?1 ORDER BY o.event_seq",
+    )?;
+    let rows = statement
+        .query_map([broker_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut revocation = None;
+    for (operation_id, event_seq, result, received_at) in rows {
+        let broker: BrokerV1 = serde_json::from_str(&result)?;
+        if !broker.revoked {
+            revocation = None;
+        } else if revocation.is_none() {
+            revocation = Some((operation_id, event_seq, received_at));
+        }
+    }
+    Ok(revocation)
+}
+
+/// The settlement operation identity of `worker_id` under one revocation,
+/// derived from both: a repeated catch-up names the same operation.
+fn revocation_settlement_id(revocation: &str, worker_id: &str) -> anyhow::Result<String> {
+    let digest = crate::control::content_hash(
+        "ai-guard:broker-reservation-owned:v1:revocation-settlement",
+        &(revocation, worker_id),
+    )?;
+    let bytes: [u8; 16] = hex::decode(&digest[..32])?
+        .try_into()
+        .map_err(|_| ControlFailure::InvalidRequest)?;
+    Ok(uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string())
+}
+
 fn published(
     stored: &StoredEvent,
     record: &Record,
@@ -469,26 +539,64 @@ impl Store {
         ))
     }
 
-    /// G05/E3 (d): in the revocation's own transaction, settle every
-    /// never-claimed reserved worker of the revoked broker that holds quota.
-    /// A reserved worker has no runtime object, so its `absent` evidence
-    /// follows from its state; the revocation (its operation and event)
-    /// declares the settlement. A worker that may hold a runtime object
-    /// (preparing, in doubt, created) stays held: only its broker incarnation
-    /// or a nominative operator settles it, with evidence.
-    pub(in crate::audit) fn settle_revoked_reservations(
+    /// G05/E3 (d): settle, in one `Business` transaction of the retained
+    /// source under `epoch`, every never-started reserved worker whose
+    /// attributed broker is durably revoked. Run right after a revocation and
+    /// as the startup catch-up before the native activation. A reserved
+    /// worker has no runtime object, so its `absent` evidence follows from
+    /// its state; the revocation (the operation that began the broker's
+    /// current revoked span, and its event) declares the settlement. Each
+    /// request is derived from durable facts only, so a repeated run settles
+    /// nothing more and an exact replay returns the same receipt. A worker
+    /// that may hold a runtime object stays held for its broker incarnation
+    /// or a nominative operator. A failure commits nothing and is returned as
+    /// a diagnostic; the revocation is unaffected.
+    pub(crate) fn owned_settle_revoked_reservations(
+        &self,
+        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
+        source: &crate::human_authority::OwnedSourceToken,
+    ) -> Result<usize, OwnedSettlementDiagnosticV1> {
+        let settle = || -> anyhow::Result<usize> {
+            #[cfg(test)]
+            if FAIL_REVOKED_SETTLEMENT.with(std::cell::Cell::get) {
+                anyhow::bail!("injected settlement failure");
+            }
+            let facts = OwnedRetainedSourceFacts::from_token(source)?;
+            let access = HumanSourceAccess::write(epoch, source)?;
+            // Never wait on the control mutex while retaining a write epoch.
+            let mut db = self
+                .db
+                .try_lock()
+                .map_err(|_| crate::human_authority::HumanAuthorityFailure::StorageUnavailable)?;
+            let tx = self.begin_checked_scoped(&mut db, &access, StoreOperationClass::Business)?;
+            self.owned_source(&tx, &facts)?;
+            let clock = crate::audit::workload::capture_control_time(&tx)?;
+            let settled = self.settle_revoked_in(&tx, &access)?;
+            self.commit_authorized(tx, &clock)?;
+            Ok(settled)
+        };
+        settle().map_err(|error| OwnedSettlementDiagnosticV1 {
+            code: classify(self, &error),
+        })
+    }
+
+    fn settle_revoked_in(
         &self,
         tx: &CheckedTransaction<'_>,
         access: &HumanSourceAccess<'_>,
-        revocation: &crate::broker_registry::BrokerMutationResultV1,
-        at: chrono::DateTime<chrono::Utc>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<usize> {
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if !owned_admission::admits_owned_rail(version) {
+            return Ok(0);
+        }
         let mut statement =
             tx.prepare("SELECT snapshot_json FROM workers WHERE quota_held=1 ORDER BY worker_id")?;
         let snapshots = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
+        let mut revocations: BTreeMap<String, Option<(String, i64, String)>> = BTreeMap::new();
+        let mut settled = 0;
         for snapshot in snapshots {
             let worker: crate::control::WorkerV1 = serde_json::from_str(&snapshot)?;
             if worker.state != crate::control::WorkerStateV1::Reserved
@@ -501,28 +609,36 @@ impl Store {
                 continue;
             };
             let (_, _, attribution) = record.owned_admission()?;
-            if attribution.broker_id != revocation.broker.broker_id {
-                continue;
+            if !revocations.contains_key(&attribution.broker_id) {
+                revocations.insert(
+                    attribution.broker_id.clone(),
+                    revocation_of(tx, &attribution.broker_id)?,
+                );
             }
+            let Some((operation_id, event_seq, revoked_at)) = &revocations[&attribution.broker_id]
+            else {
+                continue;
+            };
             let settlement = OwnedSettlementV1 {
                 request: OwnedSettlementRequestV1 {
                     version: OWNED_SETTLEMENT_VERSION_V1,
-                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    operation_id: revocation_settlement_id(operation_id, &worker.worker_id)?,
                     worker_id: worker.worker_id.clone(),
                     attempt_id: worker.attempt.attempt_id.clone(),
                     expected_revision: worker.revision,
                     evidence: OwnedSettlementEvidenceV1::Absent,
                     provenance: OwnedSettlementProvenanceV1::Declared,
-                    observed_at: crate::broker_registry::format_time(at),
+                    observed_at: revoked_at.clone(),
                 },
                 presenter: OwnedSettlementPresenterV1::Revocation {
-                    operation_id: revocation.receipt.operation_id.clone(),
-                    event_seq: revocation.receipt.audit_seq,
+                    operation_id: operation_id.clone(),
+                    event_seq: *event_seq,
                 },
             };
             self.settle_unclaimed_in(tx, access, &settlement)?;
+            settled += 1;
         }
-        Ok(())
+        Ok(settled)
     }
 
     /// Reopen an owned execution by the `start_operation_id` of its consumed

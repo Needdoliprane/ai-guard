@@ -8,9 +8,12 @@ use super::*;
 use crate::{
     audit::{
         OwnedRetainedSourceFacts,
-        broker_registry::owned_reservation::tests::{
-            OwnedReservationSetupForTest, REINCARNATED_BEARER, ROTATED_BEARER, Revocation,
-            request as owned_request, settlement,
+        broker_registry::owned_reservation::{
+            FAIL_REVOKED_SETTLEMENT, OwnedSettlementDiagnosticV1,
+            tests::{
+                OwnedReservationSetupForTest, REINCARNATED_BEARER, ROTATED_BEARER, Revocation,
+                request as owned_request, settlement,
+            },
         },
     },
     broker_registry::{
@@ -747,7 +750,7 @@ fn latest_record(setup: &OwnedReservationSetupForTest, worker_id: &str) -> (i64,
     (seq, admission_codec::record_from(&event.data).unwrap())
 }
 
-/// d: revoking the broker settles, in the revocation's transaction, its
+/// d: revoking the broker settles, right after the revocation commits, its
 /// never-claimed reserved worker (declared by the revocation, `absent`
 /// evidence) and leaves a prepared worker held; both survive a reopen.
 #[test]
@@ -815,4 +818,63 @@ fn native_store15_revocation_settles_reserved_workers_only() {
     check(&setup);
     setup.native.reopen();
     check(&setup);
+}
+
+/// d: a settlement failure after the revocation committed never blocks it.
+/// The revocation is durable, the reserved worker stays held and the failure
+/// is a typed diagnostic; the startup catch-up of the next opening settles
+/// the worker, presented by that revocation, and repeating the catch-up over
+/// two more openings adds nothing.
+#[test]
+fn native_store15_settlement_failure_never_blocks_the_revocation() {
+    let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let worker_id = reserved
+        .admission
+        .worker
+        .as_ref()
+        .unwrap()
+        .worker_id
+        .clone();
+    FAIL_REVOKED_SETTLEMENT.with(|fail| fail.set(true));
+    let outcome = setup.revoke_settling_for_test();
+    FAIL_REVOKED_SETTLEMENT.with(|fail| fail.set(false));
+    assert_eq!(
+        outcome.settlement,
+        Err(OwnedSettlementDiagnosticV1 {
+            code: Code::SupervisionUnavailable
+        })
+    );
+    assert!(outcome.revocation.broker.revoked);
+    assert!(!outcome.revocation.replayed);
+    let state = |setup: &OwnedReservationSetupForTest| {
+        let db = setup.native.store("A").db.lock().unwrap();
+        load_worker(&db, &worker_id).unwrap().unwrap()
+    };
+    let held = state(&setup);
+    assert_eq!(held.state, WorkerStateV1::Reserved);
+    assert!(held.quota_held);
+
+    setup.native.reopen();
+    assert!(state(&setup).quota_held);
+    setup.native.activate();
+    let settled = state(&setup);
+    assert_eq!(settled.state, WorkerStateV1::Cancelled);
+    assert!(!settled.quota_held);
+    let (settlement_seq, record) = latest_record(&setup, &worker_id);
+    let Input::OwnedSettlement(recorded) = &record.input else {
+        panic!("the reserved worker's latest record is not its settlement");
+    };
+    assert_eq!(
+        recorded.presenter,
+        OwnedSettlementPresenterV1::Revocation {
+            operation_id: outcome.revocation.receipt.operation_id.clone(),
+            event_seq: outcome.revocation.receipt.audit_seq,
+        }
+    );
+    for _ in 0..2 {
+        setup.native.reopen();
+        setup.native.activate();
+        assert_eq!(latest_record(&setup, &worker_id).0, settlement_seq);
+        assert_eq!(state(&setup).revision, settled.revision);
+    }
 }

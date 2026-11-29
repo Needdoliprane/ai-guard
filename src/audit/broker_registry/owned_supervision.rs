@@ -815,14 +815,34 @@ impl Store {
         source: &OwnedSourceToken,
         mutation: &BrokerRevocationV1,
     ) -> anyhow::Result<BrokerMutationResultV1> {
+        Ok(self
+            .owned_broker_revoke_settling(epoch, source, mutation)?
+            .revocation)
+    }
+
+    /// G05/E3 (d): the revocation commits alone; right after, under the same
+    /// epoch, a separate `Business` transaction settles the revoked broker's
+    /// never-started reserved workers. A settlement failure never undoes or
+    /// blocks the revocation: it is returned as a diagnostic, those workers
+    /// stay held, and the startup catch-up settles them.
+    pub(crate) fn owned_broker_revoke_settling(
+        &self,
+        epoch: &HumanSourcesWriteEpoch,
+        source: &OwnedSourceToken,
+        mutation: &BrokerRevocationV1,
+    ) -> anyhow::Result<super::owned_reservation::OwnedRevocationOutcome> {
         mutation.validate()?;
-        self.owned_authority_change(
+        let revocation = self.owned_authority_change(
             epoch,
             source,
             Change::Revoke {
                 mutation: mutation.clone(),
             },
-        )
+        )?;
+        Ok(super::owned_reservation::OwnedRevocationOutcome {
+            revocation,
+            settlement: self.owned_settle_revoked_reservations(epoch, source),
+        })
     }
 
     fn owned_authority_change(
@@ -848,13 +868,7 @@ impl Store {
         self.owned_source(&tx, &facts)?;
         require_checked_schema(&tx)?;
         let clock = capture_control_time(&tx)?;
-        let revocation = matches!(&change, Change::Revoke { .. });
         let result = self.persist_broker_change_checked(&tx, &clock, change, None)?;
-        // G05/E3 (d): a first revocation settles its broker's never-claimed
-        // reserved workers in this same transaction.
-        if revocation && !result.replayed {
-            self.settle_revoked_reservations(&tx, &access, &result, clock.at())?;
-        }
         self.commit_authorized(tx, &clock)?;
         Ok(result)
     }

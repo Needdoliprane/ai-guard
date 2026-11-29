@@ -474,10 +474,13 @@ SQLite 14 sort du produit.
 
 Un grant renouvelé est une nouvelle incarnation, qui ne reprend jamais un
 worker ; seuls une révocation ou un solde par un opérateur libèrent les
-workers de l'incarnation précédente. La révocation d'un broker solde, dans sa
-propre transaction, ses workers réservés jamais réclamés : ils n'ont aucun
-objet runtime, donc la révocation (son opération et son événement) les
-déclare `absent`. Ses workers qui peuvent détenir un objet runtime (en
+workers de l'incarnation précédente. Juste après la validation de la
+révocation d'un broker, une transaction distincte solde ses workers réservés
+jamais réclamés : ils n'ont aucun objet runtime, donc la révocation (son
+opération et son événement) les déclare `absent`. Un échec de ce solde ne
+bloque ni n'annule jamais la révocation ; il est signalé par un diagnostic,
+et le démarrage suivant solde ces workers avant l'activation native, sans
+action d'un opérateur. Ses workers qui peuvent détenir un objet runtime (en
 préparation, incertains, créés) restent retenus jusqu'au solde, avec preuve,
 par un opérateur nominatif ; ce solde n'est pas encore disponible.
 

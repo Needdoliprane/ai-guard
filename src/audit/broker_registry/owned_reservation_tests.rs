@@ -728,6 +728,26 @@ impl OwnedReservationSetupForTest {
         )
     }
 
+    /// Revoke the setup broker's grant and settle its reserved workers, with
+    /// the settlement's own outcome.
+    pub(crate) fn revoke_settling_for_test(&self) -> OwnedRevocationOutcome {
+        let source = self.native.source("A");
+        let write = self.native.bundle().owner.try_write_epoch().unwrap();
+        self.native
+            .store("A")
+            .owned_broker_revoke_settling(
+                &write,
+                &source,
+                &BrokerRevocationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    broker_id: self.broker.grant.broker_id.clone(),
+                    expected_revision: 1,
+                },
+            )
+            .unwrap()
+    }
+
     /// Another current broker of tenant A, covering its own Docker authority.
     pub(crate) fn other_broker_for_test(&self) -> &'static str {
         enroll(

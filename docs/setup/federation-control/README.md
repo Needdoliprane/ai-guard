@@ -450,9 +450,12 @@ refused (`FormatNotAdmitted`): SQLite 14 leaves the product.
 
 A renewed grant is a new incarnation, which never takes a worker over; only
 a revocation or an operator settlement releases the earlier incarnation's
-workers. Revoking a broker settles, in the revocation's own transaction, its
-never-claimed reserved workers: they have no runtime object, so the
-revocation (its operation and event) declares them `absent`. Its workers
+workers. Right after a broker's revocation commits, a separate transaction
+settles its never-claimed reserved workers: they have no runtime object, so
+the revocation (its operation and event) declares them `absent`. A failure of
+that settlement never blocks or undoes the revocation; it is reported as a
+diagnostic, and the next startup settles those workers before the native
+activation, without operator action. Its workers
 that may hold a runtime object (preparing, in doubt, created) stay held until
 a nominative operator settles them with evidence; that settlement is not
 available yet.

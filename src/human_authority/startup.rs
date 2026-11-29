@@ -778,6 +778,10 @@ impl HumanOwnedStartupBundle {
         for (source_id, store) in &self.stores {
             let source = self.owner.source_token(*source_id)?;
             let epoch = self.owner.try_write_epoch()?;
+            // G05/E3 (d) catch-up: settle the never-started reserved workers
+            // of revoked brokers first. A failure leaves them held; the
+            // quiescence check below then reports the tenant.
+            let _ = store.owned_settle_revoked_reservations(&epoch, &source);
             let outcome = store
                 .activate_native_execution(&epoch, &source)
                 .map_err(|_| ActivationFailed);
