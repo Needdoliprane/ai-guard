@@ -3,10 +3,11 @@
 //! a refusal with a closed code (nothing changed), 1 an operational error.
 //!
 //! A native V1 tenant Store is selected by `--tenant-id` among the owned
-//! sources named by `--human-sources-manifest` and its companion options; the
-//! binary opens that union exactly like the gateway, which records a startup
-//! incarnation in every source, so every owned command requires
-//! `--confirm-control-stopped`. `--data` keeps the historical format 13 path.
+//! sources named by `--human-sources-manifest` and its companion options. The
+//! command takes every owner lock of the union, without waiting, and opens
+//! only that tenant's Store, which records a startup incarnation; every owned
+//! command therefore requires `--confirm-control-stopped`. `--data` keeps the
+//! historical format 13 path.
 use super::{
     failure::{RetentionFailure, code, refusal},
     policy::AuditRetentionPolicyV1,
@@ -14,7 +15,10 @@ use super::{
 };
 use crate::{
     audit::Store,
-    human_authority::{HumanSourceKindV1, startup::HumanOwnedStartupBundle},
+    human_authority::{
+        HumanSourceKindV1,
+        startup::{HumanOwnedMaintenanceBundle, HumanOwnedStartupBundle, HumanOwnedStartupRequest},
+    },
     redaction::Redactor,
 };
 use clap::{Args, Subcommand};
@@ -98,10 +102,11 @@ pub struct OwnedSourceArgs {
     pub human_oidc_mapping_revision: Option<u64>,
 }
 
-/// Opens the owned union exactly as the gateway does. The binary supplies it,
-/// since the private configuration loaders live there.
+/// Resolves the owned startup request from the gateway's private files. The
+/// binary supplies it, since the private configuration loaders live there;
+/// this module opens only the selected tenant Store for maintenance.
 pub type OwnedOpener<'a> =
-    &'a dyn Fn(&OwnedSourceArgs, u64) -> anyhow::Result<HumanOwnedStartupBundle>;
+    &'a dyn Fn(&OwnedSourceArgs, u64) -> anyhow::Result<HumanOwnedStartupRequest>;
 
 /// Every reclaim keeps the signed checkpoint positions of the tenant live, so
 /// that `ai-guard-audit-checkpoint` keeps comparing the store with them. The
@@ -285,8 +290,7 @@ fn open(args: &StoreArgs) -> anyhow::Result<Store> {
 
 /// The selected tenant source of an owned union opened like the gateway.
 struct OwnedTenant {
-    bundle: HumanOwnedStartupBundle,
-    source_id: uuid::Uuid,
+    bundle: HumanOwnedMaintenanceBundle,
 }
 
 impl OwnedTenant {
@@ -322,15 +326,13 @@ impl OwnedTenant {
             (1..=1_000_000).contains(&max_events),
             RetentionFailure::new(code::RANGE_INVALID, "--max-events must be 1 to 1000000")
         );
-        let bundle = opener(owned, max_events).map_err(busy_refusal)?;
-        let mut matching = bundle.owner.closure().sources.iter().filter(|source| {
+        let request = opener(owned, max_events)?;
+        let mut matching = request.configuration.sources.iter().filter(|source| {
             source.kind == HumanSourceKindV1::TenantStore
                 && source.tenant_id.as_deref() == Some(tenant_id)
         });
         let source_id = match (matching.next(), matching.next()) {
-            (Some(source), None) if bundle.stores.contains_key(&source.source_id) => {
-                source.source_id
-            }
+            (Some(source), None) => source.source_id,
             _ => {
                 return Err(RetentionFailure::new(
                     code::OWNED_TENANT_MISSING,
@@ -340,7 +342,12 @@ impl OwnedTenant {
                 .into());
             }
         };
-        Ok(Self { bundle, source_id })
+        // Only this tenant's Store is opened and receives an incarnation; the
+        // owner locks of the whole union are still held for the command.
+        let bundle =
+            HumanOwnedStartupBundle::open_native_sqlite_for_maintenance(request, source_id)
+                .map_err(opening_refusal)?;
+        Ok(Self { bundle })
     }
 
     /// Run `work` on the tenant Store with this source's short epochs; each
@@ -349,18 +356,19 @@ impl OwnedTenant {
         &self,
         work: impl FnOnce(&Store, &OwnedEpochs<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let source = self.bundle.owner.source_token(self.source_id)?;
+        let source = self.bundle.owner().source_token(self.bundle.source_id())?;
         let epochs = OwnedEpochs {
-            owner: &self.bundle.owner,
+            owner: self.bundle.owner(),
             source: &source,
         };
-        work(&self.bundle.stores[&self.source_id], &epochs)
+        work(self.bundle.store()?, &epochs)
     }
 }
 
 /// The owner locks are exclusive and taken without waiting: a running
 /// gateway, or another maintenance command, makes the opening refuse at once.
-fn busy_refusal(error: anyhow::Error) -> anyhow::Error {
+/// Any other refusal keeps the gateway's path-free startup message.
+fn opening_refusal(error: anyhow::Error) -> anyhow::Error {
     let contended = Some(&crate::human_authority::HumanAuthorityFailure::OwnerContended);
     if error.chain().any(|cause| {
         cause.downcast_ref::<crate::human_authority::HumanAuthorityFailure>() == contended
@@ -371,7 +379,9 @@ fn busy_refusal(error: anyhow::Error) -> anyhow::Error {
         )
         .into();
     }
-    error
+    anyhow::anyhow!(
+        "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks."
+    )
 }
 
 fn owned(args: &StoreArgs) -> bool {
@@ -379,7 +389,7 @@ fn owned(args: &StoreArgs) -> bool {
 }
 
 /// The library entry without an owned-source opener refuses owned options.
-fn no_owned_opener(_: &OwnedSourceArgs, _: u64) -> anyhow::Result<HumanOwnedStartupBundle> {
+fn no_owned_opener(_: &OwnedSourceArgs, _: u64) -> anyhow::Result<HumanOwnedStartupRequest> {
     anyhow::bail!("owned sources are opened only by the agentsandbox binary")
 }
 

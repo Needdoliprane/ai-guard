@@ -1,18 +1,16 @@
-//! The owned union of `audit-retention` and `audit-backup`, opened with the
-//! same private loaders and owned startup as the gateway
-//! (`load_owned_tenants`, `resolve_owned_sources`, then the native SQLite
-//! owned startup). The owner locks are exclusive and taken without waiting: a
-//! running gateway makes the command refuse at once (`owned_sources_busy`),
-//! and a gateway started during a command refuses at its own startup, so a
-//! long copy or archive never stalls a live gateway. Opening the union records
-//! a startup incarnation in every source. Retention records carry no secret,
+//! The owned sources of `audit-retention` and `audit-backup`, resolved with
+//! the same private loaders as the gateway (`load_owned_tenants`, then
+//! `resolve_owned_sources`). The library then takes every owner lock of the
+//! union, without waiting, and opens only the selected tenant Store: a running
+//! gateway makes the command refuse at once (`owned_sources_busy`), and a
+//! gateway started during a command refuses at its own startup, so a long copy
+//! or archive never stalls a live gateway. Retention records carry no secret,
 //! so no technical token feeds the redaction dictionary here, exactly as on
 //! the historical `--data` path.
 use crate::gateway_config::{human_sources::resolve_owned_sources, load_owned_tenants};
 use agentsandbox::audit::retention::cli::Completed;
 use agentsandbox::{
-    audit::retention::cli::OwnedSourceArgs,
-    human_authority::{HumanAuthorityFailure, startup::HumanOwnedStartupBundle},
+    audit::retention::cli::OwnedSourceArgs, human_authority::startup::HumanOwnedStartupRequest,
     redaction::Redactor,
 };
 use anyhow::Result;
@@ -32,7 +30,10 @@ pub(crate) fn print(completed: Completed) {
     }
 }
 
-pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwnedStartupBundle> {
+/// Resolve the owned startup request from the gateway's private files; the
+/// library opens only the selected tenant Store from it. A refusal here keeps
+/// the gateway's path-free startup message.
+pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwnedStartupRequest> {
     let (Some(manifest), Some(envelope), Some(tenants_file), Some(revision)) = (
         owned.human_sources_manifest.as_deref(),
         owned.human_credentials_envelope.as_deref(),
@@ -41,8 +42,8 @@ pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwne
     ) else {
         anyhow::bail!("the owned source options are incomplete");
     };
-    let tenants = load_owned_tenants(tenants_file)?;
-    let opened = (|| -> Result<HumanOwnedStartupBundle> {
+    let resolved = (|| -> Result<HumanOwnedStartupRequest> {
+        let tenants = load_owned_tenants(tenants_file)?;
         let (request, _credentials) = resolve_owned_sources(
             manifest,
             envelope,
@@ -55,22 +56,12 @@ pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwne
             Redactor::new(vec![]),
         )?
         .into_startup_request()?;
-        HumanOwnedStartupBundle::open_native_sqlite(request)
+        Ok(request)
     })();
-    // Keep only the typed contention; every other refusal stays the
-    // gateway's path-free message.
-    opened.map_err(|error| {
-        let contended = Some(&HumanAuthorityFailure::OwnerContended);
-        if error
-            .chain()
-            .any(|cause| cause.downcast_ref::<HumanAuthorityFailure>() == contended)
-        {
-            HumanAuthorityFailure::OwnerContended.into()
-        } else {
-            anyhow::anyhow!(
-                "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks."
-            )
-        }
+    resolved.map_err(|_| {
+        anyhow::anyhow!(
+            "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks."
+        )
     })
 }
 
@@ -286,17 +277,22 @@ mod tests {
         );
 
         // While another owner holds the sources, a command refuses at once.
-        let held = open(
-            &agentsandbox::audit::retention::cli::OwnedSourceArgs {
-                human_sources_manifest: Some(native.owned[1].clone().into()),
-                human_credentials_envelope: Some(native.owned[3].clone().into()),
-                tenants_file: Some(native.owned[5].clone().into()),
-                human_control_config_revision: Some(native.owned[7].parse().unwrap()),
-                ..Default::default()
-            },
-            100_000,
-        )
-        .unwrap();
+        // A whole-union owner, as a running gateway holds it.
+        let held =
+            agentsandbox::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite(
+                open(
+                    &agentsandbox::audit::retention::cli::OwnedSourceArgs {
+                        human_sources_manifest: Some(native.owned[1].clone().into()),
+                        human_credentials_envelope: Some(native.owned[3].clone().into()),
+                        tenants_file: Some(native.owned[5].clone().into()),
+                        human_control_config_revision: Some(native.owned[7].parse().unwrap()),
+                        ..Default::default()
+                    },
+                    100_000,
+                )
+                .unwrap(),
+            )
+            .unwrap();
         let started = std::time::Instant::now();
         let (exit, refused) =
             execute(native.args("verify", "tenant-a", &["--confirm-control-stopped"]));

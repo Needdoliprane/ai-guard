@@ -56,6 +56,7 @@ pub(crate) struct NativeFixture {
     policy: AuthenticationAuditPolicyV1,
     capacity: AuthenticationCapacityPlanV1,
     account: PrincipalRefV1,
+    max_events: u64,
 }
 
 /// One opened owned union with direct access to its native Stores.
@@ -169,12 +170,27 @@ fn installer_change(change: IdentityChangeV1) -> IdentityMutationV1 {
 impl NativeFixture {
     /// Tenants A and B, a fresh Auth5 ledger and the OIDC configuration files.
     pub(crate) fn new_owned() -> Self {
-        Self::create(true)
+        Self::create(true, MAX_EVENTS)
     }
 
     /// Tenants A and B without any authentication ledger or OIDC selection.
     pub(crate) fn new_owned_local() -> Self {
-        Self::create(false)
+        Self::create(false, MAX_EVENTS)
+    }
+
+    /// The same local installation with another audit event bound per
+    /// tenant, so that a test can reach a tenant's absolute capacity.
+    pub(crate) fn new_owned_local_with_max_events(max_events: u64) -> Self {
+        Self::create(false, max_events)
+    }
+
+    /// The descriptor of a tenant source of the closure, without opening it.
+    pub(crate) fn source(&self, tenant: &str) -> &HumanSourceDescriptorV1 {
+        self.closure
+            .sources
+            .iter()
+            .find(|source| source.tenant_id.as_deref() == Some(tenant))
+            .expect("fixture tenant source")
     }
 
     /// The local bearer of the fixture person for this tenant's credential.
@@ -193,7 +209,7 @@ impl NativeFixture {
         &self.account
     }
 
-    fn create(oidc: bool) -> Self {
+    fn create(oidc: bool, max_events: u64) -> Self {
         let temporary = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
@@ -209,13 +225,13 @@ impl NativeFixture {
             .into_iter()
             .map(|tenant| {
                 let parent = child(&root, &format!("tenant-{tenant}"));
-                let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
+                let capacity = AuditCapacityPolicyV1::resolved(max_events);
                 Store::create_fresh_owned_tenant(
                     &parent.path().join("tenant.sqlite"),
                     tenant,
                     installation,
                     redactor(),
-                    MAX_EVENTS,
+                    max_events,
                     capacity,
                 )
                 .unwrap()
@@ -355,6 +371,7 @@ impl NativeFixture {
             policy,
             capacity,
             account,
+            max_events,
         };
         let opened = fixture.open();
         for tenant in TENANTS {
@@ -475,11 +492,11 @@ impl NativeFixture {
             .map(|source| {
                 let options = match source.kind {
                     HumanSourceKindV1::TenantStore => {
-                        let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
+                        let capacity = AuditCapacityPolicyV1::resolved(self.max_events);
                         HumanOwnedSourceOptions::TenantStore {
                             redactor: redactor(),
-                            max_events: MAX_EVENTS,
-                            workload: WorkloadAuditPolicyV1::resolved(MAX_EVENTS, &capacity),
+                            max_events: self.max_events,
+                            workload: WorkloadAuditPolicyV1::resolved(self.max_events, &capacity),
                             capacity,
                             retention: Default::default(),
                         }

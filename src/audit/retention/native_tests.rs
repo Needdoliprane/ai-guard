@@ -705,11 +705,7 @@ const OWNED_OPTIONS: [&str; 8] = [
 
 fn offline(fixture: &NativeFixture, arguments: &[&str]) -> (i32, serde_json::Value, f64) {
     use clap::Parser;
-    let opener = |_: &super::cli::OwnedSourceArgs, _: u64| {
-        crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite(
-            fixture.owned_request().0,
-        )
-    };
+    let opener = |_: &super::cli::OwnedSourceArgs, _: u64| Ok(fixture.owned_request().0);
     let mut argv = vec![
         "agentsandbox",
         arguments[0],
@@ -961,4 +957,87 @@ fn a_native_store_at_its_ordinary_byte_cap_recovers_through_the_offline_commands
     offline_commands_recover(&fixture, homes.path());
     let reopened = fixture.open();
     reopened.seed_events("A", vec![bulky(filled + 1)]);
+}
+
+/// The head of a tenant Store read from its file, without opening any owner.
+fn raw_head(fixture: &NativeFixture, tenant: &str) -> (i64, String) {
+    let db = rusqlite::Connection::open_with_flags(
+        fixture.source(tenant).storage_binding.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT seq,hash FROM events ORDER BY seq DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_tenant_at_its_absolute_cap_no_longer_blocks_the_maintenance_of_another() {
+    use crate::human_authority::startup::HumanOwnedStartupBundle;
+    let fixture = NativeFixture::new_owned_local_with_max_events(128);
+    let homes = archive_home();
+    // B runs ahead of A by its whole ordinary budget.
+    {
+        let opened = fixture.open();
+        for index in 0..128 {
+            if opened
+                .write("B", |store, epoch, source| {
+                    store.seed_fixture_events_scoped(epoch, source, vec![activity(index)])
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+    // Whole-union openings, as gateway starts, append one incarnation to each
+    // source until B's absolute cap refuses one.
+    let blocked = (0..128)
+        .find_map(|_| HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0).err())
+        .expect("B never reached its absolute cap");
+    // B holds exactly its event bound; A is still below it.
+    assert_eq!(raw_head(&fixture, "B").0, 128, "{blocked:#}");
+    assert!(raw_head(&fixture, "A").0 < 120, "{blocked:#}");
+    assert!(
+        HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0).is_err(),
+        "the whole union stays blocked by B"
+    );
+    let b_before = raw_head(&fixture, "B");
+
+    // A's maintenance takes every owner lock but opens only A.
+    let (exit, verified, _) = offline(
+        &fixture,
+        &["audit-retention", "verify", "--confirm-control-stopped"],
+    );
+    assert_eq!(
+        (exit, verified["verdict"].as_str()),
+        (0, Some("verified")),
+        "{verified}"
+    );
+    let backup = homes.path().join("backup-a").display().to_string();
+    let (exit, created, _) = offline(
+        &fixture,
+        &[
+            "audit-backup",
+            "create",
+            "--backup-dir",
+            &backup,
+            "--confirm-control-stopped",
+        ],
+    );
+    assert_eq!(exit, 0, "{created}");
+    assert_eq!(raw_head(&fixture, "B"), b_before, "B was not touched");
+
+    // B itself cannot be opened even alone: its opening needs an incarnation.
+    assert!(
+        HumanOwnedStartupBundle::open_native_sqlite_for_maintenance(
+            fixture.owned_request().0,
+            fixture.source("B").source_id,
+        )
+        .is_err()
+    );
+    assert_eq!(raw_head(&fixture, "B"), b_before);
 }
