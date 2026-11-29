@@ -337,6 +337,19 @@ tuée et un commit incertain ferment l’epoch. Le même Store refuse ensuite
 toute opération sans ouvrir de nouvelle session. Un nouveau Store doit
 rouvrir et vérifier la source.
 
+Chaque ouverture de la source inscrit une incarnation Review, événement de
+kind `control.review_authority.incarnation` portant l’enregistrement d’un
+Store tenant natif. La première se chaîne à l’ancre de création en séquence
+2, chaque suivante à sa précédente et à la tête d’audit qu’elle prolonge. Un
+rejeu de la même opération rend le même reçu et une révision attendue
+périmée est refusée sans effet. `review_authority_meta` reste vide jusqu’à
+la première incarnation. Elle porte ensuite une ligne : reçus de l’ancre et
+de la dernière incarnation, révision et autorité recalculée depuis la chaîne,
+en JSON canonique avec son SHA-256. Le Store compare cette ligne à la chaîne
+rejouée à chaque ouverture et dans chaque transaction d’écriture. La
+vérification opérateur `--verify-chain` accepte encore un ensemble plus
+large de lignes Review que le Store ; son alignement reste ouvert.
+
 La recette du Store `tests/mysql_owned_runtime.rs` exerce ces règles sur deux
 schémas neufs, au format 14 avec mot de passe et TLS puis au format 15 avec
 mot de passe et mTLS. Sa configuration JSON privée désigne le point d’accès

@@ -330,6 +330,19 @@ deadlock, a lock wait timeout, a lost or killed session and an uncertain
 commit close the epoch. The same Store then refuses every operation without
 opening a new session. A new Store must reopen and verify the source.
 
+Each opening of the source records a Review incarnation, an event of kind
+`control.review_authority.incarnation` with the record of a native tenant
+Store. The first one chains to the creation anchor at sequence 2, and each
+later one to its predecessor and to the audit head it extends. A replay with
+the same operation returns the same receipt, and a stale expected revision is
+refused without effect. `review_authority_meta` stays empty until the first
+incarnation. It then holds one row: the anchor and latest incarnation
+receipts, the revision and the authority recalculated from the chain, as
+canonical JSON with its SHA-256. The Store compares this row with the
+replayed chain at each opening and in each write transaction. The operator
+`--verify-chain` check still accepts a wider set of Review rows than the
+Store; aligning it is open.
+
 The Store recipe `tests/mysql_owned_runtime.rs` exercises these rules on two
 fresh schemas, format 14 with password and TLS, then format 15 with password
 and mTLS. Its private JSON configuration names the loopback endpoint, the

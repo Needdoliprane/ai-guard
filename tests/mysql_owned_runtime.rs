@@ -12,8 +12,8 @@ use agentsandbox::{
     model::{Event, StoredEvent},
     mysql_storage::{
         MysqlClientIdentity, MysqlCredentials, MysqlEndpoint, MysqlOwnedPreparationRequest,
-        audit::MysqlAuditStore, is_transport_failure, publish_owned_fresh_source,
-        verify_owned_audit_chain,
+        audit::{MysqlAuditStore, OwnedIncarnationRequestV1},
+        is_transport_failure, publish_owned_fresh_source, verify_owned_audit_chain,
     },
     redaction::Redactor,
 };
@@ -259,6 +259,7 @@ fn classify(error: &anyhow::Error) -> &'static str {
         ("fresh anchor differs", "anchor_differs"),
         ("session is unavailable", "epoch_closed"),
         ("differs from the locked target", "lock_lost"),
+        ("conflicts with durable content or state", "conflict"),
         ("server code", "other_server_code"),
     ] {
         if text.contains(needle) {
@@ -307,6 +308,20 @@ async fn witness_rows(conn: &mut Conn, database: &str) -> Result<Vec<(i64, Strin
             "SELECT id, v FROM `{database}`.sentinel ORDER BY id"
         ))
         .await?)
+}
+
+/// One gateway opening of the source. The closure facts are fixed fixtures;
+/// the owner incarnation changes at each opening.
+fn incarnation(operation: Uuid, owner: Uuid, expected_revision: u64) -> OwnedIncarnationRequestV1 {
+    OwnedIncarnationRequestV1 {
+        operation_id: operation,
+        closure_id: Uuid::from_u128(0x6060),
+        closure_revision: 1,
+        closure_digest: "c".repeat(64),
+        control_config_public_digest: "d".repeat(64),
+        owner_incarnation: owner,
+        expected_revision,
+    }
 }
 
 fn qa_event(kind: &str) -> Event {
@@ -478,40 +493,80 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
         );
         step("startup verified at seq 5; rival Store refused: lock_already_held");
 
+        // 4b. The opening records its Review incarnation; an exact replay
+        // after a lost acknowledgement returns the same receipt.
+        let opening = incarnation(Uuid::new_v4(), Uuid::new_v4(), 0);
+        let first_opening = store.append_owned_incarnation(&opening).await?;
+        ensure!(
+            first_opening.revision == 1 && first_opening.seq == 6 && !first_opening.replayed,
+            "the first incarnation must follow the fresh prefix"
+        );
+        let replayed = store.append_owned_incarnation(&opening).await?;
+        ensure!(
+            replayed.replayed
+                && replayed.seq == first_opening.seq
+                && replayed.hash == first_opening.hash,
+            "the incarnation replay returned another receipt"
+        );
+        ensure!(store.owned_incarnation_revision().await? == 1);
+        step("Review incarnation 1 at seq 6, exact replay identical");
+
         // 5. First action and its exact replay.
         let event = qa_event("qa.g06.owned.first");
         let first = store.append(event.clone()).await?;
-        ensure!(first.seq == 6 && first.event.id == event.id && first.prev_hash == head.hash);
+        ensure!(
+            first.seq == 7 && first.event.id == event.id && first.prev_hash == first_opening.hash
+        );
         let replay = store.append(event.clone()).await?;
         ensure!(
             same_receipt(&first, &replay),
             "replay returned another receipt"
         );
-        ensure!(store.head().await? == 6);
+        ensure!(store.head().await? == 7);
         drop(store);
         let released = wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
         step(&format!(
-            "first event seq 6, replay identical; lock released {released:?} after drop"
+            "first event seq 7, replay identical; lock released {released:?} after drop"
         ));
 
-        // 6. Reopen the same base: same anchor, same receipt, then extension.
+        // 6. Reopen the same base: same anchor, same receipt, a second
+        // incarnation, a refused stale incarnation, then extension.
         let store = config.runtime_store(profile, &runtime, ids)?;
         let head = store.verify_control_projections().await?;
         ensure!(
-            head.seq == 6 && head.hash == first.hash,
+            head.seq == 7 && head.hash == first.hash,
             "reopen head differs"
         );
+        ensure!(store.owned_incarnation_revision().await? == 1);
         let replay = store.append(event.clone()).await?;
         ensure!(
             same_receipt(&first, &replay),
             "replay after reopen returned another receipt"
         );
+        let second_opening = store
+            .append_owned_incarnation(&incarnation(Uuid::new_v4(), Uuid::new_v4(), 1))
+            .await?;
+        ensure!(
+            second_opening.revision == 2 && second_opening.seq == 8,
+            "the second incarnation must follow the reopened head"
+        );
+        let stale = store
+            .append_owned_incarnation(&incarnation(Uuid::new_v4(), Uuid::new_v4(), 1))
+            .await
+            .expect_err("a stale expected revision must be refused");
+        ensure!(
+            classify(&stale) == "conflict" && store.head().await? == 8,
+            "stale incarnation: {}",
+            classify(&stale)
+        );
         let second = store.append(qa_event("qa.g06.owned.second")).await?;
         ensure!(
-            second.seq == 7 && second.prev_hash == first.hash,
+            second.seq == 9 && second.prev_hash == second_opening.hash,
             "extension does not follow the head"
         );
-        step("reopened at seq 6, replay identical, extension seq 7");
+        step(
+            "reopened at seq 7, incarnation 2 at seq 8, stale incarnation refused, extension seq 9",
+        );
 
         // 7. Epoch loss: end the dedicated session from a fixture account.
         let holder = lock_holder(&mut admin_conn, &lock)
@@ -540,9 +595,10 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
         let store = config.runtime_store(profile, &runtime, ids)?;
         let head = store.verify_control_projections().await?;
         ensure!(
-            head.seq == 7 && head.hash == second.hash,
+            head.seq == 9 && head.hash == second.hash,
             "loss changed the chain"
         );
+        ensure!(store.owned_incarnation_revision().await? == 2);
         let mut blocker = config
             .fixture(Some(&profile.database), &profile.runtime.username, &runtime)
             .await?;
@@ -580,7 +636,7 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
         let store = config.runtime_store(profile, &runtime, ids)?;
         let head = store.verify_control_projections().await?;
         ensure!(
-            head.seq == 7 && head.hash == second.hash,
+            head.seq == 9 && head.hash == second.hash,
             "cancellation changed the chain"
         );
         drop(store);
@@ -592,8 +648,8 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
         )
         .await
         .context("History verification by the preparation account")?;
-        ensure!(chain.head_seq == 7 && chain.head_hash == second.hash);
-        step("History verified at seq 7 by the preparation account");
+        ensure!(chain.head_seq == 9 && chain.head_hash == second.hash);
+        step("History verified at seq 9 by the preparation account");
 
         // 10. A foreign trigger, visible to the execution account, blocks the
         // opening without any write. Removing it restores the same head.
@@ -623,7 +679,7 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
         let store = config.runtime_store(profile, &runtime, ids)?;
         let head = store.verify_control_projections().await?;
         ensure!(
-            head.seq == 7 && head.hash == second.hash,
+            head.seq == 9 && head.hash == second.hash,
             "the refusal changed the chain"
         );
         drop(store);
