@@ -670,9 +670,14 @@ protection before runtime persistence remains open.
 `prepare`, `status` and `abandon` cover the pre-effect reservation lifecycle
 using the existing schema 11–13 ledger. `observe-workspace` reads the exact
 PVC by HTTPS GET after the Store confirms the first CREATE.
-The native Source17 broker path remains unavailable: it requires `AuthenticatedExecutionBroker`,
-current grants/source/policy and their same-transaction revalidation, and is
-refused before reading the HTTP body. A shared `runner` is not a substitute
+On an owned native SQLite store (Store15 or Store16) these routes are refused
+before the HTTP body with `session_lifecycle_native17_unavailable`. The native
+catalog holds the V2 reservation tables but no effect ledger, the owned broker
+grant refuses a Kubernetes authority, the session entries accept only schemas
+11–13 and a native store has no active execution authority yet. Porting these
+operations to the owned broker identity, with source, grant, policy and
+reservation revalidated in one tenant transaction, awaits a decision on these
+capabilities. A shared `runner` is not a substitute
 broker or cloud identity. Production execution remains unavailable. None of the
 commands below creates a Pod, releases a gate, attaches a stream or executes
 an AI client.

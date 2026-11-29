@@ -728,9 +728,14 @@ par le runtime reste ouverte.
 `prepare`, `status` et `abandon` couvrent le cycle de réservation avant effet
 avec le registre existant des schémas 11 à 13. `observe-workspace` lit le PVC
 exact par GET HTTPS après confirmation du premier CREATE par le Store.
-Le chemin broker natif Source17 reste indisponible : il exige `AuthenticatedExecutionBroker`,
-les grants/source/policy courants et leur revalidation dans la même
-transaction, et il est refusé avant lecture du corps HTTP. Un `runner` partagé
+Sur un Store SQLite natif owned (Store15 ou Store16), ces routes sont refusées
+avant le corps HTTP avec `session_lifecycle_native17_unavailable`. Le catalogue
+natif contient les tables de réservation V2 mais aucun registre d'effets, le
+grant broker owned refuse une autorité Kubernetes, les entrées de session
+n'acceptent que les schémas 11 à 13 et un Store natif n'a pas encore d'autorité
+d'exécution active. Le port de ces opérations vers l'identité broker owned,
+avec source, grant, politique et réservation revalidés dans une même
+transaction du tenant, attend une décision sur ces capacités. Un `runner` partagé
 n'est pas une identité broker ou cloud de remplacement. L'exécution en
 production reste indisponible. Aucune commande ci-dessous ne crée de Pod, ne
 lève de gate, n'attache de flux ou n'exécute de client IA.
