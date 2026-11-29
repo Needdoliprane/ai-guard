@@ -1174,6 +1174,32 @@ struct Persisted {
     replayed: bool,
     namespace: String,
 }
+/// How a first-start claim is presented.
+#[derive(Clone, Copy)]
+enum ClaimPresenter {
+    /// An entry without broker proof: no owned worker is claimable through it.
+    Unproved,
+    /// The owned entry, whose broker proof engaged the attributed broker and
+    /// incarnation in this transaction at this control time.
+    Broker(chrono::DateTime<chrono::Utc>),
+}
+fn claim_result(saved: &Persisted) -> anyhow::Result<MutationResultV1> {
+    let worker = saved
+        .record
+        .worker_record
+        .as_ref()
+        .and_then(|r| r.worker.clone())
+        .ok_or(ControlFailure::InvalidRequest)?;
+    Ok(MutationResultV1 {
+        worker,
+        receipt: receipt_for(&saved.stored, &saved.record)?,
+        disposition: Some(if saved.replayed {
+            ClaimDispositionV1::AlreadyConsumed
+        } else {
+            ClaimDispositionV1::EmitOnce
+        }),
+    })
+}
 impl Store {
     pub(in crate::audit) fn initialize_supervision(
         &self,
@@ -1351,7 +1377,6 @@ impl Store {
         input: Input,
         build: impl FnOnce(&Transaction<'_>) -> anyhow::Result<Option<ControlRecord>>,
     ) -> anyhow::Result<Persisted> {
-        let input_hash = admission_codec::validate_input(&input, &self.redactor)?;
         let mut db = self
             .db
             .lock()
@@ -1362,20 +1387,35 @@ impl Store {
             }
             None => self.begin_checked(&mut db)?,
         };
-        require_v3(&tx, access)?;
-        let namespace = namespace(&tx)?;
+        let saved = self.persist_supervision_in(&tx, access, input, build)?;
+        self.commit_checked(tx)?;
+        Ok(saved)
+    }
+    /// The body of `persist_supervision_input` in the caller's checked
+    /// transaction, which the caller commits: an owned entry runs it inside
+    /// its broker-proved transaction. An exact replay returns the recorded
+    /// event without a new write.
+    fn persist_supervision_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: Option<&HumanSourceAccess<'_>>,
+        input: Input,
+        build: impl FnOnce(&Transaction<'_>) -> anyhow::Result<Option<ControlRecord>>,
+    ) -> anyhow::Result<Persisted> {
+        let input_hash = admission_codec::validate_input(&input, &self.redactor)?;
+        require_v3(tx, access)?;
+        let namespace = namespace(tx)?;
         // The named-confirmation fence belongs to the unscoped formats 10 to
         // 13 only; a scoped source never carries that capability.
         if let (Input::Admission(request), None) = (&input, access) {
             super::legacy_session_prepare::protect_manual(
-                &tx,
+                tx,
                 &request.admission.operation_id,
                 &request.admission.launch.session_id,
             )?;
         }
-        if let Some((stored, record)) = load_record(&tx, input.operation_id())? {
+        if let Some((stored, record)) = load_record(tx, input.operation_id())? {
             admission_codec::require_replay(&record, &input, &input_hash)?;
-            self.commit_checked(tx)?;
             return Ok(Persisted {
                 stored,
                 record,
@@ -1414,11 +1454,10 @@ impl Store {
             )?;
             conflict(!named)?;
         }
-        let worker_record = build(&tx)?;
+        let worker_record = build(tx)?;
         let record = Record::new(input, worker_record);
-        let stored = self.persist_supervision_record(&tx, &record)?;
-        self.validate_supervision_write(&tx)?;
-        self.commit_checked(tx)?;
+        let stored = self.persist_supervision_record(tx, &record)?;
+        self.validate_supervision_write(tx)?;
         Ok(Persisted {
             stored,
             record,
@@ -1597,66 +1636,85 @@ impl Store {
         let saved = self.persist_supervision_input(
             access,
             Input::WorkerClaim(Box::new(request.clone())),
-            |tx| {
-                let mut worker =
-                    load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
-                conflict(
-                    worker.attempt.attempt_id == request.attempt_id
-                        && worker.revision == request.expected_revision,
-                )?;
-                // An owned reservation closes at the first claim once its
-                // broker, binding or session grant is no longer current.
-                if let Some((_, record)) = owned_admission::worker_attribution(tx, &worker)? {
-                    let (_, _, attribution) = record.owned_admission()?;
-                    owned_admission::require_current(
-                        tx,
-                        &self.tenant_id,
-                        attribution,
-                        crate::audit::workload::capture_control_time(tx)?.at(),
-                    )
-                    .map_err(owned_admission::closed_as_conflict)?;
-                }
-                let mutation = WorkerMutationV1 {
-                    version: 1,
-                    operation_id: request.operation_id.clone(),
-                    worker_id: request.worker_id.clone(),
-                    attempt_id: request.attempt_id.clone(),
-                    expected_revision: request.expected_revision,
-                    transition: WorkerTransitionV1::StartClaim {
-                        emitter_id: request.emitter_id.clone(),
-                    },
-                };
-                let (observation, allocation) = apply_worker_transition(&mut worker, &mutation)?;
-                Ok(Some(ControlRecord {
-                    version: 1,
-                    operation_id: request.operation_id.clone(),
-                    action: "start_claim".into(),
-                    input_hash: content_hash("ai-guard:worker-mutation:v1", &mutation)?,
-                    previous_revision: Some(request.expected_revision),
-                    snapshot_hash: Some(content_hash("ai-guard:worker-snapshot:v1", &worker)?),
-                    worker: Some(worker),
-                    observation,
-                    allocation,
-                    refusal: None,
-                    admission_policy: None,
-                }))
-            },
+            |tx| self.claim_record(tx, request, ClaimPresenter::Unproved),
         )?;
-        let worker = saved
-            .record
-            .worker_record
-            .as_ref()
-            .and_then(|r| r.worker.clone())
-            .ok_or(ControlFailure::InvalidRequest)?;
-        Ok(MutationResultV1 {
-            worker,
-            receipt: receipt_for(&saved.stored, &saved.record)?,
-            disposition: Some(if saved.replayed {
-                ClaimDispositionV1::AlreadyConsumed
-            } else {
-                ClaimDispositionV1::EmitOnce
-            }),
-        })
+        claim_result(&saved)
+    }
+    /// The first-start claim of an owned worker in the owned entry's checked
+    /// transaction, which the caller commits. The entry proved, in this
+    /// transaction at `now`, the broker and incarnation of the worker's
+    /// attribution.
+    pub(in crate::audit) fn claim_armed_start_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: &HumanSourceAccess<'_>,
+        request: &ArmedStartClaimV1,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<MutationResultV1> {
+        let saved = self.persist_supervision_in(
+            tx,
+            Some(access),
+            Input::WorkerClaim(Box::new(request.clone())),
+            |tx| self.claim_record(tx, request, ClaimPresenter::Broker(now)),
+        )?;
+        claim_result(&saved)
+    }
+    /// The claimed worker mutation. On an owned source format only a worker
+    /// of the owned rail is claimable, so no other rail gains a scoped claim,
+    /// and an owned worker only by its attributed broker: an owned
+    /// reservation closes at the first claim once its broker, binding or
+    /// session grant is no longer current.
+    fn claim_record(
+        &self,
+        tx: &Transaction<'_>,
+        request: &ArmedStartClaimV1,
+        presenter: ClaimPresenter,
+    ) -> anyhow::Result<Option<ControlRecord>> {
+        let mut worker = load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
+        conflict(
+            worker.attempt.attempt_id == request.attempt_id
+                && worker.revision == request.expected_revision,
+        )?;
+        match (owned_admission::worker_attribution(tx, &worker)?, presenter) {
+            (Some((_, record)), ClaimPresenter::Broker(now)) => {
+                let (_, _, attribution) = record.owned_admission()?;
+                owned_admission::require_current(tx, &self.tenant_id, attribution, now)
+                    .map_err(owned_admission::closed_as_conflict)?;
+            }
+            (Some(_), ClaimPresenter::Unproved) => {
+                return Err(
+                    crate::broker_registry::BrokerRegistryFailureV1::PermissionDenied.into(),
+                );
+            }
+            (None, presenter) => conflict(
+                matches!(presenter, ClaimPresenter::Unproved)
+                    && !owned_admission::owned_format(tx)?,
+            )?,
+        }
+        let mutation = WorkerMutationV1 {
+            version: 1,
+            operation_id: request.operation_id.clone(),
+            worker_id: request.worker_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            expected_revision: request.expected_revision,
+            transition: WorkerTransitionV1::StartClaim {
+                emitter_id: request.emitter_id.clone(),
+            },
+        };
+        let (observation, allocation) = apply_worker_transition(&mut worker, &mutation)?;
+        Ok(Some(ControlRecord {
+            version: 1,
+            operation_id: request.operation_id.clone(),
+            action: "start_claim".into(),
+            input_hash: content_hash("ai-guard:worker-mutation:v1", &mutation)?,
+            previous_revision: Some(request.expected_revision),
+            snapshot_hash: Some(content_hash("ai-guard:worker-snapshot:v1", &worker)?),
+            worker: Some(worker),
+            observation,
+            allocation,
+            refusal: None,
+            admission_policy: None,
+        }))
     }
     pub fn claim_helper_start(
         &self,

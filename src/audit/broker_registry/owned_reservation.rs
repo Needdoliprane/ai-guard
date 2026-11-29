@@ -48,7 +48,9 @@ use crate::{
         },
         owned_supervision::{OwnedChecked, OwnedSupervisionErrorCodeV2 as Code},
     },
-    control::{ControlFailure, QuotaPolicyV1},
+    control::{
+        ArmedStartClaimV1, ControlFailure, MutationResultV1, QuotaPolicyV1, WorkerMutationV1,
+    },
     policy,
 };
 
@@ -68,6 +70,48 @@ fn admission_refusal(store: &Store, error: &anyhow::Error) -> OwnedChecked<Refus
         Some(ControlFailure::MigrationRequired) => Ok(Refusal::FormatNotAdmitted),
         Some(ControlFailure::SupervisionInactive) => Ok(Refusal::SupervisionInactive),
         None => Err(classify(store, error)),
+    }
+}
+
+/// Failure of an owned worker step inside its transaction: the shared owned
+/// proof code, or a closed refusal. Both roll the transaction back, so a
+/// refusal raised after a write never commits it.
+enum Step {
+    Code(Code),
+    Refused(Refusal),
+}
+
+impl From<Code> for Step {
+    fn from(code: Code) -> Self {
+        Self::Code(code)
+    }
+}
+
+fn step_outcome(
+    outcome: Result<MutationResultV1, Step>,
+) -> OwnedChecked<Result<MutationResultV1, Refusal>> {
+    match outcome {
+        Ok(result) => Ok(Ok(result)),
+        Err(Step::Refused(refusal)) => Ok(Err(refusal)),
+        Err(Step::Code(code)) => Err(code),
+    }
+}
+
+/// A refusal of an owned worker step: another broker or incarnation of the
+/// tenant is forbidden, the shared body's refusals keep their closed mapping,
+/// and any error of a latched Store is its owned code.
+fn step_failure(store: &Store, error: &anyhow::Error) -> Step {
+    if !store.healthy() {
+        return Step::Code(classify(store, error));
+    }
+    if error.downcast_ref::<BrokerRegistryFailureV1>()
+        == Some(&BrokerRegistryFailureV1::PermissionDenied)
+    {
+        return Step::Refused(Refusal::Forbidden);
+    }
+    match admission_refusal(store, error) {
+        Ok(refusal) => Step::Refused(refusal),
+        Err(code) => Step::Code(code),
     }
 }
 
@@ -228,6 +272,82 @@ impl Store {
         })
     }
 
+    /// The first-start claim of an owned worker (M2), presented by its
+    /// attributed broker. In one checked `Business` transaction of the shared
+    /// owned body: the presented bearer is authenticated again and engaged,
+    /// the worker's attribution must name the engaged broker and incarnation
+    /// (another broker of the tenant is `Forbidden`, a worker of another rail
+    /// a `StateConflict`), then the attribution must still be current and the
+    /// shared claim body consumes the arm. A closed attribution is a
+    /// `StateConflict`. Every refusal rolls back.
+    // The owned claim route is pending (native-session lot).
+    #[allow(dead_code)]
+    pub(crate) fn owned_claim_armed_start(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        request: &ArmedStartClaimV1,
+    ) -> OwnedChecked<Result<MutationResultV1, Refusal>> {
+        let proof = OwnedProof::Windowed(window, identity);
+        step_outcome(self.owned_business_with::<MutationResultV1, Step>(
+            access,
+            &proof,
+            true,
+            |tx, clock| {
+                let current = self.owned_current(tx, clock, facts, identity)?;
+                let engaged = &current.identity.subject;
+                let result = owned_admission::presented_attribution(
+                    tx,
+                    &request.worker_id,
+                    (engaged.broker_id.as_str(), engaged.incarnation_id.as_str()),
+                )
+                .and_then(|_| self.claim_armed_start_in(tx, access, request, clock.at()))
+                .map_err(|error| step_failure(self, &error))?;
+                self.owned_public(&result)?;
+                Ok(result)
+            },
+        ))
+    }
+
+    /// One worker transition of an owned worker (M2), presented by its
+    /// attributed broker, in the same transaction shape as the claim: the
+    /// engaged broker and incarnation must be the attribution's, then the
+    /// owned step body applies (`Store::mutate_owned_worker_in`).
+    // The owned transition route is pending (native-session lot).
+    #[allow(dead_code)]
+    pub(crate) fn owned_mutate_worker(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        mutation: &WorkerMutationV1,
+    ) -> OwnedChecked<Result<MutationResultV1, Refusal>> {
+        let proof = OwnedProof::Windowed(window, identity);
+        step_outcome(self.owned_business_with::<MutationResultV1, Step>(
+            access,
+            &proof,
+            true,
+            |tx, clock| {
+                let current = self.owned_current(tx, clock, facts, identity)?;
+                let engaged = &current.identity.subject;
+                let result = owned_admission::presented_attribution(
+                    tx,
+                    &mutation.worker_id,
+                    (engaged.broker_id.as_str(), engaged.incarnation_id.as_str()),
+                )
+                .and_then(|attribution| {
+                    self.mutate_owned_worker_in(tx, mutation, &attribution, clock.at())
+                })
+                .map_err(|error| step_failure(self, &error))?;
+                self.owned_public(&result)?;
+                Ok(result)
+            },
+        ))
+    }
+
     /// Reopen an owned execution by the `start_operation_id` of its consumed
     /// claim and return the exact reservation result retained for it, under
     /// the caller's scoped access. Reading it authorizes nothing.
@@ -258,4 +378,4 @@ impl Store {
 
 #[cfg(all(test, unix))]
 #[path = "owned_reservation_tests.rs"]
-mod tests;
+pub(in crate::audit) mod tests;

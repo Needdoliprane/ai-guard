@@ -16,14 +16,14 @@
 use super::*;
 use crate::{
     broker_registry::{
-        BrokerRegistryFailureV1, BrokerRuntimeKindV1, BrokerV1,
+        BrokerIdentityV1, BrokerRegistryFailureV1, BrokerRuntimeKindV1, BrokerV1,
         owned_reservation::OwnedReservationAttributionV1,
     },
     identity::{
         HumanAccountV1, HumanCapabilityV1, MembershipV1, ResourceGrantV1, ResourceKindV1,
         ResourceRefV1,
     },
-    workload::{WorkloadBinding, WorkloadSubjectV1},
+    workload::WorkloadFailureV1,
 };
 
 fn permission(ok: bool) -> anyhow::Result<()> {
@@ -34,39 +34,56 @@ fn permission(ok: bool) -> anyhow::Result<()> {
     }
 }
 
-fn broker_covers(
-    broker: &BrokerV1,
-    attribution: &OwnedReservationAttributionV1,
-    at: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<bool> {
-    Ok(!broker.revoked
-        && broker.broker_id == attribution.broker_id
-        && broker.incarnation_id == attribution.incarnation_id
-        && broker.credential_id == attribution.credential_id
-        && broker.grant_revision == attribution.grant_revision
-        && at < crate::broker_registry::parse_time(&broker.not_after)?
-        && attribution.runtime_kind != BrokerRuntimeKindV1::Kubernetes
+/// The broker grant still covers the reserved runtime authority: the same
+/// authority with the same runtime kind, never Kubernetes on this rail.
+fn covers_authority(broker: &BrokerV1, attribution: &OwnedReservationAttributionV1) -> bool {
+    attribution.runtime_kind != BrokerRuntimeKindV1::Kubernetes
         && broker.authorities.iter().any(|authority| {
             authority.authority_id == attribution.authority_id
                 && authority.runtime_kind == attribution.runtime_kind
-        }))
+        })
 }
 
-fn binding_covers(
-    binding: &WorkloadBinding,
-    attribution: &OwnedReservationAttributionV1,
-    at: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<bool> {
-    Ok(binding.credential_id == attribution.credential_id
-        && !binding.revoked
-        && at >= crate::broker_registry::parse_time(&binding.updated_at)?
-        && at < crate::broker_registry::parse_time(&binding.expires_at)?
-        && matches!(
-            &binding.subject,
-            WorkloadSubjectV1::Broker { broker_id, incarnation_id }
-                if broker_id == &attribution.broker_id
-                    && incarnation_id == &attribution.incarnation_id
-        ))
+/// The registry revalidation of a broker identity rebuilt from durable
+/// facts. The identity is only an argument of the shared check
+/// (`workload::validate_broker_identity_at`: control time floor, tenant,
+/// binding, incarnation and `BrokerV1::require_current_grant`); it is never
+/// returned, stored or presented as an authentication.
+fn broker_identity(
+    tenant: &str,
+    broker_id: &str,
+    credential_id: &str,
+    binding_revision: u64,
+    grant_revision: u64,
+) -> anyhow::Result<BrokerIdentityV1> {
+    BrokerIdentityV1::authenticated(
+        tenant.to_owned(),
+        broker_id.to_owned(),
+        credential_id.to_owned(),
+        binding_revision,
+        grant_revision,
+    )
+}
+
+/// A refusal of the shared revalidation closes the attribution like a
+/// revocation. Any other error (a stored timestamp that does not parse, a
+/// clock regression, a storage failure) keeps its class and is never read as
+/// a closure.
+fn closed(result: anyhow::Result<()>) -> anyhow::Result<()> {
+    result.map_err(|error| {
+        if error.downcast_ref::<WorkloadFailureV1>() == Some(&WorkloadFailureV1::Unauthorized) {
+            BrokerRegistryFailureV1::PermissionDenied.into()
+        } else {
+            error
+        }
+    })
+}
+
+/// The physical format of an owned source (14 or 15). On such a source only
+/// the owned rail reserves, transitions and claims a worker.
+pub(in crate::audit) fn owned_format(db: &Connection) -> anyhow::Result<bool> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok(matches!(version, 14 | 15))
 }
 
 /// Open-time replay of one attribution: the tenant binding, the event's
@@ -95,15 +112,33 @@ pub(in crate::audit) fn replay_attribution(
             && stored.event.provenance == "observed",
     )?;
     let at = crate::broker_registry::parse_time(&attribution.verified_at)?;
+    // The grant and binding retained before the event covered it at the
+    // verified control time; a refusal of that history is an integrity
+    // failure of the source, never a closure.
+    let identity = broker_identity(
+        &attribution.tenant_id,
+        &attribution.broker_id,
+        &attribution.credential_id,
+        attribution.binding_revision,
+        attribution.grant_revision,
+    )
+    .map_err(|_| ControlFailure::InvalidRequest)?;
+    crate::audit::workload::validate_broker_identity_at(db, &identity, at, stored.seq).map_err(
+        |error| {
+            if error.downcast_ref::<WorkloadFailureV1>().is_some()
+                || error.downcast_ref::<BrokerRegistryFailureV1>().is_some()
+            {
+                ControlFailure::InvalidRequest.into()
+            } else {
+                error
+            }
+        },
+    )?;
     let broker = crate::audit::broker_registry::broker_at(db, &attribution.broker_id, stored.seq)?
         .ok_or(ControlFailure::InvalidRequest)?;
-    invalid(broker_covers(&broker, attribution, at)?)?;
-    let binding =
-        crate::audit::workload::prefix_binding(db, &attribution.credential_id, stored.seq)?
-            .ok_or(ControlFailure::InvalidRequest)?;
     invalid(
-        binding.revision == attribution.binding_revision
-            && binding_covers(&binding, attribution, at)?,
+        broker.incarnation_id == attribution.incarnation_id
+            && covers_authority(&broker, attribution),
     )
 }
 
@@ -215,44 +250,58 @@ pub(in crate::audit) fn worker_attribution(
     Ok(Some((stored, record)))
 }
 
-/// The attribution is still current for a new execution step: the same
-/// broker incarnation and grant (not revoked, not expired, still covering the
-/// runtime authority), an active binding of the same credential for that
-/// incarnation (a rotated binding revision stays admitted), and the current
-/// nominative Session grant. Any revocation closes the operation.
+/// The attribution is still current for a new execution step: the broker's
+/// current grant for the same incarnation (a renewal keeps the reservation
+/// while it still covers the reserved authority and runtime kind; a new
+/// incarnation never takes it over), revalidated with its current credential
+/// binding by the shared registry check, and the current nominative Session
+/// grant with its initiator. Any revocation closes the operation as
+/// `PermissionDenied`; every other error keeps its class.
 pub(in crate::audit) fn require_current(
     db: &Connection,
     tenant: &str,
     attribution: &OwnedReservationAttributionV1,
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<()> {
-    let broker: Option<BrokerV1> = db
-        .query_row(
-            "SELECT payload_json FROM broker_registry_brokers WHERE broker_id=?1",
-            [&attribution.broker_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|json| serde_json::from_str(&json))
-        .transpose()?;
+    // Every retained event precedes this check.
+    let retained = i64::MAX;
+    let broker = crate::audit::broker_registry::broker_at(db, &attribution.broker_id, retained)?
+        .ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
     permission(
-        broker.is_some_and(|broker| broker_covers(&broker, attribution, now).unwrap_or(false)),
+        broker.incarnation_id == attribution.incarnation_id
+            && covers_authority(&broker, attribution),
     )?;
-    let binding: Option<WorkloadBinding> = db
-        .query_row(
-            "SELECT payload_json FROM workload_bindings WHERE credential_id=?1",
-            [&attribution.credential_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|json| serde_json::from_str(&json))
-        .transpose()?;
-    permission(
-        binding.is_some_and(|binding| binding_covers(&binding, attribution, now).unwrap_or(false)),
+    let binding = crate::audit::workload::prefix_binding(db, &broker.credential_id, retained)?
+        .ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
+    let identity = broker_identity(
+        tenant,
+        &broker.broker_id,
+        &broker.credential_id,
+        binding.revision,
+        broker.grant_revision,
     )?;
+    closed(crate::audit::workload::validate_broker_identity_at(
+        db, &identity, now, retained,
+    ))?;
     let grant = current_session_grant(db, tenant, &attribution.session_id)?
         .ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
     require_initiator(db, tenant, &grant)
+}
+
+/// The owned attribution of `worker_id`, presented by the engaged broker and
+/// incarnation of the caller's transaction: an absent worker is `NotFound`, a
+/// worker of another rail a conflict, and another broker or incarnation of the
+/// tenant `PermissionDenied`.
+pub(in crate::audit) fn presented_attribution(
+    db: &Connection,
+    worker_id: &str,
+    broker: (&str, &str),
+) -> anyhow::Result<OwnedReservationAttributionV1> {
+    let worker = load_worker(db, worker_id)?.ok_or(ControlFailure::NotFound)?;
+    let (_, record) = worker_attribution(db, &worker)?.ok_or(ControlFailure::Conflict)?;
+    let (_, _, attribution) = record.owned_admission()?;
+    permission(attribution.broker_id == broker.0 && attribution.incarnation_id == broker.1)?;
+    Ok(attribution.clone())
 }
 
 /// A revoked attribution closes the operation: a deterministic conflict,

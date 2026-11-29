@@ -1952,21 +1952,7 @@ impl Store {
         let worker = load_worker(&tx, &mutation.worker_id)?.ok_or(ControlFailure::NotFound)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&version) {
-            if !tx.lease.active
-                && !matches!(
-                    &mutation.transition,
-                    WorkerTransitionV1::Observe { .. }
-                        | WorkerTransitionV1::Unknown { .. }
-                        | WorkerTransitionV1::Stop
-                        | WorkerTransitionV1::CleanupResult { .. }
-                )
-            {
-                return Err(ControlFailure::SupervisionInactive.into());
-            }
-            conflict(!matches!(
-                &mutation.transition,
-                WorkerTransitionV1::StartClaim { .. }
-            ))?;
+            require_execution_step(&tx, &mutation.transition)?;
             if matches!(&mutation.transition, WorkerTransitionV1::Prepare) {
                 super::legacy_session_prepare::protect_manual(
                     &tx,
@@ -1984,75 +1970,87 @@ impl Store {
                 supervision::can_create(&tx, &worker)?;
             }
         }
-        let record = worker_transition::build_record(worker, mutation, input_hash)?;
-        let stored = self.persist_control_record(&tx, &record, false)?;
+        let (stored, record) = self.persist_worker_transition(&tx, worker, mutation, input_hash)?;
         self.commit_checked(tx)?;
         worker_transition::committed_result(&stored, &record)
     }
+    /// The worker mutation record and its event in the caller's transaction,
+    /// shared by the generic and the owned worker transitions.
+    fn persist_worker_transition(
+        &self,
+        tx: &Transaction<'_>,
+        worker: WorkerV1,
+        mutation: &WorkerMutationV1,
+        input_hash: String,
+    ) -> anyhow::Result<(StoredEvent, ControlRecord)> {
+        let record = worker_transition::build_record(worker, mutation, input_hash)?;
+        let stored = self.persist_control_record(tx, &record, false)?;
+        Ok((stored, record))
+    }
+}
+
+/// Execution-authority guard shared by the generic (formats 3 to 13) and the
+/// owned worker transitions. Without the live execution authority only an
+/// observation, an uncertainty, a stop or a cleanup result is recorded:
+/// `CancelReserved` releases quota, so it is the authority's step too. The
+/// start claim stays exclusive to the armed claim.
+fn require_execution_step(
+    tx: &CheckedTransaction<'_>,
+    transition: &WorkerTransitionV1,
+) -> anyhow::Result<()> {
+    if !tx.lease.active
+        && !matches!(
+            transition,
+            WorkerTransitionV1::Observe { .. }
+                | WorkerTransitionV1::Unknown { .. }
+                | WorkerTransitionV1::Stop
+                | WorkerTransitionV1::CleanupResult { .. }
+        )
+    {
+        return Err(ControlFailure::SupervisionInactive.into());
+    }
+    conflict(!matches!(transition, WorkerTransitionV1::StartClaim { .. }))
 }
 
 impl Store {
-    /// Owned rail only (G05/E3): one worker transition on a scoped owned
-    /// source (format 14 or 15) for a worker reserved by
-    /// `broker_reservation_owned_v1`. Any other worker is refused, so no
-    /// historical rail gains a scoped entry. A creating transition requires
-    /// the live execution authority and a still-current attribution; the
-    /// start claim stays exclusive to the armed claim. An exact replay
-    /// returns the original receipt without a new check.
-    // The owned transition route is not wired yet (E3 owned chain).
-    #[allow(dead_code)]
-    pub(crate) fn mutate_owned_worker_scoped(
+    /// Owned rail only (G05/E3): one worker transition in the owned entry's
+    /// checked transaction, which the caller commits, for the worker whose
+    /// owned `attribution` the engaged broker presented (the entry compared
+    /// its broker and incarnation). Only an owned source format admits it. A
+    /// creating transition requires the live execution authority and a
+    /// still-current attribution at `now`; the start claim stays exclusive to
+    /// the armed claim. An exact replay returns the original receipt.
+    pub(in crate::audit) fn mutate_owned_worker_in(
         &self,
-        access: &HumanSourceAccess<'_>,
+        tx: &CheckedTransaction<'_>,
         mutation: &WorkerMutationV1,
+        attribution: &crate::broker_registry::owned_reservation::OwnedReservationAttributionV1,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<MutationResultV1> {
         let input_hash = worker_transition::validate_input(mutation, &self.redactor)?;
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
-        let tx = self.begin_checked_scoped(&mut db, access, StoreOperationClass::Business)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !matches!(version, 14 | 15) {
+        if !supervision::owned_admission::owned_format(tx)? {
             return Err(ControlFailure::MigrationRequired.into());
         }
         tx.require_business_access()?;
-        if let Some((stored, record)) = load_operation(&tx, &mutation.operation_id)? {
-            let result = worker_transition::replay(mutation, &input_hash, &record, &stored)?;
-            self.commit_checked(tx)?;
-            return Ok(result);
+        if let Some((stored, record)) = load_operation(tx, &mutation.operation_id)? {
+            return worker_transition::replay(mutation, &input_hash, &record, &stored);
         }
-        let worker = load_worker(&tx, &mutation.worker_id)?.ok_or(ControlFailure::NotFound)?;
-        let (_, reservation) = supervision::owned_admission::worker_attribution(&tx, &worker)?
-            .ok_or(ControlFailure::Conflict)?;
-        let (_, _, attribution) = reservation.owned_admission()?;
-        let creating = matches!(
+        let worker = load_worker(tx, &mutation.worker_id)?.ok_or(ControlFailure::NotFound)?;
+        require_execution_step(tx, &mutation.transition)?;
+        if matches!(
             &mutation.transition,
             WorkerTransitionV1::Prepare
                 | WorkerTransitionV1::CreateIssued
                 | WorkerTransitionV1::Created { .. }
-        );
-        if creating {
-            if !tx.lease.active {
-                return Err(ControlFailure::SupervisionInactive.into());
-            }
-            supervision::owned_admission::require_current(
-                &tx,
-                &self.tenant_id,
-                attribution,
-                super::workload::capture_control_time(&tx)?.at(),
-            )?;
+        ) {
+            supervision::owned_admission::require_current(tx, &self.tenant_id, attribution, now)
+                .map_err(supervision::owned_admission::closed_as_conflict)?;
         }
-        conflict(!matches!(
-            &mutation.transition,
-            WorkerTransitionV1::StartClaim { .. }
-        ))?;
         if matches!(&mutation.transition, WorkerTransitionV1::CreateIssued) {
-            supervision::can_create(&tx, &worker)?;
+            supervision::can_create(tx, &worker)?;
         }
-        let record = worker_transition::build_record(worker, mutation, input_hash)?;
-        let stored = self.persist_control_record(&tx, &record, false)?;
-        self.commit_checked(tx)?;
+        let (stored, record) = self.persist_worker_transition(tx, worker, mutation, input_hash)?;
+        // Published only once the caller's commit succeeds.
         worker_transition::committed_result(&stored, &record)
     }
 }

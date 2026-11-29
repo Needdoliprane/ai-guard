@@ -45,8 +45,9 @@ fn uuid_field(value: &str) -> OwnedChecked<()> {
     registry_uuid(value).map_err(|_| Code::InvalidRequest)
 }
 
-/// Closed refusals of the reservation itself, distinct from the shared owned
-/// proof codes. The execution-set handler maps each one to its own code;
+/// Closed refusals of the owned reservation rail (the reservation, its worker
+/// transitions and its first claim), distinct from the shared owned proof
+/// codes. The execution-set handler maps each one to its own code;
 /// none of them commits anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnedReservationRefusalV1 {
@@ -54,11 +55,14 @@ pub enum OwnedReservationRefusalV1 {
     IdentityMismatch,
     /// This operation identity already holds other content.
     OperationConflict,
-    /// The session or the decision request already holds a worker.
+    /// The session or the decision request already holds a worker, or the
+    /// worker's state or rail does not admit the step: a worker of another
+    /// rail, or an owned reservation closed since it was reserved.
     StateConflict,
     /// The Session grant ended or its initiator lost `LaunchSession`.
     LaunchClosed,
-    /// The launch authority is not granted to this broker for its runtime.
+    /// The launch authority is not granted to this broker for its runtime, or
+    /// an owned worker is presented by another broker or incarnation.
     Forbidden,
     /// The execution authority (`lease.active`) is not live.
     SupervisionInactive,

@@ -588,6 +588,63 @@ impl OwnedReservationSetupForTest {
     }
 }
 
+/// Outcome of an owned worker step job.
+pub(crate) type StepOutcome = OwnedChecked<Result<MutationResultV1, Refusal>>;
+
+impl OwnedReservationSetupForTest {
+    /// One gate authentication of `token` and one owned worker step job of
+    /// tenant A, as the gateway runs them, each under its own read epoch.
+    fn step(
+        &self,
+        token: &str,
+        call: impl FnOnce(
+            &Store,
+            &HumanSourceAccess<'_>,
+            &OwnedBrokerWindow<'_>,
+            &OwnedRetainedSourceFacts,
+            &BrokerIdentityV1,
+        ) -> StepOutcome,
+    ) -> StepOutcome {
+        let native = &self.native;
+        let (generation, identity) = authenticated(native, "A", token)?;
+        let source = native.source("A");
+        let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        let window = OwnedBrokerWindow::new(generation, token);
+        call(native.store("A"), &access, &window, &facts, &identity)
+    }
+
+    /// The owned first-start claim presented by the broker of `token`.
+    pub(crate) fn claim_for_test(&self, token: &str, claim: &ArmedStartClaimV1) -> StepOutcome {
+        self.step(token, |store, access, window, facts, identity| {
+            store.owned_claim_armed_start(access, window, facts, identity, claim)
+        })
+    }
+
+    /// One owned worker transition presented by the broker of `token`.
+    pub(crate) fn transition_for_test(
+        &self,
+        token: &str,
+        mutation: &WorkerMutationV1,
+    ) -> StepOutcome {
+        self.step(token, |store, access, window, facts, identity| {
+            store.owned_mutate_worker(access, window, facts, identity, mutation)
+        })
+    }
+
+    /// Another current broker of tenant A, covering its own Docker authority.
+    pub(crate) fn other_broker_for_test(&self) -> &'static str {
+        enroll(
+            &self.native,
+            "A",
+            grant(&Uuid::new_v4().to_string(), BrokerRuntimeKindV1::Docker),
+            OTHER_BEARER,
+        )
+        .token
+    }
+}
+
 impl Store {
     pub(crate) fn owned_reservation_setup_for_test() -> OwnedReservationSetupForTest {
         let setup = Store::owned_reservation_setup_inactive_for_test();

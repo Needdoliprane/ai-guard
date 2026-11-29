@@ -1,24 +1,25 @@
 //! Owned claim chain on the shared development setup (fresh native Store15,
-//! execution authority from the native activation F after quiescence). Every
-//! step runs through a scoped Store entry under its own read epoch; the
-//! owned routes of these steps are not wired yet.
+//! execution authority from the native activation F after quiescence). The
+//! worker transitions and the first claim run through the owned entries with
+//! the presenting broker's proof; the helper steps run through their scoped
+//! Store entries. Each call runs under its own read epoch; the owned routes of
+//! these steps are not wired yet.
 use super::*;
 use crate::{
-    audit::OwnedRetainedSourceFacts,
-    broker_registry::{
-        BrokerRegistryFailureV1, owned_reservation::OwnedSupervisedReservationResultV1,
+    audit::{
+        OwnedRetainedSourceFacts,
+        broker_registry::owned_reservation::tests::OwnedReservationSetupForTest,
     },
-    control::ControlFailure,
+    broker_registry::{
+        BrokerRegistryFailureV1,
+        owned_reservation::{
+            OwnedReservationRefusalV1 as Refusal, OwnedSupervisedReservationResultV1,
+        },
+        owned_supervision::OwnedSupervisionErrorCodeV2 as Code,
+    },
     human_authority::{OwnedSourceToken, startup::HumanOwnedStartupBundle},
-    policy::Policy,
-    relay::RelayEndpointV1,
-    workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
 };
 use uuid::Uuid;
-
-const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 #[path = "../../../tests/support/relay_admission_fixture.rs"]
 #[allow(dead_code)]
@@ -54,22 +55,29 @@ fn head(bundle: &HumanOwnedStartupBundle) -> (i64, String) {
     audit_head(&bundle.stores[&source.source_id()].db.lock().unwrap()).unwrap()
 }
 
+/// One owned worker transition presented by the reservation's broker.
+fn transition(
+    setup: &OwnedReservationSetupForTest,
+    worker: &WorkerV1,
+    step: WorkerTransitionV1,
+) -> WorkerV1 {
+    setup
+        .transition_for_test(setup.broker.token, &seed::mutation(worker, step))
+        .unwrap()
+        .unwrap()
+        .worker
+}
+
 /// Prepare, verified import, creation and the worker arm of the reserved
 /// worker, then the exact claim that consumes the arm.
 fn armed(
-    bundle: &HumanOwnedStartupBundle,
+    setup: &OwnedReservationSetupForTest,
     reserved: &OwnedSupervisedReservationResultV1,
     intent_hash: &str,
 ) -> (ArmedStartClaimV1, WorkerV1) {
+    let bundle = setup.native.bundle();
     let mut worker = reserved.admission.worker.clone().unwrap();
-    worker = scoped(bundle, |store, access| {
-        store.mutate_owned_worker_scoped(
-            access,
-            &seed::mutation(&worker, WorkerTransitionV1::Prepare),
-        )
-    })
-    .unwrap()
-    .worker;
+    worker = transition(setup, &worker, WorkerTransitionV1::Prepare);
     let import_id = Uuid::new_v4();
     let import = seed::helper_arm(
         &worker,
@@ -140,29 +148,16 @@ fn armed(
         )
     })
     .unwrap();
-    worker = scoped(bundle, |store, access| {
-        store.mutate_owned_worker_scoped(
-            access,
-            &seed::mutation(&worker, WorkerTransitionV1::CreateIssued),
-        )
-    })
-    .unwrap()
-    .worker;
+    worker = transition(setup, &worker, WorkerTransitionV1::CreateIssued);
     let mut observed = seed::inspection(&worker);
     observed.container_id = format!("{:064x}", Uuid::new_v4().as_u128());
-    worker = scoped(bundle, |store, access| {
-        store.mutate_owned_worker_scoped(
-            access,
-            &seed::mutation(
-                &worker,
-                WorkerTransitionV1::Created {
-                    inspection: observed,
-                },
-            ),
-        )
-    })
-    .unwrap()
-    .worker;
+    worker = transition(
+        setup,
+        &worker,
+        WorkerTransitionV1::Created {
+            inspection: observed,
+        },
+    );
     let mut arm = seed::worker_arm(&worker, intent_hash);
     arm.clock.observed_utc = Some((chrono::Utc::now() - chrono::Duration::seconds(2)).to_rfc3339());
     let armed = scoped(bundle, |store, access| {
@@ -197,11 +192,12 @@ fn assert_claim_rereads_the_reservation() {
         setup.request.subject.broker_id.clone(),
         setup.request.subject.incarnation_id.clone(),
     );
-    let (claim, worker) = armed(setup.native.bundle(), &reserved, &intent);
-    let claimed = scoped(setup.native.bundle(), |store, access| {
-        store.claim_armed_start_scoped(access, &claim)
-    })
-    .unwrap();
+    let (claim, worker) = armed(&setup, &reserved, &intent);
+    let claimed = setup
+        .claim_for_test(setup.broker.token, &claim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.disposition, Some(ClaimDispositionV1::EmitOnce));
     assert_eq!(claimed.worker.state, WorkerStateV1::StartIssued);
     assert_eq!(
         claimed.worker.attempt.start_operation_id.as_deref(),
@@ -273,7 +269,7 @@ fn native_store15_claim_rereads_the_reservation_receipt_after_reopen() {
 fn assert_revocation_before_first_claim(revocation: Revocation) {
     let (setup, reserved) = Store::owned_reservation_reserved_for_test();
     let intent = setup.request.admission.intent_hash.clone();
-    let (claim, _) = armed(setup.native.bundle(), &reserved, &intent);
+    let (claim, _) = armed(&setup, &reserved, &intent);
     setup.revoke_for_test(match revocation {
         Revocation::SessionEnded => 0,
         Revocation::InitiatorWithdrawn => 1,
@@ -281,16 +277,21 @@ fn assert_revocation_before_first_claim(revocation: Revocation) {
         Revocation::BindingRevoked => 3,
     });
     let before = head(setup.native.bundle());
-    let error = scoped(setup.native.bundle(), |store, access| {
-        store.claim_armed_start_scoped(access, &claim)
-    })
-    .unwrap_err();
-    // A closed reservation is a deterministic conflict, never a retry.
-    assert_eq!(
-        error.downcast_ref::<ControlFailure>(),
-        Some(&ControlFailure::Conflict),
-        "{revocation:?}: {error:#}"
-    );
+    let outcome = setup.claim_for_test(setup.broker.token, &claim);
+    match revocation {
+        // A closed reservation is a deterministic conflict, never a retry.
+        Revocation::SessionEnded | Revocation::InitiatorWithdrawn => {
+            assert_eq!(
+                outcome.unwrap().unwrap_err(),
+                Refusal::StateConflict,
+                "{revocation:?}"
+            );
+        }
+        // A revoked broker no longer presents anything.
+        Revocation::GrantRevoked | Revocation::BindingRevoked => {
+            assert_eq!(outcome.unwrap_err(), Code::Forbidden, "{revocation:?}");
+        }
+    }
     assert_eq!(head(setup.native.bundle()), before, "{revocation:?}");
 }
 
@@ -312,4 +313,62 @@ fn native_store15_revoked_grant_closes_the_first_claim() {
 #[test]
 fn native_store15_revoked_binding_closes_the_first_claim() {
     assert_revocation_before_first_claim(Revocation::BindingRevoked);
+}
+
+/// Presenting broker (M2): another current broker of the same tenant can
+/// neither transition nor claim the owned worker, and the unproved scoped
+/// claim never claims it; each refusal leaves the audit head unchanged. The
+/// attributed broker then claims it.
+#[test]
+fn native_store15_another_broker_cannot_present_the_owned_worker() {
+    let (setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let intent = setup.request.admission.intent_hash.clone();
+    let other = setup.other_broker_for_test();
+    let reserved_worker = reserved.admission.worker.clone().unwrap();
+    let before = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .transition_for_test(
+                other,
+                &seed::mutation(&reserved_worker, WorkerTransitionV1::Prepare)
+            )
+            .unwrap()
+            .unwrap_err(),
+        Refusal::Forbidden
+    );
+    assert_eq!(head(setup.native.bundle()), before);
+
+    let (claim, _) = armed(&setup, &reserved, &intent);
+    let armed_head = head(setup.native.bundle());
+    assert_eq!(
+        setup.claim_for_test(other, &claim).unwrap().unwrap_err(),
+        Refusal::Forbidden
+    );
+    assert_eq!(head(setup.native.bundle()), armed_head);
+    let error = scoped(setup.native.bundle(), |store, access| {
+        store.claim_armed_start_scoped(access, &claim)
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<BrokerRegistryFailureV1>(),
+        Some(&BrokerRegistryFailureV1::PermissionDenied),
+        "{error:#}"
+    );
+    assert_eq!(head(setup.native.bundle()), armed_head);
+
+    let claimed = setup
+        .claim_for_test(setup.broker.token, &claim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.disposition, Some(ClaimDispositionV1::EmitOnce));
+    // The exact replay by the attributed broker returns the same receipt.
+    let replay = setup
+        .claim_for_test(setup.broker.token, &claim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        replay.disposition,
+        Some(ClaimDispositionV1::AlreadyConsumed)
+    );
+    assert_eq!(replay.receipt, claimed.receipt);
 }
