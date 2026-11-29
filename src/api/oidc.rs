@@ -50,9 +50,22 @@ struct Session {
     // It never authorizes a request and is unrelated to GatewayState indices.
     registry_tenants: Option<VerifiedRegistryTenants>,
     /// Owned only: the tenant part Auth5 charged with this session, read back
-    /// at admission. Its owed close is keyed by it; `None` owes every tenant.
+    /// at admission. Its owed close is keyed by it; `None` (unattributed)
+    /// holds back no tenant's admissions and is reported instead.
     capacity_tenant: Option<RegistryTenantKey>,
 }
+/// Identity-axis configuration keys of the owned close debt, in order: the
+/// state (`none`, `owed`, `latched`), the owed count, the unattributed count,
+/// the unattributed closes not retained, the oldest age in seconds, and the
+/// last failure reason.
+pub(super) const OWNED_CLOSE_DEBT_KEYS: [&str; 6] = [
+    "oidc_close_debt",
+    "oidc_close_debt_count",
+    "oidc_close_debt_unattributed",
+    "oidc_close_debt_unattributed_dropped",
+    "oidc_close_debt_oldest_age_seconds",
+    "oidc_close_debt_last_failure",
+];
 /// Admitted sessions one gateway process registers at once.
 const REGISTRY_SESSION_CAPACITY: usize = 4096;
 /// Absolute lifetime of an admitted session, whatever its token says.
@@ -141,10 +154,13 @@ struct Registry {
     /// and sessions left durably Active at startup. Only the admissions whose
     /// memberships include the charged tenant wait for them.
     owned_close_debt: Vec<gateway::OwnedCloseDebt>,
-    /// Charged tenants with a close beyond the bound, not retained: their
-    /// owned admissions stay refused for the life of this process.
+    /// Charged tenants with a close beyond their share of the bound, not
+    /// retained: their owned admissions stay refused for the life of this
+    /// process. No other tenant is latched by them.
     owned_close_latched: Vec<registry::RegistryTenantKey>,
-    owned_close_latched_all: bool,
+    /// Unattributed closes beyond their share, not retained; their sessions
+    /// stay durably Active until a later startup reconciles them.
+    owned_close_unattributed_dropped: u64,
     owned_close_last_failure: Option<gateway::CloseDebtReason>,
 }
 
@@ -285,6 +301,9 @@ pub struct OidcGateway {
     registry: Mutex<Registry>,
     #[cfg(test)]
     admission_test_now: Mutex<Option<Instant>>,
+    /// Test-only: every read-back of an admission's charged tenant fails.
+    #[cfg(test)]
+    charged_tenant_read_fault: std::sync::atomic::AtomicBool,
     cleanup_slots: Arc<tokio::sync::Semaphore>,
 }
 impl OidcGateway {
@@ -349,6 +368,40 @@ impl OidcGateway {
         Ok(gateway)
     }
 
+    /// The owned close debt of this process for an authorized administrator,
+    /// as decimal counts and closed words under `OWNED_CLOSE_DEBT_KEYS`;
+    /// `None` when the registry cannot be read. Never a session or a person.
+    pub(super) fn owned_close_debt_entries(&self) -> Option<[(&'static str, String); 6]> {
+        let registry = self.registry.lock().ok()?;
+        let status = gateway::owned_close_debt_status(&registry);
+        let state = if status.latched {
+            "latched"
+        } else if status.count > 0 || status.unattributed_dropped > 0 {
+            "owed"
+        } else {
+            "none"
+        };
+        Some([
+            (OWNED_CLOSE_DEBT_KEYS[0], state.into()),
+            (OWNED_CLOSE_DEBT_KEYS[1], status.count.to_string()),
+            (OWNED_CLOSE_DEBT_KEYS[2], status.unattributed.to_string()),
+            (
+                OWNED_CLOSE_DEBT_KEYS[3],
+                status.unattributed_dropped.to_string(),
+            ),
+            (
+                OWNED_CLOSE_DEBT_KEYS[4],
+                status
+                    .oldest_age_seconds
+                    .map_or_else(|| "none".into(), |age| age.to_string()),
+            ),
+            (
+                OWNED_CLOSE_DEBT_KEYS[5],
+                status.last_failure.unwrap_or("none").into(),
+            ),
+        ])
+    }
+
     /// Record the closes owed since startup, best effort and bounded, under a
     /// non-waiting exclusive epoch; whatever remains is settled later.
     pub(super) fn settle_owned_startup(&self, owned: &human_sources::OwnedHumanGateway) {
@@ -408,6 +461,8 @@ impl OidcGateway {
             }),
             #[cfg(test)]
             admission_test_now: Mutex::new(None),
+            #[cfg(test)]
+            charged_tenant_read_fault: std::sync::atomic::AtomicBool::new(false),
             cleanup_slots: Arc::new(tokio::sync::Semaphore::new(32)),
         })
     }
@@ -643,11 +698,12 @@ async fn cli_profile(State(state): State<GatewayState>) -> ApiResult<Json<Value>
                     let mut profile = cli_profile_json(&state);
                     profile.0["native_admission_available"] = Value::Bool(false);
                     if let Some(oidc) = &state.oidc {
-                        // Counts, an age and a reason only: never a session
-                        // or a person. Served here: the owned OIDC profile
-                        // refuses /auth/oidc/status.
+                        // Anonymous: whether a close is owed and whether a
+                        // tenant is latched, nothing more. Served here: the
+                        // owned OIDC profile refuses /auth/oidc/status.
                         let registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
-                        profile.0["owned_close_debt"] = gateway::owned_close_debt_status(&registry);
+                        profile.0["owned_close_debt"] =
+                            gateway::owned_close_debt_presence(&registry);
                     }
                     Ok(profile)
                 })

@@ -1490,6 +1490,7 @@ async fn an_owed_close_holds_back_only_its_own_tenants_admissions() -> anyhow::R
     )
     .await?
     .1;
+    let records = owned_records(&_state)?;
     let refused = call(
         &native,
         "/auth/oidc/admit",
@@ -1501,13 +1502,15 @@ async fn an_owed_close_holds_back_only_its_own_tenants_admissions() -> anyhow::R
         error_code(&refused),
         (StatusCode::SERVICE_UNAVAILABLE, json!("audit_unavailable"))
     );
+    // Refused before its durable intention: the attempt wrote nothing.
+    assert_eq!(owned_records(&_state)?, records);
     {
         let registry = oidc.registry.lock().unwrap();
         assert_eq!(registry.owned_close_debt.len(), 1);
         let status = owned_close_debt_status(&registry);
-        assert_eq!(status["count"], 1);
-        assert_eq!(status["last_failure"], "durable_state_unsettled");
-        assert_eq!(status["latched"], false);
+        assert_eq!(status.count, 1);
+        assert_eq!(status.last_failure, Some("durable_state_unsettled"));
+        assert!(!status.latched);
     }
     oidc.registry.lock().unwrap().owned_close_debt.clear();
     admit_native_session(&public, &native, &token("reader", "after-a")).await?;
@@ -1827,7 +1830,7 @@ async fn owned_startup_closes_every_session_a_previous_process_left_active() -> 
         let profile = call(&public, "/auth/oidc/cli-profile", None, None).await?.1;
         assert_eq!(
             profile["owned_close_debt"],
-            json!({"count":0,"oldest_age_seconds":null,"last_failure":null,"latched":false}),
+            json!({"owed":false,"latched":false}),
             "{profile}"
         );
         owned_records(&state)?
@@ -1919,11 +1922,30 @@ async fn an_owned_logout_past_its_bounded_wait_owes_a_write_gate_busy_close() ->
         closed,
         json!({"version":1,"local_session":"closed","provider_logout":"not_attempted","audit":"unavailable"})
     );
+    // Anonymous: only that a close is owed; the reason is the administrator's.
     let profile = call(&public, "/auth/oidc/cli-profile", None, None).await?.1;
-    assert_eq!(profile["owned_close_debt"]["count"], 1, "{profile}");
     assert_eq!(
-        profile["owned_close_debt"]["last_failure"],
-        "write_gate_busy"
+        profile["owned_close_debt"],
+        json!({"owed":true,"latched":false}),
+        "{profile}"
+    );
+    let entries = oidc.owned_close_debt_entries().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .take(4)
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>(),
+        vec![
+            "oidc_close_debt=owed",
+            "oidc_close_debt_count=1",
+            "oidc_close_debt_unattributed=0",
+            "oidc_close_debt_unattributed_dropped=0"
+        ]
+    );
+    assert_eq!(
+        entries[5],
+        ("oidc_close_debt_last_failure", "write_gate_busy".to_owned())
     );
     assert_eq!(owned_session_state(&state, id)?, Some(SessionState::Active));
     assert_eq!(
@@ -2021,13 +2043,14 @@ fn unbacked_debt(owner: Option<RegistryTenantKey>) -> OwnedCloseDebt {
     }
 }
 
-/// The admission gate's branches: a debt charged to one tenant holds back only
-/// the admissions that include it, a debt owed for every tenant (`None`) and
-/// the all-tenant latch hold back everyone, and an admission without verified
-/// tenants waits for any debt or latch. Beyond the bound, only the owing
-/// tenant is latched.
+/// The admission gate's branches: a close charged to one tenant holds back
+/// only the admissions that include it, an unattributed close (`None`) holds
+/// back none, and an admission without verified tenants waits for any charged
+/// close or latch. Each tenant, and the unattributed closes, has its own share
+/// of the bound: beyond it only that tenant is latched, never another, and an
+/// unattributed close is dropped and counted.
 #[test]
-fn the_close_debt_gate_follows_the_charged_tenant_and_its_latches() {
+fn the_close_debt_gate_follows_the_charged_tenant_and_its_share() {
     let limits = RegistryTenantLimits::new(["tenant-a".to_owned(), "tenant-b".to_owned()]).unwrap();
     let a = limits
         .verified_memberships(&["tenant-a".to_owned()])
@@ -2057,7 +2080,16 @@ fn the_close_debt_gate_follows_the_charged_tenant_and_its_latches() {
     assert_eq!(gate(&registry), [true, true, false, true]);
     registry.owned_close_debt.clear();
     owe_owned_close(&mut registry, unbacked_debt(None));
-    assert_eq!(gate(&registry), [true; 4]);
+    assert_eq!(
+        gate(&registry),
+        [false; 4],
+        "an unattributed close gates nothing"
+    );
+    assert_eq!(owned_close_debt_status(&registry).unattributed, 1);
+    assert_eq!(
+        owned_close_debt_presence(&registry),
+        json!({"owed":true,"latched":false})
+    );
     registry.owned_close_debt.clear();
     // One close per session, whatever its intention.
     let first = unbacked_debt(Some(key_b));
@@ -2067,22 +2099,145 @@ fn the_close_debt_gate_follows_the_charged_tenant_and_its_latches() {
     owe_owned_close(&mut registry, again);
     assert_eq!(registry.owned_close_debt.len(), 1);
     registry.owned_close_debt.clear();
-    while registry.owned_close_debt.len() < OWNED_CLOSE_DEBT_CAPACITY {
-        registry.owned_close_debt.push(unbacked_debt(Some(key_b)));
+    // Two tenants and the unattributed closes share the bound in thirds.
+    let share = OWNED_CLOSE_DEBT_CAPACITY / 3;
+    for _ in 0..share {
+        owe_owned_close(&mut registry, unbacked_debt(Some(key_b)));
     }
+    assert_eq!(registry.owned_close_debt.len(), share);
+    assert!(registry.owned_close_latched.is_empty());
+    // B's backlog fills only B's share: A still owes below its own.
     owe_owned_close(&mut registry, unbacked_debt(Some(key_a)));
-    assert_eq!(registry.owned_close_debt.len(), OWNED_CLOSE_DEBT_CAPACITY);
-    assert_eq!(registry.owned_close_latched, vec![key_a]);
-    assert!(!registry.owned_close_latched_all);
-    registry.owned_close_debt.clear();
-    assert_eq!(gate(&registry), [true, true, false, true]);
-    assert_eq!(owned_close_debt_status(&registry)["latched"], true);
-    registry.owned_close_latched.clear();
-    while registry.owned_close_debt.len() < OWNED_CLOSE_DEBT_CAPACITY {
-        registry.owned_close_debt.push(unbacked_debt(Some(key_b)));
+    assert!(registry.owned_close_latched.is_empty());
+    owe_owned_close(&mut registry, unbacked_debt(Some(key_b)));
+    assert_eq!(registry.owned_close_latched, vec![key_b]);
+    assert_eq!(registry.owned_close_debt.len(), share + 1);
+    for _ in 0..share {
+        owe_owned_close(&mut registry, unbacked_debt(None));
     }
     owe_owned_close(&mut registry, unbacked_debt(None));
-    assert!(registry.owned_close_latched_all);
+    assert_eq!(registry.owned_close_unattributed_dropped, 1);
+    assert_eq!(registry.owned_close_latched, vec![key_b]);
     registry.owned_close_debt.clear();
-    assert_eq!(gate(&registry), [true; 4]);
+    assert_eq!(gate(&registry), [true, false, true, true]);
+    assert_eq!(
+        owned_close_debt_presence(&registry),
+        json!({"owed":true,"latched":true})
+    );
+}
+
+/// A failed read-back of an admission's charged tenant never owes for every
+/// tenant: a single membership names the charged tenant, and a session with
+/// several stays unattributed, gates no admission and is reported, then
+/// settled by the next logout.
+#[tokio::test]
+async fn an_unread_charged_tenant_never_holds_back_every_tenant() -> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare_with(&root, 16, false, |manifest, issuer| {
+        manifest["tenants"][1]["identities"] = json!([
+            {"principal":{"kind":"human_oidc","issuer":issuer,"subject":"dual"},
+             "display_name":"Fixture Dual Reader","capabilities":["read_metadata"]}]);
+        manifest["tenants"][0]["identities"]
+            .as_array_mut()
+            .unwrap()
+            .push(
+                json!({"principal":{"kind":"human_oidc","issuer":issuer,"subject":"dual"},
+                "display_name":"Fixture Dual Reader","capabilities":["read_metadata"]}),
+            );
+    })?;
+    let token = |subject: &str, id: &str| {
+        controlled::signed_token(&issuer, &client, subject, None, &["reader"], id, 300)
+    };
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    oidc.charged_tenant_read_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let single = token("reader", "single");
+    let dual = token("dual", "dual");
+    admit_native_session(&public, &native, &single).await?;
+    let session = admit_native_session(&public, &native, &dual).await?;
+    let id = Uuid::parse_str(session["authentication_id"].as_str().unwrap())?;
+    oidc.charged_tenant_read_fault
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let a = {
+        let registry = oidc.registry.lock().unwrap();
+        let a = registry
+            .tenant_limits
+            .as_ref()
+            .unwrap()
+            .verified_memberships(&["tenant-a".to_owned()])
+            .unwrap()
+            .keys()
+            .next();
+        let owner = |raw: &str| {
+            registry
+                .sessions
+                .values()
+                .find(|session| session.proof.digest == raw_digest(raw))
+                .unwrap()
+                .capacity_tenant
+        };
+        assert_eq!(
+            owner(&single),
+            a,
+            "a single membership names the charged tenant"
+        );
+        assert_eq!(owner(&dual), None, "several memberships stay unattributed");
+        a
+    };
+    assert!(a.is_some());
+    // The dual session's logout cannot record its close: it is owed, unattributed.
+    oidc.audit.set_test_append_fault(true);
+    let (status, closed) = call(
+        &native,
+        "/auth/oidc/logout",
+        Some(&dual),
+        Some(json!({"version":1,"authentication_id":id,"generation":1})),
+    )
+    .await?;
+    oidc.audit.set_test_append_fault(false);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(closed["audit"], "unavailable");
+    {
+        let registry = oidc.registry.lock().unwrap();
+        let status = owned_close_debt_status(&registry);
+        assert_eq!((status.count, status.unattributed), (1, 1));
+    }
+    // No admission waits for it, in either tenant, and it is reported.
+    admit_native_session(&public, &native, &token("reader", "next-a")).await?;
+    admit_native_session(&public, &native, &token("dual", "dual-again")).await?;
+    assert_eq!(
+        oidc.owned_close_debt_entries().unwrap()[2],
+        ("oidc_close_debt_unattributed", "1".to_owned())
+    );
+    // The next logout settles every owed close, the unattributed one included.
+    let single_id = oidc
+        .registry
+        .lock()
+        .unwrap()
+        .sessions
+        .values()
+        .find(|session| session.proof.digest == raw_digest(&single))
+        .unwrap()
+        .binding
+        .session_id;
+    let (status, closed) = call(
+        &native,
+        "/auth/oidc/logout",
+        Some(&single),
+        Some(json!({"version":1,"authentication_id":single_id,"generation":1})),
+    )
+    .await?;
+    assert_eq!(
+        (status, closed["audit"].clone()),
+        (StatusCode::OK, json!("recorded"))
+    );
+    assert!(oidc.registry.lock().unwrap().owned_close_debt.is_empty());
+    assert_eq!(
+        owned_session_state(&state, id)?,
+        Some(SessionState::Closed {
+            reason: Reason::UserRequested
+        })
+    );
+    Ok(())
 }

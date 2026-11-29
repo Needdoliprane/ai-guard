@@ -811,13 +811,23 @@ fn install_until(
             // access opens. Expired sessions become owed first. Settlement is
             // best effort, bounded and limited to this admission's tenants;
             // the registry gate below refuses it only while one of them owes.
-            sweep_expired_owned(state, oidc);
-            settle_owned_close_debt(
-                oidc,
-                owned,
-                SettleScope::Tenants(observation.tenant_ids.as_slice()),
-                SETTLE_LIMIT,
-            );
+            let scope = SettleScope::Tenants(observation.tenant_ids.as_slice());
+            sweep_expired_owned(state, oidc, &scope);
+            settle_owned_close_debt(oidc, owned, scope, SETTLE_LIMIT);
+            // A tenant that still owes refuses here, before this admission's
+            // durable intention: the refused attempt writes nothing. The gate
+            // under the registry lock below closes the race with a logout.
+            let owing = {
+                let registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
+                let tenants = registry
+                    .tenant_limits
+                    .as_ref()
+                    .and_then(|limits| limits.verified_memberships(&observation.tenant_ids).ok());
+                tenants.is_some_and(|tenants| owes_owned_close(&registry, Some(&tenants)))
+            };
+            if owing {
+                return Err(audit_unavailable());
+            }
         }
         unscoped = observation.tenant_ids.is_empty();
         preflight_failure = observation.failure;
@@ -1076,19 +1086,16 @@ fn install_until(
         None => oidc.audit.admit_session(terminal, binding.clone()),
     }
     .map_err(audit_failure)?;
-    // Owned: read back the tenant part Auth5 charged; this session's owed
-    // close is keyed by it (`None` if unreadable: it then owes every tenant).
+    // Owned: the tenant part Auth5 charged; this session's owed close is
+    // keyed by it.
     let capacity_tenant = owned.and_then(|owned| {
-        let access = crate::audit::authentication::AuthenticationSourceAccess::write(
-            &owned.epoch,
-            owned.source,
+        charged_tenant(
+            oidc,
+            &registry,
+            owned,
+            session_id,
+            registry_tenants.as_ref(),
         )
-        .ok()?;
-        let tenant = oidc
-            .audit
-            .session_tenant_owned(&access, session_id)
-            .ok()??;
-        tenant_key(&registry, &tenant)
     });
     if let Some(owned) = owned
         && let Err(error) = owned.check()
@@ -3029,11 +3036,13 @@ enum LogoutPreparation {
     Complete(Json<Value>),
     Ready(Box<LogoutReady>),
 }
-/// Bound of owned closes owed at once in this process. A logout, the expiry
-/// sweep or the startup reconciliation (every session a previous process left
-/// durably Active) can owe more: beyond the bound, the owing tenant is latched
-/// and admits no new owned session for the life of this process. Its closes
-/// not retained stay durably Active until a later startup reconciles them.
+/// Bound of owned closes owed at once in this process, shared equally: one
+/// share per plan tenant and one for unattributed closes. A logout, the
+/// expiry sweep or the startup reconciliation (every session a previous
+/// process left durably Active) can owe more than a share: beyond its own
+/// share, a tenant is latched and admits no new owned session for the life of
+/// this process; another tenant's backlog never latches it. Closes beyond a
+/// share are not retained and stay durably Active until a later startup.
 const OWNED_CLOSE_DEBT_CAPACITY: usize = REGISTRY_SESSION_CAPACITY + 256;
 /// Closes one owned admission or logout settles at most, and expired sessions
 /// one sweep retires at most, so that settlement stays within its caller's
@@ -3111,8 +3120,9 @@ pub(super) struct OwnedCloseDebt {
     binding: SessionBinding,
     intention: AuthenticationRecordV1,
     kind: CloseKind,
-    /// The tenant part Auth5 charged with the session; `None` owes for every
-    /// tenant. Only admissions whose memberships include it wait.
+    /// The tenant part Auth5 charged with the session. Only admissions whose
+    /// memberships include it wait. `None` (unattributed) holds back no
+    /// admission: it is reported, and settled by logouts and startup.
     owner: Option<RegistryTenantKey>,
     since: Instant,
     reason: CloseDebtReason,
@@ -3144,13 +3154,37 @@ impl OwnedCloseDebt {
     }
 }
 
-/// Which owed closes one settlement may record.
+/// Which owed closes, and which expired sessions, one settlement may handle.
 pub(super) enum SettleScope<'a> {
-    /// Every owed close: a logout, or the startup reconciliation.
+    /// Every one: a logout, or the startup reconciliation.
     Every,
-    /// An admission: the closes owed by these verified membership tenants,
-    /// and those owed for every tenant. Another tenant's debt is not its work.
+    /// An admission: only those charged to these verified membership tenants.
+    /// Another tenant's debt, or an unattributed one, is not its work.
     Tenants(&'a [String]),
+}
+
+/// The registry keys a scope covers; `None` covers every tenant and the
+/// unattributed closes.
+fn scope_keys(registry: &Registry, scope: &SettleScope<'_>) -> Option<Vec<RegistryTenantKey>> {
+    match scope {
+        SettleScope::Every => None,
+        SettleScope::Tenants(tenants) => Some(
+            registry
+                .tenant_limits
+                .as_ref()
+                .and_then(|limits| limits.verified_memberships(tenants).ok())
+                .map(|scope| scope.keys().collect())
+                .unwrap_or_default(),
+        ),
+    }
+}
+
+/// Whether `owner` belongs to the scope these keys describe.
+fn in_scope(keys: Option<&[RegistryTenantKey]>, owner: Option<RegistryTenantKey>) -> bool {
+    match keys {
+        None => true,
+        Some(keys) => owner.is_some_and(|owner| keys.contains(&owner)),
+    }
 }
 
 /// The registry key of one tenant of the verified plan, if it has one.
@@ -3162,6 +3196,42 @@ fn tenant_key(registry: &Registry, tenant: &str) -> Option<RegistryTenantKey> {
         .ok()?
         .keys()
         .next()
+}
+
+/// The tenant part Auth5 charged with a just admitted session, read back under
+/// the admission's own epoch, with one retry. If both reads fail, a session
+/// whose verified memberships name exactly one tenant was charged to it;
+/// otherwise the session stays unattributed (`None`), which holds back no
+/// tenant and is reported.
+fn charged_tenant(
+    oidc: &OidcGateway,
+    registry: &Registry,
+    write: &OwnedAuthenticationWrite<'_>,
+    session_id: Uuid,
+    memberships: Option<&VerifiedRegistryTenants>,
+) -> Option<RegistryTenantKey> {
+    for _ in 0..2 {
+        #[cfg(test)]
+        if oidc
+            .charged_tenant_read_fault
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            continue;
+        }
+        let read = crate::audit::authentication::AuthenticationSourceAccess::write(
+            &write.epoch,
+            write.source,
+        )
+        .and_then(|access| oidc.audit.session_tenant_owned(&access, session_id));
+        if let Ok(tenant) = read {
+            return tenant.and_then(|tenant| tenant_key(registry, &tenant));
+        }
+    }
+    let mut keys = memberships?.keys();
+    match (keys.next(), keys.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 /// Record one owned close: the intention, then the close of that exact
@@ -3197,10 +3267,21 @@ fn record_owned_close(
     Ok(())
 }
 
+/// Owed closes one tenant, or the unattributed ones, may hold at once: an
+/// equal share of the bound, one per plan tenant and one for unattributed.
+fn owed_close_share(registry: &Registry) -> usize {
+    let tenants = registry
+        .tenant_limits
+        .as_ref()
+        .map_or(0, |limits| limits.count());
+    (OWNED_CLOSE_DEBT_CAPACITY / (tenants + 1)).max(1)
+}
+
 /// Register a close as owed in the registry section that removed its session,
 /// before any durable attempt: an admission that takes the registry later
-/// already sees it. A session owes at most one close. Beyond the bound, the
-/// owing tenant (every tenant for `None`) is latched, never the others.
+/// already sees it. A session owes at most one close. Beyond its owner's
+/// share, the close is not retained: a charged tenant is latched, never
+/// another; an unattributed close is counted as dropped.
 pub(super) fn owe_owned_close(registry: &mut Registry, debt: OwnedCloseDebt) {
     if registry.owned_close_debt.iter().any(|owed| {
         owed.intention.operation_id == debt.intention.operation_id
@@ -3208,7 +3289,12 @@ pub(super) fn owe_owned_close(registry: &mut Registry, debt: OwnedCloseDebt) {
     }) {
         return;
     }
-    if registry.owned_close_debt.len() < OWNED_CLOSE_DEBT_CAPACITY {
+    let held = registry
+        .owned_close_debt
+        .iter()
+        .filter(|owed| owed.owner == debt.owner)
+        .count();
+    if held < owed_close_share(registry) {
         registry.owned_close_debt.push(debt);
         return;
     }
@@ -3218,31 +3304,35 @@ pub(super) fn owe_owned_close(registry: &mut Registry, debt: OwnedCloseDebt) {
                 registry.owned_close_latched.push(tenant);
             }
         }
-        None => registry.owned_close_latched_all = true,
+        None => {
+            registry.owned_close_unattributed_dropped =
+                registry.owned_close_unattributed_dropped.saturating_add(1);
+        }
     }
 }
 
-/// Whether an owned admission for these registry tenants must wait for an
-/// owed close: one charged to a tenant it is a member of, one owed for every
-/// tenant, or a latch. Without verified tenants, any debt or latch holds it.
+/// Whether an owned admission for these registry tenants must wait: a close
+/// charged to a tenant it is a member of, or that tenant's latch. Without
+/// verified tenants, any charged close or latch holds it. Unattributed closes
+/// hold back no admission.
 fn owes_owned_close(registry: &Registry, tenants: Option<&VerifiedRegistryTenants>) -> bool {
-    let Some(tenants) = tenants else {
-        return !registry.owned_close_debt.is_empty()
-            || registry.owned_close_latched_all
-            || !registry.owned_close_latched.is_empty();
+    let owes = |key: RegistryTenantKey| {
+        registry.owned_close_latched.contains(&key)
+            || registry
+                .owned_close_debt
+                .iter()
+                .any(|owed| owed.owner == Some(key))
     };
-    registry.owned_close_latched_all
-        || registry
-            .owned_close_debt
-            .iter()
-            .any(|owed| owed.owner.is_none())
-        || tenants.keys().any(|key| {
-            registry.owned_close_latched.contains(&key)
+    match tenants {
+        Some(tenants) => tenants.keys().any(owes),
+        None => {
+            !registry.owned_close_latched.is_empty()
                 || registry
                     .owned_close_debt
                     .iter()
-                    .any(|owed| owed.owner == Some(key))
-        })
+                    .any(|owed| owed.owner.is_some())
+        }
+    }
 }
 
 /// The startup reconciliation's debt: each session a previous process left
@@ -3346,24 +3436,11 @@ pub(super) fn settle_owned_close_debt(
             .registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let keys: Option<Vec<RegistryTenantKey>> = match scope {
-            SettleScope::Every => None,
-            SettleScope::Tenants(tenants) => Some(
-                registry
-                    .tenant_limits
-                    .as_ref()
-                    .and_then(|limits| limits.verified_memberships(tenants).ok())
-                    .map(|scope| scope.keys().collect())
-                    .unwrap_or_default(),
-            ),
-        };
+        let keys = scope_keys(&registry, &scope);
         registry
             .owned_close_debt
             .iter()
-            .filter(|owed| {
-                keys.as_ref()
-                    .is_none_or(|keys| owed.owner.is_none_or(|owner| keys.contains(&owner)))
-            })
+            .filter(|owed| in_scope(keys.as_deref(), owed.owner))
             .take(limit)
             .map(|owed| (owed.binding.clone(), owed.intention.clone(), owed.kind))
             .collect()
@@ -3384,16 +3461,20 @@ pub(super) fn settle_owned_close_debt(
     }
 }
 
-/// Retire at most `SETTLE_LIMIT` admitted owned sessions that are no longer
-/// fresh (token expiry, absolute age or idle bound): their access and
-/// contexts end and each one is owed its Expired close, which the caller then
-/// settles. There is no other owned reap. Memory only.
-fn sweep_expired_owned(state: &GatewayState, oidc: &OidcGateway) {
+/// Retire at most `SETTLE_LIMIT` admitted owned sessions in `scope` that are
+/// no longer fresh (token expiry, absolute age or idle bound): their access
+/// and contexts end and each one is owed its Expired close, which the caller
+/// then settles. An admission sweeps only the sessions charged to its own
+/// tenants. There is no other owned reap: expiry is made durable lazily, by
+/// the next owned admission of the tenant, the next logout, or a startup.
+/// Memory only.
+fn sweep_expired_owned(state: &GatewayState, oidc: &OidcGateway, scope: &SettleScope<'_>) {
     let retired: Vec<OidcHumanProof> = {
         let mut registry = oidc
             .registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys = scope_keys(&registry, scope);
         let expired: Vec<String> = registry
             .sessions
             .iter()
@@ -3402,6 +3483,7 @@ fn sweep_expired_owned(state: &GatewayState, oidc: &OidcGateway) {
                     && !session.rotating
                     && session.pending_refresh.is_none()
                     && !session_fresh(session)
+                    && in_scope(keys.as_deref(), session.capacity_tenant)
             })
             .map(|(id, _)| id.clone())
             .take(SETTLE_LIMIT)
@@ -3431,18 +3513,49 @@ fn sweep_expired_owned(state: &GatewayState, oidc: &OidcGateway) {
     }
 }
 
-/// Non-identifying diagnostics of the owed closes of this process.
-pub(super) fn owned_close_debt_status(registry: &Registry) -> Value {
+/// The anonymous diagnostic: whether an owned close is owed and whether a
+/// tenant is latched. No count, age, reason, session or person.
+pub(super) fn owned_close_debt_presence(registry: &Registry) -> Value {
     json!({
-        "count": registry.owned_close_debt.len(),
-        "oldest_age_seconds": registry
+        "owed": !registry.owned_close_debt.is_empty()
+            || registry.owned_close_unattributed_dropped > 0,
+        "latched": !registry.owned_close_latched.is_empty(),
+    })
+}
+
+/// The detailed diagnostic of the owed closes of this process, for an
+/// authorized administrator: counts, the oldest age and the last reason;
+/// never a session or a person.
+pub(super) fn owned_close_debt_status(registry: &Registry) -> OwnedCloseDebtStatus {
+    OwnedCloseDebtStatus {
+        count: registry.owned_close_debt.len(),
+        unattributed: registry
+            .owned_close_debt
+            .iter()
+            .filter(|owed| owed.owner.is_none())
+            .count(),
+        unattributed_dropped: registry.owned_close_unattributed_dropped,
+        oldest_age_seconds: registry
             .owned_close_debt
             .iter()
             .map(|owed| owed.since.elapsed().as_secs())
             .max(),
-        "last_failure": registry.owned_close_last_failure.map(CloseDebtReason::as_str),
-        "latched": registry.owned_close_latched_all || !registry.owned_close_latched.is_empty(),
-    })
+        last_failure: registry
+            .owned_close_last_failure
+            .map(CloseDebtReason::as_str),
+        latched: !registry.owned_close_latched.is_empty(),
+    }
+}
+
+/// See `owned_close_debt_status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OwnedCloseDebtStatus {
+    pub count: usize,
+    pub unattributed: usize,
+    pub unattributed_dropped: u64,
+    pub oldest_age_seconds: Option<u64>,
+    pub last_failure: Option<&'static str>,
+    pub latched: bool,
 }
 
 fn owned_logout_candidate(oidc: &OidcGateway, body: &Logout, raw: Option<&str>) -> bool {
@@ -3539,7 +3652,7 @@ fn owned_native_logout(
     let audit = match attempt {
         Ok(Some(write)) => {
             retire_owned_close(oidc, intention.operation_id);
-            sweep_expired_owned(state, oidc);
+            sweep_expired_owned(state, oidc, &SettleScope::Every);
             settle_owned_close_debt(oidc, &write, SettleScope::Every, SETTLE_LIMIT);
             "recorded"
         }

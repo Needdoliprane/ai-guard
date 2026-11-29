@@ -83,13 +83,17 @@ reads identity and resources and prepares and launches sessions with the
 local mode's authorization; messages and conversation stay local-only.
 Logout removes access first, even when the audit is unavailable or the
 write epoch stays busy; the close is then owed and recorded by the next
-owned admission or logout. An expired session is closed by the next owned
-admission or logout, and the gateway closes at startup every session a
-previous process left durably `Active`. An owed close is held by the tenant
-charged with the session: only admissions that include that tenant wait for
-it, and `/auth/oidc/cli-profile` reports the debt without naming a session or
-a person. While a logout waits for its epoch (250 ms at most), a concurrent
-read can be refused: retry it. [Admitted OIDC
+owned admission or logout. Expiry is made durable lazily: an expired
+session's bearer is refused at once, and its close is recorded by the next
+owned admission of one of its tenants, the next logout or the next startup,
+which closes every session a previous process left durably `Active`. An owed
+close is held by the tenant charged with the session: only admissions that
+include that tenant wait for it, a refused admission writes nothing, and one
+tenant's backlog never latches another. `/auth/oidc/cli-profile` only says
+whether a close is owed and whether a tenant is latched; counts, the oldest
+age and the last reason are for an administrator reading the configuration.
+While a logout waits for its epoch (250 ms at most), a concurrent read can be
+refused: retry it. [Admitted OIDC
 session](../../api.md#session-oidc-native-admise-sur-un-profil-owned--admitted-native-oidc-session-on-an-owned-profile)
 
 ## SSO reference and historical procedures

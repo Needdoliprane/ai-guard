@@ -257,7 +257,7 @@ pub(super) async fn configuration(
             None => ("rust_policy_only", "default"),
         };
         let oidc = state.oidc.as_ref();
-        let entries = vec![
+        let mut entries = vec![
             entry(
                 A::Build,
                 "product_version",
@@ -340,6 +340,30 @@ pub(super) async fn configuration(
             entry(A::Egress, "mode", "unknown", P::Unknown),
             entry(A::Providers, "availability", "unknown", P::Unknown),
         ];
+        // The owned OIDC close debt of this gateway process: counts, an age
+        // and a reason, never a session or a person. The anonymous CLI
+        // profile only says whether a close is owed and whether a tenant is
+        // latched.
+        let close_debt_keys = super::super::oidc::OWNED_CLOSE_DEBT_KEYS;
+        match (&state.owned_human, oidc) {
+            (Some(_), Some(oidc)) => match oidc.owned_close_debt_entries() {
+                Some(words) => entries.extend(
+                    words
+                        .iter()
+                        .map(|(key, value)| entry(A::Identity, key, value, P::Derived)),
+                ),
+                None => entries.extend(
+                    close_debt_keys
+                        .iter()
+                        .map(|key| entry(A::Identity, key, "unknown", P::Unknown)),
+                ),
+            },
+            _ => entries.extend(
+                close_debt_keys
+                    .iter()
+                    .map(|key| entry(A::Identity, key, "not_applicable", P::Derived)),
+            ),
+        }
         for item in &entries {
             if !CONFIGURATION_KEYS.contains(&(item.axis, item.key.as_str())) {
                 return Err(store_failure(anyhow::anyhow!(
