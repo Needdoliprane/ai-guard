@@ -156,7 +156,8 @@ fn descriptor_shortage_in_a_comparison_suspends_without_mismatch_or_owner_latch(
     comparison_probe::reset();
     let error = store
         .modern_discovery_generation(&access)
-        .expect_err("the injected shortage refuses this transaction");
+        .err()
+        .expect("the injected shortage refuses this transaction");
     assert!(
         storage::descriptor_shortage(&error),
         "{}",
