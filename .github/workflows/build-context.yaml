@@ -1,0 +1,226 @@
+name: Build context and image builds on Docker and Podman 3.4.4
+
+# Bounded QA conductor for the engine build context. It answers one question per
+# engine: does `.dockerignore` send exactly the tracked build inputs, no more and
+# no fewer? Docker (BuildKit, rootful, ubuntu-24.04) and stock Podman 3.4.4
+# (rootless, ubuntu-22.04) each report the files a `COPY . /ctx/` really receives;
+# the two lists and the expected list derived from `git ls-files` are compared, then
+# both Dockerfiles are built from the checkout with the plain engine command.
+# Nothing is published and no secret is read. Receipts expire after seven days.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - dev
+      - main
+      - 'claude/lane-g01-dockerignore-**'
+    paths:
+      - .dockerignore
+      - images/**
+      - .github/workflows/build-context.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-context-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  context:
+    name: context (${{ matrix.engine }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: docker
+            runner: ubuntu-24.04
+          - engine: podman
+            runner: ubuntu-22.04
+    env:
+      ENGINE: ${{ matrix.engine }}
+    steps:
+      - name: Check out the revision under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Record the engine and the expected build context
+        run: |
+          set -euo pipefail
+          umask 077
+          receipt="$RUNNER_TEMP/context-receipt.txt"
+          test "$(uname -s)/$(uname -m)" = Linux/x86_64
+          printf 'engine=%s\nrevision=%s\ndockerignore_sha256=%s\n' \
+            "$ENGINE" "$GITHUB_SHA" "$(sha256sum .dockerignore | awk '{print $1}')" >"$receipt"
+          # The tracked files the Dockerfiles read. Mirrors Scope::selects_file of the CLI
+          # (src/operations/source_snapshot/capture.rs); .dockerignore itself is left out of
+          # every list because engines differ on whether they hand it to COPY.
+          git ls-files -z | grep -zE '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|LICENSE)$|^src/.*\.rs$|^schema/.*\.sql$|^policies/[^/]*\.json$|^front/(package\.json|package-lock\.json|tsconfig\.json|vite\.config\.ts|index\.html)$|^front/src/.*\.(ts|css)$|^front/public/favicon\.svg$|^images/[^/]*\.Dockerfile$|^images/provider-activity/claude-code/managed-settings\.v1(-onfailure)?\.json$|^images/provider-activity/codex/requirements\.toml$' |
+            LC_ALL=C sort -z | xargs -0 sha256sum >"$RUNNER_TEMP/manifest.expected"
+          test -s "$RUNNER_TEMP/manifest.expected"
+          printf 'expected_files=%s\n' "$(wc -l <"$RUNNER_TEMP/manifest.expected" | tr -d ' ')" >>"$receipt"
+          grep -q ' src/bin/ai-guard-provider.rs$' "$RUNNER_TEMP/manifest.expected"
+
+      - name: Start the runner user systemd session for rootless Podman
+        if: matrix.engine == 'podman'
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/context-receipt.txt"
+          uid=$(id -u)
+          user=$(id -un)
+          test "$uid" -ne 0
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends dbus-user-session
+          sudo loginctl enable-linger "$user"
+          bus="/run/user/$uid/bus"
+          for attempt in {1..60}; do
+            if [[ -S "$bus" ]]; then break; fi
+            sleep 0.5
+          done
+          manager=$(systemctl is-active "user@$uid.service" 2>&1 | head -n1 || true)
+          if [[ -S "$bus" ]]; then bus_state=present; else bus_state=absent; fi
+          printf 'user_session_manager=%s\nuser_session_bus_socket=%s\n' "$manager" "$bus_state" >>"$receipt"
+          test "$bus_state" = present
+          printf 'DBUS_SESSION_BUS_ADDRESS=unix:path=%s\n' "$bus" >>"$GITHUB_ENV"
+
+      - name: Prepare the engine command
+        run: |
+          set -euo pipefail
+          umask 077
+          receipt="$RUNNER_TEMP/context-receipt.txt"
+          bin="$RUNNER_TEMP/engine"
+          if [[ "$ENGINE" == docker ]]; then
+            test -S /var/run/docker.sock
+            printf '#!/bin/bash\nexec /usr/bin/docker "$@"\n' >"$bin"
+            printf 'engine_version=%s\n' "$(docker version --format '{{.Server.Version}}' 2>/dev/null | head -n1)" >>"$receipt"
+            printf 'engine_builder=%s\n' "$(docker info --format '{{.ClientInfo.Plugins}}' 2>/dev/null | grep -c buildx || true)" >>"$receipt"
+          else
+            (. /etc/os-release && test "$ID/$VERSION_ID" = ubuntu/22.04)
+            program=/usr/bin/podman
+            test -x "$program"
+            runtime_dir="$RUNNER_TEMP/xdg-runtime"
+            graphroot="$RUNNER_TEMP/podman-graph"
+            runroot="$RUNNER_TEMP/podman-run"
+            install -d -m 700 "$runtime_dir" "$graphroot" "$runroot"
+            printf 'XDG_RUNTIME_DIR=%s\n' "$runtime_dir" >>"$GITHUB_ENV"
+            printf '#!/bin/bash\nexport XDG_RUNTIME_DIR=%q\nexec %q --remote=false --root %q --runroot %q --storage-driver=vfs "$@"\n' \
+              "$runtime_dir" "$program" "$graphroot" "$runroot" >"$bin"
+            printf 'engine_version=%s\nengine_package=%s\nstorage=vfs_job_private\n' \
+              "$("$program" --version | head -n1)" "$(dpkg-query -W -f='${Version}' podman)" >>"$receipt"
+            "$program" --version | grep -Eq '^podman version 3\.4\.4$'
+          fi
+          chmod 700 "$bin"
+          printf 'ENGINE_BIN=%s\n' "$bin" >>"$GITHUB_ENV"
+
+      - name: Report the context the engine really sends
+        run: |
+          set -euo pipefail
+          umask 077
+          receipt="$RUNNER_TEMP/context-receipt.txt"
+          d=$(mktemp -d "$RUNNER_TEMP/probe.XXXXXXXX")
+          printf 'FROM scratch\nCOPY . /ctx/\n' >"$d/Dockerfile"
+          tag="localhost/ai-guard-context-probe:$GITHUB_RUN_ID"
+          "$ENGINE_BIN" build --file "$d/Dockerfile" --tag "$tag" . >"$d/build.stdout" 2>"$d/build.stderr" || {
+            printf 'probe_build=FAIL\n' >>"$receipt"
+            tail -n 20 "$d/build.stderr" | tr -cd '[:print:]\n' | cut -c1-200 | sed 's/^/  /' >>"$receipt"
+            exit 1
+          }
+          cid=$("$ENGINE_BIN" create "$tag" /nonexistent)
+          install -d -m 700 "$d/ctx"
+          "$ENGINE_BIN" export "$cid" | tar -x -C "$d/ctx"
+          "$ENGINE_BIN" rm "$cid" >/dev/null
+          "$ENGINE_BIN" image rm "$tag" >/dev/null
+          (cd "$d/ctx/ctx" && find . -type f -not -name .dockerignore -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum) >"$RUNNER_TEMP/manifest.actual"
+          printf 'actual_files=%s\n' "$(wc -l <"$RUNNER_TEMP/manifest.actual" | tr -d ' ')" >>"$receipt"
+          if diff -u "$RUNNER_TEMP/manifest.expected" "$RUNNER_TEMP/manifest.actual" >"$d/manifest.diff"; then
+            printf 'context_matches_expected=PASS\n' >>"$receipt"
+          else
+            printf 'context_matches_expected=FAIL\ncontext_diff_lines=%s\n' "$(wc -l <"$d/manifest.diff" | tr -d ' ')" >>"$receipt"
+            grep -E '^[+-][^+-]' "$d/manifest.diff" | sed -E 's/^([+-])[0-9a-f]{64}[[:space:]]+/\1 /' | head -n 60 | sed 's/^/  /' >>"$receipt"
+          fi
+
+      - name: Upload the context manifests
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-context-${{ matrix.engine }}
+          path: |
+            ${{ runner.temp }}/context-receipt.txt
+            ${{ runner.temp }}/manifest.expected
+            ${{ runner.temp }}/manifest.actual
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Build the worker image from the checkout
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/context-receipt.txt"
+          tag="localhost/ai-guard-worker-context:$GITHUB_RUN_ID"
+          printf 'worker_build=started\n' >>"$receipt"
+          if timeout --signal=TERM --kill-after=15s 55m "$ENGINE_BIN" build \
+            --file images/worker.Dockerfile --build-arg CODEX_VERSION= --build-arg CLAUDE_CODE_VERSION= \
+            --tag "$tag" . >"$RUNNER_TEMP/worker-build.log" 2>&1; then
+            printf 'worker_build=PASS\nworker_image_id=%s\n' "$("$ENGINE_BIN" image inspect --format '{{.Id}}' "$tag")" >>"$receipt"
+          else
+            rc=$?
+            printf 'worker_build=FAIL\nworker_build_rc=%s\n' "$rc" >>"$receipt"
+            tr -cd '[:print:]\n' <"$RUNNER_TEMP/worker-build.log" | grep -Eiv 'token|secret|password|authorization|bearer' | tail -n 40 | cut -c1-200 | sed 's/^/  /' >>"$receipt"
+            exit 1
+          fi
+
+      - name: Build the control image from the checkout
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/context-receipt.txt"
+          tag="localhost/ai-guard-control-context:$GITHUB_RUN_ID"
+          printf 'control_build=started\n' >>"$receipt"
+          if timeout --signal=TERM --kill-after=15s 55m "$ENGINE_BIN" build \
+            --file images/control.Dockerfile --build-arg CARGO_BUILD_JOBS=4 \
+            --tag "$tag" . >"$RUNNER_TEMP/control-build.log" 2>&1; then
+            printf 'control_build=PASS\ncontrol_image_id=%s\n' "$("$ENGINE_BIN" image inspect --format '{{.Id}}' "$tag")" >>"$receipt"
+          else
+            rc=$?
+            printf 'control_build=FAIL\ncontrol_build_rc=%s\n' "$rc" >>"$receipt"
+            tr -cd '[:print:]\n' <"$RUNNER_TEMP/control-build.log" | grep -Eiv 'token|secret|password|authorization|bearer' | tail -n 40 | cut -c1-200 | sed 's/^/  /' >>"$receipt"
+            exit 1
+          fi
+
+      - name: Upload the engine receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-context-receipt-${{ matrix.engine }}
+          path: ${{ runner.temp }}/context-receipt.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    name: compare the two engines
+    needs: context
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download the manifests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-context-{docker,podman}
+          path: ${{ runner.temp }}/manifests
+
+      - name: Compare Docker, Podman and the tracked inputs
+        run: |
+          set -euo pipefail
+          m="$RUNNER_TEMP/manifests"
+          for engine in docker podman; do
+            test -s "$m/build-context-$engine/manifest.actual"
+          done
+          cmp "$m/build-context-docker/manifest.expected" "$m/build-context-podman/manifest.expected"
+          diff -u "$m/build-context-docker/manifest.actual" "$m/build-context-podman/manifest.actual" | head -n 80
+          cmp "$m/build-context-docker/manifest.actual" "$m/build-context-podman/manifest.actual"
+          cmp "$m/build-context-docker/manifest.expected" "$m/build-context-docker/manifest.actual"
+          printf 'docker_and_podman_contexts_identical=PASS\nfiles=%s\n' "$(wc -l <"$m/build-context-docker/manifest.actual" | tr -d ' ')"
