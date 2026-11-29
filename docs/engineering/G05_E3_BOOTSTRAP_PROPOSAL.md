@@ -36,8 +36,9 @@ la décision d’exécution et engage atomiquement le quota et
 l’attribution. L’événement versionné dans `worker_mutations` lie
 tenant, namespace, broker et incarnation à l’opération, au worker,
 à la tentative et à l’autorité runtime. Il conserve les révisions
-vérifiées et l’empreinte du reçu. Le rejeu autorisé restitue la même
-séquence et la même empreinte. Une divergence renvoie un conflit.
+vérifiées et l’empreinte de la demande engagée. Le reçu du Store
+identifie l’événement par sa séquence et son empreinte. Un rejeu
+autorisé retrouve ce même reçu. Une divergence renvoie un conflit.
 L’attribution des anciens événements reste `unknown`.
 
 Sur deux bases neuves de formats 14 et 15, vérifier la réservation,
