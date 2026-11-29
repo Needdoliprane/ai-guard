@@ -668,6 +668,7 @@ impl<'a> Execution<'a> {
                 workspace,
                 credentials: credentials.as_ref().map(|c| &c.credential),
                 launch_profile: self.launch_profile.as_ref(),
+                enrolled_authority: self.control.enrolled_authority(),
             })
         })
         .await

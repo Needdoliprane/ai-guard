@@ -184,7 +184,7 @@ Tous les chemins de contrôle sont absolus, de 4096 octets et 64 composants au p
 
 ### Configurer un profil d'exécution owned
 
-Une installation native owned exécute ses sessions sans clé runner ni viewer. Ce choix est explicite dans un profil Registry wire2 : `"owned_execution": true`, sans `runner_token_file`, avec un `presence_file` qui désigne la présence owned d'un broker enrôlé ([guide de présence](PRESENCE.fr.md)). Chaque échange de ce profil avec le plan de contrôle utilise alors le binding owned propre à ce broker ; le plan de contrôle l'authentifie sur chaque route d'exécution owned. Le **fragment à placer dans un profil** ci-dessous associe les cibles de lancement natives à leur répertoire source :
+Une installation native owned exécute ses sessions sans clé runner ni viewer. Ce choix est explicite dans un profil Registry wire2 : `"owned_execution": true`, sans `runner_token_file`, avec un `presence_file` qui désigne la présence owned d'un broker enrôlé ([guide de présence](PRESENCE.fr.md)). Chaque échange de ce profil avec le plan de contrôle utilise alors le binding owned propre à ce broker ; le plan de contrôle l'authentifie sur chaque route d'exécution owned. Enrôler ce broker avec `--authority-id` égal à un UUID canonique et `--runtime-kind` égal au runtime du profil : cette autorité enrôlée est l'autorité runtime de chaque lancement que le profil prépare, et un profil dont l'autorité enrôlée n'est pas un tel UUID n'obtient pas de canal d'exécution owned. Un seed d'autorité runtime déjà retenu avec une autre autorité est refusé, jamais réécrit. Le **fragment à placer dans un profil** ci-dessous associe les cibles de lancement natives à leur répertoire source :
 
 ```json
 "owned_execution": true,

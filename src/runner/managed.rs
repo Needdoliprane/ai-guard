@@ -1206,6 +1206,24 @@ mod tests {
     }
 
     #[test]
+    fn an_owned_profile_seeds_only_its_enrolled_broker_authority() {
+        let enrolled = Uuid::new_v4();
+        assert_eq!(seed_authority(None, Some(enrolled)).unwrap(), enrolled);
+        assert_eq!(
+            seed_authority(Some(enrolled), Some(enrolled)).unwrap(),
+            enrolled
+        );
+        assert!(
+            seed_authority(Some(Uuid::new_v4()), Some(enrolled)).is_err(),
+            "a retained seed of another authority is refused, not rewritten"
+        );
+        let retained = Uuid::new_v4();
+        assert_eq!(seed_authority(Some(retained), None).unwrap(), retained);
+        let fresh = seed_authority(None, None).unwrap();
+        assert!(!fresh.is_nil() && fresh != enrolled);
+    }
+
+    #[test]
     fn launch_seed_is_distinct_for_scope_parent_intent_ref_and_invocation() {
         use crate::runtime::launch_profile::DockerLaunchProfileBindingV1;
         let profile = DockerLaunchProfileBindingV1::new(
@@ -1614,7 +1632,26 @@ async fn prepare_authority(
     plan: &RunPlan,
     approved: &Runtime,
 ) -> Result<(String, AuthoritySeed, String)> {
-    prepare_authority_for_launch(plan, approved, None).await
+    prepare_authority_for_launch(plan, approved, None, None).await
+}
+
+/// The runtime authority of a seed. An owned execution profile uses its
+/// enrolled broker authority for every seed, including each per-operation
+/// minimal Docker seed; a retained seed of another authority is refused and
+/// never rewritten. Without an enrolled authority a new seed draws its own.
+fn seed_authority(retained: Option<Uuid>, enrolled: Option<Uuid>) -> Result<Uuid> {
+    match (retained, enrolled) {
+        (Some(retained), Some(enrolled)) => {
+            anyhow::ensure!(
+                retained == enrolled,
+                "runtime authority seed differs from the enrolled broker authority"
+            );
+            Ok(retained)
+        }
+        (Some(retained), None) => Ok(retained),
+        (None, Some(enrolled)) => Ok(enrolled),
+        (None, None) => Ok(Uuid::new_v4()),
+    }
 }
 fn launch_authority_seed_name(
     profile: &crate::runtime::launch_profile::DockerLaunchProfileBindingV1,
@@ -1636,6 +1673,7 @@ async fn prepare_authority_for_launch(
     plan: &RunPlan,
     approved: &Runtime,
     launch: Option<&crate::runtime::launch_profile::RetainedDockerLaunchProfile>,
+    enrolled: Option<Uuid>,
 ) -> Result<(String, AuthoritySeed, String)> {
     let endpoint = selected_endpoint(&plan.options, approved).await?;
     let name = if let Some(profile) = launch {
@@ -1653,17 +1691,17 @@ async fn prepare_authority_for_launch(
         legacy_authority_seed_name(plan.options.runtime, &endpoint, approved.invocation())
     };
     let directory = Directory::root(&plan.options.config_dir)?.child("authorities")?;
-    let mut seed = directory
-        .read::<AuthoritySeed>(&name)?
-        .unwrap_or(AuthoritySeed {
-            version: if launch.is_some() { 2 } else { 1 },
-            authority_id: Uuid::new_v4(),
-            kind: plan.options.runtime,
-            endpoint: endpoint.clone(),
-            binding: None,
-            invocation: Some(approved.invocation().clone()),
-            docker_launch_profile: launch.map(|p| p.binding().clone()),
-        });
+    let retained = directory.read::<AuthoritySeed>(&name)?;
+    let authority_id = seed_authority(retained.as_ref().map(|seed| seed.authority_id), enrolled)?;
+    let mut seed = retained.unwrap_or(AuthoritySeed {
+        version: if launch.is_some() { 2 } else { 1 },
+        authority_id,
+        kind: plan.options.runtime,
+        endpoint: endpoint.clone(),
+        binding: None,
+        invocation: Some(approved.invocation().clone()),
+        docker_launch_profile: launch.map(|p| p.binding().clone()),
+    });
     let expected_version = if launch.is_some() { 2 } else { 1 };
     anyhow::ensure!(
         seed.version == expected_version
@@ -2037,6 +2075,9 @@ pub(super) struct BrokerPreparation<'a> {
     pub workspace: workspace::PreparedWorkspace,
     pub credentials: Option<&'a CredentialFile>,
     pub launch_profile: Option<&'a crate::runtime::launch_profile::RetainedDockerLaunchProfile>,
+    /// The enrolled broker authority of an owned execution profile, used as
+    /// the runtime authority of its seeds; `None` for the historical profile.
+    pub enrolled_authority: Option<Uuid>,
 }
 
 pub(super) fn broker_require_new_archive(config: &Path, operation: Uuid) -> Result<()> {
@@ -2218,8 +2259,13 @@ pub(super) async fn broker_prepare(input: BrokerPreparation<'_>) -> Result<Manag
     let authorities = root.child("authorities")?;
     authorities.sync()?;
     root.sync()?;
-    let (authority_file, seed, image_id) =
-        prepare_authority_for_launch(plan, input.runtime, input.launch_profile).await?;
+    let (authority_file, seed, image_id) = prepare_authority_for_launch(
+        plan,
+        input.runtime,
+        input.launch_profile,
+        input.enrolled_authority,
+    )
+    .await?;
     let archive_name = format!("{}.tar", plan.operation_id);
     // O_EXCL is the authority here. An orphan, including a partial file, is
     // preserved and cannot cause the original project to be copied again.

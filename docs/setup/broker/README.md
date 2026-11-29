@@ -181,7 +181,7 @@ All control paths are absolute, at most 4096 bytes and 64 path components. Keep 
 
 ### Configure an owned execution profile
 
-A native owned installation runs its sessions without any runner or viewer key. Select this explicitly in one Registry wire2 profile with `"owned_execution": true`, omit `runner_token_file`, and point `presence_file` at the owned presence of an enrolled broker ([presence guide](PRESENCE.md)). Every control-plane exchange of this profile then uses that broker's own owned binding; the control plane authenticates it on each owned execution route. The **fragment inside one profile** below maps native launch targets to their source directories:
+A native owned installation runs its sessions without any runner or viewer key. Select this explicitly in one Registry wire2 profile with `"owned_execution": true`, omit `runner_token_file`, and point `presence_file` at the owned presence of an enrolled broker ([presence guide](PRESENCE.md)). Every control-plane exchange of this profile then uses that broker's own owned binding; the control plane authenticates it on each owned execution route. Enroll that broker with `--authority-id` set to one canonical UUID and `--runtime-kind` equal to the profile's runtime: this enrolled authority is the runtime authority of every launch the profile prepares, and a profile whose enrolled authority is not such a UUID gets no owned execution channel. A runtime authority seed already retained with another authority is refused, never rewritten. The **fragment inside one profile** below maps native launch targets to their source directories:
 
 ```json
 "owned_execution": true,
