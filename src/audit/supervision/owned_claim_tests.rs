@@ -881,3 +881,63 @@ fn native_store15_settlement_failure_never_blocks_the_revocation() {
         assert_eq!(state(&setup).revision, settled.revision);
     }
 }
+
+/// G11 (a): a revoked broker with one never-started reserved worker whose
+/// settlement failed at the revocation: the next startup settles it before
+/// the native activation, whose outcome is `Activated`.
+#[test]
+fn native_store15_startup_settles_a_revoked_reserved_worker_then_activates() {
+    let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let worker_id = reserved.admission.worker.clone().unwrap().worker_id;
+    FAIL_REVOKED_SETTLEMENT.with(|fail| fail.set(true));
+    let outcome = setup.revoke_settling_for_test();
+    FAIL_REVOKED_SETTLEMENT.with(|fail| fail.set(false));
+    assert!(outcome.settlement.is_err());
+    setup.native.reopen();
+    let source = setup.native.source("A").source_id();
+    let outcomes = setup
+        .native
+        .bundle()
+        .activate_native_execution_outcomes()
+        .unwrap();
+    assert!(matches!(
+        outcomes[&source],
+        Ok(crate::audit::fresh_tenant::NativeActivationOutcomeV1::Activated { .. })
+    ));
+    let db = setup.native.store("A").db.lock().unwrap();
+    let settled = load_worker(&db, &worker_id).unwrap().unwrap();
+    assert_eq!(settled.state, WorkerStateV1::Cancelled);
+    assert!(!settled.quota_held);
+}
+
+/// G11 (b): a revoked broker whose worker's start was claimed (StartIssued):
+/// the startup never settles it, the activation is refused with the
+/// NotQuiescent diagnostic, and the audit head holds no settlement.
+#[test]
+fn native_store15_startup_never_settles_a_started_worker_of_a_revoked_broker() {
+    let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let intent = setup.request.admission.intent_hash.clone();
+    let (claim, worker) = armed(&setup, &reserved, &intent);
+    let claimed = setup
+        .claim_for_test(setup.broker.token, &claim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.worker.state, WorkerStateV1::StartIssued);
+    setup.revoke_for_test(Revocation::GrantRevoked);
+    let (claim_seq, record) = latest_record(&setup, &worker.worker_id);
+    assert!(matches!(record.input, Input::WorkerClaim(_)));
+    setup.native.reopen();
+    let before = head(setup.native.bundle());
+    let diagnostics = setup.native.bundle().activate_native_execution().unwrap();
+    assert_eq!(
+        diagnostics,
+        vec![
+            "native execution authority of tenant A: not activated: an earlier execution \
+             may be outstanding; reconcile it (observation, cleanup, terminal, settlement), \
+             then restart the gateway"
+                .to_owned()
+        ]
+    );
+    assert_eq!(head(setup.native.bundle()), before);
+    assert_eq!(latest_record(&setup, &worker.worker_id).0, claim_seq);
+}

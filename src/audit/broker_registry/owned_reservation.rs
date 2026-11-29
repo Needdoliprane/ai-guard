@@ -187,6 +187,39 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+/// Whether a settlement transaction wrote and must commit.
+trait SettlementWork {
+    fn wrote(&self) -> bool;
+}
+
+impl SettlementWork for Vec<String> {
+    fn wrote(&self) -> bool {
+        false
+    }
+}
+
+impl SettlementWork for bool {
+    fn wrote(&self) -> bool {
+        *self
+    }
+}
+
+/// The worker a settlement names; an absent worker is `NotFound`.
+fn load_worker_for_settlement(
+    db: &Connection,
+    worker_id: &str,
+) -> anyhow::Result<crate::control::WorkerV1> {
+    let snapshot: Option<String> = db
+        .query_row(
+            "SELECT snapshot_json FROM workers WHERE worker_id=?1",
+            [worker_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let snapshot = snapshot.ok_or(ControlFailure::NotFound)?;
+    Ok(serde_json::from_str(&snapshot)?)
+}
+
 /// The revocation that began the broker's current revoked span: its
 /// operation, event and time, or `None` when the broker is not revoked.
 fn revocation_of(
@@ -539,106 +572,162 @@ impl Store {
         ))
     }
 
-    /// G05/E3 (d): settle, in one `Business` transaction of the retained
-    /// source under `epoch`, every never-started reserved worker whose
-    /// attributed broker is durably revoked. Run right after a revocation and
-    /// as the startup catch-up before the native activation. A reserved
-    /// worker has no runtime object, so its `absent` evidence follows from
-    /// its state; the revocation (the operation that began the broker's
-    /// current revoked span, and its event) declares the settlement. Each
-    /// request is derived from durable facts only, so a repeated run settles
-    /// nothing more and an exact replay returns the same receipt. A worker
-    /// that may hold a runtime object stays held for its broker incarnation
-    /// or a nominative operator. A failure commits nothing and is returned as
-    /// a diagnostic; the revocation is unaffected.
+    /// G05/E3 (d): settle every never-started reserved worker whose
+    /// attributed broker is durably revoked, each in its own `Business`
+    /// transaction of the retained source under `epoch`. Run right after a
+    /// revocation and as the startup catch-up before the native activation.
+    /// Only a worker whose durable state proves that no start was issued is
+    /// settled: reserved, holding quota, no CreateIssued, no start claim and
+    /// no execution arm (hence no helper claim); the owned rail has no
+    /// Kubernetes step. A reserved worker has no runtime object, so its
+    /// `absent` evidence follows from its state; the revocation (the
+    /// operation that began the broker's current revoked span, and its
+    /// event) declares the settlement. Each request is derived from durable
+    /// facts only, so a repeated run settles nothing more. With nothing to
+    /// settle nothing is written. Each settlement commits or rolls back
+    /// whole; the first failure stops the run, is returned as a diagnostic
+    /// and leaves the remaining workers held. The revocation is unaffected.
     pub(crate) fn owned_settle_revoked_reservations(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
         source: &crate::human_authority::OwnedSourceToken,
     ) -> Result<usize, OwnedSettlementDiagnosticV1> {
-        let settle = || -> anyhow::Result<usize> {
-            #[cfg(test)]
-            if FAIL_REVOKED_SETTLEMENT.with(std::cell::Cell::get) {
-                anyhow::bail!("injected settlement failure");
-            }
-            let facts = OwnedRetainedSourceFacts::from_token(source)?;
-            let access = HumanSourceAccess::write(epoch, source)?;
-            // Never wait on the control mutex while retaining a write epoch.
-            let mut db = self
-                .db
-                .try_lock()
-                .map_err(|_| crate::human_authority::HumanAuthorityFailure::StorageUnavailable)?;
-            let tx = self.begin_checked_scoped(&mut db, &access, StoreOperationClass::Business)?;
-            self.owned_source(&tx, &facts)?;
-            let clock = crate::audit::workload::capture_control_time(&tx)?;
-            let settled = self.settle_revoked_in(&tx, &access)?;
-            self.commit_authorized(tx, &clock)?;
-            Ok(settled)
-        };
-        settle().map_err(|error| OwnedSettlementDiagnosticV1 {
+        let diagnostic = |error: anyhow::Error| OwnedSettlementDiagnosticV1 {
             code: classify(self, &error),
-        })
+        };
+        #[cfg(test)]
+        if FAIL_REVOKED_SETTLEMENT.with(std::cell::Cell::get) {
+            return Err(diagnostic(anyhow::anyhow!("injected settlement failure")));
+        }
+        let facts = OwnedRetainedSourceFacts::from_token(source)
+            .map_err(|code| OwnedSettlementDiagnosticV1 { code })?;
+        let access = HumanSourceAccess::write(epoch, source).map_err(diagnostic)?;
+        // Candidates are read without a write; each one is checked again in
+        // its own settling transaction.
+        let candidates = self
+            .settlement_transaction(&access, &facts, |tx| self.revoked_candidates(tx))
+            .map_err(diagnostic)?;
+        let mut settled = 0;
+        for worker_id in candidates {
+            if self
+                .settlement_transaction(&access, &facts, |tx| {
+                    self.settle_revoked_in(tx, &access, &worker_id)
+                })
+                .map_err(diagnostic)?
+            {
+                settled += 1;
+            }
+        }
+        Ok(settled)
     }
 
+    /// One checked `Business` transaction of the retained source. It commits
+    /// only when `work` returned a value that wrote (`Commit`), so a read or a
+    /// no-op leaves the head unchanged.
+    fn settlement_transaction<T: SettlementWork>(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        work: impl FnOnce(&CheckedTransaction<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        // Never wait on the control mutex while retaining a write epoch.
+        let mut db = self
+            .db
+            .try_lock()
+            .map_err(|_| crate::human_authority::HumanAuthorityFailure::StorageUnavailable)?;
+        let tx = self.begin_checked_scoped(&mut db, access, StoreOperationClass::Business)?;
+        self.owned_source(&tx, facts)?;
+        let clock = crate::audit::workload::capture_control_time(&tx)?;
+        let value = work(&tx)?;
+        if value.wrote() {
+            self.commit_authorized(tx, &clock)?;
+        }
+        Ok(value)
+    }
+
+    /// The workers the catch-up may settle, in identifier order.
+    fn revoked_candidates(&self, tx: &CheckedTransaction<'_>) -> anyhow::Result<Vec<String>> {
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if !owned_admission::admits_owned_rail(version) {
+            return Ok(Vec::new());
+        }
+        let mut statement =
+            tx.prepare("SELECT worker_id FROM workers WHERE quota_held=1 ORDER BY worker_id")?;
+        let workers = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        let mut candidates = Vec::new();
+        for worker_id in workers {
+            if self.revoked_settlement(tx, &worker_id)?.is_some() {
+                candidates.push(worker_id);
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// The settlement of `worker_id` by its broker's durable revocation, when
+    /// its durable state proves that no start was issued.
+    fn revoked_settlement(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        worker_id: &str,
+    ) -> anyhow::Result<Option<OwnedSettlementV1>> {
+        let worker = load_worker_for_settlement(tx, worker_id)?;
+        let armed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM execution_arms WHERE worker_id=?1)",
+            [worker_id],
+            |row| row.get(0),
+        )?;
+        if worker.state != crate::control::WorkerStateV1::Reserved
+            || !worker.quota_held
+            || worker.attempt.create_operation_id.is_some()
+            || worker.attempt.start_operation_id.is_some()
+            || worker.attempt.start_emitter_id.is_some()
+            || armed
+        {
+            return Ok(None);
+        }
+        let Some((_, record)) = owned_admission::worker_attribution(tx, &worker)? else {
+            return Ok(None);
+        };
+        let (_, _, attribution) = record.owned_admission()?;
+        let Some((operation_id, event_seq, revoked_at)) =
+            revocation_of(tx, &attribution.broker_id)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(OwnedSettlementV1 {
+            request: OwnedSettlementRequestV1 {
+                version: OWNED_SETTLEMENT_VERSION_V1,
+                operation_id: revocation_settlement_id(&operation_id, &worker.worker_id)?,
+                worker_id: worker.worker_id.clone(),
+                attempt_id: worker.attempt.attempt_id.clone(),
+                expected_revision: worker.revision,
+                evidence: OwnedSettlementEvidenceV1::Absent,
+                provenance: OwnedSettlementProvenanceV1::Declared,
+                observed_at: revoked_at,
+            },
+            presenter: OwnedSettlementPresenterV1::Revocation {
+                operation_id,
+                event_seq,
+            },
+        }))
+    }
+
+    /// One worker's settlement in its own transaction; `false` when the
+    /// worker no longer qualifies (nothing is written).
     fn settle_revoked_in(
         &self,
         tx: &CheckedTransaction<'_>,
         access: &HumanSourceAccess<'_>,
-    ) -> anyhow::Result<usize> {
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !owned_admission::admits_owned_rail(version) {
-            return Ok(0);
-        }
-        let mut statement =
-            tx.prepare("SELECT snapshot_json FROM workers WHERE quota_held=1 ORDER BY worker_id")?;
-        let snapshots = statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(statement);
-        let mut revocations: BTreeMap<String, Option<(String, i64, String)>> = BTreeMap::new();
-        let mut settled = 0;
-        for snapshot in snapshots {
-            let worker: crate::control::WorkerV1 = serde_json::from_str(&snapshot)?;
-            if worker.state != crate::control::WorkerStateV1::Reserved
-                || worker.attempt.create_operation_id.is_some()
-                || worker.attempt.start_operation_id.is_some()
-            {
-                continue;
-            }
-            let Some((_, record)) = owned_admission::worker_attribution(tx, &worker)? else {
-                continue;
-            };
-            let (_, _, attribution) = record.owned_admission()?;
-            if !revocations.contains_key(&attribution.broker_id) {
-                revocations.insert(
-                    attribution.broker_id.clone(),
-                    revocation_of(tx, &attribution.broker_id)?,
-                );
-            }
-            let Some((operation_id, event_seq, revoked_at)) = &revocations[&attribution.broker_id]
-            else {
-                continue;
-            };
-            let settlement = OwnedSettlementV1 {
-                request: OwnedSettlementRequestV1 {
-                    version: OWNED_SETTLEMENT_VERSION_V1,
-                    operation_id: revocation_settlement_id(operation_id, &worker.worker_id)?,
-                    worker_id: worker.worker_id.clone(),
-                    attempt_id: worker.attempt.attempt_id.clone(),
-                    expected_revision: worker.revision,
-                    evidence: OwnedSettlementEvidenceV1::Absent,
-                    provenance: OwnedSettlementProvenanceV1::Declared,
-                    observed_at: revoked_at.clone(),
-                },
-                presenter: OwnedSettlementPresenterV1::Revocation {
-                    operation_id: operation_id.clone(),
-                    event_seq: *event_seq,
-                },
-            };
-            self.settle_unclaimed_in(tx, access, &settlement)?;
-            settled += 1;
-        }
-        Ok(settled)
+        worker_id: &str,
+    ) -> anyhow::Result<bool> {
+        let Some(settlement) = self.revoked_settlement(tx, worker_id)? else {
+            return Ok(false);
+        };
+        self.settle_unclaimed_in(tx, access, &settlement)?;
+        Ok(true)
     }
 
     /// Reopen an owned execution by the `start_operation_id` of its consumed
