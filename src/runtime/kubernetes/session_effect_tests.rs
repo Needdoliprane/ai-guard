@@ -8,6 +8,7 @@ use crate::{
     runtime::kubernetes::{
         KubernetesCredentials,
         session::tests::fixture_at,
+        session_attach_support::{namespace_reply, not_found, running, terminated, without_gate},
         session_instance::SessionContainerStateV2,
         session_pod::tests::{
             POD_UID, Rendered, admitted, rendered_case, rendered_case_with, replace,
@@ -150,16 +151,6 @@ impl Case {
     }
 }
 
-fn namespace_reply(name: &str, uid: &str) -> PeerReply {
-    PeerReply::json(
-        200,
-        &json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name,"uid":uid},
-            "status":{"phase":"Active"}}),
-    )
-}
-fn not_found() -> PeerReply {
-    PeerReply::json(404, &json!({"kind":"Status","code":404}))
-}
 fn status(code: u16) -> PeerReply {
     PeerReply::json(code, &json!({"kind":"Status","code":code}))
 }
@@ -179,27 +170,6 @@ fn created_201(request: &PeerRequest) -> PeerReply {
 }
 fn lines(requests: &[PeerRequest]) -> Vec<String> {
     requests.iter().map(PeerRequest::line).collect()
-}
-fn without_gate(pod: &Value, resource_version: &str) -> Value {
-    let mut pod = pod.clone();
-    assert!(
-        pod["spec"]
-            .as_object_mut()
-            .unwrap()
-            .remove("schedulingGates")
-            .is_some()
-    );
-    pod["metadata"]["resourceVersion"] = json!(resource_version);
-    pod
-}
-fn running(pod: &Value) -> Value {
-    let mut pod = without_gate(pod, "46");
-    pod["spec"]["nodeName"] = json!("node-a");
-    pod["status"] = json!({"phase":"Running","containerStatuses":[{"name":"worker",
-        "restartCount":0,"containerID":"containerd://0123456789abcdef",
-        "imageID":"sha256:fedcba9876543210",
-        "state":{"running":{"startedAt":"2026-11-12T08:01:00Z"}}}]});
-    pod
 }
 /// Canonical release JSON Patch for `resource_version`, written out by hand.
 fn release_body(resource_version: &str) -> String {
@@ -1162,14 +1132,6 @@ async fn non_201_or_non_create_http_reply_never_produces_a_create_response_witne
         SessionHttpResponseV2::Complete { status: 201, .. }
     ));
     assert_eq!(case.effect_count(), 2);
-}
-
-fn terminated(pod: &Value) -> Value {
-    let mut pod = running(pod);
-    pod["status"]["phase"] = json!("Succeeded");
-    pod["status"]["containerStatuses"][0]["state"] = json!({"terminated":{"exitCode":0,
-        "reason":"Completed","startedAt":"2026-11-12T08:01:00Z","finishedAt":"2026-11-12T08:02:00Z"}});
-    pod
 }
 
 #[tokio::test]

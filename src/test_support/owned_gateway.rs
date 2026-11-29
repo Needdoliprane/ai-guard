@@ -1,6 +1,11 @@
 //! Test-only owned gateway of the G11 Kubernetes session port, shared by the
 //! HTTP ledger acceptance tests (`api::kubernetes_sessions::owned`) and the
-//! owned driver tests of this runtime (`session_driver::owned_tests`).
+//! owned driver tests of the runtime (`runtime::kubernetes::session_driver`).
+//!
+//! Removal debt (R19/R20, owned by legacy-removal): the fixture still passes
+//! the `runner.token` and `viewer.token` files written by the native
+//! bootstrap to `for_owned_human_sources`. Switch to the owned envelope as
+//! soon as it drops them; no new caller may rely on these tokens.
 //!
 //! A fresh native Store15 installation is created by the product's
 //! bootstrap, opened by the owned startup, activated (F), enrolled with one

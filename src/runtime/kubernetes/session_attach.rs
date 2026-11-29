@@ -2056,4 +2056,4 @@ impl KubernetesRuntime {
 
 #[cfg(test)]
 #[path = "session_attach_tests.rs"]
-pub(in crate::runtime::kubernetes) mod tests;
+mod tests;

@@ -28,14 +28,14 @@ mod prerequisites_tests;
 pub(crate) mod session;
 pub(crate) mod session_admission;
 pub(crate) mod session_attach;
+#[cfg(test)]
+#[path = "kubernetes/session_attach_support.rs"]
+pub(crate) mod session_attach_support;
 pub(crate) mod session_claim;
 pub(crate) mod session_driver;
 pub(crate) mod session_effect;
 pub(crate) mod session_instance;
 pub(crate) mod session_lifecycle;
-#[cfg(test)]
-#[path = "kubernetes/session_owned_gateway_fixture.rs"]
-pub(crate) mod session_owned_gateway_fixture;
 pub(crate) mod session_permit;
 pub(crate) mod session_pod;
 pub mod session_profile;

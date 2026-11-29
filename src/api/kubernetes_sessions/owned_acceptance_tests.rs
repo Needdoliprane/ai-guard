@@ -1,6 +1,6 @@
 //! G11 T3, ledger tranche: one attempt through the owned Kubernetes session
 //! port over real HTTP, on the shared owned gateway fixture of
-//! `runtime::kubernetes::session_owned_gateway_fixture`. The effect requests
+//! `test_support::owned_gateway`. The effect requests
 //! carry the digests of the runtime builders. Kubernetes is not contacted
 //! here: the driver tranche, with Pod creation, gate release, attach and its
 //! start frame against a peer, is `runtime::kubernetes::session_driver`'s
@@ -17,11 +17,11 @@ use crate::{
     },
     runtime::kubernetes::{
         session_claim::KubernetesSessionClaimRequestV2,
-        session_owned_gateway_fixture::{
-            CLAIM_UID, Chain, POD_UID, STAMP, TENANT, durable, serve, storage,
-        },
         session_pod::{SessionPodPurposeV2, effectful_request_bytes, session_pod_name},
         session_requests::{release_finalizer_request, release_gate_request},
+    },
+    test_support::owned_gateway::{
+        CLAIM_UID, Chain, POD_UID, STAMP, TENANT, durable, serve, storage,
     },
 };
 use uuid::Uuid;

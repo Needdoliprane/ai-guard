@@ -18,18 +18,19 @@ use crate::{
     runtime::kubernetes::{
         KubernetesCredentials, KubernetesRuntime,
         session::{SessionBootstrapBindingV2, SessionJournal, SessionJournalProtection},
-        session_attach::{AttachAttemptV2, tests as attach},
+        session_attach::AttachAttemptV2,
+        session_attach_support::{
+            self as attach, namespace_reply, not_found, terminated, without_gate,
+        },
         session_claim::KubernetesSessionClaimRequestV2,
         session_instance::tests::bound_claim,
-        session_owned_gateway_fixture::{
-            CLAIM_UID, Chain, Served, TENANT, durable, serve_for, storage,
-        },
         session_pod::{
             KubernetesSessionPodRequestV2, SESSION_TERMINAL_FINALIZER, SessionPodPurposeV2,
             tests::admitted,
         },
         session_test_peer::{PeerReply, PeerRequest, PeerStream, SessionTestPeer},
     },
+    test_support::owned_gateway::{CLAIM_UID, Chain, Served, TENANT, durable, serve_for, storage},
 };
 use serde_json::{Value, json};
 use std::{
@@ -42,34 +43,6 @@ use uuid::Uuid;
 
 const PEER_TOKEN: &str = "public-owned-session-driver-peer-token-0000000000000";
 
-fn namespace(name: &str, uid: &str) -> PeerReply {
-    PeerReply::json(
-        200,
-        &json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name,"uid":uid},
-            "status":{"phase":"Active"}}),
-    )
-}
-fn not_found() -> PeerReply {
-    PeerReply::json(404, &json!({"kind":"Status","code":404}))
-}
-fn without_gate(pod: &Value, resource_version: &str) -> Value {
-    let mut pod = pod.clone();
-    if let Some(spec) = pod["spec"].as_object_mut() {
-        spec.remove("schedulingGates");
-    }
-    pod["metadata"]["resourceVersion"] = json!(resource_version);
-    pod
-}
-fn terminated(pod: &Value) -> Value {
-    let mut pod = without_gate(pod, "46");
-    pod["spec"]["nodeName"] = json!("node-a");
-    pod["status"] = json!({"phase":"Succeeded","containerStatuses":[{"name":"worker",
-        "restartCount":0,"containerID":"containerd://0123456789abcdef",
-        "imageID":"sha256:fedcba9876543210",
-        "state":{"terminated":{"exitCode":0,"reason":"Completed",
-            "startedAt":"2026-11-12T08:01:00Z","finishedAt":"2026-11-12T08:02:00Z"}}}]});
-    pod
-}
 fn failed(error: impl std::fmt::Debug) -> anyhow::Error {
     anyhow::anyhow!("{error:?}")
 }
@@ -196,10 +169,10 @@ async fn prepare() -> anyhow::Result<Prepared> {
             let mut world = world.lock().unwrap();
             match (request.method(), request.target()) {
                 ("GET", "/api/v1/namespaces/kube-system") => {
-                    namespace("kube-system", fixture::CLUSTER_NAMESPACE_UID)
+                    namespace_reply("kube-system", fixture::CLUSTER_NAMESPACE_UID)
                 }
                 ("GET", "/api/v1/namespaces/tenant-a") => {
-                    namespace("tenant-a", fixture::NAMESPACE_UID)
+                    namespace_reply("tenant-a", fixture::NAMESPACE_UID)
                 }
                 ("GET", target) if target == pod_path => world
                     .pod

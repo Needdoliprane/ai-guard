@@ -26,11 +26,13 @@ use crate::{
     control_fs::PrivateFile,
     runtime::kubernetes::{
         KubernetesCredentials, KubernetesError, KubernetesRuntime,
-        bootstrap::{
-            BootstrapCapacity, BootstrapError, BootstrapProvenanceV2, MAX_HANDSHAKE_TIME,
-            RESERVED_BYTES,
-        },
+        bootstrap::{BootstrapError, BootstrapProvenanceV2, MAX_HANDSHAKE_TIME},
         session::{SessionBootstrapBindingV2, tests::fixture_at},
+        session_attach_support::{
+            CONTAINER_ID, IMAGE_ID, NODE, STARTED_AT, Seen, attach_target, bootstrap_capacity,
+            bootstrap_pool, bridge_stream, exact_headers, namespace_reply, not_found, running,
+            supervisor_config, watched,
+        },
         session_effect::{
             LoopbackEffectGuardV2, SessionCreateOutcomeV2, SessionEffectKindV2,
             effect_request_sha256,
@@ -71,10 +73,6 @@ use tokio::{
 const TOKEN: &str = "public-session-attach-loopback-fixture-token-000000000000";
 const CHANGED_NAMESPACE_UID: &str = "44444444-4444-4444-8444-444444444444";
 const OTHER_POD_UID: &str = "77777777-7777-4777-8777-777777777777";
-const NODE: &str = "node-a";
-const CONTAINER_ID: &str = "containerd://0123456789abcdef";
-const IMAGE_ID: &str = "sha256:fedcba9876543210";
-const STARTED_AT: &str = "2026-11-12T08:01:00Z";
 const CREATE: &str = "/api/v1/namespaces/tenant-a/pods?fieldValidation=Strict";
 const ANCHORS: [&str; 2] = [
     "GET /api/v1/namespaces/kube-system",
@@ -99,16 +97,6 @@ const SHORT: Duration = Duration::from_millis(1200);
 /// It shortens the 15 s bracket and 5 s handshake ceilings; changes neither.
 const CONTRACT_WINDOW: Duration = Duration::from_secs(4);
 
-/// Test watchdog: a wrong implementation fails here instead of hanging the
-/// suite. It is not a product bound.
-pub(in crate::runtime::kubernetes) async fn watched<F: std::future::Future>(
-    future: F,
-) -> F::Output {
-    tokio::time::timeout(Duration::from_secs(10), future)
-        .await
-        .expect("the step did not end within the test watchdog")
-}
-
 fn fixture_identity() -> AttachIdentityV2 {
     AttachIdentityV2 {
         pod_uid: POD_UID.into(),
@@ -118,38 +106,7 @@ fn fixture_identity() -> AttachIdentityV2 {
         started_at: STARTED_AT.parse().unwrap(),
     }
 }
-pub(in crate::runtime::kubernetes) fn bootstrap_pool() -> Arc<Semaphore> {
-    Arc::new(Semaphore::new(4 * RESERVED_BYTES as usize))
-}
-pub(in crate::runtime::kubernetes) fn bootstrap_capacity(
-    pool: &Arc<Semaphore>,
-) -> BootstrapCapacity {
-    BootstrapCapacity::new(pool.clone().try_acquire_many_owned(RESERVED_BYTES).unwrap()).unwrap()
-}
-pub(in crate::runtime::kubernetes) fn attach_target(pod_name: &str) -> String {
-    // Written out by hand: the fixture routes only this exact target.
-    format!(
-        "/api/v1/namespaces/tenant-a/pods/{pod_name}/attach?container=worker&stdin=true&stdout=true&stderr=true&tty=false"
-    )
-}
 
-/// Released, scheduled on a node, one Running `worker` container.
-pub(in crate::runtime::kubernetes) fn running(held: &Value) -> Value {
-    let mut pod = held.clone();
-    assert!(
-        pod["spec"]
-            .as_object_mut()
-            .unwrap()
-            .remove("schedulingGates")
-            .is_some()
-    );
-    pod["metadata"]["resourceVersion"] = json!("46");
-    pod["spec"]["nodeName"] = json!(NODE);
-    pod["status"] = json!({"phase":"Running","containerStatuses":[{"name":"worker",
-        "restartCount":0,"containerID":CONTAINER_ID,"imageID":IMAGE_ID,
-        "state":{"running":{"startedAt":STARTED_AT}}}]});
-    pod
-}
 fn with_status(pod: &Value, status: Value) -> Value {
     let mut pod = pod.clone();
     pod["status"] = status;
@@ -206,28 +163,6 @@ impl Script {
             ..Self::default()
         }
     }
-}
-
-/// What the fixture stream received. Every frame it read carried the mask
-/// bit: `read_client_frame` refuses any other frame.
-#[derive(Clone, Default)]
-pub(in crate::runtime::kubernetes) struct Seen {
-    /// Stdin payload bytes, in order.
-    pub(in crate::runtime::kubernetes) stdin: Vec<u8>,
-    /// The Ready envelope computed for the Hello, sent or not.
-    ready: Vec<u8>,
-    pub(in crate::runtime::kubernetes) stdin_closes: usize,
-    stdin_bytes_after_close: usize,
-    /// Codes of the close frames received, with or without a reason.
-    pub(in crate::runtime::kubernetes) closes: Vec<u16>,
-    /// Close frames received without a body.
-    empty_closes: usize,
-    pongs: Vec<Vec<u8>>,
-    /// Frames that are none of the above, or that are not final.
-    pub(in crate::runtime::kubernetes) unexpected: usize,
-    /// Pod GETs served by the peer when the stdin close was read.
-    pod_gets_at_stdin_close: Option<usize>,
-    ended: bool,
 }
 
 enum Noted {
@@ -630,29 +565,8 @@ struct World {
     attach_requests: Vec<PeerRequest>,
 }
 
-fn namespace_reply(name: &str, uid: &str) -> PeerReply {
-    PeerReply::json(
-        200,
-        &json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name,"uid":uid},
-            "status":{"phase":"Active"}}),
-    )
-}
-fn not_found() -> PeerReply {
-    PeerReply::json(404, &json!({"kind":"Status","code":404}))
-}
 fn lines(requests: &[PeerRequest]) -> Vec<String> {
     requests.iter().map(PeerRequest::line).collect()
-}
-pub(in crate::runtime::kubernetes) fn exact_headers(
-    request: &PeerRequest,
-) -> Vec<(String, String)> {
-    let key = request.header("sec-websocket-key").unwrap_or_default();
-    vec![
-        ("Upgrade".into(), "websocket".into()),
-        ("Connection".into(), "Upgrade".into()),
-        ("Sec-WebSocket-Accept".into(), websocket_accept_value(key)),
-        ("Sec-WebSocket-Protocol".into(), "v5.channel.k8s.io".into()),
-    ]
 }
 fn set_header(headers: &mut [(String, String)], name: &str, value: &str) {
     for (header, current) in headers.iter_mut() {
@@ -3997,94 +3911,6 @@ async fn frame_that_cannot_be_built_locally_is_closed_by_us_not_by_the_peer() {
 // real protocol v3 supervisor with `/bin/cat` as provider and egress helper.
 // Declared fixture facts only: no API server, kubelet, container, worker
 // image, real provider or G05 helper is exercised.
-
-/// Bridges one upgraded fixture stream to a worker pipe in both directions.
-pub(in crate::runtime::kubernetes) async fn bridge_stream(
-    stream: PeerStream,
-    worker: DuplexStream,
-    seen: Arc<Mutex<Seen>>,
-    worker_out: Arc<Mutex<Vec<u8>>>,
-) {
-    let (mut tls_read, mut tls_write) = tokio::io::split(stream);
-    let (mut worker_read, mut worker_write) = tokio::io::split(worker);
-    let inbound = async {
-        while let Ok(Some(frame)) = read_client_frame(&mut tls_read).await {
-            match (frame.opcode(), frame.payload.as_slice()) {
-                (0x2, [255, 0]) => {
-                    seen.lock().unwrap().stdin_closes += 1;
-                    let _ = worker_write.shutdown().await;
-                }
-                (0x2, [0, bytes @ ..]) => {
-                    seen.lock().unwrap().stdin.extend_from_slice(bytes);
-                    if worker_write.write_all(bytes).await.is_err() {
-                        break;
-                    }
-                }
-                (0x8, [high, low, ..]) => {
-                    seen.lock()
-                        .unwrap()
-                        .closes
-                        .push(u16::from_be_bytes([*high, *low]));
-                    break;
-                }
-                (0x8, []) => break,
-                _ => seen.lock().unwrap().unexpected += 1,
-            }
-        }
-        seen.lock().unwrap().ended = true;
-    };
-    let outbound = async {
-        let mut chunk = vec![0_u8; 16 * 1024];
-        loop {
-            match worker_read.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(count) => {
-                    worker_out
-                        .lock()
-                        .unwrap()
-                        .extend_from_slice(&chunk[..count]);
-                    if tls_write
-                        .write_all(&server_message(1, &chunk[..count]))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-        }
-        let _ = tls_write
-            .write_all(&server_message(3, br#"{"status":"Success"}"#))
-            .await;
-        let _ = tls_write.flush().await;
-    };
-    tokio::join!(inbound, outbound);
-}
-
-pub(in crate::runtime::kubernetes) fn supervisor_config(
-    workspace: &std::path::Path,
-    home: &std::path::Path,
-) -> crate::runtime::kubernetes::session_supervisor::SupervisorConfigV3 {
-    use crate::runtime::kubernetes::session_supervisor::{
-        LauncherV3, ReapScopeV3, SupervisorConfigV3,
-    };
-    SupervisorConfigV3 {
-        workspace: workspace.to_owned(),
-        home: home.to_owned(),
-        helper_program: "/bin/cat".into(),
-        helper_args: Vec::new(),
-        egress_port: 3128,
-        handoff_time: Duration::from_secs(5),
-        import_time: Duration::from_secs(10),
-        start_time: Duration::from_secs(5),
-        launcher: LauncherV3::Fixed {
-            program: "/bin/cat".into(),
-            args: Vec::new(),
-            environment: Default::default(),
-        },
-        reap: ReapScopeV3::ProcessGroups,
-    }
-}
 
 /// The next event of a broker channel, which must exist.
 async fn next_v3_event(

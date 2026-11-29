@@ -37,6 +37,8 @@ pub mod runtime;
 pub mod setup;
 pub mod tenancy;
 pub mod tenant_store;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod tls;
 pub mod workload;
 pub mod workload_cli;
