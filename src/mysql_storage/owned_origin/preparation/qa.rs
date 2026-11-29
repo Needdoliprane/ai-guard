@@ -476,22 +476,16 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
                 },
             )
         };
-        let history = verify_history()
-            .await
-            .context("owned audit chain verification failed on the initial Review fixture")?;
+        // The projection exists only after a Review incarnation: an anchor
+        // row without one is refused, exactly as at the gateway opening.
         ensure!(
-            history.verification_mode == "owned_audit_chain"
-                && history.target_schema_version == version
-                && history.head_seq == *head_seq
-                && history.head_hash.as_bytes() == head_hash.as_slice()
-                && history.payload_bytes == *payload_bytes
-                && matches!(
-                    (version, &history.configured_authentication),
-                    (14, MysqlAuthentication::Password)
-                        | (15, MysqlAuthentication::PasswordAndMtls)
-                )
-                && history.tls_version == receipt.tls_version,
-            "history verification returned a different mode, head or connection profile"
+            verify_history()
+                .await
+                .err()
+                .context("history accepted a Review row without an incarnation")?
+                .to_string()
+                == "MySQL Review authority projection differs from the verified audit chain",
+            "expected refusal of the Review row without an incarnation"
         );
 
         let after_history_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database)
@@ -506,7 +500,7 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
         after_history_lock.release(&mut witness).await?;
         ensure!(
             after_history?.as_ref() == Some(&before),
-            "history verification changed the audit head or Review fixture row"
+            "refusing the Review row changed the audit head or that row"
         );
 
         ensure!(
@@ -544,7 +538,7 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
                 .err()
                 .context("history accepted the creation anchor as an incarnation")?
                 .to_string()
-                == "MySQL Review authority incarnation receipt differs from the verified audit chain",
+                == "MySQL Review authority projection differs from the verified audit chain",
             "expected refusal of the creation anchor as an incarnation"
         );
         let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
@@ -562,13 +556,13 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             "refusing the creation anchor as an incarnation changed the retained state"
         );
 
-        // Restore the absent incarnation and append a typed Review binding together.
-        let clear_incarnation = "UPDATE review_authority_meta SET incarnation_seq=NULL, \
-                                 incarnation_hash=NULL, incarnation_revision=0 WHERE singleton=1";
+        // Remove the foreign Review row and append a typed Review binding together.
+        // The QA operator holds DELETE on its disposable schema for this fixture.
+        let clear_incarnation = "DELETE FROM review_authority_meta WHERE singleton=1";
         let mut head = AuditHead {
             seq: receipt.head_seq,
             hash: receipt.head_hash.clone(),
-            payload_bytes: history.payload_bytes,
+            payload_bytes: *payload_bytes,
         };
         let (event, binding) = review_binding_fixture(
             &anchor.tenant_id,
@@ -617,18 +611,35 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             .await
             .context("history rejected the exact Review binding projection")?;
         ensure!(
-            (bound.head_seq, bound.head_hash, bound.payload_bytes)
-                == (head.seq, head.hash.clone(), head.payload_bytes),
-            "Review binding replay returned a different audit head"
+            bound.verification_mode == "owned_audit_chain"
+                && bound.target_schema_version == version
+                && (bound.head_seq, bound.head_hash.clone(), bound.payload_bytes)
+                    == (head.seq, head.hash.clone(), head.payload_bytes)
+                && matches!(
+                    (version, &bound.configured_authentication),
+                    (14, MysqlAuthentication::Password)
+                        | (15, MysqlAuthentication::PasswordAndMtls)
+                )
+                && bound.tls_version == receipt.tls_version,
+            "Review binding replay returned a different mode, head or connection profile"
         );
 
-        // The new sequence exists, but the anchor's hash belongs to another event.
+        // A row naming an existing event that is not an incarnation, with
+        // the anchor's hash, is refused.
         let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
         let changed = witness
             .exec_drop(
-                "UPDATE review_authority_meta SET incarnation_seq=?,incarnation_hash=?, \
-                 incarnation_revision=1 WHERE singleton=1",
-                (head.seq, &anchor_hash),
+                "INSERT INTO review_authority_meta \
+                 (singleton, source_id, anchor_seq, anchor_hash, incarnation_seq, \
+                  incarnation_hash, incarnation_revision, snapshot_json, snapshot_hash) \
+                 VALUES (1, ?, 2, ?, ?, ?, 1, '{}', ?)",
+                (
+                    anchor.source_id.to_string(),
+                    &anchor_hash,
+                    head.seq,
+                    &anchor_hash,
+                    "0".repeat(64),
+                ),
             )
             .await
             .map_err(driver_error);
@@ -640,7 +651,7 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
                 .err()
                 .context("history accepted a divergent incarnation hash")?
                 .to_string()
-                == "MySQL Review authority incarnation receipt differs from the verified audit chain",
+                == "MySQL Review authority projection differs from the verified audit chain",
             "expected refusal of the divergent incarnation hash"
         );
 

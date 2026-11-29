@@ -300,16 +300,22 @@ une opération de l’opérateur lors d’un changement de stockage.
   serveur attendu que dans le reste de la recette. L’oracle vérifie la
   publication initiale, l’ancre en séquence 2, les trois marqueurs et la
   tête en séquence 5. Il vérifie le retour de la même tête après perte
-  simulée du reçu et les refus sur demande divergente. Sur la projection Review de
-  fixture dont la séquence et l’empreinte d’incarnation référencent la
-  chaîne, l’appel Rust à `verify_owned_audit_chain` vérifie le reçu et la
-  conservation de la tête et de la ligne. Il refuse aussi une empreinte
-  modifiée à séquence constante. Une connexion indépendante reprend le
+  simulée du reçu et les refus sur demande divergente. History applique la
+  même comparaison exacte de `review_authority_meta` que l’ouverture par le
+  Store : la ligne n’existe qu’après une incarnation Review et égale l’autorité
+  rejouée. L’oracle pose une ligne d’ancre sans incarnation, puis une ligne
+  qui désigne l’ancre elle-même, et `verify_owned_audit_chain` les refuse
+  sans modifier la tête ni la ligne. Une connexion indépendante reprend le
   verrou après chaque appel et vérifie l’état durable. La vérification Fresh
-  refuse toujours cette projection renseignée. Le témoin ajoute ensuite
-  un marqueur de binding Review et la projection exacte, puis déplace
-  uniquement la séquence de cette projection vers un autre événement
-  existant. History accepte la ligne exacte et refuse la séquence divergente.
+  refuse aussi la projection renseignée. Le témoin retire ensuite la ligne,
+  ajoute un marqueur de binding Review et la projection exacte : History
+  accepte cet état. Une ligne Review désignant cet événement de binding, qui
+  n’est pas une incarnation, est refusée. Le témoin déplace enfin la séquence
+  de la projection de binding vers un autre événement existant, et History
+  refuse cette séquence divergente. Pour ces fixtures, le compte opérateur
+  de recette reçoit aussi `DELETE` sur son seul schéma jetable. Les
+  incarnations réelles et leur vérification History après réouverture sont
+  exercées par la recette `tests/mysql_owned_runtime.rs`.
   Sur une extension du journal qui constate un refus de réservation, History
   refuse la projection worker manquante. Il retrouve la même tête après
   enregistrement de la projection correspondante.

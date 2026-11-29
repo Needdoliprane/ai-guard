@@ -13,9 +13,10 @@ use super::super::fresh_anchor::{FreshAnchorDraft, FreshAnchorRequestV1};
 use super::super::{OwnedAuditLock, decode_row, driver_error};
 use super::{CheckedEmptyTarget, audit_manifest, control_genesis};
 use crate::audit::{
-    MAX_REVIEW_BINDING_RECORD_BYTES, ReviewBindingProjection, ReviewBindingRow,
+    AuthorityReceiptV1, MAX_REVIEW_BINDING_RECORD_BYTES, ReviewBindingProjection, ReviewBindingRow,
     decision_codec::{self, DecisionFailure},
     event_codec::prepare_event,
+    owned_mysql_authority::{self, OwnedAuthoritySnapshotV1},
     supervision_admission,
 };
 use crate::broker_registry::parse_time;
@@ -26,7 +27,7 @@ use crate::mysql_storage::{
         ExpectedAuditBinding, ProjectedEventColumns, decode_event_columns, owned_genesis_event,
         require_owned_genesis,
     },
-    decision, worker,
+    decision, owned_authority, worker,
 };
 use crate::redaction::Redactor;
 use anyhow::{Context, Result, anyhow, ensure};
@@ -182,23 +183,11 @@ async fn verify_snapshot(
                 replay_published_prefix(&mut tx, &head, draft).await?;
             }
             AuditRange::History => {
-                let (anchor, bindings) =
+                let (authority, bindings) =
                     replay_anchored_chain(&mut tx, &head, draft, AuditRange::History).await?;
-                let rows: Vec<Row> = tx
-                    .query(
-                        "SELECT r.singleton,r.source_id,r.anchor_seq,r.anchor_hash, \
-                                r.incarnation_seq,r.incarnation_hash,r.incarnation_revision,e.hash \
-                         FROM review_authority_meta r \
-                         LEFT JOIN ai_guard_audit_event e ON e.seq=r.incarnation_seq \
-                         ORDER BY r.singleton LIMIT 2",
-                    )
-                    .await
-                    .map_err(driver_error)?;
-                let references = rows
-                    .into_iter()
-                    .map(decode_row::<ReviewReferenceColumns>)
-                    .collect::<Result<Vec<_>>>()?;
-                require_review_references(&references, request.source_id, &anchor, head.seq)?;
+                // The same exact comparison as the gateway opening: the row
+                // exists only after an incarnation and equals the replay.
+                owned_authority::require_projection(&mut tx, &authority).await?;
                 verify_review_bindings(&mut tx, &bindings).await?;
             }
         }
@@ -215,7 +204,7 @@ async fn replay_anchored_chain(
     bound: &AuditHead,
     draft: &FreshAnchorDraft<'_>,
     range: AuditRange,
-) -> Result<(AuditHead, ReviewBindingProjection)> {
+) -> Result<(OwnedAuthoritySnapshotV1, ReviewBindingProjection)> {
     ensure!(
         bound.seq >= control_genesis::FRESH_HEAD,
         "MySQL owned publication chain length mismatch"
@@ -248,7 +237,14 @@ async fn replay_anchored_chain(
         let anchor = unindexed_origin(anchor)?;
         let mut time_floor = parse_time(&genesis.2)?.max(parse_time(&anchor.2)?);
         let anchor = verify_owned_origin_prefix([genesis, anchor], draft)?;
-        let mut head = anchor.clone();
+        let mut authority = OwnedAuthoritySnapshotV1::new(
+            request.source_id,
+            AuthorityReceiptV1 {
+                seq: anchor.seq,
+                hash: anchor.hash.clone(),
+            },
+        )?;
+        let mut head = anchor;
         let mut bindings = ReviewBindingProjection::default();
         while let Some(row) = result.next().await.map_err(driver_error)? {
             let (
@@ -277,6 +273,9 @@ async fn replay_anchored_chain(
             if matches!(kind, worker::KIND | supervision_admission::KIND) {
                 worker_events += 1;
             }
+            if owned_mysql_authority::is_incarnation(kind) {
+                authority.observe(&event.stored)?;
+            }
             // The other event families have their own replay contracts.
             // An index attached to any of those events still fails the
             // shared decision verifier.
@@ -295,12 +294,12 @@ async fn replay_anchored_chain(
             }
             head = next;
         }
-        Ok::<_, anyhow::Error>((anchor, head, bindings, time_floor))
+        Ok::<_, anyhow::Error>((authority, head, bindings, time_floor))
     }
     .await;
     // Finish the cursor even on a row error, preserving that first failure.
     let drained = result.drop_result().await.map_err(driver_error);
-    let (anchor, head, bindings, time_floor) = replayed?;
+    let (authority, head, bindings, time_floor) = replayed?;
     drained?;
     require_owned_head(&head, bound)?;
     match range {
@@ -316,7 +315,7 @@ async fn replay_anchored_chain(
         }
     }
     control.verify(tx, time_floor).await?;
-    Ok((anchor, bindings))
+    Ok((authority, bindings))
 }
 
 fn unindexed_origin(row: Row) -> Result<EventColumns> {
@@ -394,58 +393,6 @@ async fn verify_review_bindings(
     verified?;
     drained?;
     Ok(())
-}
-
-type ReviewReferenceColumns = (
-    u8,
-    Vec<u8>,
-    i64,
-    Vec<u8>,
-    Option<i64>,
-    Option<Vec<u8>>,
-    i64,
-    Option<Vec<u8>>,
-);
-
-fn require_review_references(
-    rows: &[ReviewReferenceColumns],
-    source_id: Uuid,
-    anchor: &AuditHead,
-    verified_head_seq: i64,
-) -> Result<()> {
-    match rows {
-        [] => Ok(()),
-        [
-            (singleton, source, seq, hash, incarnation_seq, incarnation_hash, revision, event_hash),
-        ] => {
-            ensure!(
-                *singleton == 1
-                    && source.as_slice() == source_id.to_string().as_bytes()
-                    && *seq == anchor.seq
-                    && hash.as_slice() == anchor.hash.as_bytes(),
-                "MySQL Review authority reference differs from the creation anchor"
-            );
-            // Replay established every sequence from 1 through this head.
-            ensure!(
-                incarnation_seq.is_none_or(|seq| (1..=verified_head_seq).contains(&seq)),
-                "MySQL Review authority incarnation reference is outside the verified audit chain"
-            );
-            let matches_incarnation = match (incarnation_seq, incarnation_hash, event_hash) {
-                (None, None, None) => *revision == 0,
-                (Some(seq), Some(recorded), Some(verified)) => {
-                    // Each revision requires a separate event after the creation anchor.
-                    (1..=(*seq - anchor.seq)).contains(revision) && recorded == verified
-                }
-                _ => false,
-            };
-            ensure!(
-                matches_incarnation,
-                "MySQL Review authority incarnation receipt differs from the verified audit chain"
-            );
-            Ok(())
-        }
-        _ => Err(anyhow!("MySQL Review authority singleton is not unique")),
-    }
 }
 
 async fn require_durable_writable(tx: &mut Transaction<'_>) -> Result<()> {
@@ -713,119 +660,6 @@ mod tests {
             error.to_string(),
             "MySQL audit row follows the durable head"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn owned_review_reference_matches_the_fresh_anchor_before_the_history_tail() -> Result<()> {
-        for schema_version in [14, 15] {
-            let request = FreshAnchorRequestV1 {
-                source_id: Uuid::from_u128(0xabcd),
-                ..origin_request(schema_version)
-            };
-            let draft = origin_draft(&request)?;
-            let [genesis, published] = origin_rows(&draft)?;
-            let first = encoded_origin_row(3, published.4.clone(), Event::new("qa.mysql.history"))?;
-            let tail = encoded_origin_row(4, first.4.clone(), Event::new("qa.mysql.history"))?;
-            let source = b"00000000-0000-0000-0000-00000000abcd".to_vec();
-            let exact = (
-                1,
-                source.clone(),
-                2,
-                published.4.as_bytes().to_vec(),
-                None,
-                None,
-                0,
-                None,
-            );
-            let head = AuditHead {
-                seq: 4,
-                hash: tail.4.clone(),
-                payload_bytes: (genesis.5.len() + published.5.len() + first.5.len() + tail.5.len())
-                    as u64,
-            };
-
-            let anchor = verify_owned_origin_prefix([genesis, published], &draft)?;
-            let (prefix, _) = verify_owned_tail_row(anchor.clone(), first, &head)?;
-            let (replayed, _) = verify_owned_tail_row(prefix, tail, &head)?;
-            require_owned_head(&replayed, &head)?;
-            let verify = |rows: &[ReviewReferenceColumns]| {
-                require_review_references(rows, request.source_id, &anchor, head.seq)
-            };
-            verify(&[])?;
-            verify(std::slice::from_ref(&exact))?;
-
-            let tail_hash = replayed.hash.into_bytes();
-            let mut linked = exact.clone();
-            linked.4 = Some(head.seq);
-            linked.5 = Some(tail_hash.clone());
-            linked.6 = 1;
-            linked.7 = Some(tail_hash.clone());
-            verify(std::slice::from_ref(&linked))?;
-            linked.6 = 2;
-            verify(std::slice::from_ref(&linked))?;
-
-            let mut self_reference = exact.clone();
-            self_reference.4 = Some(anchor.seq);
-            self_reference.5 = Some(exact.3.clone());
-            self_reference.6 = 1;
-            self_reference.7 = Some(exact.3.clone());
-            assert!(
-                verify(&[self_reference]).is_err(),
-                "the creation anchor cannot also be an incarnation"
-            );
-
-            for (mut row, revision) in
-                [(exact.clone(), 1), (linked.clone(), 0), (linked.clone(), 3)]
-            {
-                row.6 = revision;
-                assert!(
-                    verify(&[row]).is_err(),
-                    "the incarnation revision must fit the events after the creation anchor"
-                );
-            }
-
-            let mut wrong_hash = linked.clone();
-            wrong_hash.5 = Some(exact.3.clone());
-            assert!(verify(&[wrong_hash]).is_err());
-            let mut missing_hash = linked.clone();
-            missing_hash.5 = None;
-            assert!(verify(&[missing_hash]).is_err());
-            let mut missing_sequence = exact.clone();
-            missing_sequence.5 = Some(tail_hash.clone());
-            assert!(verify(&[missing_sequence]).is_err());
-
-            for absent_sequence in [0, 5] {
-                linked.4 = Some(absent_sequence);
-                linked.7 = None;
-                let error = verify(std::slice::from_ref(&linked))
-                    .expect_err("incarnation reference must resolve in the verified chain");
-                assert_eq!(
-                    error.to_string(),
-                    "MySQL Review authority incarnation reference is outside the verified audit chain"
-                );
-            }
-
-            for divergent in [
-                (1, source.clone(), 3, tail_hash.clone(), None, None, 0, None),
-                (1, source.clone(), 3, exact.3.clone(), None, None, 0, None),
-                (1, source.clone(), 2, tail_hash, None, None, 0, None),
-                (
-                    1,
-                    b"00000000-0000-0000-0000-00000000ABCD".to_vec(),
-                    2,
-                    exact.3.clone(),
-                    None,
-                    None,
-                    0,
-                    None,
-                ),
-                (2, source, 2, exact.3.clone(), None, None, 0, None),
-            ] {
-                assert!(verify(&[divergent]).is_err());
-            }
-            assert!(verify(&[exact.clone(), exact]).is_err());
-        }
         Ok(())
     }
 
