@@ -16,7 +16,7 @@ use super::*;
 use crate::{
     audit::{
         AuditCapacityPolicyV1, HumanSourceAccess, WorkloadAuditPolicyV1,
-        review_authority::ReviewAuthorityFailure,
+        fresh_tenant::FreshTenantProfile, review_authority::ReviewAuthorityFailure,
     },
     broker_registry::{BrokerAuthorityV1, BrokerGrantMutationV1, BrokerRegistryFailureV1},
     control_fs::{Directory, PrivateFile},
@@ -45,7 +45,16 @@ pub(in crate::audit) struct Native {
     files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
     manifest: PrivateFile,
     closure: HumanAuthorityClosureV1,
+    /// The E2 limits of each Store16 source; empty for Store15.
+    limits: BTreeMap<Uuid, crate::control::egress_flow::Source16EgressLimitsV1>,
 }
+
+/// The tenant E2 limits of the Store16 profile variant.
+pub(in crate::audit) const STORE16_LIMITS: crate::control::egress_flow::Source16EgressLimitsV1 =
+    crate::control::egress_flow::Source16EgressLimitsV1 {
+        max_open_flows: 1,
+        max_retained_flows: 2,
+    };
 
 impl Native {
     /// A new private directory, a fresh native Store15 for tenant A and the
@@ -56,22 +65,41 @@ impl Native {
 
     /// One installation with a fresh native Store15 per tenant, in order.
     pub(in crate::audit) fn create_many(tenants: &[&str]) -> anyhow::Result<Self> {
+        Self::create_profile(tenants, FreshTenantProfile::Store15)
+    }
+
+    /// The same installation with a fresh native Store16 per tenant: the
+    /// Store15 catalog plus the tenant E2 limits (G05 store16-open).
+    pub(in crate::audit) fn create_store16(tenants: &[&str]) -> anyhow::Result<Self> {
+        Self::create_profile(tenants, FreshTenantProfile::Store16(STORE16_LIMITS))
+    }
+
+    fn create_profile(tenants: &[&str], profile: FreshTenantProfile) -> anyhow::Result<Self> {
+        let format = match profile {
+            FreshTenantProfile::Store15 => 15,
+            FreshTenantProfile::Store16(_) => 16,
+        };
         let temporary = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)?;
         let directory = Directory::open_existing(temporary.path())?;
         let installation = Uuid::new_v4();
         let mut descriptors = Vec::new();
+        let mut limits = BTreeMap::new();
         for tenant in tenants {
-            let descriptor = Store::create_fresh_owned_tenant(
+            let descriptor = Store::create_fresh_owned_tenant_with_profile(
                 &directory.path().join(format!("{tenant}.sqlite")),
                 tenant,
                 installation,
                 Redactor::new(vec![]),
                 MAX_EVENTS,
                 AuditCapacityPolicyV1::resolved(MAX_EVENTS),
+                profile,
             )?;
-            assert_eq!(descriptor.required_format, 15);
+            assert_eq!(descriptor.required_format, format);
+            if let FreshTenantProfile::Store16(selected) = profile {
+                limits.insert(descriptor.source_id, selected);
+            }
             descriptors.push(descriptor);
         }
         let descriptor = descriptors[0].clone();
@@ -125,10 +153,12 @@ impl Native {
             files,
             manifest,
             closure,
+            limits,
         })
     }
 
-    /// The real owned startup of the native file, as the gateway opens it.
+    /// The real owned startup of the native file, as the gateway opens it:
+    /// a Store16 union goes through its cold preflight with its tenant limits.
     pub(in crate::audit) fn open(&self) -> anyhow::Result<HumanOwnedStartupBundle> {
         let options = || {
             let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
@@ -140,7 +170,7 @@ impl Native {
                 retention: Default::default(),
             }
         };
-        HumanOwnedStartupBundle::open_native_sqlite(HumanOwnedStartupRequest {
+        let request = HumanOwnedStartupRequest {
             manifest: self.manifest.clone(),
             configuration: HumanSourcesConfigurationV1::new(
                 self.closure.sources.clone(),
@@ -152,7 +182,9 @@ impl Native {
                 .iter()
                 .map(|descriptor| (descriptor.source_id, options()))
                 .collect(),
-        })
+        };
+        // Without limits this is exactly `open_native_sqlite`.
+        HumanOwnedStartupBundle::open_native_sqlite_with_limits(request, &self.limits)
     }
 }
 
@@ -356,8 +388,10 @@ fn fresh_native_store15_carries_the_kubernetes_v2_capabilities_only_through_the_
 /// C1 on Store16, read from the file itself: the owned gate admits the
 /// native Store16 (Store15 plus the tenant E2 limits), the unscoped gate still
 /// refuses it, D1 installed the effect family and the shared quota reader
-/// counts its Store15 projections. The owned startup of a Store16 source is
-/// still refused (`WriterUnavailable`), so no owned entry runs on it here.
+/// counts its Store15 projections. The owned startup of a Store16 source and
+/// its owned entries run through `Native::create_store16` (G05
+/// store16-open): F activation and its regressions, scoped supervision, broker
+/// enrollment and authentication, identity grants.
 #[test]
 fn fresh_native_store16_admits_the_owned_session_gate_and_reads_its_quota() -> anyhow::Result<()> {
     let temporary = tempfile::Builder::new()

@@ -167,7 +167,8 @@ pub(super) fn maintenance_pending(db: &Connection) -> anyhow::Result<bool> {
 }
 
 pub(super) fn installed(db: &Connection) -> anyhow::Result<bool> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    // A native Store16 carries the Store15 marker family (G11 C1).
+    let version = super::fresh_tenant::inherited_format(db)?;
     Ok(format_admits_marker(version) && genesis(db)?.is_some())
 }
 

@@ -180,8 +180,10 @@ pub(super) fn require_identity(db: &Connection) -> anyhow::Result<()> {
 // Identity-authority mutations prove their class before using this projection.
 // Business readers enter through the separately checked read guards below;
 // the legacy Connection-only guards retain their historical formats.
+// A native Store16 holds the Store15 identity catalog (G11 C1): its callers
+// prove the scoped identity authority before this projection guard.
 fn require_identity_projection(db: &Connection) -> anyhow::Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = super::fresh_tenant::inherited_format(db)?;
     if [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version) {
         Ok(())
     } else {
@@ -1072,7 +1074,9 @@ impl Store {
             )?;
             conflict(empty)?;
         }
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        // The capability markers belong to the inherited catalog of a native
+        // Store16, never to its physical format alone (G05 store16-open).
+        let version = super::fresh_tenant::inherited_format(&tx)?;
         let rights_access = super::human_rights::installed(&tx)?;
         // Validate the complete atomic preparation before any replay lookup or
         // append, including the schema7 capability retained by schemas8–10 in its
@@ -1129,7 +1133,7 @@ impl Store {
         // Deref to a raw SQLite transaction must not bypass Write authority.
         tx.require_identity_authority()?;
         mutation.validate()?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version = super::fresh_tenant::inherited_format(tx)?;
         projection::require_format_actor(mutation, origin)?;
         let rights_access = super::human_rights::installed(tx)?;
         require_approval_capability_format(mutation, version, rights_access)?;

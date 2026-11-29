@@ -2,6 +2,11 @@
 //! owned startup like a Store15. Each oracle reopens the same file. No Legacy
 //! store, migration or fixture authority is involved.
 use super::*;
+use crate::audit::kubernetes_session::native_gates_tests::{Native, TENANT};
+
+/// The two native profiles, Store15 first as the baseline of each oracle.
+const PROFILES: [fn(&[&str]) -> anyhow::Result<Native>; 2] =
+    [Native::create_many, Native::create_store16];
 
 const LIMITS: Source16EgressLimitsV1 = Source16EgressLimitsV1 {
     max_open_flows: 1,
@@ -149,5 +154,51 @@ fn the_owned_format_check_admits_only_a_native_store16() -> anyhow::Result<()> {
         unknown.downcast_ref(),
         Some(&review_authority::ReviewAuthorityFailure::Mismatch)
     );
+    Ok(())
+}
+
+/// (e) Under its scoped identity authority, a native Store16 provisions a
+/// local human whose membership grants the broker and worker registry reads:
+/// their capability markers belong to its inherited Store15 catalog, not to
+/// its physical format. The same file then reopens and replays the grants.
+#[test]
+fn a_native_store16_grants_the_registry_reads_and_reopens_with_them() -> anyhow::Result<()> {
+    use crate::identity::{HumanCapabilityV1, LegacyControlRoleV1, PrincipalRefV1};
+    use crate::identity_cli::{LocalProvisionInput, prepare_local_provision};
+    for create in PROFILES {
+        let native = create(&[TENANT])?;
+        let source = native.descriptor.source_id;
+        let namespace = native.descriptor.durable_namespace_id.to_string();
+        let actor = PrincipalRefV1::LegacyControl {
+            credential_id: format!("store16-open-fixture:namespace:{namespace}"),
+            role: LegacyControlRoleV1::Runner,
+        };
+        let secret = "a".repeat(64);
+        let provision = prepare_local_provision(LocalProvisionInput {
+            namespace: &namespace,
+            tenant_id: TENANT,
+            name: "Fixture Operator",
+            organization: "fixture",
+            capabilities: [
+                HumanCapabilityV1::ReadMetadata,
+                HumanCapabilityV1::ReadBrokerRegistry,
+                HumanCapabilityV1::ReadWorkerRegistry,
+            ]
+            .into(),
+            secret: &secret,
+            actor: &actor,
+        })?;
+        let bundle = native.open()?;
+        let token = bundle.owner.source_token(source)?;
+        let epoch = bundle.owner.try_write_epoch()?;
+        let receipts = bundle.stores[&source]
+            .provision_initial_local_human_scoped(&epoch, &token, &provision)?;
+        assert_eq!(receipts.len(), 3);
+        drop(epoch);
+        drop(token);
+        drop(bundle);
+        // The reopen replays the grants in the complete identity validation.
+        drop(native.open()?);
+    }
     Ok(())
 }
