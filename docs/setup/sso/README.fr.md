@@ -85,6 +85,15 @@ qu’Auth5 est sélectionné mais que le gateway ne dispose pas du fournisseur
 lié. L’API précise l’annulation, l’expiration des tickets et les erreurs
 d’audit. [API OIDC](../../api.md#profil-https-natif-store15auth5--native-store15auth5-https-profile)
 
+Derrière cette admission fermée, le handler natif enregistré n’admet une
+session vérifiée que pour les tests et une activation future. Une telle
+session lit l’identité et les ressources, prépare et lance des sessions
+avec l’autorisation du mode local ; messages et conversation restent
+réservés au credential local. La déconnexion retire d’abord l’accès,
+même sans audit disponible, et la clôture est inscrite avant la prochaine
+admission owned. [Session OIDC
+admise](../../api.md#session-oidc-native-admise-sur-un-profil-owned--admitted-native-oidc-session-on-an-owned-profile)
+
 ## Référence SSO et procédures historiques
 
 Les exemples Keycloak/SSO ci-dessous correspondent aux binaires, images
@@ -93,7 +102,7 @@ procédures d’adoption ou de migration. Conserver les configurations,
 les audits et les sauvegardes existants.
 [Sauvegarde et restauration V1](../human-sources-maintenance/README.fr.md#v1-backup-restore)
 
-**Périmètre de l’ancien profil.** Le gateway de la recette du 13 novembre conservait la configuration OIDC sélectionnée et AuthLedger5 et refusait toutes les routes OIDC pour cette sélection. [Profil du 13 novembre](../../engineering/evidence/2026-11-13/human-sources-operator/README.fr.md)
+**Profil owned historique (recette du 13 novembre).** Le gateway de cette recette conservait la configuration OIDC sélectionnée et AuthLedger5 et refusait toutes les routes OIDC pour cette sélection. [Profil du 13 novembre](../../engineering/evidence/2026-11-13/human-sources-operator/README.fr.md)
 
 Pour adopter des données avec ces anciens binaires, le [parcours de sources hors ligne](../human-sources-maintenance/README.fr.md) exige Store13/Auth4, configurationV2, son plan fini exact de capacité des tenants et son bundle public d'AC explicite avant13→14/4→5. Il publie l’activation privée utilisée par `gateway --human-sources-activation`. Le provisionnement des personnes et des credentials est une étape distincte. Pour une installation Store15/Auth5 neuve, utiliser le prévol natif ci-dessus.
 

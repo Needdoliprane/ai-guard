@@ -77,6 +77,14 @@ the profile and anonymous login tickets. `selected_unavailable` means
 Auth5 is selected but the gateway has no bound provider. The API documents
 ticket cancellation, expiry and audit failures. [OIDC API](../../api.md#profil-https-natif-store15auth5--native-store15auth5-https-profile)
 
+Behind this closed admission, the registered native handler admits a
+verified session for tests and future enablement only. Such a session
+reads identity and resources and prepares and launches sessions with the
+local mode's authorization; messages and conversation stay local-only.
+Logout removes access first, even when the audit is unavailable, and the
+close is recorded before the next owned admission. [Admitted OIDC
+session](../../api.md#session-oidc-native-admise-sur-un-profil-owned--admitted-native-oidc-session-on-an-owned-profile)
+
 ## SSO reference and historical procedures
 
 The Keycloak and SSO examples below belong to the binaries, images
@@ -85,7 +93,7 @@ adoption and migration workflow. Retain existing configuration,
 audit data and backups.
 [V1 backup and restoration](../human-sources-maintenance/README.md#v1-backup-restore)
 
-**Earlier owned profile.** The gateway in the 13 November evidence retained the selected OIDC configuration and AuthLedger5 and refused every OIDC route for that selection. [13 November profile](../../engineering/evidence/2026-11-13/human-sources-operator/README.md)
+**Historical owned profile (13 November evidence).** The gateway in that evidence retained the selected OIDC configuration and AuthLedger5 and refused every OIDC route for that selection. [13 November profile](../../engineering/evidence/2026-11-13/human-sources-operator/README.md)
 
 For adoption on those earlier binaries, the [offline source workflow](../human-sources-maintenance/README.md) requires Store13/Auth4, configurationV2, its exact finite tenant capacity plan and explicit public CA bundle before13→14/4→5. It publishes the private activation used by `gateway --human-sources-activation`. Provisioning people and credentials is a separate step. For a fresh Store15/Auth5 installation, use the native preflight above.
 
