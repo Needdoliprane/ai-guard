@@ -32,6 +32,7 @@ jobs:
       ci_url: ${{ steps.gate.outputs.ci_url }}
       native_binaries: ${{ steps.gate.outputs.native_binaries }}
       license_sha256: ${{ steps.gate.outputs.license_sha256 }}
+      notice_sha256: ${{ steps.gate.outputs.notice_sha256 }}
     steps:
       - name: Validate manual release selection
         shell: bash
@@ -88,8 +89,13 @@ jobs:
             echo "::error::Cannot hash LICENSE from the selected commit"
             exit 1
           fi
-          printf 'tag=%s\nsha=%s\nci_url=%s\nnative_binaries=%s\nlicense_sha256=%s\n' \
-            "$RELEASE_TAG" "$GITHUB_SHA" "$ci_url" "$native_binaries" "${license_sum%% *}" >> "$GITHUB_OUTPUT"
+          if ! notice_sum=$(git show --no-textconv "$GITHUB_SHA:NOTICE" | shasum -a 256) ||
+            [[ ! ${notice_sum%% *} =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Cannot hash NOTICE from the selected commit"
+            exit 1
+          fi
+          printf 'tag=%s\nsha=%s\nci_url=%s\nnative_binaries=%s\nlicense_sha256=%s\nnotice_sha256=%s\n' \
+            "$RELEASE_TAG" "$GITHUB_SHA" "$ci_url" "$native_binaries" "${license_sum%% *}" "${notice_sum%% *}" >> "$GITHUB_OUTPUT"
 
   # Describe the exact source before any tag exists: if this job fails, nothing is tagged.
   # The manifest is source-only; the archives are bound later by SHA256SUMS in the draft job.
@@ -135,7 +141,7 @@ jobs:
           jq -e --arg version "${RELEASE_TAG#v}" '
             .bomFormat == "CycloneDX" and .specVersion == "1.6" and .metadata.component.version == $version
           ' "$package/manifest/sbom.cdx.json" >/dev/null
-          install -m 0644 LICENSE "$package/"
+          install -m 0644 LICENSE NOTICE "$package/"
           printf 'tag=%s\ncommit=%s\nrun=%s\nrepository=%s\n' \
             "$RELEASE_TAG" "$RELEASE_SHA" "$GITHUB_RUN_ID" "$GITHUB_REPOSITORY" > "$package/BUILD-INFO"
           COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/package" -czf "$assets/$name.tar.gz" "$name"
@@ -147,7 +153,7 @@ jobs:
             shasum -a 256 "$file" > "$file.sha256"
           done
       - name: Check third-party licences for release
-        run: cargo run --quiet --locked --offline --example third_party_notices -- check --for-release --allowed .github/third-party-license-expressions.txt
+        run: cargo run --quiet --locked --offline --example third_party_notices -- check --for-release --project-notice NOTICE --allowed .github/third-party-license-expressions.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-metadata
@@ -269,7 +275,7 @@ jobs:
           package="$RUNNER_TEMP/package/$name"
           assets="$RUNNER_TEMP/release-assets"
           install -d "$package/bin" "$assets"
-          install -m 0644 LICENSE "$package/"
+          install -m 0644 LICENSE NOTICE "$package/"
           printf 'tag=%s\ncommit=%s\ntarget=%s\nrun=%s\nrepository=%s\n' \
             "$RELEASE_TAG" "$RELEASE_SHA" "$RUST_TARGET" "$GITHUB_RUN_ID" "$GITHUB_REPOSITORY" > "$package/BUILD-INFO"
           # Every crate source is needed to read the licence texts, whatever the target.
@@ -316,7 +322,7 @@ jobs:
           package="$RUNNER_TEMP/package/$name"
           install -d "$package/licenses"
           cp -R dist/. "$package/"
-          install -m 0644 ../LICENSE "$package/"
+          install -m 0644 ../LICENSE ../NOTICE "$package/"
           install -m 0644 node_modules/vite/LICENSE.md "$package/licenses/vite-LICENSE.md"
           printf 'tag=%s\ncommit=%s\nrun=%s\nrepository=%s\n' \
             "$RELEASE_TAG" "$RELEASE_SHA" "$GITHUB_RUN_ID" "$GITHUB_REPOSITORY" > "$package/BUILD-INFO"
@@ -396,6 +402,7 @@ jobs:
       CI_URL: ${{ needs.verify.outputs.ci_url }}
       VERIFIED_ASSETS_SHA256: ${{ needs.archive_checks.outputs.assets_sha256 }}
       LICENSE_SHA256: ${{ needs.verify.outputs.license_sha256 }}
+      NOTICE_SHA256: ${{ needs.verify.outputs.notice_sha256 }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -443,6 +450,11 @@ jobs:
             if ! license_sum=$(tar -xOzf "$archive" -- "$name/LICENSE" | shasum -a 256) ||
               [[ ${license_sum%% *} != "$LICENSE_SHA256" ]]; then
               echo "::error::$archive LICENSE does not match the selected commit"
+              exit 1
+            fi
+            if ! notice_sum=$(tar -xOzf "$archive" -- "$name/NOTICE" | shasum -a 256) ||
+              [[ ${notice_sum%% *} != "$NOTICE_SHA256" ]]; then
+              echo "::error::$archive NOTICE does not match the selected commit"
               exit 1
             fi
             if ! tar -xOzf "$archive" -- "$name/BUILD-INFO" | cmp -s - <(
