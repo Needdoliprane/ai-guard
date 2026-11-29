@@ -196,7 +196,7 @@ Lire `docs/engineering/CLOUD_TENANCY.md`, `docs/engineering/LOCAL_CLOUD_TESTS.md
 
 ## Invariants de sûreté
 
-- Une autorisation et les traces obligatoires doivent être durables avant lancement. Une erreur d'audit ou de décision bloque le lancement ; aucun repli d'exécution métier sur l'hôte.
+- Une autorisation et les traces obligatoires doivent être durables avant lancement. Une erreur d'audit ou de décision bloque le lancement ; aucun repli d'exécution métier sur l'hôte. Exception décidée le 29 novembre 2026 pour les seules actions qui retirent un accès, comme la déconnexion ou la révocation : elles ne sont jamais bloquées par un audit indisponible. La session est fermée localement et la réponse indique explicitement l'audit indisponible ; l'événement de clôture est inscrit au retour de l'audit.
 - Exécuter le moteur par programme et arguments séparés ; aucune interprétation de la commande métier par un shell hôte.
 - Conserver le réseau coupé par défaut, les limites, le profil non privilégié et le refus des liens/traversées de chemins.
 - Distinguer `observed`, `declared` et `inferred`, couverture native et couverture générique. Une information inconnue reste inconnue.

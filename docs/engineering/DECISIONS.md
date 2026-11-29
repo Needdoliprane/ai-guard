@@ -108,6 +108,8 @@ de lancement V2 est un enregistrement de catalogue sans DDL.
 
 Sur la restauration, le mainteneur tranche : « pas de rétro-compatibilité, on avance ; le logiciel n'est pas distribué ; tu peux faire sauter les bases pour avancer ». Aucune compatibilité n'est due entre builds de développement. Le protocole successoral de remise en service d'une copie SQLite restaurée, proposé dans `G06_OWNED_SQLITE_RESTORE_PROPOSAL.md`, n'est pas retenu pour la V1, qui livre la sauvegarde vérifiée. Les bases locales de développement et de recette sont jetables et peuvent être remises à zéro. Les secrets, configurations privées et preuves conservent leur périmètre.
 
+Pour la déconnexion owned, le mainteneur retient la révocation d'abord. Une action qui retire un accès, comme une déconnexion ou une révocation, n'est jamais bloquée par un audit indisponible. La session locale et ses contextes sont retirés et la réponse indique `audit: unavailable`. L'événement de clôture est rattrapé au retour de l'audit. La règle « un audit indisponible bloque l'action » reste entière pour toute action qui ouvre, étend ou exerce un accès.
+
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.
