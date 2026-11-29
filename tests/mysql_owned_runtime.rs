@@ -709,7 +709,8 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
             config.request(profile, ids),
         )
         .await
-        .expect_err("a divergent Review projection must fail the History check");
+        .err()
+        .context("a divergent Review projection must fail the History check")?;
         admin_conn.query_drop(tamper("- 1")).await?;
         ensure!(
             classify(&refused) == "review_projection" && classify(&history) == "review_projection",
