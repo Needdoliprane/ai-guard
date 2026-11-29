@@ -6,7 +6,10 @@ mod egress_ack_tests;
 use super::super::*;
 use crate::{
     broker::{
-        enforcer::{EnforcerFullClientV3, retirement::test_support::OriginalUnusedFixture},
+        enforcer::{
+            EnforcerFullClientV3,
+            retirement::test_support::{OriginalUnusedFixture, ProspectiveFixture},
+        },
         journal::{JournalLimitsV1, recovery::StopRecoveryReaderV1},
     },
     control::*,
@@ -28,6 +31,7 @@ pub(super) enum Case {
     StillRunning,
     Full3WorkerClaim,
     Full3WorkerRunning { pending_stop: bool },
+    Full3ServiceRunning,
     Full3PendingRunning { core_committed: bool },
     Full3FirstObservationTerminal,
     UnknownContainer,
@@ -41,9 +45,10 @@ pub(super) enum Case {
 }
 
 pub(super) struct RecoveryFixture {
-    _peer: NativePeer,
+    _peer: Option<NativePeer>,
     executor: BatchExecutor,
     full3_owner: Option<(OriginalUnusedFixture, AuthenticatedBatchContext)>,
+    stop3_owner: Option<ProspectiveFixture>,
     runtime: Runtime,
     operation: Uuid,
     cancel: Uuid,
@@ -100,7 +105,9 @@ impl RecoveryFixture {
             case,
             Case::Full3PendingRunning { .. } | Case::Full3FirstObservationTerminal
         );
-        let full3_worker_claim = active_full3_worker
+        let service_full3 = matches!(case, Case::Full3ServiceRunning);
+        let full3_worker_claim = service_full3
+            || active_full3_worker
             || matches!(
                 case,
                 Case::Full3WorkerClaim | Case::Full3WorkerRunning { .. }
@@ -123,7 +130,7 @@ impl RecoveryFixture {
             handle.block_on(Fixture::new_with_writer_timeout(Duration::from_secs(60)))
         });
         eprintln!("cancelled_recovery_fixture phase=base_ready");
-        let peer = handle.block_on(NativePeer::for_admission(&base));
+        let peer = (!service_full3).then(|| handle.block_on(NativePeer::for_admission(&base)));
         eprintln!("cancelled_recovery_fixture phase=peer_ready");
         let program = engine_program(base.root.path());
         eprintln!("cancelled_recovery_fixture phase=engine_program_ready");
@@ -136,9 +143,32 @@ impl RecoveryFixture {
         }))
         .unwrap();
         eprintln!("cancelled_recovery_fixture phase=authority_ready");
+        let mut original = if service_full3 {
+            Some(OriginalSeed {
+                guardian: handle
+                    .block_on(ProspectiveFixture::start(base.scope.installation_id(), 3)),
+                runtime: handle
+                    .block_on(ManagedRuntime::reopen_with_runtime(
+                        authority.clone(),
+                        runtime.clone(),
+                    ))
+                    .unwrap(),
+            })
+        } else {
+            None
+        };
+        let enforcer = if let Some(original) = &original {
+            ExecutionEnforcerV1::Full3(handle.block_on(original.guardian.client()))
+        } else {
+            peer.as_ref()
+                .expect("legacy fixture peer")
+                .client
+                .clone()
+                .into()
+        };
         let executor = BatchExecutor::new(
             base.writer().clone(),
-            peer.client.clone(),
+            enforcer,
             Arc::new(NativeHostClock::new().unwrap()),
         );
         let context = handle
@@ -264,6 +294,7 @@ impl RecoveryFixture {
                         receipt: admission_receipt,
                     },
                     None,
+                    original.as_mut(),
                 )
             }))
             .unwrap();
@@ -286,6 +317,7 @@ impl RecoveryFixture {
                         expected_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
                         observed_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
                     }),
+                    original.as_mut(),
                 )
             }))
             .unwrap();
@@ -335,6 +367,7 @@ impl RecoveryFixture {
                 | Case::TerminalCleanupWithoutScan
                 | Case::Full3WorkerClaim
                 | Case::Full3WorkerRunning { .. }
+                | Case::Full3ServiceRunning
                 | Case::Full3PendingRunning { .. }
                 | Case::Full3FirstObservationTerminal
         ) {
@@ -356,60 +389,69 @@ impl RecoveryFixture {
                 Ok(())
             }))
             .unwrap();
-        let arm = arm(
-            &worker,
-            &authority,
-            accepted.intent_hash(),
-            inspection.clone(),
-            ArmSubjectV1::Worker,
-            owned.observation.configuration_fingerprint.clone().unwrap(),
-        );
-        let (armed, _) = handle
-            .block_on(execution.rpc(Operation::Arm {
-                parent: worker.clone(),
-                owned: owned.clone(),
-                request: arm.clone(),
-                response: None,
-            }))
-            .unwrap();
-        let Operation::Arm {
-            response: Some(armed),
-            ..
-        } = armed
-        else {
-            panic!("fixture arm receipt missing")
-        };
-        let claim = ArmedStartClaimV1 {
-            version: 1,
-            operation_id: Uuid::new_v4().to_string(),
-            worker_id: worker.worker_id.clone(),
-            attempt_id: worker.attempt.attempt_id.clone(),
-            expected_revision: worker.revision,
-            emitter_id: Uuid::new_v4().to_string(),
-            arm_receipt: armed.receipt,
-            clock_check: arm.clock.clone(),
-        };
-        let active_full3 = if full3_worker_claim {
-            let (native, client) = handle
-                .block_on(boxed_execution_phase(|| {
-                    seed_full3_worker_claim(&execution, &arm, &owned, &authority, claim)
-                }))
-                .expect("Full3 Worker binding and claim setup");
-            if active_full3_worker {
-                Some((native, client))
-            } else {
-                drop(client);
-                handle.block_on(native.finish());
-                None
-            }
-        } else {
+        let active_full3 = if let Some(original) = &mut original {
             handle
-                .block_on(execution.rpc(Operation::WorkerClaim {
-                    request: claim,
-                    response: None,
+                .block_on(boxed_execution_phase(|| {
+                    original.claim(&execution, owned.clone(), None)
                 }))
                 .unwrap();
             None
+        } else {
+            let arm = arm(
+                &worker,
+                &authority,
+                accepted.intent_hash(),
+                inspection.clone(),
+                ArmSubjectV1::Worker,
+                owned.observation.configuration_fingerprint.clone().unwrap(),
+            );
+            let (armed, _) = handle
+                .block_on(execution.rpc(Operation::Arm {
+                    parent: worker.clone(),
+                    owned: owned.clone(),
+                    request: arm.clone(),
+                    response: None,
+                }))
+                .unwrap();
+            let Operation::Arm {
+                response: Some(armed),
+                ..
+            } = armed
+            else {
+                panic!("fixture arm receipt missing")
+            };
+            let claim = ArmedStartClaimV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                worker_id: worker.worker_id.clone(),
+                attempt_id: worker.attempt.attempt_id.clone(),
+                expected_revision: worker.revision,
+                emitter_id: Uuid::new_v4().to_string(),
+                arm_receipt: armed.receipt,
+                clock_check: arm.clock.clone(),
+            };
+            if full3_worker_claim {
+                let (native, client) = handle
+                    .block_on(boxed_execution_phase(|| {
+                        seed_full3_worker_claim(&execution, &arm, &owned, &authority, claim)
+                    }))
+                    .expect("Full3 Worker binding and claim setup");
+                if active_full3_worker {
+                    Some((native, client))
+                } else {
+                    drop(client);
+                    handle.block_on(native.finish());
+                    None
+                }
+            } else {
+                handle
+                    .block_on(execution.rpc(Operation::WorkerClaim {
+                        request: claim,
+                        response: None,
+                    }))
+                    .unwrap();
+                None
+            }
         };
         eprintln!("cancelled_recovery_fixture phase=arm_claim_ready");
         let observation = RuntimeObservationV1 {
@@ -514,7 +556,7 @@ impl RecoveryFixture {
             handle
                 .block_on(boxed_execution_phase(|| execution.post_worker_result()))
                 .unwrap();
-        } else if !active_full3_worker {
+        } else if !active_full3_worker && !service_full3 {
             handle
                 .block_on(base.writer().append_command(
                     operation,
@@ -555,6 +597,7 @@ impl RecoveryFixture {
             _peer: peer,
             executor,
             full3_owner,
+            stop3_owner: original.map(|seed| seed.guardian),
             runtime,
             operation,
             cancel,
@@ -1243,6 +1286,21 @@ pub(crate) struct ColdRecoverySeed {
 }
 
 impl ColdRecoverySeed {
+    pub(crate) async fn running_with_original_full3_for_stop3()
+    -> (RunningColdRecoverySeed, ProspectiveFixture) {
+        let driver = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let mut fixture = RecoveryFixture::seed(Case::Full3ServiceRunning, &driver, true, None);
+            let original = fixture.stop3_owner.take().expect("original Full3 role");
+            assert!(!fixture.cancel_present());
+            (
+                RunningColdRecoverySeed::from_running(fixture, &driver),
+                original,
+            )
+        })
+        .await
+        .expect("original Full3 seed and writer handoff must join")
+    }
     pub(crate) async fn with_scope_for_cold_audit_test(
         installation_id: Uuid,
         profile_id: &str,
@@ -1510,6 +1568,38 @@ pub(crate) struct RunningColdRecoverySeed {
 }
 
 impl RunningColdRecoverySeed {
+    pub(crate) async fn check_journal_handoff(&self) {
+        let root = self.journal_root.clone();
+        let scope = self.scope().clone();
+        tokio::task::spawn_blocking(move || wait_for_stop_reader(&root, &scope))
+            .await
+            .expect("successor STOP reader must join");
+    }
+    fn from_running(fixture: RecoveryFixture, driver: &tokio::runtime::Handle) -> Self {
+        let worker = fixture.worker();
+        assert_eq!(worker.state, WorkerStateV1::Running);
+        assert!(worker.quota_held);
+        let operation_id = fixture.operation;
+        let cancel_id = fixture.cancel_id();
+        let scope = fixture.base.scope.clone();
+        let journal_root = fixture
+            .base
+            .root
+            .path()
+            .join("journals")
+            .join(scope.profile_id());
+        let base = close_cold_seed_owners(fixture, driver, &journal_root, &scope);
+        Self {
+            base,
+            journal_root,
+            operation_id,
+            cancel_id,
+            worker_id: worker.worker_id,
+        }
+    }
+    pub(crate) fn fixture_runner(&self) -> &'static str {
+        RUNNER
+    }
     pub(crate) fn root(&self) -> &Path {
         self.base.root.path()
     }
@@ -1551,26 +1641,8 @@ pub(crate) async fn running_seed_for_cold_terminal_test() -> RunningColdRecovery
     let driver = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let fixture = RecoveryFixture::seed(Case::StillRunning, &driver, true, None);
-        let worker = fixture.worker();
-        assert_eq!(worker.state, WorkerStateV1::Running);
-        assert!(worker.quota_held && fixture.cancel_present());
-        let operation_id = fixture.operation;
-        let cancel_id = fixture.cancel_id();
-        let scope = fixture.base.scope.clone();
-        let journal_root = fixture
-            .base
-            .root
-            .path()
-            .join("journals")
-            .join(scope.profile_id());
-        let base = close_cold_seed_owners(fixture, &driver, &journal_root, &scope);
-        RunningColdRecoverySeed {
-            base,
-            journal_root,
-            operation_id,
-            cancel_id,
-            worker_id: worker.worker_id,
-        }
+        assert!(fixture.cancel_present());
+        RunningColdRecoverySeed::from_running(fixture, &driver)
     })
     .await
     .expect("cold Running recovery seed task must join")
@@ -2003,7 +2075,9 @@ fn close_cold_seed_owners(
         base: mut retained_base,
         ..
     } = fixture;
-    driver.block_on(_peer.close());
+    if let Some(peer) = _peer {
+        driver.block_on(peer.close());
+    }
     eprintln!("cold_recovery_seed phase=native_owner_closed");
     drop(executor);
     Arc::get_mut(&mut retained_base)
@@ -2011,6 +2085,12 @@ fn close_cold_seed_owners(
         .close_journal_owners_for_cold_test();
     eprintln!("cold_recovery_seed phase=full_journal_owners_dropped");
 
+    wait_for_stop_reader(journal_root, scope);
+    eprintln!("cold_recovery_seed phase=stop_reader_reopened");
+    retained_base
+}
+
+fn wait_for_stop_reader(journal_root: &Path, scope: &JournalScopeV1) {
     let profile = Directory::open_existing(journal_root).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
@@ -2036,9 +2116,6 @@ fn close_cold_seed_owners(
             Err(error) => panic!("cold StopRecoveryReader reopen failed: {error}"),
         }
     }
-
-    eprintln!("cold_recovery_seed phase=stop_reader_reopened");
-    retained_base
 }
 
 fn inspection(
@@ -2099,6 +2176,47 @@ fn arm(
     }
 }
 
+struct OriginalSeed {
+    guardian: ProspectiveFixture,
+    runtime: ManagedRuntime,
+}
+
+impl OriginalSeed {
+    async fn claim(
+        &mut self,
+        execution: &Execution<'_>,
+        owned: OwnedContainerSnapshot,
+        helper: Option<(&HelperExecutionPolicyV1, &HelperPermissionV1)>,
+    ) -> Result<ArmReceiptV1> {
+        let physical = owned.handle.operation_id();
+        self.guardian.install_for_operation(physical);
+        let directive =
+            boxed_execution_phase(|| execution.arm_and_claim(&self.runtime, owned, helper)).await?;
+        ensure!(
+            matches!(
+                directive,
+                crate::runtime::PrearmedStartDirective::EmitOnce(_)
+            ),
+            "original fixture claim was not acknowledged"
+        );
+        // The native start control is never consumed by a runtime.
+        drop(directive);
+        let (_, draft) = execution.load().await?;
+        draft
+            .operations
+            .iter()
+            .find_map(|op| match op {
+                Operation::Arm {
+                    owned,
+                    response: Some(armed),
+                    ..
+                } if owned.handle.operation_id() == physical => Some(armed.receipt.clone()),
+                _ => None,
+            })
+            .context("missing original confirmed Arm")
+    }
+}
+
 async fn seed_helper(
     execution: &Execution<'_>,
     worker: &WorkerV1,
@@ -2107,6 +2225,7 @@ async fn seed_helper(
     purpose: HelperPurposeV1,
     permission: HelperPermissionV1,
     verification: Option<ImportVerificationReportV1>,
+    original: Option<&mut OriginalSeed>,
 ) -> Result<(Uuid, ArmReceiptV1, MutationReceiptV1)> {
     let helper = Uuid::new_v4();
     let policy = helper_execution_policy_v1(worker, purpose, helper)?;
@@ -2136,7 +2255,7 @@ async fn seed_helper(
         restart_policy: policy.restart_policy,
     };
     let fingerprint = "c".repeat(64);
-    let owned: OwnedContainerSnapshot = serde_json::from_value(json!({
+    let mut owned: OwnedContainerSnapshot = serde_json::from_value(json!({
         "handle":{"authority_fingerprint":authority.fingerprint(), "session":worker.launch.session_id,
             "operation":helper, "id":inspect.container_id, "name":inspect.stable_name,
             "configuration_fingerprint_version":2},
@@ -2148,6 +2267,12 @@ async fn seed_helper(
             "configuration_fingerprint":fingerprint,"configuration_fingerprint_version":2,
             "observed_at":STARTED,"diagnostics":[]}
     }))?;
+    if original.is_some() {
+        owned.observation.process.status = Some("created".into());
+        owned.observation.process.running = Some(false);
+        owned.observation.process.started_at = None;
+        owned.observation.process.exit_code = None;
+    }
     execution
         .patch(|draft| {
             let entry = draft
@@ -2159,54 +2284,60 @@ async fn seed_helper(
             Ok(())
         })
         .await?;
-    let arm = arm(
-        worker,
-        authority,
-        intent,
-        inspect.clone(),
-        ArmSubjectV1::Helper {
-            helper_id: helper.to_string(),
-            purpose,
-            policy_version: 1,
-            permission: Box::new(permission),
-        },
-        fingerprint,
-    );
-    let (armed, _) = execution
-        .rpc(Operation::Arm {
-            parent: worker.clone(),
-            owned,
-            request: arm.clone(),
-            response: None,
-        })
-        .await?;
-    let Operation::Arm {
-        response: Some(armed),
-        ..
-    } = armed
-    else {
-        anyhow::bail!("fixture helper arm missing")
-    };
-    execution
-        .rpc(Operation::HelperClaim {
-            request: HelperStartClaimV1 {
-                version: 1,
-                operation_id: Uuid::new_v4().to_string(),
+    let receipt = if let Some(original) = original {
+        boxed_execution_phase(|| original.claim(execution, owned, Some((&policy, &permission))))
+            .await?
+    } else {
+        let arm = arm(
+            worker,
+            authority,
+            intent,
+            inspect.clone(),
+            ArmSubjectV1::Helper {
                 helper_id: helper.to_string(),
-                emitter_id: Uuid::new_v4().to_string(),
-                arm_receipt: armed.receipt.clone(),
-                clock_check: arm.clock,
+                purpose,
+                policy_version: 1,
+                permission: Box::new(permission),
             },
-            response: None,
-        })
-        .await?;
+            fingerprint,
+        );
+        let (armed, _) = execution
+            .rpc(Operation::Arm {
+                parent: worker.clone(),
+                owned,
+                request: arm.clone(),
+                response: None,
+            })
+            .await?;
+        let Operation::Arm {
+            response: Some(armed),
+            ..
+        } = armed
+        else {
+            anyhow::bail!("fixture helper arm missing")
+        };
+        execution
+            .rpc(Operation::HelperClaim {
+                request: HelperStartClaimV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    helper_id: helper.to_string(),
+                    emitter_id: Uuid::new_v4().to_string(),
+                    arm_receipt: armed.receipt.clone(),
+                    clock_check: arm.clock,
+                },
+                response: None,
+            })
+            .await?;
+        armed.receipt
+    };
     let (terminal, _) = execution
         .rpc(Operation::HelperObservation {
             request: HelperObservationV1 {
                 version: 1,
                 operation_id: Uuid::new_v4().to_string(),
                 helper_id: helper.to_string(),
-                arm_receipt: armed.receipt.clone(),
+                arm_receipt: receipt.clone(),
                 verification,
                 observation: RuntimeObservationV1 {
                     inspection: inspect,
@@ -2224,13 +2355,13 @@ async fn seed_helper(
         })
         .await?;
     let Operation::HelperObservation {
-        response: Some(receipt),
+        response: Some(terminal_receipt),
         ..
     } = terminal
     else {
         anyhow::bail!("fixture helper terminal missing")
     };
-    Ok((helper, armed.receipt, receipt))
+    Ok((helper, receipt, terminal_receipt))
 }
 
 fn inspect_facts(worker: &WorkerV1) -> Value {

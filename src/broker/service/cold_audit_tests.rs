@@ -49,8 +49,30 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) {
 pub(in crate::broker::service) async fn stop_only_service(
     seed: &ColdRecoverySeed,
 ) -> (Arc<Service>, Arc<ProfileJobs>, RecoveryEnforcerOwner) {
-    let root = seed.root();
-    let config_dir = seed.config();
+    let (enforcer_temp, enforcer_root) = recovery_role_fixture();
+    let child = recovery_child(&enforcer_root, None);
+    let stop_enforcer = warmed_recovery_client(&enforcer_root).await;
+    let owner = RecoveryEnforcerOwner {
+        child: Some(child),
+        directory: Some(enforcer_temp),
+    };
+    let (service, jobs) = service_with_stop_client(
+        seed.root(),
+        seed.config(),
+        seed.journal_root(),
+        seed.scope(),
+        stop_enforcer,
+    );
+    (service, jobs, owner)
+}
+
+pub(in crate::broker::service) fn service_with_stop_client(
+    root: &std::path::Path,
+    config_dir: &std::path::Path,
+    journal_root: &std::path::Path,
+    scope: &JournalScopeV1,
+    stop_enforcer: EnforcerStopClient,
+) -> (Arc<Service>, Arc<ProfileJobs>) {
     let source_root = root.join("sources");
     let export_root = root.join("exports");
     for path in [&source_root, &export_root] {
@@ -63,14 +85,14 @@ pub(in crate::broker::service) async fn stop_only_service(
         &registry_path,
         &serde_json::to_vec(&json!({
             "version":1,
-            "installation_id":seed.scope().installation_id(),
+            "installation_id":scope.installation_id(),
             "root":root,
             "max_enforcer_slots":1,
             "profiles":[{
-                "id":seed.scope().profile_id(),
-                "gateway":seed.scope().gateway_origin(),
-                "tenant_id":seed.scope().tenant_id(),
-                "control_namespace_uuid":seed.scope().control_namespace_uuid(),
+                "id":scope.profile_id(),
+                "gateway":scope.gateway_origin(),
+                "tenant_id":scope.tenant_id(),
+                "control_namespace_uuid":scope.control_namespace_uuid(),
                 "config_dir":config_dir,
                 "runner_token_file":token_path,
                 "runtime":"docker",
@@ -94,10 +116,10 @@ pub(in crate::broker::service) async fn stop_only_service(
     let material = Arc::new(Material::load(&registry).unwrap());
     let broker_root = Directory::open_existing(&registry.data.root).unwrap();
 
-    let profile_root = Directory::open_existing(seed.journal_root()).unwrap();
+    let profile_root = Directory::open_existing(journal_root).unwrap();
     let reader = StopRecoveryReaderV1::open_existing(
         &profile_root,
-        seed.scope().clone(),
+        scope.clone(),
         &material.exclusions,
         JournalLimitsV1::default(),
         ControlSecrets::new(material.literals.clone()).unwrap(),
@@ -114,9 +136,6 @@ pub(in crate::broker::service) async fn stop_only_service(
     jobs.writer.set(capability).unwrap();
     drop(report);
 
-    let (enforcer_temp, enforcer_root) = recovery_role_fixture();
-    let child = recovery_child(&enforcer_root, None);
-    let stop_enforcer = warmed_recovery_client(&enforcer_root).await;
     let service = Arc::new(Service {
         full_owners: FullOwners::new(registry.data.max_enforcer_slots as usize).unwrap(),
         cold_owners: retained_audit::ColdOwners::new(registry.data.max_enforcer_slots as usize)
@@ -124,7 +143,7 @@ pub(in crate::broker::service) async fn stop_only_service(
         registry,
         root: broker_root,
         material,
-        profiles: BTreeMap::from([(seed.scope().profile_id().to_owned(), Arc::clone(&jobs))]),
+        profiles: BTreeMap::from([(scope.profile_id().to_owned(), Arc::clone(&jobs))]),
         enforcer: None,
         stop_enforcer: Some(stop_enforcer),
         blocking: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -133,12 +152,7 @@ pub(in crate::broker::service) async fn stop_only_service(
         stopping: Arc::new(AtomicBool::new(false)),
         fenced: Arc::new(AtomicBool::new(true)),
     });
-    // The child is reaped before its private socket directory is removed.
-    let owner = RecoveryEnforcerOwner {
-        child: Some(child),
-        directory: Some(enforcer_temp),
-    };
-    (service, jobs, owner)
+    (service, jobs)
 }
 
 pub(in crate::broker::service) struct RecoveryEnforcerOwner {

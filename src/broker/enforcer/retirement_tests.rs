@@ -49,23 +49,48 @@ fn short_ipc_fixture_root() -> PathBuf {
 // thread and NativeOwners handoff/join remain in use. No runtime is invoked,
 // observed or qualified, and this hook cannot be selected outside cfg(test).
 pub(super) struct SyntheticReadyControl {
-    actor: Mutex<Weak<FullActor>>,
+    pub(super) actor: Mutex<Weak<FullActor>>,
+    epoch: Uuid,
+    pub(super) missing_sample: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) sample: Mutex<Option<(Uuid, chrono::DateTime<chrono::FixedOffset>)>>,
     return_allowed: AtomicBool,
     force_exit: AtomicBool,
     stop_observed: AtomicBool,
     ready_allowed: AtomicBool,
 }
-static SYNTHETIC_READY: OnceLock<Mutex<BTreeMap<Uuid, Arc<SyntheticReadyControl>>>> =
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum SyntheticTarget {
+    Arm(Uuid),
+    PhysicalOperation(Uuid),
+}
+static SYNTHETIC_READY: OnceLock<Mutex<BTreeMap<SyntheticTarget, Arc<SyntheticReadyControl>>>> =
     OnceLock::new();
-fn synthetic_registry() -> &'static Mutex<BTreeMap<Uuid, Arc<SyntheticReadyControl>>> {
+fn synthetic_registry() -> &'static Mutex<BTreeMap<SyntheticTarget, Arc<SyntheticReadyControl>>> {
     SYNTHETIC_READY.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
+fn synthetic_control(actor: &FullActor) -> Option<Arc<SyntheticReadyControl>> {
+    let controls = synthetic_registry().lock().unwrap();
+    controls
+        .get(&SyntheticTarget::Arm(actor.key.arm_id))
+        .or_else(|| {
+            controls.get(&SyntheticTarget::PhysicalOperation(
+                actor.registration.owned.handle.operation_id(),
+            ))
+        })
+        .filter(|control| control.epoch == actor.key.epoch)
+        .cloned()
+}
+
+pub(super) fn terminal_sample_missing(actor: &FullActor) {
+    if let Some(control) = synthetic_control(actor)
+        && let Some(probe) = control.missing_sample.lock().unwrap().take()
+    {
+        probe();
+    }
+}
+
 pub(super) fn synthetic_ready_original(actor: &Arc<FullActor>) -> Option<EnforcerResult<()>> {
-    let control = synthetic_registry()
-        .lock()
-        .unwrap()
-        .get(&actor.key.arm_id)
-        .cloned()?;
+    let control = synthetic_control(actor)?;
     *control.actor.lock().unwrap() = Arc::downgrade(actor);
     let clock = NativeHostClock::new().unwrap();
     loop {
@@ -80,6 +105,28 @@ pub(super) fn synthetic_ready_original(actor: &Arc<FullActor>) -> Option<Enforce
         if !state.gate.is_closing() {
             let stopping = state.gate.stop_reserved;
             control.stop_observed.store(stopping, Ordering::SeqCst);
+            if stopping && let Some((command, started)) = control.sample.lock().unwrap().take() {
+                let captured = state.durable_stop.clone();
+                if captured
+                    .as_ref()
+                    .is_some_and(|(_, stop)| stop.command_id == command)
+                {
+                    let mut terminal = actor.registration.owned.observation.clone();
+                    terminal.process.status = Some("exited".into());
+                    terminal.process.running = Some(false);
+                    terminal.process.started_at = Some(started);
+                    let finished = started + chrono::Duration::seconds(2);
+                    terminal.process.finished_at = Some(finished);
+                    terminal.process.exit_code = Some(0);
+                    terminal.process.oom_killed = Some(false);
+                    terminal.observed_at = finished.to_utc();
+                    state.retain_terminal_candidate(
+                        captured.as_ref(),
+                        &terminal,
+                        &actor.registration,
+                    );
+                }
+            }
             if stopping || control.ready_allowed.load(Ordering::SeqCst) {
                 state.status.phase = if stopping {
                     SlotPhaseV1::Stopping
@@ -113,7 +160,7 @@ pub(super) struct OriginalIpcFixture {
     full: Arc<FullState>,
     state: Arc<super::super::recovery::RecoveryState>,
     server: Option<tokio::task::JoinHandle<EnforcerResult<()>>>,
-    controls: Vec<(Uuid, Arc<SyntheticReadyControl>)>,
+    pub(super) controls: Vec<(SyntheticTarget, Arc<SyntheticReadyControl>)>,
     max_slots: u32,
 }
 impl OriginalIpcFixture {
@@ -179,9 +226,21 @@ impl OriginalIpcFixture {
         arm_id: &str,
         allow_return: bool,
     ) -> Arc<SyntheticReadyControl> {
-        let id = Uuid::parse_str(arm_id).unwrap();
+        self.install_target(
+            SyntheticTarget::Arm(Uuid::parse_str(arm_id).unwrap()),
+            allow_return,
+        )
+    }
+    pub(super) fn install_target(
+        &mut self,
+        id: SyntheticTarget,
+        allow_return: bool,
+    ) -> Arc<SyntheticReadyControl> {
         let control = Arc::new(SyntheticReadyControl {
             actor: Mutex::new(Weak::new()),
+            epoch: self.full.epoch,
+            missing_sample: Mutex::new(None),
+            sample: Mutex::new(None),
             return_allowed: AtomicBool::new(allow_return),
             force_exit: AtomicBool::new(false),
             stop_observed: AtomicBool::new(false),

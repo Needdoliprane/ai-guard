@@ -122,6 +122,9 @@ mod retirement_audit_tests;
 #[cfg(all(test, unix))]
 #[path = "retirement_settlement_tests.rs"]
 mod retirement_settlement_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "stop3_observation_tests.rs"]
+mod stop3_observation_tests;
 #[cfg(test)]
 type ServiceEnforcer = cancel_retry_tests::TestEnforcer;
 #[cfg(not(test))]
@@ -867,6 +870,11 @@ fn submit_guardian_diagnostic(operation: Uuid, revision: u64) {
         .name("broker-diagnostic-output".into())
         .spawn(move || {
             use std::os::fd::AsFd;
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            if let Some(output) = stop3_observation_tests::take_diagnostic_output(operation) {
+                log_full3_guardian_terminal(output, operation, revision);
+                return;
+            }
             // A blocked sink must also leave Rust's process-wide stderr lock free.
             if let Ok(output) = std::io::stderr().as_fd().try_clone_to_owned() {
                 log_full3_guardian_terminal(std::fs::File::from(output), operation, revision);

@@ -695,6 +695,8 @@ impl FullState {
                 ..
             } => observation.as_ref(),
             RetainedTerminalObservation::Pending | RetainedTerminalObservation::Observed { .. } => {
+                #[cfg(test)]
+                tests::terminal_sample_missing(&actor);
                 return Err(EnforcerError::NotReady);
             }
             RetainedTerminalObservation::Conflicting => return Err(EnforcerError::Conflict),

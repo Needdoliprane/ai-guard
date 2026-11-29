@@ -41,6 +41,79 @@ impl ProspectiveFixture {
             .unwrap()
             .install_arm(prospective.arm_id(), false);
     }
+    /// The real executor allocates its Arm UUID. Select the synthetic runtime
+    /// by its already known physical operation and the fixture's native epoch.
+    pub(crate) fn install_for_operation(&mut self, physical: Uuid) {
+        self.fixture.as_mut().unwrap().install_target(
+            super::tests::SyntheticTarget::PhysicalOperation(physical),
+            true,
+        );
+    }
+    pub(crate) async fn stop_client(
+        &self,
+    ) -> EnforcerResult<crate::broker::enforcer::EnforcerStopClient> {
+        self.fixture.as_ref().unwrap().stop_client().await
+    }
+    fn worker(
+        &self,
+        operation: Uuid,
+    ) -> EnforcerResult<(
+        &super::tests::SyntheticReadyControl,
+        std::sync::Arc<super::FullActor>,
+    )> {
+        let (_, control) = self
+            .fixture
+            .as_ref()
+            .unwrap()
+            .controls
+            .iter()
+            .find(|(target, _)| {
+                *target == super::tests::SyntheticTarget::PhysicalOperation(operation)
+            })
+            .ok_or(EnforcerError::NotReady)?;
+        let actor = control
+            .actor
+            .lock()
+            .unwrap()
+            .upgrade()
+            .ok_or(EnforcerError::NotReady)?;
+        if actor.registration.owned.handle.operation_id() != operation
+            || !matches!(
+                &actor.registration.arm.subject,
+                crate::control::ArmSubjectV1::Worker
+            )
+        {
+            return Err(EnforcerError::Conflict);
+        }
+        Ok((control, actor))
+    }
+    pub(crate) fn worker_anchor(&self, operation: Uuid) -> EnforcerResult<(Uuid, String)> {
+        let (_, actor) = self.worker(operation)?;
+        Ok((
+            actor.key.epoch,
+            actor.registration.arm.deadline_ns_decimal.clone(),
+        ))
+    }
+    pub(crate) fn on_missing_worker_sample(
+        &self,
+        operation: Uuid,
+        probe: impl FnOnce() + Send + 'static,
+    ) -> EnforcerResult<()> {
+        let (control, _) = self.worker(operation)?;
+        *control.missing_sample.lock().unwrap() = Some(Box::new(probe));
+        Ok(())
+    }
+    pub(crate) fn supply_worker_sample(
+        &self,
+        operation: Uuid,
+        command: Uuid,
+        started: chrono::DateTime<chrono::FixedOffset>,
+    ) -> EnforcerResult<()> {
+        let (control, actor) = self.worker(operation)?;
+        *control.sample.lock().unwrap() = Some((command, started));
+        actor.wake.notify_all();
+        Ok(())
+    }
     pub(crate) async fn finish(mut self) {
         if let Some(fixture) = self.fixture.take() {
             fixture.finish().await;
