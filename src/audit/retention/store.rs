@@ -30,7 +30,7 @@ use crate::{
 };
 use anyhow::Context;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -663,6 +663,33 @@ impl Store {
             genesis_seq: stored.seq,
             genesis_hash: stored.hash,
         })
+    }
+
+    /// A native V1 Store is born with the retention capability: the ledger
+    /// table and its genesis marker belong to the creation transaction, so no
+    /// later `install` ever alters a native catalog. The marker binds the
+    /// control namespace and the head at that point, as an installed one does.
+    pub(in crate::audit) fn initialize_fresh_retention(
+        &self,
+        tx: &Transaction<'_>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !ledger::capability_present(tx)?,
+            "native retention genesis already recorded"
+        );
+        for (_, _, sql) in ledger::SCHEMA {
+            tx.execute_batch(sql)?;
+        }
+        let marker = serde_json::to_value(ledger::genesis_marker(tx)?)?;
+        let mut event = Event::new(ledger::GENESIS_KIND);
+        event.data = marker.clone();
+        let (event, payload) = self.prepare_event(event)?;
+        anyhow::ensure!(
+            event.data == marker,
+            "the retention marker must not contain masked values"
+        );
+        self.append_with_capacity_class(tx, event, payload, capacity::Class::RetentionMaintenance)?;
+        Ok(())
     }
 
     /// The checked IMMEDIATE transaction of a retention operation: the

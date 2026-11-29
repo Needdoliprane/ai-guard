@@ -451,6 +451,8 @@ impl Store {
             "native session preparation marker changed"
         );
         self.append_identity_in_transaction(&tx, prepare, payload)?;
+        // R11: audit retention is part of the native catalog from creation.
+        self.initialize_fresh_retention(&tx)?;
 
         let namespace = review_authority::namespace(&tx)?;
         let (previous_seq, previous_hash) = audit_head(&tx)?;
