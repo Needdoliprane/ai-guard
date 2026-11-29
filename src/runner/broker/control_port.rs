@@ -167,8 +167,17 @@ impl OwnedExecutionClient {
             "POST" => reqwest::Method::POST,
             _ => return Err(anyhow!("owned execution member method is closed")),
         };
-        // Without an answer (connection lost, timeout) the request may or may
-        // not have been dispatched: its outcome is unknown, never a refusal.
+        // A body over its member bound is never sent: a deterministic local
+        // fault, not a transport outcome to retry.
+        ensure!(
+            body.as_ref()
+                .is_none_or(|body| body.len() as u64 <= member.request_limit() as u64),
+            "owned execution request exceeds its member bound"
+        );
+        // Without an answer the transport can use (connection lost, timeout, or
+        // a response it refuses locally: content type, size, redirect), the
+        // request may or may not have taken effect: its outcome is unknown and
+        // the exact replay of the same operation is the only next step.
         let (status, bytes) = self
             .transport
             .send(

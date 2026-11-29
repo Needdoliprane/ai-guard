@@ -377,3 +377,22 @@ async fn the_owned_channel_serves_one_worker_member_on_its_exact_route() {
     }
     assert_eq!(fake.calls.lock().unwrap().len(), 1);
 }
+
+/// A body over its member bound fails locally before any exchange: a
+/// deterministic fault, never a transport outcome to retry.
+#[tokio::test]
+async fn a_body_over_its_member_bound_is_never_sent() {
+    let (fake, client) = raw_client(Some((200, b"{}".to_vec())));
+    let target =
+        OwnedExecutionTargetV1::worker(Member::WorkerTransition, Uuid::parse_str(WORKER).unwrap())
+            .unwrap();
+    let error = client
+        .exchange::<Value>(
+            target,
+            Some(vec![b'0'; Member::WorkerTransition.request_limit() + 1]),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<OwnedExecutionRefusal>().is_none());
+    assert_eq!(*fake.calls.lock().unwrap(), 0);
+}
