@@ -403,12 +403,19 @@ async fn legacy_terminal_publication_distinguishes_exact_parent_from_possible_re
 #[tokio::test]
 async fn legacy_terminal_publication_replays_a_lost_core_reply_with_one_durable_effect()
 -> Result<()> {
+    use crate::broker::journal::JournalError;
+
     #[derive(Clone, Copy, Debug)]
     enum Phase {
         Prepare,
         EnterGuard,
         ConcurrentRecovery,
-        Cancel,
+        CancelRequest,
+        CancelProjectionRead,
+        CancelProjectionPresent,
+        CancelReceipt,
+        CancelAcknowledgement,
+        CancelGeneration,
         PendingAfterCut,
         ReopenForReplay,
         ReplayPreflight,
@@ -417,14 +424,14 @@ async fn legacy_terminal_publication_replays_a_lost_core_reply_with_one_durable_
         ColdAck,
     }
     let phase = std::cell::Cell::new(Phase::Prepare);
+    // Report the current phase when private fixture evidence differs.
+    let check_evidence = |matches: bool| matches.then_some(()).context("fixture evidence differs");
     let result: Result<()> = async {
         async fn reopen_writer(
             service: &mut Service,
             journal_root: &Path,
             scope: &JournalScopeV1,
         ) -> Result<()> {
-            use crate::broker::journal::JournalError;
-
             service.profiles.remove(scope.profile_id());
             let reopened = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -495,33 +502,35 @@ async fn legacy_terminal_publication_replays_a_lost_core_reply_with_one_durable_
             ));
             assert_eq!(seed.worker_get_count(), reads);
             assert_eq!(seed.post_count(), posts);
-            assert_eq!(fs::read(&calls_path)?, calls);
+            check_evidence(fs::read(&calls_path)? == calls)?;
 
-            phase.set(Phase::Cancel);
             // This fixture has no guardian. Cancel must publish its local receipt
             // while recovery holds the Job gate, then report failed delivery.
             let command = Uuid::new_v4();
             let generation = job.cancel.current();
+            phase.set(Phase::CancelRequest);
             let stop_head = tokio::time::timeout(Duration::from_secs(5), async {
-                assert!(matches!(
-                    service
-                        .cancel(writer.clone(), Arc::clone(&jobs), operation, command)
-                        .await,
-                    Err(BrokerErrorCodeV1::NeedsReconciliation)
-                ));
-                let stop = writer
-                    .cancel_stop_projection(operation, command)
-                    .await?
-                    .context("the STOP must be durable while terminal recovery is paused")?;
-                assert_eq!(stop.operation_id(), operation);
-                assert_eq!(canonical(stop.scope())?, canonical(scope)?);
-                assert_eq!(stop.receipt().command_id(), command);
-                assert_eq!(
-                    stop.receipt().head().revision(),
-                    pending.head().revision() + 1
-                );
-                assert!(job.has_acknowledged_cancel(command)?);
-                assert!(job.cancel.current() > generation);
+                match service
+                    .cancel(writer.clone(), Arc::clone(&jobs), operation, command)
+                    .await
+                {
+                    Err(BrokerErrorCodeV1::NeedsReconciliation) => {}
+                    Err(code) => return Err(code.into()),
+                    Ok(_) => anyhow::bail!("cancel unexpectedly succeeded without a guardian"),
+                }
+                phase.set(Phase::CancelProjectionRead);
+                let stop = writer.cancel_stop_projection(operation, command).await?;
+                phase.set(Phase::CancelProjectionPresent);
+                let stop = stop.context("missing durable STOP during terminal recovery")?;
+                phase.set(Phase::CancelReceipt);
+                check_evidence(stop.operation_id() == operation)?;
+                check_evidence(canonical(stop.scope())? == canonical(scope)?)?;
+                check_evidence(stop.receipt().command_id() == command)?;
+                check_evidence(stop.receipt().head().revision() == pending.head().revision() + 1)?;
+                phase.set(Phase::CancelAcknowledgement);
+                check_evidence(job.has_acknowledged_cancel(command)?)?;
+                phase.set(Phase::CancelGeneration);
+                check_evidence(job.cancel.current() > generation)?;
                 Ok::<_, anyhow::Error>(stop.receipt().head().clone())
             })
             .await??;
@@ -557,27 +566,21 @@ async fn legacy_terminal_publication_replays_a_lost_core_reply_with_one_durable_
             .context("terminal Worker missing")?;
         assert_eq!(terminal.state, WorkerStateV1::Terminal);
         assert_eq!(terminal.revision, parent.revision + 1);
-        assert_eq!(terminal.attempt, parent.attempt);
+        check_evidence(terminal.attempt == parent.attempt)?;
         assert!(!terminal.quota_held);
         let quota = store.worker_quota(&QuotaPolicyV1::default())?;
         assert_eq!(quota.held_workers, 0);
         let usage = store.worker_usage()?;
         assert_eq!(usage.len(), 1);
-        assert_eq!(
-            usage[0].terminal_observation_id,
-            pending.request().operation_id
-        );
+        check_evidence(usage[0].terminal_observation_id == pending.request().operation_id)?;
         assert!(!usage[0].billable);
         let after_cut = writer
             .legacy_worker_terminal_observation(operation)
             .await?
             .context("the lost response must leave the exact pending request")?;
-        assert_eq!(after_cut.head(), &later_stop_head);
-        assert_eq!(after_cut.stop().command_id(), seed.cancel_id);
-        assert_eq!(
-            canonical(after_cut.request())?,
-            canonical(pending.request())?
-        );
+        check_evidence(after_cut.head() == &later_stop_head)?;
+        check_evidence(after_cut.stop().command_id() == seed.cancel_id)?;
+        check_evidence(canonical(after_cut.request())? == canonical(pending.request())?)?;
 
         drop(writer);
         phase.set(Phase::ReopenForReplay);
@@ -601,18 +604,14 @@ async fn legacy_terminal_publication_replays_a_lost_core_reply_with_one_durable_
             .await?;
         assert_eq!(confirmed.head().revision(), later_stop_head.revision() + 1);
         pending.validate_response(confirmed.response())?;
-        assert_eq!(
-            canonical(&confirmed.response().worker)?,
-            canonical(&terminal)?
-        );
+        check_evidence(canonical(&confirmed.response().worker)? == canonical(&terminal)?)?;
         assert_eq!(seed.worker_get_count(), reads + 2);
         assert_eq!(seed.post_count(), posts + 2);
         assert_eq!(store.head()?, core_head);
-        assert_eq!(
-            canonical(&store.worker_quota(&QuotaPolicyV1::default())?)?,
-            canonical(&quota)?
-        );
-        assert_eq!(canonical(&store.worker_usage()?)?, canonical(&usage)?);
+        check_evidence(
+            canonical(&store.worker_quota(&QuotaPolicyV1::default())?)? == canonical(&quota)?,
+        )?;
+        check_evidence(canonical(&store.worker_usage()?)? == canonical(&usage)?)?;
 
         phase.set(Phase::ReopenForAck);
         reopen_writer(&mut service, &seed.journal_root, scope).await?;
@@ -621,20 +620,31 @@ async fn legacy_terminal_publication_replays_a_lost_core_reply_with_one_durable_
         let cold = service
             .reconcile_legacy_worker_terminal(scope, operation, pending.head())
             .await?;
-        assert_eq!(cold.head(), confirmed.head());
-        assert_eq!(
-            canonical(cold.response())?,
-            canonical(confirmed.response())?
-        );
+        check_evidence(cold.head() == confirmed.head())?;
+        check_evidence(canonical(cold.response())? == canonical(confirmed.response())?)?;
         assert_eq!(seed.worker_get_count(), reads + 2);
         assert_eq!(seed.post_count(), posts + 2);
         assert_eq!(store.head()?, core_head);
-        assert_eq!(canonical(&store.worker_usage()?)?, canonical(&usage)?);
-        assert_eq!(fs::read(calls_path)?, calls);
+        check_evidence(canonical(&store.worker_usage()?)? == canonical(&usage)?)?;
+        check_evidence(fs::read(calls_path)? == calls)?;
         Ok(())
     }
     .await;
-    result.map_err(|_| anyhow::anyhow!("g09_guard_failure_phase={:?}", phase.get()))
+    result.map_err(|error| {
+        let category = if error.is::<tokio::time::error::Elapsed>() {
+            "Deadline".to_owned()
+        } else if let Some(code) = error.downcast_ref::<BrokerErrorCodeV1>() {
+            format!("Broker({code:?})")
+        } else if let Some(code) = error.downcast_ref::<JournalError>() {
+            format!("Journal({code:?})")
+        } else {
+            "Fixture".to_owned()
+        };
+        anyhow::anyhow!(
+            "g09_guard_failure_phase={:?} category={category}",
+            phase.get()
+        )
+    })
 }
 
 #[tokio::test]
