@@ -319,6 +319,20 @@ gateway-root targets (after removal of `/control`):
 | checkpoint self view | `GET /api/v1/owned/brokers/checkpoints/self` | none | ≤ 40 KiB |
 | heartbeat reconciliation (read) | `POST /api/v1/owned/brokers/heartbeats/reconcile` | ≤ 96 KiB | ≤ 128 KiB |
 | checkpoint reconciliation (read) | `POST /api/v1/owned/brokers/checkpoints/reconcile` | ≤ 96 KiB | ≤ 128 KiB |
+| Kubernetes session protocol | `GET /api/v1/owned/brokers/kubernetes/session-reservation-protocol` | none | ≤ 128 KiB |
+| Kubernetes session reservation | `POST /api/v1/owned/brokers/kubernetes/session-reservations` | ≤ 64 KiB | ≤ 128 KiB |
+| Kubernetes session observation | `GET /api/v1/owned/brokers/kubernetes/session-reservations/{id}` | none | ≤ 128 KiB |
+| Kubernetes session confirmation (read) | `POST …/session-reservations/{id}/confirmations` | ≤ 64 KiB | ≤ 128 KiB |
+| Kubernetes effect claim / state | `POST` / `GET …/session-reservations/{id}/effects` | ≤ 64 KiB / none | ≤ 128 KiB |
+| Kubernetes effect result | `POST …/session-reservations/{id}/effect-results` | ≤ 64 KiB | ≤ 128 KiB |
+| Kubernetes Pod terminal | `POST …/session-reservations/{id}/terminals` | ≤ 64 KiB | ≤ 128 KiB |
+| Kubernetes settlement | `POST …/session-reservations/{id}/settlements` | ≤ 64 KiB | ≤ 128 KiB |
+
+The Kubernetes rows (G11 port, `…` = `/api/v1/owned/brokers/kubernetes`) use
+the broker session capacity, a canonical non-nil reservation UUID and the R2
+request and response bodies. Their session refusals keep the R2
+`session_lifecycle_*` envelope; proof, source and transport refusals use the
+owned envelope. Abandonment and successor recovery are not owned routes yet.
 
 Reconciliation authenticates the active current binding before the global
 operation-ID lookup, in the same checked source transaction as the exact

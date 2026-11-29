@@ -155,7 +155,9 @@ fn observe(bundle: &HumanOwnedStartupBundle, source: Uuid) -> anyhow::Result<Obs
             format: tx.pragma_query_value(None, "user_version", |row| row.get(0))?,
             effect_ledger: super::effects::enabled(tx)?,
             effect_tables: tx.query_row(
-                "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name GLOB 'kubernetes_session_effect*'",
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
+                 ('kubernetes_session_effect_meta','kubernetes_session_effects',
+                  'kubernetes_session_claims','kubernetes_session_effect_states')",
                 [],
                 |row| row.get(0),
             )?,
@@ -325,5 +327,60 @@ fn fresh_native_store15_carries_the_kubernetes_v2_capabilities_only_through_the_
     let granted = observe(&bundle, source)?;
     assert!(granted.events > reopened.events && granted.head != reopened.head);
     assert_eq!(granted.format, 15);
+    Ok(())
+}
+
+/// C1 on Store16, read from the file itself: the owned gate admits the
+/// native Store16 (Store15 plus the tenant E2 limits), the unscoped gate still
+/// refuses it, D1 installed the effect family and the shared quota reader
+/// counts its Store15 projections. The owned startup of a Store16 source is
+/// still refused (`WriterUnavailable`), so no owned entry runs on it here.
+#[test]
+fn fresh_native_store16_admits_the_owned_session_gate_and_reads_its_quota() -> anyhow::Result<()> {
+    let temporary = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)?;
+    let directory = Directory::open_existing(temporary.path())?;
+    let path = directory.path().join("tenant16.sqlite");
+    let descriptor = Store::create_fresh_owned_tenant_with_profile(
+        &path,
+        TENANT,
+        Uuid::new_v4(),
+        Redactor::new(vec![]),
+        MAX_EVENTS,
+        AuditCapacityPolicyV1::resolved(MAX_EVENTS),
+        crate::audit::fresh_tenant::FreshTenantProfile::Store16(
+            crate::control::egress_flow::Source16EgressLimitsV1 {
+                max_open_flows: 1,
+                max_retained_flows: 1,
+            },
+        ),
+    )?;
+    assert_eq!(descriptor.required_format, 16);
+    let db = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        16
+    );
+    assert_eq!(crate::audit::fresh_tenant::inherited_format(&db)?, 15);
+    owned::require_owned_schema(&db)?;
+    let refused = require_schema(&db).expect_err("unscoped gate admitted Store16");
+    assert!(matches!(
+        refused.downcast_ref::<Failure>(),
+        Some(Failure::MigrationRequired)
+    ));
+    assert!(super::effects::enabled(&db)?);
+    let usage = crate::audit::control::quota_usage(&db, &crate::control::QuotaPolicyV1::default())?;
+    assert_eq!(
+        (
+            usage.held_workers,
+            usage.held_cpu_millis,
+            usage.held_memory_bytes
+        ),
+        (0, 0, 0)
+    );
     Ok(())
 }

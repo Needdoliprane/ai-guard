@@ -310,14 +310,16 @@ pub(crate) enum KubernetesSessionRecoveryAuthorizationV2 {
 }
 
 pub(super) fn current(
-    db: &Connection,
+    db: &CheckedTransaction<'_>,
     identity: &BrokerIdentityV1,
     intent: &KubernetesSessionReservationIntentV2,
     tenant: &str,
     successor: bool,
     at: DateTime<Utc>,
 ) -> anyhow::Result<BrokerV1> {
-    workload::revalidate_broker_identity(db, identity, at)?;
+    // The checked variant serves both the unscoped schemas and a native
+    // owned source under its transaction's business access.
+    workload::revalidate_broker_identity_checked(db, identity, at)?;
     let ids = intent.ids()?;
     let namespace: String = db.query_row(
         "SELECT namespace_uuid FROM control_meta WHERE singleton=1",
@@ -477,7 +479,7 @@ impl Store {
         reservation_id: &str,
         close: Option<&KubernetesSessionReservationCloseV2>,
     ) -> anyhow::Result<KubernetesSessionReservationAuthorizationV2> {
-        workload::revalidate_broker_identity(tx, identity, clock.at())?;
+        workload::revalidate_broker_identity_checked(tx, identity, clock.at())?;
         permission(identity.tenant_id() == self.tenant_id)?;
         let (stored, original) = replay::reservation(tx, reservation_id, &self.tenant_id)?;
         let broker = current(

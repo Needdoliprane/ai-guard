@@ -1,10 +1,11 @@
 # G11 Source17 lane: new oracles (F, B1, C1, D1, owned port)
 lib audit::kubernetes_session::native_gates_tests::fresh_native_store15_carries_the_kubernetes_v2_capabilities_only_through_the_owned_scope
+lib audit::kubernetes_session::native_gates_tests::fresh_native_store16_admits_the_owned_session_gate_and_reads_its_quota
+lib human_authority::maintenance::broker_identity::admitted_authority_tests::the_owned_profile_admits_one_authority_of_each_kind_and_nothing_more
 lib audit::kubernetes_session::owned_tests::owned_native_reservation_replays_its_receipt_and_holds_quota_until_reopen_refuses_activation
 lib audit::fresh_tenant::native_activation::tests::a_quiescent_native_store15_is_activated_once_per_startup_incarnation
 lib audit::fresh_tenant::native_activation::tests::a_refused_activation_write_leaves_the_audit_head_and_the_lease_inactive
 lib control::kubernetes_session::owned::tests::every_operation_classifies_only_its_exact_method_and_canonical_target
-lib api::kubernetes_sessions::owned::tests::a_gateway_without_owned_source_refuses_every_owned_session_target_before_its_body
 lib api::kubernetes_sessions::owned::acceptance_tests::owned_port_holds_quota_after_declared_exit_and_settles_one_attempt_exactly_once
 lib api::kubernetes_sessions::owned::acceptance_tests::driver::owned_driver_creates_and_releases_one_pod_then_settles_its_observed_end_once
 # Regressions of the native catalog, the owned route gate and the owned transaction

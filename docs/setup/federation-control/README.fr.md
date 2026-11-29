@@ -338,6 +338,21 @@ exactement ces cibles à la racine du gateway (après retrait de `/control`) :
 | vue de soi checkpoint | `GET /api/v1/owned/brokers/checkpoints/self` | aucun | ≤ 40 Kio |
 | réconciliation heartbeat (lecture) | `POST /api/v1/owned/brokers/heartbeats/reconcile` | ≤ 96 Kio | ≤ 128 Kio |
 | réconciliation checkpoint (lecture) | `POST /api/v1/owned/brokers/checkpoints/reconcile` | ≤ 96 Kio | ≤ 128 Kio |
+| protocole de session Kubernetes | `GET /api/v1/owned/brokers/kubernetes/session-reservation-protocol` | aucun | ≤ 128 Kio |
+| réservation de session Kubernetes | `POST /api/v1/owned/brokers/kubernetes/session-reservations` | ≤ 64 Kio | ≤ 128 Kio |
+| observation de session Kubernetes | `GET /api/v1/owned/brokers/kubernetes/session-reservations/{id}` | aucun | ≤ 128 Kio |
+| confirmation de session Kubernetes (lecture) | `POST …/session-reservations/{id}/confirmations` | ≤ 64 Kio | ≤ 128 Kio |
+| réclamation / état d'effet Kubernetes | `POST` / `GET …/session-reservations/{id}/effects` | ≤ 64 Kio / aucun | ≤ 128 Kio |
+| résultat d'effet Kubernetes | `POST …/session-reservations/{id}/effect-results` | ≤ 64 Kio | ≤ 128 Kio |
+| terminal de Pod Kubernetes | `POST …/session-reservations/{id}/terminals` | ≤ 64 Kio | ≤ 128 Kio |
+| règlement Kubernetes | `POST …/session-reservations/{id}/settlements` | ≤ 64 Kio | ≤ 128 Kio |
+
+Les lignes Kubernetes (port G11, `…` = `/api/v1/owned/brokers/kubernetes`)
+utilisent la capacité des sessions broker, un UUID de réservation canonique
+non nul et les corps de requête et de réponse R2. Leurs refus de session
+gardent l'enveloppe R2 `session_lifecycle_*` ; les refus de preuve, de source
+et de transport utilisent l'enveloppe owned. L'abandon et la reprise par un
+successeur ne sont pas encore des routes owned.
 
 La réconciliation authentifie le binding courant actif avant le lookup global
 d'operation_id, dans la même transaction de source que l'historique exact

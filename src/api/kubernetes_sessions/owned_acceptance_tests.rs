@@ -11,7 +11,10 @@ use crate::{
         AuditCapacityPolicyV1, WorkloadAuditPolicyV1,
         kubernetes_session::owned_tests::{self as fixture, TOKEN},
     },
-    broker::held_create_client::{HeldCreateClientScope, sessions::SessionControlClientV2},
+    broker::held_create_client::{
+        HeldCreateClientScope,
+        sessions::{SessionControlClientV2, SessionControlErrorV2},
+    },
     control::kubernetes_session::effects::{
         KubernetesSessionDeadlineArmV2, KubernetesSessionEffectActionV2 as Action,
         KubernetesSessionEffectDispositionV2, KubernetesSessionEffectOutcomeV2,
@@ -51,6 +54,9 @@ fn storage() -> KubernetesSessionStorageRequestV2 {
 struct Served {
     _temporary: tempfile::TempDir,
     database: PathBuf,
+    broker: fixture::Broker,
+    installation: Uuid,
+    namespace: Uuid,
     client: SessionControlClientV2,
     intruder: SessionControlClientV2,
     intent: KubernetesSessionReservationIntentV2,
@@ -173,9 +179,12 @@ async fn serve_for(
     )?;
     Ok(Served {
         database: descriptor.storage_binding.path(),
+        installation: descriptor.installation_id,
+        namespace: descriptor.durable_namespace_id,
         client: enrolled,
         intruder,
         intent,
+        broker,
         _server: server,
         _temporary: temporary,
     })
@@ -328,7 +337,10 @@ async fn owned_port_holds_quota_after_declared_exit_and_settles_one_attempt_exac
     let state = client.effect_state(intent.reservation_id()).await.unwrap();
     assert!(!state.session_terminal && !state.settled);
     let before = durable(&served.database).unwrap();
-    assert!(client.settle(&settlement(chain.step)).await.is_err());
+    assert_eq!(
+        client.settle(&settlement(chain.step)).await.unwrap_err(),
+        SessionControlErrorV2::Conflict
+    );
     assert_eq!(
         durable(&served.database).unwrap(),
         before,
@@ -390,22 +402,43 @@ async fn owned_port_holds_quota_after_declared_exit_and_settles_one_attempt_exac
     let fresh = chain
         .request(Subject::SessionPod, Action::Create, "e".repeat(64))
         .unwrap();
-    assert!(client.claim_effect(&fresh).await.is_err(), "no new start");
+    assert_eq!(
+        client.claim_effect(&fresh).await.unwrap_err(),
+        SessionControlErrorV2::Conflict,
+        "no new start"
+    );
 
     // An unbound bearer is refused before any Store work, without trace.
-    assert!(
+    assert_eq!(
         served
             .intruder
             .effect_state(intent.reservation_id())
             .await
-            .is_err()
+            .unwrap_err(),
+        SessionControlErrorV2::Authentication
     );
-    assert!(
+    assert_eq!(
         served
             .intruder
             .settle(&settlement(chain.step))
             .await
-            .is_err()
+            .unwrap_err(),
+        SessionControlErrorV2::Authentication
+    );
+    assert_eq!(durable(&served.database).unwrap(), after);
+
+    // The enrolled broker asking for an authority outside its grant and the
+    // tenant policy is forbidden, without trace.
+    let foreign = fixture::Broker {
+        broker_id: served.broker.broker_id,
+        incarnation_id: served.broker.incarnation_id,
+        credential_id: served.broker.credential_id.clone(),
+        authority: fixture::authority("https://127.0.0.1:6443", &"a".repeat(64)).unwrap(),
+    };
+    let (outside, _) = fixture::intent(served.installation, served.namespace, &foreign).unwrap();
+    assert_eq!(
+        client.reserve(&outside).await.unwrap_err(),
+        SessionControlErrorV2::Forbidden
     );
     assert_eq!(durable(&served.database).unwrap(), after);
 }
@@ -422,7 +455,7 @@ mod driver {
         runtime::kubernetes::{
             KubernetesCredentials, KubernetesRuntime,
             session::{SessionJournal, SessionJournalProtection},
-            session_driver::{SessionDriverV2, SessionDriverWaitsV2},
+            session_driver::{SessionDriverErrorV2, SessionDriverV2, SessionDriverWaitsV2},
             session_instance::tests::bound_claim,
             session_pod::{KubernetesSessionPodRequestV2, tests::admitted},
             session_test_peer::{PeerReply, PeerRequest, SessionTestPeer},
@@ -611,7 +644,10 @@ mod driver {
 
         // The Pod is not terminal yet: no settlement, the quota stays held.
         *pod.lock().unwrap() = Some(without_gate(&held, "43"));
-        assert!(driver.settle().await.is_err());
+        assert_eq!(
+            driver.settle().await.unwrap_err(),
+            SessionDriverErrorV2::Control(SessionControlErrorV2::Conflict)
+        );
         assert_eq!(durable(&served.database).unwrap().1, 1);
 
         // The terminal of the same UID, the finalizer, then one settlement.
@@ -645,11 +681,12 @@ mod driver {
         assert_eq!(client.settle(&settle).await.unwrap(), settled);
         assert_eq!(durable(&served.database).unwrap(), after);
         // No second start after the settlement: the driver claims nothing.
-        assert!(
+        assert_eq!(
             driver
                 .create_pod(Subject::SessionPod, &request)
                 .await
-                .is_err()
+                .unwrap_err(),
+            SessionDriverErrorV2::Control(SessionControlErrorV2::Conflict)
         );
         assert_eq!(effects(), ["POST", "PATCH", "PATCH"]);
     }

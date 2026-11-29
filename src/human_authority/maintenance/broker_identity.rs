@@ -2016,3 +2016,44 @@ impl BrokerIdentityMaintenance {
         output(&report, directory.bearer.as_ref())
     }
 }
+
+#[cfg(test)]
+mod admitted_authority_tests {
+    use super::*;
+
+    fn authority(id: &str, runtime_kind: BrokerRuntimeKindV1) -> BrokerAuthorityV1 {
+        BrokerAuthorityV1 {
+            authority_id: id.into(),
+            runtime_kind,
+        }
+    }
+
+    /// G11 B1: exactly one authority with a short label, of any runtime
+    /// kind, Kubernetes included; never two, never a path-like label.
+    #[test]
+    fn the_owned_profile_admits_one_authority_of_each_kind_and_nothing_more() {
+        for kind in [
+            BrokerRuntimeKindV1::Docker,
+            BrokerRuntimeKindV1::Podman,
+            BrokerRuntimeKindV1::Kubernetes,
+        ] {
+            assert!(admitted_authorities(&[authority(
+                "cluster-a:tenant-a",
+                kind
+            )]));
+        }
+        assert!(!admitted_authorities(&[]));
+        assert!(!admitted_authorities(&[
+            authority("cluster-a", BrokerRuntimeKindV1::Kubernetes),
+            authority("cluster-b", BrokerRuntimeKindV1::Kubernetes),
+        ]));
+        assert!(!admitted_authorities(&[authority(
+            "cluster/a",
+            BrokerRuntimeKindV1::Kubernetes
+        )]));
+        assert!(!admitted_authorities(&[authority(
+            "",
+            BrokerRuntimeKindV1::Kubernetes
+        )]));
+    }
+}

@@ -93,7 +93,7 @@ pub(super) fn preflight(
 }
 
 fn current_evidence(
-    db: &Connection,
+    db: &CheckedTransaction<'_>,
     identity: &BrokerIdentityV1,
     evidence: &Evidence,
     intent: &KubernetesSessionReservationIntentV2,
@@ -338,7 +338,7 @@ impl Store {
         reserved: bool,
     ) -> anyhow::Result<KubernetesSessionReservationCurrentV2> {
         uuid(id)?;
-        workload::revalidate_broker_identity(tx, identity, clock.at())?;
+        workload::revalidate_broker_identity_checked(tx, identity, clock.at())?;
         permission(identity.tenant_id() == self.tenant_id)?;
         let (snapshot, seq) =
             replay::load_snapshot(tx, id, &self.tenant_id)?.ok_or(Failure::NotFound)?;

@@ -114,10 +114,20 @@ struct BackupArgs {
     backup_sha256: String,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum RuntimeKind {
     Docker,
     Podman,
+    /// One Kubernetes authority per owned grant (G11 B1, 29 November 2026).
+    Kubernetes,
+}
+
+fn registry_runtime_kind(kind: RuntimeKind) -> BrokerRuntimeKindV1 {
+    match kind {
+        RuntimeKind::Docker => BrokerRuntimeKindV1::Docker,
+        RuntimeKind::Podman => BrokerRuntimeKindV1::Podman,
+        RuntimeKind::Kubernetes => BrokerRuntimeKindV1::Kubernetes,
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -149,7 +159,8 @@ struct EnrollArgs {
     /// Single authority label of the grant ([A-Za-z0-9._:-], at most 128 bytes).
     #[arg(long)]
     authority_id: String,
-    /// Declared runtime scope of that authority; no Kubernetes broker is admitted.
+    /// Declared runtime scope of that single authority: docker, podman or
+    /// kubernetes. A Kubernetes broker then uses the owned session port.
     #[arg(long, value_enum)]
     runtime_kind: RuntimeKind,
     /// Heartbeat lease of the grant, 1 to 300 seconds.
@@ -335,10 +346,7 @@ fn enroll(args: EnrollArgs) -> Result<BrokerIdentityOutputV1, Refused> {
         (None, true) => BrokerSelectionV1::New,
         _ => return Err(Refused::Union("broker_selection_required")),
     };
-    let runtime_kind = match args.runtime_kind {
-        RuntimeKind::Docker => BrokerRuntimeKindV1::Docker,
-        RuntimeKind::Podman => BrokerRuntimeKindV1::Podman,
-    };
+    let runtime_kind = registry_runtime_kind(args.runtime_kind);
     let maintenance = open_union(args.union)?;
     maintenance
         .enroll(BrokerEnrollmentRequestV1 {
@@ -407,4 +415,22 @@ fn status(args: StatusArgs) -> Result<BrokerIdentityOutputV1, Refused> {
             before_revision: args.before_revision,
         })
         .map_err(Refused::Maintenance)
+}
+
+#[cfg(test)]
+mod runtime_kind_tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_accepts_each_single_authority_kind_including_kubernetes() {
+        for (value, expected) in [
+            ("docker", BrokerRuntimeKindV1::Docker),
+            ("podman", BrokerRuntimeKindV1::Podman),
+            ("kubernetes", BrokerRuntimeKindV1::Kubernetes),
+        ] {
+            let kind = RuntimeKind::from_str(value, false).expect("closed runtime kind");
+            assert_eq!(registry_runtime_kind(kind), expected);
+        }
+        assert!(RuntimeKind::from_str("Kubernetes ", false).is_err());
+    }
 }

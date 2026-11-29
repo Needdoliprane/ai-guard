@@ -111,7 +111,8 @@ fn require_checked_schema(tx: &CheckedTransaction<'_>) -> anyhow::Result<()> {
     // Format14 is usable only through the actual transaction's borrowed
     // source epoch, never because its version header alone looks modern.
     tx.require_business_access()?;
-    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    // A native Store16 keeps the Store15 workload catalog (G11 C1).
+    let version = super::fresh_tenant::inherited_format(tx)?;
     if matches!(version, 14 | 15) {
         Ok(())
     } else {
