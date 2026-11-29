@@ -1230,7 +1230,10 @@ fn partial_reclaim_stays_bounded_without_full_store_recheck_on_a_large_native_st
         Store::validate_metadata(&tx, store.tenant_id()).unwrap();
         let integrity = Store::check_integrity(&tx).unwrap();
         assert!(integrity.valid, "{integrity:?}");
-        assert_eq!(integrity.event_count, receipt.retention_event_seq as u64);
+        assert_eq!(
+            integrity.event_count,
+            u64::try_from(receipt.retention_event_seq).unwrap()
+        );
         assert_eq!(integrity.head_hash, receipt.retention_event_hash);
         control::validate(&tx).unwrap();
     }
@@ -1255,6 +1258,7 @@ fn an_external_tamper_between_archive_and_reclaim_is_caught_before_reclaiming() 
     let opened = fixture.open();
     seed(&opened, "A", 0, 20);
     let planned = plan(&opened, "A").unwrap();
+    let events_before = planned.usage_before.stored_events;
     let path = fixture.source("A").storage_binding.path();
     let target_seq = planned.plan.last_seq;
     // Tamper with a stored payload from another SQLite connection after the
@@ -1277,10 +1281,11 @@ fn an_external_tamper_between_archive_and_reclaim_is_caught_before_reclaiming() 
     let checks = checks_since(checks_before);
     // Quota matches (same length), chain check refuses before control replay.
     assert_eq!(checks, [1, 1, 0]);
+    let message = format!("{error:#}");
     assert!(
-        format!("{error:#}").contains("orphan_archive")
-            || format!("{error:#}").contains(&archive.display().to_string()),
-        "{error:#}"
+        message.contains("audit integrity failure")
+            && message.contains(&archive.display().to_string()),
+        "{message}"
     );
     assert!(!opened.store("A").healthy());
     // Nothing was reclaimed or recorded in audit_retention_segments.
@@ -1289,12 +1294,250 @@ fn an_external_tamper_between_archive_and_reclaim_is_caught_before_reclaiming() 
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .unwrap();
-    let recorded: i64 = db
-        .query_row("SELECT COUNT(*) FROM audit_retention_segments", [], |r| {
-            r.get(0)
-        })
+    let (recorded, events_after): (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM audit_retention_segments), (SELECT COUNT(*) FROM events)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .unwrap();
     assert_eq!(recorded, 0);
+    assert_eq!(events_after, events_before);
+}
+
+#[test]
+fn retention_pins_and_protects_kubernetes_origin_seq_across_reopen() {
+    use crate::{
+        audit::{
+            HumanSourceAccess, OwnedBrokerWindow, OwnedRetainedSourceFacts,
+            fresh_tenant::NativeActivationOutcomeV1,
+            kubernetes_session::{
+                OwnedSessionScope, native_gates_tests::Native, owned_tests as k8s_owned,
+            },
+        },
+        control::QuotaPolicyV1,
+    };
+
+    let native = Native::create().unwrap();
+    let source_id = native.descriptor.source_id;
+    let homes = archive_home();
+    let bundle = native.open().unwrap();
+    assert!(matches!(
+        bundle
+            .activate_native_execution_outcomes()
+            .unwrap()
+            .remove(&source_id),
+        Some(Ok(NativeActivationOutcomeV1::Activated { .. }))
+    ));
+    let broker = k8s_owned::enroll(&bundle, source_id).unwrap();
+    let (k8s_intent, k8s_policy) = k8s_owned::intent(
+        native.descriptor.installation_id,
+        native.descriptor.durable_namespace_id,
+        &broker,
+    )
+    .unwrap();
+    let quota = QuotaPolicyV1::default();
+
+    let token = bundle.owner.source_token(source_id).unwrap();
+    let store = &bundle.stores[&source_id];
+    let epochs = OwnedEpochs {
+        owner: &bundle.owner,
+        source: &token,
+    };
+
+    // Seed three ordinary events sharing the exact same resource ids: the first
+    // is pinned as FirstSighting, while the third is purely reclaimable and
+    // becomes the live audit head captured as Kubernetes `origin_seq`.
+    let same_resource = |index: usize| {
+        let mut event = Event::new("command.requested");
+        event.session_id = Some("session-k8s-origin".into());
+        event.agent_id = Some("agent-k8s-origin".into());
+        event.sandbox_id = Some("sandbox-k8s-origin".into());
+        event.data = serde_json::json!({"index": index, "padding": "x".repeat(200)});
+        event
+    };
+    let seeded_before = {
+        let epoch = bundle.owner.try_write_epoch().unwrap();
+        store
+            .seed_fixture_events_scoped(
+                &epoch,
+                &token,
+                vec![same_resource(0), same_resource(1), same_resource(2)],
+            )
+            .unwrap()
+    };
+    let origin_seq = seeded_before.last().unwrap().seq;
+
+    // Reserve a native Kubernetes session: captures `origin_seq` inside its
+    // JSON `control_decision.origin_seq` (no SQLite FK on `origin_seq`).
+    let created = {
+        let epoch = bundle.owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &token).unwrap();
+        let facts = OwnedRetainedSourceFacts::from_token(&token).unwrap();
+        let generation = store.modern_discovery_generation(&access).unwrap();
+        let window = OwnedBrokerWindow::new(generation, k8s_owned::TOKEN);
+        let identity = store
+            .owned_window_authenticate(&access, &window, &facts)
+            .unwrap();
+        let scope = OwnedSessionScope::new(&access, &window, &facts, &identity);
+        store
+            .owned_reserve_kubernetes_session(&scope, &k8s_intent, &k8s_policy, &quota)
+            .unwrap()
+    };
+    assert!(!created.replayed);
+
+    // Confirm the reservation event actually embedded our reclaimable `origin_seq`.
+    {
+        let db = store.db.lock().unwrap();
+        let embedded_origin: i64 = db
+            .query_row(
+                "SELECT json_extract(payload, '$.data.control_decision.origin_seq')
+                 FROM events WHERE kind='control.kubernetes.session.reserved'
+                 ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(embedded_origin, origin_seq);
+    }
+
+    // Seed trailing ordinary events so `origin_seq` is strictly interior to the
+    // segment (not the boundary) and eligible for reclaim unless pinned.
+    {
+        let epoch = bundle.owner.try_write_epoch().unwrap();
+        store
+            .seed_fixture_events_scoped(&epoch, &token, (3..8).map(same_resource).collect())
+            .unwrap();
+    }
+
+    // Confirm both control-reference queries use the `events_kind` index (never a full table scan).
+    {
+        let db = store.db.lock().unwrap();
+        for sql in super::store::REFERENCED_CONTROL_QUERIES {
+            let plan_sql = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut stmt = db.prepare(&plan_sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |row| row.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                details
+                    .iter()
+                    .any(|detail| detail.contains("USING INDEX events_kind")),
+                "expected indexed scan on events_kind for `{sql}`, got: {details:?}"
+            );
+        }
+    }
+
+    // Plan must pin `origin_seq` in `kept_positions` so reclaim never drops it.
+    let planned = store
+        .audit_retention_plan_scoped(&epochs, &policy(), later(), None, &BTreeSet::new())
+        .unwrap();
+    assert!(
+        planned.plan.first_seq < origin_seq && origin_seq < planned.plan.last_seq,
+        "origin_seq={origin_seq} must be strictly interior to {}..={}",
+        planned.plan.first_seq,
+        planned.plan.last_seq
+    );
+    assert!(
+        planned.plan.kept_positions.contains(&origin_seq),
+        "plan must pin Kubernetes origin_seq={origin_seq} in kept_positions: {:?}",
+        planned.plan.kept_positions
+    );
+
+    // Direct fail-closed check: even if a stale/forged segment omitted `origin_seq`
+    // from `kept_positions` and placed it in `reclaim`, `reclaim_segment` refuses
+    // with `reclaim_referenced_event` before deleting a single row.
+    {
+        let epoch = bundle.owner.try_write_epoch().unwrap();
+        let access = HumanSourceAccess::write(&epoch, &token).unwrap();
+        let mut db = store.db.lock().unwrap();
+        let tx = store
+            .begin_checked_scoped(
+                &mut db,
+                &access,
+                crate::audit::StoreOperationClass::Business,
+            )
+            .unwrap();
+        let unpinned_archive = homes.path().join("k8s-origin-unpinned");
+        let refused = store
+            .try_reclaim_unpinned_for_test(
+                &tx,
+                &RetentionApplyRequest {
+                    policy: &policy(),
+                    now: later(),
+                    through_seq: planned.plan.last_seq,
+                    expect_plan_sha256: &planned.plan_sha256,
+                    archive_dir: &unpinned_archive,
+                    kept_positions: &BTreeSet::new(),
+                },
+                origin_seq,
+            )
+            .unwrap_err();
+        assert_eq!(
+            code_of(&refused),
+            Some(super::failure::code::RECLAIM_REFERENCED_EVENT),
+            "{refused:#}"
+        );
+        assert_eq!(
+            refusal(&refused)
+                .and_then(|failure| failure.detail.get("seq"))
+                .and_then(|value| value.as_i64()),
+            Some(origin_seq)
+        );
+        drop(tx);
+        let still_present: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1)",
+                [origin_seq],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(still_present);
+        let segment_count: i64 = db
+            .query_row("SELECT COUNT(*) FROM audit_retention_segments", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(segment_count, 0);
+    }
+
+    // Apply succeeds, keeps `origin_seq` live, and verifies end-to-end.
+    let archive = homes.path().join("k8s-origin-segment-1");
+    let receipt = store
+        .apply_audit_retention_scoped(
+            &epochs,
+            &RetentionApplyRequest {
+                policy: &policy(),
+                now: later(),
+                through_seq: planned.plan.last_seq,
+                expect_plan_sha256: &planned.plan_sha256,
+                archive_dir: &archive,
+                kept_positions: &BTreeSet::new(),
+            },
+        )
+        .unwrap();
+    assert!(receipt.reclaimed_events > 0);
+    let verified = store
+        .verify_audit_archives_scoped(&epochs, std::slice::from_ref(&archive))
+        .unwrap();
+    assert_eq!(verified.verdict, "verified", "{verified:?}");
+
+    // Cold reopen runs full preflight + writer `validate_metadata` + `check_integrity`
+    // + `control::validate` (including `kubernetes_session::validate` on `origin_seq`).
+    drop(bundle);
+    let reopened = native.open().unwrap();
+    let reopened_store = &reopened.stores[&source_id];
+    {
+        let db = reopened_store.db.lock().unwrap();
+        let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)
+            .unwrap();
+        validate_schema(&tx, false).unwrap();
+        Store::validate_metadata(&tx, reopened_store.tenant_id()).unwrap();
+        assert!(Store::check_integrity(&tx).unwrap().valid);
+        control::validate(&tx).unwrap();
+    }
 }
 
 /// The head of a tenant Store read from its file, without opening any owner.

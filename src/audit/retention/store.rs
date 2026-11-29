@@ -268,9 +268,101 @@ fn reclaim_sha256(seqs: &[i64]) -> String {
     hex::encode(digest.finalize())
 }
 
-fn quota_bytes(db: &Connection) -> anyhow::Result<u64> {
-    let used: i64 = db.query_row("SELECT bytes FROM quota WHERE id=1", [], |row| row.get(0))?;
+fn checked_quota_bytes(db: &Connection) -> anyhow::Result<u64> {
+    let (rows, used): (i64, i64) = db.query_row(
+        "SELECT count(*), COALESCE(SUM(bytes), 0) FROM quota WHERE id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    anyhow::ensure!(rows == 1 && used >= 0, "audit byte quota is inconsistent");
     Ok(u64::try_from(used)?)
+}
+
+/// Literal `GLOB` predicates so SQLite scans only the indexed `events_kind(kind, seq)`
+/// range (O(k8s_events), independent of Store size).
+pub(super) const REFERENCED_CONTROL_QUERIES: [&str; 2] = [
+    "SELECT kind, payload FROM events WHERE kind GLOB 'control.kubernetes.create.*' ORDER BY seq",
+    "SELECT kind, payload FROM events WHERE kind GLOB 'control.kubernetes.session.*' ORDER BY seq",
+];
+
+/// Un-FK'd event sequences inside `first_seq..=last_seq` that `control::validate`
+/// looks up directly in `events` by sequence number (`origin_seq` in Kubernetes
+/// session/create authorization evidence, and `previous_seq` in the held-create
+/// recovery genesis marker).
+fn referenced_control_seqs(
+    db: &Connection,
+    first_seq: i64,
+    last_seq: i64,
+) -> anyhow::Result<BTreeSet<i64>> {
+    let mut referenced = BTreeSet::new();
+    for sql in REFERENCED_CONTROL_QUERIES {
+        let mut stmt = db.prepare_cached(sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(0)?;
+            let payload: String = row.get(1)?;
+            let event: Event = serde_json::from_str(&payload)?;
+            anyhow::ensure!(
+                event.kind == kind,
+                RetentionFailure::new(
+                    code::AUDIT_CHAIN_INVALID,
+                    "control event kind differs from its payload"
+                )
+            );
+            let target = match kind.as_str() {
+                "control.kubernetes.create.genesis"
+                | "control.kubernetes.create.policy.genesis"
+                | "control.kubernetes.session.reservation.genesis" => None,
+                "control.kubernetes.create.recovery.genesis" => {
+                    let seq = event
+                        .data
+                        .get("previous_seq")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| {
+                            RetentionFailure::new(
+                                code::AUDIT_CHAIN_INVALID,
+                                "held Kubernetes recovery genesis is missing previous_seq",
+                            )
+                        })?;
+                    Some(seq)
+                }
+                "control.kubernetes.create.reserved"
+                | "control.kubernetes.create.emission_possible"
+                | "control.kubernetes.create.result"
+                | "control.kubernetes.create.cancelled"
+                | "control.kubernetes.create.recovered_before_emission"
+                | "control.kubernetes.session.reserved"
+                | "control.kubernetes.session.closed_before_effect" => {
+                    let seq = event
+                        .data
+                        .get("control_decision")
+                        .and_then(|decision| decision.get("origin_seq"))
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| {
+                            RetentionFailure::new(
+                                code::AUDIT_CHAIN_INVALID,
+                                "Kubernetes control record is missing control_decision.origin_seq",
+                            )
+                        })?;
+                    Some(seq)
+                }
+                _ => {
+                    return Err(RetentionFailure::new(
+                        code::AUDIT_CHAIN_INVALID,
+                        "unexpected Kubernetes control event kind during retention",
+                    )
+                    .with("kind", kind)
+                    .into());
+                }
+            };
+            if let Some(seq) = target
+                && (first_seq..=last_seq).contains(&seq)
+            {
+                referenced.insert(seq);
+            }
+        }
+    }
+    Ok(referenced)
 }
 
 fn control_genesis(db: &Connection) -> anyhow::Result<(String, i64, String)> {
@@ -379,6 +471,7 @@ fn plan_in(
             selector.observe_retained(&event);
         }
     }
+    let referenced = referenced_control_seqs(db, first, last)?;
     let mut reclaim = Vec::new();
     let mut by_class: BTreeMap<ReclaimClassV1, ClassUsageV1> = BTreeMap::new();
     let (mut structural, mut pins, mut archived, mut archived_bytes, mut reclaimed_bytes) =
@@ -402,11 +495,14 @@ fn plan_in(
             let bytes = archived_row.payload.len() as u64;
             archived += 1;
             archived_bytes += bytes;
-            // Egress receipts and grants are read from the live journal. Record
-            // their positions in new plans so older segments still replay with
-            // their original selection rules.
-            let keep_live =
-                kept.contains(&archived_row.seq) || event_kind_in_namespace(&event.kind, "egress");
+            // Egress receipts and grants, plus un-FK'd control references (such
+            // as Kubernetes `origin_seq` and recovery genesis `previous_seq`),
+            // are read from the live journal. Record their positions in new
+            // plans so older segments still replay with their original
+            // selection rules.
+            let keep_live = kept.contains(&archived_row.seq)
+                || referenced.contains(&archived_row.seq)
+                || event_kind_in_namespace(&event.kind, "egress");
             match selector.select(&event, archived_row.seq == last, &classes) {
                 Selection::Reclaim(_) if keep_live => {
                     pins += 1;
@@ -457,7 +553,7 @@ fn plan_in(
     )?;
     let (namespace, _, _) = control_genesis(db)?;
     let stored = ledger::stored_events(db, head)?;
-    let bytes = quota_bytes(db)?;
+    let bytes = checked_quota_bytes(db)?;
     let plan = RetentionPlanV1 {
         tenant_id: store.tenant_id.clone(),
         control_namespace_uuid: namespace,
@@ -1240,10 +1336,12 @@ impl Store {
     /// `ValidatedSnapshot` have already verified the whole Store at the start
     /// of this `IMMEDIATE` transaction. Verification before `COMMIT` is
     /// therefore inductive over what reclaim changed (cached deletions with
-    /// `RETURNING` byte/class accounting, SQLite `ON DELETE RESTRICT` foreign
-    /// keys, catalog and ledger replay, and the new segment's retained digest
-    /// and boundary), keeping the 2-second owned `WriteEpoch` independent of
-    /// live Store size.
+    /// `RETURNING` byte/class accounting, `PRAGMA foreign_keys = 1` — SQLite
+    /// default `NO ACTION`, immediate except deferred
+    /// `audit_retention_segments.event_seq` — plus the indexed guard over
+    /// un-FK'd control references, catalog and ledger replay, and the new
+    /// segment's retained digest and boundary), keeping the 2-second owned
+    /// `WriteEpoch` independent of live Store size.
     fn reclaim_segment(
         &self,
         tx: &CheckedTransaction<'_>,
@@ -1273,16 +1371,7 @@ impl Store {
             )
             .with("user_version", version)
         );
-        let (quota_rows_before, quota_before_raw): (i64, i64) = tx.query_row(
-            "SELECT count(*), COALESCE(SUM(bytes), 0) FROM quota WHERE id=1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        anyhow::ensure!(
-            quota_rows_before == 1 && quota_before_raw >= 0,
-            "audit byte quota is inconsistent"
-        );
-        let quota_before = u64::try_from(quota_before_raw)?;
+        let quota_before = checked_quota_bytes(tx)?;
         let (current_head_seq, current_head_hash) = audit_head(tx)?;
         let (old_base, _) = ledger::base(tx)?;
         let old_segment_count = ledger::segment_count(tx)?;
@@ -1317,6 +1406,15 @@ impl Store {
                 "the prepared reclaim set violates segment boundaries"
             )
         );
+        let referenced = referenced_control_seqs(tx, plan.first_seq, plan.last_seq)?;
+        if let Some(&seq) = reclaim.iter().find(|seq| referenced.contains(seq)) {
+            return Err(RetentionFailure::new(
+                code::RECLAIM_REFERENCED_EVENT,
+                "a control record references an event selected for reclaim",
+            )
+            .with("seq", seq)
+            .into());
+        }
 
         let allowed_classes: BTreeSet<ReclaimClassV1> = plan.classes.iter().copied().collect();
         let mut deleted_bytes = 0_u64;
@@ -1362,7 +1460,8 @@ impl Store {
                 );
                 let class = match super::classify::classify(&kind) {
                     super::classify::EventClass::Reclaimable(class)
-                        if allowed_classes.contains(&class) =>
+                        if allowed_classes.contains(&class)
+                            && !event_kind_in_namespace(&kind, "egress") =>
                     {
                         class
                     }
@@ -1407,7 +1506,7 @@ impl Store {
         )?;
         anyhow::ensure!(updated == 1, "audit byte quota was not updated");
         anyhow::ensure!(
-            quota_bytes(tx)? == expected_after_delete,
+            checked_quota_bytes(tx)? == expected_after_delete,
             "audit byte quota diverged after reclaim"
         );
         let event_seq = plan.head_seq + 1;
@@ -1506,7 +1605,7 @@ impl Store {
         self.verify_reclaimed_segment(tx, version, plan, &stored, expected_quota_after)?;
         let after = AuditUsageV1 {
             stored_events: ledger::stored_events(tx, stored.seq)?,
-            stored_bytes: quota_bytes(tx)?,
+            stored_bytes: expected_quota_after,
         };
         Ok(RetentionReceiptV1 {
             plan_sha256: reviewed_sha256.clone(),
@@ -1522,6 +1621,27 @@ impl Store {
             usage_before: planned.usage_before.clone(),
             usage_after: after,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_reclaim_unpinned_for_test(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        request: &RetentionApplyRequest<'_>,
+        unpin_seq: i64,
+    ) -> anyhow::Result<RetentionReceiptV1> {
+        let mut segment = self.prepare_segment(tx, request, PlannedHead::OwnedIncarnations)?;
+        segment
+            .planned
+            .plan
+            .kept_positions
+            .retain(|&seq| seq != unpin_seq);
+        if !segment.reclaim.contains(&unpin_seq) {
+            segment.reclaim.push(unpin_seq);
+            segment.reclaim.sort_unstable();
+            segment.planned.plan.reclaimed_events = i64::try_from(segment.reclaim.len())?;
+        }
+        self.reclaim_segment(tx, &segment)
     }
 
     /// Inductive post-reclaim verification inside the checked write
@@ -1544,15 +1664,8 @@ impl Store {
         };
         validate_schema(tx, false)?;
         Store::validate_tenant_binding(tx, &self.tenant_id)?;
-        let (quota_rows, quota_after_raw): (i64, i64) = tx.query_row(
-            "SELECT count(*), COALESCE(SUM(bytes), 0) FROM quota WHERE id=1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
         anyhow::ensure!(
-            quota_rows == 1
-                && quota_after_raw >= 0
-                && u64::try_from(quota_after_raw).ok() == Some(expected_quota_after),
+            checked_quota_bytes(tx)? == expected_quota_after,
             "audit byte quota is inconsistent"
         );
         ledger::validate(tx, version)?;
