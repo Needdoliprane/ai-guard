@@ -269,12 +269,12 @@ catalogue! {
             TextVariant {
                 name: "gateway_files",
                 message: Some("This directory holds a tenant registry or an OIDC file at their fixed names, tenants.json and oidc.json, and neither the historical layout nor a setup record of a prepared installation. It is not inspected as an installation."),
-                action: Some("To inspect these files as the gateway reads them, pass them with --tenants-file FILE and --oidc-config FILE instead of this directory."),
+                action: Some("Run the check in file mode. Pass --tenants-file FILE to inspect a tenant registry directly. Add --oidc-config FILE only if you also need to inspect an OIDC configuration. For an OIDC-only check, pass --oidc-config FILE on its own."),
             },
             TextVariant {
                 name: "gateway_files_registry_read",
                 message: Some("This directory holds a tenant registry at its fixed name, tenants.json, and neither the historical layout nor a setup record of a prepared installation. Its name has the form of a setup staging directory, so the registry was read to tell what the directory is. The registry records no path outside this directory, so the directory is not taken for a staging directory, and it is not inspected as an installation."),
-                action: Some("To inspect the registry as the gateway reads it, pass it with --tenants-file FILE, and an OIDC file with --oidc-config FILE, instead of this directory."),
+                action: Some("Run the check in file mode. Pass --tenants-file FILE to inspect the tenant registry directly. Add --oidc-config FILE only if you also need to inspect an OIDC configuration."),
             },
         ],
         commands: &[
