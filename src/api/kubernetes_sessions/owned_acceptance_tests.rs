@@ -525,7 +525,6 @@ mod driver {
             request.target().pod_name()
         );
         {
-            let authority = intent.authority().clone();
             let pod = pod.clone();
             let held = held.clone();
             let pod_path = pod_path.clone();
@@ -533,10 +532,10 @@ mod driver {
                 let current = pod.lock().unwrap().clone();
                 match (request.method(), request.target()) {
                     ("GET", "/api/v1/namespaces/kube-system") => {
-                        namespace("kube-system", &authority.cluster_namespace_uid)
+                        namespace("kube-system", fixture::CLUSTER_NAMESPACE_UID)
                     }
                     ("GET", "/api/v1/namespaces/tenant-a") => {
-                        namespace("tenant-a", &authority.namespace_uid)
+                        namespace("tenant-a", fixture::NAMESPACE_UID)
                     }
                     ("GET", target) if target == pod_path => {
                         current.map_or_else(not_found, |pod| PeerReply::json(200, &pod))

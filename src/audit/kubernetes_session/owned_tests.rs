@@ -24,6 +24,9 @@ use crate::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+/// Anchors of the fixture authority, answered by a local peer.
+pub(crate) const CLUSTER_NAMESPACE_UID: &str = "11111111-1111-4111-8111-111111111111";
+pub(crate) const NAMESPACE_UID: &str = "22222222-2222-4222-8222-222222222222";
 pub(crate) const TOKEN: &str = "synthetic-owned-kubernetes-session-broker-0000000000";
 const IMAGE_DIGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -52,9 +55,9 @@ pub(crate) fn authority(
     Ok(KubernetesAuthorityV1::new(
         Uuid::new_v4(),
         endpoint,
-        "11111111-1111-4111-8111-111111111111",
+        CLUSTER_NAMESPACE_UID,
         "tenant-a",
-        "22222222-2222-4222-8222-222222222222",
+        NAMESPACE_UID,
         trust_sha256,
     )?)
 }
