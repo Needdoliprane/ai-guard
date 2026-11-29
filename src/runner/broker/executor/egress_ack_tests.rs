@@ -859,6 +859,7 @@ async fn seed_start_issued(
                 receipt: admission_receipt,
             },
             None,
+            None,
         )
     })
     .await?;
@@ -880,6 +881,7 @@ async fn seed_start_issued(
                 expected_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
                 observed_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
             }),
+            None,
         )
     })
     .await?;

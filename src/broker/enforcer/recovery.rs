@@ -180,6 +180,11 @@ impl CancelReferenceV1 {
             confirmed_head: receipt.head().clone(),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn matches_command(&self, command: Uuid) -> bool {
+        self.command_id == command
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -109,7 +109,7 @@ pub(super) fn synthetic_ready_original(actor: &Arc<FullActor>) -> Option<Enforce
                 let captured = state.durable_stop.clone();
                 if captured
                     .as_ref()
-                    .is_some_and(|(_, stop)| stop.command_id == command)
+                    .is_some_and(|(_, stop)| stop.matches_command(command))
                 {
                     let mut terminal = actor.registration.owned.observation.clone();
                     terminal.process.status = Some("exited".into());
