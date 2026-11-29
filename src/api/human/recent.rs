@@ -31,7 +31,8 @@ pub(super) struct HumanRecentEventPageV1 {
     /// First page only: accepted by `/human/stream` with exactly the same
     /// `limit`, `view` and resource; the stream starts strictly after the
     /// snapshot bound of this page. No audit position is exposed. The owned
-    /// profile streams metadata only; its content, detail and export stay closed.
+    /// profile streams metadata only; its content (including the content
+    /// detail) and export stay closed.
     live_cursor: Option<String>,
     read_receipt: HumanReadReceiptV1,
 }

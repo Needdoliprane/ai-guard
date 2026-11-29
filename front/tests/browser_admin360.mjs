@@ -121,7 +121,12 @@ const noneOf = async (label, forbidden) => { const text = await bodyText(); for 
 // Vue 360° ledger.
 const ledger = () => page.locator(".ov-ledger");
 const row = (key) => page.locator(`.ov-ledger tr[data-ledger-row="${key}"]`);
-const LEDGER_ROWS = ["workers", "brokers", "resources", "decisions", "quota", "usage"];
+const LEDGER_ROWS = ["memberships", "workers", "brokers", "resources", "decisions", "quota", "usage"];
+/** The Détail command of each row and the destination tab whose presence means the catalogue serves its view. */
+const LEDGER_LINKS = { memberships: ["Ouvrir les utilisateurs", "Utilisateurs"], workers: ["Ouvrir la flotte", "Workers"],
+  brokers: ["Ouvrir les brokers", "Brokers"], resources: ["Ouvrir les ressources", null], decisions: ["Ouvrir le journal", "Journal"],
+  quota: ["Ouvrir quotas et usage", "Quotas et usage"], usage: ["Ouvrir quotas et usage", "Quotas et usage"] };
+const NO_DETAIL = "Aucune vue détaillée offerte";
 const UNAVAILABLE = ["Indisponible pour le profil de sources adopté : rien n’est lu ni déduit.",
   "Indisponible : la base attend une migration explicite de l’opérateur. L’état reste inconnu.",
   "Indisponible : le registre dépasse le budget de lecture de cette synthèse. Ouvrez la vue exacte."];
@@ -133,17 +138,23 @@ const summaryReady = async () => {
 const stats = (key) => row(key).locator(".ov-stat").evaluateAll((nodes) => nodes.map((node) => ({
   label: node.querySelector(".ov-stat-label")?.textContent ?? "", value: Number((node.querySelector(".ov-num")?.textContent ?? "").replace(/\D/g, "")) })));
 const total = async (key, except = []) => (await stats(key)).filter((item) => !except.includes(item.label)).reduce((sum, item) => sum + item.value, 0);
-/** A ready row shows its figures and its source; a refused one says so; an unavailable one names its reason. */
-const expectRow = async (label, key, state) => {
+/** A ready row shows its figures and its source; a refused one says so; an unavailable one names its reason. The last
+ *  cell offers the detailed view only when the catalogue serves it (`offered`), otherwise it says there is none. */
+const expectRow = async (label, key, state, offered) => {
   const node = row(key); await node.waitFor();
   assert.equal(await node.getAttribute("data-source-state"), state, `${label}: ligne ${key}`);
   const cells = await node.locator("td").allInnerTexts();
-  if (state === "not_granted") assert.deepEqual(cells, ["Non accordé à ce contexte.", "Aucune lecture émise."], `${label}: ${key} non accordé`);
+  assert.equal(cells.length, 3, `${label}: ${key} situation, source et détail`);
+  if (state === "not_granted") assert.deepEqual(cells.slice(0, 2), ["Non accordé à ce contexte.", "Aucune lecture émise."], `${label}: ${key} non accordé`);
   else if (state === "unavailable") assert.ok(UNAVAILABLE.includes(cells[0] ?? ""), `${label}: ${key} nomme sa raison (${cells[0]})`);
   else {
     assert.ok(await node.locator(".ov-stat").count() > 0 || /Aucun worker enregistré/.test(cells[0] ?? ""), `${label}: ${key} porte ses valeurs`);
-    assert.ok(["Registre complet du contrôle", "Sélection autorisée de ce contexte", "Journal d’audit vérifié"].includes(cells.at(-1) ?? ""), `${label}: ${key} nomme sa source`);
+    assert.ok(["Registre complet du contrôle", "Sélection autorisée de ce contexte", "Journal d’audit vérifié"].includes(cells[1] ?? ""), `${label}: ${key} nomme sa source`);
   }
+  const command = node.locator(`button[data-ledger-open="${key}"]`);
+  if (offered === undefined) return;
+  if (offered) assert.equal(await command.innerText(), LEDGER_LINKS[key][0], `${label}: ${key} offre sa vue détaillée`);
+  else { assert.equal(await command.count(), 0, `${label}: ${key} sans vue détaillée servie`); assert.equal(cells[2], NO_DETAIL, `${label}: ${key} le dit`); }
 };
 const attentionItem = (kind, id) => page.locator(`.ov-attention li[data-incident-kind="${kind}"][data-subject-id="${id}"]`);
 const groupRow = (id) => page.locator(`.ov-groups tr[data-broker-id="${id}"]`);
@@ -179,8 +190,9 @@ const errorBody = (code, message, retry_action) => ({ status: code === "permissi
 
 const ADMIN_TABS = ["Contextes", "Vue 360°", "Quotas et usage", "Supervision", "Journal", "Ressources", "Événements", "Brokers", "Workers", "Fédération"];
 const PERSONAL_TABS = ["Contextes", "Mon espace", "Supervision", "Journal", "Ressources", "Événements"];
-const READY_ALL = Object.fromEntries(LEDGER_ROWS.map((key) => [key, "ready"]));
-const PERSONAL_ROWS = { workers: "not_granted", brokers: "not_granted", resources: "ready", decisions: "ready", quota: "not_granted", usage: "not_granted" };
+// No seeded context holds read_memberships: the users row stays not granted everywhere.
+const READY_ALL = { ...Object.fromEntries(LEDGER_ROWS.map((key) => [key, "ready"])), memberships: "not_granted" };
+const PERSONAL_ROWS = { memberships: "not_granted", workers: "not_granted", brokers: "not_granted", resources: "ready", decisions: "ready", quota: "not_granted", usage: "not_granted" };
 const profiles = [
   { account: "admin_a", mode: "administration", tenant: "tenant-a", heading: "Vue 360° du tenant.", tabs: ADMIN_TABS, rows: READY_ALL, ids: a, foreign: idsB,
     workers: a.workers.length, brokers: brokersA.length, sessions: a.granted_sessions.length },
@@ -189,10 +201,10 @@ const profiles = [
   { account: "user_a2", mode: "personnel", tenant: "tenant-a", heading: "Mon espace.", tabs: PERSONAL_TABS, rows: PERSONAL_ROWS, foreign: idsB, sessions: 2 },
   { account: "workers_only_a", mode: "administration", tenant: "tenant-a", heading: "Vue 360° du tenant.",
     tabs: ["Contextes", "Vue 360°", "Quotas et usage", "Supervision", "Ressources", "Événements", "Workers"],
-    rows: { workers: "ready", brokers: "not_granted", resources: "not_granted", decisions: "not_granted", quota: "ready", usage: "ready" }, foreign: idsB, workers: a.workers.length },
+    rows: { memberships: "not_granted", workers: "ready", brokers: "not_granted", resources: "not_granted", decisions: "not_granted", quota: "ready", usage: "ready" }, foreign: idsB, workers: a.workers.length },
   { account: "brokers_only_a", mode: "administration", tenant: "tenant-a", heading: "Vue 360° du tenant.",
     tabs: ["Contextes", "Vue 360°", "Supervision", "Ressources", "Événements", "Brokers"],
-    rows: { workers: "not_granted", brokers: "ready", resources: "not_granted", decisions: "not_granted", quota: "not_granted", usage: "not_granted" }, foreign: idsB, brokers: brokersA.length },
+    rows: { memberships: "not_granted", workers: "not_granted", brokers: "ready", resources: "not_granted", decisions: "not_granted", quota: "not_granted", usage: "not_granted" }, foreign: idsB, brokers: brokersA.length },
   { account: "admin_b", mode: "administration", tenant: "tenant-b", heading: "Vue 360° du tenant.", tabs: ADMIN_TABS, rows: READY_ALL, foreign: idsA,
     workers: b.workers.length, brokers: b.brokers.length, sessions: 1 },
 ];
@@ -216,7 +228,19 @@ const runProfiles = async () => {
     await summaryReady();
     assert.deepEqual(await tabs(), profile.tabs, `${profile.account}: destinations exactes`);
     assert.equal(reply.request().headers()["x-aiguard-context"], selected.id, `${profile.account}: la synthèse est lue dans le contexte choisi`);
-    for (const key of LEDGER_ROWS) await expectRow(profile.account, key, profile.rows[key]);
+    for (const key of LEDGER_ROWS) {
+      const tab = LEDGER_LINKS[key][1];
+      // Ressources is always in the destination bar; its view reads when the resources row is readable.
+      await expectRow(profile.account, key, profile.rows[key], tab === null ? profile.rows[key] === "ready" : profile.tabs.includes(tab));
+    }
+    if (profile.account === "admin_a") {
+      // A row's command opens its detailed view, which reads under its own authorization; the bar brings the summary back.
+      const answered = page.waitForResponse((reply) => isReply(reply, "/api/v1/human/resources"));
+      await row("resources").locator('button[data-ledger-open="resources"]').click();
+      await heading("Ressources autorisées.").waitFor();
+      assert.equal((await answered).status(), 200, "admin_a: la vue des ressources relit avec son propre accès");
+      await button("Vue 360°").click(); await heading(profile.heading).waitFor(); await summaryReady();
+    }
     if (profile.workers !== undefined) assert.equal(await total("workers", ["Quota retenu"]), profile.workers, `${profile.account}: total des workers du tenant`);
     if (profile.brokers !== undefined) assert.equal(await total("brokers"), profile.brokers, `${profile.account}: total des brokers du tenant`);
     if (profile.sessions !== undefined) {

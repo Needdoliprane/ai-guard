@@ -2,7 +2,7 @@ import { button, el, icon } from "./dom.ts";
 import { formatDate } from "./model.ts";
 import { HumanApiClient, HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { HumanContractError, hasCanonicalEventId } from "./human-model.ts";
-import { ADMIN_DESTINATIONS, accessExplanation, adminDestinationState, can, destinationState, grantedUnavailable } from "./access-model.ts";
+import { ADMIN_DESTINATIONS, accessExplanation, adminDestinationState, can, destinationState, unservedEventReads } from "./access-model.ts";
 import type { AdminDestination } from "./access-model.ts";
 import { ConfigurationView, MembershipsView, UsageView } from "./admin-views.ts";
 import "./overview.css";
@@ -10,7 +10,7 @@ import { RENDER_STEP, SupervisionView, defaultSupervisionPreferences } from "./s
 import { JournalView, defaultJournalPreferences } from "./journal-view.ts";
 import { OverviewView, defaultOverviewPreferences, type LedgerRow } from "./overview-view.ts";
 import type { OverviewPreferences } from "./overview-view.ts";
-import { brokerAuthorityLabel, defaultFleetFilter, grantKey, landingDestination, principalKey, supervisionAccess } from "./supervision-model.ts";
+import { brokerAuthorityLabel, defaultFleetFilter, grantKey, landingDestination, ledgerDestination, principalKey, supervisionAccess } from "./supervision-model.ts";
 import { GrantEditor, MembershipEditor } from "./delegation-views.ts";
 import { SessionLaunchView } from "./session-launch-view.ts";
 import { sessionLaunchAvailable } from "./session-launch-model.ts";
@@ -430,9 +430,10 @@ export class HumanDashboard {
   /** The content view also needs the per-resource content permission returned with the resource. */
   #canContent() { return can(this.#context, "events_read_content"); }
   #canExport() { return can(this.#context, "events_export"); }
-  /** Granted by the context but not served by the adopted source profile: the catalogue says so, not a page marker. */
-  #contentUnserved() { return this.#snapshotOnly() || grantedUnavailable(this.#context, "events_read_content") !== null; }
-  #exportUnserved() { return this.#snapshotOnly() || grantedUnavailable(this.#context, "events_export") !== null; }
+  /** Granted by the context but not served by its source profile, from the Rust catalogue. The retired snapshot_only
+   *  page marker, which no current gateway emits, only ever restricted further. */
+  #contentUnserved() { return this.#snapshotOnly() || unservedEventReads(this.#context).content; }
+  #exportUnserved() { return this.#snapshotOnly() || unservedEventReads(this.#context).export; }
   #canBrokers() { return can(this.#context, "brokers_read"); }
   #purgeBrokers() {
     this.#brokerGeneration++; this.#brokerAbort.abort(); this.#brokerAbort = new AbortController(); this.#brokers = readState();
@@ -505,25 +506,13 @@ export class HumanDashboard {
       openSubject: this.#canWorkers() || this.#canBrokers() ? (subject) => this.#openSubject(subject) : null,
       canOpenSubject: (kind) => kind === "worker" ? this.#canWorkers() : this.#canBrokers(),
       openLedger: (row) => this.#openLedger(row),
-      canOpenLedger: (row) => this.#ledgerDestination(row) !== null });
+      canOpenLedger: (row) => ledgerDestination(this.#context, row) !== null });
     this.#overview = view; view.start();
   }
-  /** The exact destination behind a summary row, offered by the catalogue to this context now; null when none is. */
-  #ledgerDestination(row: LedgerRow): DashboardMode | null {
-    switch (row) {
-      case "memberships": return this.#adminState("memberships") ? "memberships" : null;
-      // The supervision fleet reads the same worker registry and joins its brokers; the registry view stays the fallback.
-      case "workers": return !this.#canWorkers() ? null : this.#canSupervise() ? "supervision" : "workers";
-      case "brokers": return this.#canBrokers() ? "brokers" : null;
-      case "resources": return this.#canResources() ? "resources" : null;
-      case "decisions": return this.#canJournal() ? "journal" : null;
-      case "quota": case "usage": return this.#adminState("usage") ? "usage" : null;
-    }
-  }
-  /** From a summary row to its exact view; the view reads again under its own authorization. */
+  /** From a summary row to its detailed view; the view reads again under its own authorization. */
   #openLedger(row: LedgerRow) {
     if (this.#closed || this.#mode !== "overview") return;
-    const destination = this.#ledgerDestination(row);
+    const destination = ledgerDestination(this.#context, row);
     if (destination) this.#openView(destination);
   }
   /** The launch journey is offered only when the catalogue grants and serves the preparation mutation. */
@@ -1516,7 +1505,11 @@ export class HumanDashboard {
       this.#pagination(state, (next, previous) => { void this.#loadEvents(next, previous); }), this.#renderExport());
   }
   #usesResourceStream() {
-    return can(this.#context, "events_stream") && !this.#snapshotOnly() && (this.#mode === "resources" || this.#mode === "events");
+    // The owned profile (it declares its read profiles) streams only from a sealed position, which the Journal's first
+    // page provides. These views start from the oldest event, so they read on demand there instead of replaying the
+    // whole authorized history batch after batch, each batch with its own durable receipt.
+    return can(this.#context, "events_stream") && !this.#snapshotOnly() && this.#identity?.read_profiles === undefined &&
+      (this.#mode === "resources" || this.#mode === "events");
   }
   #resourceStreamAwaitingAccess() { return this.#resourceStreamNeedsAccess && this.#usesResourceStream(); }
   #startStream() {

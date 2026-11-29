@@ -3,7 +3,8 @@
 //! The session egress policy revocation is appended by the owned control route
 //! after the live start, so the stream delivers a genuinely new authorized
 //! event. Credentials, contexts and receipts are the gateway's own; no mock
-//! store, synthetic SSE frame or fixture page stands in for the gateway.
+//! store, synthetic SSE frame or fixture page stands in for the gateway. These
+//! are gateway tests; they live here to reuse the egress fixture's provisioning.
 use super::*;
 use crate::audit::HumanSourceAccess;
 use axum::{
@@ -133,9 +134,11 @@ fn stream_receipts(database: &rusqlite::Connection) -> i64 {
         .unwrap()
 }
 
-/// Revokes one local credential through the existing scoped writer, as the
-/// offline operator would. The open streams poll under nonblocking read epochs.
-async fn revoke_credential(state: &GatewayState, bearer: &str) {
+/// Revokes one local credential out of band, through the existing scoped
+/// writer, as the offline tool does with the control stopped. The running
+/// gateway did not make this change, so its next read finds a changed
+/// discovery generation, requires a rebuild and closes every context.
+async fn revoke_credential_out_of_band(state: &GatewayState, bearer: &str) {
     let owned = state.owned_human.as_ref().unwrap();
     let index = state
         .tenants
@@ -145,6 +148,8 @@ async fn revoke_credential(state: &GatewayState, bearer: &str) {
     let store = state.tenants[index].store.sqlite().unwrap();
     let digest: [u8; 32] = Sha256::digest(bearer.as_bytes()).into();
     let deadline = Instant::now() + Duration::from_secs(10);
+    // Only this test intervention retries: the open streams poll under
+    // nonblocking read epochs and the fixture writer must not race them.
     let epoch = loop {
         if let Ok(epoch) = owned.owner.try_write_epoch() {
             break epoch;
@@ -174,8 +179,25 @@ async fn revoke_credential(state: &GatewayState, bearer: &str) {
     drop(epoch);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_closes_on_revocation() {
+/// A real owned gateway on Store15 with one session, its owner and a reader
+/// without any grant, the tenant and session policies installed by the owned
+/// control route, and the session revocation request ready to send.
+struct Journal {
+    // Fields drop in declaration order: the fixture files, last, outlive the gateway.
+    state: GatewayState,
+    router: Router,
+    servers: Servers,
+    client: AuditClient,
+    receipts: Vec<EgressPolicyReceiptV1>,
+    revoke: EgressRevokePolicyRequestV1,
+    resource: ResourceRefV1,
+    owner: String,
+    reader: String,
+    connection: rusqlite::Connection,
+    _files: Box<dyn std::any::Any>,
+}
+
+async fn journal() -> Journal {
     let resource = ResourceRefV1 {
         kind: ResourceKindV1::Session,
         resource_id: Uuid::new_v4().to_string(),
@@ -224,14 +246,41 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
     let revoke = install_policies(&client, &scope, &resource, &mut receipts)
         .await
         .unwrap();
-    let router = gateway_router(state.clone());
-    let owner_context = personal_context(&router, &owner).await;
-    let reader_context = personal_context(&router, &reader).await;
+    let connection = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    Journal {
+        router: gateway_router(state.clone()),
+        state,
+        servers,
+        client,
+        receipts,
+        revoke,
+        resource,
+        owner,
+        reader,
+        connection,
+        _files: Box::new(files),
+    }
+}
 
-    // Each first page seals its own live start after its snapshot bound.
-    let (status, page) = get(&router, &owner, RECENT, Some(&owner_context)).await;
+/// The first recent page of one account: its context and its sealed live start.
+async fn live_start(journal: &Journal, bearer: &str) -> (String, String, Value) {
+    let context = personal_context(&journal.router, bearer).await;
+    let (status, page) = get(&journal.router, bearer, RECENT, Some(&context)).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert!(page.get("stream_mode").is_none());
+    let live = page["live_cursor"].as_str().unwrap().to_owned();
+    (context, live, page)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_closes_on_revocation() {
+    let mut journal = journal().await;
+    let router = journal.router.clone();
+    let (owner_context, owner_live, page) = live_start(&journal, &journal.owner).await;
     let listed: Vec<&str> = page["items"]
         .as_array()
         .unwrap()
@@ -239,38 +288,40 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
         .map(|item| item["metadata"]["id"].as_str().unwrap())
         .collect();
     assert!(
-        listed.contains(&receipts[1].event_id()),
+        listed.contains(&journal.receipts[1].event_id()),
         "session policy listed"
     );
     assert!(
-        !listed.contains(&receipts[0].event_id()),
+        !listed.contains(&journal.receipts[0].event_id()),
         "tenant policy has no session"
     );
-    let owner_live = page["live_cursor"].as_str().unwrap().to_owned();
-    let (status, reader_page) = get(&router, &reader, RECENT, Some(&reader_context)).await;
-    assert_eq!(status, StatusCode::OK, "{reader_page}");
+    let (reader_context, reader_live, reader_page) = live_start(&journal, &journal.reader).await;
     assert!(reader_page["items"].as_array().unwrap().is_empty());
-    let reader_live = reader_page["live_cursor"].as_str().unwrap().to_owned();
 
-    let connection = rusqlite::Connection::open_with_flags(
-        &database,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .unwrap();
-    let before = stream_receipts(&connection);
-    // A content stream closes before any stream capacity or Store read.
+    let before = stream_receipts(&journal.connection);
+    // A content stream closes before any stream capacity or Store read, and a
+    // stream without a sealed start would replay the whole history: refused.
     let response = open(
         &router,
-        &owner,
+        &journal.owner,
         &owner_context,
-        "/api/v1/human/stream?view=content&limit=10",
+        &format!("/api/v1/human/stream?view=content&limit=10&cursor={owner_live}"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let response = open(&router, &journal.owner, &owner_context, STREAM).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let refused: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(refused["error"]["code"], "invalid_cursor");
     let mut owner_stream = Frames::new(
         open(
             &router,
-            &owner,
+            &journal.owner,
             &owner_context,
             &format!("{STREAM}&cursor={owner_live}"),
         )
@@ -279,7 +330,7 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
     let mut reader_stream = Frames::new(
         open(
             &router,
-            &reader,
+            &journal.reader,
             &reader_context,
             &format!("{STREAM}&cursor={reader_live}"),
         )
@@ -292,9 +343,13 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
             .await
             .is_err()
     );
-    assert_eq!(stream_receipts(&connection), before);
+    assert_eq!(stream_receipts(&journal.connection), before);
 
-    let revoked = client.egress_revoke_policy(&revoke).await.unwrap();
+    let revoked = journal
+        .client
+        .egress_revoke_policy(&journal.revoke)
+        .await
+        .unwrap();
     assert_eq!(revoked.state(), EgressPolicyStateV1::RevokeRequested);
     let (event, batch) = owner_stream
         .next(Duration::from_secs(30))
@@ -310,11 +365,11 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
     assert_eq!(items[0]["metadata"]["kind"], REVOKE_REQUESTED);
     assert_eq!(
         items[0]["metadata"]["resource"]["resource_id"],
-        resource.resource_id.as_str()
+        journal.resource.resource_id.as_str()
     );
     assert!(items[0]["content"].is_null());
     assert_eq!(
-        stream_receipts(&connection),
+        stream_receipts(&journal.connection),
         before + 1,
         "exactly the delivered batch has a durable stream receipt"
     );
@@ -325,33 +380,98 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
             .await
             .is_err()
     );
-    assert_eq!(stream_receipts(&connection), before + 1);
+    assert_eq!(stream_receipts(&journal.connection), before + 1);
 
-    // A revoked credential ends the open stream with its refusal, then EOF.
-    revoke_credential(&state, &owner).await;
-    let (event, refusal) = owner_stream
-        .next(Duration::from_secs(30))
-        .await
-        .expect("the revocation is observed by the next poll")
-        .expect("the refusal precedes the end of the stream");
-    assert_eq!(event, "error", "{refusal}");
-    assert!(refusal["error"]["code"].is_string(), "{refusal}");
-    assert!(refusal.get("items").is_none());
-    assert!(
-        matches!(owner_stream.next(Duration::from_secs(5)).await, Ok(None)),
-        "the stream ends after its refusal"
-    );
+    // An identity change the gateway did not make closes every context: both
+    // open streams end with the refusal (the reader's proves it was polling),
+    // then EOF, and the source stays closed until the operator rebuilds it.
+    revoke_credential_out_of_band(&journal.state, &journal.owner).await;
+    for (name, stream) in [("owner", &mut owner_stream), ("reader", &mut reader_stream)] {
+        let (event, refusal) = stream
+            .next(Duration::from_secs(30))
+            .await
+            .unwrap_or_else(|_| panic!("{name}: the next poll observes the change"))
+            .unwrap_or_else(|| panic!("{name}: the refusal precedes the end"));
+        assert_eq!(event, "error", "{name}: {refusal}");
+        assert_eq!(
+            refusal["error"]["code"], "identity_unavailable",
+            "{name}: {refusal}"
+        );
+        assert_eq!(
+            refusal["error"]["retry_action"], "contact_operator",
+            "{name}: {refusal}"
+        );
+        assert!(refusal.get("items").is_none());
+        assert!(
+            matches!(stream.next(Duration::from_secs(5)).await, Ok(None)),
+            "{name}: the stream ends after its refusal"
+        );
+    }
     let response = open(
         &router,
-        &owner,
+        &journal.owner,
         &owner_context,
         &format!("{STREAM}&cursor={owner_live}"),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(stream_receipts(&connection), before + 1);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(stream_receipts(&journal.connection), before + 1);
     drop(owner_stream);
     drop(reader_stream);
     drop(router);
-    servers.close().await.unwrap();
+    journal.servers.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_stream_withholds_a_batch_read_before_an_identity_change() {
+    let mut journal = journal().await;
+    let router = journal.router.clone();
+    let (context, live, _) = live_start(&journal, &journal.owner).await;
+    let before = stream_receipts(&journal.connection);
+    let mut stream = Frames::new(
+        open(
+            &router,
+            &journal.owner,
+            &context,
+            &format!("{STREAM}&cursor={live}"),
+        )
+        .await,
+    );
+    assert!(stream.next(Duration::from_millis(1_500)).await.is_err());
+    // The next non-empty batch pauses after its checked read committed.
+    let (reached, release) = crate::api::human::event_read_test_hook::install(&journal.state);
+    let revoked = journal
+        .client
+        .egress_revoke_policy(&journal.revoke)
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .expect("the poll read the new batch");
+    assert_eq!(
+        stream_receipts(&journal.connection),
+        before + 1,
+        "the batch read is audited before any publication"
+    );
+    revoke_credential_out_of_band(&journal.state, &journal.owner).await;
+    drop(release);
+    let (event, refusal) = stream
+        .next(Duration::from_secs(30))
+        .await
+        .expect("the paused poll ends")
+        .expect("with a refusal, not a batch");
+    assert_eq!(event, "error", "{refusal}");
+    assert!(
+        !refusal.to_string().contains(revoked.event_id()),
+        "the withheld batch never reaches the client"
+    );
+    assert!(matches!(
+        stream.next(Duration::from_secs(5)).await,
+        Ok(None)
+    ));
+    assert_eq!(stream_receipts(&journal.connection), before + 1);
+    drop(stream);
+    drop(router);
+    journal.servers.close().await.unwrap();
 }

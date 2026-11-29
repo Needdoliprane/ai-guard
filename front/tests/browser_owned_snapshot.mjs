@@ -272,10 +272,11 @@ function requiredReceipt(body) {
 }
 const countRecent = (from) => requests.slice(from).filter((row) => recentPath(row.path)).length;
 const streamRequests = (from) => requests.slice(from).filter((row) => row.path.startsWith("/api/v1/human/stream"));
-// The owned profile streams metadata only: a stream request never asks for content.
+// The owned profile streams metadata only, from a sealed position: a stream request never asks for content and never
+// starts from the beginning of the history (the Ressources and Événements views read on demand on this profile).
 const metadataStreamsOnly = (from) => streamRequests(from).every((row) => {
-  const view = new URL(row.path, "http://fixture.invalid").searchParams.get("view");
-  return row.method === "GET" && (view === null || view === "metadata");
+  const query = new URL(row.path, "http://fixture.invalid").searchParams; const view = query.get("view");
+  return row.method === "GET" && (view === null || view === "metadata") && (query.get("cursor") ?? "") !== "";
 });
 const liveCursor = (value) => typeof value === "string" && /^[0-9a-f]{64,}$/i.test(value);
 async function directConnected() {
@@ -619,7 +620,8 @@ async function runOwnedSnapshot() {
   await page.waitForFunction(() => document.activeElement?.getAttribute("data-focus-key") === "human-event-0", undefined, { timeout: remaining() });
   await button("Journal").focus(); body = await readByAction("/api/v1/human/events/recent", 200, () => button("Journal").press("Enter")); await snapshotVisible(body);
   must(await heading("Journal des événements autorisés.").evaluate((node) => document.activeElement === node), "NAVIGATION_HEADING_FOCUS_LOST");
-  must(metadataStreamsOnly(navigationStart), "NAVIGATION_OPENED_CONTENT_STREAM"); await noSecret();
+  // Ressources and the metadata detail open no stream; only the Journal reopens its own from its sealed start.
+  must(metadataStreamsOnly(navigationStart) && streamRequests(navigationStart).length === 1, "NAVIGATION_OPENED_UNSEALED_OR_CONTENT_STREAM"); await noSecret();
   observed.scenario2 = "real_metadata_detail_with_grants_unchanged_closed_content_export_and_keyboard_focus";
 
   stage = "real_sqlite_busy_and_recovery";

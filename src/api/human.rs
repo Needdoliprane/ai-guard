@@ -2012,6 +2012,14 @@ async fn stream(
         return Err(invalid_cursor());
     }
     let Query(query) = query.map_err(|_| invalid_request())?;
+    let owned = state.owned_human.is_some();
+    // The owned stream starts only from a sealed position: the live start of a
+    // first recent page or the last delivered frame. A start from the
+    // beginning would replay the whole authorized history, batch after batch,
+    // each with its own durable receipt charged to the read budgets.
+    if owned && query.cursor.is_none() {
+        return Err(invalid_cursor());
+    }
     let selected = headers.clone();
     let (context, tenant, scope) =
         run_human(&state, &proof, Some(&headers), move |state, proof| {
@@ -2019,9 +2027,9 @@ async fn stream(
         })
         .await?;
     let key = query.key(Traversal::Stream)?;
-    // The owned profile streams metadata only, from the proof's own source.
-    // Content stays closed before any stream capacity or Store read is taken.
-    if state.owned_human.is_some()
+    // Defense in depth: the owned route gate already refused a content stream
+    // before authentication; only a local proof reads its own retained source.
+    if owned
         && (key.view != HumanReadViewV1::Metadata
             || !matches!(proof.source, HumanProofSource::Local(_)))
     {
@@ -2048,6 +2056,7 @@ async fn stream(
             ),
         })?;
     let events = async_stream::stream! {
+        let mut busy = 0u32;
         loop {
             let poll_context = Arc::clone(&context);
             let poll_scope = scope.clone();
@@ -2058,9 +2067,27 @@ async fn stream(
                 stream_poll(&state,&proof,&poll_headers,&poll_context,&poll_scope,&poll_key,poll_cursor)).await;
             let mut dense = false;
             match result {
-                Ok((Some((event,has_more)),next)) => {cursor = next;dense = has_more;yield Ok::<_,Infallible>(event);},
-                Ok((None,next)) => {cursor = next;},
-                Err((_,Json(error))) => {yield Ok(SseEvent::default().event("error").json_data(error).expect("bounded serializable human error"));break;},
+                Ok((Some((event,has_more)),next)) => {busy = 0;cursor = next;dense = has_more;yield Ok::<_,Infallible>(event);},
+                Ok((None,next)) => {busy = 0;cursor = next;},
+                // The retained owned source never waits for its locks. While the
+                // gateway stays healthy, a busy poll publishes nothing and moves
+                // no position; the next one repeats every check. A refusal
+                // (401/403) is never skipped, and a closing gateway ends at once.
+                Err((status,_)) if owned && status == StatusCode::SERVICE_UNAVAILABLE && busy < OWNED_STREAM_BUSY_POLLS
+                    && state.owned_human.as_ref().is_some_and(|owned| owned.healthy()) => {busy += 1;},
+                Err((status,Json(error))) => {
+                    // Still busy after the bound on a healthy gateway: a
+                    // disconnection the dashboard reopens from its last
+                    // delivered position. Any other refusal keeps its own code.
+                    let error = if owned && status == StatusCode::SERVICE_UNAVAILABLE && busy >= OWNED_STREAM_BUSY_POLLS
+                        && state.owned_human.as_ref().is_some_and(|owned| owned.healthy()) {
+                        owned_stream_busy().1.0
+                    } else {
+                        error
+                    };
+                    yield Ok(SseEvent::default().event("error").json_data(error).expect("bounded serializable human error"));
+                    break;
+                },
             }
             if dense {tokio::task::yield_now().await;} else {tokio::time::sleep(Duration::from_secs(1)).await;}
         }
@@ -2074,6 +2101,19 @@ async fn stream(
         .into_response())
 }
 
+/// Consecutive busy owned polls, about one second apart, before the stream
+/// ends with a retryable disconnection.
+const OWNED_STREAM_BUSY_POLLS: u32 = 10;
+
+fn owned_stream_busy() -> (StatusCode, Json<Value>) {
+    failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "identity_unavailable",
+        "The retained source stayed busy. Reopen the stream from its last delivered position.",
+        "retry",
+    )
+}
+
 fn stream_poll(
     state: &GatewayState,
     proof: &VerifiedHuman,
@@ -2083,6 +2123,9 @@ fn stream_poll(
     key: &QueryKey,
     mut cursor: CursorState,
 ) -> ApiResult<(Option<(SseEvent, bool)>, CursorState)> {
+    if let Some(owned) = &state.owned_human {
+        return owned_stream_poll(owned, state, proof, headers, context, scope, key, cursor);
+    }
     let (current_context, tenant, current) = selected_context(state, proof, headers)?;
     if !Arc::ptr_eq(context, &current_context)
         || current.authorization_revision() != scope.authorization_revision()
@@ -2096,55 +2139,100 @@ fn stream_poll(
         export: false,
         stream: true,
     };
-    let poll = if let Some(owned) = &state.owned_human {
-        // Owned metadata only: the proof's own retained source, under its
-        // scoped read. The Store revalidates the scope in the same checked
-        // transaction and records a `stream` receipt only for a delivered batch.
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
-        if key.view != HumanReadViewV1::Metadata {
-            return Err(super::human_sources::unavailable());
-        }
-        owned.events(
-            source,
-            tenant.store.sqlite_api()?,
+    let poll = tenant
+        .store
+        .sqlite_api()?
+        .human_events(
             scope,
             &filter,
             cursor.after_event,
             cursor.upper_event,
             key.limit,
             &proof.redactor,
-        )?
-    } else {
-        tenant
-            .store
-            .sqlite_api()?
-            .human_events(
-                scope,
-                &filter,
-                cursor.after_event,
-                cursor.upper_event,
-                key.limit,
-                &proof.redactor,
-            )
-            .map_err(store_failure)?
-    };
+        )
+        .map_err(store_failure)?;
     reauthenticate(state, proof)?;
-    if state.owned_human.is_some() {
-        // A context revoked or re-revisioned while the read ran publishes nothing.
-        let (current_context, _, current) = selected_context(state, proof, headers)?;
-        if !Arc::ptr_eq(context, &current_context)
-            || current.authorization_revision() != scope.authorization_revision()
-        {
-            return Err(context_failure("context_revoked"));
-        }
-    }
     let Some(page) = poll.page else {
         cursor.after_event = poll.after_event;
         cursor.upper_event = None;
         return Ok((None, cursor));
     };
+    stream_frame(context, key, cursor, page)
+}
+
+/// One owned metadata poll, on the proof's own retained source under its
+/// scoped read. The context and its revision are checked before the read; the
+/// checked transaction revalidates membership, revision and every resource
+/// ACL, and writes the `stream` receipt of a non-empty batch before it
+/// returns. A batch is published only after the proof and the context are
+/// checked again; an empty poll publishes nothing, and the next poll starts
+/// with the same checks.
+// Each argument is a distinct input of the same poll; keep the explicit signature.
+#[allow(clippy::too_many_arguments)]
+fn owned_stream_poll(
+    owned: &super::human_sources::OwnedHumanGateway,
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    headers: &HeaderMap,
+    context: &Arc<RegisteredContext>,
+    scope: &AuthorizedScopeV1,
+    key: &QueryKey,
+    mut cursor: CursorState,
+) -> ApiResult<(Option<(SseEvent, bool)>, CursorState)> {
+    let HumanProofSource::Local(source) = proof.source else {
+        return Err(super::human_sources::unavailable());
+    };
+    if key.view != HumanReadViewV1::Metadata {
+        return Err(super::human_sources::unavailable());
+    }
+    let standing = |state: &GatewayState| -> ApiResult<TenantState> {
+        let (current_context, tenant, current) = selected_context(state, proof, headers)?;
+        if !Arc::ptr_eq(context, &current_context)
+            || current.authorization_revision() != scope.authorization_revision()
+        {
+            return Err(context_failure("context_revoked"));
+        }
+        Ok(tenant)
+    };
+    let tenant = standing(state)?;
+    let filter = HumanEventFilterV1 {
+        view: key.view,
+        resource: key.resource.clone(),
+        event_id: None,
+        export: false,
+        stream: true,
+    };
+    let poll = owned.events(
+        source,
+        tenant.store.sqlite_api()?,
+        scope,
+        &filter,
+        cursor.after_event,
+        cursor.upper_event,
+        key.limit,
+        &proof.redactor,
+    )?;
+    let Some(page) = poll.page else {
+        cursor.after_event = poll.after_event;
+        cursor.upper_event = None;
+        return Ok((None, cursor));
+    };
+    #[cfg(test)]
+    event_read_test_hook::pause(&state.human)?;
+    // A credential, membership, context or revision changed while the read
+    // ran: the batch already has its receipt and is not published.
+    reauthenticate(state, proof)?;
+    standing(state)?;
+    stream_frame(context, key, cursor, page)
+}
+
+/// The SSE frame of one authorized batch, sealed after the traversal budget.
+fn stream_frame(
+    context: &Arc<RegisteredContext>,
+    key: &QueryKey,
+    mut cursor: CursorState,
+    page: HumanStorePageV1<HumanEventItemV1>,
+) -> ApiResult<(Option<(SseEvent, bool)>, CursorState)> {
     cursor.after_event = page.after_event;
     cursor.upper_event = if page.has_more {
         Some(page.upper_event)

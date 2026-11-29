@@ -8,12 +8,11 @@ import type { HumanContext } from "./human-model.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import {
   BROKER_STATES, DECISION_OUTCOMES, MEMBERSHIP_STATES, RESOURCE_KINDS, SUMMARY_WINDOWS, WORKER_STATES, countOf, gibibytes, grouped, perSecond,
-  type AttentionKind, type Counts, type HumanSummary, type SummarySection, type SummaryWindow, type SummaryUnavailable,
+  type AttentionKind, type Counts, type HumanSummary, type LedgerRow, type SummarySection, type SummaryWindow, type SummaryUnavailable,
 } from "./summary-model.ts";
 
 export const OVERVIEW_CADENCES = [120000, 30000, 0] as const;
-/** The rows of the summary ledger. Each one may lead to the exact view that reads its registry or journal. */
-export type LedgerRow = "memberships" | "workers" | "brokers" | "resources" | "decisions" | "quota" | "usage";
+export type { LedgerRow };
 const ledgerAction: Record<LedgerRow, string> = { memberships: "Ouvrir les utilisateurs", workers: "Ouvrir la flotte", brokers: "Ouvrir les brokers",
   resources: "Ouvrir les ressources", decisions: "Ouvrir le journal", quota: "Ouvrir quotas et usage", usage: "Ouvrir quotas et usage" };
 export interface OverviewPreferences { window: SummaryWindow; cadence: number }
@@ -178,7 +177,11 @@ export class OverviewView {
     // A reread rebuilds the ledger: a command that had the focus keeps it when it is still offered.
     const focused = document.activeElement instanceof HTMLElement && this.#body.contains(document.activeElement) ? document.activeElement.dataset.focusKey : undefined;
     this.#body.replaceChildren(...(summary ? this.#sections(summary) : []));
-    if (focused) this.#body.querySelectorAll<HTMLElement>("[data-focus-key]").forEach((node) => { if (node.dataset.focusKey === focused) node.focus({ preventScroll: true }); });
+    if (focused) {
+      const same = [...this.#body.querySelectorAll<HTMLElement>("[data-focus-key]")].find((node) => node.dataset.focusKey === focused);
+      // A command the reread withdrew hands the focus to the summary's own refresh, never to the page body.
+      (same ?? this.#refresh).focus({ preventScroll: true });
+    }
   }
   #sections(summary: HumanSummary): HTMLElement[] {
     const administration = summary.mode === "administration";

@@ -95,3 +95,38 @@ test("un catalogue d’opérations changé sous le même contexte invalide la s�
     assert.deepEqual(notifications, [["context", "context_revoked"]]);
   } finally { api.close(); }
 });
+
+test("chaque ligne de la synthèse ne mène qu’à une vue que le catalogue sert maintenant", async () => {
+  const { ledgerDestination } = await import("../src/supervision-model.ts");
+  const served = ["granted", "tenant", "available"];
+  const full = admin(catalogue({ summary_read: served, memberships_read: served, workers_read: tenantScope, brokers_read: tenantScope,
+    resources_read: organization, events_read_metadata: organization, quota_read: served, usage_read: served }));
+  assert.deepEqual(Object.fromEntries(["memberships", "workers", "brokers", "resources", "decisions", "quota", "usage"]
+    .map((row) => [row, ledgerDestination(full, row)])),
+  { memberships: "memberships", workers: "supervision", brokers: "brokers", resources: "resources", decisions: "journal", quota: "usage", usage: "usage" });
+  // Not granted: no command.
+  const narrow = admin(catalogue({ summary_read: served, workers_read: tenantScope }));
+  assert.equal(ledgerDestination(narrow, "brokers"), null);
+  assert.equal(ledgerDestination(narrow, "memberships"), null);
+  assert.equal(ledgerDestination(narrow, "workers"), "supervision");
+  // Granted but not served now: the destination would only explain itself, so the summary offers no command.
+  const fenced = admin(catalogue({ summary_read: served, memberships_read: ["granted", "tenant", "profile_unavailable"],
+    quota_read: ["granted", "tenant", "migration_required"], usage_read: ["granted", "tenant", "migration_required"] }));
+  assert.equal(ledgerDestination(fenced, "memberships"), null);
+  assert.equal(ledgerDestination(fenced, "usage"), null);
+  assert.equal(ledgerDestination(fenced, "quota"), null);
+  // A personal context or no context at all: nothing administrative.
+  assert.equal(ledgerDestination(personal(catalogue({ summary_read: ["granted", "own_and_shared", "available"], memberships_read: ["requires_administration"] })), "memberships"), null);
+  assert.equal(ledgerDestination(null, "resources"), null);
+});
+
+test("le contenu et l’export accordés mais non servis par le profil sont nommés depuis le catalogue", async () => {
+  const { unservedEventReads } = await import("../src/access-model.ts");
+  const owned = admin(catalogue({ resources_read: organization, events_read_metadata: organization,
+    events_read_content: ["granted", "organization", "profile_unavailable"], events_export: ["granted", "organization", "profile_unavailable"] }));
+  assert.deepEqual(unservedEventReads(owned), { content: true, export: true });
+  // Served, or simply not granted: no profile limit is claimed.
+  assert.deepEqual(unservedEventReads(admin(catalogue({ events_read_content: organization, events_export: organization }))), { content: false, export: false });
+  assert.deepEqual(unservedEventReads(admin(catalogue())), { content: false, export: false });
+  assert.deepEqual(unservedEventReads(null), { content: false, export: false });
+});

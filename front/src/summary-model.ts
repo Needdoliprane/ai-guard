@@ -5,6 +5,8 @@
 import { HumanContractError, object, uuid, type ReadReceipt } from "./human-model.ts";
 
 export type SummaryWindow = "24h" | "7d" | "30d" | "all";
+/** The rows of the summary ledger. Each one may lead to the detailed view that reads its registry or journal. */
+export type LedgerRow = "memberships" | "workers" | "brokers" | "resources" | "decisions" | "quota" | "usage";
 export const SUMMARY_WINDOWS: readonly SummaryWindow[] = ["24h", "7d", "30d", "all"];
 export type SummaryCoverage = "complete_registry" | "authorized_selection" | "verified_journal";
 export type SummaryUnavailable = "profile_unavailable" | "migration_required" | "capacity_exceeded";

@@ -19,10 +19,92 @@ fn grant(fixture: &Fixture, capabilities: &[HumanCapabilityV1]) {
         .unwrap();
 }
 
+/// One more account of tenant B with a membership in `organization`, through
+/// the existing offline Store writer before adoption. Each state is reached by
+/// a real revision after an active creation.
+fn seed_member(
+    fixture: &Fixture,
+    organization: &str,
+    account_active: bool,
+    membership_active: bool,
+) {
+    let PrincipalRefV1::HumanLocal {
+        installation_id, ..
+    } = fixture.principal()
+    else {
+        panic!("fixture must retain its local human identity");
+    };
+    let principal = PrincipalRefV1::HumanLocal {
+        installation_id: installation_id.clone(),
+        account_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let store = fixture.legacy_store("B");
+    let mut account = HumanAccountV1 {
+        version: 1,
+        principal: principal.clone(),
+        display_name: "Synthetic summary member".into(),
+        revision: 1,
+        active: true,
+    };
+    store
+        .mutate_identity(&change(IdentityChangeV1::Account {
+            expected_revision: 0,
+            account: account.clone(),
+        }))
+        .unwrap();
+    let mut membership = MembershipV1 {
+        version: 1,
+        membership_id: uuid::Uuid::new_v4().to_string(),
+        principal,
+        tenant_id: "B".into(),
+        organization_scope: organization.into(),
+        revision: 1,
+        active: true,
+        capabilities: [HumanCapabilityV1::ReadMetadata].into_iter().collect(),
+    };
+    store
+        .mutate_identity(&change(IdentityChangeV1::Membership {
+            expected_revision: 0,
+            membership: membership.clone(),
+        }))
+        .unwrap();
+    if !membership_active {
+        membership.revision = 2;
+        membership.active = false;
+        store
+            .mutate_identity(&change(IdentityChangeV1::Membership {
+                expected_revision: 1,
+                membership,
+            }))
+            .unwrap();
+    }
+    if !account_active {
+        account.revision = 2;
+        account.active = false;
+        store
+            .mutate_identity(&change(IdentityChangeV1::Account {
+                expected_revision: 1,
+                account,
+            }))
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn owned_sources_serve_the_summary_memberships_and_configuration() {
     use HumanCapabilityV1 as C;
     let fixture = Fixture::new_owned_with_human_rights();
+    // Besides the reader: a withdrawn membership, an active membership whose
+    // account is deactivated, and a member of another organization.
+    let organization = fixture
+        .legacy_store("B")
+        .identity_memberships(fixture.principal())
+        .unwrap()[0]
+        .organization_scope
+        .clone();
+    seed_member(&fixture, &organization, true, false);
+    seed_member(&fixture, &organization, false, true);
+    seed_member(&fixture, "synthetic-other-organization", true, true);
     grant(
         &fixture,
         &[
@@ -113,6 +195,21 @@ async fn owned_sources_serve_the_summary_memberships_and_configuration() {
             .count()
             .to_string()
     };
+    // The reader and the deactivated account are active members, the withdrawn
+    // one is inactive, and the other organization is never counted.
+    assert_eq!(items.len(), 3, "{memberships}");
+    assert_eq!(
+        summary["sections"]["memberships"]["data"]["by_state"]["active"],
+        "2"
+    );
+    assert_eq!(
+        summary["sections"]["memberships"]["data"]["by_state"]["inactive"],
+        "1"
+    );
+    assert_eq!(
+        summary["sections"]["memberships"]["data"]["inactive_accounts"],
+        "1"
+    );
     assert_eq!(
         summary["sections"]["memberships"],
         json!({
@@ -1859,4 +1956,125 @@ async fn owned_dashboard_refuses_legacy_gateway_without_changing_membership_or_a
     assert_eq!(receipt["membership_revision"], "2");
     assert_eq!(store.head().unwrap(), before + 1);
     gateway.close().await;
+}
+
+/// The administration context's open owned stream ends at its next poll when a
+/// delegated membership change moves the tenant's authorization revision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_stream_ends_with_context_revoked_after_a_delegated_membership_change() {
+    use futures_util::StreamExt;
+    let fixture = Fixture::new_owned_with_human_rights();
+    let bearer = Fixture::bearer("B");
+    let membership = seed_delegated_membership(&fixture);
+    let (bundle, credentials, tokens) = fixture.owned_startup();
+    let state = GatewayState::for_owned_human_sources(
+        bundle,
+        credentials,
+        tokens,
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap();
+    let router = gateway_router(state);
+    let (status, identity) = get(&router, "/api/v1/human/identity", None).await;
+    assert_eq!(status, StatusCode::OK, "{identity}");
+    let context = identity["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|context| context["tenant_id"] == "B" && context["mode"] == "administration")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, page) = get(
+        &router,
+        "/api/v1/human/events/recent?view=metadata&limit=10",
+        Some(&context),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let stream_path = format!(
+        "/api/v1/human/stream?view=metadata&limit=10&cursor={}",
+        page["live_cursor"].as_str().unwrap()
+    );
+    let open = |path: String| {
+        let router = router.clone();
+        let context = context.clone();
+        async move {
+            router
+                .oneshot(
+                    axum::http::Request::get(path)
+                        .header("authorization", format!("Bearer {}", Fixture::bearer("B")))
+                        .header("x-aiguard-context", context)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let response = open(stream_path.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut text = String::new();
+    // Quiet first: the live start does not replay the page already read.
+    let quiet = tokio::time::timeout(Duration::from_millis(1_500), body.next()).await;
+    if let Ok(Some(chunk)) = quiet {
+        text.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+    }
+    assert!(!text.contains("event: human_audit"), "{text}");
+
+    let path = format!(
+        "/api/v1/human/admin/memberships/{}",
+        membership.membership_id
+    );
+    let change = serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "expected_revision": "1",
+        "capabilities": ["read_metadata"],
+        "active": false,
+    });
+    // The owned writer never waits for the owner lock; an open stream's poll
+    // may hold a read epoch for an instant. The same operation is replayed.
+    let mut applied = None;
+    for _ in 0..20 {
+        let (status, receipt) = post(&router, &bearer, &path, &context, &change).await;
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        applied = Some(receipt);
+        break;
+    }
+    assert_eq!(applied.unwrap()["membership_revision"], "2");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !text.contains("event: error")
+        || !text[text.find("event: error").unwrap()..].contains("\n\n")
+    {
+        let chunk = tokio::time::timeout_at(deadline, body.next())
+            .await
+            .expect("the next poll observes the revision change")
+            .expect("the refusal precedes the end of the stream")
+            .unwrap();
+        text.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    let frame = &text[text.find("event: error").unwrap()..];
+    let data = frame
+        .lines()
+        .find_map(|line| line.strip_prefix("data:"))
+        .unwrap()
+        .trim();
+    let refusal: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(refusal["error"]["code"], "context_revoked", "{refusal}");
+    assert!(!text.contains("event: human_audit"), "{text}");
+    let end = tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .expect("the stream ends after its refusal");
+    assert!(end.is_none());
+    let response = open(stream_path).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }

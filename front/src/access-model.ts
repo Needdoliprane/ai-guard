@@ -131,6 +131,14 @@ export function adminDestinationState(context: HumanContext | null, destination:
   return combinedDestinationState(context, ADMIN_DESTINATIONS[destination]);
 }
 
+/**
+ * Content and export the context is granted but its source profile does not serve now. The Rust catalogue says so;
+ * the dashboard names the limit instead of a missing grant, and sends nothing.
+ */
+export function unservedEventReads(context: HumanContext | null): { content: boolean; export: boolean } {
+  return { content: grantedUnavailable(context, "events_read_content") !== null, export: grantedUnavailable(context, "events_export") !== null };
+}
+
 /** Four facts the person must be able to tell apart. */
 export type AccessState = "granted" | "not_granted" | "elsewhere" | "unavailable";
 export function accessState(entry: HumanOperationAccess | null): AccessState {

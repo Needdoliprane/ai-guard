@@ -1142,7 +1142,8 @@ const OWNED_HUMAN_GET_PATHS: &[&str] = &[
     "/api/v1/human/identity",
     "/api/v1/human/owned/brokers",
     "/api/v1/human/resources",
-    // Metadata only; the handler refuses content before any stream admission.
+    // Metadata only: the route gate below refuses a content stream before
+    // authentication; the handler requires a sealed start position.
     "/api/v1/human/stream",
     "/api/v1/human/summary",
     "/api/v1/human/workers",
