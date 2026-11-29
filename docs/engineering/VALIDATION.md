@@ -32,12 +32,19 @@ initial échoue encore dans le harnais du binaire `agentsandbox`.
 Le job se termine en échec sur ce cas. Manifeste privé de quatre
 pièces `69841230ff0357484a8ae18807f66f5f36aa48cb4c8fcf3ffb8178c7a39ce27e`.
 
-Les onze fichiers validés rejoignent `29eeab55` avec préimages
-et octets de port vérifiés. L’assertion en échec reste dans son
-donneur. Le rejeu d’un bind déjà commis est traité avant tout
-nouveau handshake. L’admission concurrente de deux nouveaux
+Les onze fichiers validés rejoignent `29eeab55` avec préimages et
+octets de port vérifiés. Le rejeu d’un bind déjà commis est traité
+avant tout nouveau handshake. L’admission concurrente de deux nouveaux
 binds garde l’arbitrage transactionnel après le handshake.
 La suite complète de la source intégrée reste à exécuter.
+
+Le [run 46244778184](https://github.com/Needdoliprane/ai-guard/actions/runs/46244778184)
+compile `0ea3711d` (arbre `2ca8fcda`) et passe le seul test de
+l’opérateur sur Linux x86-64. Il vérifie la connexion nominative et
+le refus technique `503 identity_unavailable` sur deux ouvertures.
+L’empreinte du fichier de fixture est identique dans `bf714d97`.
+Le manifeste privé des quatre pièces est
+`793edb20eee4f8c6f4e9e80d62752b02d34be0662d2ed7e0cde6cc7b80258ed4`.
 
 ## 29 novembre 2026 — première CI publique du candidat repris
 
@@ -87,6 +94,15 @@ lecture du tenant. Le test voisin atteint ensuite un type de refus
 différent de `PermissionDenied`. Ces observations précisent le
 diagnostic. Le raccord d’admission reste en correction. Manifeste
 privé, 29 pièces, `70af6d415bce226eb9b1ca4999c4f058a01bf3cd08d32c0ceab79233a716d05d`.
+
+Le gel diagnostique `aede27b6` (arbre `b9b6b9c2`) compile, après
+correction du type de lecture SQLite dans l’oracle. L’admission donne
+encore 503. L’epoch du propriétaire a expiré à la lecture auditée du
+profil, puis au moment d’écrire le refus. Une intention Auth5 est
+durable. Deux lectures tenant ont commencé et aucun reçu d’identité
+n’a été commis. Le témoin de lecture nominative passe 1/1 sur le même
+libtest. Manifeste privé
+`0a4536a090002ec16b26ea50bfa7950b63260a60cb5f2ac95beb4ccc497251cd`.
 
 ## 29 novembre 2026 — profil CLI et intention native Auth5
 

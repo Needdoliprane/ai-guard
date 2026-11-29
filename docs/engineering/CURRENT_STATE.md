@@ -1,15 +1,16 @@
 # Synthèse courante — 29 novembre 2026
 
-Le rejeu Linux ciblé a corrigé treize échecs du premier run et validé
-le témoin de rebind. Les onze fichiers correspondants sont intégrés.
-L’oracle du refus du runner à l’amorçage reste en correction et la suite
-Rust complète reste à jouer sur le candidat composé.
+Deux rejeux Linux ciblés ont corrigé quatorze échecs du premier run
+et validé le témoin de rebind. Les correctifs sont intégrés, y compris
+l’oracle du refus du runner à l’amorçage. La suite Rust complète reste
+à jouer sur le candidat composé.
 [Rejeu Linux](VALIDATION.md#29-novembre-2026--rejeu-linux-ciblé-des-corrections-de-fixtures).
 
 Sur le candidat d’intégration, le profil CLI OIDC et l’intention
 éphémère utilisent l’epoch Auth5 du propriétaire courant. Le test
 du routeur après préparation SQLite neuve et réouverture passe sur
-`8da66068`. L’admission après preuve de l’IdP reste ouverte.
+`8da66068`. Le test d’admission après preuve de l’IdP échoue sur
+`aede27b6` à l’expiration de l’epoch pendant la lecture auditée du profil.
 [Validation Auth5](VALIDATION.md#29-novembre-2026--profil-cli-et-intention-native-auth5).
 
 Le contrôle de cohérence MySQL History vérifie la référence de
