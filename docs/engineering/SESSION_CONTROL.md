@@ -4,7 +4,7 @@ Approved by the maintainer on 15 November 2026. **Target to implement and qualif
 
 ## One coherent user journey
 
-The authenticated dashboard must let a permitted user create an AI session, then send a short instruction to that same session. Local named identity and optional OIDC use the same server-side authorization and attribution rules. Both capabilities form one delivery branch and one worktree. Codex owns composition, tests with Luna, integration, push and worktree closure; Claude may implement the delegated code and EN/FR guides.
+The authenticated dashboard must let a permitted user create an AI session, then send a short instruction to that same session. Local named identity and optional OIDC use the same server-side authorization and attribution rules. Both journeys form one delivery branch and one worktree, with code and EN/FR guides. The single coordinator keeps composition, tests, integration, push and closure; a delegated agent may implement the code and guides ([coordination of 29 November](DECISIONS.md#29-novembre-2026--complément-de-coordination)).
 
 Creation selects an opaque project/source target configured by the trusted control plane, an allowed agent/authentication mode and an initial task. The server resolves and shows the effective provider, subscription/API/internal mode, model, permissions, resources and network coverage. The browser never supplies arbitrary host paths, engine sockets, images, argv, environment or credentials. Subscription selection never silently becomes a paid API call.
 
@@ -12,11 +12,19 @@ Preparation is held: it does not start an agent or consume a start claim. Launch
 
 ## Authority and attribution
 
-The authenticated identity determines the tenant. Require explicit, distinct LaunchSession and SendSessionMessage permissions and resource ACLs. Content/read/admin visibility, tenant membership and ApproveLaunch do not imply either mutation. Revalidate membership, OIDC ceilings, revocation and resource scope immediately before the effect. The server creates the real named session grant through the verified existing grant producer; owner/principal fields from browser JSON are never identity proofs.
+The authenticated identity determines the tenant. Require explicit, distinct `LaunchSession`, `SendSessionMessage` and `StopSession` permissions and resource ACLs. Content/read/admin visibility, tenant membership and ApproveLaunch do not imply any of them. Revalidate membership, OIDC ceilings, revocation and resource scope immediately before the effect. The server creates the real named session grant through the verified existing grant producer; owner/principal fields from browser JSON are never identity proofs.
 
-Keep initiator, effective broker actor and causality distinct. A normal instruction does not approve an action, extend a lease, change a policy, lift a denial or bypass required review. No runner credential enters the worker or frontend, and no human SSO token enters the worker. The browser keeps only its human bearer in memory according to the SSO contract. Existing owned read profiles and closed route/format contracts stay closed; new mutation profiles, provisioning and migrations must be explicit, backed up and coordinated with the integrator.
+Keep initiator, effective broker actor and causality distinct. A normal instruction does not approve an action, extend a lease, change a policy, lift a denial or bypass required review. No shared technical credential exists: `runner` and `viewer` are removed from the product; no human SSO token enters the worker. The browser keeps only its human bearer in memory according to the SSO contract. Existing owned read profiles and closed route/format contracts stay closed; new mutation profiles and provisioning must be explicit, backed up and coordinated with the integrator. V1 installs the store format at creation, without migration ([decision of 28 November](DECISIONS.md#28-novembre-2026--initialisation-native-du-stockage-v1)).
+
+### Stop a session
+
+`StopSession` is granted by default to the session initiator and may be assigned by a tenant administrator. Rust enforces it with the same revalidation as the other capabilities immediately before the effect, and the audit records it. Read, content, administration, tenant membership and ApproveLaunch do not imply it. Stopping keeps priority over a queued instruction.
+
+The only exception to named identity is the **local emergency stop** over the broker's private IPC. It is reserved to the broker's OS user when the gateway is unavailable. It records `CancelRequested` in the broker journal with the `trusted_control_local` (`declared`) attribution, reconciled with the central audit when the gateway returns. It only stops: never start, export or approval. [Decision of 29 November](DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright)
 
 ### Resolve the confirmed Legacy plan
+
+This plan is currently resolved on the Legacy path, which leaves the product ([decision of 29 November](DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright)). The capability is rebuilt on the native owned path and tested before its slice is removed; no new code targets this path. The following paragraphs describe the existing path.
 
 On a Legacy SQLite source with session preparation enabled, the broker bound to the confirmation reads the plan through the private control transport at `GET /control/api/v1/control/session-confirmations/{binding_ref}`. The gateway revalidates the broker's workload identity, grant, target revision and the initiator's current launch permission. The response carries the operation and session IDs, the target and profile references, the control namespace, the expected fingerprint of the launch spec with the assigned session ID, and the initiator's deadline.
 
@@ -36,7 +44,7 @@ Create a retained conversation binding during launch, linked to tenant/source, s
 
 Use documented bidirectional Codex/Claude protocols in a separately resolved conversation mode. Historical batch and TTY sessions remain explicitly unsupported for input unless a genuine retained channel proves otherwise. Do not inject terminal bytes or run a command as a substitute for conversation input. Preserve the four required provider/authentication combinations and qualify each separately.
 
-Keep execution17 network None and the approved [Rust-controlled egress direction](EGRESS_CONTROL.md). A conversation adapter does not enable Bridge, loosen a historical preset or silently fall back to legacy. Reuse the broker's actual egress/identity/fencing capabilities; unresolved prerequisites remain explicit and do not redefine the target as a permanently disabled form.
+Keep execution17 network None and the approved [Rust-controlled egress direction](EGRESS_CONTROL.md). A conversation adapter does not enable Bridge, loosen a historical preset or ever fall back to Legacy. Reuse the broker's actual egress/identity/fencing capabilities; unresolved prerequisites remain explicit and do not redefine the target as a permanently disabled form.
 
 ## Durability, bounded work and truthful status
 
@@ -50,4 +58,4 @@ Queued means durably recorded; transmitted means a complete frame was written to
 
 Provide New session and Send instruction in the real authenticated views, driven by Rust capabilities. Keep OVPT editorial direction, both themes, keyboard/focus, responsive layout, explicit destination and provenance. Prevent duplicate activation and late responses from repopulating revoked contexts. Aborting a browser request does not cancel an accepted server operation. Existing read-only users remain read-only.
 
-Deliver the usable Rust/TypeScript implementation, typed APIs, configurations, migrations and aligned EN/FR operator guides. Test real Store/API/broker and controlled stdio behavior, cross-tenant and same-tenant authorization, idempotence, audit exhaustion, lost responses, stop/revocation races and context clearing. Then qualify the actual runtimes and the provider/authentication paths with economical bounded calls. Fixtures and source reviews do not qualify CLI reception, workers, OIDC or production. Track unresolved dependencies and evidence in the existing engineering registers.
+Deliver the usable Rust/TypeScript implementation, typed APIs, configurations, the storage format installed at creation and aligned EN/FR operator guides. Test real Store/API/broker and controlled stdio behavior, cross-tenant and same-tenant authorization, idempotence, audit exhaustion, lost responses, stop/revocation races, `StopSession`, the local emergency stop and context clearing. Then qualify the actual runtimes and the provider/authentication paths with economical bounded calls. Fixtures and source reviews do not qualify CLI reception, workers, OIDC or production. Track unresolved dependencies and evidence in the existing engineering registers.

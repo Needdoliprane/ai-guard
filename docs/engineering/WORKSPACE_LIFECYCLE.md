@@ -1,12 +1,12 @@
 # Cycle de vie des branches, worktrees et caches
 
-Tenir les affectations, preuves d'intégration et opérations de fermeture dans le [registre des travaux](WORK_TRACKING.md).
+Tenir les affectations, preuves d'intégration et opérations de fermeture dans le [registre des travaux](WORK_TRACKING.md). Cette procédure s'applique à la création, à la reprise, à l'intégration et à la fermeture d'une branche de travail ou d'un worktree, et avant toute purge de cache. Un checkout secondaire n'est pas une archive.
 
 ## Ouvrir et exploiter une ressource
 
-1. Relever l'état Git et les worktrees existants avec `git worktree list --porcelain`. Inscrire le lot, son propriétaire, son périmètre, la branche et son commit de base, le worktree, la destination d'intégration et les emplacements des preuves et caches. Réutiliser une ressource disponible et compatible quand elle suffit.
+1. Relever l'état Git et les worktrees existants avec `git worktree list --porcelain`. Inscrire le lot, son propriétaire, son objectif, son périmètre, la branche et son commit de base, le worktree, la destination d'intégration, la cible de compilation et les emplacements des preuves et caches. Réutiliser une ressource disponible et compatible quand elle suffit ; sinon créer une isolation aux noms explicites. Préserver le checkout principal et les travaux de l'utilisateur.
 2. À la reprise, inventorier les worktrees, leurs cibles et les caches temporaires connus. Mesurer l'espace occupé et rapprocher les consommateurs des chemins. Sur APFS, une somme par chemin peut compter plusieurs fois des blocs clonés. Relever aussi l’espace libre avant et après une purge.
-3. Réutiliser une cible d'intermédiaires Cargo avec `build.build-dir` par plateforme et version de Cargo. Laisser `target` à chaque checkout pour les sorties finales. Garder la disposition du cache associée à la version de Cargo. Pour une autre toolchain, régler `CARGO_BUILD_BUILD_DIR` sur la cible correspondante. Attribuer un seul producteur à un build de preuve. Les nouveaux worktrees doivent utiliser le cache commun dès leur premier build. Enregistrer le commit, l'arbre, le profil, les fonctionnalités Cargo et le SHA-256 de l'exécutable probant. Conserver ce dernier hors du cache avant purge ou réemploi. Préserver les fichiers d’un processus, d’un gardien ou d’un rejeu en cours.
+3. Des lots concurrents utilisent chacun leur propre `build.build-dir` et leur propre `target`, avec créneaux de compilation et espace disque bornés : un build-dir partagé sérialise les builds et fait s'écraser des exécutables de test de sources différentes sous le même nom. Des worktrees compatibles utilisés l'un après l'autre peuvent garder le cache commun d'intermédiaires, par plateforme et version de Cargo, chaque checkout gardant son `target` pour les sorties finales. Pour une autre toolchain, régler `CARGO_BUILD_BUILD_DIR` sur la cible correspondante. Attribuer un seul producteur à un build de preuve. Localiser l'exécutable probant avec `--message-format=json` et le copier avec son SHA-256 hors du cache avant exécution, purge ou réemploi. Enregistrer aussi le commit, l'arbre, le profil et les fonctionnalités Cargo. Préserver les fichiers d’un processus, d’un gardien ou d’un rejeu en cours. [Complément du 29 novembre](DECISIONS.md#29-novembre-2026--complément-de-coordination)
 4. À un changement de propriétaire, une suspension ou un abandon, relever le dernier commit, les modifications locales et les usages encore actifs. Noter la reprise ou la décision de conservation attendue. Vérifier ces faits à la reprise d'une session. Une date ancienne déclenche une vérification.
 
 ## Établir l'intégration et préparer la fermeture
@@ -21,12 +21,14 @@ Pour un lot abandonné avant intégration, consigner la décision du mainteneur 
 
 ## Fermer les ressources intégrées
 
+La clôture impose le retrait de la branche de travail et du worktree secondaire intégrés, une fois les vérifications de conservation, d'intégration et d'usage satisfaites. Aucune fermeture n'emploie `--force`, `reset` ou `clean` pour masquer des données ou des changements non intégrés : traiter d'abord leur conservation et leur intégration ; les seules suppressions forcées admises sont celles du point 2, sur la référence exacte et après preuve d'intégration. Ne supprimer ni le checkout principal, ni un worktree de contrôle actif, ni une référence pérenne. Le binaire d'un gardien actif et ses ancres ne sont pas jetables. Supprimer un worktree n'autorise ni la suppression d'un volume ni l'arrêt d'une ressource non attribuée au lot.
+
 Le responsable revalide les références et les consommateurs juste avant chaque suppression. Si l'état a changé, il reprend les vérifications du périmètre concerné.
 
 1. Supprimer le worktree secondaire intégré avec `git worktree remove <chemin>`. Traiter tout refus de Git à partir des fichiers et usages observés. Pour les métadonnées de worktrees déjà absents, exécuter `git worktree prune --dry-run --verbose` juste avant la purge avec la même configuration et le même filtre d'expiration. La purge exige une liste entièrement vérifiée et dans le périmètre convenu.
 2. Supprimer la branche de travail intégrée avec `git branch -d <branche>` une fois ses worktrees fermés. Si un squash ou un rebase empêche la suppression ordinaire, conserver la preuve d'intégration et vérifier le bundle, l'absence de checkout et l'autorisation applicable avant `git branch -D <branche>` sur cette seule référence. Pour supprimer une branche distante, obtenir l'autorisation du mainteneur pour le dépôt et la référence exacts. Conditionner la suppression sur le serveur au SHA vérifié avec `--force-with-lease=refs/heads/<branche>:<sha>` et vérifier la disparition de cette référence. Préserver une référence qui a avancé, les branches pérennes et les tags de release.
 3. Purger les caches historiques régénérables devenus inutiles. Identifier le chemin ou l'identifiant exact, sa provenance, ses consommateurs et la commande de régénération. Utiliser la commande ciblée de l'outil sur la ressource vérifiée. Préserver les caches partagés actifs, les preuves, les volumes et les données persistantes. Mesurer le gain disque sur le même volume avant et après la purge et indiquer le gain observé séparément de la taille logique des fichiers.
-4. Revérifier les références et le chemin de chaque ressource retirée. Enregistrer la date, les références d'intégration et d'archive, les suppressions confirmées, les éléments conservés et l'espace réellement récupéré. Le lot atteint l'état clôturé après retrait de ses ressources de travail intégrées. Un retrait restant conserve son état, sa condition et son propriétaire dans le registre.
+4. Revérifier les références et le chemin de chaque ressource retirée. Enregistrer la date, les références d'intégration et d'archive, les suppressions confirmées, les éléments conservés et l'espace réellement récupéré. Le lot atteint l'état clôturé après retrait de ses ressources de travail intégrées. Un retrait restant garde le lot en clôture, avec son action, son motif et son propriétaire dans le registre, sans annoncer le cycle terminé.
 
 ## Purge locale Cargo sur macOS
 
@@ -39,7 +41,7 @@ mkdir -p -m 700 "${outil%/*}"
 rustc +1.99.1 --edition=2024 -D warnings tools/cargo-cache/purge-rust-cache.rs -o "$outil"
 ```
 
-L’outil exige un cache d’intermédiaires commun configuré. Créer un répertoire sous `.git/cargo-cache/` par version de Cargo et plateforme. Dans le checkout principal, déclarer le chemin physique absolu du cache dans la configuration locale `.cargo/config.toml`. Un worktree externe doit fournir la même configuration. Chaque checkout garde ses sorties finales dans son propre `target` par défaut.
+L’outil exige un cache d’intermédiaires commun configuré. Créer un répertoire sous `.git/cargo-cache/` par version de Cargo et plateforme. Dans le checkout principal, déclarer le chemin physique absolu du cache dans la configuration locale `.cargo/config.toml`. Un worktree externe qui partage ce cache doit fournir la même configuration. Chaque checkout garde ses sorties finales dans son propre `target` par défaut.
 
 ```toml
 [build]
