@@ -7,8 +7,8 @@ mod cancelled_recovery_tests;
 mod create_issued_tests;
 #[path = "export_retirement_tests.rs"]
 mod export_retirement_tests;
-use super::super::diagnostics::BrokerStep;
 use super::super::egress::EgressOpeningProgress;
+use super::super::{diagnostics::BrokerStep, finish_joined_stop_reconciliation};
 use super::*;
 use crate::{
     api::{GatewayState, gateway_router},
@@ -1227,6 +1227,37 @@ async fn created_reload_reports_mutation_and_rpc_sites_before_worker_http() {
     drop(execution);
     drop(executor);
     peer.close().await;
+}
+
+#[test]
+fn joined_stop_reports_the_reconciliation_failure_without_claiming_a_terminal() {
+    let stop_message = "synthetic-private-joined-stop";
+    let reconciliation_message = "synthetic-private-reconciliation-failure";
+    let interruption = anyhow::Error::msg(stop_message);
+    let reconciliation = anyhow::Error::new(std::io::Error::other(reconciliation_message))
+        .context(BrokerStep::ResultAudit);
+    let Err(error) = finish_joined_stop_reconciliation(Err(reconciliation), interruption) else {
+        panic!("failed reconciliation must reach failure reporting");
+    };
+
+    assert_eq!(error.root_cause().to_string(), reconciliation_message);
+    assert!(error.chain().any(|cause| cause.to_string() == stop_message));
+    let report = diagnostics::failure_report(LocalFailurePhaseV1::Worker, &error);
+    assert_eq!(
+        serde_json::to_value(report).unwrap(),
+        json!({
+            "version": 1,
+            "phase": "worker",
+            "runtime_effect": "unknown",
+            "enforcer": null,
+            "runtime": null,
+            "broker_step": "result_audit",
+        })
+    );
+    assert!(matches!(
+        finish_joined_stop_reconciliation(Ok(()), anyhow::Error::msg(stop_message)),
+        Ok(ControlFlow::Continue(()))
+    ));
 }
 
 #[tokio::test]
