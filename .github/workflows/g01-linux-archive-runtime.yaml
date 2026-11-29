@@ -2,9 +2,16 @@ name: G01 Linux archived CLI runtime qualification
 
 # Reusable qualification, dispatched manually from main. Consumes a successful
 # g12-transfer.yaml run: the archive and CLI digests are bound to that run's
-# independently verified receipt instead of hardcoded dated pins (the previous
-# variant pinned run 45344993418 / source 1c9e8e01, whose artifacts expire after
-# seven days). The test harness is checked out at the qualified source commit.
+# independently verified receipt instead of hardcoded dated pins. Both the test
+# harness and the worker image build context come from the verified source
+# commit, relying on the deny-list .dockerignore compatible with Docker BuildKit
+# and stock Ubuntu 22.04 Podman 3.4.4.
+#
+# Engine matrix:
+# - docker (ubuntu-24.04): hosted rootful daemon (AGENTSANDBOX_TEST_ALLOW_ROOTFUL=1).
+# - podman (ubuntu-22.04): stock rootless Podman with a lingering user systemd
+#   session, a job-private vfs store, and a job-private Unix service socket
+#   (AGENTSANDBOX_TEST_PODMAN_MODE=rootless).
 on:
   workflow_dispatch:
     inputs:
@@ -21,18 +28,41 @@ permissions:
   actions: read
   contents: read
 
+concurrency:
+  group: g01-linux-archive-runtime-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   runtime:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    name: ${{ matrix.engine }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        engine: [docker, podman]
+        include:
+          - engine: docker
+            runner: ubuntu-24.04
+            os_release: ubuntu/24.04
+          - engine: podman
+            runner: ubuntu-22.04
+            os_release: ubuntu/22.04
     env:
       ENGINE: ${{ matrix.engine }}
+      RUNNER_LABEL: ${{ matrix.runner }}
+      EXPECTED_OS_RELEASE: ${{ matrix.os_release }}
       TRANSFER_RUN: ${{ inputs.transfer_run }}
       SOURCE_SHA: ${{ inputs.source_sha }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUST_MIN_STACK: '8388608'
+      CARGO_TERM_COLOR: never
     steps:
       - name: Record the qualification attempt
         run: |
@@ -41,8 +71,8 @@ jobs:
           test "$GITHUB_REF" = refs/heads/main
           [[ "$TRANSFER_RUN" =~ ^[0-9]+$ ]]
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          printf 'engine=%s\nsource=%s\ntransfer_run=%s\nharness_sha=%s\n' \
-            "$ENGINE" "$SOURCE_SHA" "$TRANSFER_RUN" "$GITHUB_SHA" \
+          printf 'engine=%s\nsource_sha=%s\nconductor_sha=%s\ntransfer_run=%s\n' \
+            "$ENGINE" "$SOURCE_SHA" "$GITHUB_SHA" "$TRANSFER_RUN" \
             >"$RUNNER_TEMP/g01-runtime-receipt.txt"
 
       - name: Verify the transfer run
@@ -53,22 +83,29 @@ jobs:
           set -euo pipefail
           printf 'transfer_run_check=started\n' >>"$RUNNER_TEMP/g01-runtime-receipt.txt"
           gh api "repos/$GH_REPO/actions/runs/$TRANSFER_RUN" |
-            jq -e '.status == "completed" and .conclusion == "success" and .path == ".github/workflows/g12-transfer.yaml"' >/dev/null
+            jq -e '.status == "completed" and .conclusion == "success" and .path == ".github/workflows/g12-transfer.yaml" and .head_branch == "main"' >/dev/null
           printf 'transfer_run_check=PASS\n' >>"$RUNNER_TEMP/g01-runtime-receipt.txt"
 
-      - name: Check out the test harness at the qualified source
+      - name: Check out the dispatched main revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Select the qualified source
+      - name: Select and record the qualified source
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$SOURCE_SHA" HEAD
           git switch --detach "$SOURCE_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          harness_test_blob=$(git rev-parse HEAD:tests/runtime_user_journey.rs)
+          worker_dockerfile_blob=$(git rev-parse HEAD:images/worker.Dockerfile)
+          dockerignore_sha256=$(sha256sum .dockerignore | awk '{print $1}')
+          printf 'harness_sha=%s\nharness_test_blob=%s\nworker_context_commit=%s\nworker_dockerfile_blob=%s\ndockerignore_sha256=%s\n' \
+            "$SOURCE_SHA" "$harness_test_blob" "$SOURCE_SHA" "$worker_dockerfile_blob" "$dockerignore_sha256" \
+            >>"$RUNNER_TEMP/g01-runtime-receipt.txt"
 
       - name: Download the transfer receipt
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -112,46 +149,157 @@ jobs:
           archive_sha=$(sed -n "s/  $name.tar.gz\$//p" "$sums")
           [[ "$archive_sha" =~ ^[0-9a-f]{64}$ ]]
           printf '%s  %s\n' "$archive_sha" "$archive" | sha256sum --check --status
-          printf 'archive_sha256=%s\ncli_sha256=%s\ntransfer_assets_sha256=%s\nreceipt_binding=PASS\n' \
+          member="$name/bin/agentsandbox"
+          test "$(tar -tzf "$archive" | grep -Fxc "$member")" -eq 1
+          observed_cli_sha=$(tar -xOzf "$archive" "$member" | sha256sum | awk '{print $1}')
+          test "$observed_cli_sha" = "$cli_sha"
+          printf 'archive_sha256=%s\ncli_sha256=%s\ncli_sha256_source=transfer_receipt_and_archive_member\ntransfer_assets_sha256=%s\nreceipt_binding=PASS\n' \
             "$archive_sha" "$cli_sha" "$assets_sha" >>"$receipt"
           printf 'ARCHIVE_SHA=%s\nCLI_SHA=%s\n' "$archive_sha" "$cli_sha" >>"$GITHUB_ENV"
+
+      - name: Free runner disk for the image and test builds
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          printf 'disk_free_kib_after_prune=%s\n' "$(df -Pk / | awk 'NR==2 {print $4}')" \
+            >>"$RUNNER_TEMP/g01-runtime-receipt.txt"
+
+      - name: Start the runner user systemd session for rootless Podman
+        if: matrix.engine == 'podman'
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/g01-runtime-receipt.txt"
+          uid=$(id -u)
+          user=$(id -un)
+          test "$uid" -ne 0
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends dbus-user-session
+          sudo loginctl enable-linger "$user"
+          bus="/run/user/$uid/bus"
+          for attempt in {1..60}; do
+            if [[ -S "$bus" ]]; then break; fi
+            sleep 0.5
+          done
+          manager=$(systemctl is-active "user@$uid.service" 2>&1 | head -n1 || true)
+          if [[ -S "$bus" ]]; then bus_state=present; else bus_state=absent; fi
+          printf 'user_session_dbus_user_session=%s\nuser_session_linger=enabled\nuser_session_manager=%s\nuser_session_bus_socket=%s\n' \
+            "$(dpkg-query -W -f='${Version}' dbus-user-session)" "$manager" "$bus_state" >>"$receipt"
+          test "$bus_state" = present
+          printf 'DBUS_SESSION_BUS_ADDRESS=unix:path=%s\n' "$bus" >>"$GITHUB_ENV"
 
       - name: Run the verified CLI on the selected engine
         run: |
           set -euo pipefail
           umask 077
-          d=$(mktemp -d "$RUNNER_TEMP/g01.XXXXXXXX")
+          d=$(mktemp -d /tmp/aig-g01.XXXXXXXX)
           receipt="$RUNNER_TEMP/g01-runtime-receipt.txt"
+          exec >"$d/job.stdout" 2>"$d/job.stderr"
+
           phase=archive
+          preflight=BLOCKED
+          audited_export=NOT_RUN
+          service=not_started
           service_pid=
+          service_rc=not_waited
+          socket=
+
+          summarize_stderr() {
+            local key=$1 file=$2 class digest=absent
+            if [[ ! -f "$file" ]]; then
+              class=absent
+            elif [[ ! -s "$file" ]]; then
+              class=empty
+              digest=$(sha256sum "$file" | awk '{print $1}')
+            else
+              if grep -Eqi 'panic:|segmentation violation' "$file"; then
+                class=runtime_panic
+              elif grep -Eqi 'permission denied|operation not permitted' "$file"; then
+                class=permission_denied
+              elif grep -Eqi 'systemd|dbus|cgroup' "$file"; then
+                class=systemd_or_cgroup
+              elif grep -Eqi 'address already in use|no such file or directory|cannot connect' "$file"; then
+                class=endpoint_or_socket
+              else
+                class=other
+              fi
+              digest=$(sha256sum "$file" | awk '{print $1}')
+            fi
+            printf '%s_stderr_class=%s\n%s_stderr_sha256=%s\n' "$key" "$class" "$key" "$digest" >>"$receipt"
+          }
+          excerpt_stderr() {
+            local key=$1 file=$2 lines=$3
+            [[ -s "$file" ]] || return 0
+            printf '%s_stderr_excerpt_begin\n' "$key" >>"$receipt"
+            tr -cd '[:print:]\n' <"$file" |
+              grep -Eiv 'token|secret|password|authorization|bearer|cookie|credential|api[_-]?key|private[_ -]?key|gh[psu]_|github_pat_|TEST_ONLY_LOCAL_VALUE|runtime-journey-private' |
+              tail -n "$lines" | cut -c1-200 | sed 's/^/  /' >>"$receipt" || true
+            printf '%s_stderr_excerpt_end\n' "$key" >>"$receipt"
+          }
+          capture() {
+            local key=$1 seconds=$2 rc=0
+            shift 2
+            phase=$key
+            timeout --signal=TERM --kill-after=1s "${seconds}s" "$@" \
+              >"$d/$key.stdout" 2>"$d/$key.stderr" || rc=$?
+            printf '%s_rc=%s\n%s_timeout_seconds=%s\n' "$key" "$rc" "$key" "$seconds" >>"$receipt"
+            summarize_stderr "$key" "$d/$key.stderr"
+            if [[ "$rc" != 0 ]]; then excerpt_stderr "$key" "$d/$key.stderr" 20; fi
+            return "$rc"
+          }
           finish() {
-            local rc=$?
+            local rc=$? result=FAIL socket_state=absent expected_service=closed
             trap - EXIT
-            local service=not_started
+            if [[ "$ENGINE" == docker ]]; then
+              expected_service=external
+            fi
             if [[ -n "$service_pid" ]]; then
               service=still_running
-              kill "$service_pid" 2>/dev/null || true
+              if kill -0 "$service_pid" 2>/dev/null; then kill -TERM "$service_pid" 2>/dev/null || true; fi
               for attempt in {1..50}; do
                 if ! kill -0 "$service_pid" 2>/dev/null; then
-                  wait "$service_pid" 2>/dev/null || true
+                  service_rc=0
+                  wait "$service_pid" || service_rc=$?
                   service=closed
                   break
                 fi
                 sleep 0.1
               done
               if [[ "$service" != closed ]]; then
+                kill -KILL "$service_pid" 2>/dev/null || true
+                wait "$service_pid" 2>/dev/null || true
                 rc=1
               fi
+              summarize_stderr podman_service "$d/podman-service.stderr"
+              if [[ "$rc" != 0 ]]; then excerpt_stderr podman_service "$d/podman-service.stderr" 20; fi
             fi
-            printf 'phase=%s\nexit=%s\nservice=%s\n' "$phase" "$rc" "$service" >>"$receipt"
-            if [[ "$phase" == complete && "$rc" == 0 ]]; then
-              printf 'result=PASS\n' >>"$receipt"
+            if [[ "$rc" != 0 ]]; then
+              printf 'host_disk_tmp_kib_available=%s\nhost_mem_available_kib=%s\n' \
+                "$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')" \
+                "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)" >>"$receipt" || true
             fi
+            if [[ -n "$socket" ]]; then
+              if [[ -e "$socket" || -L "$socket" ]]; then
+                socket_state=present
+                rc=1
+              fi
+              printf 'podman_service_wait_rc=%s\npodman_endpoint_after_wait=%s\n' \
+                "$service_rc" "$socket_state" >>"$receipt"
+            fi
+            if [[ "$rc" == 0 && "$phase" == complete && "$service" == "$expected_service" ]]; then
+              result=PASS
+            elif [[ "$rc" == 0 ]]; then
+              rc=1
+            fi
+            summarize_stderr job "$d/job.stderr"
+            if [[ "$rc" != 0 ]]; then excerpt_stderr job "$d/job.stderr" 20; fi
+            printf 'engine_preflight=%s\naudited_export=%s\nservice=%s\nphase=%s\nexit=%s\nresult=%s\n' \
+              "$preflight" "$audited_export" "$service" "$phase" "$rc" "$result" >>"$receipt"
+            rm -rf -- "$d" 2>/dev/null || true
             exit "$rc"
           }
           trap finish EXIT
+
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$(uname -s)/$(uname -m)" = Linux/x86_64
           name=ai-guard-v0.0.1-x86_64-unknown-linux-gnu
           archive="$RUNNER_TEMP/g01-archive/$name.tar.gz"
           printf '%s  %s\n' "$ARCHIVE_SHA" "$archive" | sha256sum --check --status
@@ -162,81 +310,233 @@ jobs:
           cli=$(realpath "$d/$name/bin/agentsandbox")
           printf '%s  %s\n' "$CLI_SHA" "$cli" | sha256sum --check --status
           "$cli" version --json | jq -e --arg sha "$SOURCE_SHA" '.build.revision == $sha' >/dev/null
-          phase=engine_preflight
-          program=$(realpath "$(command -v "$ENGINE")")
+
+          phase=runner_identity
+          uid=$(id -u)
+          user=$(id -un)
+          test "$uid" -ne 0
+          test "$(uname -s)/$(uname -m)" = Linux/x86_64
+          (. /etc/os-release && test "$ID/$VERSION_ID" = "$EXPECTED_OS_RELEASE")
+          test "$RUNNER_ARCH" = X64
+          [[ "${ImageVersion:-}" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          kernel=$(uname -r)
+          [[ "$kernel" =~ ^[A-Za-z0-9_.+-]+$ ]]
+          printf 'runner_label=%s\nrunner_arch=x64\nrunner_image_version=%s\nrunner_kernel=%s\nrunner_non_root=true\n' \
+            "$RUNNER_LABEL" "$ImageVersion" "$kernel" >>"$receipt"
+
           if [[ "$ENGINE" == docker ]]; then
+            phase=docker_preflight
+            program=$(realpath "$(command -v docker)")
+            test "$program" = /usr/bin/docker
+            test -x "$program"
             endpoint=unix:///var/run/docker.sock
-            engine() { "$program" --host "$endpoint" "$@"; }
-            test "$(engine version --format '{{.Server.Os}}/{{.Server.Arch}}')" = linux/amd64
-            engine info --format '{{json .SecurityOptions}}' |
-              jq -e 'type == "array" and length > 0 and all(.[]; (contains("rootless") | not))' >/dev/null
+            test -S /var/run/docker.sock
+            service=external
+            build_cmd=("$program" --host "$endpoint")
+            engine() { timeout --signal=TERM --kill-after=2s 20s "$program" --host "$endpoint" "$@"; }
+            capture docker_client_version 5 "$program" --host "$endpoint" version --format '{{.Client.Version}}'
+            client_version=$(<"$d/docker_client_version.stdout")
+            test -n "$client_version"
+            capture docker_server_version 5 "$program" --host "$endpoint" version --format '{{.Server.Version}}|{{.Server.Os}}|{{.Server.Arch}}'
+            IFS='|' read -r server_version server_os server_arch <"$d/docker_server_version.stdout"
+            test -n "$server_version"
+            test "$server_os/$server_arch" = linux/amd64
+            capture docker_security_options 5 "$program" --host "$endpoint" info --format '{{json .SecurityOptions}}'
+            jq -e 'type == "array" and length > 0 and all(.[]; (contains("rootless") | not))' \
+              "$d/docker_security_options.stdout" >/dev/null
+            printf 'docker_endpoint_scope=hosted_runner_rootful\ndocker_client_version=%s\nengine_mode=rootful\nrootless=false\nserver_version=%s\nserver_os=%s\nserver_arch=%s\nbuild_path=hosted_docker\n' \
+              "$client_version" "$server_version" "$server_os" "$server_arch" >>"$receipt"
+            expected_rootless=false
             export AGENTSANDBOX_TEST_ALLOW_ROOTFUL=1
+            unset AGENTSANDBOX_TEST_PODMAN_MODE
+            preflight=PASS
           else
-            test "$(id -u)" -ne 0
-            "$program" info --format '{{.Host.Security.Rootless}}' | grep -Fx true
-            phase=podman_uid_mapping
-            "$program" unshare true
-            phase=podman_service_start
-            endpoint="unix://$d/podman.sock"
-            "$program" system service --time=0 "$endpoint" >"$d/podman.log" 2>&1 &
-            service_pid=$!
-            for attempt in {1..100}; do
-              test ! -S "$d/podman.sock" || break
-              kill -0 "$service_pid"
-              sleep 0.1
+            phase=podman_client
+            program=$(realpath "$(command -v podman)")
+            test "$program" = /usr/bin/podman
+            test -x "$program"
+            package_version=$(dpkg-query -W -f='${Version}' podman)
+            [[ "$package_version" =~ ^[0-9][A-Za-z0-9.+:~_-]*$ ]]
+            capture podman_client_version 3 "$program" --version
+            client_version=$(<"$d/podman_client_version.stdout")
+            [[ "$client_version" =~ ^podman\ version\ ([0-9]+[.][0-9]+[.][0-9]+[A-Za-z0-9.+~_-]*)$ ]]
+            client_version="${BASH_REMATCH[1]}"
+            printf 'podman_client_version=%s\npodman_package_version=%s\n' \
+              "$client_version" "$package_version" >>"$receipt"
+
+            phase=podman_subordinate_ids
+            for helper in /usr/bin/newuidmap /usr/bin/newgidmap; do test -x "$helper"; done
+            for map in /etc/subuid /etc/subgid; do
+              awk -F: -v user="$user" -v uid="$uid" \
+                '($1 == user || $1 == uid) && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { mapped += $3 }
+                 END { exit !(mapped > 1) }' "$map"
             done
-            phase=podman_socket_ready
-            test -S "$d/podman.sock"
-            engine() { "$program" --url "$endpoint" "$@"; }
-            phase=podman_socket_rootless
-            engine info --format '{{.Host.Security.Rootless}}' | grep -Fx true
+            printf 'podman_subordinate_ids=present\npodman_mapping_helpers=present\n' >>"$receipt"
+
+            phase=podman_private_storage
+            unset CONTAINER_HOST CONTAINER_CONNECTION STORAGE_DRIVER STORAGE_OPTS
+            export XDG_RUNTIME_DIR="$d/xdg-runtime"
+            export CONTAINERS_STORAGE_CONF="$d/podman-storage.conf"
+            graphroot="$d/podman-graph"
+            runroot="$d/podman-run"
+            install -d -m 700 "$XDG_RUNTIME_DIR" "$graphroot" "$runroot"
+            printf '[storage]\ndriver = "vfs"\ngraphroot = "%s"\nrunroot = "%s"\n' \
+              "$graphroot" "$runroot" >"$CONTAINERS_STORAGE_CONF"
+            printf 'podman_storage_driver=vfs\npodman_storage_scope=job_private\nbuild_path=local_engine_same_store\n' >>"$receipt"
+            local_engine=(
+              "$program" --remote=false --root "$graphroot" --runroot "$runroot" --storage-driver=vfs
+            )
+
+            assert_rootless_store() {
+              local scope=$1 info=$2 checks
+              checks=$(
+                (jq -cs 'if length == 1 and (.[0] | type == "object") then .[0] else null end' "$info" ||
+                  printf 'null\n') |
+                  jq -c --arg graphroot "$graphroot" --arg runroot "$runroot" \
+                    --arg config "$CONTAINERS_STORAGE_CONF" '
+                      def object_or_empty: if type == "object" then . else {} end;
+                      (.host | object_or_empty) as $host |
+                      (.store | object_or_empty) as $store |
+                      {
+                        json_object: (type == "object"),
+                        rootless: (($host.security | object_or_empty).rootless == true),
+                        linux: ($host.os == "linux"),
+                        amd64: ($host.arch == "amd64"),
+                        vfs: ($store.graphDriverName == "vfs"),
+                        graphroot_match: ($store.graphRoot == $graphroot),
+                        runroot_match: ($store.runRoot == $runroot),
+                        cgroup_version_supported: ($host.cgroupVersion == "v1" or $host.cgroupVersion == "v2"),
+                        config_file_match: ($store.configFile == $config)
+                      }
+                    '
+              )
+              jq -r --arg scope "$scope" \
+                'to_entries[] | "podman_\($scope)_check_\(.key)=\(.value)"' \
+                <<<"$checks" >>"$receipt"
+              jq -e 'del(.cgroup_version_supported, .config_file_match) | all(.[]; . == true)' \
+                <<<"$checks" >/dev/null
+            }
+            capture podman_rootless_info 10 "${local_engine[@]}" info --format json
+            phase=podman_rootless_assertions
+            assert_rootless_store local "$d/podman_rootless_info.stdout"
+            cgroup_version=$(jq -er '.host.cgroupVersion | select(. == "v1" or . == "v2")' "$d/podman_rootless_info.stdout")
+            printf 'podman_cgroup_version=%s\npodman_local_rootless=PASS\n' "$cgroup_version" >>"$receipt"
+            capture podman_unshare 10 "${local_engine[@]}" unshare /bin/sh -ec \
+              'for map in /proc/self/uid_map /proc/self/gid_map; do awk "END { exit !(NR > 1) }" "$map"; done'
+            printf 'podman_unshare_mapping=PASS\n' >>"$receipt"
+
+            phase=podman_service_init
+            socket="$d/podman.sock"
+            endpoint="unix://$socket"
+            test ! -e "$socket"
+            test ! -L "$socket"
+            test "$(stat -c '%u:%a' "$d")" = "$uid:700"
+            "${local_engine[@]}" system service --time=0 "$endpoint" \
+              >"$d/podman-service.stdout" 2>"$d/podman-service.stderr" &
+            service_pid=$!
+            service=started
+            phase=podman_service_socket_wait
+            for attempt in {1..20}; do
+              if [[ -S "$socket" ]]; then break; fi
+              if ! kill -0 "$service_pid" 2>/dev/null; then break; fi
+              sleep 0.25
+            done
+            test -S "$socket"
+            test ! -L "$socket"
+            test "$(stat -c '%u' "$socket")" = "$uid"
+            printf 'podman_endpoint_scope=job_private_unix\n' >>"$receipt"
+
+            remote=("$program" --remote=true --url "$endpoint")
+            engine() { timeout --signal=TERM --kill-after=2s 20s "${remote[@]}" "$@"; }
+            build_cmd=("${local_engine[@]}")
+            capture podman_socket_info 5 "${remote[@]}" info --format json
+            phase=podman_socket_assertions
+            assert_rootless_store socket "$d/podman_socket_info.stdout"
+            capture podman_server_version 5 "${remote[@]}" version --format '{{.Server.Version}}'
+            phase=podman_server_version_assertion
+            test "$(<"$d/podman_server_version.stdout")" = "$client_version"
+            printf 'engine_mode=rootless\nrootless=true\nserver_version=%s\nserver_os=linux\nserver_arch=amd64\n' \
+              "$client_version" >>"$receipt"
+            expected_rootless=true
             export AGENTSANDBOX_TEST_PODMAN_MODE=rootless
+            unset AGENTSANDBOX_TEST_ALLOW_ROOTFUL
+            preflight=PASS
           fi
-          printf 'engine_preflight=PASS\n' >>"$receipt"
+
+          phase=engine_inventory_before
           engine ps -aq --no-trunc | sort >"$d/containers.before"
           engine volume ls -q | sort >"$d/volumes.before"
           engine image ls -aq --no-trunc | sort -u >"$d/images.before"
+
           phase=build_fixture
           tag="localhost/ai-guard-g01-qa:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          if engine image inspect "$tag" >/dev/null 2>&1; then
+          engine image ls --format '{{.Repository}}:{{.Tag}}' >"$d/image-tags.before"
+          if grep -Fxq -- "$tag" "$d/image-tags.before"; then
             exit 1
           fi
-          engine build --file images/worker.Dockerfile --build-arg CODEX_VERSION= \
-            --build-arg CLAUDE_CODE_VERSION= --tag "$tag" . >"$d/build.log" 2>&1
+          capture build_fixture 1800 "${build_cmd[@]}" build \
+            --file images/worker.Dockerfile \
+            --build-arg CODEX_VERSION= --build-arg CLAUDE_CODE_VERSION= \
+            --tag "$tag" .
+          phase=worker_image_identity
           image=$(engine image inspect --format '{{.Id}}' "$tag")
           image="sha256:${image#sha256:}"
           [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'worker_image_id=%s\nworker_image_source_sha=%s\n' "$image" "$SOURCE_SHA" >>"$receipt"
+
+          audited_export=FAIL
           phase=audited_export
           export AGENTSANDBOX_TEST_RUNTIME="$ENGINE" AGENTSANDBOX_TEST_RUNTIME_PROGRAM="$program"
           export AGENTSANDBOX_TEST_RUNTIME_ENDPOINT="$endpoint" AGENTSANDBOX_TEST_IMAGE="$image"
-          export AGENTSANDBOX_TEST_AUDITED_EXPORT_CLI="$cli" AGENTSANDBOX_TEST_AUDITED_EXPORT_CLI_SHA256="$CLI_SHA"
+          export AGENTSANDBOX_TEST_AUDITED_EXPORT_CLI="$cli"
+          export AGENTSANDBOX_TEST_AUDITED_EXPORT_CLI_SHA256="$CLI_SHA"
+          export TMPDIR="$d/fixtures"
+          install -d -m 700 "$TMPDIR"
+          test_rc=0
           timeout --signal=TERM --kill-after=15s 20m cargo test --locked --test runtime_user_journey -- \
-            --ignored --exact --nocapture real_cli_copies_a_project_and_exports_after_one_audited_worker >"$d/runtime.log" 2>&1
-          jq -Rs -e --arg engine "$ENGINE" --arg cli_sha "$CLI_SHA" '
+            --ignored --exact --nocapture real_cli_copies_a_project_and_exports_after_one_audited_worker \
+            >"$d/runtime.log" 2>&1 || test_rc=$?
+          printf 'audited_test_rc=%s\n' "$test_rc" >>"$receipt"
+          summarize_stderr audited_test "$d/runtime.log"
+          if [[ "$test_rc" != 0 ]]; then excerpt_stderr audited_test "$d/runtime.log" 60; fi
+          test "$test_rc" -eq 0
+          jq -Rs -e --arg engine "$ENGINE" --arg cli_sha "$CLI_SHA" --arg image "$image" \
+            --argjson rootless "$expected_rootless" '
             [split("\n")[] | fromjson?] as $rows |
             ([$rows[] | select(.stage == "cli_selection" and .sha256 == $cli_sha)] | length) == 1 and
-            ([$rows[] | select(.status == "PASS" and .runtime == $engine)] | length) == 1
+            ([$rows[] | select(.status == "PASS" and .runtime == $engine and .rootless == $rootless and .image_id == $image)] | length) == 1
           ' "$d/runtime.log" >/dev/null
-          printf 'audited_export=PASS\n' >>"$receipt"
+          row=$(jq -Rce --arg engine "$ENGINE" --arg image "$image" --argjson rootless "$expected_rootless" \
+            'fromjson? | select(.status == "PASS" and .runtime == $engine and .rootless == $rootless and .image_id == $image)' \
+            "$d/runtime.log")
+          printf 'test_image_id=%s\ntest_rootless=%s\ntest_engine=%s\n' \
+            "$image" "$expected_rootless" "$ENGINE" >>"$receipt"
+          audited_export=PASS
+
           phase=owned_volume_cleanup
-          row=$(jq -Rce 'fromjson? | select(.status == "PASS")' "$d/runtime.log")
           worker=$(jq -er '.worker_id' <<<"$row")
           authority=$(jq -er '.authority_id' <<<"$row")
           volume=$(jq -er '.work_volume' <<<"$row")
           [[ "$volume" =~ ^aig-[0-9a-f]+-[0-9a-f]+-work$ ]]
           attached=$(engine ps -aq --filter "volume=$volume")
           test -z "$attached"
-          ! grep -Fxq -- "$volume" "$d/volumes.before"
+          if grep -Fxq -- "$volume" "$d/volumes.before"; then exit 1; fi
           engine volume inspect "$volume" --format '{{json .Labels}}' |
             jq -e --arg worker "$worker" --arg authority "$authority" '
               .["agentsandbox.worker"] == $worker and .["agentsandbox.authority"] == $authority
             ' >/dev/null
           volumes=("$volume")
           if [[ "$ENGINE" == podman ]]; then
+            test "$(grep -c '^Retained runtime CLI fixture ' "$d/runtime.log")" -eq 1
             fixture=$(sed -n 's/^Retained runtime CLI fixture //p' "$d/runtime.log")
-            [[ "$fixture" == /* && -d "$fixture/control/authorities" ]]
-            mapfile -t records < <(find "$fixture/control/authorities" -maxdepth 1 -type f -name '*.json')
+            test -n "$fixture"
+            test -d "$fixture/control/authorities"
+            test "$(dirname "$(realpath "$fixture")")" = "$(realpath "$TMPDIR")"
+            shopt -s nullglob
+            records=("$fixture/control/authorities/"*.json)
+            shopt -u nullglob
             test "${#records[@]}" -eq 1
+            [[ -f "${records[0]}" && ! -L "${records[0]}" ]]
             marker=$(jq -er --arg authority "$authority" '
               select(.authority_id == $authority and .binding.authority_id == $authority) |
               .binding.podman.marker_volume
@@ -244,7 +544,7 @@ jobs:
             [[ "$marker" =~ ^aig-authority-[0-9a-f]+-[0-9a-f]+$ ]]
             attached=$(engine ps -aq --filter "volume=$marker")
             test -z "$attached"
-            ! grep -Fxq -- "$marker" "$d/volumes.before"
+            if grep -Fxq -- "$marker" "$d/volumes.before"; then exit 1; fi
             engine volume inspect "$marker" --format '{{json .Labels}}' |
               jq -e --arg authority "$authority" --slurpfile record "${records[0]}" '
                 ($record[0].binding.podman.nonce | type == "string" and length > 0) and
@@ -256,12 +556,16 @@ jobs:
           engine volume ls -q | sort >"$d/volumes.after"
           printf '%s\n' "${volumes[@]}" | sort | diff - <(comm -13 "$d/volumes.before" "$d/volumes.after")
           engine volume rm "${volumes[@]}" >/dev/null
-          phase=engine_inventory
+
+          phase=engine_inventory_after
           engine ps -aq --no-trunc | sort >"$d/containers.final"
           engine volume ls -q | sort >"$d/volumes.final"
           cmp "$d/containers.before" "$d/containers.final"
           cmp "$d/volumes.before" "$d/volumes.final"
           printf 'container_volume_inventory=PASS\n' >>"$receipt"
+          jq -c '{worker_id,attempt_id,container_id,authority_id,work_volume}' <<<"$row" >>"$receipt"
+          (cd "$d" && sha256sum containers.before containers.final volumes.before volumes.final) >>"$receipt"
+
           phase=qa_image_cleanup
           observed_image=$(engine image inspect --format '{{.Id}}' "$tag")
           test "sha256:${observed_image#sha256:}" = "$image"
@@ -274,8 +578,6 @@ jobs:
           printf 'qa_image_tag_removed=true\nimages_missing=%d\nimages_added=%d\n' \
             "$missing_images" "$extra_images" >>"$receipt"
           test "$missing_images" -eq 0
-          jq -c '{worker_id,attempt_id,container_id,authority_id,work_volume}' <<<"$row" >>"$receipt"
-          (cd "$d" && sha256sum containers.before containers.final volumes.before volumes.final) >>"$receipt"
           phase=complete
 
       - name: Upload the engine receipt
