@@ -106,3 +106,31 @@ fn auth5_manifest_substituted_inside_the_comparison_is_refused_on_both_paths() -
     }
     Ok(())
 }
+
+/// The count alone cannot pin the order: the leading owner check must refuse a
+/// manifest substituted after the access was granted, before the physical
+/// comparison reaches the backing at all.
+#[test]
+fn auth5_manifest_substituted_before_the_call_is_refused_before_the_comparison() -> Result<()> {
+    let f = Fixture::new(8).activate();
+    let epoch = f.owner.try_read_epoch()?;
+    let access = AuthenticationSourceAccess::read(&epoch, &f.source)?;
+    let db = durable::connection(&f.audit.inner.backing, true)?;
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = reached.clone();
+    f.audit.inner.backing.test_hook.set(move || {
+        observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    substitute(f._temporary.path(), MANIFEST)?;
+    let error = framed(&access, &f, &db)
+        .err()
+        .context("a substituted manifest must be refused")?;
+    assert_eq!(error_class(&error), "owner/human_authority_owner_invalid");
+    assert!(
+        !reached.load(std::sync::atomic::Ordering::SeqCst),
+        "the comparison reached the backing before the leading owner check"
+    );
+    assert!(!f.owner.admission_available());
+    Ok(())
+}
