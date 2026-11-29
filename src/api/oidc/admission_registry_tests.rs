@@ -485,9 +485,10 @@ async fn disjoint_tenant_native_owners_cannot_take_b_refresh_capacity() {
     let overall_started = Instant::now();
     let mut plan = capacity_plan(32, 720, 200);
     // Same fixture G1000/4MiB; redistribute finite parts to fund the baseline's
-    //32 real owners plus their V3-compatible logout/refresh allowances. No G,
-    // token lifetime, native deadline, semaphore or registry cap is increased.
-    plan.tenants[0].capacity.max_serialized_bytes = 3328 * 1024;
+    //32 real owners plus their V3-compatible logout/refresh allowances and the
+    // sized close each admitted session holds. No G, token lifetime,
+    // native deadline, semaphore or registry cap is increased.
+    plan.tenants[0].capacity.max_serialized_bytes = 3456 * 1024;
     plan.tenants[1].capacity.max_serialized_bytes = 256 * 1024;
     let fixture = fixture_with_plan(1000, Some(plan)).await;
     eprintln!(

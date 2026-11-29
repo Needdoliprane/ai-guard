@@ -169,7 +169,8 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(std::env::temp_dir().canonicalize()?)?;
     let root = files.path().join("native");
-    let (issuer, client) = prepare(&root, 2, false)?;
+    // The admission intention, its terminal and the held close of the session.
+    let (issuer, client) = prepare(&root, 4, false)?;
     let token = |subject: &str, roles: &[&str], id: &str| {
         controlled::signed_token(&issuer, &client, subject, None, roles, id, 300)
     };

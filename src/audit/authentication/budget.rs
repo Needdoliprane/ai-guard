@@ -6,6 +6,118 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_TENANTS: usize = 256;
 pub(super) const TERMINAL_BYTES: u64 = 32_768;
+/// One close: the session's Logout (or Expiration) intention and its terminal.
+/// A verified admission reserves it in its tenant part from its first intention
+/// and the admitted session keeps it until that close, so revocation never
+/// meets a part exhausted by later admissions or refreshes.
+pub(super) const CLOSE_RECORDS: u64 = 2;
+
+/// A held close, sized from the session's own identity: the longest closing
+/// intention and closing terminal this binding can produce, as charged entries.
+#[derive(Clone)]
+struct Hold {
+    owner: CapacityOwner,
+    intention: u64,
+    terminal: u64,
+}
+impl Hold {
+    fn bytes(&self) -> Result<u64> {
+        plus(self.intention, self.terminal)
+    }
+
+    fn sized(
+        owner: &CapacityOwner,
+        session_id: Uuid,
+        principal: &PrincipalRefV1,
+        issuer: &str,
+        client_id: &str,
+    ) -> Result<Self> {
+        let receipt = AuthenticationReceiptV1 {
+            namespace_id: Uuid::from_u128(u128::MAX),
+            sequence: u64::MAX,
+            hash: "f".repeat(64),
+        };
+        let fingerprint = |domain| AuthenticationTokenFingerprintV1 {
+            domain,
+            digest: [255; 32],
+        };
+        let binding = AuthenticationSessionBindingV1 {
+            session_id,
+            generation: u32::MAX,
+            principal: principal.clone(),
+            issuer: issuer.into(),
+            client_id: client_id.into(),
+            kind: OidcSessionKindV1::NativeCli,
+            access_fingerprint: fingerprint(FingerprintDomainV1::Access),
+            refresh_fingerprint: Some(fingerprint(FingerprintDomainV1::Refresh)),
+            expires_at_unix_seconds: i64::MIN,
+        };
+        let operation = Uuid::from_u128(u128::MAX);
+        // The longest action/phase/reason representations, with every optional
+        // field present, bound any concrete close of this session from above.
+        let intention = AuthenticationRecordV1 {
+            operation_id: operation,
+            action: AuthenticationActionV1::SessionAdmission,
+            phase: AuthenticationPhaseV1::Intention,
+            issuer: issuer.into(),
+            client_id: client_id.into(),
+            principal: Some(principal.clone()),
+            transaction_id: Some(operation),
+            session_id: Some(session_id),
+            causal: Some(receipt.clone()),
+        };
+        let terminal = AuthenticationRecordV1 {
+            phase: AuthenticationPhaseV1::Result {
+                outcome: AuthenticationOutcomeV1::Succeeded,
+                reason: AuthenticationReasonV1::ProviderUnavailable,
+            },
+            ..intention.clone()
+        };
+        let size = |entry: format::Entry| -> Result<u64> {
+            Ok(format::checked_json(
+                &format::Entry::Charged {
+                    charge: owner.clone(),
+                    entry: Box::new(entry),
+                },
+                &Redactor::new(vec![]),
+            )?
+            .len() as u64)
+        };
+        let session = |mutation| format::Entry::Session {
+            mutation: Box::new(mutation),
+        };
+        let intention_bytes = size(format::Entry::Authentication {
+            record: intention.clone(),
+        })?
+        .max(size(session(
+            format::SessionMutation::BeginNativeLogoutDuringRefresh {
+                record: intention,
+                expected_binding: binding.clone(),
+                refresh_operation_id: operation,
+                refresh_intention: receipt.clone(),
+            },
+        ))?);
+        let terminal_bytes = size(session(format::SessionMutation::Close {
+            record: terminal.clone(),
+            expected_generation: u32::MAX,
+            expected_access_fingerprint: binding.access_fingerprint,
+        }))?
+        .max(size(session(
+            format::SessionMutation::RecordNativeLogoutAfterRefreshClosed {
+                record: terminal,
+                expected_binding: binding,
+                refresh_operation_id: operation,
+                refresh_intention: receipt.clone(),
+                refresh_result: receipt,
+            },
+        ))?);
+        Ok(Self {
+            owner: owner.clone(),
+            intention: intention_bytes,
+            terminal: terminal_bytes,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +224,9 @@ struct Ticket {
     session_id: Option<Uuid>,
     // Reconstructed at the plan boundary, never invented tenant attribution.
     historical_binding: Option<AuthenticationSessionBindingV1>,
+    // Terminal bytes this promise holds: the general bound, or the held
+    // close's own terminal bound once that close has started.
+    bytes: u64,
 }
 
 #[derive(Default)]
@@ -120,6 +235,55 @@ pub(super) struct BudgetReplay {
     spent: BTreeMap<CapacityOwner, (u64, u64)>,
     tickets: BTreeMap<Uuid, Ticket>,
     sessions: BTreeMap<Uuid, CapacityOwner>,
+    // Verified admission intentions still holding their future close.
+    admissions: BTreeMap<Uuid, Hold>,
+    // Admitted sessions whose close has not started yet.
+    closes: BTreeMap<Uuid, Hold>,
+}
+
+/// The session whose close this intention starts, when it is one.
+fn closing_intention(entry: &format::Entry) -> Option<Uuid> {
+    match entry {
+        format::Entry::Authentication { record }
+            if matches!(
+                record.action,
+                AuthenticationActionV1::Logout | AuthenticationActionV1::Expiration
+            ) =>
+        {
+            record.session_id
+        }
+        format::Entry::Session { mutation } => match mutation.as_ref() {
+            format::SessionMutation::BeginNativeLogoutDuringRefresh { record, .. } => {
+                record.session_id
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The session this terminal closes, when it closes one.
+fn closing_result(entry: &format::Entry) -> Option<Uuid> {
+    match entry {
+        format::Entry::Session { mutation } => match mutation.as_ref() {
+            format::SessionMutation::Close { record, .. }
+            | format::SessionMutation::RecordNativeLogoutAfterRefreshClosed { record, .. } => {
+                record.session_id
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn admitted(entry: &format::Entry) -> Option<Uuid> {
+    match entry {
+        format::Entry::Session { mutation } => match mutation.as_ref() {
+            format::SessionMutation::Admit { binding, .. } => Some(binding.session_id),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn plus(a: u64, b: u64) -> Result<u64> {
@@ -153,6 +317,7 @@ impl BudgetReplay {
                     intention: receipt.clone(),
                     session_id: record.session_id,
                     historical_binding: binding.cloned(),
+                    bytes: TERMINAL_BYTES,
                 },
             );
         }
@@ -196,45 +361,166 @@ impl BudgetReplay {
         }
     }
 
-    fn check_charge(
-        &self,
-        owner: &CapacityOwner,
-        record: &AuthenticationRecordV1,
-        bytes: u64,
-    ) -> Result<()> {
-        let capacity = self.capacity(owner)?;
-        let used = self.spent.get(owner).copied().unwrap_or_default();
-        let reserved = self
+    /// Outstanding terminal promises plus held closes of one owner.
+    fn reserved(&self, owner: &CapacityOwner) -> Result<(u64, u64)> {
+        let (mut records, mut bytes) = (0, 0);
+        for ticket in self
             .tickets
             .values()
             .filter(|ticket| ticket.owner.as_ref() == Some(owner))
-            .count() as u64;
-        let remaining = match record.phase {
-            AuthenticationPhaseV1::Intention => plus(reserved, 1)?,
+        {
+            records = plus(records, 1)?;
+            bytes = plus(bytes, ticket.bytes)?;
+        }
+        for hold in self
+            .admissions
+            .values()
+            .chain(self.closes.values())
+            .filter(|hold| hold.owner == *owner)
+        {
+            records = plus(records, CLOSE_RECORDS)?;
+            bytes = plus(bytes, hold.bytes()?)?;
+        }
+        Ok((records, bytes))
+    }
+
+    /// The held close of `session` under this owner, if its close has not started.
+    fn held(&self, owner: &CapacityOwner, session: Option<Uuid>) -> Option<&Hold> {
+        self.closes
+            .get(&session?)
+            .filter(|hold| hold.owner == *owner)
+    }
+
+    /// The hold a verified admission takes, or `None` when it takes none.
+    fn initial_hold(&self, owner: &CapacityOwner, entry: &format::Entry) -> Result<Option<Hold>> {
+        let format::Entry::VerifiedInitial {
+            record, principal, ..
+        } = entry
+        else {
+            return Ok(None);
+        };
+        if *owner == CapacityOwner::Unscoped {
+            return Ok(None);
+        }
+        Hold::sized(
+            owner,
+            record
+                .session_id
+                .ok_or(AuthenticationAuditFailureV1::InvalidInput)?,
+            principal,
+            &record.issuer,
+            &record.client_id,
+        )
+        .map(Some)
+    }
+
+    /// The hold an Admit moves from its admission to its session.
+    fn admitted_hold(&self, owner: &CapacityOwner, entry: &format::Entry) -> Result<Option<Hold>> {
+        let format::Entry::Session { mutation } = entry else {
+            return Ok(None);
+        };
+        let format::SessionMutation::Admit { record, binding } = mutation.as_ref() else {
+            return Ok(None);
+        };
+        match self
+            .admissions
+            .get(&record.operation_id)
+            .filter(|hold| hold.owner == *owner)
+        {
+            Some(hold) => Ok(Some(hold.clone())),
+            None => Hold::sized(
+                owner,
+                binding.session_id,
+                &binding.principal,
+                &binding.issuer,
+                &binding.client_id,
+            )
+            .map(Some),
+        }
+    }
+
+    /// The owner's reservation once `entry` is accepted, before spending it.
+    fn reservation_after(
+        &self,
+        owner: &CapacityOwner,
+        entry: &format::Entry,
+    ) -> Result<(u64, u64)> {
+        let record = entry
+            .record()
+            .ok_or(AuthenticationAuditFailureV1::InvalidInput)?;
+        let (records, bytes) = self.reserved(owner)?;
+        let (mut add_records, mut add_bytes, mut sub_records, mut sub_bytes) = (0, 0, 0, 0);
+        match record.phase {
+            AuthenticationPhaseV1::Intention => {
+                let held = self.held(owner, closing_intention(entry));
+                add_records = plus(add_records, 1)?;
+                add_bytes = plus(add_bytes, held.map_or(TERMINAL_BYTES, |hold| hold.terminal))?;
+                if let Some(hold) = held {
+                    sub_records = plus(sub_records, CLOSE_RECORDS)?;
+                    sub_bytes = plus(sub_bytes, hold.bytes()?)?;
+                }
+                if let Some(hold) = self.initial_hold(owner, entry)? {
+                    add_records = plus(add_records, CLOSE_RECORDS)?;
+                    add_bytes = plus(add_bytes, hold.bytes()?)?;
+                }
+            }
             AuthenticationPhaseV1::Result { .. } => {
                 let ticket = self
                     .tickets
                     .get(&record.operation_id)
                     .ok_or(AuthenticationAuditFailureV1::PhaseOrder)?;
-                ensure!(
-                    ticket.owner.as_ref() == Some(owner)
-                        && record.causal.as_ref() == Some(&ticket.intention)
-                        && record.session_id == ticket.session_id,
-                    AuthenticationAuditFailureV1::PhaseOrder
-                );
-                reserved
-                    .checked_sub(1)
-                    .ok_or(AuthenticationAuditFailureV1::Integrity)?
+                sub_records = plus(sub_records, 1)?;
+                sub_bytes = plus(sub_bytes, ticket.bytes)?;
+                if let Some(hold) = self
+                    .admissions
+                    .get(&record.operation_id)
+                    .filter(|hold| hold.owner == *owner)
+                {
+                    sub_records = plus(sub_records, CLOSE_RECORDS)?;
+                    sub_bytes = plus(sub_bytes, hold.bytes()?)?;
+                }
+                if let Some(hold) = self.admitted_hold(owner, entry)? {
+                    add_records = plus(add_records, CLOSE_RECORDS)?;
+                    add_bytes = plus(add_bytes, hold.bytes()?)?;
+                }
+                if let Some(hold) = self.held(owner, closing_result(entry)) {
+                    sub_records = plus(sub_records, CLOSE_RECORDS)?;
+                    sub_bytes = plus(sub_bytes, hold.bytes()?)?;
+                }
             }
-        };
+        }
+        Ok((
+            plus(records, add_records)?
+                .checked_sub(sub_records)
+                .ok_or(AuthenticationAuditFailureV1::Integrity)?,
+            plus(bytes, add_bytes)?
+                .checked_sub(sub_bytes)
+                .ok_or(AuthenticationAuditFailureV1::Integrity)?,
+        ))
+    }
+
+    fn check_charge(&self, owner: &CapacityOwner, entry: &format::Entry, bytes: u64) -> Result<()> {
+        let record = entry
+            .record()
+            .ok_or(AuthenticationAuditFailureV1::InvalidInput)?;
+        let capacity = self.capacity(owner)?;
+        let used = self.spent.get(owner).copied().unwrap_or_default();
+        if let AuthenticationPhaseV1::Result { .. } = record.phase {
+            let ticket = self
+                .tickets
+                .get(&record.operation_id)
+                .ok_or(AuthenticationAuditFailureV1::PhaseOrder)?;
+            ensure!(
+                ticket.owner.as_ref() == Some(owner)
+                    && record.causal.as_ref() == Some(&ticket.intention)
+                    && record.session_id == ticket.session_id,
+                AuthenticationAuditFailureV1::PhaseOrder
+            );
+        }
+        let (remaining_records, remaining_bytes) = self.reservation_after(owner, entry)?;
         ensure!(
-            plus(plus(used.0, 1)?, remaining)? <= capacity.max_records
-                && plus(
-                    plus(used.1, bytes)?,
-                    remaining
-                        .checked_mul(TERMINAL_BYTES)
-                        .ok_or(AuthenticationAuditFailureV1::Capacity)?
-                )? <= capacity.max_serialized_bytes,
+            plus(plus(used.0, 1)?, remaining_records)? <= capacity.max_records
+                && plus(plus(used.1, bytes)?, remaining_bytes)? <= capacity.max_serialized_bytes,
             AuthenticationAuditFailureV1::Capacity
         );
         Ok(())
@@ -253,19 +539,10 @@ impl BudgetReplay {
             .get(&CapacityOwner::Unscoped)
             .copied()
             .unwrap_or_default();
-        let reserved = self
-            .tickets
-            .values()
-            .filter(|t| t.owner.as_ref() == Some(&CapacityOwner::Unscoped))
-            .count() as u64;
+        let (reserved_records, reserved_bytes) = self.reserved(&CapacityOwner::Unscoped)?;
         ensure!(
-            plus(plus(used.0, 1)?, reserved)? <= capacity.max_records
-                && plus(
-                    plus(used.1, bytes)?,
-                    reserved
-                        .checked_mul(TERMINAL_BYTES)
-                        .ok_or(AuthenticationAuditFailureV1::Capacity)?
-                )? <= capacity.max_serialized_bytes,
+            plus(plus(used.0, 1)?, reserved_records)? <= capacity.max_records
+                && plus(plus(used.1, bytes)?, reserved_bytes)? <= capacity.max_serialized_bytes,
             AuthenticationAuditFailureV1::Capacity
         );
         Ok(())
@@ -315,7 +592,7 @@ impl BudgetReplay {
                 redactor,
             )?
             .len() as u64;
-            match self.check_charge(&owner, record, bytes) {
+            match self.check_charge(&owner, entry, bytes) {
                 Ok(()) => return Ok(owner),
                 Err(error)
                     if error.downcast_ref::<AuthenticationAuditFailureV1>()
@@ -397,7 +674,7 @@ impl BudgetReplay {
                         AuthenticationAuditFailureV1::PhaseOrder
                     );
                 }
-                self.check_charge(owner, record, payload_bytes)?;
+                self.check_charge(owner, entry, payload_bytes)?;
             }
             None => {
                 // The only post-plan raw entry is an exact historical terminal.
@@ -457,10 +734,43 @@ impl BudgetReplay {
             let used = self.spent.entry(owner.clone()).or_default();
             used.0 = plus(used.0, 1)?;
             used.1 = plus(used.1, payload_bytes)?;
-            if let format::Entry::Session { mutation } = entry
-                && let format::SessionMutation::Admit { binding, .. } = mutation.as_ref()
-            {
-                self.sessions.insert(binding.session_id, owner.clone());
+            if let Some(session) = admitted(entry) {
+                self.sessions.insert(session, owner.clone());
+            }
+        }
+        // The same transitions as `reservation_after`, applied once accepted.
+        let mut ticket_bytes = TERMINAL_BYTES;
+        if let Some(owner) = owner {
+            match record.phase {
+                AuthenticationPhaseV1::Intention => {
+                    if let Some(session) = closing_intention(entry)
+                        && let Some(hold) = self.held(owner, Some(session)).cloned()
+                    {
+                        ticket_bytes = hold.terminal;
+                        self.closes.remove(&session);
+                    }
+                    if let Some(hold) = self.initial_hold(owner, entry)? {
+                        self.admissions.insert(record.operation_id, hold);
+                    }
+                }
+                AuthenticationPhaseV1::Result { .. } => {
+                    let moved = self.admitted_hold(owner, entry)?;
+                    if self
+                        .admissions
+                        .get(&record.operation_id)
+                        .is_some_and(|hold| hold.owner == *owner)
+                    {
+                        self.admissions.remove(&record.operation_id);
+                    }
+                    if let Some(session) = closing_result(entry)
+                        && self.held(owner, Some(session)).is_some()
+                    {
+                        self.closes.remove(&session);
+                    }
+                    if let (Some(session), Some(hold)) = (admitted(entry), moved) {
+                        self.closes.insert(session, hold);
+                    }
+                }
             }
         }
         match record.phase {
@@ -473,7 +783,8 @@ impl BudgetReplay {
                                 owner: owner.cloned(),
                                 intention: receipt.clone(),
                                 session_id: record.session_id,
-                                historical_binding: None
+                                historical_binding: None,
+                                bytes: ticket_bytes,
                             }
                         )
                         .is_none(),
@@ -656,7 +967,8 @@ mod tests {
             &path,
             installation,
             policy.clone(),
-            plan(cap(4, 100_000), cap(4, 100_000)),
+            // A holds its admitted session's close, a refresh and its terminal.
+            plan(cap(6, 300_000), cap(4, 200_000)),
             Redactor::new(vec![]),
         )
         .unwrap();
@@ -746,8 +1058,103 @@ mod tests {
     }
 
     #[test]
+    fn a_full_tenant_part_still_closes_each_admitted_session() {
+        let root = private_dir();
+        let path = root.path().join("closes.sqlite");
+        let installation = Uuid::new_v4();
+        // Each part holds exactly one admitted session and its held close.
+        let audit = AuthenticationAudit::init_new_v4(
+            &path,
+            installation,
+            policy(),
+            plan(cap(4, 300_000), cap(4, 300_000)),
+            Redactor::new(vec![]),
+        )
+        .unwrap();
+        let a = binding("held-a");
+        admit(&audit, &a, "tenant-a");
+        let full = audit.verify().unwrap();
+        // Neither another admission nor a refresh can take A's held close.
+        let next = binding("next-a");
+        failure(
+            audit
+                .begin_verified_initial_scoped(
+                    initial(&next),
+                    next.principal.clone(),
+                    next.access_fingerprint,
+                    candidates(&next, &["tenant-a"]),
+                )
+                .unwrap_err(),
+            AuthenticationAuditFailureV1::Capacity,
+        );
+        failure(
+            audit
+                .refresh_pending(
+                    intention(&a, AuthenticationActionV1::Refresh),
+                    1,
+                    a.access_fingerprint,
+                )
+                .unwrap_err(),
+            AuthenticationAuditFailureV1::Capacity,
+        );
+        assert_eq!(audit.verify().unwrap(), full);
+        // The close still fits in the full part.
+        let logout = intention(&a, AuthenticationActionV1::Logout);
+        let receipt = audit.append_typed(logout.clone()).unwrap();
+        audit
+            .close_session(
+                terminal(
+                    &logout,
+                    receipt,
+                    a.principal.clone(),
+                    AuthenticationOutcomeV1::Succeeded,
+                    AuthenticationReasonV1::UserRequested,
+                ),
+                1,
+                a.access_fingerprint,
+            )
+            .unwrap();
+        // B's part is untouched, and a reopen rebuilds B's held close.
+        let b = binding("held-b");
+        admit(&audit, &b, "tenant-b");
+        let verified = audit.verify().unwrap();
+        drop(audit);
+        let reopened = AuthenticationAudit::open_existing(
+            &path,
+            installation,
+            policy(),
+            Redactor::new(vec![]),
+        )
+        .unwrap();
+        assert_eq!(reopened.verify().unwrap(), verified);
+        let next_b = binding("next-b");
+        failure(
+            reopened
+                .begin_verified_initial_scoped(
+                    initial(&next_b),
+                    next_b.principal.clone(),
+                    next_b.access_fingerprint,
+                    candidates(&next_b, &["tenant-b"]),
+                )
+                .unwrap_err(),
+            AuthenticationAuditFailureV1::Capacity,
+        );
+        assert!(matches!(
+            reopened
+                .session_current(a.session_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            AuthenticationSessionStateV1::Closed { .. }
+        ));
+    }
+
+    #[test]
     fn competing_handles_cannot_overallocate_record_or_byte_partitions() {
-        for a_capacity in [cap(2, 70_000), cap(20, 38_000)] {
+        // One admission intention holds its terminal and its future close: four
+        // records, or one 32 KiB terminal bound plus its sized close; two do not
+        // fit 60,000 bytes.
+        for a_capacity in [cap(4, 200_000), cap(20, 60_000)] {
             let root = private_dir();
             let path = root.path().join("race.sqlite");
             let installation = Uuid::new_v4();
@@ -756,7 +1163,7 @@ mod tests {
                 &path,
                 installation,
                 policy.clone(),
-                plan(a_capacity, cap(4, 100_000)),
+                plan(a_capacity, cap(4, 200_000)),
                 Redactor::new(vec![]),
             )
             .unwrap();
@@ -837,7 +1244,7 @@ mod tests {
             &root.path().join("auth.sqlite"),
             Uuid::new_v4(),
             policy,
-            plan(cap(20, TERMINAL_BYTES), cap(20, 100_000)),
+            plan(cap(20, TERMINAL_BYTES), cap(20, 200_000)),
             Redactor::new(vec![]),
         )
         .unwrap();
@@ -899,7 +1306,7 @@ mod tests {
     #[test]
     fn unscoped_cannot_admit_and_its_exhaustion_leaves_tenant_part_intact() {
         let root = private_dir();
-        let mut plan = plan(cap(4, 100_000), cap(4, 100_000));
+        let mut plan = plan(cap(4, 100_000), cap(4, 200_000));
         plan.unscoped = cap(2, 70_000);
         let audit = AuthenticationAudit::init_new_v4(
             &root.path().join("auth.sqlite"),
@@ -993,7 +1400,7 @@ mod tests {
         audit
             .migrate_tenant_capacity_v4(
                 &root.path().join("before-v4.sqlite"),
-                plan(cap(4, 100_000), cap(4, 100_000)),
+                plan(cap(4, 100_000), cap(4, 200_000)),
             )
             .unwrap();
         let result = terminal(
