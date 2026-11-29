@@ -34,9 +34,8 @@ use crate::{
         },
     },
     identity::{
-        HumanAccountV1, HumanCapabilityV1, IdentityChangeV1, IdentityMutationV1,
-        LegacyControlRoleV1, MembershipV1, PrincipalRefV1, ResourceGrantV1, ResourceKindV1,
-        ResourceRefV1,
+        HumanAccountV1, HumanCapabilityV1, IdentityChangeV1, IdentityMutationV1, MembershipV1,
+        PrincipalRefV1, ResourceGrantV1, ResourceKindV1, ResourceRefV1, TrustedControlComponentV1,
     },
     redaction::Redactor,
     workload::{WorkloadBindingIssueV1, WorkloadBindingRevocationV1, WorkloadSubjectV1},
@@ -123,6 +122,7 @@ impl NativeOwnedForTest {
                 files: config_files,
             },
             supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+            mysql_sources: Vec::new(),
         };
         // The closure requires its sources in identifier order; random
         // identifiers are otherwise unordered about one time in two.
@@ -225,10 +225,10 @@ impl NativeOwnedForTest {
                 &IdentityMutationV1 {
                     version: 1,
                     operation_id: Uuid::new_v4().to_string(),
-                    actor: PrincipalRefV1::LegacyControl {
-                        credential_id: "synthetic-control".into(),
-                        role: LegacyControlRoleV1::Runner,
-                    },
+                    actor: PrincipalRefV1::trusted_control(
+                        self.installation,
+                        TrustedControlComponentV1::Installer,
+                    ),
                     change,
                 },
             )
