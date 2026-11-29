@@ -24,16 +24,21 @@ fn require(value: bool) -> anyhow::Result<()> {
     }
 }
 
-pub(super) fn verify_store_contents(
-    db: &Connection,
-    tenant: &str,
-    in_place: bool,
-) -> anyhow::Result<()> {
+fn verify_catalog(db: &Connection, in_place: bool) -> anyhow::Result<()> {
     if in_place {
         validate_in_place_identity_schema(db)?;
     } else {
         validate_schema(db, false)?;
     }
+    Ok(())
+}
+
+pub(super) fn verify_store_contents(
+    db: &Connection,
+    tenant: &str,
+    in_place: bool,
+) -> anyhow::Result<()> {
+    verify_catalog(db, in_place)?;
     Store::validate_metadata(db, tenant)?;
     // A canonical Source16 kind also reaches the older control record parser.
     // Preserve its historical diagnostics for all other control records.
@@ -51,6 +56,18 @@ enum OpeningAuthority<'a> {
         source: &'a OwnedSourceToken,
         require_native: bool,
     },
+}
+
+/// The Store contents that an authority check verifies besides the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Contents {
+    /// Catalog, quota, every chain link and every control projection. Its
+    /// cost grows with the whole Store.
+    Full,
+    /// The catalog only. The caller proves that this connection has already
+    /// verified these contents: its validation marker still matches, or the
+    /// same snapshot was fully checked and then changed by its own appends.
+    Verified,
 }
 impl OpeningAuthority<'_> {
     fn check(&self) -> anyhow::Result<()> {
@@ -128,6 +145,16 @@ impl OpeningAuthority<'_> {
     }
 
     fn verify(&self, backing: &StoreStorage, db: &Connection, tenant: &str) -> anyhow::Result<()> {
+        self.verify_with(backing, db, tenant, Contents::Full)
+    }
+
+    fn verify_with(
+        &self,
+        backing: &StoreStorage,
+        db: &Connection,
+        tenant: &str,
+        contents: Contents,
+    ) -> anyhow::Result<()> {
         self.physical(backing, db, tenant)?;
         let format: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         require(match self {
@@ -145,7 +172,10 @@ impl OpeningAuthority<'_> {
             Self::Maintenance(token) => token.in_place_anchor()?,
             Self::Startup { .. } => None,
         };
-        verify_store_contents(db, tenant, in_place_anchor.is_some())?;
+        match contents {
+            Contents::Full => verify_store_contents(db, tenant, in_place_anchor.is_some())?,
+            Contents::Verified => verify_catalog(db, in_place_anchor.is_some())?,
+        }
         match self {
             Self::Maintenance(token) => {
                 let d = token.descriptor();
@@ -523,15 +553,27 @@ fn open_review(
     )?;
     db.busy_timeout(std::time::Duration::ZERO)?;
     db.execute_batch("PRAGMA trusted_schema=OFF;")?;
-    authority.verify(&backing, &db, tenant)?;
+    // The read-only probe has just verified the contents, and the writer's
+    // first transaction verifies them again before any use. This check binds
+    // the writer to the same source before it selects its journal mode.
+    authority.verify_with(&backing, &db, tenant, Contents::Verified)?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
         PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=16777216;")?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     authority.verify(&backing, &tx, tenant)?;
     let state = prepared_review_state(&tx)?;
+    let changes = tx.total_changes();
     authority.check()?;
     tx.commit()?;
-    authority.verify(&backing, &db, tenant)?;
+    // A commit by another connection since that full check changes
+    // data_version; only then are the contents verified again.
+    let version: i64 = db.pragma_query_value(None, "data_version", |row| row.get(0))?;
+    let contents = if version == state.validated_data_version && db.total_changes() == changes {
+        Contents::Verified
+    } else {
+        Contents::Full
+    };
+    authority.verify_with(&backing, &db, tenant, contents)?;
     Ok(Store::from_prepared_connection(
         backing, db, tenant, redactor, max_events, state,
     ))
@@ -894,6 +936,24 @@ impl ReviewStoreStartup {
         }
     }
 
+    /// The opener fully checked this connection's snapshot. While its
+    /// validation marker still matches, a startup transaction checks the
+    /// source, catalog and authority only, so the incarnation epoch does not
+    /// grow with the Store. Any other change verifies the contents again.
+    fn contents(&self, db: &Connection) -> anyhow::Result<Contents> {
+        Ok(if self.store.contents_validated(db)? {
+            Contents::Verified
+        } else {
+            Contents::Full
+        })
+    }
+
+    fn verify_startup(&self, db: &Connection) -> anyhow::Result<()> {
+        let contents = self.contents(db)?;
+        self.authority()
+            .verify_with(&self.store.backing, db, self.store.tenant_id(), contents)
+    }
+
     pub(crate) fn configure_owned_read_policies(
         &mut self,
         capacity: AuditCapacityPolicyV1,
@@ -934,8 +994,7 @@ impl ReviewStoreStartup {
             .try_lock()
             .map_err(|_| review_access::ReviewAccessFailure::Busy)?;
         let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)?;
-        self.authority()
-            .verify(&self.store.backing, &tx, self.store.tenant_id())?;
+        self.verify_startup(&tx)?;
         lease.verify(&self.store.backing, &tx)?;
         let floor = durable_wall_floor(&tx)?;
         let head = audit_head(&tx)?;
@@ -971,8 +1030,7 @@ impl ReviewStoreStartup {
         epoch.validate_source(&self.source)?;
         let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)?;
         epoch.validate_source(&self.source)?;
-        self.authority()
-            .verify(&self.store.backing, &tx, self.store.tenant_id())?;
+        self.verify_startup(&tx)?;
         lease.verify(&self.store.backing, &tx)?;
         let revision = authority::replay(&tx)?.incarnation_revision();
         let head = audit_head(&tx)?;
@@ -1046,9 +1104,11 @@ impl ReviewStoreStartup {
                 require(at_genesis)?;
             }
         } else {
-            self.authority()
-                .verify(&self.store.backing, &tx, self.store.tenant_id())?;
+            self.verify_startup(&tx)?;
         }
+        // The contents of this snapshot are verified now, by the check above
+        // or by its marker; only this append changes them before COMMIT.
+        let version: i64 = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
         lease.verify(&self.store.backing, &tx)?;
         let admission = IncarnationAppend {
             connection: &tx,
@@ -1076,8 +1136,14 @@ impl ReviewStoreStartup {
                     && snapshot.incarnation_receipt() == Some(&receipt),
             )?;
         } else {
-            self.authority()
-                .verify(&self.store.backing, &tx, self.store.tenant_id())?;
+            // The appender has checked its own row, quota and time floor. The
+            // source, catalog and authority replay now cover the incarnation.
+            self.authority().verify_with(
+                &self.store.backing,
+                &tx,
+                self.store.tenant_id(),
+                Contents::Verified,
+            )?;
         }
         let head = audit_head(&tx)?;
         // append_incarnation uses the actual Store append/capacity APIs, so
@@ -1089,10 +1155,15 @@ impl ReviewStoreStartup {
             .try_lock()
             .map_err(|_| review_access::ReviewAccessFailure::Busy)?;
         let prefix = capacity.prepare(&tx)?;
+        let changes = tx.total_changes();
         self.same_source(epoch, source)?;
         tx.commit()?;
         lease.floor = head;
         capacity.publish(prefix);
+        if self.first_native16.is_none() {
+            // As a checked commit: the verified snapshot plus this append.
+            self.store.publish_validated_commit(version, changes);
+        }
         #[cfg(test)]
         after_commit();
         self.same_source(epoch, source)?;
@@ -1115,8 +1186,7 @@ impl ReviewStoreStartup {
                     && snapshot.incarnation_receipt() == Some(&receipt),
             )?;
         } else {
-            self.authority()
-                .verify(&self.store.backing, &tx, self.store.tenant_id())?;
+            self.verify_startup(&tx)?;
             require_current_incarnation(&tx, source)?;
             authority::RetainedReviewAuthority::retain_in_transaction(
                 &self.store,
@@ -1156,8 +1226,7 @@ impl ReviewStoreStartup {
                 .try_lock()
                 .map_err(|_| review_access::ReviewAccessFailure::Busy)?;
             let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)?;
-            self.authority()
-                .verify(&self.store.backing, &tx, self.store.tenant_id())?;
+            self.verify_startup(&tx)?;
             lease.verify(&self.store.backing, &tx)?;
             require_current_incarnation(&tx, source)?;
             let retained = authority::RetainedReviewAuthority::retain_in_transaction(

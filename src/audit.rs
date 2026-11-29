@@ -245,6 +245,23 @@ mod kubernetes_session_migration_tests;
 mod native_test_seed;
 #[cfg(test)]
 pub(crate) mod read_test_observer;
+#[cfg(test)]
+mod store_scale_tests;
+/// Test-only count of the whole-chain checks run on this thread, so a test can
+/// assert which phases verify the full Store and which reuse its validation.
+#[cfg(test)]
+pub(in crate::audit) mod chain_check_probe {
+    use std::cell::Cell;
+    thread_local! {
+        static CHECKS: Cell<u64> = const { Cell::new(0) };
+    }
+    pub(in crate::audit) fn record() {
+        CHECKS.with(|checks| checks.set(checks.get() + 1));
+    }
+    pub(in crate::audit) fn count() -> u64 {
+        CHECKS.with(Cell::get)
+    }
+}
 mod relay;
 mod relay_admission;
 pub(crate) mod workload;
@@ -398,6 +415,45 @@ pub(crate) struct CheckedTransaction<'a> {
     operation_class: StoreOperationClass,
     activate_supervision: bool,
     positive_bindings: Option<metadata::PositiveBindings>,
+    // Declared after `transaction`, so it runs once that field has rolled back.
+    rollback: RolledBackChanges<'a>,
+}
+/// A checked transaction that ends without its checked commit rolls back. Its
+/// rows then no longer exist, but SQLite still counts them in total_changes,
+/// which would make the next transaction rescan the whole Store. Once the
+/// connection is back in autocommit at the head recorded at begin, the
+/// snapshot validated at begin is again this connection's committed content,
+/// so its validation marker is carried over the rolled-back count.
+struct RolledBackChanges<'a> {
+    origin: &'a Store,
+    connection: &'a Connection,
+    validated_changes: u64,
+    begin_head: Option<(i64, String)>,
+}
+impl RolledBackChanges<'_> {
+    /// The checked commit is known: its own marker publication applies instead.
+    fn committed(&mut self) {
+        self.begin_head = None;
+    }
+}
+impl Drop for RolledBackChanges<'_> {
+    fn drop(&mut self) {
+        let Some(begin_head) = self.begin_head.take() else {
+            return;
+        };
+        if !self.connection.is_autocommit()
+            || !self.origin.healthy()
+            || audit_head(self.connection).ok() != Some(begin_head)
+        {
+            return;
+        }
+        let _ = self.origin.validated_total_changes.compare_exchange(
+            self.validated_changes,
+            self.connection.total_changes(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 impl<'a> std::ops::Deref for CheckedTransaction<'a> {
     type Target = Transaction<'a>;
@@ -1469,8 +1525,14 @@ impl Store {
         let before_snapshot: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
         validate_schema(&tx, false)?;
         Self::validate_metadata(&tx, &self.tenant_id)?;
-        anyhow::ensure!(Self::check_integrity(&tx)?.valid, "audit integrity failure");
-        control::validate(&tx)?;
+        // A transient resource failure leaves the contents as last validated
+        // unless another connection or an unchecked change of this one has
+        // touched them; only then does recovery, which may run under an
+        // owned epoch, check the whole chain and every projection again.
+        if !self.contents_validated(&tx)? {
+            anyhow::ensure!(Self::check_integrity(&tx)?.valid, "audit integrity failure");
+            control::validate(&tx)?;
+        }
         lease.verify(&self.backing, &tx)?;
         let head = audit_head(&tx)?;
         anyhow::ensure!(
@@ -1644,6 +1706,25 @@ impl Store {
     ) -> anyhow::Result<CheckedTransaction<'a>> {
         self.begin_checked_with_access(db, None, StoreOperationClass::Business)
     }
+    /// Whether this connection still observes the snapshot that its last full
+    /// content check, checked commit or rolled-back checked transaction
+    /// retained. A commit by any other connection changes data_version; a
+    /// change by this one outside those paths changes total_changes.
+    fn contents_validated(&self, db: &Connection) -> anyhow::Result<bool> {
+        let version: i64 = db.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        Ok(
+            version == self.validated_data_version.load(Ordering::Acquire)
+                && db.total_changes() == self.validated_total_changes.load(Ordering::Acquire),
+        )
+    }
+    /// After the known COMMIT of a transaction that began on a validated
+    /// snapshot and changed it only through this Store's own appenders.
+    fn publish_validated_commit(&self, data_version: i64, changes: u64) {
+        self.validated_data_version
+            .store(data_version, Ordering::Release);
+        self.validated_total_changes
+            .store(changes, Ordering::Release);
+    }
     pub(crate) fn begin_checked_scoped<'a>(
         &'a self,
         db: &'a mut Connection,
@@ -1726,7 +1807,7 @@ impl Store {
         let current_version: i64 = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
         let changed = current_version != self.validated_data_version.load(Ordering::Acquire)
             || tx.total_changes() != self.validated_total_changes.load(Ordering::Acquire);
-        let verification = (|| -> anyhow::Result<()> {
+        let verification = (|| -> anyhow::Result<(i64, String)> {
             // Schema checks also cover DDL/PRAGMA issued on this connection,
             // which need not advance either SQLite data_version or total_changes.
             validate_schema(&tx, false)?;
@@ -1743,15 +1824,19 @@ impl Store {
             review_access::validate_context(self, &tx, source_access, operation_class)?;
             let prefix = capacity.prepare(&tx)?;
             review_access::validate_context(self, &tx, source_access, operation_class)?;
+            let head = prefix.head.clone();
             capacity.publish(prefix); // No new event exists in this transaction yet.
-            Ok(())
+            Ok(head)
         })();
-        if let Err(error) = verification {
-            if !review_access::admission_refusal(&error, source_access.is_some()) {
-                self.storage_failure(&mut lease, &error);
+        let begin_head = match verification {
+            Ok(head) => head,
+            Err(error) => {
+                if !review_access::admission_refusal(&error, source_access.is_some()) {
+                    self.storage_failure(&mut lease, &error);
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         if changed {
             // This snapshot contains only previously committed data: no
             // caller has received the transaction or attempted a mutation.
@@ -1768,6 +1853,12 @@ impl Store {
         // commit checks validate again before any receipt or acknowledgement.
         self.validated_data_version
             .store(current_version, Ordering::Release);
+        // This begin snapshot is now validated, including any earlier changes
+        // of this connection that a full check above has just covered. No
+        // statement of this transaction has run yet.
+        let validated_changes = tx.total_changes();
+        self.validated_total_changes
+            .store(validated_changes, Ordering::Release);
         Ok(CheckedTransaction {
             transaction: tx,
             connection,
@@ -1777,6 +1868,12 @@ impl Store {
             operation_class,
             activate_supervision: false,
             positive_bindings: None,
+            rollback: RolledBackChanges {
+                origin: self,
+                connection,
+                validated_changes,
+                begin_head: Some(begin_head),
+            },
         })
     }
     fn commit_checked(&self, tx: CheckedTransaction<'_>) -> anyhow::Result<()> {
@@ -1861,10 +1958,12 @@ impl Store {
             source_access,
             operation_class,
             activate_supervision,
+            mut rollback,
             ..
         } = tx;
         let result = (|| {
             transaction.commit()?;
+            rollback.committed();
             // Publish committed positive ownership before any fallible
             // filesystem observation. This is not an authority/ACK: a failed
             // observation still suspends the source until full recovery.
@@ -2404,8 +2503,11 @@ impl Store {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        // octet_length counts the stored bytes from each record header, as
+        // length(CAST(payload AS BLOB)) does, without reading the payload
+        // overflow pages: this sum costs one cell per event, not its bytes.
         let actual: i64 = db.query_row(
-            "SELECT COALESCE(SUM(length(CAST(payload AS BLOB))),0) FROM events",
+            "SELECT COALESCE(SUM(octet_length(payload)),0) FROM events",
             [],
             |row| row.get(0),
         )?;
@@ -2418,6 +2520,8 @@ impl Store {
     fn check_integrity(db: &Connection) -> anyhow::Result<Integrity> {
         use rusqlite::types::ValueRef;
 
+        #[cfg(test)]
+        chain_check_probe::record();
         let schema: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         let time_floors = matches!(schema, 6..=16);
         let query = if time_floors {
