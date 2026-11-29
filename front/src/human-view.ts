@@ -8,7 +8,7 @@ import { ConfigurationView, MembershipsView, UsageView } from "./admin-views.ts"
 import "./overview.css";
 import { RENDER_STEP, SupervisionView, defaultSupervisionPreferences } from "./supervision-view.ts";
 import { JournalView, defaultJournalPreferences } from "./journal-view.ts";
-import { OverviewView, defaultOverviewPreferences } from "./overview-view.ts";
+import { OverviewView, defaultOverviewPreferences, type LedgerRow } from "./overview-view.ts";
 import type { OverviewPreferences } from "./overview-view.ts";
 import { brokerAuthorityLabel, defaultFleetFilter, grantKey, landingDestination, principalKey, supervisionAccess } from "./supervision-model.ts";
 import { GrantEditor, MembershipEditor } from "./delegation-views.ts";
@@ -503,8 +503,28 @@ export class HumanDashboard {
       onAccessDoubt: () => { if (!this.#closed && generation === this.#generation && this.#overview === view) void this.#loadIdentity(); },
       onReadStateChange: () => this.#updateRefreshState(),
       openSubject: this.#canWorkers() || this.#canBrokers() ? (subject) => this.#openSubject(subject) : null,
-      canOpenSubject: (kind) => kind === "worker" ? this.#canWorkers() : this.#canBrokers() });
+      canOpenSubject: (kind) => kind === "worker" ? this.#canWorkers() : this.#canBrokers(),
+      openLedger: (row) => this.#openLedger(row),
+      canOpenLedger: (row) => this.#ledgerDestination(row) !== null });
     this.#overview = view; view.start();
+  }
+  /** The exact destination behind a summary row, offered by the catalogue to this context now; null when none is. */
+  #ledgerDestination(row: LedgerRow): DashboardMode | null {
+    switch (row) {
+      case "memberships": return this.#adminState("memberships") ? "memberships" : null;
+      // The supervision fleet reads the same worker registry and joins its brokers; the registry view stays the fallback.
+      case "workers": return !this.#canWorkers() ? null : this.#canSupervise() ? "supervision" : "workers";
+      case "brokers": return this.#canBrokers() ? "brokers" : null;
+      case "resources": return this.#canResources() ? "resources" : null;
+      case "decisions": return this.#canJournal() ? "journal" : null;
+      case "quota": case "usage": return this.#adminState("usage") ? "usage" : null;
+    }
+  }
+  /** From a summary row to its exact view; the view reads again under its own authorization. */
+  #openLedger(row: LedgerRow) {
+    if (this.#closed || this.#mode !== "overview") return;
+    const destination = this.#ledgerDestination(row);
+    if (destination) this.#openView(destination);
   }
   /** The launch journey is offered only when the catalogue grants and serves the preparation mutation. */
   #canSessionLaunch() { return sessionLaunchAvailable(this.#context); }

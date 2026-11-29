@@ -101,13 +101,40 @@ async fn owned_sources_serve_the_summary_memberships_and_configuration() {
 
     let (status, memberships) = get(&router, "/api/v1/human/admin/memberships", Some(id)).await;
     assert_eq!(status, StatusCode::OK, "{memberships}");
-    assert!(
-        memberships["items"]
-            .as_array()
-            .unwrap()
+    let items = memberships["items"].as_array().unwrap();
+    assert!(items.iter().any(|item| item["own"] == true));
+    // The 360° users section counts the same organization registry as the
+    // detailed view, in its own snapshot: no page total and no name.
+    assert_eq!(memberships["has_more"], false);
+    let tally = |predicate: &dyn Fn(&Value) -> bool| {
+        items
             .iter()
-            .any(|item| item["own"] == true)
+            .filter(|item| predicate(item))
+            .count()
+            .to_string()
+    };
+    assert_eq!(
+        summary["sections"]["memberships"],
+        json!({
+            "status": "ready",
+            "coverage": "authorized_selection",
+            "data": {
+                "by_state": {
+                    "active": tally(&|item| item["active"] == true),
+                    "inactive": tally(&|item| item["active"] == false),
+                },
+                "inactive_accounts": tally(&|item| item["active"] == true && item["account_active"] == false),
+            },
+        })
     );
+    for item in items {
+        let name = item["display_name"].as_str().unwrap();
+        assert!(
+            !summary["sections"]["memberships"]
+                .to_string()
+                .contains(name)
+        );
+    }
 
     let (status, configuration) = get(&router, "/api/v1/human/admin/configuration", Some(id)).await;
     assert_eq!(status, StatusCode::OK, "{configuration}");

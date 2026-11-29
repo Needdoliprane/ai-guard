@@ -112,6 +112,7 @@ impl Store {
             || (administration && has(HumanCapabilityV1::ReadTenantMetadata));
         let workers = administration && has(HumanCapabilityV1::ReadWorkerRegistry);
         let brokers = administration && has(HumanCapabilityV1::ReadBrokerRegistry);
+        let members = administration && has(HumanCapabilityV1::ReadMemberships);
         let now = chrono::Utc::now();
         let evaluated_at = crate::broker_registry::format_time(now);
         let from = window
@@ -178,6 +179,11 @@ impl Store {
                 // On the owned profile only the broker facts are read.
                 attention(tx, &evaluated_at, workers && !owned, brokers)?
             },
+            memberships: if members {
+                memberships(tx, &current)?
+            } else {
+                SummarySectionV1::NotGranted
+            },
         };
         let ready = [
             matches!(sections.resources, SummarySectionV1::Ready { .. }),
@@ -187,6 +193,7 @@ impl Store {
             matches!(sections.quota, SummarySectionV1::Ready { .. }),
             matches!(sections.usage, SummarySectionV1::Ready { .. }),
             matches!(sections.attention, SummarySectionV1::Ready { .. }),
+            matches!(sections.memberships, SummarySectionV1::Ready { .. }),
         ]
         .into_iter()
         .filter(|ready| *ready)
@@ -272,6 +279,29 @@ fn resources(
     Ok(SummarySectionV1::Ready {
         coverage: SummaryCoverageV1::AuthorizedSelection,
         data: SummaryResourcesV1 { by_kind },
+    })
+}
+
+/// Memberships of the context's own organization, from the identity registry
+/// in this transaction. One membership exists per principal and organization.
+fn memberships(
+    tx: &Connection,
+    scope: &AuthorizedScopeV1,
+) -> anyhow::Result<SummarySectionV1<SummaryMembershipsV1>> {
+    let (active, inactive, inactive_accounts): (i64, i64, i64) = tx.query_row(
+        "SELECT COALESCE(SUM(m.active=1),0),COALESCE(SUM(m.active=0),0),COALESCE(SUM(m.active=1 AND json_extract(a.payload_json,'$.active')=0),0) FROM identity_memberships m JOIN identity_accounts a ON a.principal_key=m.principal_key WHERE m.organization_scope=?1",
+        [scope.organization_scope()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(SummarySectionV1::Ready {
+        coverage: SummaryCoverageV1::AuthorizedSelection,
+        data: SummaryMembershipsV1 {
+            by_state: counts([
+                ("active".to_owned(), u64::try_from(active)?),
+                ("inactive".to_owned(), u64::try_from(inactive)?),
+            ]),
+            inactive_accounts: count(u64::try_from(inactive_accounts)?),
+        },
     })
 }
 

@@ -14,7 +14,7 @@ const personal = (operations) => ({ ...context(summaryContextId, "personal"), ca
 const summary = (contextId = summaryContextId, extra = {}) => ({ version: 1, context_id: contextId, authorization_version: "a".repeat(64),
   mode: "administration", evaluated_at: "2026-11-21T12:00:00Z", period: { window: "7d", from: "2026-11-14T12:00:00Z", to: "2026-11-21T12:00:00Z" },
   consistency: "transaction_snapshot",
-  sections: Object.fromEntries(["resources", "decisions", "workers", "brokers", "quota", "usage", "attention"].map((key) => [key, { status: "not_granted" }])),
+  sections: Object.fromEntries(["resources", "decisions", "workers", "brokers", "quota", "usage", "attention", "memberships"].map((key) => [key, { status: "not_granted" }])),
   read_receipt: { request_id: uuid, audit_event_id: "00000000-0000-4000-8000-000000000002", received_at: "2026-11-21T12:00:00Z" }, ...extra });
 
 test("la destination de synthèse suit l’accord et la disponibilité de summary_read, jamais les capacités", () => {
