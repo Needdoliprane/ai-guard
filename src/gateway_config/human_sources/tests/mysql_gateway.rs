@@ -565,3 +565,166 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
     admin_conn.disconnect().await?;
     Ok(())
 }
+
+/// A union of one native SQLite tenant and one owned MySQL tenant opens both
+/// sources through the gateway, each recording an incarnation, and keeps the
+/// envelope for the SQLite tenant only. Uses the 14/TLS profile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable MySQL 8.4 server; see tests/e2e/mysql/README.md"]
+async fn owned_gateway_opens_a_mixed_union_of_a_sqlite_and_a_mysql_tenant() -> Result<()> {
+    let (config, base) = Config::load()?;
+    let profile = &config.profiles[0];
+    let admin = config.material(&base, &config.admin)?;
+    let mut admin_conn = config.fixture(&config.admin.username, &admin).await?;
+    let operator = config.material(&base, &profile.operator)?;
+    let runtime = config.material(&base, &profile.runtime)?;
+    // The native SQLite installation comes first: the MySQL source is
+    // published for the same installation.
+    let root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let output = root.path().join("native");
+    let installation = initialize_native_owned_sqlite(&output, "tenant-a", None)?;
+    let mut closure = HumanAuthorityClosureV1::from_bytes(&std::fs::read(&installation.manifest)?)?;
+    let ids = (Uuid::new_v4(), closure.installation_id, Uuid::new_v4());
+    let lock = lock_name(config.server_uuid, &profile.database);
+    let request = || MysqlOwnedPreparationRequest {
+        tenant_id: &profile.tenant_id,
+        namespace_id: profile.namespace,
+        schema_version: profile.schema_version,
+        server_uuid: config.server_uuid,
+        operation_id: ids.0,
+        installation_id: ids.1,
+        source_id: ids.2,
+    };
+    let endpoint = |username| MysqlEndpoint {
+        host: &config.host,
+        port: config.port,
+        database: &profile.database,
+        username,
+    };
+    publish_owned_fresh_source(
+        endpoint(&profile.operator.username),
+        operator.credentials(),
+        request(),
+    )
+    .await?;
+    let anchor = {
+        let store = MysqlAuditStore::new(
+            endpoint(&profile.runtime.username),
+            runtime.credentials(),
+            &profile.tenant_id,
+            profile.namespace,
+            Redactor::new(vec![runtime.password.clone()]),
+            10_000,
+        )?
+        .with_owned_source(request())?;
+        store.verify_control_projections().await?;
+        store.owned_authority_state().await?.anchor_hash
+    };
+    wait_released(&mut admin_conn, &lock).await?;
+
+    // The same union extended with the MySQL tenant: a new registry file
+    // and a closure listing both sources.
+    let mixed = Installation::new(&config, &base, profile, ids, &anchor, false, |_| {})?;
+    let mysql_registry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&mixed.registry)?)?;
+    let mut registry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&installation.registry)?)?;
+    registry["tenants"]
+        .as_array_mut()
+        .context("native registry tenants")?
+        .push(mysql_registry["tenants"][0].clone());
+    let registry_path = output.join("tenants-mixed.json");
+    private_write(&registry_path, &serde_json::to_vec(&registry)?)?;
+    let tenants = load_owned_tenants(&registry_path)?;
+    let max_events = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG.parse()?;
+    let mysql_closure = HumanAuthorityClosureV1::from_bytes(&std::fs::read(&mixed.manifest)?)?;
+    closure.mysql_sources = mysql_closure.mysql_sources.clone();
+    closure.closure_revision += 1;
+    closure.configuration.public_config_digest = public_control_digest_v1(&resolved_control(
+        installation.control_revision,
+        max_events,
+        &tenants,
+        None,
+    )?)?;
+    for file in &mut closure.configuration.files {
+        if file.kind == HumanConfigurationFileKindV1::ControlConfiguration {
+            file.storage_binding = observe_human_storage_binding(&registry_path)?;
+        }
+    }
+    closure.closure_digest = closure.compute_digest()?;
+    let manifest = installation
+        .manifest
+        .parent()
+        .context("native closure directory")?
+        .join("manifest-mixed.json");
+    private_write(&manifest, &serde_json::to_vec(&closure)?)?;
+    let sqlite_incarnations = || -> Result<i64> {
+        let db = rusqlite::Connection::open_with_flags(
+            output.join("events.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        Ok(db.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'control.review_authority.incarnation'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    let before = sqlite_incarnations()?;
+
+    let redactor = Redactor::new(crate::gateway_config::technical_secrets(&tenants));
+    let opened = resolve_owned_gateway_sources(
+        &manifest,
+        Some(&installation.envelope),
+        &registry_path,
+        None,
+        &tenants,
+        max_events,
+        installation.control_revision,
+        None,
+        redactor.clone(),
+    )?
+    .open_owned_gateway(false)?;
+    let tokens = tenants
+        .iter()
+        .filter_map(|tenant| {
+            tenant.technical.as_ref().map(|technical| {
+                (
+                    tenant.tenant_id.clone(),
+                    technical.runner_token.clone(),
+                    technical.viewer_token.clone(),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    ensure!(tokens.len() == 1 && opened.credentials.is_some());
+    let state = GatewayState::for_owned_human_sources_with_mysql(
+        opened.bundle,
+        opened.credentials,
+        tokens,
+        Policy::default(),
+        None,
+        redactor,
+    )?;
+    let (seq, kind) = head(&mut admin_conn, &profile.database).await?;
+    ensure!(
+        seq == 6 && kind == "control.review_authority.incarnation",
+        "the MySQL tenant must record its incarnation"
+    );
+    ensure!(
+        sqlite_incarnations()? == before + 1,
+        "the SQLite tenant must record its incarnation"
+    );
+    ensure!(lock_holder(&mut admin_conn, &lock).await?.is_some());
+    let health = status(&state, "/healthz", None).await?;
+    ensure!(health.0 == StatusCode::OK, "healthz {health:?}");
+    eprintln!(
+        "[mixed 14] SQLite and MySQL tenants opened by one union: MySQL incarnation at seq 6, SQLite incarnations {before} -> {}, /healthz {health:?}",
+        sqlite_incarnations()?
+    );
+    drop(state);
+    wait_released(&mut admin_conn, &lock).await?;
+    admin_conn.disconnect().await?;
+    Ok(())
+}

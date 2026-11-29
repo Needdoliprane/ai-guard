@@ -876,5 +876,7 @@ impl Drop for HumanOwnedStartupBundle {
     }
 }
 
+#[cfg(all(test, feature = "mysql-storage"))]
+mod mysql_selection_tests;
 #[cfg(test)]
 mod tests;
