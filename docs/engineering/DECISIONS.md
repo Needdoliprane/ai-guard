@@ -123,6 +123,20 @@ La création en ligne de comptes et de credentials par un humain reste
 un écart ouvert : ils sont provisionnés hors ligne par le contrôle de
 confiance.
 
+Précision du mainteneur, le même jour : le jeu par défaut de l'opérateur
+initial comprend aussi les lectures seules des métadonnées du tenant et
+des registres des brokers et des workers (`ReadTenantMetadata`,
+`ReadBrokerRegistry`, `ReadWorkerRegistry`), pour que la vue
+d'administration à 360° soit complète. L'option d'installation
+`--initial-operator-capabilities` enregistre un jeu exact et explicite de
+capacités connues : l'approbation des lancements (`ApproveLaunch`), celle
+des sorties réseau (`ApproveEgress`) et l'export ne sont accordés que si
+l'installateur les ajoute. Ce jeu est inscrit au reçu d'installation, au
+rapport de la commande et à l'audit. Motif : sur un format natif, seule
+une personne qui les détient peut déléguer ces capacités d'approbation ;
+sans ce point d'entrée, personne ne pourrait jamais approuver un
+lancement ou une sortie réseau.
+
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.
