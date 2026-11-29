@@ -2,6 +2,49 @@
 
 Journal de décisions datées, distinct des preuves de livraison. Les compléments les plus récents remplacent les choix antérieurs incompatibles ; les entrées historiques restent conservées. Les exigences actuelles d'identité, de configuration et de découverte sont regroupées dans le [contrat canonique](../sso.md), celles des vues dans [ui.md](../ui.md). L'avancement est dans [CURRENT_STATE.md](CURRENT_STATE.md), avec les résultats de [VALIDATION.md](VALIDATION.md).
 
+## 29 novembre 2026 — retrait du Legacy, Kubernetes natif et copyright
+
+Le mainteneur constate qu'aucune V1 n'est déployée : « pas de legacy,
+je ne veux pas de legacy ». Aucune compatibilité historique n'est à
+maintenir. Le chemin produit V1 est natif et owned : stores neufs
+(SQLite Store15/16, MySQL owned 14/15), gateway owned, identité
+nominative locale ou OIDC et protocoles broker V2. Le mainteneur
+demande de **retirer le code Legacy maintenant**, dans un lot de
+suppression relu, avant de poursuivre les gates. Sont concernés les
+formats et migrations antérieurs au natif, l'adoption de sources, le
+runner et les clés partagées historiques, le protocole enforcer et le
+gardien Legacy, les entrées non scopées et leurs tests. Une capacité
+qui n'existe que par le Legacy est reconstruite en natif avant sa
+suppression. Une entrée supprimée qu'un client pourrait encore
+appeler est remplacée par un refus explicite fail-closed. Les critères
+et échecs propres au Legacy deviennent `NOT_APPLICABLE` pour la V1,
+avec la justification de cette décision. Les preuves datées restent
+consultables. Cette décision prolonge celle du 28 novembre sur
+l'initialisation native du stockage.
+
+Le mainteneur approuve pour G11, sur le format natif V1, sans DDL
+hors création neuve : une autorité Kubernetes par grant owned (B1),
+l'admission des réservations Kubernetes V2 sur Store15/16 par les
+seules entrées scopées owned (C1) et l'installation du ledger
+d'effets, quatre tables et leur genèse, à la création du store natif
+(D1). Il approuve aussi l'activation native de l'autorité d'exécution
+`lease.active`, qui ne provenait que de la migration Legacy (F). Elle
+sert aussi G04 et G09. Le catalogue MySQL owned neuf reçoit la même
+famille d'effets.
+
+Le titulaire du copyright est `Needdoliprane`, année 2026, inscrit dans
+`NOTICE`. L'annexe de `LICENSE` reste le texte Apache-2.0 d'origine.
+
+Pour G07, un seul essai réel Claude Code TTY en mode API est autorisé,
+avec `claude-haiku-5-5` exact, une session bornée et à deux tours, et
+la clé du `.env` transmise par le handoff privé du contrôle. Le
+conducteur doit avoir été requalifié hors ligne auparavant. Les
+abonnements restent joués par le mainteneur.
+
+La coordination passe à Claude Code seul, à la demande du mainteneur,
+qui arrête Codex. Les worktrees et branches de Codex sont repris à
+partir de leur état Git.
+
 ## 28 novembre 2026 — initialisation native du stockage V1
 
 Le mainteneur demande une première installation sur une base neuve. Le
