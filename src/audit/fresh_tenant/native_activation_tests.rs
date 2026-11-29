@@ -10,7 +10,7 @@ fn lease_active(bundle: &HumanOwnedStartupBundle, source: Uuid) -> bool {
         .state
         .lock()
         .map(|lease| lease.active)
-        .unwrap_or(false)
+        .expect("supervision lease lock poisoned")
 }
 
 /// Read-only observation of the file itself: head, count and the startup
@@ -44,7 +44,8 @@ fn outcome(
     assert_eq!(outcomes.len(), 1);
     outcomes
         .remove(&source)
-        .context("activation outcome of the tenant source")
+        .context("activation outcome of the tenant source")?
+        .map_err(|_| anyhow::anyhow!("the tenant activation failed"))
 }
 
 #[test]
@@ -100,8 +101,9 @@ fn a_refused_activation_write_leaves_the_audit_head_and_the_lease_inactive() -> 
     let bundle = native.open()?;
     let before = observed(&native)?;
     FAIL_ACTIVATION_WRITE.with(|fail| fail.set(true));
-    assert!(
-        bundle.activate_native_execution_outcomes().is_err(),
+    assert_eq!(
+        bundle.activate_native_execution_outcomes()?.remove(&source),
+        Some(Err(crate::human_authority::startup::ActivationFailed)),
         "a refused audit write activated the source"
     );
     assert!(
@@ -118,5 +120,64 @@ fn a_refused_activation_write_leaves_the_audit_head_and_the_lease_inactive() -> 
         outcome(&bundle, source)?,
         NativeActivationOutcomeV1::Activated { .. }
     ));
+    Ok(())
+}
+
+/// Spec 1: one tenant's refused activation never stops the others. The
+/// refused tenant keeps an inactive lease and an intact head; the other
+/// tenant of the same installation activates, and the gateway diagnostics
+/// name only the refused tenant.
+#[test]
+fn one_refused_tenant_activation_leaves_the_other_tenants_active() -> anyhow::Result<()> {
+    let native = Native::create_many(&["A", "B"])?;
+    let bundle = native.open()?;
+    let heads = |native: &Native| -> anyhow::Result<Vec<(i64, String)>> {
+        native
+            .descriptors
+            .iter()
+            .map(|descriptor| {
+                let db = Connection::open_with_flags(
+                    descriptor.storage_binding.path(),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                audit_head(&db)
+            })
+            .collect()
+    };
+    let before = heads(&native)?;
+    // The first attempt in source order meets the refused write.
+    FAIL_ACTIVATION_WRITE.with(|fail| fail.set(true));
+    let outcomes = bundle.activate_native_execution_outcomes()?;
+    assert!(!FAIL_ACTIVATION_WRITE.with(std::cell::Cell::get));
+    assert_eq!(outcomes.len(), 2);
+    let refused: Vec<_> = outcomes
+        .iter()
+        .filter(|(_, outcome)| outcome.is_err())
+        .map(|(source, _)| *source)
+        .collect();
+    let activated: Vec<_> = outcomes
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, Ok(NativeActivationOutcomeV1::Activated { .. })))
+        .map(|(source, _)| *source)
+        .collect();
+    assert_eq!((refused.len(), activated.len()), (1, 1));
+    assert!(!lease_active(&bundle, refused[0]));
+    assert!(lease_active(&bundle, activated[0]));
+    let after = heads(&native)?;
+    for (index, descriptor) in native.descriptors.iter().enumerate() {
+        if descriptor.source_id == refused[0] {
+            assert_eq!(
+                after[index], before[index],
+                "the refused tenant has no trace"
+            );
+        } else {
+            assert_eq!(after[index].0, before[index].0 + 1, "one activation record");
+        }
+    }
+    // A later startup activates both tenants and reports nothing.
+    drop(bundle);
+    let bundle = native.open()?;
+    assert!(bundle.activate_native_execution()?.is_empty());
+    assert!(lease_active(&bundle, refused[0]) && lease_active(&bundle, activated[0]));
     Ok(())
 }

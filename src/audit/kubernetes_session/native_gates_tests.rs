@@ -35,12 +35,13 @@ use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 use uuid::Uuid;
 
 const MAX_EVENTS: u64 = 10_000;
-const TENANT: &str = "A";
+pub(in crate::audit) const TENANT: &str = "A";
 
 pub(in crate::audit) struct Native {
     _temporary: tempfile::TempDir,
     pub(in crate::audit) directory: Directory,
     pub(in crate::audit) descriptor: HumanSourceDescriptorV1,
+    pub(in crate::audit) descriptors: Vec<HumanSourceDescriptorV1>,
     files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
     manifest: PrivateFile,
     closure: HumanAuthorityClosureV1,
@@ -50,19 +51,30 @@ impl Native {
     /// A new private directory, a fresh native Store15 for tenant A and the
     /// one-source manifest of its installation.
     pub(in crate::audit) fn create() -> anyhow::Result<Self> {
+        Self::create_many(&[TENANT])
+    }
+
+    /// One installation with a fresh native Store15 per tenant, in order.
+    pub(in crate::audit) fn create_many(tenants: &[&str]) -> anyhow::Result<Self> {
         let temporary = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)?;
         let directory = Directory::open_existing(temporary.path())?;
-        let descriptor = Store::create_fresh_owned_tenant(
-            &directory.path().join("tenant.sqlite"),
-            TENANT,
-            Uuid::new_v4(),
-            Redactor::new(vec![]),
-            MAX_EVENTS,
-            AuditCapacityPolicyV1::resolved(MAX_EVENTS),
-        )?;
-        assert_eq!(descriptor.required_format, 15);
+        let installation = Uuid::new_v4();
+        let mut descriptors = Vec::new();
+        for tenant in tenants {
+            let descriptor = Store::create_fresh_owned_tenant(
+                &directory.path().join(format!("{tenant}.sqlite")),
+                tenant,
+                installation,
+                Redactor::new(vec![]),
+                MAX_EVENTS,
+                AuditCapacityPolicyV1::resolved(MAX_EVENTS),
+            )?;
+            assert_eq!(descriptor.required_format, 15);
+            descriptors.push(descriptor);
+        }
+        let descriptor = descriptors[0].clone();
         let files = vec![
             (
                 HumanConfigurationFileKindV1::ControlConfiguration,
@@ -89,7 +101,7 @@ impl Native {
             closure_id: Uuid::new_v4(),
             closure_revision: 1,
             closure_digest: String::new(),
-            sources: vec![descriptor.clone()],
+            sources: descriptors.clone(),
             configuration: HumanAuthorityConfigurationV1 {
                 control_config_revision: 1,
                 public_config_digest: "ab".repeat(32),
@@ -105,6 +117,7 @@ impl Native {
             _temporary: temporary,
             directory,
             descriptor,
+            descriptors,
             files,
             manifest,
             closure,
@@ -113,13 +126,15 @@ impl Native {
 
     /// The real owned startup of the native file, as the gateway opens it.
     pub(in crate::audit) fn open(&self) -> anyhow::Result<HumanOwnedStartupBundle> {
-        let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
-        let options = HumanOwnedSourceOptions::TenantStore {
-            redactor: Redactor::new(vec![]),
-            max_events: MAX_EVENTS,
-            workload: WorkloadAuditPolicyV1::resolved(MAX_EVENTS, &capacity),
-            capacity,
-            retention: Default::default(),
+        let options = || {
+            let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
+            HumanOwnedSourceOptions::TenantStore {
+                redactor: Redactor::new(vec![]),
+                max_events: MAX_EVENTS,
+                workload: WorkloadAuditPolicyV1::resolved(MAX_EVENTS, &capacity),
+                capacity,
+                retention: Default::default(),
+            }
         };
         HumanOwnedStartupBundle::open_native_sqlite(HumanOwnedStartupRequest {
             manifest: self.manifest.clone(),
@@ -128,7 +143,11 @@ impl Native {
                 self.closure.configuration.clone(),
                 self.files.clone(),
             )?,
-            sources: BTreeMap::from([(self.descriptor.source_id, options)]),
+            sources: self
+                .descriptors
+                .iter()
+                .map(|descriptor| (descriptor.source_id, options()))
+                .collect(),
         })
     }
 }
@@ -381,6 +400,21 @@ fn fresh_native_store16_admits_the_owned_session_gate_and_reads_its_quota() -> a
             usage.held_memory_bytes
         ),
         (0, 0, 0)
+    );
+    Ok(())
+}
+
+/// C1/C3: a format 16 header without a native Store16 origin is never read
+/// as Store15: the inherited format, the owned session gate and the shared
+/// quota reader all refuse it.
+#[test]
+fn a_format16_header_without_native_origin_is_refused_everywhere() -> anyhow::Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.pragma_update(None, "user_version", 16)?;
+    assert!(crate::audit::fresh_tenant::inherited_format(&db).is_err());
+    assert!(owned::require_owned_schema(&db).is_err());
+    assert!(
+        crate::audit::control::quota_usage(&db, &crate::control::QuotaPolicyV1::default()).is_err()
     );
     Ok(())
 }

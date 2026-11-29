@@ -118,7 +118,10 @@ async fn serve_for(
         )?,
         sources: BTreeMap::from([(descriptor.source_id, options)]),
     })?;
-    bundle.activate_native_execution()?;
+    anyhow::ensure!(
+        bundle.activate_native_execution()?.is_empty(),
+        "the fresh tenant must activate"
+    );
     let broker = match authority {
         Some(authority) => fixture::enroll_with(&bundle, descriptor.source_id, authority)?,
         None => fixture::enroll(&bundle, descriptor.source_id)?,
@@ -188,6 +191,12 @@ async fn serve_for(
         _server: server,
         _temporary: temporary,
     })
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self._server.abort();
+    }
 }
 
 /// Read-only head and the reservations whose quota the Store still counts.

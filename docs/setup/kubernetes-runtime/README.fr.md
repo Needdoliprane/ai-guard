@@ -739,14 +739,27 @@ propre port sur le transport de contrôle,
 `settlements`. Les corps de requête et de réponse, les reçus et les règles de
 rejeu sont ceux de R2. Le gateway authentifie le bearer du broker owned avant
 toute lecture du corps. Chaque opération authentifie ensuite de nouveau ce même
-bearer et revalide la source retenue, le grant, la politique du tenant et la
-réservation dans une même transaction du tenant, puis écrit son événement
-d'audit avec sa projection avant de répondre. Un Store natif neuf est créé avec
-les registres de réservation et d'effets ; un grant owned peut porter une
-autorité Kubernetes ; le gateway active l'autorité d'exécution native au
-démarrage seulement si aucune exécution antérieure n'est en suspens. L'abandon
-et la reprise par un successeur ne sont pas encore sur le port owned, et une
-source Store16 refuse toujours le démarrage owned. Un `runner` partagé
+bearer et revalide, dans une même transaction du tenant, la source retenue, le
+grant et son incarnation, l'installation et la réservation ; une réservation
+et une nouvelle réclamation d'effet revalident aussi la politique du tenant.
+Elle écrit son événement d'audit avec sa projection avant de répondre. Un
+Store natif neuf est créé avec les registres de réservation et d'effets ; un
+grant owned peut porter une autorité Kubernetes.
+
+Au démarrage, le gateway n'active l'autorité d'exécution native d'un tenant
+que si son Store ne montre aucune exécution en suspens : aucun worker ouvert,
+aucun quota retenu, aucun effet réclamé sans résultat et aucune réclamation de
+helper ouverte. Ce repos est prouvé contre le seul Store. Un tenant resté
+inactif est signalé sur la sortie d'erreur du gateway avec son action de
+reprise, et son état de supervision indique `active: false`. Il répond encore
+aux rejeux exacts, à l'observation, aux nettoyages, aux terminaux et aux
+règlements, mais refuse toute nouvelle réservation ou tout effet qui pourrait
+démarrer ou déplacer un workload. Une fois la réconciliation faite, le
+redémarrage du gateway est le moyen de réactivation. L'abandon et la reprise
+par un successeur ne sont pas encore sur le port owned. Une source Store16
+refuse toujours le démarrage owned : le port owned sur Store16 est NOT_RUN. Ces
+comportements ont des tests logiciels exécutés sous Linux par le lane check,
+sans cluster. Un `runner` partagé
 n'est pas une identité broker ou cloud de remplacement. L'exécution en
 production reste indisponible. Aucune commande ci-dessous ne crée de Pod, ne
 lève de gate, n'attache de flux ou n'exécute de client IA.

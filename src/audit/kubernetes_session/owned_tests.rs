@@ -3,7 +3,7 @@
 //! identity-authority maintenance entries; its bearer is authenticated in its
 //! own discovery window, as the gateway gate does. No Legacy store, runner,
 //! migration or HTTP layer is involved; Kubernetes is not contacted.
-use super::native_gates_tests::Native;
+use super::native_gates_tests::{Native, TENANT};
 use super::*;
 use crate::{
     audit::{
@@ -67,6 +67,16 @@ pub(crate) fn enroll_with(
     source: Uuid,
     authority: KubernetesAuthorityV1,
 ) -> anyhow::Result<Broker> {
+    enroll_bearer(bundle, source, authority, TOKEN)
+}
+
+/// B1 enrollment of one broker of `source` whose bearer is `bearer`.
+pub(crate) fn enroll_bearer(
+    bundle: &HumanOwnedStartupBundle,
+    source: Uuid,
+    authority: KubernetesAuthorityV1,
+    bearer: &str,
+) -> anyhow::Result<Broker> {
     let token = bundle.owner.source_token(source)?;
     let store = &bundle.stores[&source];
     let broker_id = Uuid::new_v4();
@@ -101,7 +111,7 @@ pub(crate) fn enroll_with(
                 broker_id: broker_id.to_string(),
                 incarnation_id: incarnation_id.to_string(),
             },
-            sha256_digest: hex::encode(Sha256::digest(TOKEN.as_bytes())),
+            sha256_digest: hex::encode(Sha256::digest(bearer.as_bytes())),
             expires_at: "2100-01-01T00:00:00.000Z".into(),
         },
     )?;
@@ -210,13 +220,22 @@ fn online<T>(
     source: Uuid,
     work: impl FnOnce(&Store, &OwnedSessionScope<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    online_as(bundle, source, TOKEN, work)
+}
+
+fn online_as<T>(
+    bundle: &HumanOwnedStartupBundle,
+    source: Uuid,
+    bearer: &str,
+    work: impl FnOnce(&Store, &OwnedSessionScope<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let token = bundle.owner.source_token(source)?;
     let store = &bundle.stores[&source];
     let epoch = bundle.owner.try_read_epoch()?;
     let access = HumanSourceAccess::read(&epoch, &token)?;
     let facts = OwnedRetainedSourceFacts::from_token(&token)?;
     let generation = store.modern_discovery_generation(&access)?;
-    let window = OwnedBrokerWindow::new(generation, TOKEN);
+    let window = OwnedBrokerWindow::new(generation, bearer);
     let broker = store.owned_window_authenticate(&access, &window, &facts)?;
     let scope = OwnedSessionScope::new(&access, &window, &facts, &broker);
     work(store, &scope)
@@ -242,7 +261,7 @@ fn owned_native_reservation_replays_its_receipt_and_holds_quota_until_reopen_ref
     let bundle = native.open()?;
     assert!(matches!(
         bundle.activate_native_execution_outcomes()?.remove(&source),
-        Some(NativeActivationOutcomeV1::Activated { .. })
+        Some(Ok(NativeActivationOutcomeV1::Activated { .. }))
     ));
     let broker = enroll(&bundle, source)?;
     let (intent, policy) = intent(
@@ -302,7 +321,7 @@ fn owned_native_reservation_replays_its_receipt_and_holds_quota_until_reopen_ref
     let reopened = head(&native)?;
     assert_eq!(
         bundle.activate_native_execution_outcomes()?.remove(&source),
-        Some(NativeActivationOutcomeV1::NotQuiescent)
+        Some(Ok(NativeActivationOutcomeV1::NotQuiescent))
     );
     assert_eq!(
         head(&native)?,
@@ -324,4 +343,301 @@ fn owned_native_reservation_replays_its_receipt_and_holds_quota_until_reopen_ref
     assert_eq!(failure(&refused), Some(Failure::SupervisionInactive));
     assert_eq!(head(&native)?, reopened);
     Ok(())
+}
+
+fn head_of(
+    descriptor: &crate::human_authority::HumanSourceDescriptorV1,
+) -> anyhow::Result<(i64, String)> {
+    let db = Connection::open_with_flags(
+        descriptor.storage_binding.path(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    audit_head(&db)
+}
+
+const CLAIM_UID: &str = "55555555-5555-4555-8555-555555555555";
+
+fn effect_policy(
+    intent: &KubernetesSessionReservationIntentV2,
+) -> crate::control::kubernetes_session::effects::KubernetesSessionEffectPolicyV2 {
+    use crate::control::kubernetes_session::effects::*;
+    KubernetesSessionEffectPolicyV2 {
+        version: 1,
+        claim_window_seconds: 30,
+        storage: KubernetesSessionStoragePolicyV2 {
+            version: 1,
+            allowed_storage_classes: vec!["ai-guard-rwop".into()],
+            max_capacity_mib: 4096,
+        },
+        authorities: vec![intent.authority().clone()],
+    }
+}
+
+fn effect(
+    intent: &KubernetesSessionReservationIntentV2,
+    step: u32,
+    subject: crate::control::kubernetes_session::effects::KubernetesSessionEffectSubjectV2,
+    action: crate::control::kubernetes_session::effects::KubernetesSessionEffectActionV2,
+    digest: String,
+) -> anyhow::Result<crate::control::kubernetes_session::effects::KubernetesSessionEffectRequestV2> {
+    Ok(
+        crate::control::kubernetes_session::effects::KubernetesSessionEffectRequestV2 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            reservation_id: intent.reservation_id().into(),
+            reservation_input_hash: intent.input_hash(TENANT)?,
+            step,
+            subject,
+            action,
+            request_sha256: digest,
+            object_uid: None,
+            object_resource_version: None,
+            storage: None,
+            deadline: None,
+        },
+    )
+}
+
+fn applied(
+    bundle: &HumanOwnedStartupBundle,
+    source: Uuid,
+    request: &crate::control::kubernetes_session::effects::KubernetesSessionEffectRequestV2,
+    policy: &crate::control::kubernetes_session::effects::KubernetesSessionEffectPolicyV2,
+) -> anyhow::Result<()> {
+    use crate::control::kubernetes_session::effects::*;
+    let ack = online(bundle, source, |store, scope| {
+        store.owned_claim_kubernetes_session_effect(scope, request, Some(policy))
+    })?;
+    anyhow::ensure!(ack.disposition == KubernetesSessionEffectDispositionV2::EmitOnce);
+    online(bundle, source, |store, scope| {
+        store.owned_record_kubernetes_session_effect_result(
+            scope,
+            &KubernetesSessionEffectResultV2 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                reservation_id: request.reservation_id.clone(),
+                step: request.step,
+                claim_operation_id: request.operation_id.clone(),
+                request_sha256: request.request_sha256.clone(),
+                outcome: KubernetesSessionEffectOutcomeV2::Applied {
+                    object_uid: CLAIM_UID.into(),
+                    resource_version: Some("45".into()),
+                },
+                observed_at: "2026-11-21T19:00:00.000Z".into(),
+            },
+        )
+    })?;
+    Ok(())
+}
+
+/// K1 and the replay rule after a restart: a source left inactive returns
+/// the exact receipt of a recorded reservation, refuses every new effect
+/// that could start or move a workload, and keeps cleanup and settlement
+/// open so that it can return to quiescence and activate again.
+#[test]
+fn an_inactive_source_refuses_new_effects_and_keeps_replay_cleanup_and_settlement_open()
+-> anyhow::Result<()> {
+    use crate::control::kubernetes_session::effects::{
+        KubernetesSessionEffectActionV2 as Action, KubernetesSessionEffectSubjectV2 as Subject,
+        KubernetesSessionSettlementV2,
+    };
+    use crate::runtime::kubernetes::{
+        session_claim::{KubernetesSessionClaimRequestV2, KubernetesSessionStorageRequestV2},
+        session_pod::{SessionPodPurposeV2, effectful_request_bytes, session_workspace_claim_name},
+        session_requests::delete_claim_request,
+    };
+    let native = Native::create()?;
+    let source = native.descriptor.source_id;
+    let bundle = native.open()?;
+    bundle.activate_native_execution_outcomes()?;
+    let broker = enroll(&bundle, source)?;
+    let (intent, policy) = intent(
+        native.descriptor.installation_id,
+        native.descriptor.durable_namespace_id,
+        &broker,
+    )?;
+    let effects = effect_policy(&intent);
+    let quota = QuotaPolicyV1::default();
+    let created = online(&bundle, source, |store, scope| {
+        store.owned_reserve_kubernetes_session(scope, &intent, &policy, &quota)
+    })?;
+    let storage = KubernetesSessionStorageRequestV2 {
+        version: 1,
+        storage_class_name: "ai-guard-rwop".into(),
+        capacity_mib: 1024,
+    };
+    let digest = KubernetesSessionClaimRequestV2::render(&intent, &storage)?
+        .target()
+        .request_sha256()
+        .to_owned();
+    let workspace = crate::control::kubernetes_session::effects::KubernetesSessionEffectRequestV2 {
+        storage: Some(storage),
+        ..effect(&intent, 1, Subject::WorkspaceClaim, Action::Create, digest)?
+    };
+    applied(&bundle, source, &workspace, &effects)?;
+
+    drop(bundle);
+    let bundle = native.open()?;
+    assert_eq!(
+        bundle.activate_native_execution_outcomes()?.remove(&source),
+        Some(Ok(NativeActivationOutcomeV1::NotQuiescent))
+    );
+    let inactive = head(&native)?;
+    // The exact reservation replays its receipt without the authority.
+    let replayed = online(&bundle, source, |store, scope| {
+        store.owned_reserve_kubernetes_session(scope, &intent, &policy, &quota)
+    })?;
+    assert!(replayed.replayed);
+    assert_eq!(
+        serde_json::to_value(&replayed.receipt)?,
+        serde_json::to_value(&created.receipt)?
+    );
+    // A Pod CREATE and a gate release are refused before any record.
+    let (_, pod) = effectful_request_bytes(&intent, SessionPodPurposeV2::Session)?;
+    for request in [
+        effect(&intent, 2, Subject::SessionPod, Action::Create, pod)?,
+        crate::control::kubernetes_session::effects::KubernetesSessionEffectRequestV2 {
+            object_uid: Some("33333333-3333-4333-8333-333333333333".into()),
+            object_resource_version: Some("44".into()),
+            ..effect(
+                &intent,
+                2,
+                Subject::SessionPod,
+                Action::ReleaseGate,
+                "f".repeat(64),
+            )?
+        },
+    ] {
+        let refused = online(&bundle, source, |store, scope| {
+            store.owned_claim_kubernetes_session_effect(scope, &request, Some(&effects))
+        })
+        .expect_err("an inactive source admitted a new effect");
+        assert_eq!(failure(&refused), Some(Failure::SupervisionInactive));
+    }
+    assert_eq!(head(&native)?, inactive, "refusals left no trace");
+    // Cleanup of the issued workspace and the settlement stay open.
+    let name = session_workspace_claim_name(intent.ids()?.attempt_id);
+    let delete = crate::control::kubernetes_session::effects::KubernetesSessionEffectRequestV2 {
+        object_uid: Some(CLAIM_UID.into()),
+        ..effect(
+            &intent,
+            2,
+            Subject::WorkspaceClaim,
+            Action::Delete,
+            delete_claim_request(intent.authority(), &name, CLAIM_UID)?.request_sha256,
+        )?
+    };
+    applied(&bundle, source, &delete, &effects)?;
+    let settled = online(&bundle, source, |store, scope| {
+        store.owned_settle_kubernetes_session(
+            scope,
+            &KubernetesSessionSettlementV2 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                reservation_id: intent.reservation_id().into(),
+                reservation_input_hash: intent.input_hash(TENANT)?,
+                expected_last_step: 2,
+            },
+        )
+    })?;
+    assert!(settled.settled);
+    // Back to quiescence: the next startup activates the source again.
+    drop(bundle);
+    let bundle = native.open()?;
+    assert!(matches!(
+        bundle.activate_native_execution_outcomes()?.remove(&source),
+        Some(Ok(NativeActivationOutcomeV1::Activated { .. }))
+    ));
+    Ok(())
+}
+
+/// Spec 4 and the tenant and source boundaries of the owned scope, with two
+/// tenants of one installation: an intent for another installation, A's
+/// broker on B's reservation, a scope whose facts name B's source, and a
+/// re-authenticated bearer that is not the gate's broker are all refused
+/// without trace.
+#[test]
+fn the_owned_scope_keeps_its_installation_tenant_source_and_bearer() -> anyhow::Result<()> {
+    use crate::broker_registry::owned_supervision::OwnedSupervisionErrorCodeV2 as Code;
+    const TOKEN_A2: &str = "synthetic-owned-kubernetes-second-broker-a-000000000";
+    const TOKEN_B: &str = "synthetic-owned-kubernetes-session-broker-b-00000000";
+    let native = Native::create_many(&[TENANT, "tenant-b"])?;
+    let (a, b) = (&native.descriptors[0], &native.descriptors[1]);
+    let bundle = native.open()?;
+    bundle.activate_native_execution_outcomes()?;
+    let broker_a = enroll(&bundle, a.source_id)?;
+    enroll_bearer(
+        &bundle,
+        a.source_id,
+        authority("https://127.0.0.1:6443", &"a".repeat(64))?,
+        TOKEN_A2,
+    )?;
+    let broker_b = enroll_bearer(
+        &bundle,
+        b.source_id,
+        authority("https://127.0.0.1:6443", &"a".repeat(64))?,
+        TOKEN_B,
+    )?;
+    let quota = QuotaPolicyV1::default();
+
+    // B reserves in its own Store.
+    let (intent_b, policy_b) = intent(b.installation_id, b.durable_namespace_id, &broker_b)?;
+    let reservation_b = online_as(&bundle, b.source_id, TOKEN_B, |store, scope| {
+        store.owned_reserve_kubernetes_session(scope, &intent_b, &policy_b, &quota)
+    })?;
+    assert!(!reservation_b.replayed);
+    let (head_a, head_b) = (head_of(a)?, head_of(b)?);
+
+    // An intent naming another installation.
+    let (other, policy_a) = intent(Uuid::new_v4(), a.durable_namespace_id, &broker_a)?;
+    let refused = online(&bundle, a.source_id, |store, scope| {
+        store.owned_reserve_kubernetes_session(scope, &other, &policy_a, &quota)
+    })
+    .expect_err("another installation was admitted");
+    assert_eq!(failure(&refused), Some(Failure::PermissionDenied));
+
+    // A's broker names B's reservation: it is not in A's Store.
+    let refused = online(&bundle, a.source_id, |store, scope| {
+        store.owned_observe_kubernetes_session(scope, intent_b.reservation_id())
+    })
+    .expect_err("A's broker read B's reservation");
+    assert_eq!(failure(&refused), Some(Failure::NotFound));
+
+    // A scope whose retained facts name B's source on A's Store.
+    let token_a = bundle.owner.source_token(a.source_id)?;
+    let token_b = bundle.owner.source_token(b.source_id)?;
+    let store_a = &bundle.stores[&a.source_id];
+    {
+        let epoch = bundle.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, &token_a)?;
+        let generation = store_a.modern_discovery_generation(&access)?;
+        let window = OwnedBrokerWindow::new(generation, TOKEN);
+        let facts_a = OwnedRetainedSourceFacts::from_token(&token_a)?;
+        let facts_b = OwnedRetainedSourceFacts::from_token(&token_b)?;
+        let identity = store_a.owned_window_authenticate(&access, &window, &facts_a)?;
+        let divergent = OwnedSessionScope::new(&access, &window, &facts_b, &identity);
+        let refused = store_a
+            .owned_observe_kubernetes_session(&divergent, intent_b.reservation_id())
+            .expect_err("a divergent source was admitted");
+        assert_eq!(
+            refused.downcast_ref::<Code>(),
+            Some(&Code::SourceRebuildRequired)
+        );
+        // The same bearer must still prove the gate's broker.
+        let window_a2 = OwnedBrokerWindow::new(generation_of(store_a, &access)?, TOKEN_A2);
+        let swapped = OwnedSessionScope::new(&access, &window_a2, &facts_a, &identity);
+        let refused = store_a
+            .owned_kubernetes_session_protocol(&swapped)
+            .expect_err("another broker's bearer passed as the gate's proof");
+        assert_eq!(refused.downcast_ref::<Code>(), Some(&Code::Forbidden));
+    }
+    assert_eq!((head_of(a)?, head_of(b)?), (head_a, head_b));
+    Ok(())
+}
+
+fn generation_of(
+    store: &Store,
+    access: &HumanSourceAccess<'_>,
+) -> anyhow::Result<crate::audit::HumanDiscoveryGeneration> {
+    store.modern_discovery_generation(access)
 }

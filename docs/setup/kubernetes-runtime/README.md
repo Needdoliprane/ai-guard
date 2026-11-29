@@ -679,14 +679,26 @@ the observation, `confirmations`, `effects` (claim and state),
 `effect-results`, `terminals` and `settlements`. Request and response bodies,
 receipts and replay rules are those of R2. The gateway authenticates the owned
 broker bearer before reading any body. Each operation then authenticates the
-same bearer again and revalidates the retained source, the grant, the tenant
-policy and the reservation in one tenant transaction, and writes its audit
-event with its projection before answering. A new native store is created with
-both the reservation and the effect ledgers; an owned grant may hold one
-Kubernetes authority; the gateway activates the native execution authority at
-startup only when no earlier execution is outstanding. Abandonment and
-successor recovery are not on the owned port yet, and a Store16 source still
-refuses the owned startup. A shared `runner` is not a substitute
+same bearer again and revalidates, in one tenant transaction, the retained
+source, the grant and its incarnation, the installation and the reservation;
+a reservation and a new effect claim also revalidate the tenant policy. It
+writes its audit event with its projection before answering. A new native
+store is created with both the reservation and the effect ledgers; an owned
+grant may hold one Kubernetes authority.
+
+At startup the gateway activates the native execution authority of a tenant
+only when its Store shows no outstanding execution: no open worker, no
+retained quota, no claimed effect without result and no open helper claim.
+Quiescence is proven against the Store only. A tenant left inactive is
+reported on the gateway's standard error with its recovery action, and its
+supervision state shows `active: false`. It still answers exact replays,
+observation, cleanup claims, terminals and settlements, but refuses any new
+reservation or effect that could start or move a workload. Once reconciled,
+restarting the gateway is the reactivation path. Abandonment and successor
+recovery are not on the owned port yet. A Store16 source still refuses the
+owned startup, so the owned port on Store16 is NOT_RUN. These behaviours have
+software tests run on Linux by the lane check; no cluster is involved.
+A shared `runner` is not a substitute
 broker or cloud identity. Production execution remains unavailable. None of the
 commands below creates a Pod, releases a gate, attaches a stream or executes
 an AI client.
