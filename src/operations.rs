@@ -32,13 +32,13 @@ mod session_targets;
 mod source_snapshot;
 pub use broker_run::RunCommand;
 #[cfg(unix)]
-pub use session_targets::{MAX_SESSION_TARGET_FILE_BYTES, provision_native_session_target};
-#[cfg(unix)]
 #[doc(hidden)]
 pub use fresh_owned_sqlite::{
     FreshOwnedSqliteInstallation, InitialOwnedOperator, InitialOwnedOperatorFiles,
     initialize_fresh_owned_sqlite,
 };
+#[cfg(unix)]
+pub use session_targets::{MAX_SESSION_TARGET_FILE_BYTES, provision_native_session_target};
 
 const DEFAULT_STACK_NAME: &str = "agentsandbox";
 
