@@ -113,7 +113,7 @@ pub(crate) fn worker_matches(worker: &WorkerV1, endpoint: &RelayEndpointV1) -> b
         )
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
     pub(crate) version: u32,
@@ -121,7 +121,7 @@ pub(crate) struct Record {
     pub(crate) received_at: String,
     pub(crate) change: Change,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Projection {
     pub(super) bindings: BTreeMap<String, (WorkloadBinding, i64)>,
     pub(super) history: BTreeMap<(String, u64), (WorkloadBinding, i64)>,

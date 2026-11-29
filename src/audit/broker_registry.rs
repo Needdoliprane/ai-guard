@@ -242,7 +242,7 @@ pub(super) fn workload_audit_identity(
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Projection {
     brokers: BTreeMap<String, (BrokerV1, i64)>,
     authorities: BTreeMap<String, (String, BrokerRuntimeKindV1)>,

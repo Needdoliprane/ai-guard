@@ -41,7 +41,7 @@ pub(crate) fn require_format_actor(
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Projection {
     pub(super) accounts: BTreeMap<String, (HumanAccountV1, i64)>,
     pub(super) credentials: BTreeMap<String, (LocalCredentialV1, i64)>,

@@ -15,6 +15,7 @@ pub(crate) fn is_event(kind: &str) -> bool {
     event_kind_in_namespace(kind, "control.broker_registry")
 }
 
+#[derive(Clone)]
 pub(crate) struct Replay {
     genesis_seq: i64,
     genesis_hash: String,
