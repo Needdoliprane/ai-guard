@@ -1000,7 +1000,8 @@ impl Replay {
                     parent.attempt.attempt_id == request.attempt_id
                         && parent.revision == request.expected_revision,
                 )?;
-                // Only the reservation's broker, or its revocation, presents it.
+                // Only the reservation's broker, its revocation, or a local
+                // operator once its incarnation is retired presents it.
                 let (_, reservation) = owned_admission::worker_attribution(db, parent)?
                     .ok_or(ControlFailure::InvalidRequest)?;
                 let (_, _, attribution) = reservation.owned_admission()?;

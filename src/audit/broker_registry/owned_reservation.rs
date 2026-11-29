@@ -596,6 +596,79 @@ impl Store {
         ))
     }
 
+    /// Settlement of a never-claimed owned worker by a nominative operator
+    /// (H2, 1c), for a worker whose attributed incarnation can no longer
+    /// present: its broker is revoked or a later grant names another
+    /// incarnation. In one checked `Business` transaction of the retained
+    /// source, without broker proof: the operator is revalidated (an active
+    /// local account whose active tenant membership holds `SettleExecution`;
+    /// an OIDC operator is refused fail-closed; any refusal is `Forbidden`),
+    /// the incarnation must be retired (otherwise a `StateConflict`: the
+    /// broker settles its own workers), and the shared settlement body records
+    /// the operator with `declared` evidence. A worker whose start exists, or
+    /// a `removed` evidence without a durable CreateIssued, is refused. Every
+    /// refusal rolls back. `capability` must be `SettleExecution`.
+    // The operator settlement route is pending (downstream lane).
+    #[allow(dead_code)]
+    pub(crate) fn owned_operator_settle(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        operator: &crate::identity::PrincipalRefV1,
+        capability: crate::identity::HumanCapabilityV1,
+        request: &OwnedSettlementRequestV1,
+    ) -> OwnedChecked<Result<MutationResultV1, Refusal>> {
+        request.validate()?;
+        owned_check(
+            capability == crate::identity::HumanCapabilityV1::SettleExecution
+                && request.provenance == OwnedSettlementProvenanceV1::Declared,
+            Code::InvalidRequest,
+        )?;
+        // No broker proof: the operator's principal is the authority, read
+        // again in this transaction.
+        step_outcome(self.owned_business_with::<MutationResultV1, Step>(
+            access,
+            &OwnedProof::Offline,
+            true,
+            |tx, _| {
+                self.owned_source(tx, facts)?;
+                let fail = |error: anyhow::Error| step_failure(self, &error);
+                let version: i64 = tx
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(|_| Code::SupervisionUnavailable)?;
+                if !owned_admission::admits_owned_rail(version) {
+                    return Err(Step::Refused(Refusal::FormatNotAdmitted));
+                }
+                owned_admission::require_operator(tx, &self.tenant_id, operator).map_err(fail)?;
+                let worker = load_worker_for_settlement(tx, &request.worker_id).map_err(fail)?;
+                let (_, record) = owned_admission::worker_attribution(tx, &worker)
+                    .map_err(fail)?
+                    .ok_or(Step::Refused(Refusal::StateConflict))?;
+                let (_, _, attribution) = record.owned_admission().map_err(fail)?;
+                if !owned_admission::incarnation_retired(tx, attribution, i64::MAX).map_err(fail)? {
+                    return Err(Step::Refused(Refusal::StateConflict));
+                }
+                let settlement = OwnedSettlementV1 {
+                    request: request.clone(),
+                    presenter: OwnedSettlementPresenterV1::Operator {
+                        principal: operator.clone(),
+                        capability,
+                    },
+                };
+                operation_taken(
+                    self,
+                    tx,
+                    &Input::OwnedSettlement(Box::new(settlement.clone())),
+                )?;
+                let result = self
+                    .settle_unclaimed_in(tx, access, &settlement)
+                    .map_err(fail)?;
+                self.owned_public(&result)?;
+                Ok(result)
+            },
+        ))
+    }
+
     /// G05/E3 (d): settle every never-started reserved worker whose
     /// attributed broker is durably revoked, each in its own `Business`
     /// transaction of the retained source under `epoch`. Run right after a

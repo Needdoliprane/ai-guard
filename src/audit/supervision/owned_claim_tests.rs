@@ -20,13 +20,14 @@ use crate::{
         BrokerRegistryFailureV1,
         owned_reservation::{
             OwnedReservationRefusalV1 as Refusal, OwnedSettlementEvidenceV1,
-            OwnedSettlementPresenterV1, OwnedSettlementProvenanceV1,
+            OwnedSettlementPresenterV1, OwnedSettlementProvenanceV1, OwnedSettlementRequestV1,
             OwnedSupervisedReservationResultV1,
         },
         owned_supervision::OwnedSupervisionErrorCodeV2 as Code,
     },
     control::{ControlFailure, QuotaPolicyV1},
     human_authority::{OwnedSourceToken, startup::HumanOwnedStartupBundle},
+    identity::{HumanCapabilityV1, PrincipalRefV1},
     policy::Policy,
     relay::RelayEndpointV1,
     workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
@@ -1047,4 +1048,194 @@ fn native_store15_catch_up_with_nothing_to_settle_writes_nothing() {
     assert_eq!(settled.0, settlement_seq);
     assert_eq!(catch_up(&setup), Ok(0));
     assert_eq!(head(setup.native.bundle()), settled);
+}
+
+/// An operator settlement request: the evidence is declared.
+fn declared(worker: &WorkerV1, evidence: OwnedSettlementEvidenceV1) -> OwnedSettlementRequestV1 {
+    let mut request = settlement(worker, evidence);
+    request.provenance = OwnedSettlementProvenanceV1::Declared;
+    request
+}
+
+/// The worker `worker_id` of tenant A as stored.
+fn stored_worker(setup: &OwnedReservationSetupForTest, worker_id: &str) -> WorkerV1 {
+    let db = setup.native.store("A").db.lock().unwrap();
+    load_worker(&db, worker_id).unwrap().unwrap()
+}
+
+/// 1c: a nominative operator settles a revoked broker's worker that may hold
+/// a runtime object, only while holding `SettleExecution` and once the
+/// attributed incarnation can no longer present; without the capability, or
+/// as an OIDC identity, it is refused with the head unchanged. The next
+/// activation succeeds.
+#[test]
+fn native_store15_operator_settles_a_revoked_brokers_worker() {
+    let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let intent = setup.request.admission.intent_hash.clone();
+    let issued = create_issued(&setup, &reserved, &intent);
+    let request = declared(&issued, OwnedSettlementEvidenceV1::Removed);
+    let operator = setup.native.initiator.clone();
+    setup.native.set_capabilities(
+        2,
+        &[
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::SettleExecution,
+        ],
+    );
+    // The current incarnation settles its own workers.
+    let current = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .operator_settle_for_test(&operator, &request)
+            .unwrap()
+            .unwrap_err(),
+        Refusal::StateConflict
+    );
+    assert_eq!(head(setup.native.bundle()), current);
+
+    setup.revoke_for_test(Revocation::GrantRevoked);
+    // A worker that may hold a runtime object stays held at revocation.
+    let held = stored_worker(&setup, &issued.worker_id);
+    assert_eq!(held.state, WorkerStateV1::Preparing);
+    assert!(held.quota_held);
+
+    // Without the capability: PermissionDenied, answered as Forbidden.
+    setup
+        .native
+        .set_capabilities(3, &[HumanCapabilityV1::LaunchSession]);
+    let revoked = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .operator_settle_for_test(&operator, &request)
+            .unwrap()
+            .unwrap_err(),
+        Refusal::Forbidden
+    );
+    assert_eq!(head(setup.native.bundle()), revoked);
+    {
+        let db = setup.native.store("A").db.lock().unwrap();
+        let error = owned_admission::require_operator(&db, "A", &operator).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<BrokerRegistryFailureV1>(),
+            Some(&BrokerRegistryFailureV1::PermissionDenied)
+        );
+    }
+    // An OIDC identity is refused fail-closed.
+    let oidc = PrincipalRefV1::HumanOidc {
+        issuer: "https://issuer.example.test".into(),
+        subject: "synthetic-operator".into(),
+    };
+    assert_eq!(
+        setup
+            .operator_settle_for_test(&oidc, &request)
+            .unwrap()
+            .unwrap_err(),
+        Refusal::Forbidden
+    );
+    assert_eq!(head(setup.native.bundle()), revoked);
+
+    setup.native.set_capabilities(
+        4,
+        &[
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::SettleExecution,
+        ],
+    );
+    let settled = setup
+        .operator_settle_for_test(&operator, &request)
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.worker.state, WorkerStateV1::Cancelled);
+    assert!(!settled.worker.quota_held);
+    let (seq, record) = latest_record(&setup, &issued.worker_id);
+    assert_eq!(seq, settled.receipt.audit_seq);
+    let Input::OwnedSettlement(recorded) = &record.input else {
+        panic!("the worker's latest record is not its settlement");
+    };
+    assert_eq!(
+        recorded.presenter,
+        OwnedSettlementPresenterV1::Operator {
+            principal: operator.clone(),
+            capability: HumanCapabilityV1::SettleExecution,
+        }
+    );
+    assert_eq!(recorded.request, request);
+    setup.native.reopen();
+    setup.native.activate();
+}
+
+/// 1c: a later grant retires the reserved worker's incarnation; the operator
+/// settles it with `absent` evidence (`removed` needs a durable CreateIssued).
+#[test]
+fn native_store15_operator_settles_a_replaced_incarnations_reserved_worker() {
+    let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let worker = reserved.admission.worker.clone().unwrap();
+    let operator = setup.native.initiator.clone();
+    setup.native.set_capabilities(
+        2,
+        &[
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::SettleExecution,
+        ],
+    );
+    setup.reincarnate_for_test(REINCARNATED_BEARER);
+    let before = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .operator_settle_for_test(
+                &operator,
+                &declared(&worker, OwnedSettlementEvidenceV1::Removed)
+            )
+            .unwrap()
+            .unwrap_err(),
+        Refusal::InvalidRequest
+    );
+    assert_eq!(head(setup.native.bundle()), before);
+    let settled = setup
+        .operator_settle_for_test(
+            &operator,
+            &declared(&worker, OwnedSettlementEvidenceV1::Absent),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.worker.state, WorkerStateV1::Cancelled);
+    assert!(!settled.worker.quota_held);
+    setup.native.reopen();
+    setup.native.activate();
+}
+
+/// 1c: the operator settlement is refused once a start exists, with the head
+/// unchanged and the worker still holding its quota.
+#[test]
+fn native_store15_operator_settlement_is_refused_once_a_start_exists() {
+    let (setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let intent = setup.request.admission.intent_hash.clone();
+    let (claim, _) = armed(&setup, &reserved, &intent);
+    let claimed = setup
+        .claim_for_test(setup.broker.token, &claim)
+        .unwrap()
+        .unwrap();
+    setup.native.set_capabilities(
+        2,
+        &[
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::SettleExecution,
+        ],
+    );
+    setup.revoke_for_test(Revocation::GrantRevoked);
+    let before = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .operator_settle_for_test(
+                &setup.native.initiator,
+                &declared(&claimed.worker, OwnedSettlementEvidenceV1::Absent),
+            )
+            .unwrap()
+            .unwrap_err(),
+        Refusal::StateConflict
+    );
+    assert_eq!(head(setup.native.bundle()), before);
+    let held = stored_worker(&setup, &claimed.worker.worker_id);
+    assert_eq!(held.state, WorkerStateV1::StartIssued);
+    assert!(held.quota_held);
 }

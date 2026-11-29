@@ -381,6 +381,14 @@ pub enum OwnedSettlementPresenterV1 {
         operation_id: String,
         event_seq: i64,
     },
+    /// A nominative local operator holding `SettleExecution` in the tenant,
+    /// revalidated in the transaction, for a worker whose attributed
+    /// incarnation can no longer present (its broker is revoked or a later
+    /// grant names another incarnation). Its evidence is `declared`.
+    Operator {
+        principal: crate::identity::PrincipalRefV1,
+        capability: crate::identity::HumanCapabilityV1,
+    },
 }
 
 /// The durable settlement input: the request and its recorded presenter.

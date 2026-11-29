@@ -129,12 +129,19 @@ pub enum HumanCapabilityV1 {
     /// tenant. Delegable by an organization administrator who holds it, never
     /// beyond it. Requires the marker.
     ApproveEgress,
+    /// Administration right to settle an owned execution whose broker
+    /// incarnation can no longer present: the operator states the runtime
+    /// object's absence or removal and the quota is released by an audited
+    /// transition. Separate from grant management and from stopping a
+    /// session. Granted to the initial operator by default, delegable by a
+    /// tenant administrator who holds it. Requires the marker.
+    SettleExecution,
 }
 
 impl HumanCapabilityV1 {
     /// Every capability, in wire order: the single list other lists are
     /// checked against (CLI flags, dashboard parser, guides).
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::ReadMetadata,
         Self::ReadContent,
         Self::Export,
@@ -149,12 +156,14 @@ impl HumanCapabilityV1 {
         Self::LaunchSession,
         Self::SendSessionMessage,
         Self::ApproveEgress,
+        Self::SettleExecution,
     ];
     /// The initial operator's capabilities when the installer names none
-    /// (decision of 29 November 2026), in wire order: the tenant administrator
-    /// with the complete 360° administration reads and the personal product
-    /// capabilities. Export and the approvals are granted only when listed.
-    pub const DEFAULT_INITIAL_OPERATOR: [Self; 11] = [
+    /// (decisions of 29 November 2026), in wire order: the tenant
+    /// administrator with the complete 360° administration reads, the personal
+    /// product capabilities and the execution settlement. Export and the
+    /// approvals are granted only when listed.
+    pub const DEFAULT_INITIAL_OPERATOR: [Self; 12] = [
         Self::ReadMetadata,
         Self::ReadContent,
         Self::ReadTenantMetadata,
@@ -166,6 +175,7 @@ impl HumanCapabilityV1 {
         Self::ReadConfiguration,
         Self::LaunchSession,
         Self::SendSessionMessage,
+        Self::SettleExecution,
     ];
     pub(crate) fn is_administration(self) -> bool {
         matches!(
@@ -178,6 +188,7 @@ impl HumanCapabilityV1 {
                 | Self::ReadMemberships
                 | Self::ReadConfiguration
                 | Self::ApproveEgress
+                | Self::SettleExecution
         )
     }
     /// Capabilities that may enter a history only after the explicit, backed-up
@@ -190,6 +201,7 @@ impl HumanCapabilityV1 {
                 | Self::LaunchSession
                 | Self::SendSessionMessage
                 | Self::ApproveEgress
+                | Self::SettleExecution
         )
     }
     /// Only trusted authenticated/offline control may introduce or reactivate

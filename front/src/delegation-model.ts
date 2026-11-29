@@ -28,7 +28,7 @@ export const CAPABILITY_LABELS: Readonly<Record<Capability, string>> = {
   manage_memberships: "Gestion des appartenances", manage_grants: "Gestion des partages", read_broker_registry: "Registre des brokers",
   read_worker_registry: "Registre des workers", approve_launch: "Approbation de lancement", read_memberships: "Lecture des appartenances",
   read_configuration: "Configuration", launch_session: "Lancement de session", send_session_message: "Consigne à une session",
-  approve_egress: "Approbation des sorties réseau",
+  approve_egress: "Approbation des sorties réseau", settle_execution: "Règlement d’exécution",
 };
 export const PERMISSION_LABELS: Readonly<Record<SharePermission, string>> = { metadata: "Métadonnées", content: "Contenu", export: "Export" };
 

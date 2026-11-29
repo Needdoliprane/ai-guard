@@ -90,6 +90,7 @@ pub enum Capability {
     LaunchSession,
     SendSessionMessage,
     ApproveEgress,
+    SettleExecution,
 }
 impl From<Capability> for crate::identity::HumanCapabilityV1 {
     fn from(value: Capability) -> Self {
@@ -109,6 +110,7 @@ impl From<Capability> for crate::identity::HumanCapabilityV1 {
             Capability::LaunchSession => C::LaunchSession,
             Capability::SendSessionMessage => C::SendSessionMessage,
             Capability::ApproveEgress => C::ApproveEgress,
+            Capability::SettleExecution => C::SettleExecution,
         }
     }
 }

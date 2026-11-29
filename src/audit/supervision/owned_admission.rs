@@ -308,13 +308,24 @@ pub(in crate::audit) fn require_current(
 /// What a settlement presenter may settle. The attributed broker incarnation
 /// settles any never-claimed worker its evidence admits; a revocation only a
 /// reserved worker (no CreateIssued, hence no runtime object), with `absent`
-/// evidence it declares.
+/// evidence it declares; a local operator any never-claimed worker its
+/// evidence admits, under `SettleExecution` and with `declared` evidence.
 pub(in crate::audit) fn require_presenter(
     settlement: &OwnedSettlementV1,
     worker: &WorkerV1,
 ) -> anyhow::Result<()> {
     match &settlement.presenter {
         OwnedSettlementPresenterV1::Broker { .. } => Ok(()),
+        OwnedSettlementPresenterV1::Operator {
+            principal,
+            capability,
+        } => invalid(
+            matches!(
+                principal,
+                crate::identity::PrincipalRefV1::HumanLocal { .. }
+            ) && *capability == HumanCapabilityV1::SettleExecution
+                && settlement.request.provenance == OwnedSettlementProvenanceV1::Declared,
+        ),
         OwnedSettlementPresenterV1::Revocation { .. } => {
             invalid(
                 settlement.request.evidence == OwnedSettlementEvidenceV1::Absent
@@ -330,7 +341,10 @@ pub(in crate::audit) fn require_presenter(
 
 /// The settlement presenter is the reservation's broker: its authenticated
 /// incarnation, or a revocation of that broker recorded before `before_seq`
-/// (its registry operation at that event, whose result is revoked).
+/// (its registry operation at that event, whose result is revoked); or a
+/// local operator once that incarnation could no longer present before
+/// `before_seq`. The operator's membership is revalidated in the settling
+/// transaction only, like the session grant of a reservation.
 pub(in crate::audit) fn require_settlement_presenter(
     db: &Connection,
     settlement: &OwnedSettlementV1,
@@ -361,7 +375,65 @@ pub(in crate::audit) fn require_settlement_presenter(
             let broker: BrokerV1 = serde_json::from_str(&result)?;
             invalid(broker_id == attribution.broker_id && broker.revoked)
         }
+        OwnedSettlementPresenterV1::Operator { principal, .. } => invalid(
+            matches!(
+                principal,
+                crate::identity::PrincipalRefV1::HumanLocal { .. }
+            ) && incarnation_retired(db, attribution, before_seq)?,
+        ),
     }
+}
+
+/// The attributed incarnation can no longer present at `before_seq`: its
+/// broker is revoked, or a later grant names another incarnation.
+pub(in crate::audit) fn incarnation_retired(
+    db: &Connection,
+    attribution: &OwnedReservationAttributionV1,
+    before_seq: i64,
+) -> anyhow::Result<bool> {
+    let broker = crate::audit::broker_registry::broker_at(db, &attribution.broker_id, before_seq)?
+        .ok_or(ControlFailure::InvalidRequest)?;
+    Ok(broker.revoked || broker.incarnation_id != attribution.incarnation_id)
+}
+
+/// The nominative operator of a settlement, revalidated in the caller's
+/// transaction: an active local account with an active membership of the
+/// tenant that holds `SettleExecution`. An OIDC operator is refused until the
+/// identity lot can re-check its admitted session (fail-closed). Any refusal
+/// is `PermissionDenied`.
+pub(in crate::audit) fn require_operator(
+    db: &Connection,
+    tenant: &str,
+    operator: &crate::identity::PrincipalRefV1,
+) -> anyhow::Result<()> {
+    permission(matches!(
+        operator,
+        crate::identity::PrincipalRefV1::HumanLocal { .. }
+    ))?;
+    let principal = operator.key()?;
+    let account: Option<HumanAccountV1> = crate::audit::identity::json_row(
+        db,
+        "SELECT payload_json FROM identity_accounts WHERE principal_key=?1",
+        &principal,
+    )?;
+    permission(account.is_some_and(|account| account.active))?;
+    let mut statement =
+        db.prepare("SELECT payload_json FROM identity_memberships WHERE principal_key=?1")?;
+    let memberships = statement
+        .query_map([&principal], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut held = false;
+    for json in memberships {
+        let membership: MembershipV1 = serde_json::from_str(&json)?;
+        membership.validate()?;
+        held |= membership.active
+            && membership.tenant_id == tenant
+            && membership.principal.key()? == principal
+            && membership
+                .capabilities
+                .contains(&HumanCapabilityV1::SettleExecution);
+    }
+    permission(held)
 }
 
 /// The owned attribution of `worker_id`, presented by the engaged broker and

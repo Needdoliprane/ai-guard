@@ -282,6 +282,17 @@ impl NativeOwnedForTest {
         );
     }
 
+    /// Replace the initiator's membership capabilities at `revision`.
+    pub(crate) fn set_capabilities(&self, revision: u64, capabilities: &[HumanCapabilityV1]) {
+        self.mutate(
+            "A",
+            IdentityChangeV1::Membership {
+                expected_revision: revision - 1,
+                membership: self.membership(revision, capabilities),
+            },
+        );
+    }
+
     /// The nominative Session grant of the initiator, active or ended.
     pub(crate) fn session_grant(&self, session_id: &str, revision: u64, active: bool) {
         self.mutate(
@@ -746,6 +757,27 @@ impl OwnedReservationSetupForTest {
                 },
             )
             .unwrap()
+    }
+
+    /// The nominative operator settlement by `operator`, naming
+    /// `SettleExecution`, under its own read epoch.
+    pub(crate) fn operator_settle_for_test(
+        &self,
+        operator: &PrincipalRefV1,
+        request: &OwnedSettlementRequestV1,
+    ) -> StepOutcome {
+        let native = &self.native;
+        let source = native.source("A");
+        let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        native.store("A").owned_operator_settle(
+            &access,
+            &facts,
+            operator,
+            HumanCapabilityV1::SettleExecution,
+            request,
+        )
     }
 
     /// Another current broker of tenant A, covering its own Docker authority.
