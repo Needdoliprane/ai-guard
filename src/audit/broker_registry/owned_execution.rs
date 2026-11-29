@@ -368,43 +368,70 @@ impl Store {
         }
         let proof = OwnedProof::Windowed(window, identity);
         self.owned_business(access, &proof, false, |tx, clock| {
-            let fail = |error: anyhow::Error| classify(self, &error);
-            let current = self.owned_current(tx, clock, facts, identity)?;
-            if !crate::audit::session_prepare::installed(tx).map_err(fail)? {
-                return Ok(Err(ExecutionCode::FormatNotAdmitted));
-            }
-            let operation = launch_operation_id.to_string();
-            let Some(launch) = retained_launch(tx, &operation).map_err(fail)? else {
-                return Ok(Err(ExecutionCode::NotFound));
-            };
-            launch.verify(tx, &operation).map_err(fail)?;
-            let execution =
-                match designated(tx, &self.tenant_id, &launch, &current.broker).map_err(fail)? {
-                    Ok(execution) => execution,
-                    Err(code) => return Ok(Err(code)),
-                };
-            if launch.expired(clock.at()).map_err(fail)? {
-                return Ok(Err(ExecutionCode::LaunchClosed));
-            }
-            let receipt = launch.receipt;
-            let material = OwnedLaunchMaterialV1 {
-                version: 1,
+            let material = match self.owned_launch_material_in(
+                tx,
+                clock,
+                facts,
+                identity,
                 launch_operation_id,
-                launch_id: receipt.launch_id,
-                session_id: Uuid::parse_str(&receipt.session_id)
-                    .map_err(|error| fail(error.into()))?,
-                launch_target_id: receipt.launch_target_id,
-                target_revision: receipt.target_revision,
-                control_namespace_uuid: namespace(tx).map_err(fail)?,
-                launch_audit_seq: receipt.audit_seq,
-                launch_audit_hash: receipt.audit_hash,
-                expires_at: receipt.conversation.expires_at,
-                execution,
+            )? {
+                Ok(material) => material,
+                Err(code) => return Ok(Err(code)),
             };
-            material.validate().map_err(fail)?;
             self.owned_public(&material)?;
             Ok(Ok(material))
         })
+    }
+
+    /// The same material inside an owned transaction already open by its
+    /// caller, with the same refusals: the core of `owned_launch_material`,
+    /// for a member that verifies the launch in its own transaction (the
+    /// supervised reservation of G05). It publishes nothing.
+    pub(in crate::audit) fn owned_launch_material_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        clock: &crate::audit::workload::AuthorizedControlTimeV1,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        launch_operation_id: Uuid,
+    ) -> OwnedExecutionOutcome<OwnedLaunchMaterialV1> {
+        if launch_operation_id.is_nil() {
+            return Ok(Err(ExecutionCode::InvalidRequest));
+        }
+        let fail = |error: anyhow::Error| classify(self, &error);
+        let current = self.owned_current(tx, clock, facts, identity)?;
+        if !crate::audit::session_prepare::installed(tx).map_err(fail)? {
+            return Ok(Err(ExecutionCode::FormatNotAdmitted));
+        }
+        let operation = launch_operation_id.to_string();
+        let Some(launch) = retained_launch(tx, &operation).map_err(fail)? else {
+            return Ok(Err(ExecutionCode::NotFound));
+        };
+        launch.verify(tx, &operation).map_err(fail)?;
+        let execution =
+            match designated(tx, &self.tenant_id, &launch, &current.broker).map_err(fail)? {
+                Ok(execution) => execution,
+                Err(code) => return Ok(Err(code)),
+            };
+        if launch.expired(clock.at()).map_err(fail)? {
+            return Ok(Err(ExecutionCode::LaunchClosed));
+        }
+        let receipt = launch.receipt;
+        let material = OwnedLaunchMaterialV1 {
+            version: 1,
+            launch_operation_id,
+            launch_id: receipt.launch_id,
+            session_id: Uuid::parse_str(&receipt.session_id).map_err(|error| fail(error.into()))?,
+            launch_target_id: receipt.launch_target_id,
+            target_revision: receipt.target_revision,
+            control_namespace_uuid: namespace(tx).map_err(fail)?,
+            launch_audit_seq: receipt.audit_seq,
+            launch_audit_hash: receipt.audit_hash,
+            expires_at: receipt.conversation.expires_at,
+            execution,
+        };
+        material.validate().map_err(fail)?;
+        Ok(Ok(material))
     }
 
     /// Bounded page of the unexpired launches designated to the authenticated
