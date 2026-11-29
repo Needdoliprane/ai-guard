@@ -111,8 +111,11 @@ async fn an_unjoined_task_leaves_closure_unconfirmed() {
 struct RecordedActivity(Arc<Mutex<Vec<Event>>>);
 
 impl ActivitySink for RecordedActivity {
-    async fn deliver(&self, events: &[Event]) -> Result<()> {
-        self.0.lock().unwrap().extend_from_slice(events);
+    async fn deliver(&self, batch: &[crate::provider_activity::SpooledEvent]) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .extend(batch.iter().map(|spooled| spooled.event.clone()));
         Ok(())
     }
 }

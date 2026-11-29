@@ -1,31 +1,114 @@
-//! Deliver spooled activity to the gateway in bounded, idempotent batches.
+//! Deliver spooled activity to the control plane in bounded, idempotent
+//! batches.
 //!
-//! Delivery never removes spooled events. A batch is retried with backoff;
-//! because each event id derives from its spool position, a replay after an
-//! interruption returns the stored rows instead of appending duplicates.
+//! Delivery never removes spooled events. A batch carries each event with its
+//! spool position; because each event id derives from that position, a replay
+//! after an interruption returns the stored rows instead of appending
+//! duplicates. A temporary refusal is retried with backoff. A deterministic
+//! refusal (the batch can never be accepted as it is) stops this run once
+//! reported: the spool keeps the batch and its marker, the backlog bound then
+//! makes the gated hooks refuse, and the operator recovers from the report.
 use super::{
     collector::{ActivityCollector, DeliveryCursor},
     spool::SpooledEvent,
 };
-use crate::{model::Event, runner::EventPostFailure};
-use std::{io, time::Duration};
+use crate::model::Event;
+use std::{fmt, io, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
-/// Gateway batch bounds (`POST /api/v1/events/batch`).
+/// Batch bounds. They stay within the owned request bound, envelope included.
 pub const MAX_BATCH_EVENTS: usize = 64;
 pub const MAX_BATCH_BYTES: usize = 200 * 1024;
+const _: () = assert!(
+    MAX_BATCH_EVENTS <= super::wire::MAX_OWNED_PROVIDER_ACTIVITY_EVENTS
+        && MAX_BATCH_BYTES + 32 * 1024 <= super::wire::MAX_OWNED_PROVIDER_ACTIVITY_REQUEST_BYTES
+);
 const IDLE_POLL: Duration = Duration::from_millis(200);
 const MIN_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-/// Where delivered activity goes. Production: the gateway batch route.
+/// Where delivered activity goes: the owned control plane
+/// (`owned_sink::OwnedActivitySink`) or the legacy runner batch route. The
+/// batch keeps every event's spool position.
 pub trait ActivitySink: Send + Sync {
-    fn deliver(&self, events: &[Event]) -> impl Future<Output = anyhow::Result<()>> + Send;
+    fn deliver(&self, batch: &[SpooledEvent]) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
+/// What a refusal leaves possible for this batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryClass {
+    /// Temporary: retry the same batch after a bounded backoff.
+    Retry,
+    /// Deterministic: the same batch cannot be accepted; stop and report.
+    Blocked,
+}
+
+/// A batch the control plane did not acknowledge. The spool keeps it; only
+/// the HTTP status (when one was received) and a closed reason are reported,
+/// never a remote body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveryRefusal {
+    status: Option<u16>,
+    class: DeliveryClass,
+    reason: &'static str,
+}
+impl DeliveryRefusal {
+    /// A temporary refusal carrying the received HTTP status.
+    pub fn status(status: u16) -> Self {
+        Self::new(Some(status), DeliveryClass::Retry, "gateway_refused")
+    }
+    /// No answer, a broken or timed-out exchange: the outcome is unknown.
+    pub fn unavailable() -> Self {
+        Self::new(None, DeliveryClass::Retry, "transport_unavailable")
+    }
+    /// A deterministic refusal of this batch.
+    pub fn blocked(status: Option<u16>, reason: &'static str) -> Self {
+        Self::new(status, DeliveryClass::Blocked, reason)
+    }
+    pub fn new(status: Option<u16>, class: DeliveryClass, reason: &'static str) -> Self {
+        Self {
+            status,
+            class,
+            reason,
+        }
+    }
+    pub fn http_status(self) -> Option<u16> {
+        self.status
+    }
+    pub fn class(self) -> DeliveryClass {
+        self.class
+    }
+    pub fn reason(self) -> &'static str {
+        self.reason
+    }
+}
+impl fmt::Display for DeliveryRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.status {
+            Some(status) => write!(
+                f,
+                "provider activity batch refused (HTTP {status}, {})",
+                self.reason
+            ),
+            None => write!(f, "provider activity delivery refused ({})", self.reason),
+        }
+    }
+}
+impl std::error::Error for DeliveryRefusal {}
+
 impl ActivitySink for crate::runner::AuditClient {
-    fn deliver(&self, events: &[Event]) -> impl Future<Output = anyhow::Result<()>> + Send {
-        self.post_events_batch(events)
+    async fn deliver(&self, batch: &[SpooledEvent]) -> anyhow::Result<()> {
+        let events: Vec<Event> = batch.iter().map(|spooled| spooled.event.clone()).collect();
+        self.post_events_batch(&events)
+            .await
+            .map_err(
+                |error| match error.downcast_ref::<crate::runner::EventPostFailure>() {
+                    Some(crate::runner::EventPostFailure::Rejected(status)) => {
+                        DeliveryRefusal::status(status.as_u16()).into()
+                    }
+                    _ => error,
+                },
+            )
     }
 }
 
@@ -38,6 +121,8 @@ pub struct ForwardOutcome {
     /// Events without a local delivery marker at shutdown. An unavailable
     /// cursor or an unconfirmed marker leaves this count unknown.
     pub undelivered: Option<u64>,
+    /// Closed reason of a deterministic refusal that stopped this run.
+    pub blocked: Option<&'static str>,
 }
 
 trait ForwardSpool: Sync {
@@ -105,9 +190,8 @@ async fn forward_spool(
             continue;
         }
         let through = batch.last().map_or(0, |event| event.seq);
-        let events: Vec<Event> = batch.into_iter().map(|spooled| spooled.event).collect();
         let attempt = wait_with_drain(
-            async { sink.deliver(&events).await },
+            async { sink.deliver(&batch).await },
             &mut stop,
             &mut drain_until,
             drain,
@@ -137,27 +221,23 @@ async fn forward_spool(
             Err(error) => {
                 outcome.failed_attempts += 1;
                 outcome.last_error = Some(crate::redaction::clip(&format!("{error:#}"), 300));
+                let refusal = error.downcast_ref::<DeliveryRefusal>().copied();
+                // A deterministic refusal stops this run after its report: the
+                // head batch would be refused again, never accepted.
+                if let Some(refusal) =
+                    refusal.filter(|refusal| refusal.class() == DeliveryClass::Blocked)
+                {
+                    report(&mut diagnostics, spool, "blocked", refusal);
+                    outcome.blocked = Some(refusal.reason());
+                    break;
+                }
                 // Report the first refusal while the owner can still observe it.
                 // A terminal drain can cancel a forwarder that never recovers.
                 if !reported_refusal
-                    && let Some(EventPostFailure::Rejected(status)) =
-                        error.downcast_ref::<EventPostFailure>()
+                    && let Some(refusal) = refusal.filter(|refusal| refusal.http_status().is_some())
                 {
                     reported_refusal = true;
-                    let status = status.as_u16();
-                    let unconfirmed = spool
-                        .delivery_cursor()
-                        .and_then(DeliveryCursor::unconfirmed);
-                    let _ = match unconfirmed {
-                        Ok(count) if count > 0 => writeln!(
-                            diagnostics,
-                            "provider_activity phase=delivery state=retained gateway_http={status} unconfirmed_events={count}"
-                        ),
-                        _ => writeln!(
-                            diagnostics,
-                            "provider_activity phase=delivery state=unknown gateway_http={status}"
-                        ),
-                    };
+                    report(&mut diagnostics, spool, "retained", refusal);
                 }
                 if wait_with_drain(
                     tokio::time::sleep(backoff),
@@ -184,6 +264,38 @@ async fn forward_spool(
         }
     }
     outcome
+}
+
+/// One diagnostic line on the owner's standard error: the state, the closed
+/// reason, the HTTP status when one was received and the verified count of
+/// events without a delivery marker (omitted when unverified).
+fn report(
+    diagnostics: &mut impl io::Write,
+    spool: &impl ForwardSpool,
+    state: &str,
+    refusal: DeliveryRefusal,
+) {
+    let mut line = String::from("provider_activity phase=delivery state=");
+    let unconfirmed = spool
+        .delivery_cursor()
+        .and_then(DeliveryCursor::unconfirmed);
+    match (state, &unconfirmed) {
+        ("retained", Ok(count)) if *count == 0 => line.push_str("unknown"),
+        ("retained", Err(_)) => line.push_str("unknown"),
+        _ => line.push_str(state),
+    }
+    if state == "blocked" {
+        line.push_str(&format!(" reason={}", refusal.reason()));
+    }
+    if let Some(status) = refusal.http_status() {
+        line.push_str(&format!(" gateway_http={status}"));
+    }
+    if let Ok(count) = unconfirmed
+        && count > 0
+    {
+        line.push_str(&format!(" unconfirmed_events={count}"));
+    }
+    let _ = writeln!(diagnostics, "{line}");
 }
 
 async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {

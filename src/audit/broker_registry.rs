@@ -13,6 +13,8 @@ pub(super) mod federation;
 /// Proposed owned broker-supervision Store entries: scoped formats 14/15 only.
 /// These local declarations shadow the glob-imported shared contract module.
 pub(super) mod owned_checkpoint;
+/// Owned provider-activity batches of an attempt in the broker's grant.
+mod owned_provider_activity;
 mod owned_reconciliation;
 pub(super) mod owned_supervision;
 #[cfg(feature = "mysql-storage")]

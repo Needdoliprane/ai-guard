@@ -68,11 +68,11 @@ impl ForwardSpool for FixtureSpool {
 struct RecordingSink(Mutex<Vec<String>>);
 
 impl ActivitySink for RecordingSink {
-    async fn deliver(&self, events: &[Event]) -> anyhow::Result<()> {
+    async fn deliver(&self, batch: &[SpooledEvent]) -> anyhow::Result<()> {
         self.0
             .lock()
             .unwrap()
-            .extend(events.iter().map(|event| event.id.clone()));
+            .extend(batch.iter().map(|spooled| spooled.event.id.clone()));
         Ok(())
     }
 }
@@ -133,8 +133,8 @@ async fn an_unavailable_cursor_does_not_report_zero_or_advance_the_confirmed_mar
 struct RefusingSink;
 
 impl ActivitySink for RefusingSink {
-    async fn deliver(&self, _events: &[Event]) -> anyhow::Result<()> {
-        Err(EventPostFailure::Rejected(reqwest::StatusCode::SERVICE_UNAVAILABLE).into())
+    async fn deliver(&self, _batch: &[SpooledEvent]) -> anyhow::Result<()> {
+        Err(DeliveryRefusal::status(503).into())
     }
 }
 
@@ -229,7 +229,7 @@ struct HeldSink {
 }
 
 impl ActivitySink for HeldSink {
-    async fn deliver(&self, _events: &[Event]) -> anyhow::Result<()> {
+    async fn deliver(&self, _batch: &[SpooledEvent]) -> anyhow::Result<()> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
         std::future::pending().await
@@ -268,4 +268,47 @@ async fn stop_bounds_an_in_flight_gateway_await_without_reposting() {
         assert_eq!(result.delivered_through, 0);
         assert_eq!(spool.batch().len(), 1);
     }
+}
+
+#[derive(Default)]
+struct BlockingSink {
+    attempts: AtomicU64,
+}
+
+impl ActivitySink for BlockingSink {
+    async fn deliver(&self, _batch: &[SpooledEvent]) -> anyhow::Result<()> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        Err(DeliveryRefusal::blocked(Some(403), "stop").into())
+    }
+}
+
+#[tokio::test]
+async fn a_deterministic_refusal_stops_after_one_report_and_keeps_the_batch() {
+    let spool = FixtureSpool::with_event();
+    let sink = BlockingSink::default();
+    // Not stopping: without the blocked state this run would retry until a
+    // drain that never comes.
+    let (_stop, stopped) = watch::channel(false);
+    let mut diagnostics = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(30),
+        forward_spool(
+            &spool,
+            &sink,
+            stopped,
+            Duration::from_secs(1),
+            &mut diagnostics,
+        ),
+    )
+    .await
+    .expect("a blocked batch ends the run");
+    assert_eq!(sink.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.blocked, Some("stop"));
+    assert_eq!(outcome.delivered_through, 0);
+    assert_eq!(outcome.undelivered, Some(1));
+    assert_eq!(
+        std::str::from_utf8(&diagnostics).unwrap(),
+        "provider_activity phase=delivery state=blocked reason=stop gateway_http=403 unconfirmed_events=1\n"
+    );
+    assert_eq!(spool.batch().len(), 1);
 }

@@ -12,8 +12,8 @@ use agentsandbox::{
     policy::Policy,
     provider_activity::{
         ActivityChannel, ActivityClient, ActivityCollector, ActivityContext, ActivityLimits,
-        ActivitySink, ActivitySpool, Admission, ForwardOutcome, forward, pump, stdout_tap,
-        stdout_tap_with_stall,
+        ActivitySink, ActivitySpool, Admission, ForwardOutcome, SpooledEvent, forward, pump,
+        stdout_tap, stdout_tap_with_stall,
     },
     redaction::Redactor,
     runner::AuditClient,
@@ -406,7 +406,7 @@ struct MemorySink {
 }
 
 impl ActivitySink for MemorySink {
-    fn deliver(&self, events: &[Event]) -> impl Future<Output = anyhow::Result<()>> + Send {
+    fn deliver(&self, batch: &[SpooledEvent]) -> impl Future<Output = anyhow::Result<()>> + Send {
         let fail = self
             .failures
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -415,7 +415,7 @@ impl ActivitySink for MemorySink {
             self.delivered
                 .lock()
                 .unwrap()
-                .extend(events.iter().cloned());
+                .extend(batch.iter().map(|spooled| spooled.event.clone()));
         }
         async move {
             if fail {
@@ -718,8 +718,9 @@ async fn the_forwarder_recovers_a_lost_batch_receipt_after_reopening_spool_and_s
 struct RouterSink(Router);
 
 impl ActivitySink for RouterSink {
-    fn deliver(&self, events: &[Event]) -> impl Future<Output = anyhow::Result<()>> + Send {
+    fn deliver(&self, batch: &[SpooledEvent]) -> impl Future<Output = anyhow::Result<()>> + Send {
         let router = self.0.clone();
+        let events: Vec<&Event> = batch.iter().map(|spooled| &spooled.event).collect();
         let body = json!({"events": events});
         async move {
             let (status, _) = post_batch(&router, RUNNER, &body).await;
