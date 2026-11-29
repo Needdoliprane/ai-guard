@@ -499,7 +499,7 @@ mod native_oidc {
                     .iter()
                     .find(|r| r.audit_seq == sequence)
                     .context("missing subject receipt")?;
-                let (operation, input_hash, hash, revision): (String, String, String, u64) = db.query_row(
+                let (operation, input_hash, hash, revision): (String, String, String, i64) = db.query_row(
                     "SELECT o.operation_id,o.input_hash,e.hash,json_extract(e.payload,'$.data.authorization_revision')
                      FROM identity_operations o JOIN events e ON e.seq=o.event_seq WHERE e.seq=?1",
                     [sequence], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -508,7 +508,7 @@ mod native_oidc {
                 assert_eq!(receipt.operation_id, operation);
                 assert_eq!(receipt.input_hash, input_hash);
                 assert_eq!(receipt.audit_hash, hash);
-                assert_eq!(receipt.authorization_revision, revision);
+                assert_eq!(receipt.authorization_revision, u64::try_from(revision)?);
             }
         }
         Ok(())
@@ -740,7 +740,7 @@ mod native_oidc {
         // Reuse the two charges committed above. UUIDs and hashes in these
         // first two authority records have fixed widths across installations.
         let db = read_only(&root.join("authentication.sqlite"))?;
-        let (marker_bytes, incarnation_bytes): (u64, u64) = db.query_row(
+        let (marker_bytes, incarnation_bytes): (i64, i64) = db.query_row(
             "SELECT length(CAST(m.payload AS BLOB)), length(CAST(i.payload AS BLOB))
              FROM authentication_entries m JOIN authentication_entries i ON i.seq=4 WHERE m.seq=3",
             [],
@@ -748,7 +748,7 @@ mod native_oidc {
         )?;
         drop(db);
         assert!(marker_bytes > 0 && incarnation_bytes > 0);
-        let bytes_for_both = marker_bytes + incarnation_bytes;
+        let bytes_for_both = u64::try_from(marker_bytes)? + u64::try_from(incarnation_bytes)?;
         let ample = input.capacity_plan.unscoped.max_serialized_bytes;
         assert!(ample >= bytes_for_both);
         let empty = parent();
