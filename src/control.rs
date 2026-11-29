@@ -22,6 +22,7 @@ pub(crate) mod review_binding;
 pub mod session_control;
 pub mod session_execution;
 pub mod session_message;
+pub mod session_stop;
 mod supervision;
 pub use supervision::{
     ArmReceiptV1, ArmResultV1, ArmSubjectV1, ArmV1, ArmedStartClaimV1, BindLegacyIntentV1,

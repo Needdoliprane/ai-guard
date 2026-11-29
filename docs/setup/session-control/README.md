@@ -40,6 +40,14 @@ A native owned installation (SQLite 15 created fresh) launches only version 2 ta
 
 **Current state:** the provisioning command, the target validation, the broker reads of the launch material and inbox, and the broker's `execute-launch` entry up to its journal reservation exist with offline tests. The owned decision, the supervised reservation and the rest of the chain are delivered in later slices. Linux and runtime execution are `NOT_RUN`.
 
+## Stop a native session
+
+The initiator of a native session, or a holder of `stop_session` with a `metadata` share on the session grant, stops it with `POST /api/v1/human/owned/sessions/{session_id}/stop` and `{"version":1,"operation_id":"<uuid>"}` in its personal context ([API](../../api.md#arrêt-humain-dune-session-native--human-stop-of-a-native-session)). A session has one STOP; asking again returns the same receipt. A caller who may not stop it sees `404 not_found`, as for an absent session. A tenant administrator who holds `stop_session` can grant it to a member ([identity guide](../identity/README.md#enable-the-human-rights-capabilities)); the session's owner shares the session with `metadata`.
+
+If the gateway answers `503 audit_unavailable`, nothing was requested. Use the broker's local emergency STOP on the broker host ([session control](../../engineering/SESSION_CONTROL.md#stopping-a-native-session)).
+
+**Current state:** the gateway STOP and the broker's `StopInbox` read exist with offline tests; the broker's consumption of it and the local emergency STOP are the next slice.
+
 ## Prepare and confirm on Legacy SQLite
 
 The Legacy CLI uses a local named account and a personal context with `launch_session`. The operator provisions a fixed target for that account and organization. This procedure covers preparation and confirmation. Broker admission and runtime startup remain open for this profile.

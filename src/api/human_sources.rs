@@ -659,6 +659,35 @@ impl OwnedHumanGateway {
         )
     }
 
+    /// Durably request the one STOP of a session on the proof's own retained
+    /// source under its write epoch. Authorization, the session's grant and
+    /// the mandatory audit are revalidated inside the transaction; the STOP
+    /// changes no authorization revision, so the generation is unchanged.
+    pub(super) fn session_stop(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        session_id: uuid::Uuid,
+        request: &crate::control::session_stop::SessionStopRequestV1,
+    ) -> ApiResult<crate::control::session_stop::SessionStopReceiptV1> {
+        self.change_delegated_identity(
+            index,
+            human::owned_session_actions::session_stop_failure,
+            |epoch, source, expected| {
+                store.owned_session_stop(
+                    epoch,
+                    source,
+                    scope,
+                    session_id,
+                    request,
+                    expected,
+                    |_| Ok(()),
+                )
+            },
+        )
+    }
+
     /// Read one retained message receipt (metadata only) for a still-authorized
     /// owner. Revocation of the identity, membership or context closes the read.
     pub(super) fn session_message_receipt(
@@ -1283,6 +1312,7 @@ const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
         &["POST"],
     ),
     ("/api/v1/owned/brokers/launch-inbox", &["POST"]),
+    ("/api/v1/owned/brokers/stop-inbox", &["POST"]),
     (
         "/api/v1/owned/brokers/launches/{operation_id}",
         &["GET", "HEAD"],

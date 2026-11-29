@@ -82,6 +82,32 @@ pub(crate) enum FollowUp {
     RevokeGrantB,
     /// Enroll broker A again with a replaced active grant: new incarnation.
     ReplaceIncarnationA,
+    /// The catalogue also provisions local humans and one native session per
+    /// tenant, for the STOP tests; no maintenance follows.
+    LocalSessions,
+}
+
+/// One local human of the fixture: its principal and private bearer.
+pub(crate) struct LocalHuman {
+    pub(crate) principal: PrincipalRefV1,
+    pub(crate) bearer: String,
+}
+
+/// Local humans and their two native sessions, for the STOP tests. Tenant A's
+/// session is shared with `metadata` to `a_stopper` and `a_reader`.
+pub(crate) struct LocalSessions {
+    pub(crate) a_launcher: LocalHuman,
+    /// `stop_session`, with a `metadata` share on the session.
+    pub(crate) a_stopper: LocalHuman,
+    /// `stop_session`, without any share on the session.
+    pub(crate) a_unshared_stopper: LocalHuman,
+    /// A `metadata` share on the session, without `stop_session`.
+    pub(crate) a_reader: LocalHuman,
+    pub(crate) a_launch: SessionLaunchReceiptV1,
+    pub(crate) b_launcher: LocalHuman,
+    /// `stop_session` in tenant B, without access to tenant A.
+    pub(crate) b_stopper: LocalHuman,
+    pub(crate) b_launch: SessionLaunchReceiptV1,
 }
 
 pub(crate) struct NativeBrokerFixture {
@@ -93,6 +119,8 @@ pub(crate) struct NativeBrokerFixture {
     /// Broker A's bearer of the replacing incarnation, after that follow-up.
     pub(crate) broker_a_replaced: Option<EnrolledBroker>,
     pub(crate) launches: FixtureLaunches,
+    /// Local humans and their sessions, with `FollowUp::LocalSessions`.
+    pub(crate) local: Option<LocalSessions>,
 }
 
 fn operator(issuer: &str, subject: &str) -> anyhow::Result<PrincipalRefV1> {
@@ -200,10 +228,124 @@ impl Catalogue<'_> {
         self.launch_within(target_id, revision, chrono::Duration::hours(4))
     }
 
+    /// One local human of this tenant and organization, with a bearer.
+    fn provision_local(
+        &self,
+        name: &str,
+        capabilities: &[HumanCapabilityV1],
+    ) -> anyhow::Result<LocalHuman> {
+        use crate::identity::{
+            HumanAccountV1, IdentityChangeV1, LocalCredentialV1, LocalHumanProvisionV1,
+            MembershipV1,
+        };
+        let descriptor = self
+            .bundle
+            .owner
+            .closure()
+            .sources
+            .iter()
+            .find(|source| source.tenant_id.as_deref() == Some(self.tenant))
+            .context("fixture tenant source absent")?;
+        let principal = PrincipalRefV1::HumanLocal {
+            installation_id: descriptor.installation_id.to_string(),
+            account_id: Uuid::new_v4().to_string(),
+        };
+        let bearer = crate::identity::generate_local_credential()?;
+        let change = |change| fixture_mutation(change);
+        let provision = LocalHumanProvisionV1 {
+            version: 1,
+            mutations: [
+                change(IdentityChangeV1::Account {
+                    expected_revision: 0,
+                    account: HumanAccountV1 {
+                        version: 1,
+                        principal: principal.clone(),
+                        display_name: format!("Fixture {name}"),
+                        revision: 1,
+                        active: true,
+                    },
+                }),
+                change(IdentityChangeV1::Credential {
+                    expected_revision: 0,
+                    binding: LocalCredentialV1 {
+                        version: 1,
+                        credential_id: Uuid::new_v4().to_string(),
+                        principal: principal.clone(),
+                        sha256_digest: hex::encode(Sha256::digest(bearer.as_bytes())),
+                        revision: 1,
+                        active: true,
+                        expires_at: None,
+                    },
+                }),
+                change(IdentityChangeV1::Membership {
+                    expected_revision: 0,
+                    membership: MembershipV1 {
+                        version: 1,
+                        membership_id: Uuid::new_v4().to_string(),
+                        principal: principal.clone(),
+                        tenant_id: self.tenant.into(),
+                        organization_scope: self.organization(),
+                        revision: 1,
+                        active: true,
+                        capabilities: capabilities.iter().copied().collect(),
+                    },
+                }),
+            ],
+        };
+        let (token, store) = self.source()?;
+        let epoch = self.bundle.owner.try_write_epoch()?;
+        store.provision_local_human_scoped(&epoch, &token, &provision)?;
+        Ok(LocalHuman { principal, bearer })
+    }
+
+    /// Share the session grant of a launch with `metadata` to `readers`.
+    fn share_session(
+        &self,
+        launch: &SessionLaunchReceiptV1,
+        readers: &[&PrincipalRefV1],
+    ) -> anyhow::Result<()> {
+        use crate::identity::{
+            IdentityChangeV1, ResourceGrantV1, ResourceKindV1, ResourcePermissionV1, ResourceRefV1,
+            ResourceShareV1,
+        };
+        let mut shares: Vec<ResourceShareV1> = readers
+            .iter()
+            .map(|principal| ResourceShareV1 {
+                principal: (*principal).clone(),
+                permissions: [ResourcePermissionV1::Metadata].into_iter().collect(),
+            })
+            .collect();
+        shares.sort_by(|left, right| left.principal.cmp(&right.principal));
+        let mutation = fixture_mutation(IdentityChangeV1::ResourceGrant {
+            expected_revision: 1,
+            grant: ResourceGrantV1 {
+                version: 1,
+                tenant_id: self.tenant.into(),
+                organization_scope: self.organization(),
+                resource: ResourceRefV1 {
+                    kind: ResourceKindV1::Session,
+                    resource_id: launch.session_id.clone(),
+                },
+                owner: self.principal.clone(),
+                revision: 2,
+                active: true,
+                shares,
+            },
+        });
+        let (token, store) = self.source()?;
+        let epoch = self.bundle.owner.try_write_epoch()?;
+        store.mutate_identity_scoped(&epoch, &token, &mutation)?;
+        Ok(())
+    }
+
+    fn organization(&self) -> String {
+        format!("org-{}", &self.tenant[self.tenant.len() - 1..])
+    }
+
     /// Withdraw launch_session from this operator's membership, through the
     /// trusted offline control, as an operator changing the membership would.
     fn withdraw_launch_session(&self) -> anyhow::Result<()> {
-        use crate::identity::{IdentityChangeV1, IdentityMutationV1, LegacyControlRoleV1};
+        use crate::identity::IdentityChangeV1;
         let (token, store) = self.source()?;
         let membership = {
             let epoch = self.bundle.owner.try_read_epoch()?;
@@ -217,18 +359,10 @@ impl Catalogue<'_> {
         let mut changed = membership.clone();
         changed.revision = membership.revision + 1;
         changed.capabilities = [HumanCapabilityV1::ReadMetadata].into_iter().collect();
-        let mutation = IdentityMutationV1 {
-            version: 1,
-            operation_id: Uuid::new_v4().to_string(),
-            actor: PrincipalRefV1::LegacyControl {
-                credential_id: "fixture-offline-control".into(),
-                role: LegacyControlRoleV1::Runner,
-            },
-            change: IdentityChangeV1::Membership {
-                expected_revision: membership.revision,
-                membership: changed,
-            },
-        };
+        let mutation = fixture_mutation(IdentityChangeV1::Membership {
+            expected_revision: membership.revision,
+            membership: changed,
+        });
         let epoch = self.bundle.owner.try_write_epoch()?;
         store.mutate_identity_scoped(&epoch, &token, &mutation)?;
         Ok(())
@@ -303,6 +437,21 @@ impl Catalogue<'_> {
     }
 }
 
+/// A change of the trusted offline control, as the native setup applies it.
+fn fixture_mutation(
+    change: crate::identity::IdentityChangeV1,
+) -> crate::identity::IdentityMutationV1 {
+    crate::identity::IdentityMutationV1 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        actor: PrincipalRefV1::LegacyControl {
+            credential_id: "fixture-offline-control".into(),
+            role: crate::identity::LegacyControlRoleV1::Runner,
+        },
+        change,
+    }
+}
+
 fn execution(broker_id: Uuid, profile: &str) -> SessionExecutionTargetV1 {
     SessionExecutionTargetV1 {
         version: 1,
@@ -318,7 +467,8 @@ fn catalogue(
     issuer: &str,
     broker_a: Uuid,
     broker_b: Uuid,
-) -> anyhow::Result<FixtureLaunches> {
+    local: bool,
+) -> anyhow::Result<(FixtureLaunches, Option<LocalSessions>)> {
     let (bundle, _technical) = crate::setup::open_owned_maintenance_fixture(root)?;
     let a = Catalogue {
         bundle: &bundle,
@@ -377,6 +527,50 @@ fn catalogue(
     podman.template.runtime_kind = RuntimeKindV1::Podman;
     a.provision(wrong_runtime, 1, Some(podman))?;
     let a_wrong_runtime = a.launch(wrong_runtime, 1)?;
+    let local = if local {
+        use HumanCapabilityV1::{LaunchSession, ReadMetadata, StopSession};
+        let local_session = |catalogue: &Catalogue<'_>,
+                             launcher: &LocalHuman,
+                             broker: Uuid,
+                             profile: &str|
+         -> anyhow::Result<SessionLaunchReceiptV1> {
+            let owner = Catalogue {
+                bundle: catalogue.bundle,
+                tenant: catalogue.tenant,
+                principal: launcher.principal.clone(),
+            };
+            let target = Uuid::new_v4();
+            owner.provision(target, 1, Some(execution(broker, profile)))?;
+            owner.launch(target, 1)
+        };
+        let a_launcher = a.provision_local("tenant A launcher", &[LaunchSession, ReadMetadata])?;
+        let a_stopper = a.provision_local("tenant A stopper", &[StopSession, ReadMetadata])?;
+        let a_unshared_stopper =
+            a.provision_local("tenant A unshared stopper", &[StopSession, ReadMetadata])?;
+        let a_reader = a.provision_local("tenant A reader", &[ReadMetadata])?;
+        let a_launch = local_session(&a, &a_launcher, broker_a, "local-a")?;
+        Catalogue {
+            bundle: &bundle,
+            tenant: TENANT_A,
+            principal: a_launcher.principal.clone(),
+        }
+        .share_session(&a_launch, &[&a_stopper.principal, &a_reader.principal])?;
+        let b_launcher = b.provision_local("tenant B launcher", &[LaunchSession, ReadMetadata])?;
+        let b_stopper = b.provision_local("tenant B stopper", &[StopSession, ReadMetadata])?;
+        let b_launch = local_session(&b, &b_launcher, broker_b, "local-b")?;
+        Some(LocalSessions {
+            a_launcher,
+            a_stopper,
+            a_unshared_stopper,
+            a_reader,
+            a_launch,
+            b_launcher,
+            b_stopper,
+            b_launch,
+        })
+    } else {
+        None
+    };
     // Last, so that its few seconds start as late as possible.
     let expiring = Uuid::new_v4();
     a.provision(expiring, 1, Some(execution(broker_a, "local-a")))?;
@@ -385,17 +579,20 @@ fn catalogue(
         1,
         chrono::Duration::seconds(EXPIRING_LAUNCH_SECONDS),
     )?;
-    Ok(FixtureLaunches {
-        a_open,
-        a_reprovisioned,
-        a_catalogue_only,
-        a_other_broker,
-        b_open,
-        a_initiator_revoked,
-        a_deactivated,
-        a_expiring,
-        a_wrong_runtime,
-    })
+    Ok((
+        FixtureLaunches {
+            a_open,
+            a_reprovisioned,
+            a_catalogue_only,
+            a_other_broker,
+            b_open,
+            a_initiator_revoked,
+            a_deactivated,
+            a_expiring,
+            a_wrong_runtime,
+        },
+        local,
+    ))
 }
 
 fn private_directory(path: &Path) -> anyhow::Result<()> {
@@ -523,7 +720,13 @@ impl NativeBrokerFixture {
         let (broker_a_id, broker_b_id) = (Uuid::new_v4(), Uuid::new_v4());
         // Offline catalogue: targets, preparations and launches are committed
         // before the enrollment session and before any gateway start.
-        let launches = catalogue(&root, &issuer, broker_a_id, broker_b_id)?;
+        let (launches, local) = catalogue(
+            &root,
+            &issuer,
+            broker_a_id,
+            broker_b_id,
+            follow_up == FollowUp::LocalSessions,
+        )?;
         let backups = files.path().join("backups");
         let plans = files.path().join("plans");
         private_directory(&backups)?;
@@ -551,7 +754,7 @@ impl NativeBrokerFixture {
         let broker_b = enrolled(&plans.join("b"), broker_b_id)?;
         // A follow-up is its own maintenance session: its backup is taken
         // once the previous session is closed, as an operator would.
-        let broker_a_replaced = if follow_up == FollowUp::None {
+        let broker_a_replaced = if matches!(follow_up, FollowUp::None | FollowUp::LocalSessions) {
             None
         } else {
             let later = files.path().join("backups-follow-up");
@@ -600,7 +803,44 @@ impl NativeBrokerFixture {
             broker_b,
             broker_a_replaced,
             launches,
+            local,
         })
+    }
+
+    fn tenant_database(&self, tenant: &str) -> PathBuf {
+        self.root.join("tenants").join(tenant).join("audit.sqlite")
+    }
+
+    /// Number of audit events of one kind in a tenant's chain.
+    pub(crate) fn events_of_kind(&self, tenant: &str, kind: &str) -> anyhow::Result<i64> {
+        let db = rusqlite::Connection::open_with_flags(
+            self.tenant_database(tenant),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        Ok(
+            db.query_row("SELECT count(*) FROM events WHERE kind=?1", [kind], |row| {
+                row.get(0)
+            })?,
+        )
+    }
+
+    /// Fault injection on this disposable fixture only: make every append of
+    /// one event kind fail in a tenant's Store, as an unavailable audit would.
+    pub(crate) fn refuse_appends_of(&self, tenant: &str, kind: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            kind.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_')),
+            "fixture event kind"
+        );
+        let db = rusqlite::Connection::open_with_flags(
+            self.tenant_database(tenant),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fixture_refused_append BEFORE INSERT ON events WHEN NEW.kind='{kind}'
+             BEGIN SELECT RAISE(ABORT,'fixture audit unavailable'); END;"
+        ))?;
+        Ok(())
     }
 
     /// Sequence and hash of each tenant's audit chain head, read directly
@@ -610,7 +850,7 @@ impl NativeBrokerFixture {
             .iter()
             .map(|tenant| {
                 let db = rusqlite::Connection::open_with_flags(
-                    self.root.join("tenants").join(tenant).join("audit.sqlite"),
+                    self.tenant_database(tenant),
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                         | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
                 )?;

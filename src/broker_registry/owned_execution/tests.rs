@@ -178,7 +178,12 @@ fn reads_are_the_only_non_mutating_members() {
         .collect();
     assert_eq!(
         reads,
-        BTreeSet::from([Op::LaunchInbox, Op::LaunchMaterial, Op::ArmRead])
+        BTreeSet::from([
+            Op::LaunchInbox,
+            Op::StopInbox,
+            Op::LaunchMaterial,
+            Op::ArmRead
+        ])
     );
 }
 

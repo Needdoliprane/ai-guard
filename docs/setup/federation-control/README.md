@@ -376,15 +376,18 @@ their latency under the three-worker recipe is not measured (`NOT_RUN`).
 ## Owned execution routes (control side)
 
 The native session chain uses a separate closed profile,
-`broker_execution_owned_v1` (coordination decision of 29 November 2026). The
-presence profile keeps its seven operations; a new execution operation needs
-a new version of this profile, never an extension of the presence one. The
+`broker_execution_owned_v1` (coordination decision of 29 November 2026). Its 15
+members are listed below; the stop inbox was added by the decision of
+29 November 2026, before any release of the profile. The presence profile
+keeps its seven operations; once released, a new execution operation needs a
+new version of this profile, never an extension of the presence one. The
 same owned broker binding authenticates both profiles; a human, worker,
 runner, viewer or other technical credential never authenticates here.
 
 | Member | Method and gateway-root path | Body | Response |
 |---|---|---|---|
 | launch inbox (read) | `POST /api/v1/owned/brokers/launch-inbox` | ≤ 1 KiB | ≤ 64 KiB |
+| stop inbox (read) | `POST /api/v1/owned/brokers/stop-inbox` | ≤ 1 KiB | ≤ 64 KiB |
 | launch material | `GET /api/v1/owned/brokers/launches/{launch_operation_id}` | none | ≤ 512 KiB |
 | initial decision | `POST /api/v1/owned/brokers/launches/{launch_operation_id}/decision` | ≤ 1 KiB | ≤ 64 KiB |
 | supervised reservation | `POST /api/v1/owned/brokers/supervised-reservations` | ≤ 256 KiB | ≤ 512 KiB |
@@ -425,9 +428,11 @@ envelope `{"error":{"code","message","retry_action","profile":"broker_execution_
 | `owned_execution_unavailable` | 503 | `retry_same_operation` |
 | `owned_execution_response_withheld` | 503 | `reconcile_same_operation` |
 
-**Current state:** the routes, bounds, gate and codes exist. Two of the 14
+**Current state:** the routes, bounds, gate and codes exist. Three of the 15
 members are wired to the Store: the launch inbox and the launch material,
-which serve only the launches designated to the authenticated broker. The
+which serve only the open launches designated to the authenticated broker,
+and the stop inbox (`POST /api/v1/owned/brokers/stop-inbox`, at most 32 per
+page), which serves only the human STOPs of launches designated to it. The
 other 12 answer `503 owned_execution_operation_not_available` to an admitted
 broker. Nothing reserves, starts, stops, settles or exports through this
 profile until each member's slice lands with its tests. The gate refusals,

@@ -292,7 +292,7 @@ async fn enrolled_owned_brokers_are_admitted_and_every_unwired_member_refuses_cl
         for target in targets() {
             if matches!(
                 target.operation(),
-                Operation::LaunchInbox | Operation::LaunchMaterial
+                Operation::LaunchInbox | Operation::LaunchMaterial | Operation::StopInbox
             ) {
                 // Wired members: their own tests below.
                 continue;

@@ -46,6 +46,16 @@ Use documented bidirectional Codex/Claude protocols in a separately resolved con
 
 Keep execution17 network None and the approved [Rust-controlled egress direction](EGRESS_CONTROL.md). A conversation adapter does not enable Bridge, loosen a historical preset or ever fall back to Legacy. Reuse the broker's actual egress/identity/fencing capabilities; unresolved prerequisites remain explicit and do not redefine the target as a permanently disabled form.
 
+## Stopping a native session
+
+`POST /api/v1/human/owned/sessions/{session_id}/stop` with `{"version":1,"operation_id":"<uuid>"}` requests the one STOP of a native session. Only two callers may stop it, revalidated in Rust inside the transaction in the session grant's tenant and organization: the grant's owner, who is the initiator, or a holder of `stop_session` with a `metadata` share on that grant. No resource permission named Stop exists. Any other caller, another tenant and an absent session receive the same `404 not_found`, so the route reveals no session.
+
+A session has a single STOP. Its audit event (`control.session_stop.requested`) has an identifier bound to the session and records the caller, the membership, the organization and the basis (`owner` or `stop_session`). A later request, under any operation identifier, returns that committed receipt with `replayed:true` to a caller who is still authorized; the first initiator stays recorded. The STOP closes the launch: its material and its inbox entry are no longer served, so a STOP before start reserves nothing. The designated broker reads the STOP through the bounded `StopInbox` member of its execution profile and records its own durable cancellation before delivering it to the Full3 guardian.
+
+A gateway STOP is not an access-removal action under the audit exception: its effect channel is its audit event. When that event cannot be appended, the route answers `503 audit_unavailable` and nothing is requested. The documented fallback is then the broker's local emergency STOP: a cancellation over the broker's private IPC, admitted only for the broker's own OS user on an owned profile, attributed `trusted_control_local` (declared) and reconciled with the central audit when the gateway returns.
+
+**Current state:** the gateway STOP, its replay validation and the `StopInbox` member exist with offline tests. The broker's consumption of the `StopInbox` and the local emergency STOP are the next slice. Stopping a running worker on a real runtime is `NOT_RUN`.
+
 ## Durability, bounded work and truthful status
 
 Use stable idempotency keys. Same operation and canonical content returns its retained result only while the caller remains authorized; different content conflicts. Queue state, named attribution and mandatory audit are durable before start or the first message byte. Audit failure means no effect. Preserve tenant isolation, bounded per-session/principal/tenant capacities, retention and deadlines without consuming the reserves needed to stop workers.

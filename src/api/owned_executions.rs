@@ -111,6 +111,19 @@ async fn operate(
                 .await?;
             published(route, &page)
         }
+        Operation::StopInbox => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let request: crate::control::session_stop::OwnedStopInboxRequestV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            let page = work
+                .run(move |store, access, window, facts, broker| {
+                    store.owned_stop_inbox(access, window, facts, broker, &request)
+                })
+                .await?;
+            published(route, &page)
+        }
         Operation::LaunchMaterial => {
             let launch = target.launch_operation_id().ok_or(Code::InvalidRequest)?;
             let material = work
@@ -174,6 +187,9 @@ fn admitted(
 #[cfg(test)]
 #[path = "owned_executions_fixture.rs"]
 pub(super) mod fixture;
+#[cfg(all(test, unix))]
+#[path = "owned_session_stop_tests.rs"]
+mod stop_tests;
 #[cfg(test)]
 #[path = "owned_executions_tests.rs"]
 mod tests;

@@ -18,6 +18,7 @@ mod brokers;
 mod brokers_owned;
 #[cfg(test)]
 pub(super) mod event_read_test_hook;
+pub(super) mod owned_session_actions;
 mod recent;
 mod summary;
 mod workers;
@@ -1519,6 +1520,12 @@ pub(super) fn routes() -> Router<GatewayState> {
         .route(
             "/human/owned/sessions/{session_id}/conversation",
             get(session_conversation),
+        )
+        .route(
+            "/human/owned/sessions/{session_id}/stop",
+            post(owned_session_actions::session_stop).layer(axum::extract::DefaultBodyLimit::max(
+                owned_session_actions::SESSION_STOP_BODY_MAX_BYTES,
+            )),
         )
         .route("/human/brokers", get(brokers::brokers))
         .route("/human/owned/brokers", get(brokers_owned::brokers))

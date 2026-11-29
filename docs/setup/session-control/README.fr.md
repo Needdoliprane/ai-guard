@@ -40,6 +40,14 @@ Une installation owned native (SQLite 15 créée neuve) ne lance que des cibles 
 
 **État actuel :** la commande de provisionnement, la validation de la cible, les lectures broker du matériel et de la boîte de lancements, et l'entrée broker `execute-launch` jusqu'à sa réservation de journal existent avec des tests hors ligne. La décision owned, la réservation supervisée et le reste de la chaîne arrivent dans les tranches suivantes. Linux et l'exécution runtime sont `NOT_RUN`.
 
+## Arrêter une session native
+
+L'initiateur d'une session native, ou un détenteur de `stop_session` disposant d'un partage `metadata` sur le grant de session, l'arrête par `POST /api/v1/human/owned/sessions/{session_id}/stop` avec `{"version":1,"operation_id":"<uuid>"}` dans son contexte personnel ([API](../../api.md#arrêt-humain-dune-session-native--human-stop-of-a-native-session)). Une session a un seul STOP ; le redemander rend le même reçu. Un appelant qui ne peut pas l'arrêter reçoit `404 not_found`, comme pour une session absente. Un administrateur du tenant qui détient `stop_session` peut l'accorder à un membre ([guide identité](../identity/README.fr.md#activer-les-capacités-des-droits-humains)) ; le propriétaire de la session la partage avec `metadata`.
+
+Si le gateway répond `503 audit_unavailable`, rien n'a été demandé. Utiliser le STOP local d'urgence du broker sur l'hôte du broker ([contrôle de session](../../engineering/SESSION_CONTROL.fr.md#arrêter-une-session-native)).
+
+**État actuel :** le STOP du gateway et la lecture `StopInbox` du broker existent avec des tests hors ligne ; leur consommation par le broker et le STOP local d'urgence sont la tranche suivante.
+
 ## Préparer et confirmer sur SQLite Legacy
 
 Le CLI Legacy utilise un compte local nominatif et un contexte personnel doté de `launch_session`. L’opérateur provisionne une cible fixe pour ce compte et son organisation. Cette procédure couvre la préparation et la confirmation. L’admission par le broker et le démarrage par le runtime restent ouverts pour ce profil.

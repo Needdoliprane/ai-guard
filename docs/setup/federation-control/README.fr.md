@@ -398,15 +398,18 @@ recette à trois workers n'est pas mesurée (`NOT_RUN`).
 
 La chaîne de session native emploie un profil fermé distinct,
 `broker_execution_owned_v1` (décision de coordination du 29 novembre 2026).
-Le profil de présence garde ses sept opérations ; une nouvelle opération
-d'exécution exige une nouvelle version de ce profil, jamais une extension de
-celui de présence. Le même binding broker owned authentifie les deux profils ;
+Ses 15 membres figurent ci-dessous ; la boîte des STOP a été ajoutée par la
+décision du 29 novembre 2026, avant toute publication du profil. Le profil de
+présence garde ses sept opérations ; une fois le profil publié, une nouvelle
+opération d'exécution exige une nouvelle version de ce profil, jamais une
+extension de celui de présence. Le même binding broker owned authentifie les deux profils ;
 un credential humain, worker, runner, viewer ou autre credential technique
 n'authentifie jamais ici.
 
 | Membre | Méthode et chemin à la racine du gateway | Corps | Réponse |
 |---|---|---|---|
 | boîte des lancements (lecture) | `POST /api/v1/owned/brokers/launch-inbox` | ≤ 1 Kio | ≤ 64 Kio |
+| boîte des STOP (lecture) | `POST /api/v1/owned/brokers/stop-inbox` | ≤ 1 Kio | ≤ 64 Kio |
 | matériel du lancement | `GET /api/v1/owned/brokers/launches/{launch_operation_id}` | aucun | ≤ 512 Kio |
 | décision initiale | `POST /api/v1/owned/brokers/launches/{launch_operation_id}/decision` | ≤ 1 Kio | ≤ 64 Kio |
 | réservation supervisée | `POST /api/v1/owned/brokers/supervised-reservations` | ≤ 256 Kio | ≤ 512 Kio |
@@ -448,10 +451,12 @@ Store ou audit. Les refus emploient l'enveloppe fermée d'exécution
 | `owned_execution_unavailable` | 503 | `retry_same_operation` |
 | `owned_execution_response_withheld` | 503 | `reconcile_same_operation` |
 
-**État actuel :** les routes, bornes, gate et codes existent. Deux des 14
+**État actuel :** les routes, bornes, gate et codes existent. Trois des 15
 membres sont raccordés au Store : la boîte des lancements et le matériau de
-lancement, qui ne servent que les lancements désignés pour le broker
-authentifié. Les 12 autres répondent `503 owned_execution_operation_not_available`
+lancement, qui ne servent que les lancements ouverts désignés pour le broker
+authentifié, et la boîte des STOP (`POST /api/v1/owned/brokers/stop-inbox`, au
+plus 32 par page), qui ne sert que les STOP humains des lancements qui lui sont
+désignés. Les 12 autres répondent `503 owned_execution_operation_not_available`
 à un broker admis. Rien n'est réservé, démarré, arrêté, réglé ou exporté par
 ce profil avant que la tranche de chaque membre n'arrive avec ses tests. Les
 refus du gate, le binding admis et les deux lectures raccordées sont couverts

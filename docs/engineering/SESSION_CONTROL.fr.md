@@ -46,6 +46,16 @@ Utiliser les protocoles bidirectionnels documentés Codex/Claude dans un mode co
 
 Conserver le réseau None d'execution17 et la [direction d'egress contrôlé Rust approuvée](EGRESS_CONTROL.md). Un adaptateur conversation n'ouvre pas Bridge, ne relâche pas un ancien preset et ne revient jamais au Legacy. Réutiliser les vraies capacités d'egress/identité/fencing du broker ; les prérequis manquants restent explicites sans réduire la cible à un formulaire définitivement désactivé.
 
+## Arrêter une session native
+
+`POST /api/v1/human/owned/sessions/{session_id}/stop` avec `{"version":1,"operation_id":"<uuid>"}` demande l'unique STOP d'une session native. Seuls deux appelants peuvent l'arrêter, revalidés en Rust dans la transaction, dans le tenant et l'organisation du grant de session : le propriétaire du grant, c'est-à-dire l'initiateur, ou un détenteur de `stop_session` disposant d'un partage `metadata` sur ce grant. Aucune permission de ressource nommée Stop n'existe. Tout autre appelant, un autre tenant et une session absente reçoivent le même `404 not_found` : la route ne révèle aucune session.
+
+Une session a un seul STOP. Son événement d'audit (`control.session_stop.requested`) porte un identifiant lié à la session et enregistre l'appelant, l'appartenance, l'organisation et la base (`owner` ou `stop_session`). Une demande ultérieure, sous n'importe quel identifiant d'opération, rend ce reçu engagé avec `replayed:true` à un appelant toujours autorisé ; le premier initiateur reste enregistré. Le STOP ferme le lancement : son matériau et son entrée d'inbox ne sont plus servis, si bien qu'un STOP avant démarrage ne réserve rien. Le broker désigné lit le STOP par le membre borné `StopInbox` de son profil d'exécution et enregistre sa propre annulation durable avant de la remettre au gardien Full3.
+
+Un STOP par le gateway n'est pas une action de retrait d'accès au sens de l'exception d'audit : son canal d'effet est son événement d'audit. Si cet événement ne peut pas être ajouté, la route répond `503 audit_unavailable` et rien n'est demandé. Le repli documenté est alors le STOP local d'urgence du broker : une annulation par l'IPC privé du broker, admise seulement pour l'utilisateur système du broker sur un profil owned, attribuée `trusted_control_local` (déclarée) et rapprochée de l'audit central au retour du gateway.
+
+**État actuel :** le STOP du gateway, sa validation au rejeu et le membre `StopInbox` existent avec des tests hors ligne. La consommation de la `StopInbox` par le broker et le STOP local d'urgence sont la tranche suivante. L'arrêt d'un worker en cours sur un vrai runtime est `NOT_RUN`.
+
 ## Durabilité, bornes et statuts fidèles
 
 Utiliser des clés d'idempotence stables. Même opération et contenu canonique : résultat retenu seulement si l'appelant reste autorisé ; contenu différent : conflit. Queue, attribution nominative et audit obligatoire sont durables avant le start ou le premier octet d'une consigne. Audit indisponible : aucun effet. Préserver isolation tenant, limites session/principal/tenant, rétention et échéances sans consommer les réserves nécessaires à l'arrêt des workers.

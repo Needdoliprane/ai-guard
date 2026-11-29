@@ -32,6 +32,7 @@ use crate::{
             OwnedLaunchInboxEntryV1, OwnedLaunchInboxPageV1, OwnedLaunchInboxRequestV1,
             OwnedLaunchMaterialV1, SessionExecutionTargetV1,
         },
+        session_stop::{OwnedStopInboxEntryV1, OwnedStopInboxPageV1, OwnedStopInboxRequestV1},
     },
     identity::{ContextModeV1, HumanAccountV1, HumanCapabilityV1, MembershipV1},
 };
@@ -224,6 +225,11 @@ fn designated(
     if record.revision != receipt.target_revision || !record.active {
         return Ok(Err(ExecutionCode::LaunchClosed));
     }
+    // A session's committed STOP closes its launch before any reservation.
+    if crate::audit::owned_session_stop::session_stopped(tx, Uuid::parse_str(&receipt.session_id)?)?
+    {
+        return Ok(Err(ExecutionCode::LaunchClosed));
+    }
     if !grant_covers(broker, execution.template.runtime_kind) {
         return Ok(Err(ExecutionCode::Forbidden));
     }
@@ -232,6 +238,38 @@ fn designated(
         return Ok(Err(ExecutionCode::LaunchClosed));
     }
     Ok(Ok(execution))
+}
+
+/// Kind of the target provisioning events, whose payload is the command.
+const TARGET_PROVISION_KIND: &str = "control.session_prepare.target_provisioned";
+
+/// Whether the target revision a launch engaged designated this broker. A
+/// STOP reaches the broker the launch was designated to, even after the
+/// target was re-provisioned or deactivated.
+fn engaged_designates(
+    db: &Connection,
+    tenant: &str,
+    launch: &RetainedLaunch,
+    broker: &BrokerV1,
+) -> anyhow::Result<bool> {
+    let receipt = &launch.receipt;
+    let mut statement = db.prepare(
+        "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind=?1 ORDER BY seq DESC",
+    )?;
+    let provisioned = statement.query_map([TARGET_PROVISION_KIND], crate::audit::row_event)?;
+    for stored in provisioned {
+        let command: ProvisionSessionLaunchTargetV1 = serde_json::from_value(stored?.event.data)?;
+        let record = command.target;
+        if record.launch_target_id == receipt.launch_target_id
+            && record.revision == receipt.target_revision
+        {
+            return Ok(record.tenant_id == tenant
+                && record
+                    .execution
+                    .is_some_and(|execution| execution.broker_id.to_string() == broker.broker_id));
+        }
+    }
+    Ok(false)
 }
 
 fn namespace(db: &Connection) -> anyhow::Result<Uuid> {
@@ -407,6 +445,69 @@ impl Store {
                 });
             }
             let page = OwnedLaunchInboxPageV1 {
+                version: 1,
+                entries,
+                next_after_seq: if full { last } else { None },
+            };
+            self.owned_public(&page)?;
+            Ok(Ok(page))
+        })
+    }
+}
+
+impl Store {
+    /// Bounded page of the committed STOPs whose launch was designated to the
+    /// authenticated broker, after a STOP audit sequence. STOPs of launches
+    /// designated to another broker are scanned and skipped.
+    pub(crate) fn owned_stop_inbox(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        request: &OwnedStopInboxRequestV1,
+    ) -> OwnedExecutionOutcome<OwnedStopInboxPageV1> {
+        if request.validate().is_err() {
+            return Ok(Err(ExecutionCode::InvalidRequest));
+        }
+        let proof = OwnedProof::Windowed(window, identity);
+        self.owned_business(access, &proof, false, |tx, clock| {
+            let fail = |error: anyhow::Error| classify(self, &error);
+            let current = self.owned_current(tx, clock, facts, identity)?;
+            if !crate::audit::session_prepare::installed(tx).map_err(fail)? {
+                return Ok(Err(ExecutionCode::FormatNotAdmitted));
+            }
+            let stops = crate::audit::owned_session_stop::stops_after(
+                tx,
+                request.after_seq.unwrap_or(0),
+                request.limit,
+            )
+            .map_err(fail)?;
+            let full = stops.len() == request.limit as usize;
+            let mut entries = Vec::new();
+            let mut last = None;
+            for stop in stops {
+                let stop = stop.receipt;
+                last = Some(stop.audit_seq);
+                let operation = stop.launch_operation_id.to_string();
+                let launch = retained_launch(tx, &operation)
+                    .map_err(fail)?
+                    .ok_or_else(|| fail(anyhow::anyhow!("session stop names no launch")))?;
+                launch.verify(tx, &operation).map_err(fail)?;
+                if !engaged_designates(tx, &self.tenant_id, &launch, &current.broker)
+                    .map_err(fail)?
+                {
+                    continue;
+                }
+                entries.push(OwnedStopInboxEntryV1 {
+                    stop_operation_id: stop.operation_id,
+                    stop_id: stop.stop_id,
+                    launch_operation_id: stop.launch_operation_id,
+                    session_id: stop.session_id,
+                    stop_audit_seq: stop.audit_seq,
+                });
+            }
+            let page = OwnedStopInboxPageV1 {
                 version: 1,
                 entries,
                 next_after_seq: if full { last } else { None },

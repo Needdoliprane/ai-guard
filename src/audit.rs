@@ -203,6 +203,7 @@ mod kubernetes_admission;
 pub(crate) mod kubernetes_session;
 pub(crate) mod legacy_session_prepare;
 mod metadata;
+pub(crate) mod owned_session_stop;
 mod review_access;
 mod review_authority;
 mod review_authority_migration;

@@ -435,6 +435,14 @@ fn validate_projections(
             super::session_message::validate_replay_event(db, &stored)?;
             continue;
         }
+        if stored.event.kind == crate::control::session_stop::STOP_EVENT_KIND {
+            anyhow::ensure!(
+                super::session_prepare::format_admits(version),
+                "session stop requires schema14 or schema15"
+            );
+            super::owned_session_stop::validate_replay_event(db, &stored)?;
+            continue;
+        }
         // Dispatch only the exact modern families. Their complete typed
         // histories and inherited projections are checked below as well.
         if matches!(

@@ -68,6 +68,9 @@ pub enum OwnedBrokerExecutionOperationV1 {
     ExecutionEvents,
     /// Declared provider activity emitted during an execution.
     ProviderActivity,
+    /// Bounded page of the human STOPs of launches designated to the
+    /// authenticated broker, including launches already running.
+    StopInbox,
 }
 
 /// Identifiers carried by the exact route of each member.
@@ -80,7 +83,7 @@ pub enum OwnedExecutionRouteScopeV1 {
 }
 
 impl OwnedBrokerExecutionOperationV1 {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::LaunchInbox,
         Self::LaunchMaterial,
         Self::InitialDecision,
@@ -95,12 +98,14 @@ impl OwnedBrokerExecutionOperationV1 {
         Self::ExportRequest,
         Self::ExecutionEvents,
         Self::ProviderActivity,
+        Self::StopInbox,
     ];
 
     pub const fn method(self) -> &'static str {
         match self {
             Self::LaunchMaterial | Self::ArmRead => "GET",
             Self::LaunchInbox
+            | Self::StopInbox
             | Self::InitialDecision
             | Self::SupervisedReservation
             | Self::WorkerTransition
@@ -117,7 +122,9 @@ impl OwnedBrokerExecutionOperationV1 {
 
     pub const fn scope(self) -> OwnedExecutionRouteScopeV1 {
         match self {
-            Self::LaunchInbox | Self::SupervisedReservation => OwnedExecutionRouteScopeV1::Broker,
+            Self::LaunchInbox | Self::StopInbox | Self::SupervisedReservation => {
+                OwnedExecutionRouteScopeV1::Broker
+            }
             Self::LaunchMaterial | Self::InitialDecision => OwnedExecutionRouteScopeV1::Launch,
             Self::ArmRead => OwnedExecutionRouteScopeV1::WorkerArm,
             Self::WorkerTransition
@@ -137,6 +144,7 @@ impl OwnedBrokerExecutionOperationV1 {
     const fn suffix(self) -> &'static str {
         match self {
             Self::LaunchInbox => "launch-inbox",
+            Self::StopInbox => "stop-inbox",
             Self::SupervisedReservation => "supervised-reservations",
             Self::LaunchMaterial => "",
             Self::InitialDecision => "decision",
@@ -185,7 +193,7 @@ impl OwnedBrokerExecutionOperationV1 {
     pub const fn mutating(self) -> bool {
         !matches!(
             self,
-            Self::LaunchInbox | Self::LaunchMaterial | Self::ArmRead
+            Self::LaunchInbox | Self::StopInbox | Self::LaunchMaterial | Self::ArmRead
         )
     }
 
@@ -195,7 +203,7 @@ impl OwnedBrokerExecutionOperationV1 {
     pub const fn request_limit(self) -> usize {
         match self {
             Self::LaunchMaterial | Self::ArmRead => 0,
-            Self::LaunchInbox | Self::InitialDecision => SMALL_REQUEST_BYTES,
+            Self::LaunchInbox | Self::StopInbox | Self::InitialDecision => SMALL_REQUEST_BYTES,
             Self::WorkerClaim
             | Self::HelperClaim
             | Self::HelperObservation
@@ -216,7 +224,9 @@ impl OwnedBrokerExecutionOperationV1 {
             | Self::ExportRequest
             | Self::ExecutionEvents
             | Self::ProviderActivity => RECEIPT_RESPONSE_BYTES,
-            Self::LaunchInbox | Self::InitialDecision | Self::HelperClaim => RECORD_BYTES,
+            Self::LaunchInbox | Self::StopInbox | Self::InitialDecision | Self::HelperClaim => {
+                RECORD_BYTES
+            }
             Self::LaunchMaterial
             | Self::SupervisedReservation
             | Self::WorkerTransition
@@ -343,6 +353,7 @@ impl OwnedExecutionTargetV1 {
         let segments: Vec<&str> = rest.split('/').collect();
         let target = match segments.as_slice() {
             ["launch-inbox"] => Self::broker(Op::LaunchInbox),
+            ["stop-inbox"] => Self::broker(Op::StopInbox),
             ["supervised-reservations"] => Self::broker(Op::SupervisedReservation),
             ["launches", launch] => Self::launch(Op::LaunchMaterial, canonical(launch)?),
             ["launches", launch, "decision"] => {
