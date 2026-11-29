@@ -369,6 +369,37 @@ impl OidcGateway {
     pub(super) fn authenticate(&self, token: &str) -> ApiResult<OidcHumanProof> {
         self.audit.verify().map_err(|_| audit_unavailable())?;
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        self.authenticate_digest(digest, None)
+    }
+
+    pub(super) fn authenticate_owned(
+        &self,
+        token: &str,
+        owned: &human_sources::OwnedHumanGateway,
+    ) -> ApiResult<OidcHumanProof> {
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        // Unknown input cannot select an Auth5 source or a tenant.
+        if !self
+            .registry
+            .lock()
+            .map_err(|_| audit_unavailable())?
+            .sessions
+            .values()
+            .any(|s| s.proof.digest == digest)
+        {
+            return Err(human_sources::unavailable());
+        }
+        if owned.credential_collision(&digest) {
+            return Err(credential_invalid());
+        }
+        owned.with_authentication_read(|source| self.authenticate_digest(digest, Some(source)))
+    }
+
+    fn authenticate_digest(
+        &self,
+        digest: [u8; 32],
+        source: Option<&crate::audit::authentication::AuthenticationSourceAccess<'_>>,
+    ) -> ApiResult<OidcHumanProof> {
         let mut registry = self.registry.lock().map_err(|_| audit_unavailable())?;
         let session = registry
             .sessions
@@ -385,7 +416,10 @@ impl OidcGateway {
         if session.proof.mapping_revision != self.config.mapping.revision {
             return Err(credential_invalid());
         }
-        self.active_binding(&session.binding)?;
+        if source.is_some() && session.binding.kind != SessionKind::NativeCli {
+            return Err(credential_invalid());
+        }
+        self.active_binding_at(&session.binding, source)?;
         if session.rotating {
             return Err(credential_invalid());
         }
@@ -394,6 +428,22 @@ impl OidcGateway {
     }
     pub(super) fn reauthenticate(&self, proof: &OidcHumanProof) -> ApiResult<()> {
         self.audit.verify().map_err(|_| audit_unavailable())?;
+        self.reauthenticate_at(proof, None)
+    }
+
+    pub(super) fn reauthenticate_owned(
+        &self,
+        proof: &OidcHumanProof,
+        owned: &human_sources::OwnedHumanGateway,
+    ) -> ApiResult<()> {
+        owned.with_authentication_read(|source| self.reauthenticate_at(proof, Some(source)))
+    }
+
+    fn reauthenticate_at(
+        &self,
+        proof: &OidcHumanProof,
+        source: Option<&crate::audit::authentication::AuthenticationSourceAccess<'_>>,
+    ) -> ApiResult<()> {
         let registry = self.registry.lock().map_err(|_| audit_unavailable())?;
         let session = registry
             .sessions
@@ -403,6 +453,9 @@ impl OidcGateway {
             || session.proof.generation != proof.generation
             || session.proof.principal != proof.principal
             || session.proof.mapping_revision != proof.mapping_revision
+            || (source.is_some()
+                && (session.binding.kind != SessionKind::NativeCli
+                    || proof.mapping_revision != self.config.mapping.revision))
             || session.proof.ceiling != proof.ceiling
             || session.proof.expires_at <= chrono::Utc::now().timestamp()
             || session.proof.deadline <= Instant::now()
@@ -412,19 +465,62 @@ impl OidcGateway {
         {
             return Err(credential_invalid());
         }
-        self.active_binding(&session.binding)?;
+        self.active_binding_at(&session.binding, source)?;
         Ok(())
     }
     fn active_binding(&self, binding: &SessionBinding) -> ApiResult<()> {
-        let current = self
-            .audit
-            .session_current(binding.session_id)
-            .map_err(audit_failure)?
-            .ok_or_else(credential_invalid)?;
+        self.active_binding_at(binding, None)
+    }
+
+    fn active_binding_at(
+        &self,
+        binding: &SessionBinding,
+        source: Option<&crate::audit::authentication::AuthenticationSourceAccess<'_>>,
+    ) -> ApiResult<()> {
+        let current = match source {
+            Some(source) => self.audit.session_current_owned(source, binding.session_id),
+            None => self.audit.session_current(binding.session_id),
+        }
+        .map_err(audit_failure)?
+        .ok_or_else(credential_invalid)?;
         if current.binding != *binding || current.state != SessionState::Active {
             return Err(credential_invalid());
         }
         Ok(())
+    }
+
+    /// Scope candidates only. Each tenant still supplies its current account,
+    /// membership, organization, rights, resource ACL and durable read receipt.
+    pub(super) fn owned_identity_candidates(
+        &self,
+        proof: &OidcHumanProof,
+    ) -> ApiResult<BTreeSet<String>> {
+        let registry = self.registry.lock().map_err(|_| audit_unavailable())?;
+        let session = registry
+            .sessions
+            .get(&proof.authentication_id)
+            .filter(|session| {
+                session.proof.digest == proof.digest
+                    && session.proof.generation == proof.generation
+                    && !session.rotating
+            })
+            .ok_or_else(credential_invalid)?;
+        let limits = registry
+            .tenant_limits
+            .as_ref()
+            .ok_or_else(audit_unavailable)?;
+        session
+            .registry_tenants
+            .as_ref()
+            .ok_or_else(audit_unavailable)?
+            .keys()
+            .map(|key| {
+                limits
+                    .tenant_id(key)
+                    .map(str::to_owned)
+                    .ok_or_else(audit_unavailable)
+            })
+            .collect()
     }
 }
 pub(super) fn routes() -> Router<GatewayState> {

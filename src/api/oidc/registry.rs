@@ -82,7 +82,6 @@ impl RegistryTenantLimits {
     pub fn starts(&self) -> u8 {
         self.starts
     }
-    #[cfg(test)]
     pub fn tenant_id(&self, key: RegistryTenantKey) -> Option<&str> {
         self.ids.get(usize::from(key.0)).map(String::as_str)
     }

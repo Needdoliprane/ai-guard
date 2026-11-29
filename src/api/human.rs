@@ -39,6 +39,13 @@ impl HumanAccessState {
     pub(super) fn close_contexts(&self) {
         self.contexts.close();
     }
+    pub(super) fn retire_oidc_contexts(&self, proof: &oidc::OidcHumanProof) {
+        self.contexts.retire_credential(
+            &proof.digest,
+            &proof.authentication_id,
+            u64::from(proof.generation),
+        );
+    }
     pub(super) fn for_tenants<'a>(
         tenants: impl IntoIterator<Item = &'a str>,
     ) -> anyhow::Result<Self> {
@@ -491,12 +498,36 @@ impl FromRequestParts<GatewayState> for VerifiedHuman {
     type Rejection = (StatusCode, Json<Value>);
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
         let headers = parts.headers.clone();
+        let owned_oidc_read = parts.method == axum::http::Method::GET
+            && parts
+                .extensions
+                .get::<axum::extract::MatchedPath>()
+                .is_some_and(|path| {
+                    matches!(
+                        path.as_str(),
+                        "/api/v1/human/identity" | "/api/v1/human/resources"
+                    )
+                });
         state
-            .blocking_identity(move |state| authenticate(&state, &headers))
+            .blocking_identity(move |state| {
+                if owned_oidc_read {
+                    authenticate_request(&state, &headers, true)
+                } else {
+                    authenticate(&state, &headers)
+                }
+            })
             .await
     }
 }
 fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<VerifiedHuman> {
+    authenticate_request(state, headers, false)
+}
+
+fn authenticate_request(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    owned_oidc_read: bool,
+) -> ApiResult<VerifiedHuman> {
     if !state.valid_credentials {
         return Err(failure(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -515,7 +546,10 @@ fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<Verified
     })?;
     if let Some(owned) = &state.owned_human {
         if !crate::identity::local_credential_format(token) {
-            return Err(super::human_sources::unavailable());
+            if !owned_oidc_read {
+                return Err(super::human_sources::unavailable());
+            }
+            return authenticate_oidc(state, token);
         }
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let source = owned.source(&digest)?.ok_or_else(|| {
@@ -544,41 +578,7 @@ fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<Verified
         });
     }
     if !crate::identity::local_credential_format(token) {
-        let oidc = state.oidc.as_ref().ok_or_else(|| {
-            failure(
-                StatusCode::UNAUTHORIZED,
-                "credential_invalid",
-                "No admitted human proof matches this bearer.",
-                "authenticate",
-            )
-        })?;
-        if state.credential_index.lookup(token).is_some() {
-            return Err(failure(
-                StatusCode::UNAUTHORIZED,
-                "credential_invalid",
-                "A control credential is not a human proof.",
-                "authenticate",
-            ));
-        }
-        reject_control_collision(state, token, None)?;
-        let proof = oidc.authenticate(token)?;
-        let expiry = chrono::DateTime::from_timestamp(proof.expires_at, 0)
-            .ok_or_else(invalid_request)?
-            .to_rfc3339();
-        let proof = VerifiedHuman {
-            credential: HumanAuthenticationProof {
-                principal: proof.principal.clone(),
-                credential_id: proof.authentication_id.clone(),
-                revision: u64::from(proof.generation),
-                expires_at: Some(expiry),
-            },
-            digest: proof.digest,
-            source: HumanProofSource::Oidc(proof),
-            redactor: state.redactor.union(&Redactor::new(vec![token.to_owned()])),
-            _owned_usage: None,
-        };
-        check_legacy_human_collision(state, &proof)?;
-        return Ok(proof);
+        return authenticate_oidc(state, token);
     }
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let mut matches = Vec::new();
@@ -734,10 +734,75 @@ pub(super) fn reject_control_collision(
     }
     Ok(())
 }
+fn authenticate_oidc(state: &GatewayState, token: &str) -> ApiResult<VerifiedHuman> {
+    let owned = state.owned_human.as_ref();
+    let oidc = state.oidc.as_ref().ok_or_else(|| {
+        if owned.is_some() {
+            human_sources::unavailable()
+        } else {
+            failure(
+                StatusCode::UNAUTHORIZED,
+                "credential_invalid",
+                "No admitted human proof matches this bearer.",
+                "authenticate",
+            )
+        }
+    })?;
+    if state.credential_index.lookup(token).is_some() {
+        if owned.is_some() {
+            return Err(human_sources::unavailable());
+        }
+        return Err(failure(
+            StatusCode::UNAUTHORIZED,
+            "credential_invalid",
+            "A control credential is not a human proof.",
+            "authenticate",
+        ));
+    }
+    let usage = owned.map(|gateway| gateway.admit()).transpose()?;
+    let proof = match owned {
+        Some(gateway) => oidc.authenticate_owned(token, gateway)?,
+        None => {
+            reject_control_collision(state, token, None)?;
+            oidc.authenticate(token)?
+        }
+    };
+    let expiry = chrono::DateTime::from_timestamp(proof.expires_at, 0)
+        .ok_or_else(invalid_request)?
+        .to_rfc3339();
+    let proof = VerifiedHuman {
+        credential: HumanAuthenticationProof {
+            principal: proof.principal.clone(),
+            credential_id: proof.authentication_id.clone(),
+            revision: u64::from(proof.generation),
+            expires_at: Some(expiry),
+        },
+        digest: proof.digest,
+        source: HumanProofSource::Oidc(proof),
+        redactor: state.redactor.union(&Redactor::new(vec![token.to_owned()])),
+        _owned_usage: usage,
+    };
+    if owned.is_none() {
+        check_legacy_human_collision(state, &proof)?;
+    }
+    Ok(proof)
+}
+
 fn reauthenticate(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> {
     if let Some(owned) = &state.owned_human {
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
+        let source = match &proof.source {
+            HumanProofSource::Local(source) => *source,
+            HumanProofSource::Oidc(session) => {
+                let result = state
+                    .oidc
+                    .as_ref()
+                    .ok_or_else(human_sources::unavailable)?
+                    .reauthenticate_owned(session, owned);
+                if result.is_err() {
+                    state.human.retire_oidc_contexts(session);
+                }
+                return result;
+            }
         };
         let verified = owned
             .authenticate(
@@ -893,6 +958,23 @@ fn registered_context(
     context.ensure_valid().map_err(state_failure)?;
     Ok((context, tenant))
 }
+/// The opaque context was already matched to this proof by the registry.
+fn owned_context_source(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    tenant: &TenantState,
+) -> ApiResult<usize> {
+    let source = state
+        .tenants
+        .iter()
+        .position(|configured| configured.tenant_id == tenant.tenant_id)
+        .ok_or_else(human_sources::unavailable)?;
+    if matches!(proof.source, HumanProofSource::Local(local) if local!=source) {
+        return Err(human_sources::unavailable());
+    }
+    Ok(source)
+}
+
 fn selected_context(
     state: &GatewayState,
     proof: &VerifiedHuman,
@@ -901,12 +983,7 @@ fn selected_context(
     let (context, tenant) = registered_context(state, proof, headers)?;
     let binding = &context.binding;
     let mut scope = if let Some(owned) = &state.owned_human {
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
-        if tenant.tenant_id != state.tenants[source].tenant_id {
-            return Err(super::human_sources::unavailable());
-        }
+        let source = owned_context_source(state, proof, &tenant)?;
         owned.authorize(
             source,
             tenant.store.sqlite_api()?,
@@ -1592,14 +1669,34 @@ fn identity_sync(
     if let HumanProofSource::Oidc(oidc) = &proof.source {
         remaining = remaining.min(oidc.deadline.saturating_duration_since(Instant::now()));
     }
+    let oidc_tenants = match (&state.owned_human, &proof.source) {
+        (Some(_), HumanProofSource::Oidc(session)) => Some(
+            state
+                .oidc
+                .as_ref()
+                .ok_or_else(human_sources::unavailable)?
+                .owned_identity_candidates(session)?,
+        ),
+        _ => None,
+    };
+    let mut oidc_generations = Vec::new();
     for (index, tenant) in state.tenants.iter().enumerate() {
         if state.owned_human.is_some()
-            && !matches!(proof.source,HumanProofSource::Local(source) if source==index)
+            && (matches!(proof.source,HumanProofSource::Local(source) if source!=index)
+                || oidc_tenants
+                    .as_ref()
+                    .is_some_and(|tenants| !tenants.contains(&tenant.tenant_id)))
         {
             contexts_complete = false;
             continue;
         }
         let snapshot = if let Some(owned) = &state.owned_human {
+            if oidc_tenants.is_some() {
+                let generation = owned
+                    .discovery_generation(index)
+                    .ok_or_else(human_sources::unavailable)?;
+                oidc_generations.push((index, generation));
+            }
             // Preserve typed API status/code/retry action from the real own
             // source, especially cumulative audit-budget refusals.
             state
@@ -1726,12 +1823,21 @@ fn identity_sync(
                     .copied()
                     .filter(|cap| mode == ContextModeV1::Administration || !cap.is_administration())
                     .collect();
-                let operations = context_operations(
+                let mut operations = context_operations(
                     mode,
                     &capabilities.iter().copied().collect(),
                     &member.capabilities,
                     facts,
                 );
+                if oidc_tenants.is_some() {
+                    for entry in &mut operations {
+                        if entry.operation != HumanOperationV1::ResourcesRead
+                            && entry.availability == OperationAvailabilityV1::Available
+                        {
+                            entry.availability = OperationAvailabilityV1::ProfileUnavailable;
+                        }
+                    }
+                }
                 contexts.push(HumanContextV1 {
                     id: context.id.clone(),
                     tenant_id: tenant.tenant_id.clone(),
@@ -1746,7 +1852,21 @@ fn identity_sync(
             }
         }
     }
-    reauthenticate(&state, &proof)?;
+    if oidc_tenants.is_some()
+        && !capacity_exhausted
+        && display_name.is_some()
+        && contexts.is_empty()
+    {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "membership_required",
+            "The verified account has no approved membership and mapped capability.",
+            "contact_operator",
+        ));
+    }
+    if oidc_tenants.is_none() {
+        reauthenticate(&state, &proof)?;
+    }
     let identity = HumanIdentityV1 {
         version: 1,
         principal: proof.credential.principal.clone(),
@@ -1773,11 +1893,15 @@ fn identity_sync(
         },
         contexts_complete,
         contexts,
-        read_profiles: state.owned_human.as_ref().map(|_| HumanReadProfilesV1 {
-            broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
-            worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
-            federation_registry: HumanUnavailableReadProfileV1::Unavailable,
-        }),
+        read_profiles: state
+            .owned_human
+            .as_ref()
+            .filter(|_| oidc_tenants.is_none())
+            .map(|_| HumanReadProfilesV1 {
+                broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
+                worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
+                federation_registry: HumanUnavailableReadProfileV1::Unavailable,
+            }),
     };
     if capacity_exhausted && identity.contexts.is_empty() {
         return Err(state_failure(StateFailure::Capacity));
@@ -1796,6 +1920,17 @@ fn identity_sync(
             "The authorized identity projection exceeds its byte bound.",
             "contact_operator",
         ));
+    }
+    if let Some(owned) = &state.owned_human
+        && oidc_tenants.is_some()
+    {
+        reauthenticate(&state, &proof)?;
+        if oidc_generations
+            .iter()
+            .any(|(index, observed)| owned.discovery_generation(*index) != Some(*observed))
+        {
+            return Err(context_failure("context_revoked"));
+        }
     }
     Ok(Json(
         serde_json::from_value(value).map_err(|_| invalid_request())?,
@@ -1827,9 +1962,7 @@ fn resources_sync(
         .start(&key, query.cursor.as_deref())
         .map_err(state_failure)?;
     let page = if let Some(owned) = &state.owned_human {
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
+        let source = owned_context_source(&state, &proof, &tenant)?;
         owned.resources(
             source,
             tenant.store.sqlite_api()?,
@@ -1845,13 +1978,21 @@ fn resources_sync(
             .human_resources(&scope, &cursor.after_resource, key.limit, &proof.redactor)
             .map_err(store_failure)?
     };
-    reauthenticate(&state, &proof)?;
+    let owned_oidc =
+        state.owned_human.is_some() && matches!(proof.source, HumanProofSource::Oidc(_));
+    if !owned_oidc {
+        reauthenticate(&state, &proof)?;
+    }
     cursor.after_resource = page.after_resource.clone();
     if state.owned_human.is_some() {
         selected_context(&state, &proof, &headers)?;
     }
     let page = envelope(&context, page, None, false);
-    finish_page(&context, &key, cursor, page)
+    let response = finish_page(&context, &key, cursor, page)?;
+    if owned_oidc {
+        reauthenticate(&state, &proof)?;
+    }
+    Ok(response)
 }
 async fn events(
     proof: VerifiedHuman,

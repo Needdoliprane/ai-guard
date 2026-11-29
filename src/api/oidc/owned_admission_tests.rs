@@ -14,6 +14,16 @@ async fn call(
     token: Option<&str>,
     data: Option<Value>,
 ) -> anyhow::Result<(StatusCode, Value)> {
+    call_with_context(router, path, token, data, None).await
+}
+
+async fn call_with_context(
+    router: &Router,
+    path: &str,
+    token: Option<&str>,
+    data: Option<Value>,
+    context: Option<&str>,
+) -> anyhow::Result<(StatusCode, Value)> {
     let mut request = if data.is_some() {
         Request::post(path)
     } else {
@@ -21,6 +31,9 @@ async fn call(
     };
     if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(context) = context {
+        request = request.header("x-aiguard-context", context);
     }
     let body = if let Some(data) = data {
         request = request.header("content-type", "application/json");
@@ -34,13 +47,26 @@ async fn call(
     Ok((status, serde_json::from_slice(&bytes)?))
 }
 
-#[tokio::test]
-async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_refuses_replay()
--> anyhow::Result<()> {
-    let files = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
-    let root = files.path().join("native");
+async fn read_resources(
+    router: &Router,
+    token: &str,
+    context: &str,
+) -> anyhow::Result<(StatusCode, Value)> {
+    call_with_context(
+        router,
+        "/api/v1/human/resources",
+        Some(token),
+        None,
+        Some(context),
+    )
+    .await
+}
+
+fn prepare(
+    root: &std::path::Path,
+    budget: u64,
+    with_membership_operator: bool,
+) -> anyhow::Result<(String, String)> {
     let config: Value = serde_json::from_str(include_str!(
         "../../../docs/setup/sso/examples/gateway.https.json"
     ))?;
@@ -49,17 +75,52 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
     provider["mapping"]["default_capabilities"] = json!([]);
     provider["mapping"]["rules"] =
         json!([{"claim_path":["roles"],"equals":"reader","capabilities":["read_metadata"]}]);
-    let issuer = provider["provider"]["issuer"].as_str().unwrap();
-    let client = provider["provider"]["cli_client_id"].as_str().unwrap();
+    let issuer = provider["provider"]["issuer"].as_str().unwrap().to_owned();
+    let client = provider["provider"]["cli_client_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let mut manifest = json!({"version":2,"gateway":provider,"authentication_policy":config["authentication_audit"]["policy"],
         "capacity_plan":config["authentication_audit"]["capacity_plan"],"ca_bundle_pem":include_str!("../../../tests/diagnose_support/fixtures/public-test-root.pem"),
         "tenants":[{"tenant_id":"tenant-a","organization_id":"org-a","identities":[
             {"principal":{"kind":"human_oidc","issuer":issuer,"subject":"reader"},"display_name":"Fixture Reader","capabilities":["read_metadata"]}]},
             {"tenant_id":"tenant-b","organization_id":"org-b","identities":[]}]});
-    manifest["capacity_plan"]["tenants"][0]["capacity"]["max_records"] = json!(2);
-    crate::setup::prepare_owned_gateway_fixture(&root, manifest)?;
+    if with_membership_operator {
+        let rights = json!(["read_memberships", "manage_memberships"]);
+        let rule = json!({
+            "claim_path": ["roles"],
+            "equals": "membership-operator",
+            "capabilities": rights,
+        });
+        let operator = json!({
+            "principal": {"kind": "human_oidc", "issuer": issuer, "subject": "membership-operator"},
+            "display_name": "Fixture Membership Operator",
+            "capabilities": rights,
+        });
+        manifest["gateway"]["mapping"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(rule);
+        manifest["tenants"][0]["identities"]
+            .as_array_mut()
+            .unwrap()
+            .push(operator);
+    }
+    manifest["capacity_plan"]["tenants"][0]["capacity"]["max_records"] = json!(budget);
+    crate::setup::prepare_owned_gateway_fixture(root, manifest)?;
+    Ok((issuer, client))
+}
+
+#[tokio::test]
+async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_refuses_replay()
+-> anyhow::Result<()> {
+    let files = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 2, false)?;
     let token = |subject: &str, roles: &[&str], id: &str| {
-        controlled::signed_token(issuer, client, subject, None, roles, id, 300)
+        controlled::signed_token(&issuer, &client, subject, None, roles, id, 300)
     };
     let credential = token("reader", &["reader"], "eligible");
     let login = || Some(json!({"version":1,"action":{"kind":"login"}}));
@@ -175,7 +236,7 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
                 assert_eq!(
                     current.binding.principal,
                     PrincipalRefV1::HumanOidc {
-                        issuer: issuer.into(),
+                        issuer: issuer.clone(),
                         subject: "reader".into()
                     }
                 );
@@ -251,9 +312,36 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
             call(&public, "/api/v1/human/identity", Some(&credential), None)
                 .await?
                 .0,
-            StatusCode::SERVICE_UNAVAILABLE
+            if first_start {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         );
-        if !first_start {
+        if first_start {
+            let exhausted_head = head()?;
+            let (status, closed) = call(
+                &native,
+                "/auth/oidc/logout",
+                Some(&credential),
+                Some(
+                    json!({"version":1,"authentication_id":first_session.unwrap(),"generation":1}),
+                ),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                closed,
+                json!({"version":1,"local_session":"closed","provider_logout":"not_attempted","audit":"unavailable"})
+            );
+            assert_eq!(head()?, exhausted_head);
+            assert_eq!(
+                call(&public, "/api/v1/human/identity", Some(&credential), None)
+                    .await?
+                    .0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        } else {
             let last = call(&public, "/auth/oidc/native-intent", None, login())
                 .await?
                 .1["intent_id"]
@@ -271,5 +359,276 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
             assert_eq!(stopped.1["error"]["code"], "identity_unavailable");
         }
     }
+    Ok(())
+}
+
+async fn admit_native_session(
+    public: &Router,
+    native: &Router,
+    token: &str,
+) -> anyhow::Result<Value> {
+    let (status, ticket) = call(
+        public,
+        "/auth/oidc/native-intent",
+        None,
+        Some(json!({"version":1,"action":{"kind":"login"}})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, session) = call(
+        native,
+        "/auth/oidc/admit",
+        Some(token),
+        Some(json!({"version":1,"intent_id":ticket["intent_id"]})),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "admission error code {:?}",
+        session["error"]["code"].as_str()
+    );
+    Ok(session)
+}
+
+/// Supply a real delegated mutation to the fixture while the public native
+/// administration route is gated. The actor has its own admitted token. Both
+/// source memberships and the operator's claim ceiling come from Rust.
+async fn withdraw_reader_membership(state: &GatewayState, reader: String, operator: String) {
+    state
+        .blocking_identity(move |state| {
+            let oidc = state.oidc.as_ref().unwrap();
+            let owned = state.owned_human.as_ref().unwrap();
+            let operator = oidc.authenticate_owned(&operator, owned)?;
+            let reader = oidc.authenticate_owned(&reader, owned)?;
+            let (index, tenant) = state
+                .tenants
+                .iter()
+                .enumerate()
+                .find(|(_, tenant)| tenant.tenant_id == "tenant-a")
+                .unwrap();
+            let store = tenant.store.sqlite_api()?;
+            let membership = |principal: &PrincipalRefV1| -> ApiResult<MembershipV1> {
+                Ok(owned
+                    .profile(index, store, principal, &state.redactor)?
+                    .memberships
+                    .into_iter()
+                    .next()
+                    .unwrap())
+            };
+            let administrator = membership(&operator.principal)?;
+            let target = membership(&reader.principal)?;
+            let scope = owned
+                .authorize(
+                    index,
+                    store,
+                    &operator.principal,
+                    &administrator.membership_id,
+                    administrator.revision,
+                    ContextModeV1::Administration,
+                )?
+                .restrict_capabilities(operator.ceiling)
+                .map_err(|error| human::store_failure(error.into()))?;
+            owned.change_membership(
+                index,
+                store,
+                &scope,
+                &target.membership_id,
+                &HumanMembershipChangeV1 {
+                    operation_id: Uuid::new_v4().to_string(),
+                    expected_revision: target.revision.to_string(),
+                    capabilities: vec![],
+                    active: false,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the scoped nominative membership change must commit");
+}
+
+#[tokio::test]
+async fn owned_native_identity_resources_and_logout_withdraw_only_the_exact_session()
+-> anyhow::Result<()> {
+    let files = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 16, true)?;
+    let principal = json!({"kind":"human_oidc","issuer":issuer,"subject":"reader"});
+    let primary = controlled::signed_token(
+        &issuer,
+        &client,
+        "reader",
+        None,
+        &["reader"],
+        "first-use",
+        300,
+    );
+    let peer = controlled::signed_token(
+        &issuer,
+        &client,
+        "reader",
+        None,
+        &["reader"],
+        "other-session",
+        300,
+    );
+    let id_path = "/api/v1/human/identity";
+    let (closed_id, receipt) = {
+        let state = crate::setup::open_owned_gateway_fixture(&root)?;
+        let oidc = state.oidc.as_ref().unwrap();
+        oidc.provider
+            .cache_test_signing_keys(&controlled::public_jwks())?;
+        let public = crate::api::gateway_router(state.clone());
+        let native = Router::new()
+            .nest("/auth/oidc", crate::api::oidc::routes())
+            .with_state(state.clone());
+        let mut sessions = Vec::new();
+        let mut contexts = Vec::new();
+        for token in [&primary, &peer] {
+            let session = admit_native_session(&public, &native, token).await?;
+            let (status, identity) = call(&public, id_path, Some(token), None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(identity["principal"], principal);
+            assert_eq!(
+                identity["authentication"]["credential_id"],
+                session["authentication_id"]
+            );
+            assert_eq!(identity["authentication"]["method"], "oidc_access_token");
+            assert_eq!(identity["contexts_complete"], false);
+            let offered = identity["contexts"].as_array().unwrap();
+            assert_eq!(offered.len(), 1);
+            assert_eq!(offered[0]["tenant_id"], "tenant-a");
+            assert_eq!(offered[0]["capabilities"], json!(["read_metadata"]));
+            let operations = offered[0]["operations"].as_array().unwrap();
+            for (operation, availability) in [
+                ("resources_read", "available"),
+                ("events_read_metadata", "profile_unavailable"),
+            ] {
+                assert_eq!(
+                    operations
+                        .iter()
+                        .find(|entry| entry["operation"] == operation)
+                        .unwrap()["availability"],
+                    availability
+                );
+            }
+            assert!(identity.get("read_profiles").is_none());
+            contexts.push(offered[0]["id"].as_str().unwrap().to_owned());
+            sessions.push(session);
+        }
+        let (status, page) = read_resources(&public, &primary, &contexts[0]).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(
+            read_resources(&public, &peer, &contexts[0]).await?.0,
+            StatusCode::OK
+        );
+        let events = call_with_context(
+            &public,
+            "/api/v1/human/events?limit=1",
+            Some(&primary),
+            None,
+            Some(&contexts[0]),
+        )
+        .await?;
+        assert_eq!(events.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(events.1.get("items").is_none());
+        let close = Some(
+            json!({"version":1,"authentication_id":sessions[0]["authentication_id"],"generation":sessions[0]["generation"]}),
+        );
+        assert_eq!(
+            call(&public, "/auth/oidc/logout", Some(&primary), close.clone())
+                .await?
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (_, wrong) = call(&native, "/auth/oidc/logout", Some(&peer), close.clone()).await?;
+        assert_eq!(wrong["local_session"], "unknown");
+        let (status, result) = call(&native, "/auth/oidc/logout", Some(&primary), close).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            result,
+            json!({"version":1,"local_session":"closed","audit":"recorded","provider_logout":"not_attempted"})
+        );
+        assert_ne!(
+            call(&public, id_path, Some(&primary), None).await?.0,
+            StatusCode::OK
+        );
+        let stale = read_resources(&public, &primary, &contexts[0]).await?;
+        assert_ne!(stale.0, StatusCode::OK);
+        assert!(stale.1.get("items").is_none() && stale.1.get("read_receipt").is_none());
+        assert_eq!(
+            read_resources(&public, &peer, &contexts[1]).await?.0,
+            StatusCode::OK
+        );
+        let operator = controlled::signed_token(
+            &issuer,
+            &client,
+            "membership-operator",
+            None,
+            &["membership-operator"],
+            "operator",
+            300,
+        );
+        admit_native_session(&public, &native, &operator).await?;
+        withdraw_reader_membership(&state, peer.clone(), operator).await;
+        let refused = read_resources(&public, &peer, &contexts[1]).await?;
+        assert_eq!(refused.0, StatusCode::FORBIDDEN);
+        assert_eq!(refused.1["error"]["code"], "context_revoked");
+        assert!(refused.1.get("items").is_none() && refused.1.get("read_receipt").is_none());
+        let refused = call(&public, id_path, Some(&peer), None).await?;
+        assert_eq!(refused.0, StatusCode::FORBIDDEN);
+        assert_eq!(refused.1["error"]["code"], "membership_required");
+        assert_eq!(
+            call(&public, "/auth/oidc/cli-profile", None, None).await?.1["native_admission_available"],
+            false
+        );
+        (
+            Uuid::parse_str(sessions[0]["authentication_id"].as_str().unwrap())?,
+            page["read_receipt"].clone(),
+        )
+    };
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            root.join("tenants/tenant-a/audit.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let event: String = db.query_row(
+            "SELECT payload FROM events WHERE kind='control.identity.access' AND id=?1",
+            [receipt["audit_event_id"].as_str().unwrap()],
+            |r| r.get(0),
+        )?;
+        let observed: Value = serde_json::from_str(&event)?;
+        assert_eq!(observed["data"]["action"], "resources");
+        assert_eq!(observed["data"]["principal"], principal);
+        assert_eq!(observed["data"]["request_id"], receipt["request_id"]);
+    }
+    let reopened = crate::setup::open_owned_gateway_fixture(&root)?;
+    reopened
+        .owned_human
+        .as_ref()
+        .unwrap()
+        .inspect_authentication_for_test(|audit, access| {
+            let current = audit.session_current_owned(access, closed_id)?.unwrap();
+            assert_eq!(
+                current.state,
+                SessionState::Closed {
+                    reason: Reason::UserRequested
+                }
+            );
+            Ok(())
+        })?;
+    assert_ne!(
+        call(
+            &crate::api::gateway_router(reopened),
+            id_path,
+            Some(&primary),
+            None
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
     Ok(())
 }

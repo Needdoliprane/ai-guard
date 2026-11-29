@@ -205,15 +205,15 @@ pub(super) async fn viewer_integrity(
     Ok(Json(report))
 }
 
-/// Synchronous, post-verification initial admission. The common write epoch
-/// pins the complete owner through Store reads and Auth5 transitions.
-pub(super) struct OwnedInitialAdmission<'a> {
+/// One synchronous authentication mutation on a retained owner. Store reads
+/// and Auth5 transitions use the same write epoch.
+pub(super) struct OwnedAuthenticationWrite<'a> {
     gateway: &'a OwnedHumanGateway,
     pub(super) epoch: HumanSourcesWriteEpoch,
     pub(super) source: &'a OwnedSourceToken,
 }
 
-impl OwnedInitialAdmission<'_> {
+impl OwnedAuthenticationWrite<'_> {
     #[cfg(test)]
     pub(super) fn observe_for_test(
         &self,
@@ -234,7 +234,7 @@ impl OwnedInitialAdmission<'_> {
     }
 
     pub(super) fn credential_collision(&self, digest: &[u8; 32]) -> bool {
-        self.gateway.candidates.entries.contains_key(digest)
+        self.gateway.credential_collision(digest)
     }
 
     pub(super) fn membership_snapshot(
@@ -326,6 +326,13 @@ impl OwnedHumanGateway {
         &self,
         operation: impl FnOnce() -> ApiResult<T>,
     ) -> ApiResult<T> {
+        self.with_authentication_read(|_| operation())
+    }
+
+    pub(super) fn with_authentication_read<T>(
+        &self,
+        operation: impl FnOnce(&AuthenticationSourceAccess<'_>) -> ApiResult<T>,
+    ) -> ApiResult<T> {
         self.check()?;
         let (audit, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
         let epoch = self.owner.try_read_epoch().map_err(|_| unavailable())?;
@@ -333,7 +340,7 @@ impl OwnedHumanGateway {
         audit
             .verify_owned(&access)
             .map_err(|_| oidc::audit_unavailable())?;
-        let value = operation()?;
+        let value = operation(&access)?;
         epoch.check().map_err(|_| unavailable())?;
         self.check()?;
         Ok(value)
@@ -352,14 +359,16 @@ impl OwnedHumanGateway {
         work(audit, &access)
     }
 
-    pub(super) fn initial_oidc_admission(&self) -> ApiResult<OwnedInitialAdmission<'_>> {
+    pub(super) fn authentication_write(&self) -> ApiResult<OwnedAuthenticationWrite<'_>> {
         self.check()?;
         let (_, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
         let epoch = self.owner.try_write_epoch().map_err(|_| unavailable())?;
         AuthenticationSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
-        // Only membership metadata is read before the Auth5 intention verifies
-        // the retained prefix and incarnation in its own write transaction.
-        Ok(OwnedInitialAdmission {
+        // Each caller's first Auth5 operation verifies the retained prefix and
+        // incarnation in its own transaction: the admission intention write,
+        // or the logout's current-binding projection read. An admission reads
+        // only tenant membership metadata under this epoch before that write.
+        Ok(OwnedAuthenticationWrite {
             gateway: self,
             epoch,
             source,
@@ -386,6 +395,10 @@ impl OwnedHumanGateway {
         self.owner.drain().await?;
         Ok(())
     }
+    pub(super) fn credential_collision(&self, digest: &[u8; 32]) -> bool {
+        self.candidates.entries.contains_key(digest)
+    }
+
     pub(super) fn source(&self, digest: &[u8; 32]) -> ApiResult<Option<usize>> {
         self.check()?;
         self.candidates

@@ -2,7 +2,7 @@ use super::registry::{
     ANONYMOUS_START_SLOTS, NATIVE_START_SLOTS, NATIVE_STARTS, VOLATILE_START_SLOTS,
 };
 use super::*;
-use crate::api::human_sources::OwnedInitialAdmission;
+use crate::api::human_sources::OwnedAuthenticationWrite;
 use crate::oidc::{OidcClientKind, OidcError, TokenBundle};
 
 #[cfg(test)]
@@ -245,7 +245,7 @@ fn membership_at(
     state: &GatewayState,
     oidc: &OidcGateway,
     access: &VerifiedAccess,
-    owned: Option<(&OwnedInitialAdmission<'_>, &[String])>,
+    owned: Option<(&OwnedAuthenticationWrite<'_>, &[String])>,
 ) -> ApiResult<BTreeSet<HumanCapabilityV1>> {
     let principal = PrincipalRefV1::HumanOidc {
         issuer: access.issuer().into(),
@@ -567,7 +567,7 @@ fn membership_capacity_candidates(
     oidc: &OidcGateway,
     access: &VerifiedAccess,
     principal: &PrincipalRefV1,
-    owned: Option<&OwnedInitialAdmission<'_>>,
+    owned: Option<&OwnedAuthenticationWrite<'_>>,
 ) -> MembershipCapacityObservation {
     let ceiling = match oidc.config.mapping.capabilities(access.claims()) {
         Ok(ceiling) => ceiling,
@@ -655,7 +655,7 @@ fn subject_capacity() -> (StatusCode, Json<Value>) {
 }
 fn append_initial_result(
     oidc: &OidcGateway,
-    owned: Option<&OwnedInitialAdmission<'_>>,
+    owned: Option<&OwnedAuthenticationWrite<'_>>,
     record: AuthenticationRecordV1,
 ) -> anyhow::Result<AuthenticationReceiptV1> {
     match owned {
@@ -675,7 +675,7 @@ fn append_initial_result(
 
 fn fail_initial(
     oidc: &OidcGateway,
-    owned: Option<&OwnedInitialAdmission<'_>>,
+    owned: Option<&OwnedAuthenticationWrite<'_>>,
     record: AuthenticationRecordV1,
     receipt: AuthenticationReceiptV1,
     error: (StatusCode, Json<Value>),
@@ -698,7 +698,7 @@ fn fail_initial(
 
 fn fail_accounting_preflight(
     oidc: &OidcGateway,
-    owned: Option<&OwnedInitialAdmission<'_>>,
+    owned: Option<&OwnedAuthenticationWrite<'_>>,
     record: AuthenticationRecordV1,
     receipt: AuthenticationReceiptV1,
     error: (StatusCode, Json<Value>),
@@ -784,7 +784,7 @@ fn install_until(
                 && native_deadline.is_some()
                 && oidc.partitioned_capacity =>
         {
-            Some(gateway.initial_oidc_admission()?)
+            Some(gateway.authentication_write()?)
         }
         Some(_) => return Err(human_sources::unavailable()),
         None => None,
@@ -2970,6 +2970,89 @@ enum LogoutPreparation {
     Complete(Json<Value>),
     Ready(Box<LogoutReady>),
 }
+fn owned_native_logout(
+    state: &GatewayState,
+    owned: &human_sources::OwnedHumanGateway,
+    oidc: &OidcGateway,
+    headers: &HeaderMap,
+    body: Logout,
+    raw: Option<&str>,
+) -> ApiResult<Json<Value>> {
+    native(headers)?;
+    let key = body.authentication_id.to_string();
+    let session = {
+        let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
+        let Some(current) = registry.sessions.get(&key).filter(|session| {
+            session.binding.kind == SessionKind::NativeCli
+                && session.binding.generation == body.generation
+                && raw.is_some_and(|raw| {
+                    session.proof.digest == raw_digest(raw)
+                        && session.binding.access_fingerprint == Fingerprint::access_token(raw)
+                })
+        }) else {
+            return Ok(Json(
+                json!({"version":1,"local_session":"unknown","provider_logout":"not_attempted","audit":"unavailable"}),
+            ));
+        };
+        // Refresh and its specific logout settlement remain gated on this profile.
+        if current.rotating || current.pending_refresh.is_some() {
+            return Err(human_sources::unavailable());
+        }
+        let session = registry.sessions.remove(&key).ok_or_else(conflict)?;
+        registry
+            .native
+            .retain(|_, intent| intent.session_id != body.authentication_id);
+        session
+    };
+    state.human.retire_oidc_contexts(&session.proof);
+    let close = || -> ApiResult<()> {
+        let write = owned.authentication_write()?;
+        let access = crate::audit::authentication::AuthenticationSourceAccess::write(
+            &write.epoch,
+            write.source,
+        )
+        .map_err(audit_failure)?;
+        oidc.active_binding_at(&session.binding, Some(&access))?;
+        let intention = record(
+            oidc,
+            Action::Logout,
+            session.binding.session_id,
+            &session.binding.client_id,
+            Some(session.binding.principal.clone()),
+            None,
+            Uuid::new_v4(),
+        );
+        let receipt = oidc
+            .audit
+            .append_typed_owned(&write.epoch, write.source, intention.clone())
+            .map_err(audit_failure)?;
+        oidc.audit
+            .close_session_owned(
+                &write.epoch,
+                write.source,
+                result(
+                    intention,
+                    receipt,
+                    Outcome::Succeeded,
+                    Reason::UserRequested,
+                    Some(session.binding.principal),
+                ),
+                session.binding.generation,
+                session.binding.access_fingerprint,
+            )
+            .map_err(audit_failure)?;
+        write.check()
+    };
+    let audit = if close().is_ok() {
+        "recorded"
+    } else {
+        "unavailable"
+    };
+    Ok(Json(
+        json!({"version":1,"local_session":"closed","provider_logout":"not_attempted","audit":audit}),
+    ))
+}
+
 pub(super) async fn logout(
     State(state): State<GatewayState>,
     request: Request,
@@ -2980,6 +3063,18 @@ pub(super) async fn logout(
     let body: Logout = json_body(request).await?;
     if body.version != 1 || body.generation == 0 {
         return Err(invalid_request());
+    }
+    if state.owned_human.is_some() {
+        return state
+            .blocking_identity(move |state| {
+                let owned = state
+                    .owned_human
+                    .as_ref()
+                    .ok_or_else(human_sources::unavailable)?;
+                let oidc = configured(&state)?;
+                owned_native_logout(&state, owned, &oidc, &headers, body, raw.as_deref())
+            })
+            .await;
     }
     let prepared = state.blocking_identity(move |state| {
     let oidc = configured(&state)?;
