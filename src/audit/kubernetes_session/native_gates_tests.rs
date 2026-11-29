@@ -168,8 +168,12 @@ impl Native {
             for suffix in ["-journal", "-wal", "-shm"] {
                 let mut name = descriptor.storage_binding.path().into_os_string();
                 name.push(suffix);
+                // No entry of that name at all, a dangling link included.
                 assert!(
-                    !std::path::Path::new(&name).exists(),
+                    matches!(
+                        std::fs::symlink_metadata(&name),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    ),
                     "a SQLite companion {suffix} remains before the reopen"
                 );
             }
