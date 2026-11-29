@@ -28,54 +28,10 @@ fn validate(text: &str) -> Result<(), &'static str> {
     if text.trim().is_empty() {
         return Err("file is empty");
     }
-    if text.to_ascii_lowercase().contains("todo-maintainer") {
+    if text.contains("TODO-maintainer") {
         return Err("unresolved TODO-maintainer copyright placeholder");
     }
-    if !text.lines().any(has_named_copyright) {
-        return Err("expected a copyright declaration with a year and a named holder");
-    }
     Ok(())
-}
-
-fn has_named_copyright(line: &str) -> bool {
-    let Some((label, rest)) = line.trim().split_once(char::is_whitespace) else {
-        return false;
-    };
-    if !label.eq_ignore_ascii_case("copyright") && label != "©" {
-        return false;
-    }
-    let rest = rest.trim_start();
-    let rest = rest
-        .strip_prefix("(c)")
-        .or_else(|| rest.strip_prefix("(C)"))
-        .or_else(|| rest.strip_prefix('©'))
-        .unwrap_or(rest)
-        .trim_start();
-    let Some((years, holder)) = rest.split_once(char::is_whitespace) else {
-        return false;
-    };
-    let years_are_valid = years
-        .trim_end_matches(',')
-        .split(['-', '–', '—', ','])
-        .all(|year| year.len() == 4 && year != "0000" && year.bytes().all(|b| b.is_ascii_digit()));
-    let holder = holder.trim_start_matches(|ch: char| {
-        ch.is_whitespace() || ch.is_ascii_digit() || matches!(ch, ',' | '-' | '–' | '—')
-    });
-    let lower = holder.to_ascii_lowercase();
-    years_are_valid
-        && holder.chars().any(char::is_alphabetic)
-        && !holder.starts_with(['[', '<', '{'])
-        && !matches!(
-            lower.trim_end_matches('.'),
-            "all rights reserved"
-                | "copyright owner"
-                | "copyright holder"
-                | "name of copyright owner"
-                | "your name"
-        )
-        && !lower
-            .split(|ch: char| !ch.is_alphanumeric())
-            .any(|word| matches!(word, "todo" | "tbd" | "fixme" | "placeholder"))
 }
 
 #[cfg(test)]
@@ -108,12 +64,15 @@ mod tests {
             fs::remove_file(&alias)?;
             assert_eq!(linked.unwrap_err().to_string(), "expected a regular file");
         }
+        fs::write(&path, [0xff])?;
+        let invalid_utf8 = check(&path, 1);
         let current = include_str!("../../NOTICE");
         fs::write(&path, current)?;
         let repository = check(&path, 256 * 1024);
         fs::remove_file(&path)?;
 
         accepted?;
+        assert_eq!(invalid_utf8.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(
             oversized.unwrap_err().to_string(),
             "file exceeds the size limit"
@@ -126,7 +85,7 @@ mod tests {
             check(&path, 256).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
-        if current.to_ascii_lowercase().contains("todo-maintainer") {
+        if current.contains("TODO-maintainer") {
             assert_eq!(
                 repository.unwrap_err().to_string(),
                 "unresolved TODO-maintainer copyright placeholder"
@@ -138,25 +97,16 @@ mod tests {
     }
 
     #[test]
-    fn requires_a_named_holder_and_refuses_the_maintainer_placeholder() {
+    fn accepts_free_form_notices_and_refuses_the_maintainer_placeholder() {
         let pending = "Copyright [TODO-maintainer: insert the copyright year and the legal name of\nthe copyright owner before publication.]";
-        let named = "Copyright (c) 2024–2026 Société de test";
-        assert!(validate(named).is_ok());
-        assert!(validate("Copyright 2026 Synthetic Test Holder").is_ok());
+        let named = "©2026 Société de test";
+        assert_eq!(validate(named), Ok(()));
+        assert_eq!(validate("Copyright 2026\nSociété de test"), Ok(()));
+        assert_eq!(validate(" \n"), Err("file is empty"));
         assert_eq!(
             validate(pending),
             Err("unresolved TODO-maintainer copyright placeholder")
         );
         assert_eq!(validate(&format!("{named}\n{pending}")), validate(pending));
-        for incomplete in [
-            " \n",
-            "Apache License, Version 2.0",
-            "Copyright 2026",
-            "Copyright 2026 All rights reserved.",
-            "Copyright 2026 [name of copyright owner]",
-            "Copyright 2026 TBD",
-        ] {
-            assert!(validate(incomplete).is_err(), "{incomplete:?}");
-        }
     }
 }

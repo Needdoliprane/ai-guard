@@ -128,6 +128,7 @@ jobs:
 
           mkdir -m 700 "$RUNNER_TEMP/private" "$RUNNER_TEMP/private/tmp" "$RUNNER_TEMP/private/parent"
           export TMPDIR="$RUNNER_TEMP/private/tmp"
+          git show --no-textconv "$RELEASE_SHA:NOTICE" > "$RUNNER_TEMP/private/project-NOTICE"
           name="ai-guard-$RELEASE_TAG-release-metadata"
           package="$RUNNER_TEMP/package/$name"
           assets="$RUNNER_TEMP/release-assets"
@@ -141,7 +142,8 @@ jobs:
           jq -e --arg version "${RELEASE_TAG#v}" '
             .bomFormat == "CycloneDX" and .specVersion == "1.6" and .metadata.component.version == $version
           ' "$package/manifest/sbom.cdx.json" >/dev/null
-          install -m 0644 LICENSE NOTICE "$package/"
+          install -m 0644 LICENSE "$package/"
+          install -m 0644 "$RUNNER_TEMP/private/project-NOTICE" "$package/NOTICE"
           printf 'tag=%s\ncommit=%s\nrun=%s\nrepository=%s\n' \
             "$RELEASE_TAG" "$RELEASE_SHA" "$GITHUB_RUN_ID" "$GITHUB_REPOSITORY" > "$package/BUILD-INFO"
           COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/package" -czf "$assets/$name.tar.gz" "$name"
@@ -152,8 +154,8 @@ jobs:
             test -s "$file"
             shasum -a 256 "$file" > "$file.sha256"
           done
-      - name: Check third-party licences for release
-        run: cargo run --quiet --locked --offline --example third_party_notices -- check --for-release --project-notice NOTICE --allowed .github/third-party-license-expressions.txt
+      - name: Check release notices and third-party licences
+        run: cargo run --quiet --locked --offline --example third_party_notices -- check --for-release --project-notice "$RUNNER_TEMP/private/project-NOTICE" --allowed .github/third-party-license-expressions.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-metadata

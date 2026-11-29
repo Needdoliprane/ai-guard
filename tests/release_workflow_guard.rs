@@ -462,17 +462,39 @@ fn release_checks_and_packages_notices_without_missing_text_exceptions() {
     let release = workflow("release.yaml");
     let metadata = run_blocks(&job(&release, "metadata")).join("\n");
     assert!(metadata.contains(
-        "--example third_party_notices -- check --for-release --project-notice NOTICE --allowed"
+        "--example third_party_notices -- check --for-release --project-notice \"$RUNNER_TEMP/private/project-NOTICE\" --allowed"
     ));
+    assert!(metadata.contains(
+        "git show --no-textconv \"$RELEASE_SHA:NOTICE\" > \"$RUNNER_TEMP/private/project-NOTICE\""
+    ));
+    assert!(
+        metadata.contains(
+            "install -m 0644 \"$RUNNER_TEMP/private/project-NOTICE\" \"$package/NOTICE\""
+        )
+    );
     let build = run_blocks(&job(&release, "build")).join("\n");
     assert!(build.contains("--example third_party_notices -- notices --for-release --allowed"));
 
     let transfer = workflow("g12-transfer.yaml");
-    for (workflow, final_job) in [(&release, "draft"), (&transfer, "transfer")] {
-        let metadata = run_blocks(&job(workflow, "metadata")).join("\n");
+    let transfer_metadata = run_blocks(&job(&transfer, "metadata")).join("\n");
+    assert!(transfer_metadata.contains("install -m 0644 LICENSE NOTICE"));
+    for (workflow, selected_commit, final_job) in [
+        (&release, "$GITHUB_SHA", "draft"),
+        (&transfer, "$SOURCE_SHA", "transfer"),
+    ] {
+        let verify = job(workflow, "verify");
+        let final_job = job(workflow, final_job);
         let build = run_blocks(&job(workflow, "build")).join("\n");
-        let final_checks = run_blocks(&job(workflow, final_job)).join("\n");
-        assert!(metadata.contains("install -m 0644 LICENSE NOTICE"));
+        let final_checks = run_blocks(&final_job).join("\n");
+        assert!(verify.iter().any(|line| {
+            line.trim() == "notice_sha256: ${{ steps.gate.outputs.notice_sha256 }}"
+        }));
+        assert!(run_blocks(&verify).join("\n").contains(&format!(
+            "git show --no-textconv \"{selected_commit}:NOTICE\" | shasum -a 256"
+        )));
+        assert!(final_job.iter().any(|line| {
+            line.trim() == "NOTICE_SHA256: ${{ needs.verify.outputs.notice_sha256 }}"
+        }));
         assert!(build.contains("install -m 0644 LICENSE NOTICE"));
         assert!(build.contains("install -m 0644 ../LICENSE ../NOTICE"));
         assert!(final_checks.contains("\"$name/NOTICE\" | shasum -a 256"));

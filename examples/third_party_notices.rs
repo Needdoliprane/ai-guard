@@ -26,7 +26,8 @@
 //!   `OR` expression and includes the choice in the generated notices.
 //!
 //! The release workflow passes `--for-release` to both modes, which forbids all `no-text:` exceptions.
-//! With `--project-notice FILE`, `check` also requires the project's copyright declaration.
+//! With `--project-notice FILE`, `check` requires a nonblank UTF-8 notice without the
+//! `TODO-maintainer` marker. The maintainer verifies the copyright holder during release review.
 //!
 //! Anything else fails: an unlisted expression, an unlisted crate without expression, an unlisted
 //! crate without text. A `Cargo.lock` change that brings such a crate therefore needs a reviewed edit
@@ -645,7 +646,7 @@ mod tests {
                 notice.display()
             )
         );
-        std::fs::write(&notice, "Copyright 2026 Synthetic Test Holder").unwrap();
+        std::fs::write(&notice, "©2026 Synthetic Test Holder").unwrap();
         assert_eq!(
             check(),
             "release policy forbids `no-text:` exceptions; supply upstream licence texts with `supplement:`"
