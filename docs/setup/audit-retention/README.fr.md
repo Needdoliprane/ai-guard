@@ -75,7 +75,7 @@ OWNED=(--human-sources-manifest "$MANIFEST" --human-credentials-envelope "$ENVEL
 # Avec OIDC sélectionné, ajouter : --oidc-config "$OIDC" --human-oidc-mapping-revision "$MAPPING_REVISION"
 ```
 
-L’ouverture des sources possédées enregistre une incarnation de démarrage dans chaque source, comme un démarrage du gateway, et prend les verrous du propriétaire : un gateway en marche fait refuser la commande. Chaque commande sur une base native exige donc `--confirm-control-stopped` ; `plan`, `verify` et `export` n’ont aucun effet de rétention mais ne sont pas en lecture seule. Passer le `--max-events` du gateway ; le plafond de charge utile est celui de la configuration possédée, `--audit-max-bytes` est donc refusé avec ces options.
+L’ouverture des sources possédées enregistre une incarnation de démarrage dans chaque source, comme un démarrage du gateway, et garde les verrous du propriétaire pendant toute la commande. Ces verrous sont exclusifs et pris sans attente : une commande lancée pendant qu’un gateway ou une autre commande les tient est refusée aussitôt avec `owned_sources_busy`, et un gateway démarré pendant une commande est refusé à son démarrage. Une longue copie ou archive ne bloque donc jamais un gateway vivant ; elle ne s’exécute que contrôle arrêté. Chaque commande sur une base native exige donc `--confirm-control-stopped` ; `plan`, `verify` et `export` n’ont aucun effet de rétention mais ne sont pas en lecture seule. Passer le `--max-events` du gateway ; le plafond de charge utile est celui de la configuration possédée, `--audit-max-bytes` est donc refusé avec ces options.
 
 ```sh
 agentsandbox audit-retention plan --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
@@ -195,6 +195,7 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 | `archive_destination_reserved` | L’archive partage le parent physique de SQLite et son nom est réservé par SQLite ou contient des caractères hors ASCII | Choisir un nom ASCII en dehors de l’espace de noms SQLite ou un autre parent privé |
 | `archive_write_failed`, `archive_unverified` | L’archive n’a pas pu être écrite ou vérifiée | Conserver le répertoire pour le diagnostic et exécuter `verify` avant un nouvel `apply` |
 | `retention_commit_unconfirmed` | L’archive est complète et le commit de la base reste indéterminé, par exemple après un epoch d’écriture expiré | Conserver l’archive et relancer la même commande : elle restitue le reçu si le segment a été validé, ou refuse `archive_destination_not_new` sinon ; exécuter alors `verify` et appliquer un segment plus court dans un nouveau répertoire |
+| `owned_sources_busy` | Un gateway en marche ou une autre commande de maintenance tient les sources possédées | Rien n’a été ouvert ; l’arrêter, puis recommencer |
 | `live_head_moved` | La tête vivante a changé entre deux epochs d’une même commande | Rien n’a été récupéré ; arrêter le contrôle et recommencer |
 | `backup_source_mismatch` | L’ancre durable de la copie nomme une autre installation ou une autre source que prévu | Utiliser une autre copie de la sauvegarde |
 | `reclaim_referenced_event` | Une projection référence un événement choisi pour la récupération | Rien n’a été récupéré ; le signaler comme défaut |

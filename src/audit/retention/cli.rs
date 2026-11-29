@@ -322,7 +322,7 @@ impl OwnedTenant {
             (1..=1_000_000).contains(&max_events),
             RetentionFailure::new(code::RANGE_INVALID, "--max-events must be 1 to 1000000")
         );
-        let bundle = opener(owned, max_events)?;
+        let bundle = opener(owned, max_events).map_err(busy_refusal)?;
         let mut matching = bundle.owner.closure().sources.iter().filter(|source| {
             source.kind == HumanSourceKindV1::TenantStore
                 && source.tenant_id.as_deref() == Some(tenant_id)
@@ -356,6 +356,22 @@ impl OwnedTenant {
         };
         work(&self.bundle.stores[&self.source_id], &epochs)
     }
+}
+
+/// The owner locks are exclusive and taken without waiting: a running
+/// gateway, or another maintenance command, makes the opening refuse at once.
+fn busy_refusal(error: anyhow::Error) -> anyhow::Error {
+    let contended = Some(&crate::human_authority::HumanAuthorityFailure::OwnerContended);
+    if error.chain().any(|cause| {
+        cause.downcast_ref::<crate::human_authority::HumanAuthorityFailure>() == contended
+    }) {
+        return RetentionFailure::new(
+            code::OWNED_SOURCES_BUSY,
+            "a running gateway or another maintenance command holds the owned sources; stop it, then retry",
+        )
+        .into();
+    }
+    error
 }
 
 fn owned(args: &StoreArgs) -> bool {

@@ -47,6 +47,8 @@ pub mod code {
     pub const CONTROL_STOP_REQUIRED: &str = "control_stop_attestation_required";
     /// The head read under one epoch differs under the next one.
     pub const LIVE_HEAD_MOVED: &str = "live_head_moved";
+    /// The owner locks are held by a running gateway or another command.
+    pub const OWNED_SOURCES_BUSY: &str = "owned_sources_busy";
     /// The owned sources hold no tenant Store for the selected tenant.
     pub const OWNED_TENANT_MISSING: &str = "owned_tenant_source_missing";
     /// R12 verified backup of a native Store (`audit-backup`).

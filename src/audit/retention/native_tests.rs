@@ -768,6 +768,64 @@ fn fill(opened: &NativeOpened, payload: Option<u64>) -> (usize, bool) {
     (filled, true)
 }
 
+/// While a command holds the owned sources (here during a backup of the
+/// large Store, after its copy), a gateway start is refused at once: the
+/// owner locks are exclusive and taken without waiting, so the Store lock
+/// held by a long copy never stalls a gateway. Returns the refusal time.
+fn gateway_start_refused_during_a_backup(fixture: &NativeFixture, homes: &Path) -> f64 {
+    let opened = fixture.open();
+    let mut refusal = None;
+    let directory = homes.join("backup-held");
+    owned(&opened, "A", |store, epochs| {
+        store.create_audit_backup_observed(epochs, &directory, || {
+            let started = std::time::Instant::now();
+            let refused =
+                crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite(
+                    fixture.owned_request().0,
+                )
+                .err()
+                .expect("a second owner opened the held sources");
+            let contended = Some(&crate::human_authority::HumanAuthorityFailure::OwnerContended);
+            assert!(refused.chain().any(|cause| {
+                cause.downcast_ref::<crate::human_authority::HumanAuthorityFailure>() == contended
+            }));
+            refusal = Some(started.elapsed().as_secs_f64());
+            Ok(())
+        })
+    })
+    .unwrap();
+    let seconds = refusal.unwrap();
+    assert!(seconds < 5.0, "gateway refusal took {seconds} s");
+    seconds
+}
+
+/// A command started while the sources are held (here by a running
+/// owner) is refused at once with a closed, retryable code and no effect.
+fn offline_command_refused_while_held(fixture: &NativeFixture, homes: &Path) -> f64 {
+    let gateway = fixture.open();
+    let before = head(&gateway, "A");
+    let backup = homes.join("backup-refused").display().to_string();
+    let (exit, refused, seconds) = offline(
+        fixture,
+        &[
+            "audit-backup",
+            "create",
+            "--backup-dir",
+            &backup,
+            "--confirm-control-stopped",
+        ],
+    );
+    assert_eq!(
+        (exit, refused["code"].as_str()),
+        (2, Some("owned_sources_busy")),
+        "{refused}"
+    );
+    assert!(seconds < 5.0, "command refusal took {seconds} s");
+    assert!(!homes.join("backup-refused").exists());
+    assert_eq!(head(&gateway, "A"), before);
+    seconds
+}
+
 /// Plan, apply and verify a segment, then create and verify a backup, all
 /// through the offline commands on a closed native installation. Every
 /// phase held under an epoch must stay below its 2 s bound, otherwise the
@@ -854,6 +912,14 @@ fn offline_commands_recover(fixture: &NativeFixture, homes: &Path) -> Vec<(&'sta
         "{checked}"
     );
     times.push(("backup_verify", seconds));
+    times.push((
+        "command_refused_while_held",
+        offline_command_refused_while_held(fixture, homes),
+    ));
+    times.push((
+        "gateway_refused_during_backup",
+        gateway_start_refused_during_a_backup(fixture, homes),
+    ));
     for (_, seconds) in &times {
         assert!(*seconds < 600.0, "offline command durations: {times:?}");
     }

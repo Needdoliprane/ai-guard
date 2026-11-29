@@ -75,7 +75,7 @@ OWNED=(--human-sources-manifest "$MANIFEST" --human-credentials-envelope "$ENVEL
 # With OIDC selected, also: --oidc-config "$OIDC" --human-oidc-mapping-revision "$MAPPING_REVISION"
 ```
 
-Opening the owned sources records a startup incarnation in every source, as a gateway start does, and holds the owner locks: a running gateway makes the command refuse. Every command on a native Store therefore requires `--confirm-control-stopped`; `plan`, `verify` and `export` have no retention effect but are not read-only. Pass the gateway's `--max-events`; the payload cap is the one of the owned configuration, so `--audit-max-bytes` is refused with these options.
+Opening the owned sources records a startup incarnation in every source, as a gateway start does, and holds the owner locks for the whole command. These locks are exclusive and taken without waiting: a command started while a gateway or another command holds them refuses at once with `owned_sources_busy`, and a gateway started during a command refuses at its startup. A long copy or archive therefore never stalls a live gateway; it runs only with the control stopped. Every command on a native Store therefore requires `--confirm-control-stopped`; `plan`, `verify` and `export` have no retention effect but are not read-only. Pass the gateway's `--max-events`; the payload cap is the one of the owned configuration, so `--audit-max-bytes` is refused with these options.
 
 ```sh
 agentsandbox audit-retention plan --tenant-id "$TENANT" "${OWNED[@]}" --policy "$POLICY" \
@@ -195,6 +195,7 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 | `archive_destination_reserved` | The archive shares the physical SQLite parent and its name is reserved by SQLite or uses non-ASCII characters | Choose an ASCII name outside the SQLite namespace or another private parent |
 | `archive_write_failed`, `archive_unverified` | The archive could not be written or verified | Keep the directory for diagnosis and run `verify` before applying again |
 | `retention_commit_unconfirmed` | The archive is complete and the database did not confirm the commit, for example after an expired write epoch | Keep the archive and retry the same command: it returns the receipt if the segment was committed, or refuses `archive_destination_not_new` if it was not; then run `verify` and apply a shorter segment into a new directory |
+| `owned_sources_busy` | A running gateway or another maintenance command holds the owned sources | Nothing was opened; stop it, then retry |
 | `live_head_moved` | The live head changed between two epochs of one command | Nothing was reclaimed; stop the control and retry |
 | `backup_source_mismatch` | The copy's durable anchor names another installation or source than expected | Use another copy of the backup |
 | `reclaim_referenced_event` | A projection references an event selected for reclaim | Nothing was reclaimed; report it as a defect |
