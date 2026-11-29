@@ -736,6 +736,50 @@ mod native_oidc {
         }
     }
 
+    #[test]
+    fn https_setup_confirms_a_visible_rename_without_reopening_sources() -> Result<()> {
+        let temporary = parent();
+        let root = temporary.path().join("installation");
+        let input = input()?;
+        crate::control_fs::publication::FAIL_AFTER_RENAME.with(|cut| cut.set(true));
+        let failure = storage::prepare(input.clone(), &root).unwrap_err();
+        assert!(failure.chain().any(|cause| {
+            cause.to_string() == "native setup closure publication durability is unknown"
+        }));
+
+        let manifest = root.join("closure/manifest.json");
+        let closure = HumanAuthorityClosureV1::from_bytes(&fs::read(&manifest)?)?;
+        let owner = check_committed_setup(&root, &input, &closure)?;
+        let mut files = vec![
+            manifest,
+            root.join("closure/setup-completion.json"),
+            root.join("completion.json"),
+            root.join("preparation.json"),
+        ];
+        for source in &closure.sources {
+            let main = source.storage_binding.path();
+            for suffix in ["-journal", "-wal", "-shm"] {
+                let mut companion = main.as_os_str().to_os_string();
+                companion.push(suffix);
+                files.push(companion.into());
+            }
+            files.push(main);
+        }
+        let before = files
+            .iter()
+            .map(|path| fingerprint(path))
+            .collect::<Result<Vec<_>>>()?;
+
+        assert_eq!(storage::resume(&root)?, root);
+        for (path, expected) in files.iter().zip(before) {
+            assert_eq!(fingerprint(path)?, expected);
+        }
+        for source in &closure.sources {
+            assert_eq!(durable_incarnation(source)?, (owner, 1));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn interrupted_https_setup_preserves_committed_sources_and_refuses_to_publish_on_retry()
     -> Result<()> {
