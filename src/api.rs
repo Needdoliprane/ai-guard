@@ -268,7 +268,8 @@ impl TenantState {
         Self::new(tenant.tenant_id, tenant.store, shared_io)
     }
 
-    /// A tenant without technical credentials: an owned MySQL tenant.
+    /// The served state of one tenant. Its runner/viewer credentials, when it
+    /// has any, live in the credential index; an owned MySQL tenant has none.
     fn new(tenant_id: String, store: TenantStore, shared_io: Arc<store_io::Gate>) -> Self {
         Self {
             tenant_id,
@@ -1196,7 +1197,7 @@ async fn ingest_batch(
         .await
 }
 
-fn reserved_ingestion_kind(kind: &str) -> bool {
+pub(crate) fn reserved_ingestion_kind(kind: &str) -> bool {
     crate::audit::D5_CONTROL_EVENT_KINDS.contains(&kind)
         || crate::relay::admission::reserved_kind(kind)
         || [

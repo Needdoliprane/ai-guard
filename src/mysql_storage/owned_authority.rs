@@ -19,33 +19,64 @@ const UNUSED_PROJECTIONS: [(&str, u16); 6] = [
     ("egress_policy_operations", 15),
     ("egress_policy_reservations", 15),
 ];
-const UNSUPPORTED_NAMESPACES: [&str; 4] = [
-    "control.egress_policy",
-    "control.egress_channel",
-    "control.egress_context",
-    "control.egress_flow",
+/// Namespaces that only trusted control writes: those that gateway
+/// ingestion reserves (`api::reserved_ingestion_kind`) and the broker
+/// control kinds.
+const RESERVED_NAMESPACES: [&str; 7] = [
+    "control",
+    "security.decision",
+    "worker",
+    "usage.allocation",
+    "egress",
+    "relay_channel",
+    "broker",
 ];
 
-/// The owned MySQL source holds a row or an event of a projection it does
-/// not use yet.
+/// Reserved namespaces whose every kind the owned MySQL replay verifies
+/// through its own projection replay.
+const SUPPORTED_NAMESPACES: [&str; 3] = [
+    "control.identity",
+    "control.workload",
+    "control.broker_registry",
+];
+
+/// The owned MySQL source holds an event or a row that an owned MySQL tenant
+/// does not support: a runner Review binding, an egress policy or decision,
+/// or a reserved kind that this replay does not verify.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnsupportedOwnedProjection;
 impl std::fmt::Display for UnsupportedOwnedProjection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "MySQL owned source holds a runner Review binding or an egress policy, which an owned MySQL tenant does not use; preserve the source",
+            "MySQL owned source holds a runner Review binding, an egress record or a control event kind that an owned MySQL tenant does not support; preserve the source",
         )
     }
 }
 impl std::error::Error for UnsupportedOwnedProjection {}
 
-/// A Review authority event other than an incarnation, or an egress event.
+fn reserved(kind: &str) -> bool {
+    RESERVED_NAMESPACES
+        .iter()
+        .any(|namespace| crate::model::event_kind_in_namespace(kind, namespace))
+}
+
+/// Allow-list of the reserved kinds that the owned MySQL replay verifies at
+/// a position other than the origin (sequences 1 and 2). Any other reserved
+/// kind, including an unknown one, is refused; ordinary business kinds pass.
 pub(super) fn is_unsupported_control_event(kind: &str) -> bool {
-    (crate::model::event_kind_in_namespace(kind, "control.review_authority")
-        && !crate::audit::owned_mysql_authority::is_incarnation(kind))
-        || UNSUPPORTED_NAMESPACES
+    let supported = [
+        crate::audit::supervision_genesis::KIND,
+        super::worker::KIND,
+        crate::audit::supervision_admission::KIND,
+        crate::audit::decision_codec::KIND,
+        crate::audit::RETIREMENT_RESUME_EVENT_KIND,
+    ]
+    .contains(&kind)
+        || crate::audit::owned_mysql_authority::is_incarnation(kind)
+        || SUPPORTED_NAMESPACES
             .iter()
-            .any(|namespace| crate::model::event_kind_in_namespace(kind, namespace))
+            .any(|namespace| crate::model::event_kind_in_namespace(kind, namespace));
+    reserved(kind) && !supported
 }
 
 /// Each unused projection of the selected format is empty in this snapshot.
@@ -188,10 +219,12 @@ pub(super) async fn persist(
 
 #[cfg(test)]
 mod tests {
-    use super::{OwnedAuthorityRowV1, ProjectionColumns, is_unsupported_control_event, matches};
+    use super::{
+        OwnedAuthorityRowV1, ProjectionColumns, is_unsupported_control_event, matches, reserved,
+    };
 
     #[test]
-    fn an_owned_mysql_history_refuses_runner_bindings_and_egress_events() {
+    fn an_owned_mysql_history_allows_only_the_reserved_kinds_it_verifies() {
         for kind in [
             "control.review_authority.binding",
             "control.review_authority.genesis",
@@ -199,6 +232,20 @@ mod tests {
             "control.egress_channel.claimed",
             "control.egress_context.refused",
             "control.egress_flow.genesis",
+            // An egress decision (`egress_decisions::NAMESPACE`).
+            "egress.decision",
+            "egress",
+            // An unknown reserved kind, or a case variant of a known one.
+            "control.unknown.kind",
+            "Control.Worker.Transition",
+            // The origin kinds outside their sequences.
+            "control.mysql.audit.genesis",
+            "control.mysql.owned.source_anchor",
+            "security.decision.extra",
+            "worker.started",
+            "usage.allocation.closed",
+            "relay_channel.opened",
+            "broker.retirement.pending",
         ] {
             assert!(is_unsupported_control_event(kind), "{kind}");
         }
@@ -207,9 +254,39 @@ mod tests {
             "control.identity.mutation",
             "control.workload.genesis",
             "control.broker_registry.genesis",
+            "control.supervision.genesis",
+            "control.supervision.transition",
+            "control.worker.transition",
+            "security.decision",
+            "broker.retirement.resume.requested",
             "qa.g06.owned.first",
+            "agent.message",
         ] {
             assert!(!is_unsupported_control_event(kind), "{kind}");
+        }
+    }
+
+    #[test]
+    fn every_kind_reserved_by_gateway_ingestion_is_reserved_by_the_owned_replay() {
+        for kind in [
+            "control.anything",
+            "security.decision",
+            "security.decision.extra",
+            "worker.started",
+            "usage.allocation",
+            "egress.decision",
+            "relay_channel.opened",
+            "broker.abandon-before-claim.requested",
+            "broker.retirement.pending",
+            "broker.retirement.final",
+            "broker.retirement.resume.requested",
+            "qa.g06.owned.first",
+            "agent.message",
+        ] {
+            assert!(
+                !crate::api::reserved_ingestion_kind(kind) || reserved(kind),
+                "{kind}"
+            );
         }
     }
 
