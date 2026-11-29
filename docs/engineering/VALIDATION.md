@@ -24,6 +24,14 @@ Le RC 1 du CLI est déduit de la propagation de l’erreur. Les parcours
 MySQL TLS et mTLS, la rétention et la restauration gardent leurs propres
 critères G06.
 
+Sur la même base, la vérification de la chaîne avec `verify-audit`
+échoue avec HTTP 503 et RC 1. Le viewer du tenant atteint la route
+d’intégrité, qui appelle le lecteur des formats antérieurs et reçoit
+`ReviewAuthorityFailure::Required` pour Store15. Le total et la tête
+de chaîne restent inconnus. Le gateway a été arrêté et joint. La commande
+et le résultat sont scellés dans le manifeste privé
+`e3cb703b2724c1dce0109179c05c59046bbaa91d1fcb5058383018138db47c5c`.
+
 ## 29 novembre 2026 — révocation en cours de consultation
 
 Le scénario `revoked` passe sur `0d87cc5a6178d9c14cde75022b17b062e23f0c3f`

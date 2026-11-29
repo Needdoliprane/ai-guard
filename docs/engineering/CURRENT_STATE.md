@@ -31,7 +31,8 @@ Les deux piles dédiées sont arrêtées.
 Sur SQLite local, deux identités nominatives de recette conservent leurs
 droits sur la même base après redémarrage du gateway. Le premier compte
 reçoit un reçu de lecture. Le second s’authentifie et conserve le refus
-de lecture lié à ses permissions.
+de lecture lié à ses permissions. `verify-audit` retourne HTTP 503 avec
+le viewer de ce Store15. Le raccord au lecteur de la chaîne reste ouvert.
 [Validation des deux comptes](VALIDATION.md#29-novembre-2026--deux-identités-après-réouverture-sqlite).
 
 ## Relevé du 28 novembre 2026
