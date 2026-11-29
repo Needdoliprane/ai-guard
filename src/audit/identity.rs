@@ -1232,10 +1232,11 @@ impl Store {
     pub(crate) fn authentication_membership_snapshot_scoped(
         &self,
         access: &HumanSourceAccess<'_>,
+        expected: HumanDiscoveryGeneration,
         principal: &PrincipalRefV1,
     ) -> anyhow::Result<AuthenticationMembershipSnapshotV1> {
         let key = principal.key()?;
-        self.with_modern_read(access, |tx| {
+        self.with_modern_discovery_read(access, expected, |tx| {
             self.authentication_membership_snapshot_checked(tx, principal, &key)
         })
     }

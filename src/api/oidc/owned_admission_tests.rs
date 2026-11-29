@@ -1,4 +1,5 @@
 use super::*;
+use crate::audit::read_test_observer::{Call, observe};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -101,6 +102,12 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
             })
         };
         let before = head()?;
+        let eligible = state
+            .tenants
+            .iter()
+            .find(|entry| entry.tenant_id == "tenant-a")
+            .unwrap();
+        let observations = observe(eligible.store.sqlite()?);
         let neighbor = state
             .tenants
             .iter()
@@ -126,15 +133,23 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
         release.send(())?;
         holder.join().expect("tenant B holder ended");
         let positive = positive??;
+        let checked_reads = observations
+            .try_iter()
+            .filter(|observation| observation.call == Call::BeginChecked)
+            .count();
         if first_start {
             if positive.0 != StatusCode::CREATED {
                 let code = positive.1["error"]["code"].as_str();
                 let committed = head().ok().and_then(|records| records.checked_sub(before));
                 panic!(
-                    "expected 201, got {}, admission error code {code:?}, committed Auth5 records {committed:?}",
+                    "expected 201, got {}, admission error code {code:?}, committed Auth5 records {committed:?}, checked tenant reads {checked_reads}",
                     positive.0
                 );
             }
+            assert_eq!(
+                checked_reads, 2,
+                "one metadata observation and one audited revalidation"
+            );
             let id = Uuid::parse_str(positive.1["authentication_id"].as_str().unwrap())?;
             first_session = Some(id);
             assert_eq!(positive.1["generation"], 1);

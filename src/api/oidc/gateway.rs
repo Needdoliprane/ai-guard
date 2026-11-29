@@ -267,9 +267,7 @@ fn membership_at(
             .io_scope
             .with_store(tenant, store_io::Lane::Read, true, |store| {
                 if let Some((owned, _)) = owned {
-                    owned.read_store(index, store, |source| {
-                        store.modern_human_profile(source, &principal, &state.redactor)
-                    })
+                    owned.audited_profile(index, store, &principal, &state.redactor)
                 } else {
                     store
                         .human_profile(&principal, &state.redactor)
@@ -591,9 +589,7 @@ fn membership_capacity_candidates(
             .io_scope
             .with_store(tenant, store_io::Lane::Read, true, |store| {
                 let snapshot = if let Some(owned) = owned {
-                    owned.read_store(index, store, |source| {
-                        store.authentication_membership_snapshot_scoped(source, principal)
-                    })?
+                    owned.membership_snapshot(index, store, principal)?
                 } else {
                     store
                         .authentication_membership_snapshot(principal)

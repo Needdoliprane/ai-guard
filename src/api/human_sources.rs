@@ -220,15 +220,49 @@ impl OwnedInitialAdmission<'_> {
         self.gateway.candidates.entries.contains_key(digest)
     }
 
-    pub(super) fn read_store<T>(
+    pub(super) fn membership_snapshot(
         &self,
         index: usize,
         store: &Store,
-        work: impl FnOnce(&HumanSourceAccess<'_>) -> anyhow::Result<T>,
+        principal: &PrincipalRefV1,
+    ) -> ApiResult<crate::audit::identity::AuthenticationMembershipSnapshotV1> {
+        self.read_store(index, |source, expected| {
+            store.authentication_membership_snapshot_scoped(source, expected, principal)
+        })
+    }
+
+    pub(super) fn audited_profile(
+        &self,
+        index: usize,
+        store: &Store,
+        principal: &PrincipalRefV1,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::HumanProfileSnapshotV1> {
+        self.read_store(index, |source, expected| {
+            store.modern_human_profile_at_generation(source, expected, principal, redactor)
+        })
+    }
+
+    fn read_store<T>(
+        &self,
+        index: usize,
+        work: impl FnOnce(&HumanSourceAccess<'_>, HumanDiscoveryGeneration) -> anyhow::Result<T>,
     ) -> ApiResult<T> {
+        self.gateway.check()?;
         let source = self.gateway.sources.get(index).ok_or_else(unavailable)?;
         let access = HumanSourceAccess::write(&self.epoch, source).map_err(|_| unavailable())?;
-        let value = self.gateway.read_at(index, store, &access, work)?;
+        let expected = self
+            .gateway
+            .discovery_generation(index)
+            .ok_or_else(unavailable)?;
+        let value = work(&access, expected).map_err(|error| {
+            if error.is::<HumanDiscoveryStale>() {
+                self.gateway.require_rebuild();
+                unavailable()
+            } else {
+                human::store_failure(error)
+            }
+        })?;
         self.check()?;
         Ok(value)
     }

@@ -126,6 +126,23 @@ impl Store {
             Ok(result)
         })
     }
+
+    /// OIDC discovery and its later audited revalidation each observe one
+    /// retained generation in the same immediate Business transaction as their
+    /// read. A stale observation rolls back before publishing a read receipt.
+    pub(super) fn with_modern_discovery_read<T>(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        expected: HumanDiscoveryGeneration,
+        read: impl FnOnce(&CheckedTransaction<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.with_modern_read(access, |tx| {
+            anyhow::ensure!(discovery_generation(tx)? == expected, HumanDiscoveryStale);
+            let value = read(tx)?;
+            anyhow::ensure!(discovery_generation(tx)? == expected, HumanDiscoveryStale);
+            Ok(value)
+        })
+    }
     pub(crate) fn modern_authenticate_local_digest(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -151,6 +168,18 @@ impl Store {
         transient: &Redactor,
     ) -> anyhow::Result<human::HumanProfileSnapshotV1> {
         self.with_modern_read(access, |tx| {
+            self.human_profile_checked(tx, principal, transient)
+        })
+    }
+
+    pub(crate) fn modern_human_profile_at_generation(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        expected: HumanDiscoveryGeneration,
+        principal: &PrincipalRefV1,
+        transient: &Redactor,
+    ) -> anyhow::Result<human::HumanProfileSnapshotV1> {
+        self.with_modern_discovery_read(access, expected, |tx| {
             self.human_profile_checked(tx, principal, transient)
         })
     }

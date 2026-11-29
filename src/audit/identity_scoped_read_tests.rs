@@ -99,6 +99,9 @@ fn scoped_identity_and_authentication_reads_require_the_migrated_source() {
     // Fresh owner epoch per phase; the two-second bound is never reused across
     // the whole scenario. Metadata/authentication reads invent no receipt, so
     // the head captured in the first phase stays valid for the final check.
+    let expected = read(&bundle, "A", |store, access| {
+        store.modern_discovery_generation(access).unwrap()
+    });
     let before = read(&bundle, "A", |store, access| {
         let before = head(store);
         assert_eq!(
@@ -110,7 +113,7 @@ fn scoped_identity_and_authentication_reads_require_the_migrated_source() {
             *principal
         );
         let metadata = store
-            .authentication_membership_snapshot_scoped(access, principal)
+            .authentication_membership_snapshot_scoped(access, expected, principal)
             .unwrap();
         assert_eq!(metadata.account.unwrap().principal, *principal);
         assert_eq!(metadata.memberships.len(), 1);
@@ -369,6 +372,9 @@ fn scoped_human_reads_revalidate_revision_permissions_and_credential_revocation(
     let bundle = fixture.migrated();
     let principal = fixture.principal();
     let old_scope = scope(&bundle, principal);
+    let previous = read(&bundle, "A", |store, access| {
+        store.modern_discovery_generation(access).unwrap()
+    });
     let (mut membership, mut credential) = read(&bundle, "A", |store, access| {
         (
             store
@@ -391,6 +397,25 @@ fn scoped_human_reads_revalidate_revision_permissions_and_credential_revocation(
             membership: membership.clone(),
         },
     );
+    read(&bundle, "A", |store, access| {
+        let before = head(store);
+        assert!(
+            store
+                .authentication_membership_snapshot_scoped(access, previous, principal)
+                .is_err_and(|error| error.is::<HumanDiscoveryStale>())
+        );
+        assert!(
+            store
+                .modern_human_profile_at_generation(
+                    access,
+                    previous,
+                    principal,
+                    &Redactor::new(vec![])
+                )
+                .is_err_and(|error| error.is::<HumanDiscoveryStale>())
+        );
+        assert_eq!(head(store), before);
+    });
     read(&bundle, "A", |store, access| {
         let before = head(store);
         assert_identity_failure(
@@ -462,6 +487,9 @@ fn scoped_reads_refuse_expired_epoch_without_a_read_receipt() {
     let bundle = fixture.migrated();
     let id = source_id(&bundle, "A");
     let store = bundle.store(id).unwrap();
+    let expected = read(&bundle, "A", |store, access| {
+        store.modern_discovery_generation(access).unwrap()
+    });
     let token = bundle.owner().source_token(id).unwrap();
     let epoch = bundle.owner().try_write_epoch().unwrap();
     let access = HumanSourceAccess::write(&epoch, &token).unwrap();
@@ -474,7 +502,7 @@ fn scoped_reads_refuse_expired_epoch_without_a_read_receipt() {
     assert!(epoch.check().is_err(), "the actual epoch has expired");
     assert!(
         store
-            .authentication_membership_snapshot_scoped(&access, fixture.principal())
+            .authentication_membership_snapshot_scoped(&access, expected, fixture.principal())
             .is_err()
     );
     assert!(
