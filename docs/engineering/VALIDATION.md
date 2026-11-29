@@ -21,6 +21,24 @@ reste celui de la version 2 et le rapport d’observation conserve
 scelle 25 pièces. Les sept fichiers vérifiés rejoignent `3d96bbc9`.
 Le lancement sur cluster et le raccord Source17 restent ouverts.
 
+## 29 novembre 2026 — rejeu Linux ciblé des corrections de fixtures
+
+Le [run 46243242592](https://github.com/Needdoliprane/ai-guard/actions/runs/46243242592)
+sur `d983e79e` (arbre `a91c431f`) compile et exécute les quinze
+sélecteurs exacts sur Linux x86-64. Treize échecs du premier run
+sont corrigés et le témoin de rebind après redémarrage passe.
+L’assertion du refus du runner après l’amorçage de l’opérateur
+initial échoue encore dans le harnais du binaire `agentsandbox`.
+Le job se termine en échec sur ce cas. Manifeste privé de quatre
+pièces `69841230ff0357484a8ae18807f66f5f36aa48cb4c8fcf3ffb8178c7a39ce27e`.
+
+Les onze fichiers validés rejoignent `29eeab55` avec préimages
+et octets de port vérifiés. L’assertion en échec reste dans son
+donneur. Le rejeu d’un bind déjà commis est traité avant tout
+nouveau handshake. L’admission concurrente de deux nouveaux
+binds garde l’arbitrage transactionnel après le handshake.
+La suite complète de la source intégrée reste à exécuter.
+
 ## 29 novembre 2026 — première CI publique du candidat repris
 
 Le [run 46236614866](https://github.com/Needdoliprane/ai-guard/actions/runs/46236614866)

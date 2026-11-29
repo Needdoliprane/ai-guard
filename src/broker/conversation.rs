@@ -315,10 +315,11 @@ impl<'a> SessionConversationComposerV1<'a> {
     }
 
     /// Bind the exact resolved channel facts after the supervised admission,
-    /// durably before the owned stdio channel is attached. A failed bind leaves
-    /// no channel effect: the presented pipe is closed on drop. An explicit
-    /// rebind (restart) advances the epoch durably and only then tears down the
-    /// replaced attempt; a pinned message is never silently retargeted.
+    /// durably before publishing the owned stdio slot. An error can occur
+    /// after the handshake on a newly presented pipe. Only a committed bind
+    /// can replace the local slot. An explicit rebind advances the epoch
+    /// before tearing down the replaced attempt. Pinned messages keep their
+    /// original binding.
     /// An exact replay preserves a matching local slot. After a process
     /// restart the old pipe and correlation state cannot be reconstructed
     /// from the receipt; a new bind must advance the current epoch.

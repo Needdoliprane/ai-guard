@@ -1,5 +1,11 @@
 # Synthèse courante — 29 novembre 2026
 
+Le rejeu Linux ciblé a corrigé treize échecs du premier run et validé
+le témoin de rebind. Les onze fichiers correspondants sont intégrés.
+L’oracle du refus du runner à l’amorçage reste en correction et la suite
+Rust complète reste à jouer sur le candidat composé.
+[Rejeu Linux](VALIDATION.md#29-novembre-2026--rejeu-linux-ciblé-des-corrections-de-fixtures).
+
 Sur le candidat d’intégration, le profil CLI OIDC et l’intention
 éphémère utilisent l’epoch Auth5 du propriétaire courant. Le test
 du routeur après préparation SQLite neuve et réouverture passe sur
