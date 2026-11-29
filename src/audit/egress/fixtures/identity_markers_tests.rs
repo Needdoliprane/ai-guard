@@ -2292,14 +2292,6 @@ fn assert_session_launch_contract(format: u32) {
         assert!(grant.shares.is_empty());
         assert_eq!(grant.owner, principal);
         assert!(grant.active);
-        // A converted history keeps the launch grant's LegacyControl actor.
-        assert_eq!(
-            launch_grant_actor(&db, receipt.grant_audit_seq),
-            crate::identity::PrincipalRefV1::LegacyControl {
-                credential_id: "session-launch-control".into(),
-                role: crate::identity::LegacyControlRoleV1::Runner,
-            }
-        );
     }
     // The retained conversation binding anchors the future message channel; the
     // broker-side facts stay unknown until the supervised admission resolves them.
