@@ -821,23 +821,27 @@ mod native_oidc {
         // Read the SQLite projections only after measuring both refusals.
         check_committed_setup(&root, &input, &closure)?;
 
-        // Reuse the two charges committed above. UUIDs and hashes in these
-        // first two authority records have fixed widths across installations.
+        // Measure the actual marker, first incarnation and encoded receipt.
+        // The gateway incarnations add the previous receipt in place of null.
         let db = read_only(&root.join("authentication.sqlite"))?;
-        let (marker_bytes, incarnation_bytes): (i64, i64) = db.query_row(
-            "SELECT length(CAST(m.payload AS BLOB)), length(CAST(i.payload AS BLOB))
-             FROM authentication_entries m JOIN authentication_entries i ON i.seq=4 WHERE m.seq=3",
+        let (marker_bytes, incarnation_bytes, receipt_bytes): (i64, i64, i64) = db.query_row(
+            "SELECT length(CAST(m.payload AS BLOB)), length(CAST(i.payload AS BLOB)),
+                    length(CAST(json_extract(a.snapshot_json, '$.incarnation[1]') AS BLOB))
+             FROM authentication_entries m JOIN authentication_entries i ON i.seq=4
+             JOIN authentication_source_authority a ON a.singleton=1 WHERE m.seq=3",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         drop(db);
-        assert!(marker_bytes > 0 && incarnation_bytes > 0);
-        let bytes_for_both = u64::try_from(marker_bytes)? + u64::try_from(incarnation_bytes)?;
+        assert!(marker_bytes > 0 && incarnation_bytes > 0 && receipt_bytes > 4);
+        let bytes_for_startup = u64::try_from(
+            marker_bytes + incarnation_bytes + 2 * (incarnation_bytes + receipt_bytes - 4),
+        )?;
         let ample = input.capacity_plan.unscoped.max_serialized_bytes;
-        assert!(ample >= bytes_for_both);
+        assert!(ample >= bytes_for_startup);
         let empty = parent();
         let target = empty.path().join("installation");
-        for (records, bytes) in [(0, ample), (1, ample), (2, bytes_for_both - 1)] {
+        for (records, bytes) in [(0, ample), (3, ample), (4, bytes_for_startup - 1)] {
             let mut unfunded = input.clone();
             unfunded.capacity_plan.unscoped = AuthenticationCapacityV1 {
                 max_records: records,
@@ -849,12 +853,67 @@ mod native_oidc {
                 &unfunded.capacity_plan,
                 &Redactor::new(vec![]),
             )?;
-            assert!(storage::prepare(unfunded, &target).is_err());
+            let error = storage::prepare(unfunded, &target).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(crate::audit::authentication::AuthenticationAuditFailureV1::Capacity)
+            ));
             assert!(
                 entries(empty.path()).is_empty(),
                 "unfunded Auth5 setup created artifacts"
             );
         }
+        let mut funded = input.clone();
+        funded.capacity_plan.unscoped = AuthenticationCapacityV1 {
+            max_records: 4,
+            max_serialized_bytes: bytes_for_startup,
+        };
+        assert_eq!(storage::prepare(funded.clone(), &target)?, target);
+        let manifest = target.join("closure/manifest.json");
+        let closure = HumanAuthorityClosureV1::from_bytes(&fs::read(&manifest)?)?;
+        for revision in [2, 3] {
+            let request = startup_request(
+                &target,
+                PrivateFile::open(&manifest, MAX_RECOVERY)?,
+                &closure,
+                &funded,
+            )?;
+            let opened = HumanOwnedStartupBundle::open_native_sqlite(request)?;
+            let owner = opened.owner.incarnation();
+            drop(opened);
+            for source in &closure.sources {
+                assert_eq!(durable_incarnation(source)?, (owner, revision));
+            }
+        }
+        let db = read_only(&target.join("authentication.sqlite"))?;
+        let actual: (i64, i64) = db.query_row(
+            "SELECT count(*), sum(length(CAST(payload AS BLOB)))
+             FROM authentication_entries WHERE seq BETWEEN 3 AND 6",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(actual, (4, i64::try_from(bytes_for_startup)?));
+
+        let mut oversized = input;
+        oversized.tenants[0].identities = (0..1500)
+            .map(|index| SetupIdentityV1 {
+                principal: PrincipalRefV1::HumanOidc {
+                    issuer: oversized.gateway.provider.issuer.clone(),
+                    subject: format!("u{index}"),
+                },
+                display_name: "u".into(),
+                capabilities: Vec::new(),
+            })
+            .collect();
+        let oversized = SetupManifest::from(oversized);
+        oversized.validate()?;
+        let empty = parent();
+        let error = storage::prepare(oversized, &empty.path().join("installation")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "native setup completion exceeds its bound"
+        );
+        assert!(entries(empty.path()).is_empty());
         Ok(())
     }
 

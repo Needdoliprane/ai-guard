@@ -90,18 +90,18 @@ impl NativeGenesis {
         policy: &AuthenticationAuditPolicyV1,
         capacity: &AuthenticationCapacityPlanV1,
         redactor: &Redactor,
-    ) -> Result<Self> {
+    ) -> Result<(Self, budget::BudgetReplay)> {
         format::validate_policy(installation, policy, redactor)?;
         capacity.validate()?;
         let namespace = Uuid::new_v4();
         let received = format::timestamp();
-        let (genesis, plan, budget) =
+        let (genesis, plan, mut budget) =
             funded_prefix(installation, namespace, policy, capacity, redactor)?;
         let genesis_hash = format::digest(1, &received, format::ZERO_HASH, &genesis);
         let plan_hash = format::digest(2, &received, &genesis_hash, &plan);
         let logical = native_anchor(installation, namespace, Uuid::new_v4(), &plan_hash);
         let anchor = charged_payload(logical.clone(), redactor)?;
-        budget.validate_authority(Some(&CapacityOwner::Unscoped), u64::try_from(anchor.len())?)?;
+        budget.accept_authority(Some(&CapacityOwner::Unscoped), u64::try_from(anchor.len())?)?;
         let receipt = AuthenticationReceiptV1 {
             namespace_id: namespace,
             sequence: 3,
@@ -109,13 +109,16 @@ impl NativeGenesis {
         };
         let mut snapshot = None;
         authority::Snapshot::apply(&mut snapshot, &logical, &receipt, &plan_hash, installation)?;
-        Ok(Self {
-            received,
-            genesis,
-            plan,
-            anchor,
-            snapshot: snapshot.ok_or(AuthenticationAuditFailureV1::Integrity)?,
-        })
+        Ok((
+            Self {
+                received,
+                genesis,
+                plan,
+                anchor,
+                snapshot: snapshot.ok_or(AuthenticationAuditFailureV1::Integrity)?,
+            },
+            budget,
+        ))
     }
 
     fn write(&self, db: &Connection, redactor: &Redactor) -> Result<()> {
@@ -138,35 +141,25 @@ impl NativeGenesis {
 }
 
 impl AuthenticationAudit {
-    /// Check that both the Auth5 marker and the first Owner incarnation fit the
-    /// configured partition before setup reserves its final directory.
+    /// Fund the native marker, setup Owner, first gateway Owner and one
+    /// subsequent gateway Owner before setup reserves its final directory.
     pub(crate) fn validate_fresh_owned_source(
         installation_id: Uuid,
         policy: &AuthenticationAuditPolicyV1,
         plan: &AuthenticationCapacityPlanV1,
         redactor: &Redactor,
     ) -> Result<()> {
-        format::validate_policy(installation_id, policy, redactor)?;
-        plan.validate()?;
-        let (_, _, mut budget) =
-            funded_prefix(installation_id, installation_id, policy, plan, redactor)?;
-        // Only encoded lengths are used. Nil UUIDs cannot identify an actual
-        // source or owner. UUIDs and hashes have fixed canonical widths; the
-        // first incarnation follows receipt 3 at revision 1 without a prior one.
+        let (genesis, mut budget) =
+            NativeGenesis::prepare(installation_id, policy, plan, redactor)?;
+        let anchor = genesis.snapshot.anchor_receipt;
         let id = Uuid::nil();
         let hash = format::ZERO_HASH;
-        let sizing = Redactor::new(vec![]);
-        let marker = native_anchor(installation_id, id, id, hash);
         let incarnation = format::Entry::SourceIncarnation {
             incarnation: authority::SourceIncarnation {
                 version: 1,
                 protocol: authority::PROTOCOL.into(),
                 operation_id: id,
-                anchor: AuthenticationReceiptV1 {
-                    namespace_id: id,
-                    sequence: 3,
-                    hash: hash.into(),
-                },
+                anchor: anchor.clone(),
                 closure_id: id,
                 closure_revision: 1,
                 closure_digest: hash.into(),
@@ -174,12 +167,17 @@ impl AuthenticationAudit {
                 owner_incarnation: id,
                 revision: 1,
                 previous_incarnation: None,
-                previous_sequence: 3,
+                previous_sequence: anchor.sequence,
                 previous_hash: hash.into(),
             },
         };
-        for entry in [marker, incarnation] {
-            let bytes = charged_payload(entry, &sizing)?.len();
+        let first_bytes = charged_payload(incarnation, redactor)?.len();
+        // In the startup prefix, sequences 3 through 5 and revisions 1
+        // through 3 have one digit. All UUIDs and hashes have fixed widths.
+        // Each later incarnation replaces the serialized null with a receipt
+        // of the same encoded length as the anchor.
+        let linked_bytes = first_bytes + serde_json::to_vec(&anchor)?.len() - "null".len();
+        for bytes in [first_bytes, linked_bytes, linked_bytes] {
             budget.accept_authority(Some(&CapacityOwner::Unscoped), u64::try_from(bytes)?)?;
         }
         Ok(())
@@ -211,7 +209,7 @@ impl AuthenticationAudit {
         );
         let parent =
             Directory::open_existing(path.parent().context("authentication parent required")?)?;
-        let genesis = NativeGenesis::prepare(installation_id, &policy, &plan, &redactor)?;
+        let (genesis, _) = NativeGenesis::prepare(installation_id, &policy, &plan, &redactor)?;
         let (backing, guard) = StoreStorage::create_new(&path)?;
         let binding = backing.retained_binding()?;
         authority::exact(
