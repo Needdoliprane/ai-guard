@@ -1,6 +1,7 @@
 //! Audit retention on native owned Store15 sources. Every operation runs
-//! through its scoped entry, inside the checked transaction of the actual
-//! owner's epoch and the tenant's retained source token. Ordinary activity is
+//! through its scoped entry, with short epochs of the actual owner and the
+//! tenant's retained source token around long I/O done outside any epoch.
+//! Ordinary activity is
 //! written by the test-only fixture seeder: it is fixture setup, never
 //! evidence of native event ingestion (R7).
 //!
@@ -9,13 +10,10 @@
 //! can reach a Store16 tenant.
 use super::{
     AuditRetentionPolicyV1, PlannedRetentionV1, ReclaimClassV1, RetentionApplyRequest,
-    RetentionReceiptV1, SealBrokerHeadV1, failure::refusal, ledger,
+    RetentionReceiptV1, SealBrokerHeadV1, failure::refusal, ledger, store::OwnedEpochs,
 };
 use crate::{
-    audit::{
-        HumanSourceAccess, audit_head, review_access::ReviewAccessFailure,
-        review_authority::ReviewAuthorityFailure,
-    },
+    audit::{Store, audit_head, review_authority::ReviewAuthorityFailure},
     human_authority::native_fixture::{MAX_EVENTS, NativeFixture, NativeOpened},
     model::Event,
 };
@@ -77,9 +75,28 @@ fn head(opened: &NativeOpened, tenant: &str) -> (i64, String) {
     })
 }
 
+/// Run `work` with the short epochs of `tenant`'s actual owned source.
+fn owned<T>(
+    opened: &NativeOpened,
+    tenant: &str,
+    work: impl FnOnce(&Store, &OwnedEpochs<'_>) -> T,
+) -> T {
+    let source = opened
+        .owner()
+        .source_token(opened.source_id(tenant))
+        .unwrap();
+    work(
+        opened.store(tenant),
+        &OwnedEpochs {
+            owner: opened.owner(),
+            source: &source,
+        },
+    )
+}
+
 fn plan(opened: &NativeOpened, tenant: &str) -> anyhow::Result<PlannedRetentionV1> {
-    opened.read(tenant, |store, access| {
-        store.audit_retention_plan_scoped(access, &policy(), later(), None, &BTreeSet::new())
+    owned(opened, tenant, |store, epochs| {
+        store.audit_retention_plan_scoped(epochs, &policy(), later(), None, &BTreeSet::new())
     })
 }
 
@@ -89,10 +106,9 @@ fn apply(
     planned: &PlannedRetentionV1,
     archive: &Path,
 ) -> anyhow::Result<RetentionReceiptV1> {
-    opened.write(tenant, |store, epoch, source| -> anyhow::Result<_> {
-        let access = HumanSourceAccess::write(epoch, source)?;
+    owned(opened, tenant, |store, epochs| {
         store.apply_audit_retention_scoped(
-            &access,
+            epochs,
             &RetentionApplyRequest {
                 policy: &policy(),
                 now: later(),
@@ -110,9 +126,9 @@ fn verify(
     tenant: &str,
     archives: &[PathBuf],
 ) -> super::RetentionVerificationV1 {
-    opened.read(tenant, |store, access| {
+    owned(opened, tenant, |store, epochs| {
         store
-            .verify_audit_archives_scoped(access, archives)
+            .verify_audit_archives_scoped(epochs, archives)
             .unwrap()
     })
 }
@@ -220,9 +236,9 @@ fn a_native_segment_reclaims_ordinary_events_and_verifies_across_reopening() {
     assert_eq!(missing.failure.unwrap().code, "archive_missing");
 
     // An export of the live suffix verifies with the archived prefix.
-    let exported = opened.read("A", |store, access| {
+    let exported = owned(&opened, "A", |store, epochs| {
         store
-            .export_audit_archive_scoped(access, &export, None, None)
+            .export_audit_archive_scoped(epochs, &export, None, None)
             .unwrap()
     });
     assert_eq!(exported.first_seq, planned.plan.last_seq + 1);
@@ -291,46 +307,41 @@ fn native_refusals_leave_the_live_chain_and_destinations_unchanged() {
     let archives = archive_home();
     let opened = fixture.open();
     seed(&opened, "A", 0, 10);
-    let young = opened
-        .read("A", |store, access| {
-            store.audit_retention_plan_scoped(access, &policy(), Utc::now(), None, &BTreeSet::new())
-        })
-        .unwrap_err();
+    let young = owned(&opened, "A", |store, epochs| {
+        store.audit_retention_plan_scoped(epochs, &policy(), Utc::now(), None, &BTreeSet::new())
+    })
+    .unwrap_err();
     assert_eq!(code_of(&young), Some("nothing_to_reclaim"));
     let planned = plan(&opened, "A").unwrap();
     let before = head(&opened, "A");
 
-    // Reclaiming needs the owner's write epoch, never a read epoch.
     let fresh = archives.path().join("segment");
-    let read_only = opened
-        .read("A", |store, access| {
-            store.apply_audit_retention_scoped(
-                access,
-                &RetentionApplyRequest {
-                    policy: &policy(),
-                    now: later(),
-                    through_seq: planned.plan.last_seq,
-                    expect_plan_sha256: &planned.plan_sha256,
-                    archive_dir: &fresh,
-                    kept_positions: &BTreeSet::new(),
-                },
-            )
-        })
-        .unwrap_err();
-    assert_eq!(
-        read_only.downcast_ref::<ReviewAccessFailure>(),
-        Some(&ReviewAccessFailure::WriteEpochRequired)
+
+    // When the write epoch cannot be acquired after the archive is written
+    // (here a read epoch holds the gate), nothing is reclaimed and the error
+    // names the complete orphan archive.
+    let orphan = archives.path().join("segment-orphan");
+    let held = opened.owner().try_read_epoch().unwrap();
+    let refused = apply(&opened, "A", &planned, &orphan).unwrap_err();
+    drop(held);
+    assert!(
+        format!("{refused:#}").contains(&orphan.display().to_string()),
+        "{refused:#}"
     );
-    assert!(!fresh.exists());
+    assert!(orphan.join(super::MANIFEST_FILE).exists());
+    assert_eq!(head(&opened, "A"), before);
+    assert_eq!(segments(&opened, "A"), 0);
 
     // Another tenant's source token never opens this Store.
     let foreign = {
         let token = opened.owner().source_token(opened.source_id("B")).unwrap();
-        let epoch = opened.owner().try_read_epoch().unwrap();
-        let access = HumanSourceAccess::read(&epoch, &token).unwrap();
+        let epochs = OwnedEpochs {
+            owner: opened.owner(),
+            source: &token,
+        };
         opened
             .store("A")
-            .audit_retention_plan_scoped(&access, &policy(), later(), None, &BTreeSet::new())
+            .audit_retention_plan_scoped(&epochs, &policy(), later(), None, &BTreeSet::new())
             .unwrap_err()
     };
     assert!(
@@ -348,22 +359,20 @@ fn native_refusals_leave_the_live_chain_and_destinations_unchanged() {
     assert_eq!(code_of(&reused), Some("archive_destination_not_new"));
     assert!(std::fs::read_dir(&existing).unwrap().next().is_none());
 
-    let mismatch = opened
-        .write("A", |store, epoch, source| -> anyhow::Result<_> {
-            let access = HumanSourceAccess::write(epoch, source)?;
-            store.apply_audit_retention_scoped(
-                &access,
-                &RetentionApplyRequest {
-                    policy: &policy(),
-                    now: later(),
-                    through_seq: planned.plan.last_seq,
-                    expect_plan_sha256: &"0".repeat(64),
-                    archive_dir: &fresh,
-                    kept_positions: &BTreeSet::new(),
-                },
-            )
-        })
-        .unwrap_err();
+    let mismatch = owned(&opened, "A", |store, epochs| {
+        store.apply_audit_retention_scoped(
+            epochs,
+            &RetentionApplyRequest {
+                policy: &policy(),
+                now: later(),
+                through_seq: planned.plan.last_seq,
+                expect_plan_sha256: &"0".repeat(64),
+                archive_dir: &fresh,
+                kept_positions: &BTreeSet::new(),
+            },
+        )
+    })
+    .unwrap_err();
     assert_eq!(code_of(&mismatch), Some("plan_mismatch"));
     assert!(!fresh.exists());
     assert_eq!(head(&opened, "A"), before);
@@ -436,11 +445,10 @@ fn native_seal_selection_refuses_an_unknown_worker_without_effect() {
     let fixture = NativeFixture::new_owned_local();
     let opened = fixture.open();
     let before = head(&opened, "A");
-    let refused = opened
-        .read("A", |store, access| {
-            store.select_sealed_worker_scoped(access, "worker-absent", &absent_broker_head())
-        })
-        .unwrap_err();
+    let refused = owned(&opened, "A", |store, epochs| {
+        store.select_sealed_worker_scoped(epochs, "worker-absent", &absent_broker_head())
+    })
+    .unwrap_err();
     assert_eq!(code_of(&refused), Some("seal_worker_not_found"));
     assert_eq!(head(&opened, "A"), before);
 }
@@ -469,8 +477,8 @@ fn create_backup(
     tenant: &str,
     directory: &Path,
 ) -> anyhow::Result<super::backup::AuditBackupManifestV1> {
-    opened.read(tenant, |store, access| {
-        store.create_audit_backup_scoped(access, directory)
+    owned(opened, tenant, |store, epochs| {
+        store.create_audit_backup_scoped(epochs, directory)
     })
 }
 
@@ -552,11 +560,13 @@ fn a_native_backup_refuses_a_foreign_source_before_creating_anything() {
     let directory = homes.path().join("backup-foreign");
     let refused = {
         let token = opened.owner().source_token(opened.source_id("B")).unwrap();
-        let epoch = opened.owner().try_read_epoch().unwrap();
-        let access = HumanSourceAccess::read(&epoch, &token).unwrap();
+        let epochs = OwnedEpochs {
+            owner: opened.owner(),
+            source: &token,
+        };
         opened
             .store("A")
-            .create_audit_backup_scoped(&access, &directory)
+            .create_audit_backup_scoped(&epochs, &directory)
             .unwrap_err()
     };
     assert!(
@@ -652,17 +662,13 @@ fn a_native_backup_refuses_a_reserved_destination_and_a_head_that_moves() {
 
     // An append between the proven copy and the second read of the head.
     let directory = homes.path().join("backup-drift");
-    let drifted = opened
-        .write("A", |store, epoch, source| -> anyhow::Result<_> {
-            let access = HumanSourceAccess::write(epoch, source)?;
-            Ok(store.create_audit_backup_observed(&access, &directory, || {
-                store
-                    .seed_fixture_events_scoped(epoch, source, vec![activity(500)])
-                    .map(|_| ())
-            }))
+    let drifted = owned(&opened, "A", |store, epochs| {
+        store.create_audit_backup_observed(epochs, &directory, || {
+            opened.seed_events("A", vec![activity(500)]);
+            Ok(())
         })
-        .unwrap()
-        .unwrap_err();
+    })
+    .unwrap_err();
     assert_eq!(code_of(&drifted), Some("backup_head_drift"));
     assert!(directory.join(super::backup::DATABASE_FILE).exists());
     assert!(!directory.join(super::backup::MANIFEST_FILE).exists());
@@ -670,4 +676,223 @@ fn a_native_backup_refuses_a_reserved_destination_and_a_head_that_moves() {
         backup_code(&directory, "A"),
         Some("backup_manifest_invalid")
     );
+}
+
+#[derive(clap::Parser)]
+struct OfflineCli {
+    #[command(subcommand)]
+    command: OfflineCommand,
+}
+
+#[derive(clap::Subcommand)]
+enum OfflineCommand {
+    AuditRetention(super::cli::AuditRetentionArgs),
+    AuditBackup(super::cli::AuditBackupArgs),
+}
+
+/// The owned options are required by the parser; the test opener ignores
+/// them and opens the fixture's actual owned union instead.
+const OWNED_OPTIONS: [&str; 8] = [
+    "--human-sources-manifest",
+    "/unused/manifest.json",
+    "--human-credentials-envelope",
+    "/unused/technical-credentials.json",
+    "--tenants-file",
+    "/unused/tenants.json",
+    "--human-control-config-revision",
+    "1",
+];
+
+fn offline(fixture: &NativeFixture, arguments: &[&str]) -> (i32, serde_json::Value, f64) {
+    use clap::Parser;
+    let opener = |_: &super::cli::OwnedSourceArgs, _: u64| {
+        crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite(
+            fixture.owned_request().0,
+        )
+    };
+    let mut argv = vec![
+        "agentsandbox",
+        arguments[0],
+        arguments[1],
+        "--tenant-id",
+        "A",
+    ];
+    if arguments[1] != "verify" || arguments[0] == "audit-retention" {
+        argv.extend(OWNED_OPTIONS);
+    }
+    argv.extend(&arguments[2..]);
+    let started = std::time::Instant::now();
+    let completed = match OfflineCli::try_parse_from(argv).unwrap().command {
+        OfflineCommand::AuditRetention(args) => super::cli::run_at(args, &opener, later()),
+        OfflineCommand::AuditBackup(args) => super::cli::run_backup_with(args, &opener),
+    };
+    (
+        completed.exit_code,
+        serde_json::from_str(&completed.stdout).unwrap(),
+        started.elapsed().as_secs_f64(),
+    )
+}
+
+/// An ordinary event of about 32 KiB, so that the byte budget binds first.
+fn bulky(index: usize) -> Event {
+    let mut event = activity(index);
+    event.data = serde_json::json!({"index": index, "padding": "x".repeat(32 * 1024)});
+    event
+}
+
+/// Seed bulky events until `payload` bytes are written or the ordinary
+/// budget refuses; returns the number written and whether it refused.
+fn fill(opened: &NativeOpened, payload: Option<u64>) -> (usize, bool) {
+    let mut filled = 0;
+    for size in [64, 1] {
+        loop {
+            if payload.is_some_and(|bytes| (filled as u64) * 32 * 1024 >= bytes) {
+                return (filled, false);
+            }
+            let batch: Vec<Event> = (filled..filled + size).map(bulky).collect();
+            match opened.write("A", |store, epoch, source| {
+                store.seed_fixture_events_scoped(epoch, source, batch)
+            }) {
+                Ok(stored) => filled += stored.len(),
+                Err(error) => {
+                    assert!(format!("{error:#}").contains("audit capacity"), "{error:#}");
+                    break;
+                }
+            }
+            assert!(
+                u64::try_from(filled).unwrap() <= MAX_EVENTS,
+                "the ordinary budget never closed"
+            );
+        }
+    }
+    (filled, true)
+}
+
+/// Plan, apply and verify a segment, then create and verify a backup, all
+/// through the offline commands on a closed native installation. Every
+/// phase held under an epoch must stay below its 2 s bound, otherwise the
+/// command fails; the wall times of the commands are bounded too.
+fn offline_commands_recover(fixture: &NativeFixture, homes: &Path) -> Vec<(&'static str, f64)> {
+    let policy = homes.join("retention-policy.json");
+    std::fs::write(
+        &policy,
+        br#"{"version":1,"min_age_seconds":86400,"keep_recent_events":1,"max_segment_events":100000,"classes":["ordinary","human_read"]}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let policy = policy.display().to_string();
+    let segment = homes.join("segment-1").display().to_string();
+    let backup = homes.join("backup-1").display().to_string();
+    let attest = "--confirm-control-stopped";
+    let checkpoints = "--without-signed-checkpoints";
+    let mut times = Vec::new();
+
+    let (exit, planned, seconds) = offline(
+        fixture,
+        &[
+            "audit-retention",
+            "plan",
+            "--policy",
+            &policy,
+            checkpoints,
+            attest,
+        ],
+    );
+    assert_eq!(exit, 0, "{planned}");
+    times.push(("plan", seconds));
+    let last = planned["plan"]["last_seq"].as_i64().unwrap().to_string();
+    let sha = planned["plan_sha256"].as_str().unwrap().to_owned();
+    let (exit, applied, seconds) = offline(
+        fixture,
+        &[
+            "audit-retention",
+            "apply",
+            "--policy",
+            &policy,
+            "--through-seq",
+            &last,
+            "--expect-plan",
+            &sha,
+            "--archive-dir",
+            &segment,
+            checkpoints,
+            attest,
+        ],
+    );
+    assert_eq!(exit, 0, "{applied}");
+    assert!(applied["reclaimed_events"].as_i64().unwrap() > 0);
+    times.push(("apply", seconds));
+    let (exit, verified, seconds) = offline(
+        fixture,
+        &[
+            "audit-retention",
+            "verify",
+            "--archive-dir",
+            &segment,
+            attest,
+        ],
+    );
+    assert_eq!(
+        (exit, verified["verdict"].as_str()),
+        (0, Some("verified")),
+        "{verified}"
+    );
+    times.push(("verify", seconds));
+    let (exit, created, seconds) = offline(
+        fixture,
+        &["audit-backup", "create", "--backup-dir", &backup, attest],
+    );
+    assert_eq!(exit, 0, "{created}");
+    times.push(("backup_create", seconds));
+    let (exit, checked, seconds) = offline(
+        fixture,
+        &["audit-backup", "verify", "--backup-dir", &backup],
+    );
+    assert_eq!(
+        (exit, checked["verdict"].as_str()),
+        (0, Some("verified")),
+        "{checked}"
+    );
+    times.push(("backup_verify", seconds));
+    for (_, seconds) in &times {
+        assert!(*seconds < 600.0, "offline command durations: {times:?}");
+    }
+    times
+}
+
+#[test]
+fn offline_commands_complete_on_a_native_store_holding_64_mib_of_events() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    let (filled, refused) = fill(&opened, Some(64 * 1024 * 1024));
+    assert!(!refused && filled >= 2048);
+    drop(opened);
+    offline_commands_recover(&fixture, homes.path());
+}
+
+#[test]
+fn a_native_store_at_its_ordinary_byte_cap_recovers_through_the_offline_commands() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    let (filled, refused) = fill(&opened, None);
+    // About 160 MiB: the byte budget of a 256 MiB Store binds before its
+    // 6,250-event ordinary budget.
+    assert!(refused && filled > 4_000 && filled < 6_000, "{filled}");
+    let stored: i64 = opened.read("A", |store, access| {
+        store
+            .with_modern_read(access, |tx| {
+                Ok(tx.query_row("SELECT bytes FROM quota WHERE id=1", [], |row| row.get(0))?)
+            })
+            .unwrap()
+    });
+    assert!(stored > 150 * 1024 * 1024, "{stored}");
+    drop(opened);
+
+    // Closed at the cap: every offline command opens the union, which
+    // records an incarnation in each source, and still completes.
+    offline_commands_recover(&fixture, homes.path());
+    let reopened = fixture.open();
+    reopened.seed_events("A", vec![bulky(filled + 1)]);
 }

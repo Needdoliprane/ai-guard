@@ -45,6 +45,8 @@ pub mod code {
     /// Opening the owned sources records a startup incarnation; the operator
     /// attests that the gateway, dashboard and brokers are stopped.
     pub const CONTROL_STOP_REQUIRED: &str = "control_stop_attestation_required";
+    /// The head read under one epoch differs under the next one.
+    pub const LIVE_HEAD_MOVED: &str = "live_head_moved";
     /// The owned sources hold no tenant Store for the selected tenant.
     pub const OWNED_TENANT_MISSING: &str = "owned_tenant_source_missing";
     /// R12 verified backup of a native Store (`audit-backup`).
@@ -60,6 +62,7 @@ pub mod code {
     pub const BACKUP_MANIFEST_MISMATCH: &str = "backup_manifest_mismatch";
     pub const BACKUP_DIGEST_MISMATCH: &str = "backup_digest_mismatch";
     pub const BACKUP_TENANT_MISMATCH: &str = "backup_tenant_mismatch";
+    pub const BACKUP_SOURCE_MISMATCH: &str = "backup_source_mismatch";
     pub const POLICY_INVALID: &str = "policy_invalid";
     pub const PLAN_MISMATCH: &str = "plan_mismatch";
     pub const NOTHING_TO_RECLAIM: &str = "nothing_to_reclaim";

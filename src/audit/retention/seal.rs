@@ -206,20 +206,24 @@ impl Store {
         self.select_sealed_in(&tx, worker_id, broker_head)
     }
 
-    /// The same read-only selection from an owned native source, inside the
-    /// checked snapshot of its epoch. Test-only until a native caller exists:
+    /// The same read-only selection from an owned native source: the head is
+    /// read under a short epoch, the selection runs outside any epoch, and a
+    /// second epoch checks the head. Test-only until a native caller exists:
     /// native sealed selection is not served (NOT_RUN), and its pending-export
     /// case waits for native supervised worker admission (F/R1).
     #[cfg(test)]
     pub(crate) fn select_sealed_worker_scoped(
         &self,
-        access: &crate::audit::HumanSourceAccess<'_>,
+        epochs: &super::store::OwnedEpochs<'_>,
         worker_id: &str,
         broker_head: &SealBrokerHeadV1,
     ) -> anyhow::Result<SealedWorkerSelectionV1> {
-        self.with_modern_read(access, |tx| {
-            self.select_sealed_in(tx, worker_id, broker_head)
-        })
+        let head = self.epoch_head(epochs)?;
+        let selection = self.outside_epoch(&head, |db| {
+            self.select_sealed_in(db, worker_id, broker_head)
+        })?;
+        self.epoch_same_head(epochs, &head)?;
+        Ok(selection)
     }
 
     fn select_sealed_in(

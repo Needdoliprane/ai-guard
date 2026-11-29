@@ -22,8 +22,8 @@ use crate::{
     api::AuthenticatedAuditViewer,
     audit::review_authority::ReviewAuthorityFailure,
     audit::{
-        CheckedTransaction, HumanSourceAccess, Integrity, Store, StoreOperationClass, audit_head,
-        capacity, control, fresh_tenant, review_access::ReviewAccessFailure, validate_schema,
+        HumanSourceAccess, Integrity, Store, StoreOperationClass, audit_head, capacity, control,
+        fresh_tenant, validate_schema,
     },
     broker_registry::{format_time, parse_time},
     model::{Event, event_kind_in_namespace},
@@ -582,6 +582,124 @@ fn confirm_apply(
     }))
 }
 
+/// One owned source whose operations each run under short epochs. An epoch
+/// lasts at most `MAX_EPOCH_TIME` (2 s), so long archive, copy and
+/// verification I/O never runs under one: it runs between two epochs, under
+/// the Store lock and the owner locks, and the second epoch checks that the
+/// head the first one read under the checked transaction has not moved.
+pub(crate) struct OwnedEpochs<'a> {
+    pub(crate) owner: &'a crate::human_authority::OwnedHumanSources,
+    pub(crate) source: &'a crate::human_authority::OwnedSourceToken,
+}
+
+impl OwnedEpochs<'_> {
+    /// Run `work` under a fresh read epoch of this source.
+    pub(crate) fn read<T>(
+        &self,
+        work: impl FnOnce(&HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let epoch = self.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, self.source)?;
+        work(&access)
+    }
+}
+
+type Head = (i64, String);
+
+/// Refuse unless the live head is still the one read under an earlier epoch.
+pub(super) fn same_head(db: &Connection, expected: &Head) -> anyhow::Result<()> {
+    let (seq, hash) = audit_head(db)?;
+    if (seq, &hash) != (expected.0, &expected.1) {
+        return Err(RetentionFailure::new(
+            code::LIVE_HEAD_MOVED,
+            "the live head moved between two epochs of this operation; stop the control and retry",
+        )
+        .with("expected_head_seq", expected.0)
+        .with("head_seq", seq)
+        .into());
+    }
+    Ok(())
+}
+
+/// A planned segment whose archive is written and re-read, not yet reclaimed.
+struct Segment {
+    planned: PlannedRetentionV1,
+    reclaim: Vec<i64>,
+    previous: Option<SegmentRow>,
+    written: WrittenArchive,
+    snapshot_json: String,
+    snapshot_sha256: String,
+}
+
+impl Segment {
+    /// Nothing was reclaimed: the archive is complete but not in the chain.
+    fn orphan(&self, error: anyhow::Error) -> anyhow::Error {
+        orphan_archive(&self.written.path, error)
+    }
+
+    fn unconfirmed(&self, error: anyhow::Error) -> anyhow::Error {
+        error.context(
+            RetentionFailure::new(
+                code::COMMIT_UNCONFIRMED,
+                "the archive is complete, but the store could not confirm the commit (for example after an expired write epoch); keep the archive and retry the same apply: it returns the receipt if the segment was committed, and refuses archive_destination_not_new if it was not",
+            )
+            .with("archive", self.written.path.display().to_string())
+            .with("manifest_sha256", self.written.manifest_sha256.clone()),
+        )
+    }
+}
+
+fn orphan_archive(path: &Path, error: anyhow::Error) -> anyhow::Error {
+    match super::failure::refusal(&error) {
+        Some(refusal) => refusal
+            .clone()
+            .with("orphan_archive", path.display().to_string())
+            .into(),
+        None => error.context(format!(
+            "nothing was reclaimed; the archive {} is complete but not part of the chain",
+            path.display()
+        )),
+    }
+}
+
+impl Store {
+    /// The head of an owned source, read under a short epoch through the
+    /// checked transaction, which verifies the source and the live chain.
+    pub(super) fn epoch_head(&self, epochs: &OwnedEpochs<'_>) -> anyhow::Result<Head> {
+        epochs.read(|access| self.with_modern_read(access, |tx| audit_head(tx)))
+    }
+
+    /// A second short epoch that refuses if the head moved since `expected`.
+    pub(super) fn epoch_same_head(
+        &self,
+        epochs: &OwnedEpochs<'_>,
+        expected: &Head,
+    ) -> anyhow::Result<()> {
+        epochs.read(|access| self.with_modern_read(access, |tx| same_head(tx, expected)))
+    }
+
+    /// Long read-only work outside any epoch: under the Store lock, in one
+    /// deferred snapshot that starts and ends at the head read under an epoch.
+    pub(super) fn outside_epoch<T>(
+        &self,
+        expected: &Head,
+        work: impl FnOnce(&Connection) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        self.backing.verify(&tx)?;
+        same_head(&tx, expected)?;
+        let result = work(&tx)?;
+        same_head(&tx, expected)?;
+        self.backing.verify(&tx)?;
+        drop(tx);
+        Ok(result)
+    }
+}
+
 impl Store {
     /// Install the retention capability once, after a verified new backup.
     pub fn install_audit_retention(
@@ -692,46 +810,9 @@ impl Store {
         Ok(())
     }
 
-    /// The checked IMMEDIATE transaction of a retention operation: the
-    /// unscoped entry of a historical Store, or the scoped Business entry of an
-    /// owned source under the caller's real epoch and source token.
-    fn retention_transaction<'a>(
-        &'a self,
-        db: &'a mut Connection,
-        access: Option<&'a HumanSourceAccess<'a>>,
-    ) -> anyhow::Result<CheckedTransaction<'a>> {
-        match access {
-            None => self.begin_checked(db),
-            Some(access) => self.begin_checked_scoped(db, access, StoreOperationClass::Business),
-        }
-    }
-
     /// Compute, without effect, the next segment the policy admits.
     pub fn audit_retention_plan(
         &self,
-        policy: &AuditRetentionPolicyV1,
-        now: DateTime<Utc>,
-        through_seq: Option<i64>,
-        kept_positions: &BTreeSet<i64>,
-    ) -> anyhow::Result<PlannedRetentionV1> {
-        self.audit_retention_plan_with(None, policy, now, through_seq, kept_positions)
-    }
-
-    /// The same plan on an owned native source, read under its epoch.
-    pub(crate) fn audit_retention_plan_scoped(
-        &self,
-        access: &HumanSourceAccess<'_>,
-        policy: &AuditRetentionPolicyV1,
-        now: DateTime<Utc>,
-        through_seq: Option<i64>,
-        kept_positions: &BTreeSet<i64>,
-    ) -> anyhow::Result<PlannedRetentionV1> {
-        self.audit_retention_plan_with(Some(access), policy, now, through_seq, kept_positions)
-    }
-
-    fn audit_retention_plan_with(
-        &self,
-        access: Option<&HumanSourceAccess<'_>>,
         policy: &AuditRetentionPolicyV1,
         now: DateTime<Utc>,
         through_seq: Option<i64>,
@@ -742,9 +823,28 @@ impl Store {
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
-        let tx = self.retention_transaction(&mut db, access)?;
+        let tx = self.begin_checked(&mut db)?;
         let work = plan_in(self, &tx, policy, now, through_seq, kept_positions)?;
         self.commit_checked(tx)?;
+        Ok(work.planned)
+    }
+
+    /// The same plan on an owned native source. The segment scan runs outside
+    /// any epoch, between two short read epochs that check the same head.
+    pub(crate) fn audit_retention_plan_scoped(
+        &self,
+        epochs: &OwnedEpochs<'_>,
+        policy: &AuditRetentionPolicyV1,
+        now: DateTime<Utc>,
+        through_seq: Option<i64>,
+        kept_positions: &BTreeSet<i64>,
+    ) -> anyhow::Result<PlannedRetentionV1> {
+        policy.validate()?;
+        let head = self.epoch_head(epochs)?;
+        let work = self.outside_epoch(&head, |db| {
+            plan_in(self, db, policy, now, through_seq, kept_positions)
+        })?;
+        self.epoch_same_head(epochs, &head)?;
         Ok(work.planned)
     }
 
@@ -754,39 +854,92 @@ impl Store {
         &self,
         request: &RetentionApplyRequest<'_>,
     ) -> anyhow::Result<RetentionReceiptV1> {
-        self.apply_audit_retention_with(None, request)
-    }
-
-    /// The same apply on an owned native source. Reclaiming rewrites the live
-    /// store, so it requires the owner's write epoch, never a read epoch.
-    pub(crate) fn apply_audit_retention_scoped(
-        &self,
-        access: &HumanSourceAccess<'_>,
-        request: &RetentionApplyRequest<'_>,
-    ) -> anyhow::Result<RetentionReceiptV1> {
-        if !matches!(access, HumanSourceAccess::Write { .. }) {
-            return Err(ReviewAccessFailure::WriteEpochRequired.into());
-        }
-        self.apply_audit_retention_with(Some(access), request)
-    }
-
-    fn apply_audit_retention_with(
-        &self,
-        access: Option<&HumanSourceAccess<'_>>,
-        request: &RetentionApplyRequest<'_>,
-    ) -> anyhow::Result<RetentionReceiptV1> {
         request.policy.validate()?;
         let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
-        let tx = self.retention_transaction(&mut db, access)?;
+        let tx = self.begin_checked(&mut db)?;
         if let Some(receipt) = confirm_apply(&tx, request)? {
             return Ok(receipt);
         }
+        let segment = self.prepare_segment(&tx, request)?;
+        let receipt = self
+            .reclaim_segment(&tx, &segment)
+            .map_err(|error| segment.orphan(error))?;
+        self.commit_checked(tx)
+            .map_err(|error| segment.unconfirmed(error))?;
+        drop(db);
+        self.reset_capacity_cache()?;
+        Ok(receipt)
+    }
+
+    /// The same apply on an owned native source, in three phases so that no
+    /// epoch covers archive I/O: a read epoch binds the head (and returns an
+    /// already committed receipt), the plan and the archive are written and
+    /// re-read outside any epoch, then one write epoch reclaims and records
+    /// the segment at that same head. A failure after the archive names it.
+    pub(crate) fn apply_audit_retention_scoped(
+        &self,
+        epochs: &OwnedEpochs<'_>,
+        request: &RetentionApplyRequest<'_>,
+    ) -> anyhow::Result<RetentionReceiptV1> {
+        request.policy.validate()?;
+        let (replayed, head) = epochs.read(|access| {
+            self.with_modern_read(access, |tx| {
+                Ok((confirm_apply(tx, request)?, audit_head(tx)?))
+            })
+        })?;
+        if let Some(receipt) = replayed {
+            return Ok(receipt);
+        }
+        let segment = self.outside_epoch(&head, |db| self.prepare_segment(db, request))?;
+        let epoch = epochs
+            .owner
+            .try_write_epoch()
+            .map_err(|error| segment.orphan(error.into()))?;
+        let access = HumanSourceAccess::write(&epoch, epochs.source)
+            .map_err(|error| segment.orphan(error))?;
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| segment.orphan(anyhow::anyhow!("audit lock poisoned")))?;
+        let tx = self
+            .begin_checked_scoped(&mut db, &access, StoreOperationClass::Business)
+            .map_err(|error| segment.orphan(error))?;
+        let receipt = same_head(&tx, &head)
+            .and_then(|()| self.reclaim_segment(&tx, &segment))
+            .map_err(|error| segment.orphan(error))?;
+        self.commit_checked(tx)
+            .map_err(|error| segment.unconfirmed(error))?;
+        drop(db);
+        drop(access);
+        drop(epoch);
+        self.reset_capacity_cache()?;
+        Ok(receipt)
+    }
+
+    /// Budgets restart at the new base: the next admission rescans from it.
+    fn reset_capacity_cache(&self) -> anyhow::Result<()> {
+        *self
+            .supervision_lease
+            .capacity
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit capacity cache lock poisoned"))? =
+            capacity::Cache::default();
+        Ok(())
+    }
+
+    /// Plan the reviewed segment on `db`, then write and re-read its archive.
+    /// Nothing in the live Store changes here.
+    fn prepare_segment(
+        &self,
+        db: &Connection,
+        request: &RetentionApplyRequest<'_>,
+    ) -> anyhow::Result<Segment> {
         let Work { planned, reclaim } = plan_in(
             self,
-            &tx,
+            db,
             request.policy,
             request.now,
             Some(request.through_seq),
@@ -801,18 +954,18 @@ impl Store {
             .into());
         }
         let plan = planned.plan.clone();
-        let rows = ledger::segments(&tx)?;
+        let rows = ledger::segments(db)?;
         let previous = rows.last().cloned();
         let mut fold = match &previous {
             Some(row) => SnapshotFold::resume(snapshot::decode(&row.snapshot_json)?),
             None => SnapshotFold::empty(),
         };
-        let (_, genesis_seq, genesis_hash) = control_genesis(&tx)?;
+        let (_, genesis_seq, genesis_hash) = control_genesis(db)?;
         let mut writer = ArchiveWriter::create(request.archive_dir, &self.backing)?;
         let archive_path = writer.path().to_path_buf();
         let written = (|| -> anyhow::Result<(WrittenArchive, String, String)> {
             {
-                let mut statement = tx.prepare(RANGE_SQL)?;
+                let mut statement = db.prepare(RANGE_SQL)?;
                 let mut range = statement.query(params![plan.first_seq, plan.last_seq])?;
                 while let Some(row) = range.next()? {
                     let archived = row_archived(row)?;
@@ -863,18 +1016,7 @@ impl Store {
                     archive_path.display()
                 )),
             })?;
-        let orphan = |error: anyhow::Error| -> anyhow::Error {
-            match super::failure::refusal(&error) {
-                Some(refusal) => refusal
-                    .clone()
-                    .with("orphan_archive", written.path.display().to_string())
-                    .into(),
-                None => error.context(format!(
-                    "nothing was reclaimed; the archive {} is complete but not part of the chain",
-                    written.path.display()
-                )),
-            }
-        };
+        let orphan = |error: anyhow::Error| orphan_archive(&written.path, error);
         let mut readback = 0_i64;
         let reopened = read_archive(&written.path, |_, _| {
             readback += 1;
@@ -899,168 +1041,172 @@ impl Store {
                 "the written archive differs from the planned segment",
             )));
         }
-        let applied = (|| -> anyhow::Result<RetentionReceiptV1> {
-            for seq in &reclaim {
-                let floors =
-                    tx.execute("DELETE FROM audit_time_floors WHERE event_seq=?1", [seq])?;
-                let removed = match tx.execute("DELETE FROM events WHERE seq=?1", [seq]) {
-                    Ok(removed) => removed,
-                    Err(error) if is_constraint(&error) => {
-                        return Err(RetentionFailure::new(
-                            code::RECLAIM_REFERENCED_EVENT,
-                            "a projection references an event selected for reclaim",
-                        )
-                        .with("seq", *seq)
-                        .into());
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                anyhow::ensure!(
-                    floors == 1 && removed == 1,
-                    "reclaim did not remove exactly one planned event"
-                );
-            }
-            let updated = tx.execute(
-                "UPDATE quota SET bytes=bytes-?1 WHERE id=1",
-                [i64::try_from(plan.reclaimed_bytes)?],
-            )?;
-            anyhow::ensure!(updated == 1, "audit byte quota was not updated");
-            let event_seq = plan.head_seq + 1;
-            let previous_retention: (i64, String) = match &previous {
-                Some(row) => (
-                    row.event_seq,
-                    tx.query_row(
-                        "SELECT hash FROM events WHERE seq=?1",
-                        [row.event_seq],
-                        |r| r.get(0),
-                    )?,
-                ),
-                None => tx.query_row(
-                    "SELECT seq,hash FROM events WHERE kind=?1",
-                    [ledger::GENESIS_KIND],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?,
+        Ok(Segment {
+            planned,
+            reclaim,
+            previous,
+            written,
+            snapshot_json,
+            snapshot_sha256,
+        })
+    }
+
+    /// Reclaim the prepared segment's leaf events and record it, inside the
+    /// caller's checked write transaction.
+    fn reclaim_segment(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        segment: &Segment,
+    ) -> anyhow::Result<RetentionReceiptV1> {
+        let Segment {
+            planned,
+            reclaim,
+            previous,
+            written,
+            snapshot_json,
+            snapshot_sha256,
+        } = segment;
+        let plan = &planned.plan;
+        for seq in reclaim {
+            let floors = tx.execute("DELETE FROM audit_time_floors WHERE event_seq=?1", [seq])?;
+            let removed = match tx.execute("DELETE FROM events WHERE seq=?1", [seq]) {
+                Ok(removed) => removed,
+                Err(error) if is_constraint(&error) => {
+                    return Err(RetentionFailure::new(
+                        code::RECLAIM_REFERENCED_EVENT,
+                        "a projection references an event selected for reclaim",
+                    )
+                    .with("seq", *seq)
+                    .into());
+                }
+                Err(error) => return Err(error.into()),
             };
-            let record = RetentionAppliedV1 {
-                version: 1,
-                protocol: ledger::PROTOCOL.into(),
-                control_namespace_uuid: plan.control_namespace_uuid.clone(),
-                segment_index: plan.segment_index,
+            anyhow::ensure!(
+                floors == 1 && removed == 1,
+                "reclaim did not remove exactly one planned event"
+            );
+        }
+        let updated = tx.execute(
+            "UPDATE quota SET bytes=bytes-?1 WHERE id=1",
+            [i64::try_from(plan.reclaimed_bytes)?],
+        )?;
+        anyhow::ensure!(updated == 1, "audit byte quota was not updated");
+        let event_seq = plan.head_seq + 1;
+        let previous_retention: (i64, String) = match previous {
+            Some(row) => (
+                row.event_seq,
+                tx.query_row(
+                    "SELECT hash FROM events WHERE seq=?1",
+                    [row.event_seq],
+                    |r| r.get(0),
+                )?,
+            ),
+            None => tx.query_row(
+                "SELECT seq,hash FROM events WHERE kind=?1",
+                [ledger::GENESIS_KIND],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?,
+        };
+        let record = RetentionAppliedV1 {
+            version: 1,
+            protocol: ledger::PROTOCOL.into(),
+            control_namespace_uuid: plan.control_namespace_uuid.clone(),
+            segment_index: plan.segment_index,
+            first_seq: plan.first_seq,
+            last_seq: plan.last_seq,
+            last_hash: plan.last_hash.clone(),
+            floor_at_last: plan.floor_at_last.clone(),
+            archive_id: written.manifest.archive_id.clone(),
+            manifest_sha256: written.manifest_sha256.clone(),
+            events_sha256: written.manifest.events_sha256.clone(),
+            archived_events: plan.archived_events,
+            archived_bytes: plan.archived_bytes,
+            classes: plan.classes.clone(),
+            reclaimed_events: plan.reclaimed_events,
+            reclaimed_bytes: plan.reclaimed_bytes,
+            reclaim_sha256: plan.reclaim_sha256.clone(),
+            reclaimed_by_class: plan.reclaimed_by_class.clone(),
+            retained_structural: plan.retained_structural,
+            retained_pins: plan.retained_pins,
+            kept_positions: plan.kept_positions.clone(),
+            retained_sha256: plan.retained_sha256.clone(),
+            snapshot_sha256: snapshot_sha256.clone(),
+            policy_sha256: plan.policy_sha256.clone(),
+            previous_manifest_sha256: previous.as_ref().map(|row| row.manifest_sha256.clone()),
+            previous_retention_seq: previous_retention.0,
+            previous_retention_hash: previous_retention.1,
+            previous_seq: plan.head_seq,
+            previous_hash: plan.head_hash.clone(),
+            apply: Some(RetentionApplyRecordV1 {
+                plan_sha256: planned.plan_sha256.clone(),
+                usage_before: planned.usage_before.clone(),
+            }),
+        };
+        ledger::insert_segment(
+            tx,
+            &SegmentRow {
+                index: plan.segment_index,
+                event_seq,
+                archive_id: record.archive_id.clone(),
+                manifest_sha256: record.manifest_sha256.clone(),
                 first_seq: plan.first_seq,
                 last_seq: plan.last_seq,
                 last_hash: plan.last_hash.clone(),
                 floor_at_last: plan.floor_at_last.clone(),
-                archive_id: written.manifest.archive_id.clone(),
-                manifest_sha256: written.manifest_sha256.clone(),
-                events_sha256: written.manifest.events_sha256.clone(),
                 archived_events: plan.archived_events,
-                archived_bytes: plan.archived_bytes,
-                classes: plan.classes.clone(),
                 reclaimed_events: plan.reclaimed_events,
-                reclaimed_bytes: plan.reclaimed_bytes,
-                reclaim_sha256: plan.reclaim_sha256.clone(),
-                reclaimed_by_class: plan.reclaimed_by_class.clone(),
-                retained_structural: plan.retained_structural,
-                retained_pins: plan.retained_pins,
-                kept_positions: plan.kept_positions.clone(),
+                reclaimed_bytes: i64::try_from(plan.reclaimed_bytes)?,
                 retained_sha256: plan.retained_sha256.clone(),
+                snapshot_json: snapshot_json.clone(),
                 snapshot_sha256: snapshot_sha256.clone(),
-                policy_sha256: plan.policy_sha256.clone(),
-                previous_manifest_sha256: previous.as_ref().map(|row| row.manifest_sha256.clone()),
-                previous_retention_seq: previous_retention.0,
-                previous_retention_hash: previous_retention.1,
-                previous_seq: plan.head_seq,
-                previous_hash: plan.head_hash.clone(),
-                apply: Some(RetentionApplyRecordV1 {
-                    plan_sha256: planned.plan_sha256.clone(),
-                    usage_before: planned.usage_before.clone(),
-                }),
-            };
-            ledger::insert_segment(
-                &tx,
-                &SegmentRow {
-                    index: plan.segment_index,
-                    event_seq,
-                    archive_id: record.archive_id.clone(),
-                    manifest_sha256: record.manifest_sha256.clone(),
-                    first_seq: plan.first_seq,
-                    last_seq: plan.last_seq,
-                    last_hash: plan.last_hash.clone(),
-                    floor_at_last: plan.floor_at_last.clone(),
-                    archived_events: plan.archived_events,
-                    reclaimed_events: plan.reclaimed_events,
-                    reclaimed_bytes: i64::try_from(plan.reclaimed_bytes)?,
-                    retained_sha256: plan.retained_sha256.clone(),
-                    snapshot_json: snapshot_json.clone(),
-                    snapshot_sha256: snapshot_sha256.clone(),
-                },
-            )?;
-            let data = serde_json::to_value(&record)?;
-            let mut event = Event::new(ledger::APPLIED_KIND);
-            event.data = data.clone();
-            let (event, payload) = self.prepare_event(event)?;
-            anyhow::ensure!(
-                event.data == data,
-                "the retention record must not contain masked values"
-            );
-            let stored = self.append_with_capacity_class(
-                &tx,
-                event,
-                payload,
-                capacity::Class::RetentionMaintenance,
-            )?;
-            anyhow::ensure!(
-                stored.seq == event_seq,
-                "the retention record did not follow the planned head"
-            );
-            validate_schema(&tx, false)?;
-            Store::validate_metadata(&tx, &self.tenant_id)?;
-            anyhow::ensure!(
-                Store::check_integrity(&tx)?.valid,
-                RetentionFailure::new(
-                    code::AUDIT_CHAIN_INVALID,
-                    "the reclaimed store does not verify; nothing was changed"
-                )
-            );
-            control::validate(&tx)?;
-            let after = AuditUsageV1 {
-                stored_events: ledger::stored_events(&tx, stored.seq)?,
-                stored_bytes: quota_bytes(&tx)?,
-            };
-            Ok(RetentionReceiptV1 {
-                plan_sha256: planned.plan_sha256.clone(),
-                archive: ArchiveSummaryV1::of(
-                    &written.path,
-                    &written.manifest,
-                    &written.manifest_sha256,
-                ),
-                retention_event_seq: stored.seq,
-                retention_event_hash: stored.hash,
-                reclaimed_events: plan.reclaimed_events,
-                reclaimed_bytes: plan.reclaimed_bytes,
-                usage_before: planned.usage_before.clone(),
-                usage_after: after,
-            })
-        })();
-        let receipt = applied.map_err(orphan)?;
-        self.commit_checked(tx).map_err(|error| {
-            error.context(
-                RetentionFailure::new(
-                    code::COMMIT_UNCONFIRMED,
-                    "the archive is complete, but the store could not confirm the commit; keep the archive and retry the same apply to check the receipt",
-                )
-                .with("archive", written.path.display().to_string())
-                .with("manifest_sha256", written.manifest_sha256.clone()),
+            },
+        )?;
+        let data = serde_json::to_value(&record)?;
+        let mut event = Event::new(ledger::APPLIED_KIND);
+        event.data = data.clone();
+        let (event, payload) = self.prepare_event(event)?;
+        anyhow::ensure!(
+            event.data == data,
+            "the retention record must not contain masked values"
+        );
+        let stored = self.append_with_capacity_class(
+            tx,
+            event,
+            payload,
+            capacity::Class::RetentionMaintenance,
+        )?;
+        anyhow::ensure!(
+            stored.seq == event_seq,
+            "the retention record did not follow the planned head"
+        );
+        validate_schema(tx, false)?;
+        Store::validate_metadata(tx, &self.tenant_id)?;
+        anyhow::ensure!(
+            Store::check_integrity(tx)?.valid,
+            RetentionFailure::new(
+                code::AUDIT_CHAIN_INVALID,
+                "the reclaimed store does not verify; nothing was changed"
             )
-        })?;
-        // Budgets restart at the new base: the next admission rescans from it.
-        *self
-            .supervision_lease
-            .capacity
-            .lock()
-            .map_err(|_| anyhow::anyhow!("audit capacity cache lock poisoned"))? =
-            capacity::Cache::default();
-        Ok(receipt)
+        );
+        control::validate(tx)?;
+        let after = AuditUsageV1 {
+            stored_events: ledger::stored_events(tx, stored.seq)?,
+            stored_bytes: quota_bytes(tx)?,
+        };
+        Ok(RetentionReceiptV1 {
+            plan_sha256: planned.plan_sha256.clone(),
+            archive: ArchiveSummaryV1::of(
+                &written.path,
+                &written.manifest,
+                &written.manifest_sha256,
+            ),
+            retention_event_seq: stored.seq,
+            retention_event_hash: stored.hash,
+            reclaimed_events: plan.reclaimed_events,
+            reclaimed_bytes: plan.reclaimed_bytes,
+            usage_before: planned.usage_before.clone(),
+            usage_after: after,
+        })
     }
 
     /// Write a verifiable export of a contiguous live range into a new directory.
@@ -1083,44 +1229,52 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
         self.backing.verify(&tx)?;
-        let default_last = i64::try_from(integrity.event_count)?;
-        let exported = self.export_in(
+        // The default last sequence is the head of this snapshot, which must
+        // be the head that the integrity check verified (as on the scoped path).
+        same_head(
             &tx,
-            archive_dir,
-            first_seq,
-            last_seq.unwrap_or(default_last),
+            &(
+                i64::try_from(integrity.event_count)?,
+                integrity.head_hash.clone(),
+            ),
         )?;
+        let exported = self.export_in(&tx, archive_dir, first_seq, last_seq)?;
         drop(tx);
         exported.confirm()
     }
 
-    /// The same export from an owned native source. The checked transaction
-    /// verifies the source and the live chain before the range is read.
+    /// The same export from an owned native source: the head is read under a
+    /// short epoch, the range is written and re-read outside any epoch, and a
+    /// second epoch checks that the head did not move.
     pub(crate) fn export_audit_archive_scoped(
         &self,
-        access: &HumanSourceAccess<'_>,
+        epochs: &OwnedEpochs<'_>,
         archive_dir: &Path,
         first_seq: Option<i64>,
         last_seq: Option<i64>,
     ) -> anyhow::Result<ArchiveSummaryV1> {
-        let exported = self.with_modern_read(access, |tx| {
-            let (head, _) = audit_head(tx)?;
-            self.export_in(tx, archive_dir, first_seq, last_seq.unwrap_or(head))
+        let head = self.epoch_head(epochs)?;
+        let exported = self.outside_epoch(&head, |db| {
+            self.export_in(db, archive_dir, first_seq, last_seq)
         })?;
-        exported.confirm()
+        let summary = exported.confirm()?;
+        self.epoch_same_head(epochs, &head)?;
+        Ok(summary)
     }
 
+    /// `last_seq` defaults to the head of the snapshot `tx`.
     fn export_in(
         &self,
         tx: &Connection,
         archive_dir: &Path,
         first_seq: Option<i64>,
-        last: i64,
+        last_seq: Option<i64>,
     ) -> anyhow::Result<Exported> {
         let (namespace, genesis_seq, genesis_hash) = control_genesis(tx)?;
         let (base, _) = ledger::base(tx)?;
         let (head, _) = audit_head(tx)?;
         let first = first_seq.unwrap_or(base + 1);
+        let last = last_seq.unwrap_or(head);
         if first <= base || first < 1 || last < first || last > head {
             return Err(RetentionFailure::new(
                 code::RANGE_INVALID,
@@ -1242,15 +1396,19 @@ impl Store {
         self.verify_report(&tx, archives, chain)
     }
 
-    /// The same verification from an owned native source. Its checked
-    /// transaction refuses a live chain that does not verify before any
-    /// archive is read, so the report starts from a verified head.
+    /// The same verification from an owned native source. The checked
+    /// transaction of a first short epoch refuses a live chain that does not
+    /// verify and binds its head; every archive is then read outside any
+    /// epoch, and a second epoch checks that the head did not move.
     pub(crate) fn verify_audit_archives_scoped(
         &self,
-        access: &HumanSourceAccess<'_>,
+        epochs: &OwnedEpochs<'_>,
         archives: &[PathBuf],
     ) -> anyhow::Result<RetentionVerificationV1> {
-        self.with_modern_read(access, |tx| self.verify_report(tx, archives, Ok(())))
+        let head = self.epoch_head(epochs)?;
+        let report = self.outside_epoch(&head, |db| self.verify_report(db, archives, Ok(())))?;
+        self.epoch_same_head(epochs, &head)?;
+        Ok(report)
     }
 
     fn verify_report(

@@ -12,11 +12,10 @@
 use super::{
     failure::{RetentionFailure, code},
     ledger,
+    store::OwnedEpochs,
 };
 use crate::{
-    audit::{
-        HumanSourceAccess, Store, audit_head, control, storage::StoreStorage, validate_schema,
-    },
+    audit::{Store, audit_head, control, review_authority, storage::StoreStorage, validate_schema},
     broker_registry::format_time,
     control_fs::{Directory, absolute_path},
 };
@@ -112,18 +111,21 @@ fn refused(code: &'static str, message: &str) -> RetentionFailure {
 /// The copy must carry the exact native catalog, the tenant binding, a chain
 /// that verifies from its genesis (sparse prefix included), the replayed
 /// control projections and an intact SQLite file.
-fn prove_copy(db: &Connection, tenant_id: &str) -> anyhow::Result<Heads> {
-    let found = heads(db)?;
+fn prove_copy(db: &Connection, tenant_id: &str) -> anyhow::Result<Proven> {
+    // The header, then the exact catalog, before any query that a foreign
+    // schema object could intercept. Callers set trusted_schema=OFF.
+    let store_format: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     anyhow::ensure!(
-        found.store_format == SERVED_FORMAT,
+        store_format == SERVED_FORMAT,
         refused(
             code::BACKUP_REQUIRES_FORMAT,
             "a verified backup is served for native format 15 Stores"
         )
-        .with("store_format", found.store_format)
+        .with("store_format", store_format)
     );
-    let proof = (|| -> anyhow::Result<()> {
+    let proof = (|| -> anyhow::Result<Proven> {
         validate_schema(db, false)?;
+        let found = heads(db)?;
         Store::validate_metadata(db, tenant_id)?;
         let integrity = Store::check_integrity(db)?;
         anyhow::ensure!(
@@ -135,16 +137,28 @@ fn prove_copy(db: &Connection, tenant_id: &str) -> anyhow::Result<Heads> {
         control::validate(db)?;
         let quick: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
         anyhow::ensure!(quick == "ok", "SQLite quick_check failed");
-        Ok(())
+        // The durable source anchor names the installation and the source.
+        let anchor = review_authority::replay(db)?.anchor;
+        Ok(Proven {
+            heads: found,
+            installation_id: anchor.installation_id,
+            source_id: anchor.source_id,
+        })
     })();
-    proof.map_err(|error| {
+    Ok(proof.map_err(|error| {
         refused(
             code::BACKUP_INVALID,
             "the backed-up Store does not verify; keep it for diagnosis",
         )
         .with("cause", format!("{error:#}"))
-    })?;
-    Ok(found)
+    })?)
+}
+
+/// What the proof of a copy established.
+struct Proven {
+    heads: Heads,
+    installation_id: uuid::Uuid,
+    source_id: uuid::Uuid,
 }
 
 /// SHA-256 and size of a private regular file, streamed, with its identity
@@ -237,28 +251,28 @@ fn new_destination(path: &Path, live: &StoreStorage) -> Result<Directory, Retent
 
 impl Store {
     /// Create a verified backup of this owned native Store into a new private
-    /// directory. A read epoch suffices: the live Store is only read, and its
-    /// head is checked under the epoch before the copy and after its proof.
+    /// directory. Two short read epochs read the head before the copy and
+    /// after its proof; the copy, its proof and its digest run outside any
+    /// epoch, under the Store lock and the owner locks.
     pub(crate) fn create_audit_backup_scoped(
         &self,
-        access: &HumanSourceAccess<'_>,
+        epochs: &OwnedEpochs<'_>,
         destination: &Path,
     ) -> anyhow::Result<AuditBackupManifestV1> {
-        self.create_audit_backup_observed(access, destination, || Ok(()))
+        self.create_audit_backup_observed(epochs, destination, || Ok(()))
     }
 
     /// `create_audit_backup_scoped` with a seam between the proven, digested
     /// copy and the second read of the live head, where a test appends.
     pub(super) fn create_audit_backup_observed(
         &self,
-        access: &HumanSourceAccess<'_>,
+        epochs: &OwnedEpochs<'_>,
         destination: &Path,
         after_copy: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<AuditBackupManifestV1> {
-        let (HumanSourceAccess::Read { source, .. } | HumanSourceAccess::Write { source, .. }) =
-            access;
-        let descriptor = source.descriptor().clone();
-        let before = self.with_modern_read(access, |tx| heads(tx))?;
+        let descriptor = epochs.source.descriptor().clone();
+        let read_heads = || epochs.read(|access| self.with_modern_read(access, |tx| heads(tx)));
+        let before = read_heads()?;
         anyhow::ensure!(
             before.store_format == SERVED_FORMAT,
             refused(
@@ -269,7 +283,7 @@ impl Store {
         );
         let directory = new_destination(destination, &self.backing)?;
         let incomplete = directory.path().display().to_string();
-        let copied = self
+        let proven = self
             .copy_into(&directory)
             .map_err(|error| match super::failure::refusal(&error) {
                 Some(failure) => anyhow::Error::from(
@@ -285,7 +299,7 @@ impl Store {
                     .with("incomplete_backup", incomplete.clone()),
                 ),
             })?;
-        if copied != before {
+        if proven.heads != before {
             return Err(refused(
                 code::BACKUP_HEAD_DRIFT,
                 "the copy differs from the live head read under the epoch; stop the control and retry",
@@ -293,9 +307,19 @@ impl Store {
             .with("incomplete_backup", incomplete)
             .into());
         }
+        if (proven.installation_id, proven.source_id)
+            != (descriptor.installation_id, descriptor.source_id)
+        {
+            return Err(refused(
+                code::BACKUP_SOURCE_MISMATCH,
+                "the copy's durable anchor names another installation or source",
+            )
+            .with("incomplete_backup", incomplete)
+            .into());
+        }
         let (database_bytes, database_sha256) = digest_file(&directory, DATABASE_FILE)?;
         after_copy()?;
-        let after = self.with_modern_read(access, |tx| heads(tx))?;
+        let after = read_heads()?;
         if after != before {
             return Err(refused(
                 code::BACKUP_HEAD_DRIFT,
@@ -327,7 +351,7 @@ impl Store {
 
     /// Copy the live Store page by page into the new directory, set the copy to
     /// a rollback journal, prove it and synchronize it once closed.
-    fn copy_into(&self, directory: &Directory) -> anyhow::Result<Heads> {
+    fn copy_into(&self, directory: &Directory) -> anyhow::Result<Proven> {
         let db = self
             .db
             .lock()
@@ -457,7 +481,9 @@ fn verify_in(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|error| unavailable("the backup database could not be opened", &error))?;
-    let found =
+    db.execute_batch("PRAGMA trusted_schema=OFF")
+        .map_err(|error| unavailable("the backup database could not be configured", &error))?;
+    let proven =
         prove_copy(&db, tenant_id).map_err(|error| match super::failure::refusal(&error) {
             Some(failure) => failure.clone(),
             None => refused(code::BACKUP_INVALID, "the backed-up Store does not verify")
@@ -472,6 +498,7 @@ fn verify_in(
         archived_through_seq: manifest.archived_through_seq,
         retention_segments: manifest.retention_segments,
     };
+    let found = proven.heads;
     if found != bound {
         return Err(refused(
             code::BACKUP_MANIFEST_MISMATCH,
@@ -479,6 +506,16 @@ fn verify_in(
         )
         .with("head_seq", found.head_seq)
         .with("head_hash", found.head_hash));
+    }
+    if (
+        proven.installation_id.to_string(),
+        proven.source_id.to_string(),
+    ) != (manifest.installation_id.clone(), manifest.source_id.clone())
+    {
+        return Err(refused(
+            code::BACKUP_SOURCE_MISMATCH,
+            "the copy's durable anchor names another installation or source than its manifest",
+        ));
     }
     // The read-only checks left the copy byte-identical.
     if digest("after")? != (bytes, sha256) {

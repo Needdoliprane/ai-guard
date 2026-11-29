@@ -10,10 +10,10 @@
 use super::{
     failure::{RetentionFailure, code, refusal},
     policy::AuditRetentionPolicyV1,
-    store::RetentionApplyRequest,
+    store::{OwnedEpochs, RetentionApplyRequest},
 };
 use crate::{
-    audit::{HumanSourceAccess, Store},
+    audit::Store,
     human_authority::{HumanSourceKindV1, startup::HumanOwnedStartupBundle},
     redaction::Redactor,
 };
@@ -343,28 +343,18 @@ impl OwnedTenant {
         Ok(Self { bundle, source_id })
     }
 
-    fn store(&self) -> &Store {
-        &self.bundle.stores[&self.source_id]
-    }
-
-    fn read<T>(
+    /// Run `work` on the tenant Store with this source's short epochs; each
+    /// operation acquires its own epochs per phase.
+    fn with_epochs<T>(
         &self,
-        work: impl FnOnce(&Store, &HumanSourceAccess<'_>) -> anyhow::Result<T>,
+        work: impl FnOnce(&Store, &OwnedEpochs<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let source = self.bundle.owner.source_token(self.source_id)?;
-        let epoch = self.bundle.owner.try_read_epoch()?;
-        let access = HumanSourceAccess::read(&epoch, &source)?;
-        work(self.store(), &access)
-    }
-
-    fn write<T>(
-        &self,
-        work: impl FnOnce(&Store, &HumanSourceAccess<'_>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        let source = self.bundle.owner.source_token(self.source_id)?;
-        let epoch = self.bundle.owner.try_write_epoch()?;
-        let access = HumanSourceAccess::write(&epoch, &source)?;
-        work(self.store(), &access)
+        let epochs = OwnedEpochs {
+            owner: &self.bundle.owner,
+            source: &source,
+        };
+        work(&self.bundle.stores[&self.source_id], &epochs)
     }
 }
 
@@ -411,7 +401,11 @@ fn command(name: &str, mut body: Value) -> Value {
     body
 }
 
-fn execute(args: AuditRetentionArgs, opener: OwnedOpener<'_>) -> anyhow::Result<(i32, Value)> {
+fn execute(
+    args: AuditRetentionArgs,
+    opener: OwnedOpener<'_>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<(i32, Value)> {
     match args.command {
         RetentionCommand::Install(args) => {
             if owned(&args.store) {
@@ -445,12 +439,11 @@ fn execute(args: AuditRetentionArgs, opener: OwnedOpener<'_>) -> anyhow::Result<
         RetentionCommand::Plan(args) => {
             let policy = AuditRetentionPolicyV1::load(&args.policy)?;
             let kept = kept_positions(&args.checkpoints, &args.store.tenant_id)?;
-            let now = chrono::Utc::now();
             let planned = if owned(&args.store) {
-                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.read(
-                    |store, access| {
+                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.with_epochs(
+                    |store, epochs| {
                         store.audit_retention_plan_scoped(
-                            access,
+                            epochs,
                             &policy,
                             now,
                             args.through_seq,
@@ -472,15 +465,16 @@ fn execute(args: AuditRetentionArgs, opener: OwnedOpener<'_>) -> anyhow::Result<
             let kept = kept_positions(&args.checkpoints, &args.store.tenant_id)?;
             let request = RetentionApplyRequest {
                 policy: &policy,
-                now: chrono::Utc::now(),
+                now,
                 through_seq: args.through_seq,
                 expect_plan_sha256: &args.expect_plan,
                 archive_dir: &args.archive_dir,
                 kept_positions: &kept,
             };
             let receipt = if owned(&args.store) {
-                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?
-                    .write(|store, access| store.apply_audit_retention_scoped(access, &request))?
+                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.with_epochs(
+                    |store, epochs| store.apply_audit_retention_scoped(epochs, &request),
+                )?
             } else {
                 open(&args.store)?.apply_audit_retention(&request)?
             };
@@ -488,8 +482,8 @@ fn execute(args: AuditRetentionArgs, opener: OwnedOpener<'_>) -> anyhow::Result<
         }
         RetentionCommand::Verify(args) => {
             let report = if owned(&args.store) {
-                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.read(
-                    |store, access| store.verify_audit_archives_scoped(access, &args.archive_dir),
+                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.with_epochs(
+                    |store, epochs| store.verify_audit_archives_scoped(epochs, &args.archive_dir),
                 )?
             } else {
                 open(&args.store)?.verify_audit_archives(&args.archive_dir)?
@@ -499,10 +493,10 @@ fn execute(args: AuditRetentionArgs, opener: OwnedOpener<'_>) -> anyhow::Result<
         }
         RetentionCommand::Export(args) => {
             let archive = if owned(&args.store) {
-                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.read(
-                    |store, access| {
+                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.with_epochs(
+                    |store, epochs| {
                         store.export_audit_archive_scoped(
-                            access,
+                            epochs,
                             &args.archive_dir,
                             args.first_seq,
                             args.last_seq,
@@ -536,7 +530,9 @@ fn execute_backup(args: AuditBackupArgs, opener: OwnedOpener<'_>) -> anyhow::Res
                 args.confirm_control_stopped,
                 opener,
             )?
-            .read(|store, access| store.create_audit_backup_scoped(access, &args.backup_dir))?;
+            .with_epochs(|store, epochs| {
+                store.create_audit_backup_scoped(epochs, &args.backup_dir)
+            })?;
             Ok((
                 0,
                 json!({
@@ -563,7 +559,18 @@ pub fn run_backup_with(args: AuditBackupArgs, opener: OwnedOpener<'_>) -> Comple
 /// Run one command; never panics on a refusal and never prints a secret.
 /// `opener` opens the owned union for a native tenant Store.
 pub fn run_with(args: AuditRetentionArgs, opener: OwnedOpener<'_>) -> Completed {
-    complete(execute(args, opener))
+    complete(execute(args, opener, chrono::Utc::now()))
+}
+
+/// `run_with` at an explicit evaluation time, so that tests can plan history
+/// older than the 24-hour policy floor without waiting.
+#[cfg(test)]
+pub(crate) fn run_at(
+    args: AuditRetentionArgs,
+    opener: OwnedOpener<'_>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Completed {
+    complete(execute(args, opener, now))
 }
 
 fn complete(result: anyhow::Result<(i32, Value)>) -> Completed {
