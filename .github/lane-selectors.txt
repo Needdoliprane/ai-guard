@@ -1,0 +1,10 @@
+# native-fixture-installer: NativeFixture-based tests after R13 (dropped at integration).
+lib audit::retention::native_tests::a_native_store_is_born_with_retention_and_refuses_install_and_unscoped_entries
+lib audit::retention::native_tests::a_native_segment_reclaims_ordinary_events_and_verifies_across_reopening
+lib audit::retention::native_tests::native_refusals_leave_the_live_chain_and_destinations_unchanged
+lib audit::retention::native_tests::a_native_backup_is_written_to_a_new_directory_and_verifies_offline
+lib audit::retention::native_tests::a_tenant_at_its_absolute_cap_no_longer_blocks_the_maintenance_of_another
+lib audit::retention::native_tests::offline_commands_plan_and_apply_in_separate_openings_of_a_small_store
+lib audit::retention::native_tests::a_live_owner_and_an_offline_command_exclude_each_other_at_once
+lib audit::fresh_tenant::tests::trusted_control::native_identity_writes_admit_only_the_installer_of_this_installation
+lib audit::fresh_tenant::tests::trusted_control::converted_store15_keeps_legacy_control_and_refuses_trusted_control

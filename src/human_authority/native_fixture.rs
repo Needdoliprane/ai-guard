@@ -5,12 +5,12 @@
 //! epoch of the actual owner. No conversion, adoption or historical format is
 //! used, and nothing here is reachable from a product build.
 //!
-//! Two current product requirements are confined to this file so that their
+//! Identity changes carry the declared installer of this installation
+//! (`TrustedControl` `Installer`), the only control actor a native Store admits.
+//! One current product requirement is confined to this file so that its
 //! removal stays mechanical: `GatewayState::for_owned_human_sources` still
 //! requires the runner/viewer technical envelope (written here with the
-//! production preparer), and identity changes still carry the installer actor
-//! `LegacyControl{Runner}` used by the native initial operator. Both leave with
-//! the nominative operator and human-read capacities (R13, R19, R20).
+//! production preparer); it leaves with the human-read capacities (R19, R20).
 use super::startup::{
     HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
     observe_human_storage_binding,
@@ -35,7 +35,7 @@ use crate::{
     control_fs::{Directory, PrivateFile},
     identity::{
         HumanAccountV1, HumanCapabilityV1, IdentityChangeV1, IdentityMutationV1, IdentityReceiptV1,
-        LegacyControlRoleV1, LocalCredentialV1, MembershipV1, PrincipalRefV1,
+        LocalCredentialV1, MembershipV1, PrincipalRefV1, TrustedControlComponentV1,
     },
     model::{Event, StoredEvent},
     redaction::Redactor,
@@ -117,7 +117,11 @@ impl NativeOpened {
     ) -> IdentityReceiptV1 {
         self.write(tenant, |store, epoch, source| {
             store
-                .mutate_identity_scoped(epoch, source, &installer_change(change))
+                .mutate_identity_scoped(
+                    epoch,
+                    source,
+                    &installer_change(self.owner().closure().installation_id, change),
+                )
                 .unwrap()
         })
     }
@@ -153,16 +157,13 @@ fn child(parent: &Directory, name: &str) -> Directory {
         .expect("new private fixture directory")
 }
 
-/// Recorded installer actor of the native initial operator; no Runner bearer
-/// is presented and no role assignment is attached to the account.
-fn installer_change(change: IdentityChangeV1) -> IdentityMutationV1 {
+/// The declared installer of the installation that created the Stores; no
+/// bearer is presented and no role assignment is attached to the account.
+fn installer_change(installation: Uuid, change: IdentityChangeV1) -> IdentityMutationV1 {
     IdentityMutationV1 {
         version: 1,
         operation_id: Uuid::new_v4().to_string(),
-        actor: PrincipalRefV1::LegacyControl {
-            credential_id: "native-fixture-installer".into(),
-            role: LegacyControlRoleV1::Runner,
-        },
+        actor: PrincipalRefV1::trusted_control(installation, TrustedControlComponentV1::Installer),
         change,
     }
 }
