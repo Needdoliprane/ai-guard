@@ -74,3 +74,5 @@ lib audit::egress::fixtures::identity_markers_tests::owned_store15_session_prepa
 lib api::human_sources::journal_tests::owned_admin_reads::owned_sources_serve_the_summary_memberships_and_configuration
 human_admin_api configuration_lists_kinds_and_modes_never_addresses_or_paths
 lib audit::session_message::composition_tests::composition_delivers_two_turns_then_stop_closes_right_and_channel
+lib api::oidc::gateway::admission_tests::owned_admission_tests::an_owned_logout_without_any_epoch_owes_a_source_unavailable_close
+lib api::oidc::gateway::admission_tests::owned_admission_tests::an_unattributed_startup_debt_gates_nothing_and_is_settled
