@@ -605,6 +605,123 @@ fn public_digest_sorts_tenants_excludes_credentials_and_paths_and_binds_effectiv
     assert!(resolved_control(1, 10_000, &tenants, None).is_err());
 }
 
+#[cfg(feature = "mysql-storage")]
+fn owned_mysql_tenant(id: &str) -> ConfiguredTenant {
+    use agentsandbox::diagnostics::gateway_files::{
+        MySqlOwnedSchemaVersion, MySqlOwnedSourceFiles,
+    };
+    let mut configured = tenant(id);
+    configured.technical = None;
+    configured.storage = crate::gateway_config::ConfiguredStorage::Mysql(Box::new(
+        crate::gateway_config::MysqlTarget {
+            host: "db.example.invalid".into(),
+            port: 3306,
+            database: "audit_a".into(),
+            username: "gateway_a".into(),
+            namespace: uuid::Uuid::from_u128(1),
+            password: "synthetic-PRIVATE-password".into(),
+            ca_pem: b"-----BEGIN CERTIFICATE-----\n".to_vec(),
+            client_identity: None,
+            owned_source: Some(MySqlOwnedSourceFiles {
+                schema_version: MySqlOwnedSchemaVersion::V15,
+                server_uuid: uuid::Uuid::from_u128(2),
+                operation_id: uuid::Uuid::from_u128(3),
+                installation_id: uuid::Uuid::from_u128(4),
+                source_id: uuid::Uuid::from_u128(5),
+            }),
+        },
+    ));
+    configured
+}
+
+/// The named owned refusals come before any file, Store or runtime use: the
+/// paths below do not exist.
+#[cfg(feature = "mysql-storage")]
+#[test]
+fn owned_mysql_selection_refusals_are_named_before_any_file_is_opened() {
+    let missing = Path::new("/nonexistent/ai-guard/owned");
+    let resolve = |tenants: &[ConfiguredTenant], envelope: Option<&Path>, oidc: Option<&Path>| {
+        resolve_owned_gateway_sources(
+            missing,
+            envelope,
+            missing,
+            oidc,
+            tenants,
+            10_000,
+            1,
+            None,
+            Redactor::new(Vec::new()),
+        )
+        .err()
+        .expect("the selection must be refused")
+    };
+    let sqlite = [tenant("tenant-a")];
+    let mysql = [owned_mysql_tenant("tenant-b")];
+    let mixed = [tenant("tenant-a"), owned_mysql_tenant("tenant-b")];
+
+    let refusal = resolve(&sqlite, None, None);
+    assert_eq!(
+        refusal.downcast_ref::<OwnedEnvelopeSelectionRefused>(),
+        Some(&OwnedEnvelopeSelectionRefused::RequiredForSqliteTenant)
+    );
+    assert!(refusal.to_string().starts_with("owned_envelope_required:"));
+    let refusal = resolve(&mysql, Some(missing), None);
+    assert_eq!(
+        refusal.downcast_ref::<OwnedEnvelopeSelectionRefused>(),
+        Some(&OwnedEnvelopeSelectionRefused::AbsentForMysqlOnlyUnion)
+    );
+    assert!(refusal.to_string().starts_with("owned_envelope_refused:"));
+    for (tenants, envelope) in [(&mysql[..], None), (&mixed[..], Some(missing))] {
+        let refusal = resolve(tenants, envelope, Some(missing));
+        assert!(refusal.is::<OwnedMysqlOidcUnavailable>());
+        assert!(
+            refusal
+                .to_string()
+                .starts_with("owned_mysql_oidc_unavailable:")
+        );
+    }
+
+    // Every owned maintenance command resolves its union through
+    // resolve_owned_sources or load_owned_sources (fresh, review binding,
+    // activation, broker identity): a MySQL tenant is named first, even on a
+    // mixed union and even where the envelope rule would also refuse.
+    for tenants in [&mysql[..], &mixed[..]] {
+        let refusal = resolve_owned_sources(
+            missing,
+            missing,
+            missing,
+            None,
+            tenants,
+            10_000,
+            1,
+            None,
+            Redactor::new(Vec::new()),
+        )
+        .err()
+        .expect("maintenance must refuse a MySQL tenant");
+        assert!(refusal.is::<OwnedMysqlMaintenanceUnavailable>());
+        let refusal = load_owned_sources(
+            missing,
+            missing,
+            missing,
+            None,
+            tenants,
+            10_000,
+            1,
+            None,
+            Redactor::new(Vec::new()),
+        )
+        .err()
+        .expect("maintenance must refuse a MySQL tenant");
+        assert!(refusal.is::<OwnedMysqlMaintenanceUnavailable>());
+        assert!(
+            refusal
+                .to_string()
+                .starts_with("owned_mysql_maintenance_unavailable:")
+        );
+    }
+}
+
 #[test]
 fn mode_selection_refuses_ambiguous_or_missing_inputs_without_opening_sources() {
     assert!(

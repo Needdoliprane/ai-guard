@@ -86,16 +86,7 @@ pub(super) struct ExplicitOwnedSourcesArgs {
 
 /// Configured technical tokens used by the redaction dictionary and bearer checks.
 pub(super) fn technical_tokens(tenants: &[ConfiguredTenant]) -> Vec<String> {
-    tenants
-        .iter()
-        .flat_map(|tenant| tenant.technical.iter())
-        .flat_map(|technical| {
-            [
-                technical.runner_token.clone(),
-                technical.viewer_token.clone(),
-            ]
-        })
-        .collect()
+    crate::gateway_config::technical_secrets(tenants)
 }
 
 /// The owned union, opened like the gateway from explicit private files.
@@ -290,8 +281,12 @@ pub(crate) fn run(args: BrokerIdentityArgs) -> Result<()> {
     }
 }
 
-/// A running gateway retains the owner locks; its contention is named.
+/// A running gateway retains the owner locks; its contention is named, as is
+/// a union holding an owned MySQL tenant, which this maintenance refuses.
 fn union_refusal(error: &anyhow::Error) -> Refused {
+    if error.is::<crate::gateway_config::human_sources::OwnedMysqlMaintenanceUnavailable>() {
+        return Refused::Union("owned_mysql_maintenance_unavailable");
+    }
     let contended = Some(&HumanAuthorityFailure::OwnerContended);
     if error
         .chain()

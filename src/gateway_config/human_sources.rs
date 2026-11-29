@@ -160,10 +160,17 @@ pub struct OwnedGatewaySources {
 /// An owned maintenance command met a MySQL tenant source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OwnedMysqlMaintenanceUnavailable;
+impl OwnedMysqlMaintenanceUnavailable {
+    pub const fn code(self) -> &'static str {
+        "owned_mysql_maintenance_unavailable"
+    }
+}
 impl std::fmt::Display for OwnedMysqlMaintenanceUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "owned_mysql_maintenance_unavailable: this owned maintenance command reads SQLite tenant sources only and refuses a union holding a MySQL tenant source, before any effect",
+        write!(
+            f,
+            "{}: this owned maintenance command reads SQLite tenant sources only and refuses a union holding a MySQL tenant source, before any effect",
+            self.code()
         )
     }
 }
@@ -176,16 +183,29 @@ pub enum OwnedEnvelopeSelectionRefused {
     RequiredForSqliteTenant,
     AbsentForMysqlOnlyUnion,
 }
+impl OwnedEnvelopeSelectionRefused {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::RequiredForSqliteTenant => "owned_envelope_required",
+            Self::AbsentForMysqlOnlyUnion => "owned_envelope_refused",
+        }
+    }
+}
 impl std::fmt::Display for OwnedEnvelopeSelectionRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::RequiredForSqliteTenant => {
-                "owned_envelope_required: a SQLite tenant keeps runner/viewer credentials; give --human-credentials-envelope"
+        write!(
+            f,
+            "{}: {}",
+            self.code(),
+            match self {
+                Self::RequiredForSqliteTenant => {
+                    "a SQLite tenant keeps runner/viewer credentials; give --human-credentials-envelope"
+                }
+                Self::AbsentForMysqlOnlyUnion => {
+                    "a union of owned MySQL tenants only has no runner/viewer envelope; remove --human-credentials-envelope"
+                }
             }
-            Self::AbsentForMysqlOnlyUnion => {
-                "owned_envelope_refused: a union of owned MySQL tenants only has no runner/viewer envelope; remove --human-credentials-envelope"
-            }
-        })
+        )
     }
 }
 impl std::error::Error for OwnedEnvelopeSelectionRefused {}
@@ -193,10 +213,17 @@ impl std::error::Error for OwnedEnvelopeSelectionRefused {}
 /// Owned OIDC was selected with an owned MySQL tenant.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OwnedMysqlOidcUnavailable;
+impl OwnedMysqlOidcUnavailable {
+    pub const fn code(self) -> &'static str {
+        "owned_mysql_oidc_unavailable"
+    }
+}
 impl std::fmt::Display for OwnedMysqlOidcUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "owned_mysql_oidc_unavailable: owned OIDC is not available with a MySQL tenant yet; start this union with local nominative identities",
+        write!(
+            f,
+            "{}: owned OIDC is not available with a MySQL tenant yet; start this union with local nominative identities",
+            self.code()
         )
     }
 }
@@ -400,14 +427,19 @@ fn owned_startup_refused(error: anyhow::Error) -> anyhow::Error {
     if let Some(refusal) = error.downcast_ref::<OwnedEnvelopeSelectionRefused>() {
         return (*refusal).into();
     }
-    // A live owner (a running gateway) keeps its typed contention as the
-    // root, without any path, so callers can name it.
-    use agentsandbox::human_authority::HumanAuthorityFailure::OwnerContended;
-    if error
-        .chain()
-        .any(|cause| cause.downcast_ref() == Some(&OwnerContended))
-    {
-        return anyhow::Error::new(OwnerContended).context(OWNED_STARTUP_REFUSED);
+    // A live owner (a running gateway) and a source that is not the one the
+    // closure binds keep their typed failure as the root, without any path,
+    // so that callers can name them.
+    use agentsandbox::human_authority::HumanAuthorityFailure::{
+        OwnerContended, StorageBindingMismatch,
+    };
+    for kept in [OwnerContended, StorageBindingMismatch] {
+        if error
+            .chain()
+            .any(|cause| cause.downcast_ref() == Some(&kept))
+        {
+            return anyhow::Error::new(kept).context(OWNED_STARTUP_REFUSED);
+        }
     }
     anyhow::anyhow!(OWNED_STARTUP_REFUSED)
 }
@@ -459,6 +491,11 @@ pub(crate) fn resolve_owned_sources(
     mapping_revision: Option<u64>,
     redactor: Redactor,
 ) -> Result<ResolvedOwnedSources> {
+    // Named first, before the envelope rule or any file or Store.
+    anyhow::ensure!(
+        !tenants.iter().any(|tenant| tenant.storage.is_owned_mysql()),
+        OwnedMysqlMaintenanceUnavailable
+    );
     let resolved = resolve_owned_gateway_sources(
         manifest_path,
         Some(envelope_path),
