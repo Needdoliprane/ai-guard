@@ -2,9 +2,9 @@
 
 Deux rejeux Linux ciblés ont corrigé quatorze échecs du premier run
 et validé le témoin de rebind. Les correctifs sont intégrés, y compris
-l’oracle du refus du runner à l’amorçage. La suite Rust complète reste
-à jouer sur le candidat composé.
-[Rejeu Linux](VALIDATION.md#29-novembre-2026--rejeu-linux-ciblé-des-corrections-de-fixtures).
+l’oracle du refus du runner à l’amorçage. La suite Rust complète tourne
+sur le gel public `b485c29a`.
+[Rejeu Linux](VALIDATION.md#29-novembre-2026--rejeu-linux-ciblé-des-corrections-de-fixtures) · [CI complète](https://github.com/Needdoliprane/ai-guard/actions/runs/46245636838).
 
 L’archive Linux x86-64 `1c9e8e01` passe le parcours Docker rootful
 depuis le CLI installé et vérifié, avec export audité et inventaire
@@ -16,8 +16,15 @@ Sur le candidat d’intégration, le profil CLI OIDC et l’intention
 du routeur après préparation SQLite neuve et réouverture passe sur
 `8da66068`. Le test d’admission après preuve de l’IdP échoue sur
 `aede27b6` puis sur `2a8dba41` à l’expiration de l’epoch pendant la
-lecture auditée du profil.
-[Validation Auth5](VALIDATION.md#29-novembre-2026--profil-cli-et-intention-native-auth5).
+lecture auditée du profil. Le donneur `aa1acab8` réutilise le contrôle
+du propriétaire sous le même bail et passe les quatre tests logiciels
+sur Linux x86-64. Le port sur le candidat garde sa preuve propre.
+[Validation Auth5](VALIDATION.md#29-novembre-2026--admission-auth5-sur-linux-x86-64).
+
+Sur `aa41c2bc`, la reprise logicielle à froid conserve un effet unique
+et son reçu durable au deuxième tick. Le test rejoint `85918d8c`.
+Handoff échoue encore avec RC 101. Le terminal Full3 reste ouvert.
+[Validation G09](VALIDATION.md#29-novembre-2026--reprise-logicielle-à-froid-et-relais-handoff).
 
 Le contrôle de cohérence MySQL History vérifie la référence de
 l’incarnation Review dans le journal du tenant. Le sélecteur
@@ -35,6 +42,9 @@ broker et l’application réseau sur le périmètre de la session.
 [Le protocole R2](VALIDATION.md#29-novembre-2026--observation-du-workspace-kubernetes-depuis-le-cli)
 indique la capacité d’effets lorsque le tenant a sa politique et son
 registre durable. Les deux sélecteurs de recette passent sur `2a8dba41`.
+Le donneur d’autorité `8c57bb26` ne contient pas le registre d’effets V2.
+Le démarrage direct de Source17 exige une genèse et un catalogue arrêtés
+avant la recette Kubernetes sous ce format.
 [Préparation Kubernetes locale](VALIDATION.md#29-novembre-2026--prérequis-de-la-recette-kubernetes-locale).
 
 Sur `d1bac22b`, le Journal passe cinq sélecteurs du vrai gateway

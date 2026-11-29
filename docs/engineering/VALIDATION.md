@@ -1,5 +1,34 @@
 # Validation courante
 
+## 29 novembre 2026 — admission Auth5 sur Linux x86-64
+
+Le [run 46249966361](https://github.com/Needdoliprane/ai-guard/actions/runs/46249966361)
+compile `aa1acab8` (arbre `e1dd0963`) avec le conducteur `250b30c3`.
+Les quatre sélecteurs passent dans le même libtest. L’admission après
+preuve d’identité de fixture prend 10 s. Les deux lectures nominatives
+bornées et le contrôle de l’ordre du refus de récupération passent aussi.
+La correction réutilise le contrôle du propriétaire sous le même bail
+de deux secondes. La transaction d’admission garde sa vérification.
+Manifeste privé de quatre pièces
+`b5f4fc5a1be60be319f0fda7b564a1ac1d8f25a08ab4c10e7c4c22b9283f09e1`.
+Cette preuve porte sur le donneur et ses entrées synthétiques. Le port
+sur le candidat et le parcours avec un IdP réel gardent leurs preuves.
+
+## 29 novembre 2026 — reprise logicielle à froid et relais Handoff
+
+Le [run 46249780842](https://github.com/Needdoliprane/ai-guard/actions/runs/46249780842)
+compile `aa41c2bc` (arbre `0a88c22a`) sur Linux x86-64. Le test
+`fresh_observation_keeps_one_effect_and_its_durable_receipt_on_the_next_tick`
+passe en 40 s avec le pair de fixture. La reprise observe le terminal,
+joint le runtime avant le pair au nettoyage et conserve un effet unique
+et son reçu durable au deuxième tick. Le fichier de ce test rejoint
+`85918d8c` avec une empreinte Git identique.
+
+La recette Handoff séparée échoue avec RC 101 après 29 s. Le reçu ne
+relève pas de phase. Aucun verdict Handoff ou Full3 n’est transféré du
+test à froid. Manifeste privé de quatre pièces
+`4867f93fe5719e456bd83ed26e7ea8ebd01f79f32d62bd914d7663eab93860fd`.
+
 ## 29 novembre 2026 — preuve d’audit après un échec TTY fournisseur
 
 Le harnais de `3e8b84f1` (arbre `540ce187`) conserve le résultat du
