@@ -696,7 +696,9 @@ observation, cleanup claims, terminals and settlements, but refuses any new
 reservation or effect that could start or move a workload. Once reconciled,
 restarting the gateway is the reactivation path. Abandonment and successor
 recovery are not on the owned port yet. A Store16 source still refuses the
-owned startup, so the owned port on Store16 is NOT_RUN. These behaviours have
+owned startup, so the owned port on Store16 is NOT_RUN. A source without a
+native origin is never activated; V1 has no such source, so that case is
+NOT_APPLICABLE. These behaviours have
 software tests run on Linux by the lane check; no cluster is involved.
 A shared `runner` is not a substitute
 broker or cloud identity. Production execution remains unavailable. None of the

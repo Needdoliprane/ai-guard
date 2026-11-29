@@ -757,7 +757,9 @@ règlements, mais refuse toute nouvelle réservation ou tout effet qui pourrait
 démarrer ou déplacer un workload. Une fois la réconciliation faite, le
 redémarrage du gateway est le moyen de réactivation. L'abandon et la reprise
 par un successeur ne sont pas encore sur le port owned. Une source Store16
-refuse toujours le démarrage owned : le port owned sur Store16 est NOT_RUN. Ces
+refuse toujours le démarrage owned : le port owned sur Store16 est NOT_RUN.
+Une source sans origine native n'est jamais activée ; la V1 n'en a aucune,
+ce cas est donc NOT_APPLICABLE. Ces
 comportements ont des tests logiciels exécutés sous Linux par le lane check,
 sans cluster. Un `runner` partagé
 n'est pas une identité broker ou cloud de remplacement. L'exécution en
