@@ -2211,4 +2211,243 @@ mod tests {
         );
         assert_eq!(reopened.verify().unwrap(), verified);
     }
+
+    /// The charged size of `entry`, exactly as the ledger stores it.
+    fn charged(owner: &CapacityOwner, entry: &format::Entry) -> u64 {
+        format::checked_json(
+            &format::Entry::Charged {
+                charge: owner.clone(),
+                entry: Box::new(entry.clone()),
+            },
+            &Redactor::new(vec![]),
+        )
+        .unwrap()
+        .len() as u64
+    }
+    fn receipt_at(sequence: u64) -> AuthenticationReceiptV1 {
+        AuthenticationReceiptV1 {
+            namespace_id: Uuid::new_v4(),
+            sequence,
+            hash: "a".repeat(64),
+        }
+    }
+    fn close_of(
+        binding: &AuthenticationSessionBindingV1,
+        start: &AuthenticationRecordV1,
+        receipt: AuthenticationReceiptV1,
+        outcome: AuthenticationOutcomeV1,
+        reason: AuthenticationReasonV1,
+    ) -> format::Entry {
+        format::Entry::Session {
+            mutation: Box::new(format::SessionMutation::Close {
+                record: terminal(start, receipt, binding.principal.clone(), outcome, reason),
+                expected_generation: binding.generation,
+                expected_access_fingerprint: binding.access_fingerprint,
+            }),
+        }
+    }
+
+    /// The byte half of the hold has an oracle: each close the gateway writes
+    /// (logout, expiry, interruption) fits the hold's intention and terminal,
+    /// and a part limited by bytes, not records, refuses a new admission yet
+    /// records the admitted session's close; a close beyond the part fails
+    /// closed.
+    #[test]
+    fn each_real_close_fits_its_hold_and_a_byte_full_part_still_records_it() {
+        use AuthenticationOutcomeV1::{Succeeded, Unknown};
+        use AuthenticationReasonV1::{Expired, Interrupted, UserRequested, Verified};
+        let tenant = CapacityOwner::VerifiedMembership {
+            tenant_id: "tenant-a".into(),
+        };
+        let a = binding("bytes-a");
+        let hold =
+            Hold::sized(&tenant, a.session_id, &a.principal, &a.issuer, &a.client_id).unwrap();
+        for (action, outcome, reason) in [
+            (AuthenticationActionV1::Logout, Succeeded, UserRequested),
+            (AuthenticationActionV1::Expiration, Succeeded, Expired),
+            (AuthenticationActionV1::Expiration, Unknown, Interrupted),
+        ] {
+            let start = intention(&a, action);
+            let opened = charged(
+                &tenant,
+                &format::Entry::Authentication {
+                    record: start.clone(),
+                },
+            );
+            // The longest receipt sequence a real terminal can carry.
+            let closed = charged(
+                &tenant,
+                &close_of(&a, &start, receipt_at(u64::MAX), outcome, reason),
+            );
+            assert!(
+                opened <= hold.intention && closed <= hold.terminal,
+                "assertion: {action:?}/{reason:?} close {opened}+{closed} exceeds its hold {}+{}",
+                hold.intention,
+                hold.terminal
+            );
+        }
+
+        // Tenant A's part admits exactly one session by bytes; records stay
+        // ample (8 against the 4 an admission and its held close take).
+        let redactor = Redactor::new(vec![]);
+        let admission_record = initial(&a);
+        let admission = format::Entry::VerifiedInitial {
+            record: admission_record.clone(),
+            principal: a.principal.clone(),
+            access_fingerprint: a.access_fingerprint,
+            membership_recovery: true,
+        };
+        let admission_bytes = charged(&tenant, &admission);
+        let admit = format::Entry::Session {
+            mutation: Box::new(format::SessionMutation::Admit {
+                record: terminal(
+                    &admission_record,
+                    receipt_at(1),
+                    a.principal.clone(),
+                    Succeeded,
+                    Verified,
+                ),
+                binding: a.clone(),
+            }),
+        };
+        let admit_bytes = charged(&tenant, &admit);
+        // A's part after admitting `a`: the intention, its terminal and the
+        // held close, exactly as replay accounts them.
+        let admitted_budget = |bytes: u64| {
+            let mut budget = BudgetReplay::default();
+            budget
+                .install(
+                    plan(cap(8, bytes), cap(8, 70_000)),
+                    std::iter::empty::<(
+                        &AuthenticationRecordV1,
+                        &AuthenticationReceiptV1,
+                        Option<&AuthenticationSessionBindingV1>,
+                    )>(),
+                    0,
+                    0,
+                    &policy(),
+                )
+                .unwrap();
+            assert_eq!(
+                budget
+                    .choose_initial(&admission, &candidates(&a, &["tenant-a"]), &redactor)
+                    .unwrap(),
+                tenant
+            );
+            let format::Entry::Session { mutation } = &admit else {
+                unreachable!()
+            };
+            let format::SessionMutation::Admit { record, .. } = mutation.as_ref() else {
+                unreachable!()
+            };
+            budget
+                .accept(
+                    &admission,
+                    Some(&tenant),
+                    admission_bytes,
+                    record.causal.as_ref().unwrap(),
+                )
+                .unwrap();
+            assert_eq!(budget.owner(&admit).unwrap(), Some(tenant.clone()));
+            budget.validate(&admit, Some(&tenant), admit_bytes).unwrap();
+            budget
+                .accept(&admit, Some(&tenant), admit_bytes, &receipt_at(2))
+                .unwrap();
+            budget
+        };
+        // The admission's intention, its terminal promise and its held close.
+        let part = admission_bytes + TERMINAL_BYTES + hold.bytes().unwrap();
+        let mut budget = admitted_budget(part);
+
+        // The next admission is refused by bytes alone: the same records with
+        // more bytes admit it.
+        let next = binding("bytes-next");
+        let refused = format::Entry::VerifiedInitial {
+            record: initial(&next),
+            principal: next.principal.clone(),
+            access_fingerprint: next.access_fingerprint,
+            membership_recovery: true,
+        };
+        failure(
+            budget
+                .choose_initial(&refused, &candidates(&next, &["tenant-a"]), &redactor)
+                .unwrap_err(),
+            AuthenticationAuditFailureV1::Capacity,
+        );
+        assert_eq!(
+            admitted_budget(500_000)
+                .choose_initial(&refused, &candidates(&next, &["tenant-a"]), &redactor)
+                .unwrap(),
+            tenant,
+            "assertion: the same admission fits once bytes are not the limit"
+        );
+
+        // The admitted session's close is still recorded in the full part.
+        let logout = intention(&a, AuthenticationActionV1::Logout);
+        let opened = format::Entry::Authentication {
+            record: logout.clone(),
+        };
+        let opened_bytes = charged(&tenant, &opened);
+        assert_eq!(budget.owner(&opened).unwrap(), Some(tenant.clone()));
+        budget
+            .validate(&opened, Some(&tenant), opened_bytes)
+            .unwrap();
+        let started = receipt_at(3);
+        budget
+            .accept(&opened, Some(&tenant), opened_bytes, &started)
+            .unwrap();
+        let close = close_of(&a, &logout, started, Succeeded, UserRequested);
+        let close_bytes = charged(&tenant, &close);
+        let room = part - admission_bytes - admit_bytes - opened_bytes;
+        assert!(close_bytes <= room);
+        failure(
+            budget
+                .validate(&close, Some(&tenant), room + 1)
+                .unwrap_err(),
+            AuthenticationAuditFailureV1::Capacity,
+        );
+        budget.validate(&close, Some(&tenant), close_bytes).unwrap();
+        budget
+            .accept(&close, Some(&tenant), close_bytes, &receipt_at(4))
+            .unwrap();
+    }
+
+    /// Every unit variant of `T`, as serde lists them when it refuses an
+    /// unknown one: a variant added later is covered without editing a list.
+    fn every_variant<T: serde::de::DeserializeOwned + std::fmt::Debug>() -> Vec<String> {
+        let error = serde_json::from_str::<T>("\"zz-unlisted\"")
+            .unwrap_err()
+            .to_string();
+        let expected = error
+            .split_once("expected")
+            .map(|(_, listed)| listed)
+            .unwrap_or_default();
+        let names: Vec<String> = expected
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect();
+        assert!(!names.is_empty(), "assertion: no variant listed in {error}");
+        names
+    }
+    fn longest_is<T: serde::de::DeserializeOwned + serde::Serialize + std::fmt::Debug>(pinned: T) {
+        let pinned = serde_json::to_string(&pinned).unwrap();
+        for name in every_variant::<T>() {
+            assert!(
+                name.len() + 2 <= pinned.len(),
+                "assertion: variant {name} is longer than the pinned {pinned} that sizes every hold"
+            );
+        }
+    }
+
+    /// `Hold::sized` pins the longest action, outcome and reason: a longer
+    /// future variant fails here instead of under-sizing a close.
+    #[test]
+    fn the_hold_pins_the_longest_action_outcome_and_reason() {
+        assert!(every_variant::<AuthenticationActionV1>().contains(&"session_admission".into()));
+        longest_is(AuthenticationActionV1::SessionAdmission);
+        longest_is(AuthenticationOutcomeV1::Succeeded);
+        longest_is(AuthenticationReasonV1::ProviderUnavailable);
+    }
 }
