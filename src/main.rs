@@ -1705,6 +1705,41 @@ mod tests {
     }
 
     #[test]
+    fn v1_human_sources_offers_no_source_adoption() {
+        let help = Cli::command()
+            .find_subcommand_mut("human-sources")
+            .expect("human-sources command")
+            .render_long_help()
+            .to_string();
+        for command in [
+            "prepare",
+            "check",
+            "apply",
+            "resume-prepare",
+            "resume",
+            "upgrade-egress",
+            "human-rights",
+        ] {
+            let Err(error) = Cli::try_parse_from(["agentsandbox", "human-sources", command]) else {
+                panic!("source adoption command accepted: human-sources {command}");
+            };
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+            assert!(
+                !help
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(command)),
+                "adoption command in help: {command}"
+            );
+        }
+        let Err(error) =
+            Cli::try_parse_from(["agentsandbox", "gateway", "--human-sources-activation"])
+        else {
+            panic!("gateway accepted a source adoption activation");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
     fn gateway_audit_capacity_file_conflicts_with_tenant_registry() {
         assert!(
             Cli::try_parse_from([
