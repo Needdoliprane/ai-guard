@@ -9,6 +9,7 @@ use crate::human_authority::{
     maintenance::HumanMaintenanceSourceToken,
     startup::{HumanOwnedSourceOptions, NativeStore16StartupRefusal, OwnedStartupPreparation},
 };
+use rusqlite::limits::Limit;
 use std::{
     ffi::OsStr,
     fs::{File, Metadata},
@@ -228,6 +229,29 @@ fn verified_startup_snapshot(
     Ok(snapshot)
 }
 
+// Leave room for the 128 KiB event plus its SQLite envelope. This limit belongs
+// only to the experimental cold reader; no opened writer inherits it.
+const NATIVE16_COLD_SQLITE_VALUE_BYTES: i32 = 256 * 1024;
+
+#[derive(Debug)]
+enum NativeStore16ColdBudgetRefusal {
+    MainFile,
+    SqliteValue,
+}
+
+impl std::fmt::Display for NativeStore16ColdBudgetRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MainFile => "native SQLite16 cold preflight exceeded the main file byte budget",
+            Self::SqliteValue => {
+                "native SQLite16 cold preflight exceeded the SQLite value byte budget"
+            }
+        })
+    }
+}
+
+impl std::error::Error for NativeStore16ColdBudgetRefusal {}
+
 /// The caller holds the exclusive installation Owner and the directory's
 /// SQLite initialization guard. Keep this raw FD until SQLite has closed.
 struct ColdNative16Main<'a> {
@@ -283,6 +307,13 @@ impl<'a> ColdNative16Main<'a> {
                     d.storage_binding.source_inode,
                 ),
         )?;
+        // Give the full scan of this inactive profile the existing maximum
+        // SQLite tenant byte envelope. Pages and projections count here too;
+        // the writer's policy counts audit payload alone.
+        anyhow::ensure!(
+            initial.len() <= MAX_SQLITE_PHYSICAL_BYTES,
+            NativeStore16ColdBudgetRefusal::MainFile
+        );
         let mut header = [0u8; 100];
         main.read_exact_at(&mut header, 0)?;
         // SQLite header offsets 18/19 select the write/read journal formats;
@@ -350,6 +381,7 @@ fn probe_review<T>(
                     | OpenFlags::SQLITE_OPEN_URI
                     | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
+            probe.set_limit(Limit::SQLITE_LIMIT_LENGTH, NATIVE16_COLD_SQLITE_VALUE_BYTES)?;
             probe_review_connection(
                 probe,
                 backing,
@@ -361,7 +393,17 @@ fn probe_review<T>(
         })();
         // Even a refused replay must release SQLite before rechecking the main.
         cold.revalidate(backing)?;
-        return result;
+        return result.map_err(|error| {
+            if error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code)
+                == Some(rusqlite::ErrorCode::TooBig)
+            {
+                error.context(NativeStore16ColdBudgetRefusal::SqliteValue)
+            } else {
+                error
+            }
+        });
     }
     let probe = Connection::open_with_flags(
         backing.path(),
