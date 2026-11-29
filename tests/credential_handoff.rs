@@ -164,7 +164,8 @@ async fn up_rejects_a_config_root_replaced_after_doctor_without_compose_or_secre
         fs::create_dir(&root).unwrap();
         let config = root.join("config");
         agentsandbox::operations::initialize_config(&config).unwrap();
-        let original = fs::read(config.join("secrets/runner")).unwrap();
+        let roles = ["runner", "viewer"];
+        let original = roles.map(|role| fs::read(config.join("secrets").join(role)).unwrap());
         let binary = native_client(
             &root,
             r#"use std::{fs,io::Write,os::unix::fs::PermissionsExt};
@@ -198,27 +199,53 @@ fn main() {
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-                .args(["up", "--runtime-program"])
+                .args([
+                    "up",
+                    "--initialize-new",
+                    "--initial-operator-name",
+                    "Fixture Operator",
+                    "--initial-operator-organization",
+                    "fixture-org",
+                    "--runtime-program",
+                ])
                 .arg(&binary)
                 .arg("--source")
                 .arg(&source)
                 .arg("--config-dir")
                 .arg(&config)
+                .kill_on_drop(true)
                 .output(),
         )
         .await
         .unwrap()
         .unwrap();
+        assert_eq!(
+            fs::read_to_string(binary.with_extension("count"))
+                .expect("up reached the fixture runtime")
+                .parse::<usize>()
+                .unwrap(),
+            trigger,
+            "up must stop at the probe that replaced the configuration"
+        );
         assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("control directory path identity changed"),
+            "up must refuse the replaced configuration at the retained directory guard"
+        );
         assert!(
             !binary.with_extension("compose-effect").exists(),
             "Compose used the replacement configuration"
         );
-        assert!(
-            fs::read(config.with_extension("retained").join("secrets/runner")).unwrap() == original,
-            "the source token was rotated"
-        );
+        let retained = config.with_extension("retained").join("secrets");
+        for (role, bytes) in roles.into_iter().zip(original) {
+            assert!(
+                fs::read(retained.join(role)).unwrap() == bytes,
+                "the {role} source token was rotated"
+            );
+        }
         assert_eq!(fs::read(config.join("successor")).unwrap(), b"do-not-touch");
+        assert_eq!(fs::read_dir(&config).unwrap().count(), 1);
     }
 }
 

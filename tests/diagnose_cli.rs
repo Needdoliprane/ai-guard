@@ -35,6 +35,7 @@ use diagnose_support::{
     recording_issuer::RecordingIssuer,
     tree_manifest,
 };
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -3441,14 +3442,22 @@ fn no_mutation_everywhere() {
     let transient = tree_manifest::differences(&before, &tree_manifest::take(&scenario.root));
     assert_eq!(transient, ["changed: "]);
 
-    // Control 3: the lock file left by a real store open is seen.
+    // Control 3: the lock created by opening a closed copy of the main file is seen.
     let installation = scenario.prepare("installation", &fixtures::manifest_v2(&["tenant-a"]));
     let scratch = scenario.path("scratch");
-    fixtures::copy_tree(&installation.join("tenants"), &scratch);
+    fixtures::private_dir(&scratch);
+    let tenant = scratch.join("tenant-a");
+    fixtures::private_dir(&tenant);
+    let copied_store = tenant.join("audit.sqlite");
+    fs::copy(
+        installation.join("tenants/tenant-a/audit.sqlite"),
+        &copied_store,
+    )
+    .unwrap();
     let before = tree_manifest::take(&scenario.root);
     drop(
         agentsandbox::audit::Store::open_existing_for_tenant(
-            &scratch.join("tenant-a/audit.sqlite"),
+            &copied_store,
             "tenant-a",
             Redactor::new(Vec::new()),
             100_000,
@@ -3458,7 +3467,7 @@ fn no_mutation_everywhere() {
     let opened = tree_manifest::differences(&before, &tree_manifest::take(&scenario.root));
     eprintln!("OBSERVED trace of a real store open and close: {opened:?}");
     assert!(
-        !opened.is_empty()
+        opened.contains(&"created: scratch/tenant-a/.ai-guard-sqlite-open.lock".to_owned())
             && opened
                 .iter()
                 .all(|difference| difference.contains("scratch/tenant-a")),
@@ -9738,8 +9747,20 @@ fn the_stores_of_a_running_installation_and_of_a_refused_one() {
         )
     };
 
-    // A fresh preparation: setup closed its stores, nothing stands beside them.
+    // A closed demonstration preparation keeps the tenant's rollback journal mode.
     let live = scenario.prepare("live", &manifest);
+    let tenant_store = store_of(&live);
+    {
+        let db = Connection::open_with_flags(
+            &tenant_store,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        let mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+    }
     let (_, json, report) = scenario.diagnose_both(["--installation-dir", arg(&live)]);
     assert!(find(&report, "data.sidecars_present").is_none());
     for role in ["tenant_store", "authentication_audit"] {
@@ -9747,18 +9768,32 @@ fn the_stores_of_a_running_installation_and_of_a_refused_one() {
     }
     assert_eq!(json.code, 0, "{}", report["summary"]);
 
-    // Its gateway, running: it holds the stores open in the write-ahead mode
-    // of SQLite. The tool is run without the manifest comparison here: the
-    // tree belongs to the gateway while it runs.
+    // Set WAL on the closed fixture before startup. The gateway preserves the
+    // selected mode. While it holds the stores open, inspect the real sidecars.
+    {
+        let db = Connection::open_with_flags(
+            &tenant_store,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        let mode: String = db
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
     let (registry, oidc) = gateway_files(&live);
     let mut running = scenario
         .gateway_running(&registry, Some(&oidc))
         .unwrap_or_else(|start| {
             panic!(
-                "positive control: the unmodified preparation starts and keeps running: {}",
+                "positive control: the WAL fixture starts and keeps running: {}",
                 start.describe()
             )
         });
+    for suffix in ["-wal", "-shm"] {
+        let facts = fs::symlink_metadata(beside(&tenant_store, suffix)).unwrap();
+        assert!(facts.is_file(), "the running store created {suffix}");
+    }
     let while_running = scenario.diagnose_unobserved(["--installation-dir", arg(&live), "--json"]);
     assert!(
         running.still_runs(),
