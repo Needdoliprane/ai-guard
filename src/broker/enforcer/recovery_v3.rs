@@ -2090,9 +2090,59 @@ pub(super) async fn start_watch(connection: &mut StopConnection) -> EnforcerResu
     })
 }
 
+impl RetainedRestore {
+    fn owns_full3_terminal_evidence(
+        &self,
+        evidence: &crate::broker::journal::recovery::Full3WorkerTerminalEvidenceV1,
+    ) -> bool {
+        match &self.owner {
+            StopOwner::Report(report) => evidence.belongs_to(report),
+            StopOwner::Cancel(projection) => {
+                evidence.belongs_to_cancel(projection, self.request.cancel_generation)
+            }
+        }
+    }
+}
+
 impl EnforcerStopClient {
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(in crate::broker) fn check_terminal_projection_owner_for_test(
+        projection: &Arc<CancelStopProjectionV1>,
+        separately_read: &Arc<CancelStopProjectionV1>,
+        evidence: &crate::broker::journal::recovery::Full3WorkerTerminalEvidenceV1,
+        generation: u64,
+    ) {
+        let affinity = StopAffinity::ExistingFull3(evidence.binding().ledger().clone());
+        let retain = |owner: &Arc<CancelStopProjectionV1>, generation| {
+            let (index, worker) = owner
+                .stops()
+                .iter()
+                .enumerate()
+                .find(|(_, target)| target.arm().operation_id == evidence.arm().operation_id)
+                .unwrap();
+            retained_restore(
+                &affinity,
+                StopOwner::Cancel(Arc::clone(owner)),
+                (owner.scope(), owner.operation_id()),
+                owner.cancel_prefix_for_stop(index).unwrap(),
+                worker,
+                Some(owner.receipt()),
+                generation,
+            )
+            .unwrap()
+        };
+        let mut cache = StopCache::default();
+        let key = Self::retain_in(&mut cache, 1, retain(projection, generation)).unwrap();
+        Self::retain_in(&mut cache, 1, retain(separately_read, generation)).unwrap();
+        // Equal replays keep the original owner. Bytes and generation alone cannot replace it.
+        let retained = &cache.entries[&key].retained;
+        assert!(retained.owns_full3_terminal_evidence(evidence));
+        assert!(!retain(separately_read, generation).owns_full3_terminal_evidence(evidence));
+        assert!(!retain(projection, generation + 1).owns_full3_terminal_evidence(evidence));
+    }
+
     /// Read the terminal observation retained by the exact Full3 guardian
-    /// which acknowledged this report's durable STOP. This is a bounded
+    /// which acknowledged the source's durable STOP. This is a bounded
     /// StopsOnly query; it neither starts a helper nor interprets the result
     /// as a settled runtime effect.
     pub(in crate::broker) async fn read_full3_terminal_observation(
@@ -2133,10 +2183,6 @@ impl EnforcerStopClient {
             let (epoch, entry) =
                 super::legacy_terminal::acknowledged_restore_for_latch(&cache, &arm_id)?;
             let request = &entry.retained.request;
-            let owner_matches = match &entry.retained.owner {
-                StopOwner::Report(report) => evidence.belongs_to(report),
-                StopOwner::Cancel(_) => false,
-            };
             let retained_binding_matches = match &entry.retained.binding {
                 Some(known) => {
                     serde_json::to_vec(known).map_err(|_| EnforcerError::InvalidInput)?
@@ -2152,7 +2198,7 @@ impl EnforcerStopClient {
                 || &request.source.confirmed_head != evidence.head()
                 || request.durable_cancel.as_ref() != Some(&expected_cancel)
                 || request.cancel_prefix.last() != Some(&expected_cancel)
-                || !owner_matches
+                || !entry.retained.owns_full3_terminal_evidence(evidence)
                 || !retained_binding_matches
             {
                 return Err(EnforcerError::Conflict);
@@ -2216,7 +2262,10 @@ impl EnforcerStopClient {
             if value.arm_id != arm_id
                 || value.registration_hash != registration_hash
                 || value.generation != retained.request.cancel_generation
-                || !matches!(value.phase, SlotPhaseV1::Stopping | SlotPhaseV1::Quarantined)
+                || !matches!(
+                    value.phase,
+                    SlotPhaseV1::Stopping | SlotPhaseV1::Quarantined
+                )
                 || !value.prepared_once
             {
                 return Err(EnforcerError::Conflict);
@@ -2254,13 +2303,12 @@ impl EnforcerStopClient {
             if latest_epoch != epoch
                 || cache.observation_version != version
                 || latest.revision != revision
-                || latest.retained.request.semantic_bytes()?
-                    != retained.request.semantic_bytes()?
+                || latest.retained.request.semantic_bytes()? != retained.request.semantic_bytes()?
                 || serde_json::to_vec(&latest.retained.binding)
                     .map_err(|_| EnforcerError::InvalidInput)?
                     != serde_json::to_vec(&retained.binding)
                         .map_err(|_| EnforcerError::InvalidInput)?
-                || !matches!(&latest.retained.owner, StopOwner::Report(report) if evidence.belongs_to(report))
+                || !latest.retained.owns_full3_terminal_evidence(evidence)
             {
                 return Err(EnforcerError::Conflict);
             }

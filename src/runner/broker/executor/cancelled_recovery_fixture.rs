@@ -1896,6 +1896,15 @@ async fn full3_worker_claim_and_stop_survive_journal_reopen() {
             read().full3_start_reconciliation_for_test(Some(wrong_binding)),
             Err(JournalError::Conflict)
         ));
+        if running && !pending_stop {
+            driver
+                .block_on(
+                    crate::broker::journal::recovery::check_full3_terminal_after_delivered_cancel(
+                        &stops, operation, &before,
+                    ),
+                )
+                .unwrap();
+        }
         assert!(base.store.worker_usage().unwrap().is_empty());
         let current = base.store.worker(&before.worker_id).unwrap().unwrap();
         assert!(canonical(&current).unwrap() == canonical(&before).unwrap());

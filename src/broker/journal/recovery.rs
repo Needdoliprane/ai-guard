@@ -87,19 +87,25 @@ pub struct RecoveredStopV1 {
     retirement: Option<crate::broker::retirement_checkpoint::RetirementEntryV1>,
 }
 
-/// Verified V5 facts, retained under the startup reader's lease. The claim
+/// Verified V5 facts from the startup reader or a retained STOP projection. The claim
 /// was acknowledged before STOP and the same running attempt is still recorded.
 /// This evidence can corroborate a terminal observation. It grants no authority
 /// to publish completion or release the worker's allocation.
 pub(in crate::broker) struct Full3WorkerTerminalEvidenceV1 {
-    report: Arc<StopRecoveryReportV1>,
+    source: Full3TerminalSource,
     operation: Uuid,
     head: RevisionRefV1,
     directory: Directory,
+    head_pointer: PrivateFile,
     target: RecoveredStopV1,
     binding: Full3RegistrationBindingV1,
     stop: LocalCommandReceiptV1,
     worker: WorkerV1,
+}
+
+enum Full3TerminalSource {
+    Startup(Arc<StopRecoveryReportV1>),
+    DeliveredCancel(Arc<CancelStopProjectionV1>, u64),
 }
 
 /// Facts at a confirmed V5 head. The native START outcome is still unknown.
@@ -118,6 +124,7 @@ pub(in crate::broker) enum Full3StartWorkerStateV1 {
 
 struct RecoveredFull3WorkerClaim {
     directory: Directory,
+    head_pointer: PrivateFile,
     target: RecoveredStopV1,
     binding: Full3RegistrationBindingV1,
     stop: LocalCommandReceiptV1,
@@ -186,8 +193,35 @@ fn full3_start_and_terminal_bound_the_claim_by_the_first_applicable_stop() {
 }
 
 impl Full3WorkerTerminalEvidenceV1 {
+    fn from_running(
+        source: Full3TerminalSource,
+        operation: Uuid,
+        head: &RevisionRefV1,
+        recovered: RecoveredFull3WorkerClaim,
+    ) -> JournalResult<Self> {
+        if recovered.reconciliation_state != Some(Full3StartWorkerStateV1::Running) {
+            return Err(JournalError::Interrupted);
+        }
+        let evidence = Self {
+            source,
+            operation,
+            head: head.clone(),
+            directory: recovered.directory,
+            head_pointer: recovered.head_pointer,
+            target: recovered.target,
+            binding: recovered.binding,
+            stop: recovered.stop,
+            worker: recovered.worker,
+        };
+        evidence.revalidate()?;
+        Ok(evidence)
+    }
+
     pub(in crate::broker) fn scope(&self) -> &JournalScopeV1 {
-        self.report.scope()
+        match &self.source {
+            Full3TerminalSource::Startup(report) => report.scope(),
+            Full3TerminalSource::DeliveredCancel(projection, _) => projection.scope(),
+        }
     }
 
     pub(in crate::broker) fn operation_id(&self) -> Uuid {
@@ -227,13 +261,34 @@ impl Full3WorkerTerminalEvidenceV1 {
     }
 
     pub(in crate::broker) fn belongs_to(&self, report: &Arc<StopRecoveryReportV1>) -> bool {
-        Arc::ptr_eq(&self.report, report)
+        matches!(&self.source, Full3TerminalSource::Startup(owner) if Arc::ptr_eq(owner, report))
+    }
+
+    pub(in crate::broker) fn belongs_to_cancel(
+        &self,
+        projection: &Arc<CancelStopProjectionV1>,
+        generation: u64,
+    ) -> bool {
+        matches!(&self.source, Full3TerminalSource::DeliveredCancel(owner, captured)
+            if Arc::ptr_eq(owner, projection) && *captured == generation)
     }
 
     pub(in crate::broker) fn revalidate(&self) -> JournalResult<()> {
-        self.report.revalidate_full3_observation_lease()?;
-        fscheck(self.directory.revalidate())?;
-        self.report.revalidate_full3_observation_lease()
+        match &self.source {
+            Full3TerminalSource::Startup(report) => {
+                report.revalidate_full3_observation_lease()?;
+                fscheck(self.directory.revalidate())?;
+                report.revalidate_full3_observation_lease()
+            }
+            Full3TerminalSource::DeliveredCancel(projection, _) => {
+                projection.revalidate()?;
+                fscheck(self.directory.revalidate())?;
+                // The STOP writer remains live. A later journal publication replaces
+                // this exact current.json and makes the sampled head ineligible.
+                fscheck(self.head_pointer.persistent_revalidate())?;
+                projection.revalidate()
+            }
+        }
     }
 }
 
@@ -542,6 +597,52 @@ impl StopJobSnapshotV1 {
 }
 
 impl CancelStopProjectionV1 {
+    pub(in crate::broker) fn full3_worker_terminal_evidence(
+        self: &Arc<Self>,
+        generation: u64,
+    ) -> JournalResult<Full3WorkerTerminalEvidenceV1> {
+        self.revalidate()?;
+        if self.incomplete() || generation == u64::MAX {
+            return Err(JournalError::Interrupted);
+        }
+        let mut workers = self
+            .stops
+            .iter()
+            .enumerate()
+            .filter(|(_, stop)| matches!(&stop.arm().subject, ArmSubjectV1::Worker));
+        let (index, stop) = workers.next().ok_or(JournalError::Interrupted)?;
+        if workers.next().is_some() {
+            return Err(JournalError::Conflict);
+        }
+        let binding = stop
+            .full3_registration_binding()
+            .ok_or(JournalError::Interrupted)?;
+        let prefix = self
+            .cancel_prefix_for_stop(index)
+            .ok_or(JournalError::Corrupt)?;
+        let (_, last) = Full3ClaimRead::Terminal.stop_receipts(prefix, self.command_id())?;
+        if last.head() != self.receipt().head() || last.input_hash() != self.receipt().input_hash()
+        {
+            return Err(JournalError::Conflict);
+        }
+        let recovered = self
+            .reader
+            .read_full3_worker_claim_before_stop(
+                self.operation_id(),
+                prefix.head(),
+                self.command_id(),
+                binding,
+                Full3ClaimRead::Terminal,
+            )?
+            .ok_or(JournalError::Interrupted)?;
+        Full3WorkerTerminalEvidenceV1::from_running(
+            Full3TerminalSource::DeliveredCancel(Arc::clone(self), generation),
+            self.operation_id(),
+            prefix.head(),
+            recovered,
+        )
+    }
+
     pub(in crate::broker) fn named_reservation(&self) -> Option<&NamedReservationStop> {
         self.named_reservation.as_deref()
     }
@@ -1745,21 +1846,12 @@ impl StopRecoveryReportV1 {
             stop_command,
             expected_binding,
         )?;
-        if recovered.reconciliation_state != Some(Full3StartWorkerStateV1::Running) {
-            return Err(JournalError::Interrupted);
-        }
-        let evidence = Full3WorkerTerminalEvidenceV1 {
-            report: Arc::clone(self),
+        Full3WorkerTerminalEvidenceV1::from_running(
+            Full3TerminalSource::Startup(Arc::clone(self)),
             operation,
-            head: head.clone(),
-            directory: recovered.directory,
-            target: recovered.target,
-            binding: recovered.binding,
-            stop: recovered.stop,
-            worker: recovered.worker,
-        };
-        evidence.revalidate()?;
-        Ok(evidence)
+            head,
+            recovered,
+        )
     }
 
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -2080,6 +2172,7 @@ impl StopRecoveryReaderV1 {
             .ok_or(JournalError::Corrupt)?;
         Ok(Some(RecoveredFull3WorkerClaim {
             directory,
+            head_pointer: pointer,
             target,
             binding,
             stop,
@@ -2091,6 +2184,67 @@ impl StopRecoveryReaderV1 {
             claim_receipt,
         }))
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) async fn check_full3_terminal_after_delivered_cancel(
+    writer: &crate::broker::writer::StopWriterClient,
+    operation: Uuid,
+    expected_worker: &WorkerV1,
+) -> JournalResult<()> {
+    use crate::broker::writer::CancelInputV1;
+
+    let command = Uuid::new_v4();
+    let projection = Arc::new(
+        writer
+            .append_cancel(CancelInputV1::new(operation, command)?)
+            .await
+            .map_err(|failure| failure.error())?,
+    );
+    let generation = 1;
+    let evidence = projection.full3_worker_terminal_evidence(generation)?;
+    let reconstructed = Arc::new(
+        writer
+            .cancel_stop_projection(operation, command)
+            .await?
+            .ok_or(JournalError::Interrupted)?,
+    );
+    crate::broker::enforcer::EnforcerStopClient::check_terminal_projection_owner_for_test(
+        &projection,
+        &reconstructed,
+        &evidence,
+        generation,
+    );
+    assert_eq!(evidence.operation_id(), operation);
+    assert_eq!(evidence.cancel_receipt().command_id(), command);
+    assert_eq!(evidence.head(), projection.receipt().head());
+    assert_eq!(canonical(evidence.worker())?, canonical(expected_worker)?);
+    evidence.revalidate()?;
+    let unchanged = writer
+        .recovery_status(operation)
+        .await?
+        .ok_or(JournalError::Interrupted)?;
+    assert_eq!(unchanged.head(), evidence.head());
+
+    // A second authorized STOP has its own source. An observer already reading
+    // the first head must decline that sample, even with its original Arc.
+    let next = Arc::new(
+        writer
+            .append_cancel(CancelInputV1::new(operation, Uuid::new_v4())?)
+            .await
+            .map_err(|failure| failure.error())?,
+    );
+    assert!(evidence.revalidate().is_err());
+    assert!(
+        projection
+            .full3_worker_terminal_evidence(generation)
+            .is_err()
+    );
+    let fresh = next.full3_worker_terminal_evidence(generation + 1)?;
+    assert_eq!(fresh.head(), next.receipt().head());
+    assert_ne!(fresh.cancel_receipt().command_id(), command);
+    assert_eq!(canonical(fresh.worker())?, canonical(expected_worker)?);
+    Ok(())
 }
 
 fn full3_operations_at_stop<'a>(

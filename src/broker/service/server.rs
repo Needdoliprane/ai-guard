@@ -20,7 +20,10 @@ use crate::{
             AcceptedJobV1, CancelStopProjectionV1, ControlSecrets, FsExclusions, Journal,
             JournalLimitsV1, JournalScopeV1, JournalStatusV1, RejectionCodeV1, RejectionPhaseV1,
             RejectionReceiptV1, ReservationMode, ReserveResult, StopJobSnapshotV1, canonical,
-            recovery::{Full3StartWorkerStateV1, StopRecoveryReaderV1, StopRecoveryReportV1},
+            recovery::{
+                Full3StartWorkerStateV1, Full3WorkerTerminalEvidenceV1, StopRecoveryReaderV1,
+                StopRecoveryReportV1,
+            },
         },
         lifecycle::{LocalCommandReceiptV1, LocalCommandRequestV1},
         local_ipc::{PrivateListener, read_frame, write_frame},
@@ -475,6 +478,95 @@ impl DeferredRun {
 struct Response {
     reply: BrokerReplyV1,
     run: Option<DeferredRun>,
+    cancel_observation: Option<DeferredCancelObservation>,
+}
+
+struct DeferredCancelObservation {
+    projection: Arc<CancelStopProjectionV1>,
+    stop: EnforcerStopClient,
+    cancel: CancelGeneration,
+    generation: u64,
+}
+
+impl DeferredCancelObservation {
+    fn start(self, preparation: &Arc<Semaphore>) {
+        if !self.projection.stops().iter().any(|target| {
+            target.full3_registration_binding().is_some()
+                && matches!(&target.arm().subject, crate::control::ArmSubjectV1::Worker)
+        }) {
+            return;
+        }
+        // One optional observer per broker process, including a blocked stderr.
+        // STOP delivery uses neither this slot nor the observer's blocking pool.
+        static OBSERVER: Semaphore = Semaphore::const_new(1);
+        let Ok(observer) = OBSERVER.try_acquire() else {
+            return;
+        };
+        let Ok(capacity) = Arc::clone(preparation).try_acquire_owned() else {
+            return;
+        };
+        let deadline = crate::runner::ColdAuditBudget::start().deadline();
+        let _ = std::thread::Builder::new()
+            .name("broker-full3-stop-observer".into())
+            .spawn(move || {
+                let _observer = observer;
+                if self.cancel.current() != self.generation
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    return;
+                }
+                let Ok(evidence) = self
+                    .projection
+                    .full3_worker_terminal_evidence(self.generation)
+                else {
+                    return;
+                };
+                let evidence = Arc::new(evidence);
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .max_blocking_threads(1)
+                    .build()
+                else {
+                    return;
+                };
+                let observed = runtime.block_on(async {
+                    tokio::time::timeout_at(deadline, self.read(&evidence, deadline))
+                        .await
+                        .unwrap_or(false)
+                });
+                // Any nested blocking read finishes before releasing preparation capacity.
+                drop(runtime);
+                let observation = (observed && self.cancel.current() == self.generation)
+                    .then_some((evidence.operation_id(), evidence.head().revision()));
+                drop(evidence);
+                drop(self);
+                drop(capacity);
+                if let Some((operation, revision)) = observation
+                    && tokio::time::Instant::now() < deadline
+                {
+                    log_full3_guardian_terminal(operation, revision);
+                }
+            });
+    }
+
+    async fn read(
+        &self,
+        evidence: &Arc<Full3WorkerTerminalEvidenceV1>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let mut delay = Duration::from_millis(250);
+        while self.cancel.current() == self.generation && tokio::time::Instant::now() < deadline {
+            match self.stop.read_full3_terminal_observation(evidence).await {
+                Ok(observed) => return guardian_terminal_matches(evidence, &observed),
+                Err(EnforcerError::NotReady) => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(4));
+                }
+                Err(_) => break,
+            }
+        }
+        false
+    }
 }
 struct AuthorizedRequest {
     profile: ControlProfileV1,
@@ -484,7 +576,11 @@ struct AuthorizedRequest {
 }
 impl Response {
     fn reply(reply: BrokerReplyV1) -> Self {
-        Self { reply, run: None }
+        Self {
+            reply,
+            run: None,
+            cancel_observation: None,
+        }
     }
 }
 
@@ -661,6 +757,33 @@ fn write_bounded_broker_diagnostic(event: &Value) {
         // A short or failed write cannot change a broker decision or start a retry.
         let _ = std::io::Write::write(&mut std::io::stderr(), &line);
     }
+}
+
+fn guardian_terminal_matches(
+    evidence: &Full3WorkerTerminalEvidenceV1,
+    observed: &crate::runtime::ContainerObservation,
+) -> bool {
+    legacy_worker_terminal::validate_worker_terminal_observation(
+        evidence.worker(),
+        &evidence.operation_id().to_string(),
+        evidence.authority().kind,
+        evidence.owned().handle.id(),
+        &evidence.owned().observation,
+        observed,
+    )
+    .is_ok()
+}
+
+fn log_full3_guardian_terminal(operation: Uuid, revision: u64) {
+    write_bounded_broker_diagnostic(&json!({
+        "version": 1,
+        "component": "broker",
+        "event": "worker_terminal_observed",
+        "source": "full3_guardian",
+        "operation_id": operation,
+        "source_head_revision": revision,
+        "native_start": "unknown",
+    }));
 }
 
 /// Run the real leased broker. No service is installed and no business process
@@ -1942,6 +2065,9 @@ impl Service {
         if let Some(run) = response.run {
             let _ = run.start();
         }
+        if let Some(observation) = response.cancel_observation {
+            observation.start(&self.preparation);
+        }
     }
     async fn dispatch(
         self: &Arc<Self>,
@@ -2427,6 +2553,7 @@ impl Service {
             .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
         Ok(Response {
             reply: accepted(&accepted_job, false),
+            cancel_observation: None,
             run: Some(DeferredRun {
                 owner,
                 executor,
@@ -2663,6 +2790,7 @@ impl Service {
         })?;
         Ok(Response {
             reply: command_ack(operation, &acknowledgement),
+            cancel_observation: None,
             run: Some(DeferredRun {
                 owner,
                 executor,
@@ -2743,18 +2871,35 @@ impl Service {
                 .map_err(jobs::journal_error)?
                 .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?
         };
+        let projection = Arc::new(projection);
+        let generation = job.cancel.current();
         let acknowledgement = self
-            .deliver_cancel(writer.scope(), projection, &job.cancel)
+            .deliver_cancel(writer.scope(), Arc::clone(&projection), &job.cancel)
             .await
             .inspect_err(|code| job.result(Some(*code)))?;
-        Ok(Response::reply(command_ack(operation, &acknowledgement)))
+        let mut response = Response::reply(command_ack(operation, &acknowledgement));
+        if jobs
+            .writer
+            .get()
+            .is_some_and(ProfileWriterCapabilities::is_stop_only)
+            && let Some(stop) = &self.stop_enforcer
+        {
+            response.cancel_observation = Some(DeferredCancelObservation {
+                projection,
+                stop: stop.clone(),
+                cancel: job.cancel.clone(),
+                generation,
+            });
+        }
+        Ok(response)
     }
     async fn deliver_cancel(
         &self,
         scope: &JournalScopeV1,
-        projection: CancelStopProjectionV1,
+        projection: impl Into<Arc<CancelStopProjectionV1>>,
         cancel: &CancelGeneration,
     ) -> Result<LocalCommandReceiptV1, BrokerErrorCodeV1> {
+        let projection = projection.into();
         #[cfg(test)]
         let operation = projection.operation_id();
         if canonical(scope).map_err(jobs::journal_error)?
@@ -2763,7 +2908,6 @@ impl Service {
             return Err(BrokerErrorCodeV1::Conflict);
         }
         let receipt = projection.receipt().clone();
-        let projection = Arc::new(projection);
         async {
             // Handler control-flow only, after the real confirmed projection.
             // This seam supplies no runtime observation or terminal fact.
@@ -2907,6 +3051,7 @@ impl Service {
             job.result(Some(*code));
         })?;
         Ok(Response {
+            cancel_observation: None,
             reply: BrokerReplyV1::CommandAcknowledged {
                 operation_id: operation,
                 command_id: command,
@@ -3556,16 +3701,7 @@ impl Service {
                         let Ok(observed) = observed else {
                             continue;
                         };
-                        if legacy_worker_terminal::validate_worker_terminal_observation(
-                            evidence.worker(),
-                            &operation.to_string(),
-                            evidence.authority().kind,
-                            evidence.owned().handle.id(),
-                            &evidence.owned().observation,
-                            &observed,
-                        )
-                        .is_err()
-                        {
+                        if !guardian_terminal_matches(&evidence, &observed) {
                             continue;
                         }
                         let source = (evidence.operation_id(), evidence.head().revision());
@@ -3581,15 +3717,7 @@ impl Service {
                 // slow operator sink holds neither the recovery permit nor the handoff.
                 if let Ok(observations) = diagnostics.blocking_recv() {
                     for (operation, revision) in observations {
-                        write_bounded_broker_diagnostic(&json!({
-                            "version": 1,
-                            "component": "broker",
-                            "event": "worker_terminal_observed",
-                            "source": "full3_guardian",
-                            "operation_id": operation,
-                            "source_head_revision": revision,
-                            "native_start": "unknown",
-                        }));
+                        log_full3_guardian_terminal(operation, revision);
                     }
                 }
             })
