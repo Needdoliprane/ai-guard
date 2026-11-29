@@ -29,6 +29,15 @@ relève pas de phase. Aucun verdict Handoff ou Full3 n’est transféré du
 test à froid. Manifeste privé de quatre pièces
 `4867f93fe5719e456bd83ed26e7ea8ebd01f79f32d62bd914d7663eab93860fd`.
 
+Le [run 46251155321](https://github.com/Needdoliprane/ai-guard/actions/runs/46251155321)
+rejoue le seul Handoff sur `1e04a608` (arbre `7a7806f0`). Le build,
+l’ouverture de la fixture et sa fermeture passent. L’exercice échoue
+en RC 101 après 41 s, à `wait_lost_claim_response`. Le témoin de
+réponse perdue reste absent avant sa borne. Le reçu ne distingue pas
+l’arrivée de la demande, la réponse du contrôle et son délai. Manifeste
+privé de quatre pièces
+`4ffa3826c0e88af523a35a2c8dba05c1785e022829c5b5890befb3e0919505a3`.
+
 ## 29 novembre 2026 — preuve d’audit après un échec TTY fournisseur
 
 Le harnais de `3e8b84f1` (arbre `540ce187`) conserve le résultat du
@@ -155,6 +164,13 @@ confirmer le mode rootless et le stockage privé s’arrête en RC 1 à
 Le service, la construction du worker et l’export restent non exécutés.
 Manifeste privé de quatre pièces
 `2ab1f8ffed909c924cd2eb933973c94c06574e4e9c50aafe7d78a6b1cc7ac66e`.
+
+Le [run 46251845511](https://github.com/Needdoliprane/ai-guard/actions/runs/46251845511)
+sur `e623ec45` confirme le prévol de transfert, le mode rootless et le
+fichier de configuration choisi. Le stockage effectif ne correspond
+ni au pilote VFS ni aux deux répertoires privés attendus. Le prévol
+reste fermé et l’export reste non exécuté. Manifeste privé de quatre
+pièces `262a96d4b551fd9b121b6ae8f507c761567e1ff5d6cdbe3a87bf7298cb404745`.
 
 ## 29 novembre 2026 — ACK STOP et observation du gardien Full3
 
