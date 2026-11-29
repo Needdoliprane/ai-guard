@@ -29,6 +29,17 @@ Le scénario local de garde des archives natives G12 confirme la présence et le
 
 Un statut porte uniquement sur la preuve nommée. Un lot logiciel réussi ne clôture pas les gates d'effets runtime. La publication production exige tous les gates applicables PASS, ou NOT_APPLICABLE justifié avant essais. Les quatre combinaisons Docker/Podman × Linux x86_64/macOS ARM64 restent exigées ; Kubernetes reste une cible complète distincte.
 
+**G04 — acteur `TrustedControl` et opérateur initial (R13).** Sur
+les formats natifs, les mutations d'identité du contrôle de confiance
+sont attribuées à l'acteur déclaré `TrustedControl`. Cet acteur est lié
+à une origine native vérifiée par la chaîne et n'est jamais un
+credential. L'opérateur initial reçoit un jeu exact de capacités
+d'administration. Lane-check `46286949693` PASS sur `1e74ee8f` après
+relance, et revues traitées ; la suite complète après intégration reste
+à exécuter. **Écart ouvert** : aucun humain ne peut encore créer en
+ligne un compte ou un credential. Ils sont provisionnés hors ligne par
+le contrôle de confiance.
+
 **G04 — CLI local nominatif.** Sur `689583f6`, deux tests passent
 avec le gateway Rust sur loopback et SQLite. Le
 [témoin schéma v6](../../tests/human_cli_workload_schema.rs) contrôle

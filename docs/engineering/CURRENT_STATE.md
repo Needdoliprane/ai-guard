@@ -7,6 +7,14 @@ la CI frontend passe et la suite Rust garde 13 échecs dans quatre
 cibles. Le relevé est rattaché à ce gel.
 [Rejeu Linux](VALIDATION.md#29-novembre-2026--rejeu-linux-ciblé-des-corrections-de-fixtures) · [CI complète](https://github.com/Needdoliprane/ai-guard/actions/runs/46245636838).
 
+Les mutations d'identité du contrôle de confiance sur les formats natifs
+sont attribuées à l'acteur déclaré `TrustedControl`, lié à une origine
+native vérifiée par la chaîne. L'opérateur initial reçoit un jeu exact
+de capacités d'administration (R13, lane-check `46286949693` PASS sur
+`1e74ee8f`). La création en ligne de comptes et de credentials par un
+humain reste un écart ouvert : ils sont provisionnés hors ligne par le
+contrôle de confiance.
+
 L’archive Linux x86-64 `1c9e8e01` passe le parcours Docker rootful
 depuis le CLI installé et vérifié, avec export audité et inventaire
 des ressources rétabli. Sur Podman rootless Jammy, le stockage privé
