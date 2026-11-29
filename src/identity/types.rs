@@ -162,8 +162,10 @@ impl HumanCapabilityV1 {
     /// The initial operator's capabilities when the installer names none
     /// (decision of 29 November 2026), in wire order: the tenant administrator
     /// with the complete 360° administration reads and the personal product
-    /// capabilities. Export and the approvals are granted only when listed.
-    pub const DEFAULT_INITIAL_OPERATOR: [Self; 11] = [
+    /// capabilities, StopSession included so that the administrator can
+    /// assign it under the delegation ceiling. Export and the approvals are
+    /// granted only when listed.
+    pub const DEFAULT_INITIAL_OPERATOR: [Self; 12] = [
         Self::ReadMetadata,
         Self::ReadContent,
         Self::ReadTenantMetadata,
@@ -175,6 +177,7 @@ impl HumanCapabilityV1 {
         Self::ReadConfiguration,
         Self::LaunchSession,
         Self::SendSessionMessage,
+        Self::StopSession,
     ];
     pub(crate) fn is_administration(self) -> bool {
         matches!(

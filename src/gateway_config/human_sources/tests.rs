@@ -291,12 +291,14 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
         C::ReadConfiguration,
         C::LaunchSession,
         C::SendSessionMessage,
+        C::StopSession,
     ];
     let personal = [
         C::ReadMetadata,
         C::ReadContent,
         C::LaunchSession,
         C::SendSessionMessage,
+        C::StopSession,
     ];
     assert_eq!(
         membership.capabilities,
@@ -315,7 +317,8 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
             "read_memberships",
             "read_configuration",
             "launch_session",
-            "send_session_message"
+            "send_session_message",
+            "stop_session"
         ])
     );
     // Every bootstrap mutation is attributed to the declared installer of this
