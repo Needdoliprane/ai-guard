@@ -15,6 +15,8 @@ mod migration;
 pub(super) use migration::initialize_fresh;
 mod model;
 mod mutations;
+#[cfg(test)]
+mod native_gates_tests;
 mod replay;
 #[cfg(test)]
 pub(crate) mod tests;
