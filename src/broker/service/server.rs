@@ -4324,14 +4324,8 @@ impl Service {
         &self,
         profile: &ControlProfileV1,
     ) -> Result<(), BrokerErrorCodeV1> {
-        let scope = JournalScopeV1::new(
-            self.registry.data.installation_id,
-            &profile.tenant_id,
-            &profile.gateway,
-            profile.control_namespace_uuid,
-            &profile.id,
-        )
-        .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
+        let scope = super::profile_journal_scope(&self.registry, profile)
+            .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
         // A profile that never reserved anything has no journal to scan.
         if self.profile_jobs(&profile.id)?.writer.get().is_none() {
             let root = self.root.clone();
@@ -4361,6 +4355,7 @@ impl Service {
                 "version": 1,
                 "component": "broker",
                 "event": "owned_job_unsettled",
+                "profile": self.profile_label(&profile.id),
                 "reason_code": BrokerErrorCodeV1::NeedsReconciliation,
             }));
             return Err(BrokerErrorCodeV1::NeedsReconciliation);

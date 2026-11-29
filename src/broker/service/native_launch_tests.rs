@@ -94,7 +94,8 @@ fn registry_wire(base: &Path) -> serde_json::Value {
     })
 }
 
-/// Fixed material per launch path; every exchange is recorded.
+/// Fixed answers per path (launch material, inbox pages); every exchange is
+/// recorded. A read carries no body and an inbox page request carries one.
 struct FixtureGateway {
     responses: BTreeMap<String, Vec<u8>>,
     calls: Mutex<Vec<String>>,
@@ -109,8 +110,7 @@ impl crate::runner::broker::OwnedExecutionTransport for FixtureGateway {
         _limits: (u64, u64, u64),
     ) -> futures_util::future::BoxFuture<'a, Result<(u16, Vec<u8>)>> {
         Box::pin(async move {
-            assert_eq!(method, reqwest::Method::GET, "only the material is read");
-            assert!(body.is_none());
+            assert_eq!(method == reqwest::Method::POST, body.is_some());
             self.calls.lock().unwrap().push(path.to_owned());
             let answer = match self.responses.get(path) {
                 Some(bytes) => (200, bytes.clone()),
@@ -139,11 +139,27 @@ struct Fixture {
 
 impl Fixture {
     fn new(materials: Vec<OwnedLaunchMaterialV1>) -> Result<Self> {
-        Self::with_enforcer(materials, None)
+        Self::build(materials, Vec::new(), None)
     }
 
     fn with_enforcer(
         materials: Vec<OwnedLaunchMaterialV1>,
+        enforcer: Option<ServiceEnforcer>,
+    ) -> Result<Self> {
+        Self::build(materials, Vec::new(), enforcer)
+    }
+
+    /// The same fixture whose gateway also serves fixed inbox pages.
+    fn with_pages(
+        materials: Vec<OwnedLaunchMaterialV1>,
+        pages: Vec<(Member, serde_json::Value)>,
+    ) -> Result<Self> {
+        Self::build(materials, pages, None)
+    }
+
+    fn build(
+        materials: Vec<OwnedLaunchMaterialV1>,
+        pages: Vec<(Member, serde_json::Value)>,
         enforcer: Option<ServiceEnforcer>,
     ) -> Result<Self> {
         let directory = tempfile::Builder::new()
@@ -168,6 +184,18 @@ impl Fixture {
                         serde_json::to_vec(material)?,
                     ))
                 })
+                .chain(
+                    pages
+                        .iter()
+                        .map(|(member, page)| -> Result<(String, Vec<u8>)> {
+                            Ok((
+                                OwnedExecutionTargetV1::broker(*member)
+                                    .map_err(|code| anyhow!("{code}"))?
+                                    .path(),
+                                serde_json::to_vec(page)?,
+                            ))
+                        }),
+                )
                 .collect::<Result<_>>()?,
             calls: Mutex::new(Vec::new()),
         });
@@ -716,21 +744,22 @@ async fn a_local_emergency_stop_takes_the_durable_stop_path_without_a_key() {
     // job is refused by that path, never as an authentication refusal, and
     // nothing is reserved for it.
     let unknown = Uuid::new_v4();
-    let refused = fixture
-        .send(OWNED_ENVELOPE_VERSION, "", cancel(unknown))
-        .await
-        .err();
-    assert!(
-        !matches!(
-            refused,
-            Some(BrokerErrorCodeV1::Unauthorized | BrokerErrorCodeV1::Forbidden)
-        ),
-        "{refused:?}"
+    assert_eq!(
+        fixture
+            .send(OWNED_ENVELOPE_VERSION, "", cancel(unknown))
+            .await
+            .err(),
+        Some(BrokerErrorCodeV1::NeedsReconciliation),
+        "an unknown job is refused by the durable STOP path"
     );
-    let jobs = fixture.service.profile_jobs(PROFILE).unwrap();
-    if let Some(writer) = jobs.writer.get().and_then(ProfileWriterCapabilities::full) {
-        assert!(writer.status(unknown).await.unwrap().is_none());
-    }
+    let profile = fixture.service.registry.profile(PROFILE).unwrap().clone();
+    let scope =
+        crate::broker::service::profile_journal_scope(&fixture.service.registry, &profile).unwrap();
+    let writer = fixture.service.writer(PROFILE, &scope).await.unwrap();
+    assert!(
+        writer.status(unknown).await.unwrap().is_none(),
+        "nothing was reserved for it"
+    );
     assert_eq!(
         fixture.calls(),
         0,
@@ -834,6 +863,87 @@ async fn an_owned_profile_with_only_rejected_launches_has_nothing_to_retire() {
     assert!(!fixture.service.fenced.load(Ordering::SeqCst));
 }
 
+/// Review m6' (29 November 2026): the fencing branch of the owned retirement
+/// check. An accepted job under an owned profile, which no owned path could
+/// settle or retire, fences the service instead of being skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_owned_job_fences_the_service_at_retirement() {
+    use crate::broker::journal::{BindingInputs, JournalLimitsV1};
+    let fixture = Fixture::new(Vec::new()).unwrap();
+    let profile = fixture.service.registry.profile(PROFILE).unwrap().clone();
+    let scope =
+        crate::broker::service::profile_journal_scope(&fixture.service.registry, &profile).unwrap();
+    // The journal the service opens later, holding one accepted job, as a
+    // build that accepted owned jobs would have left it.
+    {
+        let journals = fixture
+            .service
+            .root
+            .persistent_child("journals", true)
+            .unwrap()
+            .unwrap();
+        let directory = journals.persistent_child(PROFILE, true).unwrap().unwrap();
+        let journal = Journal::open(
+            &directory,
+            scope,
+            &fixture.service.material.exclusions,
+            JournalLimitsV1::default(),
+            ControlSecrets::new(Vec::new()).unwrap(),
+        )
+        .unwrap();
+        let operation = Uuid::new_v4();
+        let mut plan: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/broker_intent-plan-v3.json"
+        )))
+        .unwrap();
+        plan["version"] = json!(1);
+        plan["operation_id"] = json!(operation.to_string());
+        plan["options"]["profile"] = json!("strict");
+        plan["options"]["network"] = json!("none");
+        plan["options"]["provider"] = json!("generic");
+        plan["options"]["argv"] = json!(["/usr/bin/id"]);
+        for field in [
+            "client",
+            "auth_mode",
+            "client_profile",
+            "providers_file",
+            "prompt",
+            "model",
+        ] {
+            plan["options"].as_object_mut().unwrap().remove(field);
+        }
+        plan["request"]["profile"] = json!("strict");
+        plan["request"]["agent_id"] = json!("generic-22222222-2222-4222-8222-222222222222");
+        plan["request"]["command"]["argv"] = json!(["/usr/bin/id"]);
+        plan["request"]
+            .as_object_mut()
+            .unwrap()
+            .remove("provider_resolution");
+        plan["provider_input"] = serde_json::Value::Null;
+        plan["provider_credential"] = serde_json::Value::Null;
+        let intent = crate::broker::intent::ExecutionIntentV1::from_plan_bytes(
+            &serde_json::to_vec(&plan).unwrap(),
+        )
+        .unwrap();
+        let ReserveResult::New(ticket) = journal
+            .reserve(operation, br#"{"fencing_fixture":true}"#)
+            .unwrap()
+        else {
+            panic!("a fresh reservation");
+        };
+        let initial = crate::runner::CheckpointPayloadV1::initial(&intent).unwrap();
+        journal
+            .accept(ticket, &intent, BindingInputs::None, &initial)
+            .unwrap();
+    }
+    assert_eq!(
+        fixture.service.refuse_unsettled_owned_jobs(&profile).await,
+        Err(BrokerErrorCodeV1::NeedsReconciliation)
+    );
+    assert!(fixture.service.fenced.load(Ordering::SeqCst));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_human_stop_of_a_never_accepted_launch_needs_no_cancellation() {
     let launch_id = Uuid::new_v4();
@@ -853,7 +963,10 @@ async fn a_human_stop_of_a_never_accepted_launch_needs_no_cancellation() {
         stop_audit_seq: 1,
     };
     for entry in [stop(launch_id), stop(Uuid::new_v4())] {
-        assert_eq!(fixture.service.native_stop(PROFILE, &entry).await, Ok(()));
+        assert_eq!(
+            fixture.service.native_stop(PROFILE, &entry).await,
+            super::poller::EntryOutcome::Settled
+        );
     }
     // The rejection stays the job's durable outcome; no cancellation exists.
     assert!(matches!(
@@ -873,6 +986,160 @@ async fn a_human_stop_of_a_never_accepted_launch_needs_no_cancellation() {
         native_stop_command(operation),
         native_stop_command(Uuid::new_v4())
     );
+}
+
+mod poller_tests {
+    //! Reviews M-a, MJ2 and L-a (29 November 2026): one inbox entry never
+    //! holds back the entries behind it; a final refusal is recorded and
+    //! skipped; STOPs keep being polled where launches are not.
+    use super::super::poller::{EntryOutcome, Inbox, InboxCursor, Pending};
+    use super::*;
+
+    fn stop_entry(launch: Uuid, seq: i64) -> serde_json::Value {
+        json!({
+            "stop_operation_id": Uuid::new_v4(),
+            "stop_id": Uuid::new_v4().to_string(),
+            "launch_operation_id": launch,
+            "session_id": Uuid::new_v4(),
+            "stop_audit_seq": seq,
+        })
+    }
+
+    fn owned(fixture: &Fixture) -> Arc<OwnedProfileExecution> {
+        Arc::clone(
+            fixture
+                .service
+                .registry
+                .owned_executions
+                .get()
+                .and_then(|channels| channels.get(PROFILE))
+                .expect("the fixture's owned channel"),
+        )
+    }
+
+    async fn reserve(fixture: &Fixture, launch: Uuid) -> crate::broker::journal::ReservationTicket {
+        let profile = fixture.service.registry.profile(PROFILE).unwrap().clone();
+        let scope =
+            crate::broker::service::profile_journal_scope(&fixture.service.registry, &profile)
+                .unwrap();
+        let writer = fixture.service.writer(PROFILE, &scope).await.unwrap();
+        match writer
+            .reserve_with_mode(
+                Fixture::operation(launch),
+                br#"{"poller_fixture":true}"#.to_vec(),
+                ReservationMode::AllowNew(None),
+            )
+            .await
+            .unwrap()
+        {
+            ReserveResult::New(ticket) => ticket,
+            _ => panic!("a fresh reservation"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_stuck_stop_never_holds_back_the_stops_behind_it() {
+        let (held, interrupted, never) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let page = json!({
+            "version": 1,
+            "entries": [stop_entry(held, 1), stop_entry(interrupted, 2), stop_entry(never, 3)],
+            "next_after_seq": null,
+        });
+        let fixture = Fixture::with_pages(Vec::new(), vec![(Member::StopInbox, page)]).unwrap();
+        let owned = owned(&fixture);
+        // One reservation still held in this process, one interrupted before
+        // its acceptance (its ticket dropped), one launch never reserved.
+        let ticket = reserve(&fixture, held).await;
+        drop(reserve(&fixture, interrupted).await);
+        let mut cursor = InboxCursor::default();
+        fixture
+            .service
+            .poll_inbox(PROFILE, &owned, Inbox::Stop, &mut cursor)
+            .await;
+        assert_eq!(cursor.after, Some(3), "every entry was consumed");
+        assert_eq!(
+            cursor.deferred.keys().copied().collect::<Vec<_>>(),
+            vec![1],
+            "only the reservation still in progress waits"
+        );
+        assert!(matches!(cursor.deferred.get(&1), Some(Pending::Stop(_))));
+        // Once that reservation is no longer held, the retried STOP settles:
+        // an interrupted reservation was never accepted, nothing to cancel.
+        drop(ticket);
+        fixture
+            .service
+            .poll_inbox(PROFILE, &owned, Inbox::Stop, &mut cursor)
+            .await;
+        assert!(cursor.deferred.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_launch_is_skipped_and_the_launch_behind_it_still_runs() {
+        let (unknown, open) = (Uuid::new_v4(), Uuid::new_v4());
+        let entry = |launch: Uuid, seq: i64| {
+            json!({
+                "launch_operation_id": launch,
+                "session_id": Uuid::new_v4(),
+                "launch_target_id": id(TARGET),
+                "target_revision": 1,
+                "launch_audit_seq": seq,
+            })
+        };
+        let page = json!({
+            "version": 1,
+            "entries": [entry(unknown, 1), entry(open, 2)],
+            "next_after_seq": null,
+        });
+        let fixture =
+            Fixture::with_pages(vec![material(open)], vec![(Member::LaunchInbox, page)]).unwrap();
+        let owned = owned(&fixture);
+        let mut cursor = InboxCursor::default();
+        fixture
+            .service
+            .poll_inbox(PROFILE, &owned, Inbox::Launch, &mut cursor)
+            .await;
+        assert_eq!(cursor.after, Some(2));
+        assert!(cursor.deferred.is_empty(), "a final refusal is not kept");
+        // The unknown launch was refused at its material read; the open one
+        // reached its durable rejection, the unwired decision member's.
+        assert_eq!(
+            fixture.service.native_execute(PROFILE, unknown).await,
+            EntryOutcome::Refused(BrokerErrorCodeV1::NotFound)
+        );
+        assert!(matches!(
+            fixture.send(OWNED_ENVELOPE_VERSION, "", launch(open)).await,
+            Ok(BrokerReplyV1::Rejected {
+                code: RejectionCodeV1::DecisionUnavailable,
+                replayed: true,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_inbox_read_keeps_its_cursor_and_its_cause() {
+        // No page is served: the control plane answers not_found.
+        let fixture = Fixture::new(Vec::new()).unwrap();
+        let owned = owned(&fixture);
+        let mut cursor = InboxCursor::default();
+        fixture
+            .service
+            .poll_inbox(PROFILE, &owned, Inbox::Stop, &mut cursor)
+            .await;
+        assert_eq!(cursor.after, None);
+        assert_eq!(cursor.last_failure, Some(BrokerErrorCodeV1::NotFound));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_fenced_or_stopping_service_polls_stops_but_no_launch() {
+        let fixture = Fixture::new(Vec::new()).unwrap();
+        assert!(fixture.service.polls_launches());
+        fixture.service.fenced.store(true, Ordering::SeqCst);
+        assert!(!fixture.service.polls_launches());
+        fixture.service.fenced.store(false, Ordering::SeqCst);
+        fixture.service.stopping.store(true, Ordering::SeqCst);
+        assert!(!fixture.service.polls_launches());
+    }
 }
 
 /// QA only, on a Linux runner with passwordless `sudo` (decision D4 of 29

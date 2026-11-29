@@ -299,14 +299,7 @@ impl OwnedProfileExecution {
         registry: &profile::Registry,
         profile: &profile::ControlProfileV1,
     ) -> Result<JournalScopeV1> {
-        JournalScopeV1::new(
-            registry.data.installation_id,
-            &profile.tenant_id,
-            &profile.gateway,
-            profile.control_namespace_uuid,
-            &profile.id,
-        )
-        .map_err(|_| anyhow!("invalid owned execution scope"))
+        profile_journal_scope(registry, profile)
     }
 
     /// Execution context of this binding for one job. The scope comes from
@@ -422,6 +415,23 @@ impl VerifiedProfile {
             source,
         )
     }
+}
+
+/// The journal scope of one operator profile: the installation, its tenant,
+/// gateway, control namespace and identity. The one construction every owned
+/// path uses, whether or not an execution channel exists.
+fn profile_journal_scope(
+    registry: &profile::Registry,
+    profile: &profile::ControlProfileV1,
+) -> Result<JournalScopeV1> {
+    JournalScopeV1::new(
+        registry.data.installation_id,
+        &profile.tenant_id,
+        &profile.gateway,
+        profile.control_namespace_uuid,
+        &profile.id,
+    )
+    .map_err(|_| anyhow!("invalid owned execution scope"))
 }
 
 /// The enrolled authority of an owned execution binding as its runtime

@@ -297,14 +297,8 @@ impl Service {
         command: Uuid,
     ) -> Result<Response, BrokerErrorCodeV1> {
         self.validate_registry().await?;
-        let scope = JournalScopeV1::new(
-            self.registry.data.installation_id,
-            &profile.tenant_id,
-            &profile.gateway,
-            profile.control_namespace_uuid,
-            &profile.id,
-        )
-        .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
+        let scope = crate::broker::service::profile_journal_scope(&self.registry, profile)
+            .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
         let jobs = self.profile_jobs(&profile.id)?;
         // The private listener admitted only this OS user; the origin comes
         // from this path, never from the command identifier the caller chose.
@@ -319,7 +313,7 @@ impl Service {
             "component": "broker",
             "event": "local_emergency_stop",
             "actor": "trusted_control_local",
-            "provenance": "declared",
+            "provenance": origin.provenance(),
             "operation_id": operation,
         }));
         Ok(response)
@@ -595,10 +589,6 @@ impl Service {
     }
 }
 
-/// Pause between two polls of the owned inboxes.
-const OWNED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-/// Pages read from one inbox in one poll, so one profile never starves another.
-const OWNED_POLL_PAGES: usize = 8;
 const NATIVE_STOP_COMMAND_DOMAIN: &[u8] = b"ai-guard:owned-native-stop-command:v1";
 
 /// The broker cancellation command of one human STOP: a replay of the same
@@ -614,215 +604,8 @@ pub(super) fn native_stop_command(stop_operation_id: Uuid) -> Uuid {
     uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
-/// A refusal worth retrying on the next poll; any other one is final.
-fn retry_later(code: BrokerErrorCodeV1) -> bool {
-    matches!(
-        code,
-        BrokerErrorCodeV1::Busy
-            | BrokerErrorCodeV1::Unavailable
-            | BrokerErrorCodeV1::Interrupted
-            | BrokerErrorCodeV1::NeedsReconciliation
-    )
-}
-
-impl Service {
-    /// Poll the StopInbox and the launch inbox of every owned execution
-    /// profile until shutdown. A STOP becomes the durable cancellation of its
-    /// job; an open launch becomes its native execution, exactly as the
-    /// local command would. Both are replay safe, so a restart rescans them.
-    pub(super) async fn owned_poll_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        let Some(channels) = self.registry.owned_executions.get() else {
-            return;
-        };
-        if channels.is_empty() || self.recovery_only() {
-            return;
-        }
-        let mut cursors: BTreeMap<String, (Option<i64>, Option<i64>)> = BTreeMap::new();
-        loop {
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return;
-                    }
-                }
-                _ = tokio::time::sleep(OWNED_POLL_INTERVAL) => {}
-            }
-            for (profile, owned) in channels {
-                if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
-                    break;
-                }
-                let (stops, launches) = cursors.entry(profile.clone()).or_default();
-                self.poll_owned_stops(profile, owned, stops).await;
-                self.poll_owned_launches(profile, owned, launches).await;
-            }
-        }
-    }
-
-    async fn poll_owned_stops(
-        self: &Arc<Self>,
-        profile: &str,
-        owned: &OwnedProfileExecution,
-        cursor: &mut Option<i64>,
-    ) {
-        for _ in 0..OWNED_POLL_PAGES {
-            let request = OwnedStopInboxRequestV1 {
-                version: 1,
-                after_seq: *cursor,
-                limit: MAX_STOP_INBOX_PAGE,
-            };
-            let Ok(page) = self
-                .owned_page::<OwnedStopInboxPageV1>(owned, Member::StopInbox, &request)
-                .await
-            else {
-                return;
-            };
-            for entry in &page.entries {
-                if self.native_stop(profile, entry).await.is_err() {
-                    return;
-                }
-                *cursor = Some(entry.stop_audit_seq);
-            }
-            match page.next_after_seq {
-                Some(next) => *cursor = Some(next),
-                None => return,
-            }
-        }
-    }
-
-    async fn poll_owned_launches(
-        self: &Arc<Self>,
-        profile: &str,
-        owned: &OwnedProfileExecution,
-        cursor: &mut Option<i64>,
-    ) {
-        for _ in 0..OWNED_POLL_PAGES {
-            let request = OwnedLaunchInboxRequestV1 {
-                version: 1,
-                after_seq: *cursor,
-                limit: MAX_LAUNCH_INBOX_PAGE,
-            };
-            let Ok(page) = self
-                .owned_page::<OwnedLaunchInboxPageV1>(owned, Member::LaunchInbox, &request)
-                .await
-            else {
-                return;
-            };
-            for entry in &page.entries {
-                if self
-                    .native_execute(profile, entry.launch_operation_id)
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                *cursor = Some(entry.launch_audit_seq);
-            }
-            match page.next_after_seq {
-                Some(next) => *cursor = Some(next),
-                None => return,
-            }
-        }
-    }
-
-    async fn owned_page<T: serde::de::DeserializeOwned>(
-        &self,
-        owned: &OwnedProfileExecution,
-        member: Member,
-        request: &impl Serialize,
-    ) -> Result<T> {
-        let target = OwnedExecutionTargetV1::broker(member)
-            .map_err(|_| anyhow!("invalid owned inbox target"))?;
-        owned
-            .client()
-            .exchange(target, Some(serde_json::to_vec(request)?))
-            .await
-    }
-
-    /// One human STOP: the durable cancellation of its job, if the launch
-    /// was accepted here. A launch never reserved or rejected needs nothing,
-    /// since its material is closed. `Err` keeps the entry for the next poll.
-    pub(super) async fn native_stop(
-        self: &Arc<Self>,
-        profile: &str,
-        entry: &OwnedStopInboxEntryV1,
-    ) -> Result<(), ()> {
-        let profile = self.registry.profile(profile).map_err(|_| ())?.clone();
-        let operation = native_job_operation(
-            self.registry.data.installation_id,
-            &profile.id,
-            entry.launch_operation_id,
-        );
-        let scope = JournalScopeV1::new(
-            self.registry.data.installation_id,
-            &profile.tenant_id,
-            &profile.gateway,
-            profile.control_namespace_uuid,
-            &profile.id,
-        )
-        .map_err(|_| ())?;
-        let writer = self.writer(&profile.id, &scope).await.map_err(|_| ())?;
-        match writer.status(operation).await {
-            Ok(None | Some(JournalStatusV1::Rejected(_))) => return Ok(()),
-            Ok(Some(JournalStatusV1::Accepted(_))) => {}
-            Ok(Some(_)) | Err(_) => return Err(()),
-        }
-        let jobs = self.profile_jobs(&profile.id).map_err(|_| ())?;
-        let origin = crate::broker::lifecycle::CancelOriginV1::HumanStop {
-            stop_operation_id: entry.stop_operation_id,
-        };
-        match self
-            .cancel_for_profile_from(
-                &profile,
-                &scope,
-                jobs,
-                operation,
-                native_stop_command(entry.stop_operation_id),
-                Some(origin),
-            )
-            .await
-        {
-            Ok(response) => {
-                if let Some(observation) = response.cancel_observation {
-                    observation.start(self);
-                }
-                Ok(())
-            }
-            Err(code) if retry_later(code) => Err(()),
-            Err(code) => {
-                write_bounded_broker_diagnostic(&json!({
-                    "version": 1,
-                    "component": "broker",
-                    "event": "native_stop_refused",
-                    "operation_id": operation,
-                    "reason_code": code,
-                }));
-                Ok(())
-            }
-        }
-    }
-
-    /// One open launch of the inbox, executed as the local command would.
-    async fn native_execute(self: &Arc<Self>, profile: &str, launch: Uuid) -> Result<(), ()> {
-        let envelope = EnvelopeV1 {
-            version: OWNED_ENVELOPE_VERSION,
-            profile_id: profile.to_owned(),
-            credential: String::new(),
-            request: BrokerCommandV1::ExecuteLaunch {
-                launch_operation_id: launch,
-            },
-        };
-        match self.owned_dispatch(envelope).await {
-            Ok(response) => {
-                if let Some(run) = response.run {
-                    let _ = run.start();
-                }
-                Ok(())
-            }
-            Err(code) if retry_later(code) => Err(()),
-            Err(_) => Ok(()),
-        }
-    }
-}
+#[path = "owned_poller.rs"]
+mod poller;
 
 #[cfg(test)]
 #[path = "native_launch_tests.rs"]
