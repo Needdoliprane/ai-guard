@@ -90,6 +90,7 @@ pub(crate) use auth::with_authenticated_control_recovery_for_test;
 #[cfg(test)]
 pub(crate) use auth::with_control_recovery_auth_pair_for_test;
 use auth::{CredentialIndex, CredentialRole, ReadIdentity, RunnerIdentity, bearer};
+pub(crate) use human_sources::AuthenticatedAuditViewer;
 pub use oidc::{OidcClaimRuleV1, OidcClaimsMappingV1, OidcGateway, OidcGatewayConfigV1};
 
 type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
@@ -741,7 +742,7 @@ impl GatewayState {
         &self,
         headers: &HeaderMap,
         write: bool,
-    ) -> ApiResult<(TenantState, &'static str)> {
+    ) -> ApiResult<(TenantState, auth::CredentialBinding)> {
         if !self.valid_credentials {
             return Err(error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -766,21 +767,17 @@ impl GatewayState {
                 "Cette identité est en lecture seule.",
             ));
         }
-        Ok((tenant.clone(), binding.role.as_str()))
+        Ok((tenant.clone(), binding))
     }
     fn authorize_sync(
         &self,
         headers: &HeaderMap,
         write: bool,
     ) -> ApiResult<(TenantState, &'static str)> {
-        let (mut tenant, role) = self.control_binding(headers, write)?;
+        let (mut tenant, binding) = self.control_binding(headers, write)?;
         let token = bearer(headers)
             .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "Jeton Bearer requis."))?;
-        let binding = self
-            .credential_index
-            .lookup(token)
-            .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "Jeton invalide."))?;
-        let lane = if role == "runner" {
+        let lane = if binding.role == CredentialRole::Runner {
             store_io::Lane::Control
         } else {
             store_io::Lane::Read
@@ -796,13 +793,9 @@ impl GatewayState {
             state: self.scoped(Arc::default()),
             headers: proof_headers,
             write,
-            lane: if role == "runner" {
-                store_io::Lane::Control
-            } else {
-                store_io::Lane::Read
-            },
+            lane,
         }));
-        Ok((tenant, role))
+        Ok((tenant, binding.role.as_str()))
     }
     async fn authorize(
         &self,
@@ -810,8 +803,8 @@ impl GatewayState {
         write: bool,
     ) -> ApiResult<(TenantState, &'static str)> {
         // Reject malformed/unrecognized credentials before admitting Store work.
-        let (tenant, role) = self.control_binding(headers, write)?;
-        let lane = if role == "runner" {
+        let (tenant, binding) = self.control_binding(headers, write)?;
+        let lane = if binding.role == CredentialRole::Runner {
             store_io::Lane::Control
         } else {
             store_io::Lane::Read
@@ -1023,6 +1016,11 @@ pub fn gateway_control_router(state: GatewayState) -> Router {
 }
 
 fn gateway_base_router(state: GatewayState) -> Router {
+    let integrity_route = if state.owned_human.is_some() {
+        get(human_sources::viewer_integrity)
+    } else {
+        get(integrity)
+    };
     let routes = Router::new()
         .route("/events", get(list_events).post(ingest))
         .route("/decide", post(decide))
@@ -1032,7 +1030,7 @@ fn gateway_base_router(state: GatewayState) -> Router {
         .route("/sandboxes", get(sandboxes))
         .route("/stream", get(stream))
         .route("/export", get(export))
-        .route("/integrity", get(integrity))
+        .route("/integrity", integrity_route)
         .route("/workers", get(workers))
         .route("/workers/reservations", post(reserve_worker))
         .route("/workers/operations/{id}", get(worker_operation))

@@ -1064,28 +1064,42 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             let viewer_token_file =
                 viewer_token_file.unwrap_or_else(|| config_dir.join("secrets/viewer"));
             let token = runner::read_token(&viewer_token_file)?;
-            let answer = AuditClient::new(&gateway, &token)?
-                .get_json("api/integrity")
-                .await?;
+            let client = AuditClient::new(&gateway, &token)?;
+            let answer = client.get_json("api/integrity").await?;
             println!("{}", serde_json::to_string_pretty(&answer)?);
             if answer.get("valid").and_then(serde_json::Value::as_bool) != Some(true) {
                 bail!("audit chain verification failed");
             }
             let segments = answer
-                .pointer("/retention/segments")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0);
-            if segments > 0 || !archive_dir.is_empty() {
+                .get("retention")
+                .map(|ledger| {
+                    ledger["segments"]
+                        .as_u64()
+                        .context("the gateway reported an invalid retention ledger")
+                })
+                .transpose()?;
+            anyhow::ensure!(
+                answer.get("tenant_id").is_none() || segments.is_some(),
+                "the gateway did not report its retention ledger"
+            );
+            if segments.is_some_and(|count| count > 0) || !archive_dir.is_empty() {
                 // A retained store verifies end to end only with its archives.
                 let ledger: crate::audit::retention::RetentionLedgerV1 =
                     serde_json::from_value(answer["retention"].clone())
                         .context("the gateway did not report its retention ledger")?;
-                let identity = AuditClient::new(&gateway, &token)?
-                    .get_json("api/identity")
-                    .await?;
-                let tenant_id = identity["tenant_id"]
+                // Owned reports include the tenant of the verified snapshot.
+                // Older gateways provide it through the authenticated identity route.
+                let identity;
+                let tenant = if let Some(tenant) = answer.get("tenant_id") {
+                    tenant
+                } else {
+                    identity = client.get_json("api/identity").await?;
+                    &identity["tenant_id"]
+                };
+                let tenant_id = tenant
                     .as_str()
                     .context("the gateway did not report the tenant")?;
+                crate::tenancy::validate_tenant_id(tenant_id)?;
                 let report =
                     crate::audit::retention::verify_archive_chain(tenant_id, &ledger, &archive_dir);
                 println!("{}", serde_json::to_string_pretty(&report)?);
