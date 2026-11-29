@@ -1,5 +1,21 @@
 # Validation courante
 
+## 29 novembre 2026 — profil CLI et intention native Auth5
+
+Le gel `8da66068` (arbre `a772d0b1`) passe le sélecteur exact
+`fresh_auth5_validates_native_profile_and_one_use_intent_under_the_current_owner`
+dans le harnais du binaire `agentsandbox` sur macOS ARM64. Compilation
+en 3 min 53 s et test en 17,86 s. Le routeur exerce le profil public
+`no-store`, une intention consommée une fois et les refus
+d’admission et de renouvellement. La réouverture de la source change
+le propriétaire. La tête d’audit garde sa séquence et son empreinte,
+et un WAL invalide rend le profil indisponible.
+
+Le manifeste privé `1e3ddb0eab0e0bf20e8c2582d3a5e4a5de3b3cdbf46ac4ce0bd185450e0dc9ae`
+scelle 15 pièces. Le reçu confirme zéro contact IdP et zéro session
+humaine restaurée. Le parcours d’admission, le navigateur et la
+rotation après authentification gardent leurs propres preuves.
+
 ## 29 novembre 2026 — prérequis de la recette Kubernetes locale
 
 Recette de `85a4a0fa` (arbre `f2b70527`) sur Docker Desktop,
