@@ -689,7 +689,7 @@ catalogue! {
         axis: Tenants, status: Error, basis: Observed,
         consumer: "agentsandbox gateway",
         message: "The tenant selects a MySQL owned source. This gateway lacks the runtime catalogue and retained authority required for admission.",
-        action: "Keep the selected target in the private registry. Use a gateway that supports MySQL owned sources. Preparing or verifying the source is a separate operator step.",
+        action: "Keep the selected target in the private registry supplied with --tenants-file. Use a gateway that supports MySQL owned sources. Preparing or verifying the source is a separate operator step.",
         commands: &[product(&["gateway"], &["--tenants-file"])],
     }
     RegistryPolicyInvalid = "registry.policy_invalid" {
