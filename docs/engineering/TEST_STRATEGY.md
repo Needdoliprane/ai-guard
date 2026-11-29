@@ -2,9 +2,10 @@
 
 ## Prévol des tests utilisant un socket Unix
 
-Pour les tests de récupération qui utilisent `recovery_role_fixture`, séparer
-le répertoire temporaire d’exécution du dossier des reçus. Sur macOS, créer
-un dossier privé court et vérifier le chemin canonique avant de compiler.
+Pour `recovery_role_fixture` et les harnais `broker_relay_full3` et
+`broker_relay_handoff`, séparer le répertoire temporaire d’exécution du
+dossier des reçus. Sur macOS, créer un dossier privé court et vérifier
+le chemin canonique avant de lancer le test.
 
 ```sh
 fixture_tmp=$(mktemp -d /private/tmp/ag.XXXXXX)
@@ -12,10 +13,14 @@ fixture_tmp=$(cd "$fixture_tmp" && pwd -P)
 test "$(printf '%s' "$fixture_tmp/srf-XXXXXX/endpoints/i-0000000000000000/s" | wc -c)" -le 103
 ```
 
-Passer ensuite `TMPDIR="$fixture_tmp"` au test. Un échec de ce prévol relève
-du harnais. Après correction du chemin, relancer seulement les sélecteurs
-touchés depuis le libtest dont l’empreinte a été vérifiée.
-[Borne de la fixture](../../src/broker/service/cancel_retry_tests.rs).
+La commande vérifie le chemin de `recovery_role_fixture`. Pour les deux
+harnais du relais, mesurer les chemins complets du broker et des gardiens
+sous les répertoires `f3r-*` et `rh-*`. La garde s’applique au nom du socket
+après canonicalisation des parents. Passer `TMPDIR="$fixture_tmp"` au test.
+Après correction du chemin, relancer seulement les sélecteurs touchés depuis
+le libtest dont l’empreinte a été vérifiée et conserver son binaire compagnon
+`agentsandbox` au chemin utilisé à la compilation.
+[Borne IPC](../../src/broker/local_ipc.rs) · [Fixture Full3](../../tests/support/broker_relay_full3.rs) · [Fixture Handoff](../../tests/support/broker_relay_handoff.rs)
 
 ## 17 novembre — sélection D7 et portée des sources
 
