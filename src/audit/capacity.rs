@@ -142,6 +142,7 @@ pub(super) enum Class<'a> {
     OrdinaryWrite,
     ControlWrite,
     IdentityMaintenance,
+    OwnedIncarnation(&'a super::review_startup::IncarnationAppend<'a>),
     /// Offline retention records, admitted after their own reclaim.
     RetentionMaintenance,
     EgressTerminal(&'a super::egress::TerminalReservation<'a>),
@@ -303,9 +304,10 @@ impl Cache {
             Class::Workload(_) => {
                 anyhow::bail!("workload audit requires its private admission policy")
             }
-            Class::IdentityMaintenance | Class::RetentionMaintenance | Class::EgressTerminal(_) => {
-                Ok(())
-            }
+            Class::IdentityMaintenance
+            | Class::OwnedIncarnation(_)
+            | Class::RetentionMaintenance
+            | Class::EgressTerminal(_) => Ok(()),
             Class::OrdinaryWrite => policy.admit_write(physical, next, ReservedWrite::Ordinary),
             Class::ControlWrite => policy.admit_write(physical, next, ReservedWrite::Control),
             Class::HumanRead(principal) => {

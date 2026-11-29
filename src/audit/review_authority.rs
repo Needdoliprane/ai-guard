@@ -469,6 +469,27 @@ pub(super) fn append_record(
     } else {
         exact(matches!(format, 14 | 15))?;
     }
+    persist_record(
+        store,
+        tx,
+        operation_id,
+        record,
+        |event, payload| match clock {
+            Some(clock) => {
+                store.append_authorized_identity_in_transaction(tx, event, payload, clock)
+            }
+            None => store.append_in_transaction(tx, event, payload),
+        },
+    )
+}
+
+fn persist_record(
+    store: &Store,
+    tx: &Transaction<'_>,
+    operation_id: uuid::Uuid,
+    record: AuthorityRecordV1,
+    append: impl FnOnce(Event, String) -> anyhow::Result<StoredEvent>,
+) -> anyhow::Result<AuthorityReceiptV1> {
     if let AuthorityRecordV1::SourceAnchor(anchor) = &record {
         exact(anchor.event_id()? == operation_id)?;
     }
@@ -483,12 +504,7 @@ pub(super) fn append_record(
     let original = serde_json::to_value(&event)?;
     let (event, payload) = store.prepare_event(event)?;
     exact(serde_json::to_value(&event)? == original)?;
-    let stored = match clock {
-        Some(clock) => {
-            store.append_authorized_identity_in_transaction(tx, event, payload, clock)?
-        }
-        None => store.append_in_transaction(tx, event, payload)?,
-    };
+    let stored = append(event, payload)?;
     let receipt = AuthorityReceiptV1 {
         seq: stored.seq,
         hash: stored.hash.clone(),
@@ -586,6 +602,14 @@ pub(super) fn verify_connection_main(
 }
 
 fn physical(store: &Store, db: &Connection, source: &OwnedSourceToken) -> anyhow::Result<()> {
+    exact(matches!(physical_format(store, db, source)?, 14 | 15))
+}
+
+fn physical_format(
+    store: &Store,
+    db: &Connection,
+    source: &OwnedSourceToken,
+) -> anyhow::Result<u32> {
     source.revalidate_authority()?;
     let descriptor = source.descriptor();
     let format: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -593,7 +617,6 @@ fn physical(store: &Store, db: &Connection, source: &OwnedSourceToken) -> anyhow
     exact(
         descriptor.kind == HumanSourceKindV1::TenantStore
             && descriptor.tenant_id.as_deref() == Some(store.tenant_id())
-            && matches!(format, 14 | 15)
             && descriptor.required_format == format
             && path == descriptor.storage_binding.path()
             && identity.physical_identity()
@@ -605,7 +628,7 @@ fn physical(store: &Store, db: &Connection, source: &OwnedSourceToken) -> anyhow
     // Explicit main-connection association plus retained pathname/HasMoved;
     // the public-base StoreStorage::verify alone does not make this association.
     verify_connection_main(&store.backing, db)?;
-    Ok(())
+    Ok(format)
 }
 fn match_token(snapshot: &AuthoritySnapshot, source: &OwnedSourceToken) -> anyhow::Result<()> {
     let descriptor = source.descriptor();
@@ -638,13 +661,13 @@ fn match_token(snapshot: &AuthoritySnapshot, source: &OwnedSourceToken) -> anyho
 pub(super) fn append_incarnation_in_transaction(
     store: &Store,
     tx: &Transaction<'_>,
-    epoch: &HumanSourcesWriteEpoch,
-    source: &OwnedSourceToken,
-    operation_id: uuid::Uuid,
+    admission: &super::review_startup::IncarnationAppend<'_>,
     expected_revision: u64,
 ) -> anyhow::Result<AuthorityReceiptV1> {
-    epoch.validate_source(source)?;
-    physical(store, tx, source)?;
+    let (source, operation_id) = admission.checked_source(tx)?;
+    id(operation_id)?;
+    let format = physical_format(store, tx, source)?;
+    exact(matches!(format, 14 | 15) || (format == 16 && expected_revision == 0))?;
     let snapshot = replay(tx)?;
     let descriptor = source.descriptor();
     let closure = source.closure();
@@ -680,7 +703,7 @@ pub(super) fn append_incarnation_in_transaction(
                     .as_ref()
                     .is_some_and(|(_, receipt)| receipt.seq == old.seq && receipt.hash == old.hash),
         )?;
-        epoch.validate_source(source)?;
+        admission.checked_source(tx)?;
         return Ok(AuthorityReceiptV1 {
             seq: old.seq,
             hash: old.hash,
@@ -709,15 +732,24 @@ pub(super) fn append_incarnation_in_transaction(
         previous_seq: prefix.0,
         previous_hash: prefix.1,
     };
-    epoch.validate_source(source)?;
-    let receipt = append_record(
+    admission.checked_source(tx)?;
+    let receipt = persist_record(
         store,
         tx,
         operation_id,
         AuthorityRecordV1::Incarnation(record),
-        Some(&clock),
+        |event, payload| {
+            store.append_with_authorized_capacity_class_at(
+                tx,
+                event,
+                payload,
+                capacity::Class::OwnedIncarnation(admission),
+                &clock,
+                chrono::Utc::now(),
+            )
+        },
     )?;
-    epoch.validate_source(source)?;
+    admission.checked_source(tx)?;
     Ok(receipt)
 }
 impl RetainedReviewAuthority {

@@ -107,6 +107,34 @@ pub(in crate::audit) fn verify_owned_inactive_suffix(
     limits: Source16EgressLimitsV1,
     source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
 ) -> anyhow::Result<()> {
+    verify_inactive_with(
+        tx,
+        limits,
+        source_first,
+        control::verify_native16_inherited_projections,
+    )
+}
+
+pub(in crate::audit) fn verify_owned_incarnation_suffix(
+    tx: &Transaction<'_>,
+    limits: Source16EgressLimitsV1,
+    source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
+) -> anyhow::Result<()> {
+    exact(tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Write)?;
+    verify_inactive_with(
+        tx,
+        limits,
+        source_first,
+        control::verify_native16_projection_rows,
+    )
+}
+
+fn verify_inactive_with(
+    tx: &Transaction<'_>,
+    limits: Source16EgressLimitsV1,
+    source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
+    inherited: impl FnOnce(&Transaction<'_>, &AuthorityReceiptV1) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let genesis = verified_audit_prefix_with(tx, limits, source_first)?;
     if let Err(refusal) = verify_activity(tx, &genesis, limits) {
         // Keep the E1 validation and its refusal precedence for rejected E2 histories.
@@ -114,7 +142,7 @@ pub(in crate::audit) fn verify_owned_inactive_suffix(
         return Err(refusal);
     }
     // The inherited replay includes E1. The catalogue and chain were verified above.
-    control::verify_native16_inherited_projections(tx, &genesis)
+    inherited(tx, &genesis)
 }
 
 /// Establish the native E2 origin and its complete audit on this snapshot.

@@ -448,6 +448,157 @@ fn native_store16_preflight_checks_every_tenant_before_any_writer() -> Result<()
 }
 
 #[test]
+fn native_store16_first_incarnation_respects_capacity_and_reopens_its_private_receipt() -> Result<()>
+{
+    for spare in [0_u64, 1] {
+        let (_temporary, directory) = private_directory()?;
+        let limits = Source16EgressLimitsV1 {
+            max_open_flows: 2,
+            max_retained_flows: 5,
+        };
+        let descriptor = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
+        let source_id = descriptor.source_id;
+        let path = descriptor.storage_binding.path();
+        let selected = BTreeMap::from([(source_id, limits)]);
+        let union = StartupTestUnion::new(&directory, vec![descriptor], None)?;
+        let (head, previous_hash, revision, journal) = store16_head(&path)?;
+        assert_eq!((revision, journal.as_str()), (0, "delete"));
+        let quota = |db: &Connection| -> rusqlite::Result<i64> {
+            db.query_row("SELECT bytes FROM quota WHERE id=1", [], |r| r.get(0))
+        };
+        let read = || {
+            Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+        };
+        let used = quota(&read()?)?;
+        let max_events = u64::try_from(head)? + spare;
+        let request_at_limit = || -> Result<HumanOwnedStartupRequest> {
+            let mut request = union.request()?;
+            let HumanOwnedSourceOptions::TenantStore {
+                max_events: configured,
+                capacity,
+                workload,
+                ..
+            } = request.sources.get_mut(&source_id).unwrap()
+            else {
+                unreachable!()
+            };
+            *configured = max_events;
+            *capacity = AuditCapacityPolicyV1::resolved(max_events);
+            *workload = WorkloadAuditPolicyV1 {
+                version: 1,
+                tenant: crate::audit::AuditCapacityV1 {
+                    events: 2,
+                    bytes: 4096,
+                },
+                principal: crate::audit::AuditCapacityV1 {
+                    events: 1,
+                    bytes: 1024,
+                },
+            };
+            Ok(request)
+        };
+        let assert_public_refusal = || -> Result<()> {
+            let error = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+                request_at_limit()?,
+                &selected,
+            )
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("public SQLite16 writer was served"))?;
+            assert_eq!(
+                error.downcast_ref(),
+                Some(&NativeStore16StartupRefusal::WriterUnavailable)
+            );
+            Ok(())
+        };
+        assert_public_refusal()?;
+        let preparation =
+            OwnedStartupPreparation::acquire_with_limits(request_at_limit()?, true, &selected)?;
+        let source = preparation.owner.source_token(source_id)?;
+        let owner_id = source.incarnation();
+        let operation_id = Uuid::new_v4();
+        let before = fixture_directory_entries(&directory)?;
+        let startup = Store::open_review_startup_with_preparation(
+            &path,
+            "A",
+            Redactor::new(vec![]),
+            max_events,
+            &source,
+            true,
+            Some(&preparation),
+        )?;
+        let result = startup.append_incarnation(
+            &preparation.owner.try_write_epoch()?,
+            &source,
+            operation_id,
+            0,
+        );
+        if let Ok(receipt) = &result {
+            assert_eq!(
+                startup.append_incarnation(
+                    &preparation.owner.try_write_epoch()?,
+                    &source,
+                    operation_id,
+                    0
+                )?,
+                *receipt
+            );
+            assert_eq!(
+                startup
+                    .append_incarnation(
+                        &preparation.owner.try_write_epoch()?,
+                        &source,
+                        Uuid::new_v4(),
+                        1
+                    )
+                    .unwrap_err()
+                    .to_string(),
+                "human source authority differs from durable source"
+            );
+        }
+        drop(startup);
+        drop(source);
+        preparation.owner.begin_close();
+        drop(preparation);
+        if spare == 0 {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "audit capacity exhausted; preserve audit and contact operator"
+            );
+            assert_eq!(fixture_directory_entries(&directory)?, before);
+            continue;
+        }
+        let receipt = result?;
+        assert_eq!(receipt.seq, head + 1);
+        assert_public_refusal()?;
+        let reopened =
+            OwnedStartupPreparation::acquire_with_limits(request_at_limit()?, true, &selected)?;
+        let source = reopened.owner.source_token(source_id)?;
+        assert_ne!(source.incarnation(), owner_id);
+        assert_eq!(
+            Store::preflight_native_review_startup(&source, Some(limits))?,
+            Some(receipt.clone())
+        );
+        assert_eq!(
+            store16_head(&path)?,
+            (receipt.seq, receipt.hash.clone(), 1, "delete".to_owned())
+        );
+        let db = read()?;
+        let (prev, bytes, owner): (String, i64, String) = db.query_row(
+            "SELECT prev_hash,octet_length(payload),json_extract(payload,'$.data.record.owner_incarnation')
+             FROM events WHERE kind='control.review_authority.incarnation' AND id=?1 AND seq=?2 AND hash=?3",
+            rusqlite::params![operation_id.to_string(), receipt.seq, receipt.hash], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!(prev, previous_hash);
+        assert_eq!(owner, owner_id.to_string());
+        assert!(bytes > 0);
+        assert_eq!(quota(&db)?, used + bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn native_store16_preflight_refuses_an_inherited_worker_projection_without_writing() -> Result<()> {
     let (_temporary, directory) = private_directory()?;
     let limits = Source16EgressLimitsV1 {

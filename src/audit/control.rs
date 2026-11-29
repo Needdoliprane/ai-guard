@@ -743,6 +743,13 @@ pub(in crate::audit) fn verify_native16_inherited_projections(
     genesis: &AuthorityReceiptV1,
 ) -> anyhow::Result<()> {
     invalid(tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Read)?;
+    verify_native16_projection_rows(tx, genesis)
+}
+
+pub(in crate::audit) fn verify_native16_projection_rows(
+    tx: &Transaction<'_>,
+    genesis: &AuthorityReceiptV1,
+) -> anyhow::Result<()> {
     // The inherited replay dispatches on canonical, case-sensitive names.
     let kinds: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM events WHERE lower(kind)='control'

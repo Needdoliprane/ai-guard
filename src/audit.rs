@@ -1987,21 +1987,25 @@ impl Store {
         received_at: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<StoredEvent> {
         let physical_schema: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if let capacity::Class::OwnedIncarnation(admission) = &class {
+            admission.check_event(tx, &event)?;
+        }
         let schema = if physical_schema == 16 {
-            // This port finances only the genesis transaction. The service
-            // appender needs live E2 reservation accounting before it can write.
-            anyhow::ensure!(
-                self.backing.created_here()
-                    && tx.query_row(
-                        "SELECT NOT (EXISTS(SELECT 1 FROM egress_flow_meta)
+            // Outside creation, only the verified startup CAS can finance an incarnation.
+            if !matches!(&class, capacity::Class::OwnedIncarnation(_)) {
+                anyhow::ensure!(
+                    self.backing.created_here()
+                        && tx.query_row(
+                            "SELECT NOT (EXISTS(SELECT 1 FROM egress_flow_meta)
                         OR EXISTS(SELECT 1 FROM egress_channel_meta)
                         OR EXISTS(SELECT 1 FROM egress_flow_reservations)
                         OR EXISTS(SELECT 1 FROM egress_channel_reservations))",
-                        [],
-                        |row| row.get::<_, bool>(0),
-                    )?,
-                "format16 append requires an unserved native genesis"
-            );
+                            [],
+                            |row| row.get::<_, bool>(0),
+                        )?,
+                    "format16 append requires an unserved native genesis"
+                );
+            }
             fresh_tenant::inherited_format(tx)?
         } else {
             physical_schema
