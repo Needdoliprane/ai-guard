@@ -264,3 +264,116 @@ fn secrets_join_the_owned_redaction_dictionary() {
     assert!(!masked.contains("provider-credential-fixture"));
     assert!(!masked.contains("aigw1_fixture-owned-broker-bearer"));
 }
+
+/// A transport answering raw bytes, or nothing at all.
+struct RawFake {
+    calls: Mutex<usize>,
+    reply: Option<(u16, Vec<u8>)>,
+}
+
+impl OwnedExecutionTransport for RawFake {
+    fn send<'a>(
+        &'a self,
+        _method: reqwest::Method,
+        _path: &'a str,
+        _body: Option<Vec<u8>>,
+        _limits: (u64, u64, u64),
+    ) -> futures_util::future::BoxFuture<'a, Result<(u16, Vec<u8>)>> {
+        Box::pin(async move {
+            *self.calls.lock().unwrap() += 1;
+            self.reply
+                .clone()
+                .ok_or_else(|| anyhow!("connection lost before any answer"))
+        })
+    }
+}
+
+fn raw_client(reply: Option<(u16, Vec<u8>)>) -> (Arc<RawFake>, OwnedExecutionClient) {
+    let fake = Arc::new(RawFake {
+        calls: Mutex::new(0),
+        reply,
+    });
+    let client = OwnedExecutionClient::new(
+        Arc::clone(&fake) as Arc<dyn OwnedExecutionTransport>,
+        Redactor::new(vec![BEARER.into()]),
+        uuid::Uuid::from_u128(0x5eed_0000_0000_4000_8000_0000_0000_0003),
+    );
+    (fake, client)
+}
+
+/// G07's request: a lost answer, a timeout or a bad gateway without a JSON
+/// body is a typed transport refusal of unknown outcome, a capacity answer is
+/// busy, and another unframed status is unrecognized; an unframed success
+/// stays a protocol fault, never a refusal.
+#[tokio::test]
+async fn transport_failures_without_a_framed_answer_keep_a_closed_class() {
+    use crate::broker_registry::owned_supervision::OwnedRemoteFailureV2 as Transport;
+    let unknown = OwnedExecutionRemoteFailureV1::Transport(Transport::TransportOutcomeUnknown);
+    for (reply, expected) in [
+        (None, Some(unknown)),
+        (Some((502, b"Bad Gateway".to_vec())), Some(unknown)),
+        (Some((504, Vec::new())), Some(unknown)),
+        (Some((408, b"<html>".to_vec())), Some(unknown)),
+        (
+            Some((429, b"slow down".to_vec())),
+            Some(OwnedExecutionRemoteFailureV1::Transport(
+                Transport::GatewayCapacityBusy,
+            )),
+        ),
+        (
+            Some((500, b"oops".to_vec())),
+            Some(OwnedExecutionRemoteFailureV1::Unrecognized),
+        ),
+        (Some((200, b"not json".to_vec())), None),
+    ] {
+        let context = format!("{reply:?}");
+        let (fake, client) = raw_client(reply);
+        let error = client
+            .post_worker::<Value>(Member::WorkerTransition, WORKER, &prepare_mutation())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<OwnedExecutionRefusal>()
+                .map(|refusal| refusal.0),
+            expected,
+            "{context}"
+        );
+        assert_eq!(*fake.calls.lock().unwrap(), 1, "{context}");
+    }
+}
+
+/// The two entries G07's provider activity sink builds on: the owned channel
+/// of an execution, and one worker-scoped exchange on its exact route.
+#[tokio::test]
+async fn the_owned_channel_serves_one_worker_member_on_its_exact_route() {
+    let (fake, control) = control(200, receipt());
+    let client = control.owned_client().expect("an owned execution channel");
+    let ExecutionControlV1::Owned(same) = &control else {
+        panic!("an owned control")
+    };
+    assert!(Arc::ptr_eq(&client, same));
+    let answer: Value = client
+        .post_worker(Member::WorkerTransition, WORKER, &prepare_mutation())
+        .await
+        .unwrap();
+    assert_eq!(answer, receipt());
+    assert_eq!(
+        fake.calls.lock().unwrap()[0].1,
+        format!("/api/v1/owned/brokers/workers/{WORKER}/transitions")
+    );
+    // A member without a worker route, or a non-canonical worker identity,
+    // is refused before any exchange.
+    for (member, worker) in [
+        (Member::LaunchMaterial, WORKER.to_owned()),
+        (Member::WorkerTransition, WORKER.to_uppercase()),
+    ] {
+        assert!(
+            client
+                .post_worker::<Value>(member, &worker, &prepare_mutation())
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+}

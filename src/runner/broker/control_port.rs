@@ -14,9 +14,12 @@
 //! with the Legacy runner. No new behaviour targets it.
 use crate::{
     broker::checkpoint::{DecisionAnswerV1, SupervisionOperationV1 as Operation},
-    broker_registry::owned_execution::{
-        MAX_OWNED_EXECUTION_ERROR_BYTES, OwnedBrokerExecutionOperationV1 as Member,
-        OwnedExecutionRemoteFailureV1, OwnedExecutionTargetV1, classify_execution_failure,
+    broker_registry::{
+        owned_execution::{
+            MAX_OWNED_EXECUTION_ERROR_BYTES, OwnedBrokerExecutionOperationV1 as Member,
+            OwnedExecutionRemoteFailureV1, OwnedExecutionTargetV1, classify_execution_failure,
+        },
+        owned_supervision::OwnedRemoteFailureV2,
     },
     redaction::Redactor,
     runner::AuditClient,
@@ -48,6 +51,25 @@ impl fmt::Display for OwnedExecutionRefusal {
     }
 }
 impl std::error::Error for OwnedExecutionRefusal {}
+
+impl OwnedExecutionRefusal {
+    fn transport(failure: OwnedRemoteFailureV2) -> anyhow::Error {
+        Self(OwnedExecutionRemoteFailureV1::Transport(failure)).into()
+    }
+}
+
+/// A non-200 answer without a JSON body, as an intermediary returns it: a
+/// timeout or a bad gateway leaves the outcome unknown, a capacity answer was
+/// not dispatched, and any other status is unrecognized.
+fn unframed_refusal(status: u16) -> OwnedExecutionRemoteFailureV1 {
+    match status {
+        408 | 502 | 504 => {
+            OwnedExecutionRemoteFailureV1::Transport(OwnedRemoteFailureV2::TransportOutcomeUnknown)
+        }
+        429 => OwnedExecutionRemoteFailureV1::Transport(OwnedRemoteFailureV2::GatewayCapacityBusy),
+        _ => OwnedExecutionRemoteFailureV1::Unrecognized,
+    }
+}
 
 /// Bounded protected transport to the control plane with the owned broker
 /// bearer. The bearer stays in a sensitive header; it is also part of the
@@ -145,6 +167,8 @@ impl OwnedExecutionClient {
             "POST" => reqwest::Method::POST,
             _ => return Err(anyhow!("owned execution member method is closed")),
         };
+        // Without an answer (connection lost, timeout) the request may or may
+        // not have been dispatched: its outcome is unknown, never a refusal.
         let (status, bytes) = self
             .transport
             .send(
@@ -157,9 +181,17 @@ impl OwnedExecutionClient {
                     MAX_OWNED_EXECUTION_ERROR_BYTES as u64,
                 ),
             )
-            .await?;
-        let value: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow!("owned execution response is not JSON"))?;
+            .await
+            .map_err(|_| {
+                OwnedExecutionRefusal::transport(OwnedRemoteFailureV2::TransportOutcomeUnknown)
+            })?;
+        let value: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(_) if status != 200 => {
+                return Err(OwnedExecutionRefusal(unframed_refusal(status)).into());
+            }
+            Err(_) => return Err(anyhow!("owned execution response is not JSON")),
+        };
         if status != 200 {
             return Err(OwnedExecutionRefusal(classify_execution_failure(status, &value)).into());
         }
@@ -178,6 +210,23 @@ impl OwnedExecutionClient {
             "invalid worker identity"
         );
         Ok(id)
+    }
+
+    /// One worker-scoped member exchange for a consumer that owns its typed
+    /// request and result (provider activity of G07): the route takes the
+    /// worker identity of the request only, and a non-worker member is refused
+    /// before any exchange.
+    #[allow(
+        dead_code,
+        reason = "the owned provider activity sink of G07 adopts it in its own slice"
+    )]
+    pub(crate) async fn post_worker<T: DeserializeOwned>(
+        &self,
+        member: Member,
+        worker_id: &str,
+        request: &impl Serialize,
+    ) -> Result<T> {
+        self.post(member, worker_id, request).await
     }
 
     async fn post<T: DeserializeOwned>(
@@ -229,6 +278,19 @@ impl ExecutionControlV1 {
                 redactor: client.redactor.union(&Redactor::new(secrets)),
                 authority: client.authority,
             })),
+        }
+    }
+
+    /// The owned channel of this execution, for a consumer whose member is
+    /// wired on it (provider activity); `None` on the historical runner path.
+    #[allow(
+        dead_code,
+        reason = "the owned provider activity sink of G07 adopts it in its own slice"
+    )]
+    pub(crate) fn owned_client(&self) -> Option<Arc<OwnedExecutionClient>> {
+        match self {
+            Self::Runner(_) => None,
+            Self::Owned(client) => Some(Arc::clone(client)),
         }
     }
 
