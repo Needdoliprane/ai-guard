@@ -47,10 +47,9 @@ impl Client {
     /// automatic retry, bounded timeouts, an optional private CA replacing the
     /// public roots and a sensitive bearer header.
     ///
-    /// Crate-visible only for the owned provider-activity sink of G07. When
-    /// that sink adopts the execution channel's `owned_client()` and
-    /// `post_worker()` (handoff H-b), it narrows this back to `pub(super)` in
-    /// the same commit.
+    /// Crate-visible only for the owned provider-activity sink, until it sends
+    /// through the owned execution channel (`OwnedExecutionClient`); the
+    /// change that moves it there narrows this back to `pub(super)`.
     pub(crate) fn build(gateway: &str, ca: Option<&PrivateFile>, token: &str) -> Result<Self> {
         let origin = origin(gateway)?;
         let mut builder = reqwest::Client::builder()

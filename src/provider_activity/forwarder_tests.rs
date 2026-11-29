@@ -330,23 +330,44 @@ impl ActivitySink for WaitingSink {
     }
 }
 
+#[derive(Default)]
+struct RetryingSink {
+    attempts: AtomicU64,
+}
+
+impl ActivitySink for RetryingSink {
+    async fn deliver(&self, _batch: &[SpooledEvent]) -> anyhow::Result<()> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        Err(DeliveryRefusal::new(Some(503), DeliveryClass::Retry, DeliveryReason::Temporary).into())
+    }
+}
+
 #[tokio::test]
 async fn waiting_for_the_operator_is_reported_once_and_never_ends_the_run_early() {
+    // The same two-second drain: a temporary refusal is retried with the
+    // bounded backoff, a wait for the operator only at the slow cadence.
+    let drain = Duration::from_secs(2);
+    let retried = RetryingSink::default();
+    let (_stop, stopped) = watch::channel(true);
+    let contrast = forward_spool(
+        &FixtureSpool::with_event(),
+        &retried,
+        stopped,
+        drain,
+        &mut Vec::new(),
+    )
+    .await;
+    assert!(contrast.failed_attempts >= 3, "{contrast:?}");
+
     let spool = FixtureSpool::with_event();
     let sink = WaitingSink::default();
     let (_stop, stopped) = watch::channel(true);
     let mut diagnostics = Vec::new();
-    // The drain budget is far below the slow cadence: one attempt, one report,
-    // then the run waits until its drain ends instead of stopping as blocked.
-    let outcome = forward_spool(
-        &spool,
-        &sink,
-        stopped,
-        Duration::from_millis(300),
-        &mut diagnostics,
-    )
-    .await;
+    // One attempt and one report, then the run waits until its drain ends
+    // instead of stopping as blocked.
+    let outcome = forward_spool(&spool, &sink, stopped, drain, &mut diagnostics).await;
     assert_eq!(sink.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.failed_attempts, 1);
     assert_eq!(outcome.blocked, None);
     assert_eq!(outcome.undelivered, Some(1));
     assert_eq!(
@@ -354,4 +375,39 @@ async fn waiting_for_the_operator_is_reported_once_and_never_ends_the_run_early(
         "provider_activity phase=delivery state=waiting reason=wait_for_operator gateway_http=503 unconfirmed_events=1\n"
     );
     assert_eq!(spool.batch().len(), 1);
+}
+
+#[test]
+fn a_verified_zero_count_is_reported_and_an_unverified_one_is_omitted() {
+    let spool = FixtureSpool::with_event();
+    spool.delivered.store(1, Ordering::SeqCst);
+    let refusal = DeliveryRefusal::new(Some(403), DeliveryClass::Blocked, DeliveryReason::Stop);
+    let mut diagnostics = Vec::new();
+    report(&mut diagnostics, &spool, ReportState::Blocked, refusal);
+    report(
+        &mut diagnostics,
+        &spool,
+        ReportState::Retained,
+        DeliveryRefusal::status(503),
+    );
+    spool.cursor_unavailable.store(true, Ordering::SeqCst);
+    report(
+        &mut diagnostics,
+        &spool,
+        ReportState::Retained,
+        DeliveryRefusal::status(503),
+    );
+    report(
+        &mut diagnostics,
+        &spool,
+        ReportState::Waiting,
+        DeliveryRefusal::unavailable(),
+    );
+    assert_eq!(
+        std::str::from_utf8(&diagnostics).unwrap(),
+        "provider_activity phase=delivery state=blocked reason=stop gateway_http=403 unconfirmed_events=0\n\
+         provider_activity phase=delivery state=retained gateway_http=503 unconfirmed_events=0\n\
+         provider_activity phase=delivery state=unknown gateway_http=503\n\
+         provider_activity phase=delivery state=waiting reason=transport_unavailable\n"
+    );
 }

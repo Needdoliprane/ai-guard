@@ -156,6 +156,13 @@ impl OwnedProviderActivityRequestV1 {
     /// checks the attempt, its authority, the session, the event identities
     /// and the correlation fields against durable state.
     pub(crate) fn validate(&self, worker_id: &str) -> Checked {
+        let encoded = serde_json::to_vec(self).map_err(|_| ActivityRefusalV1::Batch)?;
+        self.validate_encoded(worker_id, encoded.len())
+    }
+
+    /// The same validation for a caller that already holds the exact encoded
+    /// request, whose length is the one bounded.
+    pub(crate) fn validate_encoded(&self, worker_id: &str, encoded_len: usize) -> Checked {
         require(
             self.version == OWNED_PROVIDER_ACTIVITY_VERSION_V1
                 && canonical_uuid(worker_id)
@@ -175,8 +182,7 @@ impl OwnedProviderActivityRequestV1 {
             self.validate_event(worker_id, &entry.event)?;
         }
         require(
-            serde_json::to_vec(self)
-                .is_ok_and(|bytes| bytes.len() <= MAX_OWNED_PROVIDER_ACTIVITY_REQUEST_BYTES),
+            encoded_len <= MAX_OWNED_PROVIDER_ACTIVITY_REQUEST_BYTES,
             ActivityRefusalV1::Batch,
         )
     }

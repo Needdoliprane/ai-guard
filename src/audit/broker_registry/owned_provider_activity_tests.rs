@@ -34,6 +34,7 @@ use crate::{
     relay::RelayEndpointV1,
     workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
 };
+use anyhow::Context as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
@@ -123,7 +124,65 @@ struct Owned {
     foreign: WorkerV1,
     /// Admitted under broker A's authority, never started.
     reserved: WorkerV1,
+    /// Admitted under broker A's authority, then cancelled before any start.
+    cancelled: WorkerV1,
+    /// Started under broker A's authority, exited and cleaned up.
+    terminal: WorkerV1,
     grant_a: BrokerGrantMutationV1,
+}
+
+/// A reservation admitted with a quota above the default three active
+/// workers, which the fixture's running workers already use.
+fn admit_reserved(legacy: &Store, authority: &str) -> WorkerV1 {
+    let request = relay_fixture::supervised_request(admission(legacy, authority));
+    let policy = Policy::default();
+    let quota = QuotaPolicyV1 {
+        max_active_workers: 4,
+        max_cpu_millis: 8_000,
+        max_memory_bytes: 4 * 1024 * 1024 * 1024,
+        ..QuotaPolicyV1::default()
+    };
+    legacy
+        .admit_supervised(
+            &request,
+            &policy,
+            policy::evaluate(&policy, &request.admission.decision_request),
+            json!(null),
+            &quota,
+        )
+        .unwrap()
+        .worker
+        .expect("the fourth reservation is admitted")
+}
+
+/// A started worker observed exited, then cleaned up: the state in which
+/// the broker's terminal replay delivers retained activity.
+fn exited_and_cleaned(legacy: &Store, worker: WorkerV1) -> WorkerV1 {
+    let mut observation = worker.last_observation.clone().unwrap();
+    let now = chrono::Utc::now();
+    observation.observed_at = now.to_rfc3339();
+    observation.status = RuntimeStatusV1::Exited;
+    observation.running = Some(false);
+    observation.finished_at = Some(now.to_rfc3339());
+    observation.exit_code = Some(0);
+    let exited = legacy
+        .mutate_worker(&relay_fixture::mutation(
+            &worker,
+            WorkerTransitionV1::Observe { observation },
+        ))
+        .unwrap()
+        .worker;
+    assert_eq!(exited.state, WorkerStateV1::Terminal);
+    legacy
+        .mutate_worker(&relay_fixture::mutation(
+            &exited,
+            WorkerTransitionV1::CleanupResult {
+                removed: true,
+                error: None,
+            },
+        ))
+        .unwrap()
+        .worker
 }
 
 fn source_id(bundle: &HumanOwnedStartupBundle, tenant: &str) -> Uuid {
@@ -196,30 +255,23 @@ fn owned() -> (Box<dyn Send>, Arc<Owned>) {
     let mut files = Store::owned_control_fixture_with_legacy_setup_for_test(15, |legacy| {
         let claude = relay_fixture::running_from(legacy, admission(legacy, AUTHORITY_A));
         let codex = relay_fixture::running_from(legacy, admission(legacy, AUTHORITY_A));
+        // The terminal observation releases its quota before the next start.
+        let started = relay_fixture::running_from(legacy, admission(legacy, AUTHORITY_A));
+        let terminal = exited_and_cleaned(legacy, started);
         let foreign = relay_fixture::running_now(legacy);
-        // A fourth active reservation needs a quota above the default three.
-        let request = relay_fixture::supervised_request(admission(legacy, AUTHORITY_A));
-        let policy = Policy::default();
-        let quota = QuotaPolicyV1 {
-            max_active_workers: 4,
-            max_cpu_millis: 8_000,
-            max_memory_bytes: 4 * 1024 * 1024 * 1024,
-            ..QuotaPolicyV1::default()
-        };
-        let reserved = legacy
-            .admit_supervised(
-                &request,
-                &policy,
-                policy::evaluate(&policy, &request.admission.decision_request),
-                json!(null),
-                &quota,
-            )
+        let pending = admit_reserved(legacy, AUTHORITY_A);
+        let cancelled = legacy
+            .mutate_worker(&relay_fixture::mutation(
+                &pending,
+                WorkerTransitionV1::CancelReserved,
+            ))
             .unwrap()
-            .worker
-            .expect("the fourth reservation is admitted");
-        seeded = Some((claude, codex, foreign, reserved));
+            .worker;
+        assert_eq!(cancelled.state, WorkerStateV1::Cancelled);
+        let reserved = admit_reserved(legacy, AUTHORITY_A);
+        seeded = Some((claude, codex, foreign, reserved, cancelled, terminal));
     });
-    let (claude, codex, foreign, reserved) = seeded.unwrap();
+    let (claude, codex, foreign, reserved, cancelled, terminal) = seeded.unwrap();
     let (bundle, _, _) = files.take_startup();
     let (a, b) = (source_id(&bundle, "A"), source_id(&bundle, "B"));
     let grant_a = grant(AUTHORITY_A);
@@ -287,6 +339,8 @@ fn owned() -> (Box<dyn Send>, Arc<Owned>) {
         codex,
         foreign,
         reserved,
+        cancelled,
+        terminal,
         grant_a,
     };
     (Box::new(files), Arc::new(owned))
@@ -307,6 +361,19 @@ impl Owned {
         worker_id: &str,
         request: &OwnedProviderActivityRequestV1,
     ) -> OwnedChecked<OwnedProviderActivityResultV1> {
+        self.post_with(source, bearer, worker_id, request, |_| {})
+    }
+
+    /// The same operation, with `before_entry` run on the Store after the
+    /// gate's authentication and before the Store entry.
+    fn post_with(
+        &self,
+        source: Uuid,
+        bearer: &str,
+        worker_id: &str,
+        request: &OwnedProviderActivityRequestV1,
+        before_entry: impl FnOnce(&Store),
+    ) -> OwnedChecked<OwnedProviderActivityResultV1> {
         let token = self.bundle.owner.source_token(source).unwrap();
         let store = self.store(source);
         let epoch = self
@@ -322,6 +389,7 @@ impl Owned {
             .map_err(|error| store.owned_failure_code(&error))?;
         let window = OwnedBrokerWindow::new(generation, bearer);
         let broker = store.owned_window_authenticate(&access, &window, &facts)?;
+        before_entry(store);
         store.owned_provider_activity(&access, &window, &facts, &broker, worker_id, request)
     }
 }
@@ -556,7 +624,8 @@ fn an_accepted_batch_is_durable_attributed_masked_listed_and_replayed_exactly() 
 #[test]
 fn every_refusal_has_its_exact_code_and_precedes_any_write() {
     let (_files, owned) = owned();
-    let (claude, foreign, reserved) = (&owned.claude, &owned.foreign, &owned.reserved);
+    let (claude, foreign) = (&owned.claude, &owned.foreign);
+    let (reserved, cancelled) = (&owned.reserved, &owned.cancelled);
     let (a, b) = (owned.store(owned.a), owned.store(owned.b));
     let before = (snapshot(a), snapshot(b));
     let one = |worker: &WorkerV1| batch(worker, vec![event(worker, 1, "message.declared", "x")]);
@@ -701,6 +770,14 @@ fn every_refusal_has_its_exact_code_and_precedes_any_write() {
             Code::SequenceConflict,
         ),
         (
+            "a worker cancelled before any start",
+            owned.a,
+            BROKER_A,
+            cancelled,
+            one(cancelled),
+            Code::SequenceConflict,
+        ),
+        (
             "a second broker of the same tenant",
             owned.a,
             BROKER_C,
@@ -763,29 +840,103 @@ fn an_authority_removed_from_the_current_grant_no_longer_appends() {
 }
 
 #[test]
-fn a_suspended_store_is_temporary_and_a_latched_one_waits_for_the_operator() {
+fn a_started_then_terminal_worker_keeps_accepting_its_retained_activity() {
+    let (_files, owned) = owned();
+    let worker = &owned.terminal;
+    let a = owned.store(owned.a);
+    let before = snapshot(a);
+    let request = batch(
+        worker,
+        vec![
+            event(worker, 1, "message.declared", "retained before the exit"),
+            coverage(worker, 2),
+        ],
+    );
+    let result = owned
+        .post(owned.a, BROKER_A, &worker.worker_id, &request)
+        .unwrap();
+    assert!(result.acknowledges(&worker.worker_id, &request));
+    assert_eq!(snapshot(a).0, before.0 + 2);
+    for row in &result.stored {
+        assert_eq!(stored(a, &row.id).map(|(seq, _)| seq), Some(row.audit_seq));
+    }
+}
+
+/// Every name check of the Store backing fails with a descriptor shortage,
+/// as a host out of file descriptors does.
+fn starve_descriptors(store: &Store) {
+    store.backing.test_hook.set(|| {
+        Err(std::io::Error::from_raw_os_error(libc::EMFILE)).context("injected descriptor shortage")
+    });
+}
+
+#[test]
+fn a_suspended_store_is_a_temporary_refusal_and_a_latched_one_waits_for_the_operator() {
     let (_files, owned) = owned();
     let worker = &owned.claude;
     let a = owned.store(owned.a);
+    let before = snapshot(a);
     let request = batch(worker, vec![event(worker, 1, "message.declared", "x")]);
-    a.suspend_for_test(true);
-    let suspended = owned.post(owned.a, BROKER_A, &worker.worker_id, &request);
-    assert!(
-        matches!(suspended, Ok(_) | Err(Code::SupervisionUnavailable)),
-        "a suspended Store is never an unavailable audit: {suspended:?}"
+    // The shortage starts after the gate's authentication: the Store entry
+    // meets it, suspends the Store and refuses as a temporary unavailability.
+    assert_eq!(
+        owned.post_with(
+            owned.a,
+            BROKER_A,
+            &worker.worker_id,
+            &request,
+            starve_descriptors
+        ),
+        Err(Code::SupervisionUnavailable)
     );
-    a.suspend_for_test(false);
-    owned
+    assert!(
+        !a.healthy() && a.permanently_healthy(),
+        "suspended, not latched"
+    );
+    assert_eq!(snapshot(a), before);
+    // Descriptors return: the same batch recovers the Store and is stored.
+    a.backing.test_hook.set(|| Ok(()));
+    let result = owned
         .post(owned.a, BROKER_A, &worker.worker_id, &request)
         .unwrap();
-    let before = snapshot(a);
+    assert!(result.acknowledges(&worker.worker_id, &request));
+    assert!(a.healthy());
+    let stored_once = snapshot(a);
+    assert_eq!(stored_once.0, before.0 + 1);
+    // A latched integrity failure is an unavailable audit.
     a.latch_integrity_failure_for_test();
     let later = batch(worker, vec![event(worker, 2, "message.declared", "y")]);
     assert_eq!(
         owned.post(owned.a, BROKER_A, &worker.worker_id, &later),
         Err(Code::AuditUnavailable)
     );
-    assert_eq!(snapshot(a), before);
+    assert_eq!(snapshot(a), stored_once);
+}
+
+/// Events the ordinary class can still append, computed as the append does:
+/// physical capacity less durable reservations and both reserves, less the
+/// events physically stored.
+fn ordinary_remaining(store: &Store) -> u64 {
+    let db = store.db.lock().unwrap();
+    let available = crate::audit::egress::protected_capacity(
+        &db,
+        crate::audit::AuditCapacityV1 {
+            events: store.max_events,
+            bytes: store.physical_bytes,
+        },
+    )
+    .unwrap();
+    let head: i64 = db
+        .query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let stored = crate::audit::retention::ledger::stored_events(&db, head).unwrap();
+    let policy = store.capacity_policy();
+    available.events
+        - policy.control_reserve.events
+        - policy.identity_reserve.events
+        - u64::try_from(stored).unwrap()
 }
 
 #[test]
@@ -794,37 +945,58 @@ fn an_exhausted_audit_refuses_mid_batch_and_rolls_the_whole_batch_back() {
     let worker = &owned.codex;
     let a = owned.store(owned.a);
     let mut seq = 0;
-    for _ in 0..400 {
-        let events = (0..64)
+    let mut events = |count: u64| -> Vec<OwnedProviderActivityEventV1> {
+        (0..count)
             .map(|_| {
                 seq += 1;
                 event(worker, seq, "message.declared", "budget filler")
             })
-            .collect();
-        let request = batch(worker, events);
-        let before = snapshot(a);
-        // A filler batch may meet an expired owner epoch on a loaded host:
-        // the same batch is retried, as the broker does.
-        let mut outcome = owned.post(owned.a, BROKER_A, &worker.worker_id, &request);
+            .collect()
+    };
+    // A filler batch may meet an expired owner epoch on a loaded host: the
+    // same batch is retried, as the broker does. The refused batch is not.
+    let accept = |request: &OwnedProviderActivityRequestV1| {
+        let mut outcome = owned.post(owned.a, BROKER_A, &worker.worker_id, request);
         for _ in 0..5 {
             if outcome != Err(Code::SupervisionUnavailable) {
                 break;
             }
-            outcome = owned.post(owned.a, BROKER_A, &worker.worker_id, &request);
+            outcome = owned.post(owned.a, BROKER_A, &worker.worker_id, request);
         }
-        match outcome {
-            Ok(result) => assert_eq!(result.stored.len(), 64),
-            Err(code) => {
-                assert_eq!(code, Code::AuditUnavailable);
-                assert_eq!(snapshot(a), before, "the refused batch left no event");
-                for entry in &request.events {
-                    assert!(stored(a, &entry.event.id).is_none());
-                }
-                return;
-            }
-        }
+        assert_eq!(
+            outcome.map(|result| result.stored.len()),
+            Ok(request.events.len())
+        );
+    };
+    // Fill until exactly 32 ordinary events remain.
+    while ordinary_remaining(a) > 96 {
+        accept(&batch(worker, events(64)));
     }
-    panic!("the ordinary audit budget of the fixture was never reached");
+    accept(&batch(worker, events(ordinary_remaining(a) - 32)));
+    assert_eq!(ordinary_remaining(a), 32);
+
+    // 64 events cross the limit at the 33rd: the whole batch is refused and
+    // none of its first 32 appends survives.
+    let refused = batch(worker, events(64));
+    let before = snapshot(a);
+    assert_eq!(
+        owned.post(owned.a, BROKER_A, &worker.worker_id, &refused),
+        Err(Code::AuditUnavailable)
+    );
+    assert_eq!(snapshot(a), before, "the refused batch left no event");
+    for entry in &refused.events {
+        assert!(stored(a, &entry.event.id).is_none());
+    }
+    assert_eq!(ordinary_remaining(a), 32);
+    // Its first 32 events alone fit; one more is refused.
+    let head = batch(worker, refused.events[..32].to_vec());
+    accept(&head);
+    assert_eq!(ordinary_remaining(a), 0);
+    let tail = batch(worker, refused.events[32..33].to_vec());
+    assert_eq!(
+        owned.post(owned.a, BROKER_A, &worker.worker_id, &tail),
+        Err(Code::AuditUnavailable)
+    );
 }
 
 #[test]

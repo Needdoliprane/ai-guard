@@ -292,14 +292,14 @@ async fn forward_spool(
                 // A deterministic refusal stops this run after its report: the
                 // head batch would be refused again, never accepted.
                 if let Some(refusal) = refusal.filter(|_| class == DeliveryClass::Blocked) {
-                    report(&mut diagnostics, spool, "blocked", refusal);
+                    report(&mut diagnostics, spool, ReportState::Blocked, refusal);
                     outcome.blocked = Some(refusal.reason().as_str());
                     break;
                 }
                 if let Some(refusal) = refusal.filter(|_| class == DeliveryClass::Wait) {
                     if !reported_wait {
                         reported_wait = true;
-                        report(&mut diagnostics, spool, "waiting", refusal);
+                        report(&mut diagnostics, spool, ReportState::Waiting, refusal);
                     }
                 // Report the first refusal while the owner can still observe it.
                 // A terminal drain can cancel a forwarder that never recovers.
@@ -307,7 +307,7 @@ async fn forward_spool(
                     && let Some(refusal) = refusal.filter(|refusal| refusal.http_status().is_some())
                 {
                     reported_refusal = true;
-                    report(&mut diagnostics, spool, "retained", refusal);
+                    report(&mut diagnostics, spool, ReportState::Retained, refusal);
                 }
                 let delay = if class == DeliveryClass::Wait {
                     OPERATOR_RETRY
@@ -341,26 +341,41 @@ async fn forward_spool(
     outcome
 }
 
+/// State named by one diagnostic line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportState {
+    /// First temporary refusal; `unknown` when the count is unverified.
+    Retained,
+    /// The control plane waits for its operator.
+    Waiting,
+    /// A deterministic refusal ended the run.
+    Blocked,
+}
+
 /// One diagnostic line on the owner's standard error: the state, the closed
 /// reason, the HTTP status when one was received and the verified count of
 /// events without a delivery marker (omitted when unverified).
 fn report(
     diagnostics: &mut impl io::Write,
     spool: &impl ForwardSpool,
-    state: &str,
+    state: ReportState,
     refusal: DeliveryRefusal,
 ) {
-    let mut line = String::from("provider_activity phase=delivery state=");
     let unconfirmed = spool
         .delivery_cursor()
         .and_then(DeliveryCursor::unconfirmed);
     // A verified count, zero included, keeps its state; only an unverified
     // retention is unknown.
-    match (state, &unconfirmed) {
-        ("retained", Err(_)) => line.push_str("unknown"),
-        _ => line.push_str(state),
-    }
-    if state != "retained" {
+    let mut line = format!(
+        "provider_activity phase=delivery state={}",
+        match (state, &unconfirmed) {
+            (ReportState::Retained, Err(_)) => "unknown",
+            (ReportState::Retained, Ok(_)) => "retained",
+            (ReportState::Waiting, _) => "waiting",
+            (ReportState::Blocked, _) => "blocked",
+        }
+    );
+    if state != ReportState::Retained {
         line.push_str(&format!(" reason={}", refusal.reason().as_str()));
     }
     if let Some(status) = refusal.http_status() {
