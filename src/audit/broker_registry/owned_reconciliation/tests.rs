@@ -1,15 +1,11 @@
 use super::*;
-use crate::control_fs::PrivateFile;
-use crate::human_authority::{
-    HumanSourceKindV1, HumanSourcesConfigurationV1, OwnedHumanSources,
-    startup::{HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest},
-};
+use crate::human_authority::{OwnedHumanSources, startup::HumanOwnedStartupBundle};
 use crate::redaction::Redactor;
 use crate::{
     audit::workload::owned_broker_identity::OwnedBrokerBindingStepV1,
     human_authority::{
         OwnedSourceToken,
-        migration::{MigratedHumanSources, tests::Fixture},
+        native_fixture::{NativeFixture, NativeOpened},
     },
     workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
 };
@@ -20,12 +16,12 @@ trait Bundle {
     fn owner(&self) -> &OwnedHumanSources;
     fn store(&self, id: Uuid) -> Option<&Store>;
 }
-impl Bundle for MigratedHumanSources {
+impl Bundle for NativeOpened {
     fn owner(&self) -> &OwnedHumanSources {
-        MigratedHumanSources::owner(self)
+        NativeOpened::owner(self)
     }
     fn store(&self, id: Uuid) -> Option<&Store> {
-        MigratedHumanSources::store(self, id)
+        self.0.stores.get(&id)
     }
 }
 impl Bundle for HumanOwnedStartupBundle {
@@ -37,65 +33,12 @@ impl Bundle for HumanOwnedStartupBundle {
     }
 }
 
-/// Real drop/reopen of the same complete local union. No SQL fabricates the
-/// post-rotation startup receipt or releases a retained old epoch.
-fn request_for_reopen(
-    closure: &crate::human_authority::HumanAuthorityClosureV1,
-    manifest: PrivateFile,
-) -> HumanOwnedStartupRequest {
-    let files = closure
-        .configuration
-        .files
-        .iter()
-        .map(|file| {
-            (
-                file.kind,
-                PrivateFile::open(&file.storage_binding.path(), 1_048_576).unwrap(),
-            )
-        })
-        .collect();
-    let configuration = HumanSourcesConfigurationV1::new(
-        closure.sources.clone(),
-        closure.configuration.clone(),
-        files,
-    )
-    .unwrap();
-    let sources = closure
-        .sources
-        .iter()
-        .map(|source| {
-            assert_eq!(source.kind, HumanSourceKindV1::TenantStore);
-            let capacity = crate::audit::AuditCapacityPolicyV1::resolved(10_000);
-            (
-                source.source_id,
-                HumanOwnedSourceOptions::TenantStore {
-                    redactor: Redactor::new(vec![]),
-                    max_events: 10_000,
-                    workload: crate::audit::WorkloadAuditPolicyV1::resolved(10_000, &capacity),
-                    capacity,
-                    retention: crate::relay::RelayRetentionPolicyV1::default(),
-                },
-            )
-        })
-        .collect();
-    HumanOwnedStartupRequest {
-        manifest,
-        configuration,
-        sources,
-    }
-}
-fn restart(bundle: MigratedHumanSources) -> HumanOwnedStartupBundle {
-    let request = request_for_reopen(bundle.owner().closure(), bundle.manifest().clone());
-    drop(bundle);
-    HumanOwnedStartupBundle::open(request).unwrap()
-}
-fn restart_owned(
-    bundle: HumanOwnedStartupBundle,
-    manifest: PrivateFile,
-) -> HumanOwnedStartupBundle {
-    let request = request_for_reopen(bundle.owner.closure(), manifest);
-    drop(bundle);
-    HumanOwnedStartupBundle::open(request).unwrap()
+/// Real drop/reopen of the same complete native union: `opened` (either
+/// opening) releases its owner first. No SQL fabricates the post-rotation
+/// startup receipt or releases a retained old epoch.
+fn restart<O>(fixture: &NativeFixture, opened: O) -> HumanOwnedStartupBundle {
+    drop(opened);
+    HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0).unwrap()
 }
 
 const OLD: &str = "synthetic-owned-rotation-old-bearer-000000000000";
@@ -248,8 +191,8 @@ fn count(bundle: &impl Bundle) -> i64 {
 #[test]
 fn committed_lost_response_is_acknowledged_under_original_actor_after_real_rotation_without_write()
 {
-    let fixture = Fixture::new_owned_local();
-    let bundle = fixture.migrated();
+    let fixture = NativeFixture::new_owned_local();
+    let bundle = fixture.open();
     let grant = grant();
     enroll(&bundle, &grant, OLD);
     let pending = pending(&bundle);
@@ -259,7 +202,7 @@ fn committed_lost_response_is_acknowledged_under_original_actor_after_real_rotat
             .unwrap()
     });
     rotate(&bundle, &grant);
-    let bundle = restart(bundle);
+    let bundle = restart(&fixture, bundle);
     let before = count(&bundle);
     let request = OwnedReconciliationRequestV2::Heartbeat {
         pending: Box::new(pending.clone()),
@@ -291,10 +234,8 @@ fn committed_lost_response_is_acknowledged_under_original_actor_after_real_rotat
 
 #[test]
 fn noncommitted_requires_rotation_and_owner_barrier_and_never_uses_sequence_alone() {
-    let fixture = Fixture::new_owned_local();
-    let migrated = fixture.migrated();
-    let manifest = migrated.manifest().clone();
-    let mut bundle = restart(migrated);
+    let fixture = NativeFixture::new_owned_local();
+    let mut bundle = restart(&fixture, fixture.open());
     let grant = grant();
     enroll(&bundle, &grant, OLD);
     let pending = pending(&bundle);
@@ -320,7 +261,7 @@ fn noncommitted_requires_rotation_and_owner_barrier_and_never_uses_sequence_alon
         Code::IdentityMismatch,
         "multiple receipts in the same owner incarnation are not an offline fence"
     );
-    let bundle = restart_owned(bundle, manifest);
+    let bundle = restart(&fixture, bundle);
     let before = count(&bundle);
     let proof = online(&bundle, NEW, |store, access, window, facts, broker| {
         store
@@ -337,8 +278,8 @@ fn noncommitted_requires_rotation_and_owner_barrier_and_never_uses_sequence_alon
 
 #[test]
 fn foreign_source_token_and_torn_binding_history_never_become_noncommitted() {
-    let fixture = Fixture::new_owned_local();
-    let bundle = fixture.migrated();
+    let fixture = NativeFixture::new_owned_local();
+    let bundle = fixture.open();
     let grant = grant();
     enroll(&bundle, &grant, OLD);
     let request = OwnedReconciliationRequestV2::Heartbeat {
@@ -346,7 +287,7 @@ fn foreign_source_token_and_torn_binding_history_never_become_noncommitted() {
         previous: None,
     };
     rotate(&bundle, &grant);
-    let bundle = restart(bundle);
+    let bundle = restart(&fixture, bundle);
     let other_id = bundle
         .owner
         .closure()
@@ -394,8 +335,8 @@ fn foreign_source_token_and_torn_binding_history_never_become_noncommitted() {
 
 #[test]
 fn stale_generation_and_revoked_bearer_cannot_reconcile_with_an_old_verified_proof() {
-    let fixture = Fixture::new_owned_local();
-    let bundle = fixture.migrated();
+    let fixture = NativeFixture::new_owned_local();
+    let bundle = fixture.open();
     let grant = grant();
     enroll(&bundle, &grant, OLD);
     let pending = pending(&bundle);
@@ -403,7 +344,7 @@ fn stale_generation_and_revoked_bearer_cannot_reconcile_with_an_old_verified_pro
         store.modern_discovery_generation(access).unwrap()
     });
     rotate(&bundle, &grant);
-    let bundle = restart(bundle);
+    let bundle = restart(&fixture, bundle);
     let cached = online(&bundle, NEW, |_, _, _, _, broker| broker.clone());
     let request = OwnedReconciliationRequestV2::Heartbeat {
         pending: Box::new(pending),
@@ -457,8 +398,8 @@ fn stale_generation_and_revoked_bearer_cannot_reconcile_with_an_old_verified_pro
 
 #[test]
 fn global_operation_collision_with_another_broker_is_not_noncommitted() {
-    let fixture = Fixture::new_owned_local();
-    let bundle = fixture.migrated();
+    let fixture = NativeFixture::new_owned_local();
+    let bundle = fixture.open();
     let original = grant();
     enroll(&bundle, &original, OLD);
     let mut pending = pending(&bundle);
@@ -482,7 +423,7 @@ fn global_operation_collision_with_another_broker_is_not_noncommitted() {
     pending.registry_input_hash = commitments.registry_input_hash;
     pending.operation_commitment = commitments.operation_commitment;
     rotate(&bundle, &original);
-    let bundle = restart(bundle);
+    let bundle = restart(&fixture, bundle);
     let request = OwnedReconciliationRequestV2::Heartbeat {
         pending: Box::new(pending),
         previous: None,
@@ -499,8 +440,8 @@ fn global_operation_collision_with_another_broker_is_not_noncommitted() {
 
 #[test]
 fn checkpoint_historical_ack_and_global_different_kind_collision_are_distinct() {
-    let fixture = Fixture::new_owned_local();
-    let bundle = fixture.migrated();
+    let fixture = NativeFixture::new_owned_local();
+    let bundle = fixture.open();
     let grant = grant();
     enroll(&bundle, &grant, OLD);
     let checkpoint = online(&bundle, OLD, |store, access, window, facts, broker| {
@@ -534,7 +475,7 @@ fn checkpoint_historical_ack_and_global_different_kind_collision_are_distinct() 
     heartbeat.registry_input_hash = hash.registry_input_hash;
     heartbeat.operation_commitment = hash.operation_commitment;
     rotate(&bundle, &grant);
-    let bundle = restart(bundle);
+    let bundle = restart(&fixture, bundle);
     let before = count(&bundle);
     let cp_request = OwnedReconciliationRequestV2::Checkpoint {
         pending: Box::new(checkpoint.clone()),
@@ -580,8 +521,8 @@ async fn reserved_reconciliation_authenticates_before_body_and_publishes_real_sc
         atomic::{AtomicUsize, Ordering},
     };
     use tower::ServiceExt;
-    let fixture = Fixture::new_owned_local();
-    let bundle = fixture.migrated();
+    let fixture = NativeFixture::new_owned_local();
+    let bundle = fixture.open();
     let grant = grant();
     enroll(&bundle, &grant, OLD);
     let request = OwnedReconciliationRequestV2::Heartbeat {
@@ -589,43 +530,10 @@ async fn reserved_reconciliation_authenticates_before_body_and_publishes_real_sc
         previous: None,
     };
     rotate(&bundle, &grant);
-    let tokens = ["A", "B"]
-        .into_iter()
-        .map(|tenant| {
-            (
-                tenant.to_owned(),
-                format!("synthetic-{tenant}-runner-credential-long-enough"),
-                format!("synthetic-{tenant}-viewer-credential-long-enough"),
-            )
-        })
-        .collect::<Vec<_>>();
-    let redactor = tokens
-        .iter()
-        .fold(Redactor::new(vec![]), |redactor, (_, runner, viewer)| {
-            redactor.union(&Redactor::new(vec![runner.clone(), viewer.clone()]))
-        });
-    let mut reopening = request_for_reopen(bundle.owner().closure(), bundle.manifest().clone());
-    // Configure the exact gateway credentials before retaining the reopened Stores.
-    for options in reopening.sources.values_mut() {
-        if let HumanOwnedSourceOptions::TenantStore {
-            redactor: value, ..
-        } = options
-        {
-            *value = redactor.clone();
-        }
-    }
+    // Reopen with the exact gateway credentials and their redaction, as the
+    // gateway does before retaining the Stores.
     drop(bundle);
-    let bundle = HumanOwnedStartupBundle::open(reopening).unwrap();
-    let closure = bundle.owner.closure();
-    let credentials = closure
-        .configuration
-        .files
-        .iter()
-        .find(|file| {
-            file.kind == crate::human_authority::HumanConfigurationFileKindV1::TechnicalCredentials
-        })
-        .unwrap();
-    let credentials = PrivateFile::open(&credentials.storage_binding.path(), 1_048_576).unwrap();
+    let (bundle, credentials, tokens) = fixture.owned_startup();
     let database = source(&bundle).descriptor().storage_binding.path();
     let events = || {
         rusqlite::Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
