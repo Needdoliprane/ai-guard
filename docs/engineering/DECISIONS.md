@@ -41,6 +41,16 @@ la clé du `.env` transmise par le handoff privé du contrôle. Le
 conducteur doit avoir été requalifié hors ligne auparavant. Les
 abonnements restent joués par le mainteneur.
 
+Pour G05/E3 en mode owned, le mainteneur retient l'opération owned
+dédiée de réservation proposée dans `G05_E3_BOOTSTRAP_PROPOSAL.md`.
+Elle est habilitée pour le tenant. Une seule opération du Store
+revalide sous l'epoch le sujet broker et le grant, applique la décision
+d'exécution et engage atomiquement quota et attribution. Elle rend
+ensuite un reçu rejouable identifié par séquence et empreinte, et une
+divergence produit un conflit. Le port de présence garde son périmètre.
+La variante d'une preuve broker jointe à la route du contrôle n'est pas
+retenue.
+
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.
