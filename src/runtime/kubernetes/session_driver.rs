@@ -19,7 +19,7 @@
     )
 )]
 use super::{
-    KubernetesRuntime,
+    KubernetesError, KubernetesRuntime,
     bootstrap::BootstrapCapacity,
     session::SessionBootstrapBindingV2,
     session_attach::{AttachAttemptV2, AttachIdentityV2},
@@ -211,6 +211,68 @@ impl SessionLedgerV2 for crate::broker::held_create_client::sessions::SessionCon
     ) -> Driven<KubernetesSessionReservationCurrentV2> {
         self.observe(intent).await.map_err(ledger_error)
     }
+}
+
+/// Observe only a confirmed first PVC CREATE. The ledger fixes the instance UID
+/// and the Kubernetes read supplies its current Bound projection.
+pub(crate) async fn observe_provisioned_workspace(
+    runtime: &KubernetesRuntime,
+    ledger: &impl SessionLedgerV2,
+    intent: &KubernetesSessionReservationIntentV2,
+    tenant_id: &str,
+) -> Driven<KubernetesSessionWorkspaceClaimV2> {
+    let unavailable = || SessionDriverErrorV2::WorkspaceResumeUnavailable;
+    if intent.authority() != runtime.binding() {
+        return Err(
+            KubernetesSessionRuntimeError::Kubernetes(KubernetesError::AuthorityChanged).into(),
+        );
+    }
+    let current = ledger.reservation(intent).await?;
+    let input_hash = intent.input_hash(tenant_id).map_err(|_| unavailable())?;
+    if current.snapshot.input_hash != input_hash
+        || current.snapshot.state.state != KubernetesSessionReservationStateV2::Reserved
+        || !current.snapshot.state.quota_held
+    {
+        return Err(unavailable());
+    }
+    let reservation_id = intent.reservation_id();
+    let state = ledger.state(reservation_id).await?;
+    if state.version != 1
+        || state.reservation_id != reservation_id
+        || state.last_step != 1
+        || state.unresolved_uncertain_steps != 0
+        || state.session_pod_uid.is_some()
+        || state.export_pod_uid.is_some()
+        || state.session_terminal
+        || state.export_terminal
+        || state.settled
+    {
+        return Err(unavailable());
+    }
+    let uid = state
+        .workspace_claim_uid
+        .as_deref()
+        .ok_or_else(unavailable)?;
+    let ids = intent.ids().map_err(|_| unavailable())?;
+    let claim = runtime
+        .inspect_session_workspace_claim_exact(&session_workspace_claim_name(ids.attempt_id), uid)
+        .await
+        .map_err(|error| match error {
+            KubernetesSessionRuntimeError::WorkspaceClaimReplaced => {
+                SessionDriverErrorV2::ClaimReplaced
+            }
+            other => other.into(),
+        })?;
+    let latest = ledger.reservation(intent).await?;
+    if latest.last_event_seq != current.last_event_seq
+        || latest.last_event_hash != current.last_event_hash
+        || latest.snapshot.input_hash != input_hash
+        || latest.snapshot.state != current.snapshot.state
+        || ledger.state(reservation_id).await? != state
+    {
+        return Err(unavailable());
+    }
+    Ok(claim)
 }
 
 /// Polling bounds of the driver. Harness waits, not product deadlines: the
@@ -416,47 +478,6 @@ impl<'a, L: SessionLedgerV2> SessionDriverV2<'a, L> {
             return Err(SessionDriverErrorV2::ClaimStorageClassChanged);
         }
         Ok(bound)
-    }
-
-    /// Observe a confirmed first PVC CREATE after reopening the driver.
-    /// The central position binds the original UID, but contains no proof of
-    /// the requested storage bytes. A successful observation grants no permit.
-    pub(crate) async fn observe_provisioned_workspace(&self) -> Driven<()> {
-        let unavailable = SessionDriverErrorV2::WorkspaceResumeUnavailable;
-        let current = self.ledger.reservation(&self.intent).await?;
-        if current.snapshot.input_hash != self.reservation_input_hash
-            || current.snapshot.state.state != KubernetesSessionReservationStateV2::Reserved
-        {
-            return Err(unavailable);
-        }
-        let reservation_id = self.intent.reservation_id();
-        let state = self.ledger.state(reservation_id).await?;
-        if state.version != 1
-            || state.reservation_id != reservation_id
-            || state.last_step != 1
-            || state.unresolved_uncertain_steps != 0
-            || state.session_pod_uid.is_some()
-            || state.export_pod_uid.is_some()
-            || state.session_terminal
-            || state.export_terminal
-            || state.settled
-        {
-            return Err(unavailable);
-        }
-        let uid = state
-            .workspace_claim_uid
-            .as_deref()
-            .ok_or(SessionDriverErrorV2::WorkspaceResumeUnavailable)?;
-        let ids = self
-            .intent
-            .ids()
-            .map_err(|_| SessionDriverErrorV2::WorkspaceResumeUnavailable)?;
-        self.wait_for_bound_workspace(&session_workspace_claim_name(ids.attempt_id), uid)
-            .await?;
-        if self.ledger.state(reservation_id).await? != state {
-            return Err(unavailable);
-        }
-        Ok(())
     }
 
     async fn wait_for_bound_workspace(

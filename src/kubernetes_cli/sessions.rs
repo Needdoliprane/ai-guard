@@ -1,5 +1,5 @@
-//! Operator entry for the pre-effect R2 lifecycle. No Kubernetes credential,
-//! API request, client process or runtime invocation exists in this module.
+//! Operator entry for the R2 lifecycle and read-only workspace observation.
+use super::{DoctorArgs, LoadedConnection, load_connection, write_inspection_report};
 use crate::{
     broker::held_create_client::{
         HeldCreateClientScope,
@@ -11,7 +11,10 @@ use crate::{
     control_fs::{Directory, PrivateFile},
     redaction::Redactor,
     runtime::kubernetes::{
+        KubernetesError, KubernetesSessionWorkspaceClaimV2,
         session::{SessionJournalProtection, SessionPhaseV2},
+        session_driver::{SessionDriverErrorV2, observe_provisioned_workspace},
+        session_instance::KubernetesSessionRuntimeError,
         session_lifecycle::remote::{self, RemoteSessionErrorV2},
     },
 };
@@ -43,6 +46,13 @@ enum SessionCommand {
     Status {
         #[command(flatten)]
         connection: Connection,
+    },
+    /// Observe the exact Bound workspace claim confirmed for this reservation.
+    ObserveWorkspace {
+        #[command(flatten)]
+        connection: Connection,
+        #[command(flatten)]
+        authority: DoctorArgs,
     },
 }
 #[derive(Args)]
@@ -83,6 +93,11 @@ pub enum SessionCliErrorV2 {
     ReceptionUnknown,
     InvalidAck,
     NoRetainedAbandonment,
+    WorkspaceAuthority,
+    WorkspaceNotConfirmed,
+    WorkspaceReplaced,
+    WorkspacePending,
+    WorkspaceUnavailable,
     Output,
 }
 impl std::fmt::Display for SessionCliErrorV2 {
@@ -100,6 +115,11 @@ impl std::fmt::Display for SessionCliErrorV2 {
             Self::ReceptionUnknown => "session control ACK was lost or unavailable; reception is unknown, retry with the same intent or retained abandonment UUID",
             Self::InvalidAck => "session control ACK failed exact validation; reception is unknown, preserve the same request and journal",
             Self::NoRetainedAbandonment => "no abandonment is retained and this incarnation cannot create one; use the authorized control recovery procedure",
+            Self::WorkspaceAuthority => "workspace observation requires valid private Kubernetes files for the exact authority of the retained reservation",
+            Self::WorkspaceNotConfirmed => "the current reservation has no confirmed workspace claim for this observation. Inspect the retained reservation and effect state",
+            Self::WorkspaceReplaced => "the Kubernetes workspace claim no longer has the confirmed UID. Preserve the journal and inspect the reservation",
+            Self::WorkspacePending => "the confirmed Kubernetes workspace claim is still Pending. Verify the configured StorageClass and retry the observation",
+            Self::WorkspaceUnavailable => "workspace observation is unavailable. Verify the current broker grant, effect ledger and Bound ReadWriteOncePod claim",
             Self::Output => "session report could not be safely written; preserve the journal and retry status",
         })
     }
@@ -128,6 +148,21 @@ impl From<RemoteSessionErrorV2> for SessionCliErrorV2 {
             RemoteSessionErrorV2::Journal(_) => Self::Journal,
             RemoteSessionErrorV2::NoRetainedAbandonment => Self::NoRetainedAbandonment,
             RemoteSessionErrorV2::WorkerUnavailable => Self::Unavailable,
+        }
+    }
+}
+impl From<SessionDriverErrorV2> for SessionCliErrorV2 {
+    fn from(error: SessionDriverErrorV2) -> Self {
+        match error {
+            SessionDriverErrorV2::WorkspaceResumeUnavailable => Self::WorkspaceNotConfirmed,
+            SessionDriverErrorV2::ClaimReplaced => Self::WorkspaceReplaced,
+            SessionDriverErrorV2::Runtime(KubernetesSessionRuntimeError::WorkspaceClaimPending) => {
+                Self::WorkspacePending
+            }
+            SessionDriverErrorV2::Runtime(KubernetesSessionRuntimeError::Kubernetes(
+                KubernetesError::AuthorityChanged,
+            )) => Self::WorkspaceAuthority,
+            _ => Self::WorkspaceUnavailable,
         }
     }
 }
@@ -231,6 +266,14 @@ struct Report<'a> {
     execution_available: bool,
     runtime_state: &'static str,
 }
+#[derive(Serialize)]
+struct WorkspaceObservationReport<'a> {
+    version: u32,
+    reservation_id: &'a str,
+    execution_available: bool,
+    claim: KubernetesSessionWorkspaceClaimV2,
+}
+
 fn print_report(report: &Report<'_>, redactor: &Redactor) -> Result<(), SessionCliErrorV2> {
     let value = serde_json::to_value(report).map_err(|_| SessionCliErrorV2::Output)?;
     if redactor.value_unclipped(&value) != value {
@@ -248,20 +291,29 @@ fn print_report(report: &Report<'_>, redactor: &Redactor) -> Result<(), SessionC
         .map_err(|_| SessionCliErrorV2::Output)
 }
 pub(super) async fn execute(args: SessionArgs) -> Result<(), SessionCliErrorV2> {
-    let (connection, intent_file, action) = match args.command {
+    let (connection, intent_file, action, workspace_authority) = match args.command {
         SessionCommand::Prepare {
             connection,
             intent_file,
-        } => (connection, Some(intent_file), "prepare"),
-        SessionCommand::Abandon { connection } => (connection, None, "abandon"),
-        SessionCommand::Status { connection } => (connection, None, "status"),
+        } => (connection, Some(intent_file), "prepare", None),
+        SessionCommand::Abandon { connection } => (connection, None, "abandon", None),
+        SessionCommand::Status { connection } => (connection, None, "status", None),
+        SessionCommand::ObserveWorkspace {
+            connection,
+            authority,
+        } => (connection, None, "observe-workspace", Some(authority)),
     };
     let permit = Arc::new(Semaphore::new(1))
         .try_acquire_owned()
         .map_err(|_| SessionCliErrorV2::Capacity)?;
-    let loaded = tokio::task::spawn_blocking(move || {
+    let (loaded, workspace) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        load(connection, intent_file)
+        let loaded = load(connection, intent_file)?;
+        let workspace = workspace_authority
+            .map(load_connection)
+            .transpose()
+            .map_err(|_| SessionCliErrorV2::WorkspaceAuthority)?;
+        Ok::<_, SessionCliErrorV2>((loaded, workspace))
     })
     .await
     .map_err(|_| SessionCliErrorV2::Unavailable)??;
@@ -297,6 +349,26 @@ pub(super) async fn execute(args: SessionArgs) -> Result<(), SessionCliErrorV2> 
         );
     }
     let view = remote::inspect(&client, root.clone(), protection).await?;
+    if let Some(LoadedConnection {
+        source,
+        runtime,
+        protected,
+    }) = workspace
+    {
+        let redactor = redactor.union(&Redactor::new(protected));
+        let intent = view.intent();
+        let claim =
+            observe_provisioned_workspace(&runtime, &client, intent, &client.scope().tenant_id)
+                .await?;
+        let report = WorkspaceObservationReport {
+            version: 1,
+            reservation_id: intent.reservation_id(),
+            execution_available: false,
+            claim,
+        };
+        return write_inspection_report(&report, &source, &redactor)
+            .map_err(|_| SessionCliErrorV2::Output);
+    }
     if action == "status" {
         let current = client.observe(view.intent()).await?;
         return print_report(

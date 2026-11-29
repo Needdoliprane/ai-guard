@@ -1,5 +1,7 @@
 //! Exercise the native R2 operator CLI against the real broker API and Store.
-use super::{CLUSTER_UID, NAMESPACE_UID, command, private_write, run, support};
+use super::{
+    CLUSTER_UID, NAMESPACE_UID, Pki, Server, TOKEN, command, private_write, refused, run, support,
+};
 use agentsandbox::{
     api::{GatewayState, TenantGateway, gateway_router},
     audit::Store,
@@ -11,6 +13,13 @@ use agentsandbox::{
             KubernetesSessionReservationCloseReasonV2, KubernetesSessionReservationIntentV2,
             KubernetesSessionReservationPolicyV2, KubernetesSessionReservationStateDataV2,
             KubernetesSessionReservationStateV2,
+            effects::{
+                KubernetesSessionEffectActionV2, KubernetesSessionEffectClaimAckV2,
+                KubernetesSessionEffectDispositionV2, KubernetesSessionEffectOutcomeV2,
+                KubernetesSessionEffectPolicyV2, KubernetesSessionEffectRequestV2,
+                KubernetesSessionEffectResultV2, KubernetesSessionEffectStateV2,
+                KubernetesSessionEffectSubjectV2, KubernetesSessionStoragePolicyV2,
+            },
         },
     },
     policy::Policy,
@@ -20,7 +29,7 @@ use agentsandbox::{
     },
     redaction::Redactor,
     runtime::kubernetes::{
-        KubernetesAuthorityV1,
+        KubernetesAuthorityV1, KubernetesSessionStorageRequestV2,
         session_profile::{
             KubernetesSessionBindingV2, KubernetesSessionIdsV2, KubernetesSessionInvocationV2,
             KubernetesSessionProfileV2, KubernetesSessionResourcesV2,
@@ -30,10 +39,10 @@ use agentsandbox::{
     workspace::Manifest,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{io::ErrorKind, path::Path, sync::Arc};
-use tokio::{net::TcpListener, task::JoinSet};
+use std::{io::ErrorKind, path::Path, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, process::Command, task::JoinSet};
 use uuid::Uuid;
 
 const TENANT: &str = "tenant-a";
@@ -139,13 +148,18 @@ struct SessionReport {
     runtime_state: String,
 }
 
-async fn invoke(root: &Path, action: &str, reservation_id: &str) -> SessionReport {
+fn session_command(root: &Path, action: &str) -> Command {
     let mut command = command();
     command
         .args(["kubernetes", "session", action, "--control-file"])
         .arg(root.join("control.json"))
         .arg("--journal-dir")
         .arg(root.join("journal"));
+    command
+}
+
+async fn invoke(root: &Path, action: &str, reservation_id: &str) -> SessionReport {
+    let mut command = session_command(root, action);
     if action == "prepare" {
         command.arg("--intent-file").arg(root.join("intent.json"));
     }
@@ -172,10 +186,22 @@ async fn invoke(root: &Path, action: &str, reservation_id: &str) -> SessionRepor
     report
 }
 
-pub(super) async fn exercise() {
-    let directory = support::private_tempdir();
-    let root = directory.path().canonicalize().unwrap();
-    let store = Arc::new(fixture_store(&root));
+struct SessionFixture {
+    store: Arc<Store>,
+    quota: QuotaPolicyV1,
+    intent: KubernetesSessionReservationIntentV2,
+    session_id: Uuid,
+    attempt_id: Uuid,
+    gateway: String,
+    server: JoinSet<()>,
+}
+
+async fn start_session(
+    root: &Path,
+    authority: KubernetesAuthorityV1,
+    storage_class: Option<&str>,
+) -> SessionFixture {
+    let store = Arc::new(fixture_store(root));
     let control_namespace_uuid: Uuid = store
         .supervision_state()
         .unwrap()
@@ -187,19 +213,6 @@ pub(super) async fn exercise() {
     let incarnation_id = Uuid::new_v4();
     let credential_id = Uuid::new_v4();
     let expires = "2100-01-01T00:00:00.000Z";
-    // Hold an unused endpoint of our own so any attempted Kubernetes transport
-    // stays inside the test and is detectable. This listener serves no requests.
-    let api_canary = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    api_canary.set_nonblocking(true).unwrap();
-    let authority = KubernetesAuthorityV1::new(
-        Uuid::new_v4(),
-        &format!("https://{}", api_canary.local_addr().unwrap()),
-        CLUSTER_UID,
-        TENANT,
-        NAMESPACE_UID,
-        &"a".repeat(64),
-    )
-    .unwrap();
     store
         .issue_workload_binding(&WorkloadBindingIssueV1 {
             version: 1,
@@ -231,6 +244,8 @@ pub(super) async fn exercise() {
         })
         .unwrap();
     let image = format!("worker@sha256:{}", "b".repeat(64));
+    let session_id = Uuid::new_v4();
+    let attempt_id = Uuid::new_v4();
     let profile = session_profile(
         &authority,
         KubernetesSessionIdsV2 {
@@ -238,8 +253,8 @@ pub(super) async fn exercise() {
             control_namespace_uuid,
             broker_id,
             incarnation_id,
-            session_id: Uuid::new_v4(),
-            attempt_id: Uuid::new_v4(),
+            session_id,
+            attempt_id,
         },
         &image,
     );
@@ -265,7 +280,7 @@ pub(super) async fn exercise() {
             profile_revision: 1,
         }],
     };
-    let state = GatewayState::for_tenants(
+    let mut state = GatewayState::for_tenants(
         vec![TenantGateway {
             tenant_id: TENANT.into(),
             store: store.clone(),
@@ -279,6 +294,26 @@ pub(super) async fn exercise() {
     .unwrap()
     .with_kubernetes_session_reservation_policies(vec![(TENANT.into(), policy)])
     .unwrap();
+    if let Some(storage_class) = storage_class {
+        store
+            .enable_kubernetes_session_effects_v1(&root.join("before-effects.sqlite"))
+            .unwrap();
+        state = state
+            .with_kubernetes_session_effect_policies(vec![(
+                TENANT.into(),
+                KubernetesSessionEffectPolicyV2 {
+                    version: 1,
+                    claim_window_seconds: 60,
+                    storage: KubernetesSessionStoragePolicyV2 {
+                        version: 1,
+                        allowed_storage_classes: vec![storage_class.into()],
+                        max_capacity_mib: 32,
+                    },
+                    authorities: vec![authority],
+                },
+            )])
+            .unwrap();
+    }
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -298,7 +333,40 @@ pub(super) async fn exercise() {
         "broker_id":broker_id,"incarnation_id":incarnation_id,"credential_id":credential_id,
         "broker_token_file":token
     })).unwrap());
+    SessionFixture {
+        store,
+        quota,
+        intent,
+        session_id,
+        attempt_id,
+        gateway,
+        server,
+    }
+}
 
+pub(super) async fn exercise() {
+    let directory = support::private_tempdir();
+    let root = directory.path().canonicalize().unwrap();
+    // Hold an unused endpoint of our own so any attempted Kubernetes transport
+    // stays inside the test and is detectable. This listener serves no requests.
+    let api_canary = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    api_canary.set_nonblocking(true).unwrap();
+    let authority = KubernetesAuthorityV1::new(
+        Uuid::new_v4(),
+        &format!("https://{}", api_canary.local_addr().unwrap()),
+        CLUSTER_UID,
+        TENANT,
+        NAMESPACE_UID,
+        &"a".repeat(64),
+    )
+    .unwrap();
+    let SessionFixture {
+        store,
+        quota,
+        intent,
+        mut server,
+        ..
+    } = start_session(&root, authority, None).await;
     let id = intent.reservation_id();
     let fence = KubernetesSessionEffectFenceV2::NeverIssued { revision: 0 };
     let initial_head = store.head().unwrap();
@@ -357,5 +425,212 @@ pub(super) async fn exercise() {
         api_canary.accept().unwrap_err().kind(),
         ErrorKind::WouldBlock
     );
+    server.shutdown().await;
+}
+
+pub(super) async fn exercise_workspace_observation() {
+    const UID: &str = "55555555-5555-4555-8555-555555555555";
+    const STORAGE_CLASS: &str = "ai-guard-rwop";
+    let directory = support::private_tempdir();
+    let root = directory.path().canonicalize().unwrap();
+    let pki = Pki::new().await;
+    let kube = Server::new(&pki, false).await;
+    let authority_file = kube.authority(&pki);
+    let authority: KubernetesAuthorityV1 =
+        serde_json::from_slice(&std::fs::read(&authority_file).unwrap()).unwrap();
+    let SessionFixture {
+        store,
+        quota,
+        intent,
+        session_id,
+        attempt_id,
+        gateway,
+        mut server,
+    } = start_session(&root, authority.clone(), Some(STORAGE_CLASS)).await;
+    let id = intent.reservation_id();
+    let prepared = invoke(&root, "prepare", id).await;
+    assert_eq!(prepared.local_phase, "prepared");
+    let status = invoke(&root, "status", id).await;
+    assert!(status.central_state.unwrap().quota_held);
+    let name = format!("ai-guard-ws-{}", attempt_id.simple());
+    let get_claim =
+        format!("GET /api/v1/namespaces/{TENANT}/persistentvolumeclaims/{name} HTTP/1.1");
+    kube.state.lock().unwrap().workspace = Some((
+        get_claim.clone(),
+        json!({
+            "apiVersion":"v1","kind":"PersistentVolumeClaim",
+            "metadata":{"name":name,"namespace":TENANT,"uid":UID,"resourceVersion":"77"},
+            "spec":{"accessModes":["ReadWriteOncePod"],"storageClassName":STORAGE_CLASS,
+                "volumeMode":"Filesystem","volumeName":"pvc-fixture","resources":{"requests":{"storage":"32Mi"}}},
+            "status":{"phase":"Bound","accessModes":["ReadWriteOncePod"],"capacity":{"storage":"32Mi"}}
+        }),
+    ));
+    let observe = |selected_authority: &Path| {
+        let mut command = session_command(&root, "observe-workspace");
+        command
+            .arg("--authority-file")
+            .arg(selected_authority)
+            .arg("--ca-file")
+            .arg(&pki.ca)
+            .arg("--token-file")
+            .arg(&pki.token);
+        run(command, &root)
+    };
+    let checkpoint = || {
+        let integrity = store.integrity().unwrap();
+        assert!(integrity.valid);
+        (
+            store.head().unwrap(),
+            integrity.head_hash,
+            store.worker_quota(&quota).unwrap().held_workers,
+        )
+    };
+    let reserved = checkpoint();
+    assert_eq!(reserved.2, 1);
+    refused(
+        &observe(&authority_file).await,
+        "no confirmed workspace claim",
+        &[SECRET, TOKEN],
+    );
+    assert!(kube.state.lock().unwrap().requests.is_empty());
+    assert_eq!(checkpoint(), reserved);
+
+    // Stage the exact first workspace CREATE through the real control routes.
+    // The API server stands in for Kubernetes and declares the matching PVC below.
+    let request = json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{
+        "labels":{"ai-guard/attempt":attempt_id,"ai-guard/purpose":"workspace-v2",
+            "ai-guard/session":session_id,"app.kubernetes.io/managed-by":"ai-guard"},
+        "name":name,"namespace":TENANT},"spec":{"accessModes":["ReadWriteOncePod"],
+        "resources":{"requests":{"storage":"32Mi"}},"storageClassName":STORAGE_CLASS,
+        "volumeMode":"Filesystem"}});
+    let mut digest = Sha256::new();
+    digest.update(b"ai-guard:kubernetes-session-claim-request:v2\0");
+    digest.update(authority.fingerprint());
+    digest.update(serde_json::to_vec(&request).unwrap());
+    let claim = KubernetesSessionEffectRequestV2 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        reservation_id: id.into(),
+        reservation_input_hash: intent.input_hash(TENANT).unwrap(),
+        step: 1,
+        subject: KubernetesSessionEffectSubjectV2::WorkspaceClaim,
+        action: KubernetesSessionEffectActionV2::Create,
+        request_sha256: hex::encode(digest.finalize()),
+        object_uid: None,
+        object_resource_version: None,
+        storage: Some(KubernetesSessionStorageRequestV2 {
+            version: 1,
+            storage_class_name: STORAGE_CLASS.into(),
+            capacity_mib: 32,
+        }),
+        deadline: None,
+    };
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let endpoint = format!("{gateway}/api/v1/brokers/kubernetes/session-reservations/{id}");
+    let response = http
+        .post(format!("{endpoint}/effects"))
+        .bearer_auth(SECRET)
+        .json(&claim)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let ack: KubernetesSessionEffectClaimAckV2 = response.json().await.unwrap();
+    assert_eq!(
+        ack.disposition,
+        KubernetesSessionEffectDispositionV2::EmitOnce
+    );
+    let in_flight = checkpoint();
+    assert_eq!(in_flight.2, 1);
+    refused(
+        &observe(&authority_file).await,
+        "no confirmed workspace claim",
+        &[SECRET, TOKEN],
+    );
+    assert!(kube.state.lock().unwrap().requests.is_empty());
+    assert_eq!(checkpoint(), in_flight);
+
+    let result = KubernetesSessionEffectResultV2 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        reservation_id: id.into(),
+        step: 1,
+        claim_operation_id: claim.operation_id,
+        request_sha256: claim.request_sha256,
+        outcome: KubernetesSessionEffectOutcomeV2::Applied {
+            object_uid: UID.into(),
+            resource_version: Some("76".into()),
+        },
+        observed_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    };
+    let response = http
+        .post(format!("{endpoint}/effect-results"))
+        .bearer_auth(SECRET)
+        .json(&result)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let state: KubernetesSessionEffectStateV2 = response.json().await.unwrap();
+    assert_eq!(state.workspace_claim_uid.as_deref(), Some(UID));
+    let applied = checkpoint();
+    assert_eq!(applied.2, 1);
+
+    let mut other = serde_json::to_value(&authority).unwrap();
+    other["authority_id"] = json!(Uuid::new_v4());
+    let other_file = root.join("other-authority.json");
+    private_write(&other_file, &serde_json::to_vec(&other).unwrap());
+    refused(
+        &observe(&other_file).await,
+        "exact authority",
+        &[SECRET, TOKEN],
+    );
+    assert!(kube.state.lock().unwrap().requests.is_empty());
+    assert_eq!(checkpoint(), applied);
+
+    let output = observe(&authority_file).await;
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["reservation_id"], id);
+    assert_eq!(report["execution_available"], false);
+    assert_eq!(
+        report["claim"]["authority_fingerprint"],
+        authority.fingerprint()
+    );
+    assert_eq!(report["claim"]["name"], name);
+    assert_eq!(report["claim"]["uid"], UID);
+    assert_eq!(report["claim"]["resource_version"], "77");
+    assert_eq!(report["claim"]["access_mode"], "ReadWriteOncePod");
+    chrono::DateTime::parse_from_rfc3339(report["claim"]["observed_at"].as_str().unwrap()).unwrap();
+    assert_eq!(checkpoint(), applied);
+
+    kube.state.lock().unwrap().workspace.as_mut().unwrap().1["metadata"]["uid"] =
+        json!("66666666-6666-4666-8666-666666666666");
+    refused(
+        &observe(&authority_file).await,
+        "no longer has the confirmed UID",
+        &[SECRET, TOKEN],
+    );
+    assert_eq!(checkpoint(), applied);
+    let reads = [
+        "GET /api/v1/namespaces/kube-system HTTP/1.1",
+        "GET /api/v1/namespaces/tenant-a HTTP/1.1",
+        get_claim.as_str(),
+        "GET /api/v1/namespaces/kube-system HTTP/1.1",
+        "GET /api/v1/namespaces/tenant-a HTTP/1.1",
+    ];
+    {
+        let state = kube.state.lock().unwrap();
+        assert!(state.authentication_valid);
+        assert_eq!(state.requests, reads.repeat(2));
+    }
     server.shutdown().await;
 }

@@ -42,6 +42,11 @@ async fn operator_session_cli_reports_and_replays_the_before_effect_reservation(
 }
 
 #[tokio::test]
+async fn session_cli_observes_only_the_confirmed_workspace_instance() {
+    session_r2::exercise_workspace_observation().await;
+}
+
+#[tokio::test]
 async fn kubernetes_doctor_is_an_available_read_only_cli_command() {
     let directory = support::private_tempdir();
     let mut command = command();
@@ -262,6 +267,7 @@ struct Behavior {
     namespace_phase: Option<String>,
     access_reviews: Vec<Value>,
     ssar_status: u16,
+    workspace: Option<(String, Value)>,
 }
 struct Server {
     endpoint: String,
@@ -312,6 +318,7 @@ impl Server {
             namespace_phase: Some("Active".into()),
             access_reviews: Vec::new(),
             ssar_status: 201,
+            workspace: None,
         }));
         let observed = state.clone();
         let task = tokio::spawn(async move {
@@ -354,6 +361,8 @@ impl Server {
                                             "GET /api/v1/namespaces/kube-system HTTP/1.1" => json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"kube-system","uid":CLUSTER_UID},"status":{"phase":"Active"}}),
                                             "GET /api/v1/namespaces/tenant-a HTTP/1.1" => json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"tenant-a","uid":NAMESPACE_UID,"labels":{"pod-security.kubernetes.io/enforce":"restricted"}},"status":{"phase":state.namespace_phase}}),
                                             "GET /version HTTP/1.1" => json!({"gitVersion":state.version}),
+                                            _ if let Some((target, claim)) = &state.workspace
+                                                && first == target.as_str() => claim.clone(),
                                             "POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews HTTP/1.1" => {
                                                 let query: Value = serde_json::from_slice(&request_body).unwrap();
                                                 state.access_reviews.push(query.clone());

@@ -312,19 +312,19 @@ async fn a_second_driver_observes_the_confirmed_workspace_after_pending_expires(
     let initial_requests = case.peer.requests().len();
     let bound = bound_pvc("tenant-a", &name, CLAIM_UID);
     case.respond(move |_| PeerReply::json(200, &bound));
-    case.driver()
-        .await
-        .observe_provisioned_workspace()
-        .await
-        .unwrap();
+    let claim =
+        observe_provisioned_workspace(&case.runtime, &case.ledger, &case.intent, "tenant-a")
+            .await
+            .unwrap();
+    assert_eq!(claim.uid(), CLAIM_UID);
 
     let mut replacement = pending_pvc(&name);
     replacement["metadata"]["uid"] = json!("66666666-6666-4666-8666-666666666666");
     case.respond(move |_| PeerReply::json(200, &replacement));
-    let mut reopened = case.driver().await;
-    reopened.waits.bind = Duration::ZERO;
     assert_eq!(
-        reopened.observe_provisioned_workspace().await.unwrap_err(),
+        observe_provisioned_workspace(&case.runtime, &case.ledger, &case.intent, "tenant-a")
+            .await
+            .unwrap_err(),
         SessionDriverErrorV2::ClaimReplaced
     );
     assert_eq!(case.effects().len(), 1, "exactly one POST");
@@ -357,9 +357,7 @@ async fn an_unproven_create_is_recorded_uncertain_and_never_resent() {
     assert_eq!(state.unresolved_uncertain_steps, 1);
     let requests = case.peer.requests().len();
     assert_eq!(
-        case.driver()
-            .await
-            .observe_provisioned_workspace()
+        observe_provisioned_workspace(&case.runtime, &case.ledger, &case.intent, "tenant-a")
             .await
             .unwrap_err(),
         SessionDriverErrorV2::WorkspaceResumeUnavailable

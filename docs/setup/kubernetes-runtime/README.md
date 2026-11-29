@@ -32,7 +32,7 @@ no TCP/TLS proof. No product session path reaches the attach.
 
 | Layer | What exists | Who can call it today | Verified |
 |---|---|---|---|
-| A. Library entry with real inputs | `KubernetesRuntime::inspect_session_workspace_claim(name)`: DNS-label name checked before any request, then GET of the two namespace anchors, the PVC and the anchors again. An invalid name is reported as `InvalidAuthority` before any request, a claim that does not meet the requirements of section 3 as `InvalidResponse`, and an absent PVC as `ApiRejected(404)`. | Rust code holding a `KubernetesRuntime`. **No product binary calls it**; a read-only CLI entry, which would map the first two errors to dedicated messages, is only a proposed patch. | Historical selection PASS on its own source; wider mechanics and cluster not qualified by the 45179db targeted run |
+| A. Workspace observation | The Kubernetes client checks both namespace anchors before and after the GET of a named PVC. | `kubernetes inspect-workspace` reads an operator-selected PVC. `kubernetes session observe-workspace` uses the confirmed PVC UID from an R2 reservation. | Historical inspection selections apply to their recorded source. |
 | B. Pure mechanics (crate-internal) | Exact V2 Pod request renderer, admitted-response projection, exact observation parser, journal records. | Crate code only. | Historical selection PASS on its own source; wider mechanics and cluster not qualified by the 45179db targeted run |
 | C. Before-effect lifecycle | Journal retention chain, live HTTP confirmation and reopen, abandonment before any effect, successor recovery and receipt replay. | R2 broker HTTP and `kubernetes session prepare`, `status`, `abandon` for schema11–13. Native Source17 broker port remains unavailable. The separate runtime reconciliation helper remains internal. | R2 bindings and CLI: NOT_RUN; historical mechanics selections remain attached to their own source |
 | D. Effect mechanics (closed) | Held CREATE of the exact bytes, gate-release PATCH with JSON-Patch `test` operations, DELETE with a UID precondition; S2b preamble-only attach. | A sealed guard whose only implementation exists in tests and is bound to an owned loopback listener. No product path reaches an effect. | Four attach contracts PASS on 1e30e5e and again on 45179db; other selections remain source-specific; real effects and cluster NOT_RUN |
@@ -66,6 +66,9 @@ The 13 November results cover only the selections in the [typed record](../../en
   returning these diagnostics. It reads the named PVC and its authority anchors.
   The JSON output contains the verified claim projection, its UID and
   `admission_available: false`. See [the replay commands](../../../tests/e2e/README.md#rejouer-le-diagnostic-et-le-prévol-kubernetes-sur-docker-desktop).
+- **Observe the claim of an R2 session** once its first CREATE is confirmed.
+  [`kubernetes session observe-workspace`](#observe-a-confirmed-workspace-claim)
+  reads the PVC with the exact UID from that reservation.
 - Prepare/reopen, inspect central state and abandon a before-effect session
   reservation through the [R2 CLI](#12-r2-broker-http-and-pre-effect-cli).
   These commands perform no Kubernetes API request. The runtime reconcile
@@ -411,8 +414,8 @@ items below remain open. This guide makes no new control decision.
   result).
 - **R5**: the session storage policy for workspace claims.
 - **R6**: changes outside the original lot, delivered as proposed patches.
-  The waiting-mode binary dispatch is now composed; the proposed image
-  ownership and read-only claim CLI changes are not applied here.
+  The waiting-mode dispatch and read-only claim CLI are available in source.
+  Image ownership remains a separate qualification.
 - **R7**: the production activation capability, which stays closed.
 - **R8**: coordination with the next central schema version (information
   request).
@@ -740,6 +743,34 @@ and ACKs are limited to64/128KiB, closed JSON without duplicate members. Each
 control request has a12s timeout, without redirects, ambient proxies or
 automatic retries; incoming body reading is limited to5s. Secrets are refused
 before persistence/distribution and transport errors stay opaque.
+
+### Observe a confirmed workspace claim
+
+Use the private R2 control file and existing journal of a reservation held by
+the current broker. Select its Kubernetes authority explicitly, with the same
+private CA and credential options as `inspect-workspace`.
+
+```console
+agentsandbox kubernetes session observe-workspace \
+  --control-file /private/path/control-v2.json \
+  --journal-dir /private/path/session-journal \
+  --authority-file /private/path/kubernetes-authority.json \
+  --ca-file /private/path/kubernetes-ca.pem \
+  --token-file /private/path/kubernetes-bearer
+```
+
+The command requires a reservation holding quota and a confirmed first PVC
+CREATE in the existing R2 effect ledger on SQLite schema 11–13. It derives the
+claim name from the retained attempt and takes the UID from the ledger. With
+both in hand, it reads the exact PVC and its namespace anchors by HTTPS GET,
+then checks the reservation and effect state again. An unconfirmed CREATE stops
+before the Kubernetes read. A replaced UID, a Pending claim or unavailable
+evidence produces a diagnostic and a nonzero exit.
+
+The version 1 report contains the reservation ID, the live `Bound` claim
+projection including its UID, resource version and observation time, and
+`execution_available: false`. Its scope is the PVC observation. A mount and
+workload admission require their own evidence.
 
 ## 13. G11 effect path: source state (not qualified)
 
