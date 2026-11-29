@@ -2,8 +2,9 @@
 
 Deux rejeux Linux ciblés ont corrigé quatorze échecs du premier run
 et validé le témoin de rebind. Les correctifs sont intégrés, y compris
-l’oracle du refus du runner à l’amorçage. La suite Rust complète tourne
-sur le gel public `b485c29a`.
+l’oracle du refus du runner à l’amorçage. Sur le gel public `b485c29a`,
+la CI frontend passe et la suite Rust garde 13 échecs dans quatre
+cibles. Le relevé est rattaché à ce gel.
 [Rejeu Linux](VALIDATION.md#29-novembre-2026--rejeu-linux-ciblé-des-corrections-de-fixtures) · [CI complète](https://github.com/Needdoliprane/ai-guard/actions/runs/46245636838).
 
 L’archive Linux x86-64 `1c9e8e01` passe le parcours Docker rootful
@@ -20,15 +21,23 @@ du routeur après préparation SQLite neuve et réouverture passe sur
 `aede27b6` puis sur `2a8dba41` à l’expiration de l’epoch pendant la
 lecture auditée du profil. Le donneur `aa1acab8` réutilise le contrôle
 du propriétaire sous le même bail et passe les quatre tests logiciels
-sur Linux x86-64. Le port sur le candidat garde sa preuve propre.
+sur Linux x86-64. Le port exact `a232ed47` passe les mêmes quatre cas.
 [Validation Auth5](VALIDATION.md#29-novembre-2026--admission-auth5-sur-linux-x86-64).
 
 Sur `aa41c2bc`, la reprise logicielle à froid conserve un effet unique
 et son reçu durable au deuxième tick. Le test rejoint `85918d8c`.
-Handoff échoue à l’attente de la réponse après une demande de claim.
-La preuve d’arrivée de cette demande reste ouverte. Le terminal Full3
-garde sa recette propre.
+Handoff échoue pendant l’attente du témoin de réponse perdue. Au
+dernier relevé, zéro demande de claim est observée côté contrôle et le
+broker attend le workload émis. Le terminal Full3 garde sa recette
+propre.
 [Validation G09](VALIDATION.md#29-novembre-2026--reprise-logicielle-à-froid-et-relais-handoff).
+
+La vue Supervision distingue une fenêtre Workers indisponible, une
+page effectivement vide et une page conservée après échec. L’action
+depuis un broker suit les filtres réellement applicables et le détail
+indique la portée de l’inventaire. Les tests du rendu de fixture et
+TypeScript passent sur `ab3ca43d`.
+[Validation G08](VALIDATION.md#29-novembre-2026--visibilité-des-associations-de-workers).
 
 Le contrôle de cohérence MySQL History vérifie la référence de
 l’incarnation Review dans le journal du tenant. Le sélecteur

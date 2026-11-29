@@ -14,6 +14,43 @@ Manifeste privé de quatre pièces
 Cette preuve porte sur le donneur et ses entrées synthétiques. Le port
 sur le candidat et le parcours avec un IdP réel gardent leurs preuves.
 
+Le [run 46252158973](https://github.com/Needdoliprane/ai-guard/actions/runs/46252158973)
+compile le port exact `a232ed47` (arbre `1e1aa0dd`) via `6ce309a5`.
+Les quatre sélecteurs passent sur Linux x86-64. Le libtest a l’empreinte
+`f8d98c103958aef7646ac7eeb568fdd21bf20430454d2beefadd0721bceb81a5`.
+La preuve couvre l’admission synthétique, les lectures nominatives,
+l’expiration de l’epoch et la garde de récupération. Les quinze
+postimages du port sont comparées à l’intégration.
+Manifeste privé de quatre pièces
+`4a3d8d720825e4285e9e60cb1d50bd358c3dec337b5402f091c36e2bd7a22ff4`.
+
+## 29 novembre 2026 — CI Rust et frontend du gel b485c29a
+
+Le [run 46245636838](https://github.com/Needdoliprane/ai-guard/actions/runs/46245636838)
+confirme le frontend, le formatage, les cibles MySQL et SQLite seule,
+la garde de licences et les régressions du harnais fournisseur.
+La suite Rust se termine avec 13 échecs dans quatre cibles.
+Elle relève trois échecs unitaires, quatre dans `broker_relay_full3`,
+cinq dans `broker_relay_handoff` et un dans `storage_security`.
+Dix des treize noms figurent déjà dans le reçu du premier run.
+Le test de verrou d’initialisation SQLite échoue lors de la prise du
+verrou de fixture, avant l’oracle d’attente de l’ouverture.
+Manifeste privé de six pièces
+`3a3cab42c8b8a049e15f1597cbb2c8a8bf1807e86d924fce3dc19d2c0727f13f`.
+
+## 29 novembre 2026 — visibilité des associations de workers
+
+Sur `246b911e`, la fixture DOM reproduit le faux décompte nul dans le
+détail d’un broker après l’échec de la première lecture des workers.
+Le port frontend `ab3ca43d` (arbre `82ecc8cf`) distingue l’inconnu de
+la fenêtre vide effectivement lue. Une ancienne page gardée après
+échec porte sa date et son état périmé. L’action de navigation tient
+compte des filtres actifs et conserve le transfert de focus.
+Node 25.6.1 donne 64 succès et trois sélecteurs ignorés de captures
+réelles. TypeScript 5.9.3 passe. Chromium et gateway restent non
+exécutés sur ce gel. Manifeste privé de sept pièces
+`7eb59f95107e980f3e41162d79044b66127e7fe24b07b0d6445bca48366f99d2`.
+
 ## 29 novembre 2026 — reprise logicielle à froid et relais Handoff
 
 Le [run 46249780842](https://github.com/Needdoliprane/ai-guard/actions/runs/46249780842)
@@ -37,6 +74,14 @@ réponse perdue reste absent avant sa borne. Le reçu ne distingue pas
 l’arrivée de la demande, la réponse du contrôle et son délai. Manifeste
 privé de quatre pièces
 `4ffa3826c0e88af523a35a2c8dba05c1785e022829c5b5890befb3e0919505a3`.
+
+Le [run 46252544019](https://github.com/Needdoliprane/ai-guard/actions/runs/46252544019)
+sur `eeb4858a` (arbre `270b239c`) échoue au même point après 41 s.
+À la lecture du témoin, le contrôle de fixture a reçu zéro demande de
+claim et le journal en contient zéro. Le dernier fait broker garde
+l’admission et la phase `awaiting_issued_workload`. Le point précis qui
+retient la progression du broker reste à établir. Manifeste privé de
+quatre pièces `836b23c0ee29855a5dadb77dd48051869d36a6aee81ee50119abdf1292b7e255`.
 
 ## 29 novembre 2026 — preuve d’audit après un échec TTY fournisseur
 
