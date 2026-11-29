@@ -197,14 +197,21 @@ impl NativeStore15 {
             let db = self.store().db.lock().unwrap();
             identity::authorization_revision(&db).unwrap()
         };
-        crate::identity::authorize_context(
+        let scope = crate::identity::authorize_context(
             principal,
             membership,
             ContextModeV1::Personal,
             membership.revision,
         )
         .unwrap()
-        .at_authorization_revision(revision)
+        .at_authorization_revision(revision);
+        if matches!(principal, PrincipalRefV1::HumanOidc { .. }) {
+            scope
+                .restrict_capabilities(membership.capabilities.clone())
+                .unwrap()
+        } else {
+            scope
+        }
     }
 
     fn provision_target(&self, launchers: Vec<PrincipalRefV1>) -> anyhow::Result<Uuid> {
