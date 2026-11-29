@@ -192,7 +192,10 @@ fn trusted_control_is_a_declared_actor_and_never_a_credential_holder() {
         assert!(member.validate().is_err());
         // The actor cannot authorize a context even over a membership naming it,
         // where a human principal can.
-        assert!(authorize_context(&actor, &member, ContextModeV1::Personal, 3).is_err());
+        assert_eq!(
+            authorize_context(&actor, &member, ContextModeV1::Personal, 3).err(),
+            Some(IdentityFailureV1::IdentityUnavailable)
+        );
         authorize_context(&first(), &membership(first()), ContextModeV1::Personal, 3).unwrap();
         let credential = LocalCredentialV1 {
             version: 1,
@@ -226,10 +229,10 @@ fn trusted_control_is_a_declared_actor_and_never_a_credential_holder() {
     let mut unknown = wire;
     unknown["component"] = serde_json::json!("runner");
     assert!(serde_json::from_value::<PrincipalRefV1>(unknown).is_err());
-    let foreign = PrincipalRefV1::TrustedControl {
+    let malformed = PrincipalRefV1::TrustedControl {
         installation_id: "not-a-uuid".into(),
         component: TrustedControlComponentV1::Installer,
         local_uid: 0,
     };
-    assert!(foreign.validate().is_err());
+    assert!(malformed.validate().is_err());
 }

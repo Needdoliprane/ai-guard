@@ -1568,26 +1568,6 @@ fn provision_membership(
     crate::identity::PrincipalRefV1,
     crate::identity::MembershipV1,
 )> {
-    provision_membership_by(
-        retained,
-        capabilities,
-        crate::identity::PrincipalRefV1::LegacyControl {
-            credential_id: "synthetic-offline-control".into(),
-            role: crate::identity::LegacyControlRoleV1::Runner,
-        },
-    )
-}
-
-/// `provision_membership` attributed to `actor`: the converted history's
-/// LegacyControl, or a native Store's declared installer.
-fn provision_membership_by(
-    retained: &Retained,
-    capabilities: &[crate::identity::HumanCapabilityV1],
-    actor: crate::identity::PrincipalRefV1,
-) -> anyhow::Result<(
-    crate::identity::PrincipalRefV1,
-    crate::identity::MembershipV1,
-)> {
     use crate::identity::*;
     let principal = PrincipalRefV1::HumanLocal {
         installation_id: retained.source.descriptor().installation_id.to_string(),
@@ -1606,7 +1586,10 @@ fn provision_membership_by(
     let mutation = |change| IdentityMutationV1 {
         version: 1,
         operation_id: Uuid::new_v4().to_string(),
-        actor: actor.clone(),
+        actor: PrincipalRefV1::LegacyControl {
+            credential_id: "synthetic-offline-control".into(),
+            role: LegacyControlRoleV1::Runner,
+        },
         change,
     };
     let provision = LocalHumanProvisionV1 {
@@ -2580,88 +2563,6 @@ fn owned_store14_session_launch_is_durable_idempotent_and_fenced() {
 #[test]
 fn owned_store15_session_launch_is_durable_idempotent_and_fenced() {
     assert_session_launch_contract(15);
-}
-
-/// The recorded actor of the identity mutation at `seq`.
-fn launch_grant_actor(db: &rusqlite::Connection, seq: i64) -> crate::identity::PrincipalRefV1 {
-    let payload: String = db
-        .query_row(
-            "SELECT payload FROM events WHERE seq=?1 AND kind='control.identity.mutation'",
-            [seq],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let event: Event = serde_json::from_str(&payload).unwrap();
-    serde_json::from_value(event.data["mutation"]["actor"].clone()).unwrap()
-}
-
-/// A natively created Store15 behind its real owned startup, retained like an
-/// adopted source.
-fn native_retained() -> (tempfile::TempDir, Retained, Uuid) {
-    use crate::audit::fresh_tenant::tests::{Configuration, create, private_directory};
-    let temporary = private_directory().unwrap();
-    let directory = crate::control_fs::Directory::open_existing(temporary.path()).unwrap();
-    let installation = Uuid::new_v4();
-    let descriptor = create(&directory.path().join("tenant.sqlite"), installation).unwrap();
-    let mut bundle = Configuration::for_source(&directory, &descriptor)
-        .unwrap()
-        .open()
-        .unwrap();
-    let owner = bundle.owner.clone();
-    let store = bundle.stores.remove(&descriptor.source_id).unwrap();
-    bundle.transferred = true;
-    drop(bundle);
-    let source = owner.source_token(descriptor.source_id).unwrap();
-    (
-        temporary,
-        Retained {
-            store,
-            source,
-            owner,
-        },
-        installation,
-    )
-}
-
-/// On a natively created Store15 the launch grant is attributed to the launch
-/// component of the installation that created the tenant, never LegacyControl.
-#[test]
-fn native_store15_launch_grant_is_attributed_to_its_installation_launch_component() {
-    use crate::identity::{
-        ContextModeV1, HumanCapabilityV1, PrincipalRefV1, TrustedControlComponentV1,
-    };
-    let (_temporary, retained, installation) = native_retained();
-    let (principal, membership) = provision_membership_by(
-        &retained,
-        &[
-            HumanCapabilityV1::LaunchSession,
-            HumanCapabilityV1::ReadTenantMetadata,
-        ],
-        PrincipalRefV1::trusted_control(installation, TrustedControlComponentV1::Installer),
-    )
-    .unwrap();
-    let scope = personal_scope(&retained, &principal, &membership, ContextModeV1::Personal);
-    let target_id = Uuid::new_v4();
-    let epoch = retained.owner.try_write_epoch().unwrap();
-    retained
-        .store
-        .provision_session_launch_target_scoped(
-            &epoch,
-            &retained.source,
-            &target_command(Uuid::new_v4(), target_id, 1, 0, &principal),
-        )
-        .unwrap();
-    drop(epoch);
-    let prepare_intent = prepare_request(Uuid::new_v4(), target_id, 1, FUTURE_DEADLINE);
-    let preparation = prepare(&retained, &scope, &prepare_intent).unwrap();
-    let request = launch_request(Uuid::new_v4(), target_id, 1, &preparation);
-    let receipt = launch(&retained, &scope, &request).unwrap();
-    assert!(!receipt.replayed);
-    let db = retained.store.db.lock().unwrap();
-    assert_eq!(
-        launch_grant_actor(&db, receipt.grant_audit_seq),
-        PrincipalRefV1::trusted_control(installation, TrustedControlComponentV1::SessionLaunch)
-    );
 }
 
 // --- SendSessionMessage: durable enqueue, effect-point revalidation, truthful

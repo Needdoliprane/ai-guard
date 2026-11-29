@@ -158,13 +158,34 @@ pub(in crate::audit) fn native_origin(db: &Connection) -> anyhow::Result<bool> {
     Ok(read_creation(db)?.is_some())
 }
 
-/// The installation that created this tenant natively, read only from the
-/// chained control genesis (`control::verified_genesis`): neither adding nor
-/// removing the fresh-tenant creation is possible without breaking the chain.
-/// A Store converted from a legacy history has no creation. The owned startup
-/// also binds this origin to the closure anchor (`verify_anchor`).
-pub(in crate::audit) fn native_installation(db: &Connection) -> anyhow::Result<Option<Uuid>> {
-    Ok(read_creation(db)?.map(|(creation, _)| creation.installation_id))
+/// The tenant's control origin, as read from this database. Non-serializable,
+/// with a private field: only `TenantOrigin::read` builds it, so no caller can
+/// hand an identity gate a missing native origin.
+pub(in crate::audit) struct TenantOrigin {
+    native_installation: Option<Uuid>,
+}
+
+impl TenantOrigin {
+    /// The installation that created this tenant natively, read only from the
+    /// chained control genesis (`control::verified_genesis`): neither adding nor
+    /// removing the fresh-tenant creation is possible without breaking the
+    /// chain. Formats before Store15 and Stores converted from a legacy history
+    /// have none. The owned startup also binds this origin to the closure anchor
+    /// (`verify_anchor`).
+    pub(in crate::audit) fn read(db: &Connection) -> anyhow::Result<Self> {
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        Ok(Self {
+            native_installation: if version >= 15 {
+                read_creation(db)?.map(|(creation, _)| creation.installation_id)
+            } else {
+                None
+            },
+        })
+    }
+
+    pub(in crate::audit) fn native_installation(&self) -> Option<Uuid> {
+        self.native_installation
+    }
 }
 
 /// Review, E1 and the earlier catalogs keep their own record contracts on a

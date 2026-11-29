@@ -25,10 +25,11 @@ mod kubernetes_session_quota_tests;
 #[path = "control/projection14_tests.rs"]
 mod projection14_tests;
 
-/// The control genesis, read only through `control_meta` and checked against
-/// its own chained digest: neither its payload (a native origin) nor its
-/// location can change without breaking the chain. The single reader of the
-/// control replay, the tenant creation and the trusted-control origin.
+/// The control genesis, read only through `control_meta`: its stored hash must
+/// equal `control_meta.genesis_hash` and the digest of its exact stored bytes.
+/// Chain continuity around it is verified separately at open. The single
+/// reader of the control replay, the tenant creation and the trusted-control
+/// origin.
 pub(super) fn verified_genesis(db: &Connection) -> anyhow::Result<(String, StoredEvent)> {
     let (namespace, expected, seq, received_at, prev_hash, hash, payload): (
         String,

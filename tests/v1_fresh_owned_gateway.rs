@@ -739,13 +739,15 @@ async fn initial_operator_records_an_exact_explicit_capability_set() -> Result<(
             .arg(directory);
         command
     };
-    let refused = fixture.path().join("refused");
-    let output = initialize(&refused, "read-metadata,root").output().await?;
-    ensure!(
-        !output.status.success(),
-        "an unknown capability was accepted"
-    );
-    ensure!(!refused.exists(), "a refused selection created files");
+    for (name, capabilities) in [("unknown", "read-metadata,root"), ("empty", "")] {
+        let refused = fixture.path().join(name);
+        let output = initialize(&refused, capabilities).output().await?;
+        ensure!(
+            !output.status.success(),
+            "the {name} capability set was accepted"
+        );
+        ensure!(!refused.exists(), "the refused {name} set created files");
+    }
 
     let directory = fixture.path().join("installation");
     let raw = run(

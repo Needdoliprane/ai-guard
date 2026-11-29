@@ -422,11 +422,7 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
         return Ok(());
     }
     let genesis = genesis(db)?;
-    let native_installation = if version >= 15 {
-        crate::audit::fresh_tenant::native_installation(db)?
-    } else {
-        None
-    };
+    let origin = crate::audit::fresh_tenant::TenantOrigin::read(db)?;
     let tenant: String = db.query_row(
         "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
         [],
@@ -657,7 +653,7 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
             seen_worker_access,
             seen_rights_access,
         )?;
-        projection::require_format_actor(&record.mutation, native_installation)?;
+        projection::require_format_actor(&record.mutation, &origin)?;
         projection.apply(&record.mutation, &tenant, stored.seq)?;
         ensure_resource_known(db, &record.mutation, stored.seq)?;
         record.verify_revision(&projection)?;
@@ -1118,28 +1114,23 @@ impl Store {
         tx: &CheckedTransaction<'_>,
         mutation: &IdentityMutationV1,
     ) -> anyhow::Result<IdentityReceiptV1> {
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let native_installation = if version >= 15 {
-            crate::audit::fresh_tenant::native_installation(tx)?
-        } else {
-            None
-        };
-        self.persist_identity_mutation_from(tx, mutation, native_installation)
+        let origin = crate::audit::fresh_tenant::TenantOrigin::read(tx)?;
+        self.persist_identity_mutation_from(tx, mutation, &origin)
     }
     /// `persist_identity_mutation` with the tenant's origin already read from
-    /// the chained genesis in this same transaction (`native_installation`).
+    /// the chained genesis in this same transaction (`TenantOrigin::read`).
     pub(super) fn persist_identity_mutation_from(
         &self,
         tx: &CheckedTransaction<'_>,
         mutation: &IdentityMutationV1,
-        native_installation: Option<uuid::Uuid>,
+        origin: &crate::audit::fresh_tenant::TenantOrigin,
     ) -> anyhow::Result<IdentityReceiptV1> {
         // Keep the class/epoch check at the narrow mutation helper as well:
         // Deref to a raw SQLite transaction must not bypass Write authority.
         tx.require_identity_authority()?;
         mutation.validate()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        projection::require_format_actor(mutation, native_installation)?;
+        projection::require_format_actor(mutation, origin)?;
         let rights_access = super::human_rights::installed(tx)?;
         require_approval_capability_format(mutation, version, rights_access)?;
         super::human_brokers::require_mutation_capability(

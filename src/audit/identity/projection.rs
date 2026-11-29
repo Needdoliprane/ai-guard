@@ -11,8 +11,8 @@ use crate::identity::{
 };
 
 /// The tenant's origin selects its only trusted-control actor, for writes and
-/// replay alike. A natively created Store15/16 (`native_installation`, read
-/// from the chained genesis) admits `TrustedControl` of the installation that
+/// replay alike. A natively created Store15/16 (`TenantOrigin`, read from the
+/// chained genesis) admits `TrustedControl` of the installation that
 /// created it and refuses `LegacyControl`. A Store converted from a legacy
 /// history keeps its `LegacyControl` actor and never receives `TrustedControl`.
 ///
@@ -21,9 +21,9 @@ use crate::identity::{
 /// `LegacyControl`"; the `LegacyControl` variant then leaves the format.
 pub(crate) fn require_format_actor(
     mutation: &IdentityMutationV1,
-    native_installation: Option<uuid::Uuid>,
+    origin: &crate::audit::fresh_tenant::TenantOrigin,
 ) -> anyhow::Result<()> {
-    let allowed = match (&mutation.actor, native_installation) {
+    let allowed = match (&mutation.actor, origin.native_installation()) {
         (PrincipalRefV1::LegacyControl { .. }, native) => native.is_none(),
         (
             PrincipalRefV1::TrustedControl {

@@ -3,7 +3,9 @@
 //! Real private SQLite Store15, opened through the owned startup authority.
 use super::*;
 use crate::audit::event_codec;
+use crate::audit::fresh_tenant::TenantOrigin;
 use crate::audit::identity::{projection::Record, validate as replay_identity};
+use crate::audit::read_test_observer::error_class;
 use crate::identity::{
     HumanAccountV1, IdentityChangeV1, IdentityFailureV1, IdentityMutationV1, IdentityReceiptV1,
     LegacyControlRoleV1, PrincipalRefV1, ResourceGrantV1, ResourceKindV1, ResourcePermissionV1,
@@ -67,13 +69,38 @@ fn grant_change(expected_revision: u64, grant: ResourceGrantV1) -> IdentityChang
     }
 }
 
-/// The full owned open refuses the store, or opens it unhealthy.
-fn refused_on_open(config: &Configuration, source_id: Uuid) -> bool {
-    match config.open() {
-        Err(_) => true,
-        Ok(opened) => !opened.stores[&source_id].healthy(),
-    }
+/// The full owned open's refusal of a tampered store, as text: its error, or
+/// the first checked read of a store it opened unhealthy. Contention of the
+/// owner is not a refusal of the store and fails the caller.
+fn open_refusal(config: &Configuration, source_id: Uuid) -> anyhow::Result<String> {
+    let error = match config.open() {
+        Err(error) => error,
+        Ok(opened) => {
+            let store = &opened.stores[&source_id];
+            anyhow::ensure!(!store.healthy(), "the tampered store opened healthy");
+            let token = opened.owner.source_token(source_id)?;
+            let epoch = opened.owner.try_read_epoch()?;
+            let access = HumanSourceAccess::read(&epoch, &token)?;
+            store
+                .modern_discovery_generation(&access)
+                .err()
+                .context("an unhealthy store served a read")?
+        }
+    };
+    anyhow::ensure!(
+        error_class(&error) != "owner/human_authority_owner_contended",
+        "owner contention, not a refusal of the store: {error:#}"
+    );
+    Ok(format!("{error:#}"))
 }
+
+/// The integrity or anchor refusals a tampered control genesis may meet.
+const GENESIS_REFUSALS: [&str; 4] = [
+    "tenant control genesis differs from its chained digest",
+    "integrity violation",
+    "audit integrity failure",
+    "tenant genesis origins differ",
+];
 
 fn legacy_runner() -> PrincipalRefV1 {
     PrincipalRefV1::LegacyControl {
@@ -311,9 +338,12 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
                 "{case}: {error:#}"
             );
         }
+        let refusal = open_refusal(&config, descriptor.source_id)?;
         assert!(
-            refused_on_open(&config, descriptor.source_id),
-            "{case} was opened healthy"
+            GENESIS_REFUSALS
+                .iter()
+                .any(|expected| refusal.contains(expected)),
+            "{case}: {refusal}"
         );
     }
     tamper(&genesis_payload, &genesis_hash, &genesis_hash)?;
@@ -334,9 +364,19 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
     Ok(())
 }
 
+/// How one malformed launch grant is refused.
+enum Refusal {
+    /// By the launch component's own shape rule.
+    Component,
+    /// By the grant's validation, with this message.
+    Invalid(&'static str),
+    /// By the projection, with this failure.
+    Failure(IdentityFailureV1),
+}
+
 /// The launch component may write only the initial, unshared, active Session
 /// grant of its own tenant, owned by a human; every other shape is refused
-/// with the head unchanged. The native launch itself is in identity_markers.
+/// with the head unchanged. The native launch itself is below.
 #[test]
 fn the_launch_component_writes_only_an_initial_session_grant() -> anyhow::Result<()> {
     let temporary = private_directory()?;
@@ -356,7 +396,7 @@ fn the_launch_component_writes_only_an_initial_session_grant() -> anyhow::Result
         shape(&mut grant);
         grant
     };
-    let mut cases: Vec<(&str, IdentityChangeV1, bool)> = vec![
+    let mut cases: Vec<(&str, IdentityChangeV1, Refusal)> = vec![
         (
             "a share",
             grant_change(
@@ -371,32 +411,32 @@ fn the_launch_component_writes_only_an_initial_session_grant() -> anyhow::Result
                     }];
                 }),
             ),
-            true,
+            Refusal::Component,
         ),
         (
             "revision 2",
             grant_change(0, shaped(&|grant| grant.revision = 2)),
-            true,
+            Refusal::Component,
         ),
         (
             "a later revision",
             grant_change(1, shaped(&|grant| grant.revision = 2)),
-            true,
+            Refusal::Component,
         ),
         (
             "inactive",
             grant_change(0, shaped(&|grant| grant.active = false)),
-            true,
+            Refusal::Component,
         ),
         (
             "a non-human owner",
             grant_change(0, shaped(&|grant| grant.owner = launch.clone())),
-            false,
+            Refusal::Invalid("invalid grant owner or share count"),
         ),
         (
             "another tenant",
             grant_change(0, session_grant(&namespace, "B")),
-            false,
+            Refusal::Failure(IdentityFailureV1::InvalidRequest),
         ),
     ];
     for kind in [
@@ -407,17 +447,25 @@ fn the_launch_component_writes_only_an_initial_session_grant() -> anyhow::Result
         cases.push((
             "another resource kind",
             grant_change(0, shaped(&|grant| grant.resource.kind = kind)),
-            true,
+            Refusal::Component,
         ));
     }
-    for (case, change, by_component) in cases {
+    for (case, change, expected) in cases {
         let epoch = opened.owner.try_write_epoch()?;
         let error = store
             .mutate_identity_scoped(&epoch, &token, &mutation(launch.clone(), change))
             .err()
             .with_context(|| format!("{case} was written by the launch component"))?;
-        if by_component {
-            assert!(permission_denied(&error), "{case}: {error:#}");
+        match expected {
+            Refusal::Component => assert!(permission_denied(&error), "{case}: {error:#}"),
+            Refusal::Invalid(message) => {
+                assert!(format!("{error:#}").contains(message), "{case}: {error:#}")
+            }
+            Refusal::Failure(failure) => assert_eq!(
+                error.downcast_ref::<IdentityFailureV1>(),
+                Some(&failure),
+                "{case}: {error:#}"
+            ),
         }
         assert_eq!(head(store)?, before, "{case} changed the audit head");
     }
@@ -425,7 +473,7 @@ fn the_launch_component_writes_only_an_initial_session_grant() -> anyhow::Result
 }
 
 /// A Store15 converted from a legacy history (adoption path, outside V1)
-/// keeps its LegacyControl actor and never receives TrustedControl.
+/// never receives TrustedControl. Removal debt only, not extended:
 /// TODO(legacy-removal): delete with the converted fixtures.
 #[test]
 fn converted_store15_keeps_legacy_control_and_refuses_trusted_control() -> anyhow::Result<()> {
@@ -451,7 +499,7 @@ fn converted_store15_keeps_legacy_control_and_refuses_trusted_control() -> anyho
             db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
             15
         );
-        assert_eq!(super::super::native_installation(&db)?, None);
+        assert_eq!(TenantOrigin::read(&db)?.native_installation(), None);
     }
     let write =
         |actor: PrincipalRefV1, change: IdentityChangeV1| -> anyhow::Result<IdentityReceiptV1> {
@@ -476,6 +524,196 @@ fn converted_store15_keeps_legacy_control_and_refuses_trusted_control() -> anyho
         assert!(permission_denied(&error), "{component:?}: {error:#}");
         assert_eq!(head(store)?, before, "{component:?} changed the audit head");
     }
-    write(legacy_runner(), account(&namespace))?;
+    Ok(())
+}
+
+/// A native launch preparation, as the gateway would retain it.
+struct NativeLauncher {
+    principal: PrincipalRefV1,
+    scope: crate::identity::AuthorizedScopeV1,
+}
+
+/// Provision one launcher on a native Store, attributed to its installer.
+fn native_launcher(
+    opened: &crate::human_authority::startup::HumanOwnedStartupBundle,
+    store: &Store,
+    token: &crate::human_authority::OwnedSourceToken,
+    installation: Uuid,
+    namespace: &str,
+) -> anyhow::Result<NativeLauncher> {
+    use crate::identity::{
+        ContextModeV1, HumanCapabilityV1, LocalCredentialV1, LocalHumanProvisionV1, MembershipV1,
+    };
+    let installer =
+        PrincipalRefV1::trusted_control(installation, TrustedControlComponentV1::Installer);
+    let IdentityChangeV1::Account { account, .. } = account(namespace) else {
+        unreachable!("account() builds an account change");
+    };
+    let principal = account.principal.clone();
+    let membership = MembershipV1 {
+        version: 1,
+        membership_id: Uuid::new_v4().to_string(),
+        principal: principal.clone(),
+        tenant_id: "A".into(),
+        organization_scope: "org-a".into(),
+        revision: 1,
+        active: true,
+        capabilities: [HumanCapabilityV1::LaunchSession].into(),
+    };
+    let provision = LocalHumanProvisionV1 {
+        version: 1,
+        mutations: [
+            mutation(
+                installer.clone(),
+                IdentityChangeV1::Account {
+                    expected_revision: 0,
+                    account,
+                },
+            ),
+            mutation(
+                installer.clone(),
+                IdentityChangeV1::Credential {
+                    expected_revision: 0,
+                    binding: LocalCredentialV1 {
+                        version: 1,
+                        credential_id: Uuid::new_v4().to_string(),
+                        principal: principal.clone(),
+                        sha256_digest: format!(
+                            "{}{}",
+                            Uuid::new_v4().simple(),
+                            Uuid::new_v4().simple()
+                        ),
+                        revision: 1,
+                        active: true,
+                        expires_at: None,
+                    },
+                },
+            ),
+            mutation(
+                installer,
+                IdentityChangeV1::Membership {
+                    expected_revision: 0,
+                    membership: membership.clone(),
+                },
+            ),
+        ],
+    };
+    let epoch = opened.owner.try_write_epoch()?;
+    store.provision_local_human_scoped(&epoch, token, &provision)?;
+    drop(epoch);
+    let revision = {
+        let db = store.db.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        crate::audit::identity::authorization_revision(&db)?
+    };
+    let scope = crate::identity::authorize_context(
+        &principal,
+        &membership,
+        ContextModeV1::Personal,
+        membership.revision,
+    )?
+    .at_authorization_revision(revision);
+    Ok(NativeLauncher { principal, scope })
+}
+
+/// The discovery generation the gateway would pass, read under a read epoch.
+fn native_generation(
+    opened: &crate::human_authority::startup::HumanOwnedStartupBundle,
+    store: &Store,
+    token: &crate::human_authority::OwnedSourceToken,
+) -> anyhow::Result<crate::audit::human_modern::HumanDiscoveryGeneration> {
+    let epoch = opened.owner.try_read_epoch()?;
+    let access = HumanSourceAccess::read(&epoch, token)?;
+    let mut db = store.db.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+    let tx = store.begin_checked_scoped(&mut db, &access, StoreOperationClass::Business)?;
+    let generation = crate::audit::human_modern::discovery_generation(&tx)?;
+    drop(tx);
+    Ok(generation)
+}
+
+/// On a natively created Store15 a real prepare and launch attribute the
+/// session grant to the launch component of the installation that created the
+/// tenant, never LegacyControl. Native fixture only.
+#[test]
+fn a_native_launch_grant_is_attributed_to_its_installation_launch_component() -> anyhow::Result<()>
+{
+    use crate::control::session_control::{
+        ProvisionSessionLaunchTargetV1, SessionLaunchPrepareRequestV1, SessionLaunchRequestV1,
+        SessionLaunchTargetRecordV1,
+    };
+    let temporary = private_directory()?;
+    let directory = Directory::open_existing(temporary.path())?;
+    let installation = Uuid::new_v4();
+    let descriptor = create(&directory.path().join("tenant.sqlite"), installation)?;
+    let namespace = descriptor.durable_namespace_id.to_string();
+    let config = Configuration::for_source(&directory, &descriptor)?;
+    let opened = config.open()?;
+    let token = opened.owner.source_token(descriptor.source_id)?;
+    let store = &opened.stores[&descriptor.source_id];
+    let launcher = native_launcher(&opened, store, &token, installation, &namespace)?;
+    let target = Uuid::new_v4();
+    let epoch = opened.owner.try_write_epoch()?;
+    store.provision_session_launch_target_scoped(
+        &epoch,
+        &token,
+        &ProvisionSessionLaunchTargetV1 {
+            version: 1,
+            operation_id: Uuid::new_v4(),
+            expected_revision: 0,
+            target: SessionLaunchTargetRecordV1 {
+                version: 1,
+                launch_target_id: target,
+                revision: 1,
+                tenant_id: "A".into(),
+                organization_scope: "org-a".into(),
+                active: true,
+                launchers: vec![launcher.principal.clone()],
+            },
+        },
+    )?;
+    drop(epoch);
+    let expected = native_generation(&opened, store, &token)?;
+    let epoch = opened.owner.try_write_epoch()?;
+    let (preparation, _) = store.modern_session_launch_prepare(
+        &epoch,
+        &token,
+        &launcher.scope,
+        &SessionLaunchPrepareRequestV1 {
+            version: 1,
+            operation_id: Uuid::new_v4(),
+            launch_target_id: target,
+            expected_target_revision: 1,
+            expires_at: "2126-01-01T00:00:00Z".into(),
+        },
+        expected,
+    )?;
+    drop(epoch);
+    let expected = native_generation(&opened, store, &token)?;
+    let epoch = opened.owner.try_write_epoch()?;
+    let (receipt, _) = store.modern_session_launch(
+        &epoch,
+        &token,
+        &launcher.scope,
+        &SessionLaunchRequestV1 {
+            version: 1,
+            operation_id: Uuid::new_v4(),
+            launch_target_id: target,
+            expected_target_revision: 1,
+            preparation_operation_id: preparation.operation_id,
+            preparation_input_hash: preparation.input_hash.clone(),
+        },
+        expected,
+    )?;
+    drop(epoch);
+    let db = store.db.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+    let payload: String = db.query_row(
+        "SELECT payload FROM events WHERE seq=?1 AND kind='control.identity.mutation'",
+        [receipt.grant_audit_seq],
+        |row| row.get(0),
+    )?;
+    let event: Event = serde_json::from_str(&payload)?;
+    assert_eq!(
+        serde_json::from_value::<PrincipalRefV1>(event.data["mutation"]["actor"].clone())?,
+        PrincipalRefV1::trusted_control(installation, TrustedControlComponentV1::SessionLaunch)
+    );
     Ok(())
 }

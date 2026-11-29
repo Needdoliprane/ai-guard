@@ -802,8 +802,8 @@ impl Store {
         // installation that created it; a converted history keeps its original
         // LegacyControl actor (TODO(legacy-removal): native only).
         // The origin is read once for this transaction: the actor and its gate.
-        let origin = super::fresh_tenant::native_installation(&tx)?;
-        let actor = match origin {
+        let origin = super::fresh_tenant::TenantOrigin::read(&tx)?;
+        let actor = match origin.native_installation() {
             Some(installation) => PrincipalRefV1::trusted_control(
                 installation,
                 TrustedControlComponentV1::SessionLaunch,
@@ -822,7 +822,7 @@ impl Store {
                 grant,
             },
         };
-        let grant_receipt = self.persist_identity_mutation_from(&tx, &mutation, origin)?;
+        let grant_receipt = self.persist_identity_mutation_from(&tx, &mutation, &origin)?;
         let receipt = SessionLaunchReceiptV1 {
             version: 1,
             operation_id: request.operation_id,
