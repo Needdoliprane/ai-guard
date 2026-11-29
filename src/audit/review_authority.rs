@@ -800,9 +800,11 @@ impl RetainedReviewAuthority {
         source.revalidate_authority().map_err(Into::into)
     }
     /// The same physical, marker and incarnation comparison as `revalidate`,
-    /// without its two owner filesystem revalidations. Only a caller whose live
-    /// epoch validation runs that complete owner revalidation directly before
-    /// and after, separated from this call only by in-memory checks, may use it.
+    /// without its two owner filesystem revalidations. Its two frames are
+    /// `revalidate`, which brackets it with its own owner revalidations, and
+    /// `Store::validate_review_source_framed`, whose live epoch `check` runs
+    /// that complete owner revalidation directly before and after, separated
+    /// from this call only by in-memory checks. No other caller may use it.
     fn compare_on_connection(
         &self,
         store: &Store,
@@ -829,15 +831,28 @@ pub(super) mod comparison_probe {
     thread_local! {
         static STARTED: Cell<u32> = const { Cell::new(0) };
         static ACTIVE: Cell<Option<u32>> = const { Cell::new(None) };
+        static CAPACITY_LOCKED: Cell<bool> = const { Cell::new(false) };
     }
     pub(in crate::audit) fn reset() {
         STARTED.with(|started| started.set(0));
+        CAPACITY_LOCKED.with(|locked| locked.set(false));
     }
     /// One-based sequence of the comparison now running, since `reset`.
     pub(in crate::audit) fn active() -> Option<u32> {
         ACTIVE.with(Cell::get)
     }
-    pub(super) struct Guard;
+    /// Comparisons started since `reset`.
+    pub(in crate::audit) fn started() -> u32 {
+        STARTED.with(Cell::get)
+    }
+    /// Step marker: a checked begin took its capacity lock since `reset`.
+    pub(in crate::audit) fn mark_capacity_lock() {
+        CAPACITY_LOCKED.with(|locked| locked.set(true));
+    }
+    pub(in crate::audit) fn capacity_locked() -> bool {
+        CAPACITY_LOCKED.with(Cell::get)
+    }
+    pub(super) struct Guard(());
     pub(super) fn enter() -> Guard {
         let sequence = STARTED.with(|started| {
             let next = started.get() + 1;
@@ -845,7 +860,7 @@ pub(super) mod comparison_probe {
             next
         });
         ACTIVE.with(|active| active.set(Some(sequence)));
-        Guard
+        Guard(())
     }
     impl Drop for Guard {
         fn drop(&mut self) {

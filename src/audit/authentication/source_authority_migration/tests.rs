@@ -984,3 +984,6 @@ mod review_regressions;
 
 #[path = "tests/fresh_genesis.rs"]
 mod fresh_genesis;
+
+#[path = "tests/frame.rs"]
+mod frame;

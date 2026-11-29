@@ -1,7 +1,7 @@
 //! The scoped source comparison inside the live epoch's frame, on a native
-//! Store15: the exact owner revalidation count, substitutions refused with the
-//! code of the former unframed path, and a descriptor shortage that suspends
-//! the Store without a Mismatch or an owner latch.
+//! Store15: the exact owner revalidation count and order, substitutions refused
+//! with the code of the former unframed path, and a descriptor shortage that
+//! suspends the Store without a Mismatch or an owner latch.
 use super::*;
 use crate::audit::read_test_observer::error_class;
 use crate::audit::review_authority::comparison_probe;
@@ -33,6 +33,24 @@ impl Native {
 
     fn store(&self) -> &Store {
         &self.opened.stores[&self.descriptor.source_id]
+    }
+
+    /// Run `work` on the Store's own connection under a fresh read epoch.
+    fn with_read_access<T>(
+        &self,
+        work: impl FnOnce(
+            &Store,
+            &Connection,
+            &HumanSourceAccess<'_>,
+            &crate::human_authority::OwnedSourceToken,
+        ) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let token = self.opened.owner.source_token(self.descriptor.source_id)?;
+        let epoch = self.opened.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, &token)?;
+        let store = self.store();
+        let db = store.db.lock().unwrap();
+        work(store, &db, &access, &token)
     }
 
     /// Give the file at `name` a new inode under the same pathname.
@@ -74,60 +92,93 @@ fn unframed(
 #[test]
 fn framed_validation_runs_exactly_two_owner_revalidations() -> anyhow::Result<()> {
     let native = Native::new()?;
-    let token = native
-        .opened
-        .owner
-        .source_token(native.descriptor.source_id)?;
-    let epoch = native.opened.owner.try_read_epoch()?;
-    let access = HumanSourceAccess::read(&epoch, &token)?;
-    let store = native.store();
-    let db = store.db.lock().unwrap();
-    let _exclusive = EXCLUSIVE.blocking_lock();
-    // The owner revalidates its manifest exactly once per complete revalidation.
-    let probe = Measurement::start(native.config.manifest.path())
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    access.validate_connection(store, &db, StoreOperationClass::Business)?;
-    let framed = probe
-        .finish()
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    assert_eq!(framed.metric(Operation::Revalidate).calls, 2);
-    let probe = Measurement::start(native.config.manifest.path())
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    unframed(store, &db, &access, &token)?;
-    let removed = probe
-        .finish()
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    assert_eq!(removed.metric(Operation::Revalidate).calls, 4);
-    Ok(())
+    native.with_read_access(|store, db, access, token| {
+        let _exclusive = EXCLUSIVE.blocking_lock();
+        // The owner revalidates its manifest exactly once per complete revalidation.
+        let probe = Measurement::start(native.config.manifest.path())
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        access.validate_connection(store, db, StoreOperationClass::Business)?;
+        let framed = probe
+            .finish()
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(framed.metric(Operation::Revalidate).calls, 2);
+        let probe = Measurement::start(native.config.manifest.path())
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        unframed(store, db, access, token)?;
+        let removed = probe
+            .finish()
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(removed.metric(Operation::Revalidate).calls, 4);
+        Ok(())
+    })
+}
+
+/// The count alone cannot pin the order: the leading owner revalidation must
+/// refuse a manifest substituted after the access was granted, before any
+/// physical comparison starts.
+#[test]
+fn a_manifest_substituted_before_the_call_is_refused_before_any_comparison() -> anyhow::Result<()> {
+    let native = Native::new()?;
+    native.with_read_access(|store, db, access, _| {
+        Native::substitute(&native.directory, "manifest.json")?;
+        comparison_probe::reset();
+        let error = access
+            .validate_connection(store, db, StoreOperationClass::Business)
+            .err()
+            .context("a substituted manifest must be refused")?;
+        assert_eq!(error_class(&error), "owner/OwnerInvalid");
+        assert_eq!(comparison_probe::started(), 0, "no comparison may start");
+        assert!(!native.opened.owner.admission_available());
+        Ok(())
+    })
 }
 
 #[test]
 fn substitutions_during_the_comparison_keep_the_unframed_refusal() -> anyhow::Result<()> {
-    for name in ["tenant.sqlite", "manifest.json"] {
-        let mut observed = Vec::new();
+    // (substituted file, refusal class, owner still admitting, failing check).
+    // The tenant file fails the backing's untyped identity check on both paths;
+    // a typed identity-change failure would be a separate product change.
+    let expected = [
+        (
+            "tenant.sqlite",
+            "unclassified",
+            true,
+            Some("audit database identity changed or disappeared"),
+        ),
+        ("manifest.json", "owner/OwnerInvalid", false, None),
+    ];
+    for (name, class, admitting, check) in expected {
         for framed in [true, false] {
             let native = Native::new()?;
-            let token = native
-                .opened
-                .owner
-                .source_token(native.descriptor.source_id)?;
-            let epoch = native.opened.owner.try_read_epoch()?;
-            let access = HumanSourceAccess::read(&epoch, &token)?;
-            let store = native.store();
-            let db = store.db.lock().unwrap();
-            comparison_probe::reset();
             native.substitute_during_comparison(name);
-            let result = if framed {
-                access.validate_connection(store, &db, StoreOperationClass::Business)
-            } else {
-                unframed(store, &db, &access, &token)
-            };
-            let error = result.expect_err("a substituted source must be refused");
-            let class = error_class(&error);
-            assert_ne!(class, "store_source/Mismatch", "{name}");
-            observed.push((class, native.opened.owner.admission_available()));
+            let error = native
+                .with_read_access(|store, db, access, token| {
+                    Ok(if framed {
+                        access.validate_connection(store, db, StoreOperationClass::Business)
+                    } else {
+                        unframed(store, db, access, token)
+                    })
+                })?
+                .err()
+                .with_context(|| format!("{name}: a substituted source must be refused"))?;
+            let path = if framed { "framed" } else { "former" };
+            assert_eq!(error_class(&error), class, "{name} {path}");
+            assert_eq!(
+                native.opened.owner.admission_available(),
+                admitting,
+                "{name} {path}"
+            );
+            if let Some(check) = check {
+                assert!(
+                    format!("{error:#}").contains(check),
+                    "{name} {path}: {error:#}"
+                );
+            }
+            assert!(
+                native.directory.join(format!("{name}.preserved")).exists(),
+                "{name} {path}: the substitution ran"
+            );
         }
-        assert_eq!(observed[0], observed[1], "{name}: framed vs former path");
     }
     Ok(())
 }
@@ -141,12 +192,15 @@ fn descriptor_shortage_in_a_comparison_suspends_without_mismatch_or_owner_latch(
         .owner
         .source_token(native.descriptor.source_id)?;
     let store = native.store();
-    let mut fired = false;
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fault = fired.clone();
     store.backing.test_hook.set(move || {
-        // The fourth comparison of a scoped begin is the first one inside its
-        // verification step, after the capacity lock.
-        if !fired && comparison_probe::active() == Some(4) {
-            fired = true;
+        // The first comparison inside the scoped begin's verification step,
+        // located by its step marker rather than by a comparison count.
+        if comparison_probe::capacity_locked()
+            && comparison_probe::active().is_some()
+            && !fault.swap(true, Ordering::AcqRel)
+        {
             return Err(std::io::Error::from_raw_os_error(libc::EMFILE).into());
         }
         Ok(())
@@ -158,6 +212,7 @@ fn descriptor_shortage_in_a_comparison_suspends_without_mismatch_or_owner_latch(
         .modern_discovery_generation(&access)
         .err()
         .expect("the injected shortage refuses this transaction");
+    assert!(fired.load(Ordering::Acquire), "the targeted comparison ran");
     assert!(
         storage::descriptor_shortage(&error),
         "{}",

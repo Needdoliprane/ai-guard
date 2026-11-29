@@ -1704,6 +1704,8 @@ impl Store {
             // integrity() can already have validated an external commit. The
             // independent capacity anchor still has to advance in that case.
             let mut capacity = self.lock_access_capacity(source_access)?;
+            #[cfg(test)]
+            review_authority::comparison_probe::mark_capacity_lock();
             review_access::validate_context(self, &tx, source_access, operation_class)?;
             let prefix = capacity.prepare(&tx)?;
             review_access::validate_context(self, &tx, source_access, operation_class)?;
