@@ -166,8 +166,8 @@ impl Fixture {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let base = directory.path().canonicalize()?;
-        for child in ["broker", "config", "sources/project", "exports"] {
-            std::fs::create_dir_all(base.join(child))?;
+        for child in ["broker", "config", "sources", "sources/project", "exports"] {
+            Directory::open_or_create(&base.join(child))?;
         }
         let registry_root = Directory::open_or_create(&base.join("registry"))?;
         let file = registry_root

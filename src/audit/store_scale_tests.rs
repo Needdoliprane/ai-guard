@@ -362,9 +362,9 @@ fn a_foreign_commit_between_preflight_and_open_is_refused() {
             .ok()),
         Some(review_authority::ReviewAuthorityFailure::Mismatch)
     );
-    // The preflighted probe stayed catalog-only; the writer's full check
-    // caught the tamper before returning a startup handle.
-    assert_eq!(checks_since(open_checks), FULL);
+    // The preflighted probe stayed catalog-only; the writer's quota + chain
+    // check caught the payload tamper before control replay or returning a handle.
+    assert_eq!(checks_since(open_checks), [1, 1, 0]);
 }
 
 #[test]
@@ -603,7 +603,8 @@ fn a_foreign_commit_inside_the_startup_window_is_verified_again() {
         let revision = startup.current_incarnation_revision(&epoch);
         if window == Window::Revision {
             assert!(revision.is_err(), "{window:?}");
-            assert_eq!(checks_since(checks), FULL, "{window:?}");
+            // The quota still matches; the chain refuses before control replay.
+            assert_eq!(checks_since(checks), [1, 1, 0], "{window:?}");
             continue;
         }
         let revision = revision.unwrap();
@@ -614,14 +615,14 @@ fn a_foreign_commit_inside_the_startup_window_is_verified_again() {
         let appended = startup.append_incarnation(&epoch, &source, uuid::Uuid::new_v4(), revision);
         if window == Window::Incarnation {
             assert!(appended.is_err(), "{window:?}");
-            assert_eq!(checks_since(checks), FULL, "{window:?}");
+            assert_eq!(checks_since(checks), [1, 1, 0], "{window:?}");
             continue;
         }
         appended.unwrap();
         tamper();
         let checks = content_check_probe::counts();
         assert!(startup.retain(&epoch, &source).is_err(), "{window:?}");
-        assert_eq!(checks_since(checks), FULL, "{window:?}");
+        assert_eq!(checks_since(checks), [1, 1, 0], "{window:?}");
     }
 }
 
@@ -646,7 +647,7 @@ fn an_unchecked_change_by_the_startup_connection_is_verified_again() {
     let epoch = owner.try_write_epoch().unwrap();
     let checks = content_check_probe::counts();
     assert!(startup.current_incarnation_revision(&epoch).is_err());
-    assert_eq!(checks_since(checks), FULL);
+    assert_eq!(checks_since(checks), [1, 1, 0]);
 }
 
 /// At the cap, the remaining ordinary bytes admit a few small events, then the
