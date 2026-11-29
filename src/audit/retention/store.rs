@@ -21,7 +21,10 @@ use super::{
 use crate::{
     api::AuthenticatedAuditViewer,
     audit::review_authority::ReviewAuthorityFailure,
-    audit::{HumanSourceAccess, Integrity, Store, audit_head, capacity, control, validate_schema},
+    audit::{
+        CheckedTransaction, HumanSourceAccess, Integrity, Store, StoreOperationClass, audit_head,
+        capacity, control, fresh_tenant, review_access::ReviewAccessFailure, validate_schema,
+    },
     broker_registry::{format_time, parse_time},
     model::{Event, event_kind_in_namespace},
 };
@@ -306,7 +309,9 @@ fn plan_in(
     through: Option<i64>,
     kept: &BTreeSet<i64>,
 ) -> anyhow::Result<Work> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    // A native format16 Store keeps the Store15 contracts of its inherited
+    // catalog; its physical header alone admits nothing.
+    let version = fresh_tenant::inherited_format(db)?;
     if !ledger::format_admits(version) {
         return Err(RetentionFailure::new(
             code::FORMAT_UNSUPPORTED,
@@ -587,6 +592,17 @@ impl Store {
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        // Read only the header, before any backup or transaction: a native V1
+        // Store is created with the capability and is never altered by install.
+        let physical: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if matches!(physical, 15 | 16) {
+            return Err(RetentionFailure::new(
+                code::NATIVE_STORE,
+                "a native V1 store carries audit retention from its creation; run plan and apply through its owned sources",
+            )
+            .with("user_version", physical)
+            .into());
+        }
         let (target, expected, _) =
             self.backup_verified(&mut db, backup_path, |preflight, version| {
                 if !ledger::format_admits(version) {
@@ -649,9 +665,46 @@ impl Store {
         })
     }
 
+    /// The checked IMMEDIATE transaction of a retention operation: the
+    /// unscoped entry of a historical Store, or the scoped Business entry of an
+    /// owned source under the caller's real epoch and source token.
+    fn retention_transaction<'a>(
+        &'a self,
+        db: &'a mut Connection,
+        access: Option<&'a HumanSourceAccess<'a>>,
+    ) -> anyhow::Result<CheckedTransaction<'a>> {
+        match access {
+            None => self.begin_checked(db),
+            Some(access) => self.begin_checked_scoped(db, access, StoreOperationClass::Business),
+        }
+    }
+
     /// Compute, without effect, the next segment the policy admits.
     pub fn audit_retention_plan(
         &self,
+        policy: &AuditRetentionPolicyV1,
+        now: DateTime<Utc>,
+        through_seq: Option<i64>,
+        kept_positions: &BTreeSet<i64>,
+    ) -> anyhow::Result<PlannedRetentionV1> {
+        self.audit_retention_plan_with(None, policy, now, through_seq, kept_positions)
+    }
+
+    /// The same plan on an owned native source, read under its epoch.
+    pub(crate) fn audit_retention_plan_scoped(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        policy: &AuditRetentionPolicyV1,
+        now: DateTime<Utc>,
+        through_seq: Option<i64>,
+        kept_positions: &BTreeSet<i64>,
+    ) -> anyhow::Result<PlannedRetentionV1> {
+        self.audit_retention_plan_with(Some(access), policy, now, through_seq, kept_positions)
+    }
+
+    fn audit_retention_plan_with(
+        &self,
+        access: Option<&HumanSourceAccess<'_>>,
         policy: &AuditRetentionPolicyV1,
         now: DateTime<Utc>,
         through_seq: Option<i64>,
@@ -662,7 +715,7 @@ impl Store {
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
-        let tx = self.begin_checked(&mut db)?;
+        let tx = self.retention_transaction(&mut db, access)?;
         let work = plan_in(self, &tx, policy, now, through_seq, kept_positions)?;
         self.commit_checked(tx)?;
         Ok(work.planned)
@@ -674,12 +727,33 @@ impl Store {
         &self,
         request: &RetentionApplyRequest<'_>,
     ) -> anyhow::Result<RetentionReceiptV1> {
+        self.apply_audit_retention_with(None, request)
+    }
+
+    /// The same apply on an owned native source. Reclaiming rewrites the live
+    /// store, so it requires the owner's write epoch, never a read epoch.
+    pub(crate) fn apply_audit_retention_scoped(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        request: &RetentionApplyRequest<'_>,
+    ) -> anyhow::Result<RetentionReceiptV1> {
+        if !matches!(access, HumanSourceAccess::Write { .. }) {
+            return Err(ReviewAccessFailure::WriteEpochRequired.into());
+        }
+        self.apply_audit_retention_with(Some(access), request)
+    }
+
+    fn apply_audit_retention_with(
+        &self,
+        access: Option<&HumanSourceAccess<'_>>,
+        request: &RetentionApplyRequest<'_>,
+    ) -> anyhow::Result<RetentionReceiptV1> {
         request.policy.validate()?;
         let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
-        let tx = self.begin_checked(&mut db)?;
+        let tx = self.retention_transaction(&mut db, access)?;
         if let Some(receipt) = confirm_apply(&tx, request)? {
             return Ok(receipt);
         }
@@ -982,11 +1056,44 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
         self.backing.verify(&tx)?;
-        let (namespace, genesis_seq, genesis_hash) = control_genesis(&tx)?;
-        let (base, _) = ledger::base(&tx)?;
-        let (head, _) = audit_head(&tx)?;
+        let default_last = i64::try_from(integrity.event_count)?;
+        let exported = self.export_in(
+            &tx,
+            archive_dir,
+            first_seq,
+            last_seq.unwrap_or(default_last),
+        )?;
+        drop(tx);
+        exported.confirm()
+    }
+
+    /// The same export from an owned native source. The checked transaction
+    /// verifies the source and the live chain before the range is read.
+    pub(crate) fn export_audit_archive_scoped(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        archive_dir: &Path,
+        first_seq: Option<i64>,
+        last_seq: Option<i64>,
+    ) -> anyhow::Result<ArchiveSummaryV1> {
+        let exported = self.with_modern_read(access, |tx| {
+            let (head, _) = audit_head(tx)?;
+            self.export_in(tx, archive_dir, first_seq, last_seq.unwrap_or(head))
+        })?;
+        exported.confirm()
+    }
+
+    fn export_in(
+        &self,
+        tx: &Connection,
+        archive_dir: &Path,
+        first_seq: Option<i64>,
+        last: i64,
+    ) -> anyhow::Result<Exported> {
+        let (namespace, genesis_seq, genesis_hash) = control_genesis(tx)?;
+        let (base, _) = ledger::base(tx)?;
+        let (head, _) = audit_head(tx)?;
         let first = first_seq.unwrap_or(base + 1);
-        let last = last_seq.unwrap_or(i64::try_from(integrity.event_count)?);
         if first <= base || first < 1 || last < first || last > head {
             return Err(RetentionFailure::new(
                 code::RANGE_INVALID,
@@ -1035,21 +1142,11 @@ impl Store {
             policy_sha256: None,
             created_at: format_time(Utc::now()),
         })?;
-        drop(tx);
-        let reopened = read_archive(&written.path, |_, _| Ok(()))?;
-        if reopened.manifest_sha256 != written.manifest_sha256
-            || written.manifest.event_count != last - first + 1
-        {
-            return Err(failure(
-                code::ARCHIVE_UNVERIFIED,
-                "the written export differs from the live range",
-            ));
-        }
-        Ok(ArchiveSummaryV1::of(
-            &written.path,
-            &written.manifest,
-            &written.manifest_sha256,
-        ))
+        Ok(Exported {
+            written,
+            first,
+            last,
+        })
     }
 
     /// Read the verified head and its retention accounting from the same owned snapshot.
@@ -1106,16 +1203,45 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
         self.backing.verify(&tx)?;
-        let (head, head_hash) = audit_head(&tx)?;
-        let rows = ledger::segments(&tx)?;
-        let ledger = ledger_of(&tx)?;
+        let chain = if integrity.valid {
+            Ok(())
+        } else {
+            Err(RetentionFailure::new(
+                code::AUDIT_CHAIN_INVALID,
+                "the live audit chain does not verify",
+            )
+            .with("integrity_error", integrity.error.clone()))
+        };
+        self.verify_report(&tx, archives, chain)
+    }
+
+    /// The same verification from an owned native source. Its checked
+    /// transaction refuses a live chain that does not verify before any
+    /// archive is read, so the report starts from a verified head.
+    pub(crate) fn verify_audit_archives_scoped(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        archives: &[PathBuf],
+    ) -> anyhow::Result<RetentionVerificationV1> {
+        self.with_modern_read(access, |tx| self.verify_report(tx, archives, Ok(())))
+    }
+
+    fn verify_report(
+        &self,
+        tx: &Connection,
+        archives: &[PathBuf],
+        chain: Result<(), RetentionFailure>,
+    ) -> anyhow::Result<RetentionVerificationV1> {
+        let (head, head_hash) = audit_head(tx)?;
+        let rows = ledger::segments(tx)?;
+        let ledger = ledger_of(tx)?;
         let mut report = RetentionVerificationV1 {
             format: VERIFICATION_FORMAT,
             verdict: "refused",
             tenant_id: self.tenant_id.clone(),
             live_head_seq: head,
             live_head_hash: head_hash,
-            stored_events: ledger::stored_events(&tx, head)?,
+            stored_events: ledger::stored_events(tx, head)?,
             segments: ledger.segments,
             segments_verified: 0,
             archived_through_seq: ledger.archived_through_seq,
@@ -1125,15 +1251,7 @@ impl Store {
             failure: None,
             limits: VERIFICATION_LIMITS.to_vec(),
         };
-        let outcome = if integrity.valid {
-            verify_in(self, &tx, &rows, archives, &mut report)
-        } else {
-            Err(RetentionFailure::new(
-                code::AUDIT_CHAIN_INVALID,
-                "the live audit chain does not verify",
-            )
-            .with("integrity_error", integrity.error.clone()))
-        };
+        let outcome = chain.and_then(|()| verify_in(self, tx, &rows, archives, &mut report));
         match outcome {
             Ok(()) => report.verdict = "verified",
             Err(refusal) => {
@@ -1145,6 +1263,32 @@ impl Store {
             }
         }
         Ok(report)
+    }
+}
+
+/// An export written in its transaction, confirmed by reading it back.
+struct Exported {
+    written: WrittenArchive,
+    first: i64,
+    last: i64,
+}
+
+impl Exported {
+    fn confirm(self) -> anyhow::Result<ArchiveSummaryV1> {
+        let reopened = read_archive(&self.written.path, |_, _| Ok(()))?;
+        if reopened.manifest_sha256 != self.written.manifest_sha256
+            || self.written.manifest.event_count != self.last - self.first + 1
+        {
+            return Err(failure(
+                code::ARCHIVE_UNVERIFIED,
+                "the written export differs from the live range",
+            ));
+        }
+        Ok(ArchiveSummaryV1::of(
+            &self.written.path,
+            &self.written.manifest,
+            &self.written.manifest_sha256,
+        ))
     }
 }
 

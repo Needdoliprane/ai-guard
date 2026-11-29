@@ -38,6 +38,9 @@ pub mod code {
     pub const CAPABILITY_MISSING: &str = "retention_capability_missing";
     pub const CAPABILITY_PRESENT: &str = "retention_capability_present";
     pub const FORMAT_UNSUPPORTED: &str = "retention_requires_format";
+    /// A native V1 store (format 15 or 16) carries the capability from its
+    /// creation; `install` never alters it and plan/apply use the owned sources.
+    pub const NATIVE_STORE: &str = "retention_native_store";
     pub const POLICY_INVALID: &str = "policy_invalid";
     pub const PLAN_MISMATCH: &str = "plan_mismatch";
     pub const NOTHING_TO_RECLAIM: &str = "nothing_to_reclaim";

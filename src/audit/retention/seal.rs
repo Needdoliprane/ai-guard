@@ -18,7 +18,7 @@
 use super::failure::{RetentionFailure, code};
 use crate::{
     audit::{
-        Store, audit_head,
+        HumanSourceAccess, Store, audit_head,
         control::{
             self,
             supervision::{Input, Record},
@@ -200,9 +200,32 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
         self.backing.verify(&tx)?;
+        self.select_sealed_in(&tx, worker_id, broker_head)
+    }
+
+    /// The same read-only selection from an owned native source, inside the
+    /// checked snapshot of its epoch. A pending export or an incomplete
+    /// closure refuses exactly as on the historical entry.
+    pub(crate) fn select_sealed_worker_scoped(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        worker_id: &str,
+        broker_head: &SealBrokerHeadV1,
+    ) -> anyhow::Result<SealedWorkerSelectionV1> {
+        self.with_modern_read(access, |tx| {
+            self.select_sealed_in(tx, worker_id, broker_head)
+        })
+    }
+
+    fn select_sealed_in(
+        &self,
+        tx: &Connection,
+        worker_id: &str,
+        broker_head: &SealBrokerHeadV1,
+    ) -> anyhow::Result<SealedWorkerSelectionV1> {
         // One validated snapshot: the live chain, then the complete control
         // and supervision replay that proves every projection from the audit.
-        let integrity = Self::check_integrity(&tx)?;
+        let integrity = Self::check_integrity(tx)?;
         if !integrity.valid {
             return Err(RetentionFailure::new(
                 code::AUDIT_CHAIN_INVALID,
@@ -211,8 +234,8 @@ impl Store {
             .with("integrity_error", integrity.error.clone())
             .into());
         }
-        control::validate(&tx)?;
-        let (head_seq, head_hash) = audit_head(&tx)?;
+        control::validate(tx)?;
+        let (head_seq, head_hash) = audit_head(tx)?;
 
         let snapshot: Option<String> = tx
             .query_row(
@@ -259,7 +282,7 @@ impl Store {
         // The broker Full journal head of the same operation.
         check_broker_head(broker_head, &worker)?;
 
-        let mutations = mutations_of(&tx, worker_id)?;
+        let mutations = mutations_of(tx, worker_id)?;
         // Any export grant leaves the closure incomplete: the export
         // destination has no confirmed publication yet.
         if let Some(export) = mutations.iter().find(|m| m.action == "export_request") {
@@ -283,7 +306,7 @@ impl Store {
             .iter()
             .find(|m| m.action == "armed_start_claim" && m.operation_id == start_operation)
             .ok_or_else(|| incomplete("start_claim_missing"))?;
-        let (_, _, claim_event) = event_at(&tx, start_claim.seq)?;
+        let (_, _, claim_event) = event_at(tx, start_claim.seq)?;
         let claim_record: Record = serde_json::from_value(claim_event.data.clone())?;
         let Input::WorkerClaim(claim_request) = claim_record.input else {
             return Err(incomplete("start_claim_missing").into());
@@ -292,7 +315,7 @@ impl Store {
             return Err(incomplete("cleanup_unconfirmed").into());
         }
         // The admission receipt carries the exact decision receipt.
-        let (_, _, admission_event) = event_at(&tx, admission.seq)?;
+        let (_, _, admission_event) = event_at(tx, admission.seq)?;
         let admission_record: Record = serde_json::from_value(admission_event.data.clone())?;
         let linked_decision = admission_record
             .worker_record
@@ -306,7 +329,7 @@ impl Store {
         // Helper cleanups, decoded once from their audited receipts.
         let mut helper_cleanups = Vec::new();
         for mutation in mutations.iter().filter(|m| m.action == "helper_cleanup") {
-            let (_, _, event) = event_at(&tx, mutation.seq)?;
+            let (_, _, event) = event_at(tx, mutation.seq)?;
             let record: Record = serde_json::from_value(event.data.clone())?;
             if let Input::HelperCleanup(request) = record.input {
                 helper_cleanups.push(*request);
@@ -315,7 +338,7 @@ impl Store {
 
         // The decision receipt links to an allowed decision event.
         let (decision_kind, decision_hash, decision_event) =
-            event_at(&tx, worker.receipt.audit_seq)?;
+            event_at(tx, worker.receipt.audit_seq)?;
         if decision_kind != "security.decision" || decision_hash != worker.receipt.audit_hash {
             return Err(incomplete("decision_receipt_diverges").into());
         }
@@ -488,7 +511,7 @@ impl Store {
             references.push(reference);
         }
         // Revalidate the Store head under the same snapshot before returning.
-        let (final_seq, final_hash) = audit_head(&tx)?;
+        let (final_seq, final_hash) = audit_head(tx)?;
         if final_seq != head_seq || final_hash != head_hash {
             return Err(RetentionFailure::new(
                 code::SEAL_HEAD_DRIFT,
