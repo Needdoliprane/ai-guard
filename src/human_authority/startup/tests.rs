@@ -302,8 +302,8 @@ fn native_store16_cold_preflight_preserves_the_main_and_all_companion_names() ->
                 "native SQLite16 preflight requires a cold rollback SQLite16 header"
             ),
             _ => assert_eq!(
-                error.to_string(),
-                "native SQLite16 preflight requires absent SQLite companions"
+                error.downcast_ref(),
+                Some(&NativeStore16StartupRefusal::SqliteCompanionPresent)
             ),
         }
         assert!(

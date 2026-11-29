@@ -329,10 +329,10 @@ impl<'a> ColdNative16Main<'a> {
         )?;
         for suffix in ["-wal", "-shm", "-journal"] {
             let name = format!("{}{suffix}", binding.file_name);
-            anyhow::ensure!(
-                parent.private_entry(OsStr::new(&name))?.is_none(),
-                "native SQLite16 preflight requires absent SQLite companions"
-            );
+            if parent.private_entry(OsStr::new(&name))?.is_some() {
+                // A typed refusal: the gateway prints it with its recovery.
+                return Err(NativeStore16StartupRefusal::SqliteCompanionPresent.into());
+            }
         }
         Ok(())
     }

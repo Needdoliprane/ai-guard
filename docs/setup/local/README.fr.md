@@ -421,7 +421,7 @@ La copie exclut des noms sensibles connus et des répertoires de dépendances/ca
 | Pile indisponible, ou `named operator access was not confirmed within 45 seconds` | Consulter `ps` et les journaux bornés du projet Compose choisi. Vérifier les deux ports hôte et l’identité nominative retournée par chaque service. Pour arrêter la pile après un démarrage en erreur, utiliser `down` avec le même nom, la même configuration, la même source et les mêmes options moteur. [Consulter une pile CLI](#cli-up-stack) |
 | HTTP 429 via l'ingress | Distinguer les [budgets de lecture/échange](#bornes-du-relais-http) des quotas amont à l'aide du message retourné. Réduire les requêtes parallèles et réessayer une lecture lorsque la capacité est disponible. Vérifier la session enregistrée avant de répéter un lancement. |
 | HTTP 408 ou 413 pendant l'envoi d'un corps | Vérifier les délais de 5 secondes au total/2 secondes sans fragment et la limite de 256 Kio. Réduire le contenu ou corriger l'émetteur bloqué ; modifier le fichier dotenv ne relève pas ces bornes. |
-| Démarrage du gateway owned refusé après un arrêt brutal, avec un fichier `<store>.sqlite-journal` à côté d'une base Store16 | Une écriture interrompue a laissé son journal de rollback. Suivre [journal d'un Store16 après une écriture interrompue](#store16-hot-journal) ; ne jamais supprimer ce journal. |
+| Démarrage du gateway owned refusé avec `Native SQLite16 startup found a SQLite journal, WAL or shared-memory file next to a tenant Store.` | Si seul `<store>.sqlite-journal` est présent, une écriture interrompue a laissé son journal de rollback : suivre [journal d'un Store16 après une écriture interrompue](#store16-hot-journal) ; ne jamais supprimer ce journal. |
 | HTTP 503 avec pénurie de descripteurs d'audit (`EMFILE`/`ENFILE`) | Conserver la session et l'identité de l'opération. Une fois les descripteurs disponibles, reprendre une lecture autorisée qui atteint la validation du Store ; consulter la [reprise des descripteurs d'audit](#reprise-des-descripteurs-daudit) avant de rejouer une mutation. |
 | Non authentifié ou interdit | Se reconnecter avec l'identité et le tenant/périmètre autorisés. Ne pas remplacer une permission utilisateur manquante par une clé runner. |
 | Refus de politique ou review | Lire le motif et le périmètre demandé. Adapter la demande ou obtenir une approbation pour cette demande exacte. |
@@ -573,13 +573,13 @@ La conservation et son message ont été exercés avec des processus de fixture 
 
 ### Journal d'un Store16 après une écriture interrompue
 
-Un Store16 natif garde le journal de rollback de SQLite (mode `DELETE`), car chaque démarrage owned le lit d'abord à froid et refuse tout fichier compagnon SQLite. Si le gateway ou l'hôte s'arrête pendant une écriture, SQLite laisse le journal de la transaction non validée, `<store>.sqlite-journal`, à côté de la base. Le démarrage owned suivant refuse alors avant d'ouvrir le moindre writer. Le gateway affiche son refus générique :
+Un Store16 natif garde le journal de rollback de SQLite (mode `DELETE`), car chaque démarrage owned le lit d'abord à froid et refuse tout fichier compagnon SQLite. Si le gateway ou l'hôte s'arrête pendant une écriture, SQLite laisse le journal de la transaction non validée, `<store>.sqlite-journal`, à côté de la base. Le démarrage owned suivant refuse alors avant d'ouvrir le moindre writer, et le gateway affiche (message en anglais) :
 
 ```text
-Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks.
+Native SQLite16 startup found a SQLite journal, WAL or shared-memory file next to a tenant Store. Stop every consumer, preserve the files and follow the documented recovery before restarting.
 ```
 
-La cause relevée par le démarrage, que le gateway n'affiche pas encore, est `native SQLite16 preflight requires absent SQLite companions`. Le cas se reconnaît au fichier journal présent à côté d'une base Store16 sans fichiers `-wal` ni `-shm`. ai-guard ne le répare pas automatiquement. Le journal contient les pages d'origine qui annulent la transaction interrompue : le supprimer, le renommer ou le tronquer seul corrompt la base. Reprendre à la main :
+Le même refus désigne un fichier `-wal` ou `-shm` ; cette procédure ne couvre que le cas où `<store>.sqlite-journal` est le seul compagnon d'une base Store16. ai-guard ne le répare pas automatiquement. Le journal contient les pages d'origine qui annulent la transaction interrompue : le supprimer, le renommer ou le tronquer seul corrompt la base. Reprendre à la main :
 
 1. Arrêter le gateway et tout processus qui peut ouvrir les bases de l'installation (brokers, commandes de maintenance, sauvegardes), suspendre leurs redémarrages automatiques et vérifier qu'aucun processus ne garde les fichiers, par exemple avec `lsof /chemin/vers/<store>.sqlite`.
 2. Sous le compte propriétaire des fichiers, copier ensemble la base et son journal dans un nouveau répertoire privé, et relever leur SHA-256 (`shasum -a 256` sous macOS) :

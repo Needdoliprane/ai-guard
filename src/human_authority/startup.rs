@@ -160,6 +160,9 @@ fn check_setup_publication(
 pub enum NativeStore16StartupRefusal {
     AttributedReplayRequired,
     AuthenticationPreflightUnavailable,
+    /// A `-journal`, `-wal` or `-shm` file sits next to a tenant Store16, for
+    /// example the rollback journal of a write interrupted by a crash.
+    SqliteCompanionPresent,
 }
 
 impl std::fmt::Display for NativeStore16StartupRefusal {
@@ -170,6 +173,9 @@ impl std::fmt::Display for NativeStore16StartupRefusal {
             }
             Self::AuthenticationPreflightUnavailable => {
                 "Native SQLite16 startup with Auth5 requires a read-only authentication preflight."
+            }
+            Self::SqliteCompanionPresent => {
+                "Native SQLite16 startup found a SQLite journal, WAL or shared-memory file next to a tenant Store. Stop every consumer, preserve the files and follow the documented recovery before restarting."
             }
         })
     }

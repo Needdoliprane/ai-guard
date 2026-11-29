@@ -805,3 +805,22 @@ fn owned_tenants_load_private_role_files_without_opening_the_store() {
     assert!(load_owned_tenants(&registry).is_err());
     assert_eq!(fs::read_dir(root).unwrap().count(), 3);
 }
+
+/// G05 store16-open: a typed Store16 startup refusal reaches the operator
+/// with its own text, even behind context; any other refusal stays generic.
+#[test]
+fn owned_startup_refusal_prints_the_typed_store16_cause() {
+    let typed = anyhow::Error::new(NativeStore16StartupRefusal::SqliteCompanionPresent)
+        .context("native SQLite16 preflight");
+    assert_eq!(
+        owned_startup_refused(typed).to_string(),
+        NativeStore16StartupRefusal::SqliteCompanionPresent.to_string()
+    );
+    let other = owned_startup_refused(anyhow::anyhow!("private detail"));
+    assert!(
+        other
+            .to_string()
+            .starts_with("Owned human startup refused.")
+    );
+    assert!(!other.to_string().contains("private detail"));
+}
