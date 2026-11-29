@@ -47,6 +47,11 @@ fn capacity_plan() -> AuthenticationCapacityPlanV1 {
         version: 1,
         // G remains17: genesis + plan + A8 + B4 + unscoped3. Each admitted
         // session holds its close: two records and its sized close entries.
+        // Records are the limit under test (A 8, B 4); each byte part stays
+        // well above its worst case so that bytes never are: one outstanding
+        // 32,768-byte terminal promise, the session's held close (two sized
+        // entries of a few kilobytes for these identities) and the part's own
+        // entries.
         unscoped: AuthenticationCapacityV1 {
             max_records: 3,
             max_serialized_bytes: 36_000,
@@ -140,6 +145,8 @@ impl Fixture {
             });
         let policy = AuthenticationAuditPolicyV1 {
             max_records: RECORD_LIMIT,
+            // 512 KiB covers the three parts above (316,000 bytes) plus the
+            // genesis and plan records, as the plan's install requires.
             max_serialized_bytes: 524_288,
             approved_clients: ["web-public", "cli-public"]
                 .map(|client_id| ApprovedAuthenticationClientV1 {

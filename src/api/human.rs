@@ -552,8 +552,6 @@ enum OwnedBearer {
     LocalOnly,
     LocalOrAdmittedOidc,
 }
-/// Mount point of `routes()` in the gateway router.
-const HUMAN_API_PREFIX: &str = super::API_PREFIX;
 const IDENTITY_ROUTE: &str = "/human/identity";
 const RESOURCES_ROUTE: &str = "/human/resources";
 const SESSION_PREPARE_ROUTE: &str = "/human/owned/sessions/prepare";
@@ -573,7 +571,7 @@ pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 5] = [
     (axum::http::Method::POST, SESSION_LAUNCH_ROUTE),
 ];
 fn owned_oidc_route(method: &axum::http::Method, matched: &str) -> bool {
-    matched.strip_prefix(HUMAN_API_PREFIX).is_some_and(|path| {
+    matched.strip_prefix(super::API_PREFIX).is_some_and(|path| {
         OWNED_OIDC_ROUTES
             .iter()
             .any(|(allowed, route)| allowed == method && *route == path)

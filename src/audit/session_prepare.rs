@@ -513,13 +513,8 @@ impl Store {
         Ok(target_receipt(command, &stored, hash, false))
     }
 
-    /// Retain one nominative launch preparation on the owned source under its
-    /// write epoch. The transaction revalidates Store authority, the personal
-    /// launch context, the authorized catalog target, its revision and the
-    /// deadline before the mandatory audit event and the preparation row commit
-    /// together. Prepare creates no grant, reservation or claim. An exact replay
-    /// returns the original receipt to the still-authorized initiator. Divergent
-    /// intent under the same operation is a conflict; revocation closes the replay.
+    /// Test-only: `modern_session_launch_prepare_guarded` with a guard that
+    /// always admits.
     #[cfg(test)]
     pub(crate) fn modern_session_launch_prepare(
         &self,
@@ -534,8 +529,19 @@ impl Store {
         })
     }
 
-    /// `modern_session_launch_prepare` whose caller re-proves its live session
-    /// and context immediately before COMMIT, after every Store validation.
+    /// Retain one nominative launch preparation on the owned source under its
+    /// write epoch. The transaction revalidates Store authority, the personal
+    /// launch context, the authorized catalog target, its revision and the
+    /// deadline before the mandatory audit event and the preparation row commit
+    /// together. Prepare creates no grant, reservation or claim. An exact replay
+    /// returns the original receipt to the still-authorized initiator. Divergent
+    /// intent under the same operation is a conflict; revocation closes the replay.
+    ///
+    /// `still_authorized` is the caller's guard: it runs once, after every
+    /// Store validation and immediately before COMMIT, and re-proves the
+    /// caller's live session and context. Its refusal rolls the whole
+    /// transaction back without latching the Store, and the caller receives
+    /// it; nothing is committed.
     pub(crate) fn modern_session_launch_prepare_guarded(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
@@ -634,20 +640,8 @@ impl Store {
         Ok((preparation_receipt(request, &stored, false), None))
     }
 
-    /// Commit one retained preparation as a real nominative session launch on
-    /// the owned source under its write epoch. The identity-authority transaction
-    /// revalidates Store authority, the personal launch context, the exact retained
-    /// preparation (initiator, membership, fingerprint, deadline) and the current
-    /// catalog target before any effect. It then appends the mandatory launch audit
-    /// event, creates the nominative session grant through the existing identity
-    /// grant producer, and retains the conversation binding — all atomically.
-    /// The still-authorized initiator can replay the exact committed intent.
-    /// Divergent intent under the same operation is a conflict. A source/config
-    /// change or an expired preparation closes a new launch; revocation closes both.
-    ///
-    /// This proves the durable launch authority and grant. The supervised worker
-    /// admission and the runtime-observed start are the broker's separate effect,
-    /// reconciled against this binding; they are not fabricated here.
+    /// Test-only: `modern_session_launch_guarded` with a guard that always
+    /// admits.
     #[cfg(test)]
     pub(crate) fn modern_session_launch(
         &self,
@@ -662,8 +656,26 @@ impl Store {
         })
     }
 
-    /// `modern_session_launch` whose caller re-proves its live session and
-    /// context immediately before COMMIT, after every Store validation.
+    /// Commit one retained preparation as a real nominative session launch on
+    /// the owned source under its write epoch. The identity-authority transaction
+    /// revalidates Store authority, the personal launch context, the exact retained
+    /// preparation (initiator, membership, fingerprint, deadline) and the current
+    /// catalog target before any effect. It then appends the mandatory launch audit
+    /// event, creates the nominative session grant through the existing identity
+    /// grant producer, and retains the conversation binding — all atomically.
+    /// The still-authorized initiator can replay the exact committed intent.
+    /// Divergent intent under the same operation is a conflict. A source/config
+    /// change or an expired preparation closes a new launch; revocation closes both.
+    ///
+    /// This proves the durable launch authority and grant. The supervised worker
+    /// admission and the runtime-observed start are the broker's separate effect,
+    /// reconciled against this binding; they are not fabricated here.
+    ///
+    /// `still_authorized` is the caller's guard: it runs once, after every
+    /// Store validation and immediately before COMMIT, and re-proves the
+    /// caller's live session and context. Its refusal rolls the whole
+    /// transaction back without latching the Store (no launch row, grant or
+    /// audit event), and the caller receives it.
     pub(crate) fn modern_session_launch_guarded(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
