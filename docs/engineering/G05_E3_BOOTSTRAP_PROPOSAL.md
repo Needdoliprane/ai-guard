@@ -10,6 +10,46 @@ Le broker Rust de confiance possède le canal et l’autorité de libération po
 
 Le broker inscrit le marqueur durable avant le signal unique. STOP, perte d’autorité ou doute sur la livraison conduisent à l’arrêt ou à la réconciliation du même conteneur. L’échéance originale reste applicable. Le reçu historique SQLite reste rejouable et n’autorise aucun signal.
 
+## Attribution à l’admission dans une source owned
+
+L’arbitrage du 25 novembre retient l’attribution à la réservation
+et le claim consommé pour la retrouver à l’ouverture. Sur `85a4a0fa`,
+le transport owned authentifie le broker pour les sept opérations
+de présence et de supervision. La réservation supervisée reçoit
+seulement l’identité du runner. Les deux entrées produisent donc
+des preuves distinctes que le reçu d’admission actuel ne réunit pas.
+[Décision E3 en mode owned](DECISIONS.md#g05e3--autorité-de-louverture-en-mode-owned)
+
+**Proposition soumise.** Ajouter une opération owned de réservation
+explicitement habilitée pour le tenant, avec validation du droit
+d’exécution et du grant de la session. Le port de présence garde
+son périmètre. L’autre raccord possible consiste à joindre à la
+route du contrôle une preuve du broker liée à l’opération et
+revalidable au commit. La route actuelle devrait alors accepter et
+vérifier cette preuve en plus de l’autorité du runner. Une opération
+owned dédiée réutilise directement la validation du sujet du broker
+et limite l’extension à la réservation.
+
+Une seule opération du Store réserve ou restitue le reçu exact.
+Sous l’epoch de la source, elle revalide le sujet et le grant, applique
+la décision d’exécution et engage atomiquement le quota et
+l’attribution. L’événement versionné dans `worker_mutations` lie
+tenant, namespace, broker et incarnation à l’opération, au worker,
+à la tentative et à l’autorité runtime. Il conserve les révisions
+vérifiées et l’empreinte du reçu. Le rejeu autorisé restitue la même
+séquence et la même empreinte. Une divergence renvoie un conflit.
+L’attribution des anciens événements reste `unknown`.
+
+Sur deux bases neuves de formats 14 et 15, vérifier la réservation,
+la réouverture et la relecture du même reçu par le claim. Une
+révocation avant commit ou avant le premier claim ferme l’opération
+concernée. Les demandes hors tenant et celles présentées par une autre
+incarnation sont refusées avec la tête et le quota intacts. Avant
+activation du format d’événement, vérifier le refus d’un ancien
+lecteur à l’ouverture de la source. L’ouverture E3 retrouve ensuite
+le reçu par `start_operation_id` puis respecte l’ordre des ACK et
+de l’intention durable défini par l’arbitrage.
+
 ## Raccordement Docker et Podman à vérifier
 
 Le registre opérateur doit autoriser explicitement `broker_proxy_v1`
