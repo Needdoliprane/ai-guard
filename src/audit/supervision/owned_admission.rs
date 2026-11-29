@@ -341,15 +341,17 @@ pub(in crate::audit) fn require_presenter(
 }
 
 /// The settlement presenter is the reservation's broker: its authenticated
-/// incarnation, or a revocation of that broker recorded before `before_seq`
-/// (its registry operation at that event, whose result is revoked); or a
-/// local operator once that incarnation could no longer present before
+/// incarnation; or the revocation of that broker that began its current
+/// revoked span at `before_seq`, strictly after `reservation_seq` (its
+/// latest registry operation before `before_seq`, whose result is revoked);
+/// or a local operator once that incarnation could no longer present before
 /// `before_seq`. The operator's membership is revalidated in the settling
 /// transaction only, like the session grant of a reservation.
 pub(in crate::audit) fn require_settlement_presenter(
     db: &Connection,
     settlement: &OwnedSettlementV1,
     attribution: &OwnedReservationAttributionV1,
+    reservation_seq: i64,
     before_seq: i64,
 ) -> anyhow::Result<()> {
     match &settlement.presenter {
@@ -363,18 +365,18 @@ pub(in crate::audit) fn require_settlement_presenter(
             operation_id,
             event_seq,
         } => {
-            invalid(*event_seq < before_seq)?;
-            let row: Option<(String, String)> = db
+            invalid(reservation_seq < *event_seq && *event_seq < before_seq)?;
+            let row: Option<(String, i64, String)> = db
                 .query_row(
-                    "SELECT broker_id,result_json FROM broker_registry_operations
-                     WHERE operation_id=?1 AND event_seq=?2",
-                    params![operation_id, event_seq],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    "SELECT operation_id,event_seq,result_json FROM broker_registry_operations
+                     WHERE broker_id=?1 AND event_seq<?2 ORDER BY event_seq DESC LIMIT 1",
+                    params![&attribution.broker_id, before_seq],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            let (broker_id, result) = row.ok_or(ControlFailure::InvalidRequest)?;
+            let (latest_op, latest_seq, result) = row.ok_or(ControlFailure::InvalidRequest)?;
             let broker: BrokerV1 = serde_json::from_str(&result)?;
-            invalid(broker_id == attribution.broker_id && broker.revoked)
+            invalid(latest_op == *operation_id && latest_seq == *event_seq && broker.revoked)
         }
         OwnedSettlementPresenterV1::Operator { principal, .. } => invalid(
             matches!(

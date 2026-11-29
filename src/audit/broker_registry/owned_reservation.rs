@@ -204,22 +204,6 @@ impl SettlementWork for bool {
     }
 }
 
-/// The worker a settlement names; an absent worker is `NotFound`.
-fn load_worker_for_settlement(
-    db: &Connection,
-    worker_id: &str,
-) -> anyhow::Result<crate::control::WorkerV1> {
-    let snapshot: Option<String> = db
-        .query_row(
-            "SELECT snapshot_json FROM workers WHERE worker_id=?1",
-            [worker_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let snapshot = snapshot.ok_or(ControlFailure::NotFound)?;
-    Ok(serde_json::from_str(&snapshot)?)
-}
-
 /// Any durable execution step of `worker_id` beyond its reservation: an
 /// execution arm, a helper claim (export or final scan included) or a
 /// Kubernetes effect step. A worker with one is never settled by a
@@ -641,7 +625,9 @@ impl Store {
                     return Err(Step::Refused(Refusal::FormatNotAdmitted));
                 }
                 owned_admission::require_operator(tx, &self.tenant_id, operator).map_err(fail)?;
-                let worker = load_worker_for_settlement(tx, &request.worker_id).map_err(fail)?;
+                let worker = crate::audit::control::load_worker(tx, &request.worker_id)
+                    .and_then(|worker| worker.ok_or_else(|| ControlFailure::NotFound.into()))
+                    .map_err(fail)?;
                 let (_, record) = owned_admission::worker_attribution(tx, &worker)
                     .map_err(fail)?
                     .ok_or(Step::Refused(Refusal::StateConflict))?;
@@ -772,7 +758,8 @@ impl Store {
         tx: &CheckedTransaction<'_>,
         worker_id: &str,
     ) -> anyhow::Result<Option<OwnedSettlementV1>> {
-        let worker = load_worker_for_settlement(tx, worker_id)?;
+        let worker =
+            crate::audit::control::load_worker(tx, worker_id)?.ok_or(ControlFailure::NotFound)?;
         if worker.state != crate::control::WorkerStateV1::Reserved
             || !worker.quota_held
             || worker.attempt.create_operation_id.is_some()

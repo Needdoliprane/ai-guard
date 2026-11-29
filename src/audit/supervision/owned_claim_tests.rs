@@ -12,7 +12,7 @@ use crate::{
             FAIL_REVOKED_SETTLEMENT, OwnedSettlementDiagnosticV1,
             tests::{
                 OwnedReservationSetupForTest, REINCARNATED_BEARER, ROTATED_BEARER, Revocation,
-                request as owned_request, settlement,
+                engaged_subject, recorded, request as owned_request, reserve, settlement,
             },
         },
     },
@@ -739,6 +739,19 @@ fn native_store15_reserved_worker_settles_after_restart() {
     setup.native.activate();
 }
 
+/// The event sequence of the latest worker mutation of `worker_id` in tenant A
+/// (whether recorded as a supervision record or as a worker transition).
+fn latest_worker_mutation_seq(setup: &OwnedReservationSetupForTest, worker_id: &str) -> i64 {
+    let db = setup.native.store("A").db.lock().unwrap();
+    db.query_row(
+        "SELECT event_seq FROM worker_mutations
+         WHERE worker_id=?1 ORDER BY event_seq DESC LIMIT 1",
+        [worker_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
 /// The latest supervision record of `worker_id` in tenant A.
 fn latest_record(setup: &OwnedReservationSetupForTest, worker_id: &str) -> (i64, Record) {
     let db = setup.native.store("A").db.lock().unwrap();
@@ -987,7 +1000,7 @@ fn assert_startup_never_settles(started: Started) {
     };
     assert_eq!(worker.state, expected, "{started:?}");
     setup.revoke_for_test(Revocation::GrantRevoked);
-    let (last_seq, _) = latest_record(&setup, &worker.worker_id);
+    let last_seq = latest_worker_mutation_seq(&setup, &worker.worker_id);
     setup.native.reopen();
     let before = head(setup.native.bundle());
     let diagnostics = setup.native.bundle().activate_native_execution().unwrap();
@@ -1003,7 +1016,7 @@ fn assert_startup_never_settles(started: Started) {
     );
     assert_eq!(head(setup.native.bundle()), before, "{started:?}");
     assert_eq!(
-        latest_record(&setup, &worker.worker_id).0,
+        latest_worker_mutation_seq(&setup, &worker.worker_id),
         last_seq,
         "{started:?}"
     );
@@ -1354,4 +1367,123 @@ fn native_store15_revoke_report_names_held_then_settled_reservations() {
     assert_eq!(settled.state, WorkerStateV1::Cancelled);
     assert!(!settled.quota_held);
     setup.native.activate();
+}
+
+/// Persist a forged `OwnedSettlement` record directly into the audit log and
+/// worker projections (bypassing write-time validation), assert that
+/// `control::validate` refuses it with `InvalidRequest`, commit the tampered
+/// record and verify that reopening the union refuses the store fail-closed.
+fn assert_replay_refuses_forged_settlement(
+    setup: &mut OwnedReservationSetupForTest,
+    worker: &WorkerV1,
+    settlement: OwnedSettlementV1,
+) {
+    let mut settled = worker.clone();
+    worker_transition::settle_unclaimed(&mut settled, settlement.request.evidence).unwrap();
+    let control_record = ControlRecord {
+        version: 1,
+        operation_id: settlement.request.operation_id.clone(),
+        action: worker_transition::OWNED_SETTLEMENT_ACTION.into(),
+        input_hash: settlement.input_hash().unwrap(),
+        previous_revision: Some(settlement.request.expected_revision),
+        snapshot_hash: Some(content_hash("ai-guard:worker-snapshot:v1", &settled).unwrap()),
+        worker: Some(settled),
+        observation: None,
+        allocation: None,
+        refusal: None,
+        admission_policy: None,
+    };
+    let record = Record::owned_settlement(settlement, Some(control_record));
+    scoped(setup.native.bundle(), |store, access| {
+        let mut db = store.db.lock().unwrap();
+        let tx = store
+            .begin_checked_scoped(&mut db, access, StoreOperationClass::Business)
+            .unwrap();
+        store.persist_supervision_record(&tx, &record).unwrap();
+        let error = validate(&tx).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ControlFailure>(),
+            Some(&ControlFailure::InvalidRequest),
+            "{error:#}"
+        );
+        store.commit_checked(tx).unwrap();
+    });
+    assert!(setup.native.try_reopen().is_err());
+}
+
+/// Replay regression for stale revocations after a re-grant:
+/// - A valid settlement before a later re-grant (`Grant(I1) -> Reserve(W1) ->
+///   Revoke(R1, settles W1) -> Re-grant(I2)`) keeps replaying cleanly at reopen.
+/// - A forged settlement on a post-regrant worker (`Reserve(W2)` under `I2`)
+///   citing pre-regrant revocation `R1` is refused by `control::validate` and
+///   at reopen.
+/// - A forged settlement on a pre-regrant worker (`W1`, held across `R1`)
+///   citing `R1` after `Re-grant(I2)` is also refused by `control::validate`
+///   and at reopen because the broker is no longer revoked at the settlement.
+#[test]
+fn native_store15_replay_refuses_stale_revocation_after_regrant() {
+    let (mut setup, _) = Store::owned_reservation_reserved_for_test();
+    let r1 = setup.revoke_settling_for_test();
+    assert_eq!(r1.settlement, Ok(1));
+    let regranted = setup.regrant_at_for_test(2, REINCARNATED_BEARER);
+    assert_eq!(regranted.grant.broker_id, setup.broker.grant.broker_id);
+    assert_ne!(
+        regranted.grant.incarnation_id,
+        setup.broker.grant.incarnation_id
+    );
+    // Valid historical settlement before the later re-grant still replays.
+    setup.native.reopen();
+    setup.native.activate();
+
+    // Reserve W2 under the re-granted incarnation I2, then forge a settlement
+    // citing the pre-regrant revocation R1.
+    let authority = setup.broker.grant.authorities[0].authority_id.clone();
+    let admission = setup.native.seed_decision(&authority);
+    setup
+        .native
+        .session_grant(&admission.launch.session_id, 1, true);
+    let subject = engaged_subject(&setup.native, "A", REINCARNATED_BEARER);
+    let w2 = recorded(reserve(
+        &setup.native,
+        "A",
+        REINCARNATED_BEARER,
+        &owned_request(subject, admission),
+    ))
+    .admission
+    .worker
+    .unwrap();
+    assert_eq!(w2.state, WorkerStateV1::Reserved);
+    assert!(w2.quota_held);
+    let forged_w2 = OwnedSettlementV1 {
+        request: OwnedSettlementRequestV1 {
+            observed_at: r1.revocation.broker.revoked_at.clone().unwrap(),
+            ..declared(&w2, OwnedSettlementEvidenceV1::Absent)
+        },
+        presenter: OwnedSettlementPresenterV1::Revocation {
+            operation_id: r1.revocation.receipt.operation_id.clone(),
+            event_seq: r1.revocation.receipt.audit_seq,
+        },
+    };
+    assert_replay_refuses_forged_settlement(&mut setup, &w2, forged_w2);
+
+    // Even when W1 predates R1, once I2 re-grants the broker, R1 is no longer
+    // the broker's active revoked span at the settlement sequence.
+    let (mut held_setup, reserved_w1) = Store::owned_reservation_reserved_for_test();
+    let w1 = reserved_w1.admission.worker.unwrap();
+    FAIL_REVOKED_SETTLEMENT.with(|fail| fail.set(true));
+    let r1_held = held_setup.revoke_settling_for_test();
+    FAIL_REVOKED_SETTLEMENT.with(|fail| fail.set(false));
+    assert!(r1_held.settlement.is_err());
+    held_setup.regrant_at_for_test(2, REINCARNATED_BEARER);
+    let forged_w1 = OwnedSettlementV1 {
+        request: OwnedSettlementRequestV1 {
+            observed_at: r1_held.revocation.broker.revoked_at.clone().unwrap(),
+            ..declared(&w1, OwnedSettlementEvidenceV1::Absent)
+        },
+        presenter: OwnedSettlementPresenterV1::Revocation {
+            operation_id: r1_held.revocation.receipt.operation_id.clone(),
+            event_seq: r1_held.revocation.receipt.audit_seq,
+        },
+    };
+    assert_replay_refuses_forged_settlement(&mut held_setup, &w1, forged_w1);
 }

@@ -1002,13 +1002,15 @@ impl Replay {
                 )?;
                 // Only the reservation's broker, its revocation, or a local
                 // operator once its incarnation is retired presents it.
-                let (_, reservation) = owned_admission::worker_attribution(db, parent)?
-                    .ok_or(ControlFailure::InvalidRequest)?;
+                let (reservation_event, reservation) =
+                    owned_admission::worker_attribution(db, parent)?
+                        .ok_or(ControlFailure::InvalidRequest)?;
                 let (_, _, attribution) = reservation.owned_admission()?;
                 owned_admission::require_settlement_presenter(
                     db,
                     settlement,
                     attribution,
+                    reservation_event.seq,
                     stored.seq,
                 )?;
                 owned_admission::require_presenter(settlement, parent)?;

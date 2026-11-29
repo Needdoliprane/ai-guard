@@ -1069,7 +1069,7 @@ fn require_v2_only(db: &Connection) -> anyhow::Result<()> {
         Err(ControlFailure::MigrationRequired.into())
     }
 }
-fn load_worker(db: &Connection, id: &str) -> anyhow::Result<Option<WorkerV1>> {
+pub(in crate::audit) fn load_worker(db: &Connection, id: &str) -> anyhow::Result<Option<WorkerV1>> {
     let payload: Option<String> = db
         .query_row(
             "SELECT snapshot_json FROM workers WHERE worker_id=?1",

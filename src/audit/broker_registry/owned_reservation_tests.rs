@@ -150,6 +150,10 @@ impl NativeOwnedForTest {
     }
 
     fn open(&mut self) {
+        self.try_open().unwrap();
+    }
+
+    fn try_open(&mut self) -> anyhow::Result<()> {
         let sources = self
             .closure
             .sources
@@ -168,8 +172,8 @@ impl NativeOwnedForTest {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        self.bundle = Some(
-            HumanOwnedStartupBundle::open_native_sqlite(HumanOwnedStartupRequest {
+        self.bundle = Some(HumanOwnedStartupBundle::open_native_sqlite(
+            HumanOwnedStartupRequest {
                 manifest: self.manifest.clone(),
                 configuration: HumanSourcesConfigurationV1::new(
                     self.closure.sources.clone(),
@@ -178,9 +182,9 @@ impl NativeOwnedForTest {
                 )
                 .unwrap(),
                 sources,
-            })
-            .unwrap(),
-        );
+            },
+        )?);
+        Ok(())
     }
 
     /// The native activation of this startup incarnation (F). A fresh union
@@ -192,8 +196,14 @@ impl NativeOwnedForTest {
 
     /// Drop the retained startup and reopen the same union and files.
     pub(crate) fn reopen(&mut self) {
+        self.try_reopen().unwrap();
+    }
+
+    /// Drop the retained startup and attempt to reopen the same union and
+    /// files, returning any open-time integrity or replay failure.
+    pub(crate) fn try_reopen(&mut self) -> anyhow::Result<()> {
         drop(self.bundle.take());
-        self.open();
+        self.try_open()
     }
 
     pub(crate) fn bundle(&self) -> &HumanOwnedStartupBundle {
@@ -725,12 +735,22 @@ impl OwnedReservationSetupForTest {
     /// A later grant of the setup broker (revision 2): a new incarnation and
     /// credential with the same authorities, bound to `token`.
     pub(crate) fn reincarnate_for_test(&self, token: &'static str) -> Broker {
+        self.regrant_at_for_test(1, token)
+    }
+
+    /// A later grant of the setup broker from `expected_revision`: a new
+    /// incarnation and credential with the same authorities, bound to `token`.
+    pub(crate) fn regrant_at_for_test(
+        &self,
+        expected_revision: u64,
+        token: &'static str,
+    ) -> Broker {
         enroll(
             &self.native,
             "A",
             BrokerGrantMutationV1 {
                 operation_id: Uuid::new_v4().to_string(),
-                expected_revision: Some(1),
+                expected_revision: Some(expected_revision),
                 credential_id: Uuid::new_v4().to_string(),
                 incarnation_id: Uuid::new_v4().to_string(),
                 ..self.broker.grant.clone()
