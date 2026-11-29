@@ -1,5 +1,40 @@
 # Validation courante
 
+## 29 novembre 2026 — observation du workspace Kubernetes depuis le CLI
+
+Le gel `bc4185ec` (arbre `7897d938`) passe
+`session_cli_observes_only_the_confirmed_workspace_instance` dans le
+harnais `kubernetes_cli` sur macOS ARM64. Le premier essai s’arrête en
+compilation sur huit schémas SQL absents du checkout sparse. Après
+matérialisation, le même gel compile en 5 min 21 s et le test passe
+en 10,71 s.
+
+Le CLI relit le PVC dont le premier CREATE a été confirmé dans le
+Store. Le test exerce le vrai CLI, le gateway SQLite et un pair
+Kubernetes TLS de fixture. Il vérifie l’UID exact et distingue un
+CREATE non confirmé, le changement de l’état central pendant la
+lecture, l’authentification et le refus de permission. Les lectures
+du CLI gardent le quota et la tête d’audit. Le format de `status`
+reste celui de la version 2 et le rapport d’observation conserve
+`execution_available: false`. Le manifeste privé
+`68a83b354cef3866ae98b5c18291761d3b5c47dd2440ebcee2cc177be89541a2`
+scelle 25 pièces. Les sept fichiers vérifiés rejoignent `3d96bbc9`.
+Le lancement sur cluster et le raccord Source17 restent ouverts.
+
+## 29 novembre 2026 — première CI publique du candidat repris
+
+Le [run 46236614866](https://github.com/Needdoliprane/ai-guard/actions/runs/46236614866)
+vérifie `85a4a0fa` sur Linux x86-64 hébergé. Frontend, formatage
+Rust, compilation des cibles avec MySQL puis SQLite seule, licences
+tierces et harnais fournisseur passent. La suite Rust hors tests
+ignorés échoue dans neuf harnais, pour 23 cas. Les échecs portent
+notamment sur les messages de session, la reprise du broker et de
+son relais, la préparation du stockage, les lectures de diagnostic,
+la sélection du moteur et les métadonnées de publication. Ces
+résultats sont rattachés à ce gel. L’artefact et les métadonnées
+sont scellés en quatre pièces sous
+`3832984b2c61cb80dd6b6520157539134aec179cf21066b4c4a83a83c2d8f40d`.
+
 ## 29 novembre 2026 — ACK STOP et observation du gardien Full3
 
 Sur la composition `a05036cf` (arbre `58f9c4ac`), la compilation
