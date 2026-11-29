@@ -389,7 +389,7 @@ fn a_full_native_store_recovers_ordinary_capacity_through_retention() {
     let mut filled = 0;
     for size in [64, 1] {
         loop {
-            let batch = (filled..filled + size).map(activity).collect();
+            let batch: Vec<Event> = (filled..filled + size).map(activity).collect();
             match opened.write("A", |store, epoch, source| {
                 store.seed_fixture_events_scoped(epoch, source, batch)
             }) {
