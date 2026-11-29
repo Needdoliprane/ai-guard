@@ -1,0 +1,83 @@
+# Lane selectors for run-1 #5 (pending claim recovery) + run-2 D7 (ObservedTerminal + liveness-prioritized recovery)
+# Defect 1 (run-1 #5) + Defect 2 (run-2 D7) live executor boundary regressions
+lib runner::broker::executor::helpers::prospective_live_tests::installed_prospective_capacity_refuses_before_arm_rpc
+lib runner::broker::executor::helpers::prospective_live_tests::cancelled_generation_refuses_before_arm_rpc
+lib runner::broker::executor::helpers::prospective_live_tests::unknown_pending_writer_ack_never_generates_another_arm_or_rpc
+lib runner::broker::executor::helpers::prospective_live_tests::lost_arm_ack_replays_same_owner_and_deadline_without_claim
+lib runner::broker::executor::helpers::prospective_live_tests::import_cleanup_reconciles_same_pending_after_writer_ack_loss
+lib runner::broker::executor::helpers::prospective_live_tests::fresh_claim_ack_with_a_lost_writer_reply_continues_once_from_the_exact_durable_head
+lib runner::broker::executor::helpers::prospective_live_tests::unpublished_claim_ack_with_a_writer_error_fails_closed_after_the_reread
+lib runner::broker::executor::helpers::prospective_live_tests::transient_429_on_worker_claim_recovers_emit_once_without_stranding_quota
+lib runner::broker::executor::helpers::prospective_live_tests::dropped_worker_claim_response_after_commit_stays_observe_only_on_retry
+lib runner::broker::executor::helpers::prospective_live_tests::cancelled_generation_before_pending_claim_retry_refuses_before_http
+lib runner::broker::executor::helpers::prospective_live_tests::transient_429_on_helper_claim_recovers_emit_once_without_duplicating_claim
+lib runner::broker::executor::helpers::prospective_live_tests::observed_terminal_helper_and_worker_retire_local_slots_with_final
+
+# Executor journal + retirement tests
+lib runner::broker::executor::journal::tests::committed_draft_conflict_preserves_cancel_and_acknowledged_outbox
+lib runner::broker::executor::journal::tests::committed_rpc_replay_is_not_fresh_and_binding_loss_blocks_http
+lib runner::broker::executor::journal::tests::created_pending_checkpoint_reports_three_local_failure_boundaries
+lib runner::broker::executor::journal::tests::ownership_commit_reports_writer_reload_and_advance_without_http
+lib runner::broker::executor::journal::tests::created_reload_reports_mutation_and_rpc_sites_before_worker_http
+lib runner::broker::executor::journal::tests::joined_stop_reports_the_reconciliation_failure_without_claiming_a_terminal
+lib runner::broker::executor::journal::tests::unknown_failure_is_durable_public_and_opaque_without_runtime_authority
+lib runner::broker::executor::journal::tests::published_export_replays_when_the_policy_audit_response_is_lost
+lib runner::broker::executor::journal::tests::published_export_at_the_journal_limit_is_preserved_without_a_receipt
+lib runner::broker::executor::journal::tests::decision_ack_publication_and_generation_gate_are_distinct
+lib runner::broker::executor::retirement::tests::not_queued_busy_retries_exact_owner_and_identity
+lib runner::broker::executor::retirement::tests::unknown_is_never_retried_or_returned_as_owned_input
+lib runner::broker::executor::retirement::tests::cancellation_or_deadline_after_busy_returns_same_owner_for_retention
+lib runner::broker::executor::retirement::tests::disconnected_queue_returns_input_without_spinning_or_reissuing
+lib runner::broker::executor::retirement_live_tests::real_consumer_retires_original_after_durable_signal_without_engine_command
+lib runner::broker::executor::retirement_live_tests::real_consumer_retains_live_pending_when_intention_audit_returns_503
+lib runner::broker::executor::retirement_live_tests::real_consumer_retains_original_when_listener_exits_before_retirement_connect
+lib runner::broker::executor::journal::tests::export_retirement_tests::export_helper_abandonment_propagates_without_extraction_or_export_success
+lib runner::broker::executor::journal::tests::export_retirement_tests::created_pending_writer_failure_replays_exact_request_before_arm
+lib runner::broker::executor::journal::tests::export_retirement_tests::created_pending_reply_timeout_replays_exact_request_before_arm
+lib runner::broker::executor::journal::tests::cancelled_recovery_tests::full3_running_observation_replay_publishes_only_after_the_exact_terminal_ack
+lib runner::broker::executor::journal::tests::cancelled_recovery_tests::full3_captured_result_uses_the_existing_terminal_receipt_for_a_short_worker
+lib runner::broker::executor::journal::tests::cancelled_recovery_tests::full3_replays_a_committed_normalized_capture_after_its_reply_is_lost
+lib runner::broker::executor::journal::tests::cancelled_recovery_tests::cancelled_running_worker_reconciles_an_exact_terminal_without_a_new_start
+lib runner::broker::executor::journal::tests::cancelled_recovery_tests::resumed_terminal_worker_reconciles_cleanup_only_for_its_observed_container
+
+# Broker retirement types, checkpoint validation, preclaim & enforcer gate tests
+lib broker::retirement::tests::identity_rejects_cross_bound_arm_receipt_intent_and_namespace
+lib broker::retirement::tests::identity_and_closing_reject_nested_extensions_and_future_tombstone
+lib broker::retirement::tests::canonical_identity_wire_rejects_legacy_uuid_normalization
+lib broker::retirement::tests::entry_successor_allows_only_begin_exact_replay_and_monotone_phases
+lib broker::retirement::tests::phase_and_transition_wire_are_closed_and_cannot_disagree
+lib broker::retirement_checkpoint::tests::post_worker_export_and_verification_keep_their_own_unclaimed_subject
+lib broker::retirement_checkpoint::tests::worker_claim_still_blocks_the_worker_attempt_including_another_arm_id
+lib broker::retirement_checkpoint::tests::helper_claim_blocks_its_own_subject_without_blocking_a_sibling
+lib broker::retirement_checkpoint::tests::acknowledged_terminal_requires_confirmed_claim_and_exited_observation
+lib broker::retirement_checkpoint::tests::pending_retirement_codec_uses_frozen_fields_and_explicit_ack
+lib broker::retirement_checkpoint::tests::final_retirement_codec_preserves_pending_and_has_no_closing_or_head_extension
+lib broker::retirement_checkpoint::tests::full3_binding_roundtrips_closed_assignment_without_live_nonce
+lib broker::retirement_checkpoint::tests::full3_binding_rejects_extensions_versions_and_noncanonical_ids
+lib broker::service::preclaim::tests::preclaim_claim_and_abandon_compete_under_one_arbitration
+lib broker::service::preclaim::tests::preclaim_dropped_claim_reservation_cannot_be_abandoned_or_reissued
+lib broker::service::preclaim::tests::preclaim_reserved_claim_is_unusable_after_cancellation
+lib broker::service::preclaim::tests::preclaim_verify_claim_reserved_accepts_only_live_claimed_arm
+lib broker::enforcer::retirement::tests::claim_reservation_cannot_be_consumed_for_another_slot_or_pending_arm
+lib broker::enforcer::retirement::tests::tombstone_retains_capacity_until_real_handle_returns_then_q_is_replayable
+lib broker::enforcer::retirement::tests::prepare_ack_loss_and_stop_reservation_permanently_exclude_unused
+lib broker::enforcer::retirement::tests::restoration_never_recreates_original_authority
+lib broker::enforcer::retirement::tests::closing_wins_irreversibly_against_prepare_stop_and_restore
+lib broker::enforcer::retirement::tests::slot_claim_or_revocation_has_one_winner_without_changing_job_generation
+lib broker::enforcer::retirement::tests::prepare_and_revoke_or_stop_and_closing_have_exactly_one_winner
+lib broker::enforcer::retirement::tests::original_gate_and_latch_keep_unused_and_observed_terminal_separate
+
+# Broker journal, writer, service result & D7 liveness-prioritized recovery tests
+lib broker::journal::retirement_live_tests::promised_pending_survives_other_job_reserve_accept_and_reject_pressure
+lib broker::journal::retirement_live_tests::q_finalizes_before_factory_with_same_owner_and_late_ack_survives_corrupt_b
+lib broker::writer::retirement_live_tests::real_queue_busy_returns_same_original_and_pending_then_authentic_q_f_commit_once
+lib broker::service::result::tests::result_requires_acknowledged_exit_scan_and_cleanup
+lib broker::service::result::tests::result_waits_during_pending_preclaim_retirement_without_claiming_cancellation
+lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::recovery_projection_retains_all_job_arms_before_an_abandoned_waiter
+lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::recovery_report_job_retains_all_arms_before_an_abandoned_bootstrap_waiter
+lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::d7_recovery_capacity_tests::d7_one_slot_report_leaves_no_ack_without_stop_cancel_coverage
+lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::d7_recovery_capacity_tests::d7_two_slot_report_is_a_separate_capacity_control
+lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::d7_recovery_capacity_tests::d7_one_slot_cancel_projection_leaves_no_ack_without_coverage
+lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::d7_recovery_capacity_tests::d7_reserved_catchup_attempts_surplus_without_active_coverage_ack
+lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::d7_recovery_capacity_tests::d7_single_job_liveness_priority_gives_bounded_slot_to_live_arm_over_completed_arm
+lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::d7_recovery_capacity_tests::d7_multi_job_liveness_priority_restores_live_job_ahead_of_completed_jobs
