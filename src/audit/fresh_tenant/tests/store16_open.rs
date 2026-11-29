@@ -88,7 +88,12 @@ fn control_validation_replays_a_native_store16_and_refuses_an_unproven_projectio
         control::validate(&db)?;
         let tx = db.transaction()?;
         control::validate(&tx)?;
+        // After a chain check in the same transaction the chain is not
+        // hashed again; an autocommit caller always gets the full check.
+        assert!(Store::check_integrity(&tx)?.valid);
+        control::validate_after_chain(&tx)?;
         tx.commit()?;
+        control::validate_after_chain(&db)?;
     }
     let mut db = open_file(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = db.transaction()?;

@@ -139,7 +139,19 @@ pub(in crate::audit) fn verified_audit_prefix(
     first: &AuthorityReceiptV1,
     limits: Source16EgressLimitsV1,
 ) -> anyhow::Result<AuthorityReceiptV1> {
-    checked_audit_prefix(tx, limits, || Ok(first.clone()))
+    checked_audit_prefix(tx, limits, true, || Ok(first.clone()))
+}
+
+/// The same prefix, for a caller whose open transaction has just verified the
+/// complete chain (`Store::check_integrity`) on this snapshot: it is not
+/// hashed a second time.
+pub(in crate::audit) fn verified_audit_prefix_on_checked_chain(
+    tx: &Connection,
+    first: &AuthorityReceiptV1,
+    limits: Source16EgressLimitsV1,
+) -> anyhow::Result<AuthorityReceiptV1> {
+    exact(!tx.is_autocommit())?;
+    checked_audit_prefix(tx, limits, false, || Ok(first.clone()))
 }
 
 fn verified_audit_prefix_with(
@@ -147,12 +159,13 @@ fn verified_audit_prefix_with(
     limits: Source16EgressLimitsV1,
     source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
 ) -> anyhow::Result<AuthorityReceiptV1> {
-    checked_audit_prefix(tx, limits, || source_first(tx))
+    checked_audit_prefix(tx, limits, true, || source_first(tx))
 }
 
 fn checked_audit_prefix(
     tx: &Connection,
     limits: Source16EgressLimitsV1,
+    check_chain: bool,
     source_first: impl FnOnce() -> anyhow::Result<AuthorityReceiptV1>,
 ) -> anyhow::Result<AuthorityReceiptV1> {
     // Both the catalogue and the Owner read the inherited genesis. Admit its
@@ -204,7 +217,9 @@ fn checked_audit_prefix(
     validate_native16_catalog(tx)?;
     let first = source_first()?;
     let genesis = fresh_tenant::flow_genesis::verify_prefix(tx, &first, limits)?;
-    exact(Store::check_integrity(tx)?.valid)?;
+    if check_chain {
+        exact(Store::check_integrity(tx)?.valid)?;
+    }
     Ok(genesis)
 }
 

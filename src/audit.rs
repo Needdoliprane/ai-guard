@@ -1523,7 +1523,7 @@ impl Store {
         // owned epoch, check the whole chain and every projection again.
         if !self.validated.matches(&tx)? {
             anyhow::ensure!(Self::check_integrity(&tx)?.valid, "audit integrity failure");
-            control::validate(&tx)?;
+            control::validate_after_chain(&tx)?;
         }
         lease.verify(&self.backing, &tx)?;
         let head = audit_head(&tx)?;
@@ -1787,7 +1787,7 @@ impl Store {
             if changed {
                 Self::validate_metadata(&tx, &self.tenant_id)?;
                 anyhow::ensure!(Self::check_integrity(&tx)?.valid, "audit integrity failure");
-                control::validate(&tx)?;
+                control::validate_after_chain(&tx)?;
             }
             // integrity() can already have validated an external commit. The
             // independent capacity anchor still has to advance in that case.
@@ -2381,7 +2381,7 @@ impl Store {
                 Self::validate_metadata(&tx, &self.tenant_id)?;
                 let integrity = Self::check_integrity(&tx)?;
                 if integrity.valid {
-                    control::validate(&tx)?;
+                    control::validate_after_chain(&tx)?;
                 }
                 integrity
             } else {

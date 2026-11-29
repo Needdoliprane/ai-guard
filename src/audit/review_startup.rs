@@ -45,7 +45,8 @@ pub(super) fn verify_store_contents(
         Err(error) if error.is::<ReservedSource16Event>() => return Err(error),
         result => result,
     };
-    control::validate(db)?;
+    // On an open transaction the chain was just hashed on this snapshot.
+    control::validate_after_chain(db)?;
     require(integrity?.valid)
 }
 

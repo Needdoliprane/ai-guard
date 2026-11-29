@@ -300,6 +300,18 @@ pub(super) fn initialize_genesis(
 
 /// Reconstruct every column and row from the authenticated audit, never repair it.
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
+    validate_checked(db, false)
+}
+
+/// `validate` for a caller that has just verified the complete chain
+/// (`Store::check_integrity`) in the same open transaction. A Store16 then
+/// skips its second chain hash; on an autocommit connection the snapshots
+/// differ, so the chain is checked again.
+pub(super) fn validate_after_chain(db: &Connection) -> anyhow::Result<()> {
+    validate_checked(db, !db.is_autocommit())
+}
+
+fn validate_checked(db: &Connection, chain_checked: bool) -> anyhow::Result<()> {
     #[cfg(test)]
     super::content_check_probe::record(super::content_check_probe::Check::Control);
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -310,18 +322,22 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     // caller's transaction, or a read transaction opened for this check.
     if db.is_autocommit() {
         let tx = Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Deferred)?;
-        validate_native16(&tx)?;
+        validate_native16(&tx, false)?;
         tx.rollback()?;
         return Ok(());
     }
-    validate_native16(db)
+    validate_native16(db, chain_checked)
 }
 
 /// A native Store16 replays its inherited projections after its verified E2
 /// prefix, with the limits its own genesis committed (G05 store16-open).
-fn validate_native16(db: &Connection) -> anyhow::Result<()> {
+fn validate_native16(db: &Connection, chain_checked: bool) -> anyhow::Result<()> {
     let (first, limits) = fresh_tenant::native16_origin(db)?;
-    let genesis = control16_catalog::suffix::verified_audit_prefix(db, &first, limits)?;
+    let genesis = if chain_checked {
+        control16_catalog::suffix::verified_audit_prefix_on_checked_chain(db, &first, limits)?
+    } else {
+        control16_catalog::suffix::verified_audit_prefix(db, &first, limits)?
+    };
     replay_native16_projections(db, &genesis, false)
 }
 
