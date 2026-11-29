@@ -10,7 +10,8 @@ Sur le candidat d’intégration, le profil CLI OIDC et l’intention
 éphémère utilisent l’epoch Auth5 du propriétaire courant. Le test
 du routeur après préparation SQLite neuve et réouverture passe sur
 `8da66068`. Le test d’admission après preuve de l’IdP échoue sur
-`aede27b6` à l’expiration de l’epoch pendant la lecture auditée du profil.
+`aede27b6` puis sur `2a8dba41` à l’expiration de l’epoch pendant la
+lecture auditée du profil.
 [Validation Auth5](VALIDATION.md#29-novembre-2026--profil-cli-et-intention-native-auth5).
 
 Le contrôle de cohérence MySQL History vérifie la référence de
@@ -26,6 +27,9 @@ RBAC concordent et un PVC jetable ReadWriteOncePod est provisionné
 puis retiré. La recette locale garde son pilote, sa classe et ses
 namespaces. G11 attend la preuve d’exécution du produit sous identité
 broker et l’application réseau sur le périmètre de la session.
+[Le protocole R2](VALIDATION.md#29-novembre-2026--observation-du-workspace-kubernetes-depuis-le-cli)
+indique la capacité d’effets lorsque le tenant a sa politique et son
+registre durable. Les deux sélecteurs de recette passent sur `2a8dba41`.
 [Préparation Kubernetes locale](VALIDATION.md#29-novembre-2026--prérequis-de-la-recette-kubernetes-locale).
 
 Sur `d1bac22b`, le Journal passe cinq sélecteurs du vrai gateway

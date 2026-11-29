@@ -21,6 +21,17 @@ reste celui de la version 2 et le rapport d’observation conserve
 scelle 25 pièces. Les sept fichiers vérifiés rejoignent `3d96bbc9`.
 Le lancement sur cluster et le raccord Source17 restent ouverts.
 
+Sur le gel composé `2a8dba41` (arbre `e94d5546`), la compilation
+macOS ARM64 réussit. Le sélecteur R2
+`protocol_reports_effects_only_with_tenant_policy_and_durable_ledger`
+passe en 1,02 s et le contrôle du refus owned avant lecture du corps
+passe en 12,61 s. Le vrai routeur SQLite compare les quatre combinaisons
+de politique du tenant et de registre installé. La lecture conserve le
+tenant authentifié, la tête d’audit et le quota de la réservation.
+Les cinq fichiers de `3f50cd9a` rejoignent `c9537596` avec leurs octets
+vérifiés. Le manifeste privé de 25 pièces est
+`595f26107f38d9e6db7ef2fcbbee9e1df56c8da6cb361f4f0d759fbac9b2329e`.
+
 ## 29 novembre 2026 — rejeu Linux ciblé des corrections de fixtures
 
 Le [run 46243242592](https://github.com/Needdoliprane/ai-guard/actions/runs/46243242592)
@@ -125,6 +136,13 @@ durable. Deux lectures tenant ont commencé et aucun reçu d’identité
 n’a été commis. Le témoin de lecture nominative passe 1/1 sur le même
 libtest. Manifeste privé
 `0a4536a090002ec16b26ea50bfa7950b63260a60cb5f2ac95beb4ccc497251cd`.
+
+Le même gel composé `2a8dba41` contient le successeur Auth5
+`90b0ea5e` qui enlève la lecture redondante précédant l’intention.
+Le test d’admission échoue encore en 14,93 s sur le même 503.
+On retrouve l’expiration à la lecture du profil et au refus,
+avec une intention et zéro reçu tenant. Le témoin de lecture
+nominative passe en 16,50 s. Ce correctif Auth5 reste dans son donneur.
 
 ## 29 novembre 2026 — profil CLI et intention native Auth5
 
