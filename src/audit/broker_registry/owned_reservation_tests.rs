@@ -1224,6 +1224,84 @@ fn native_store15_forged_decision_receipts_are_refused_unchanged() {
     assert_eq!(state(native.store("A")), before);
 }
 
+/// m9: refusals before the reservation body, each with the state unchanged.
+/// An input the caller's dictionary would mask and an input over the 64 KiB
+/// bound are refused before any transaction; an operation identity that
+/// already holds another rail's record (an owned worker transition) is an
+/// operation conflict.
+#[test]
+fn native_store15_reservation_refuses_screened_oversized_and_foreign_operations() {
+    let (setup, first) = Store::owned_reservation_reserved_for_test();
+    let native = &setup.native;
+    let token = setup.broker.token;
+    let worker = first.admission.worker.clone().unwrap();
+    let prepare = WorkerMutationV1 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        transition: crate::control::WorkerTransitionV1::Prepare,
+    };
+    setup.transition_for_test(token, &prepare).unwrap().unwrap();
+    let before = state(native.store("A"));
+    let with_correlation = |value: String| {
+        forge(&setup.request, |admission| {
+            admission.decision_request.correlation_id = Some(value);
+            admission.receipt.request_hash = policy::request_hash(&admission.decision_request);
+        })
+    };
+    assert_eq!(
+        reserve(native, "A", token, &with_correlation(token.to_owned())).unwrap_err(),
+        Code::InvalidRequest
+    );
+    assert_eq!(
+        reserve(native, "A", token, &with_correlation("x".repeat(70 * 1024))).unwrap_err(),
+        Code::InvalidRequest
+    );
+    assert_eq!(state(native.store("A")), before);
+    let foreign = forge(&setup.request, |admission| {
+        admission.operation_id = prepare.operation_id.clone();
+    });
+    assert_eq!(
+        refused(reserve(native, "A", token, &foreign)),
+        Refusal::OperationConflict
+    );
+    assert_eq!(state(native.store("A")), before);
+}
+
+/// m9: the publisher-side check of a decoded result refuses every mismatch
+/// with its request as a protocol mismatch.
+#[test]
+fn reservation_result_verification_refuses_every_mismatch() {
+    let (setup, first) = Store::owned_reservation_reserved_for_test();
+    first.verify_for(&setup.request).unwrap();
+    let mut version = first.clone();
+    version.version += 1;
+    let mut profile = first.clone();
+    profile.profile = "broker_supervision_owned_v2".into();
+    let mut input_hash = first.clone();
+    input_hash.admission.receipt.input_hash = "ab".repeat(32);
+    let mut session = first.clone();
+    session.attribution.session_id = Uuid::new_v4().to_string();
+    let mut worker = first.clone();
+    worker.attribution.worker_id = Some(Uuid::new_v4().to_string());
+    for (case, result) in [version, profile, input_hash, session, worker]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            result.verify_for(&setup.request),
+            Err(Code::ProtocolMismatch),
+            "case {case}"
+        );
+    }
+    let other = forge(&setup.request, |admission| {
+        admission.operation_id = Uuid::new_v4().to_string();
+    });
+    assert_eq!(first.verify_for(&other), Err(Code::ProtocolMismatch));
+}
+
 /// Until the identity lot exposes the OIDC initiator check, an OIDC owner of
 /// the Session grant is refused before any read: the reservation answers
 /// `LaunchClosed` and the first claim a deterministic `Conflict`.
