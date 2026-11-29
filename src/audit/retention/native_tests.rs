@@ -746,12 +746,22 @@ fn fill(opened: &NativeOpened, payload: Option<u64>) -> (usize, bool) {
                 return (filled, false);
             }
             let batch: Vec<Event> = (filled..filled + size).map(bulky).collect();
+            let started = std::time::Instant::now();
             match opened.write("A", |store, epoch, source| {
                 store.seed_fixture_events_scoped(epoch, source, batch)
             }) {
                 Ok(stored) => filled += stored.len(),
                 Err(error) => {
-                    assert!(format!("{error:#}").contains("audit capacity"), "{error:#}");
+                    // assert_eq! keeps the diagnostic on the line the lane
+                    // receipt captures: stage, size reached and batch time.
+                    let message = format!("{error:#}");
+                    assert_eq!(
+                        message.contains("audit capacity"),
+                        true,
+                        "fill stage: {filled} events (~{} MiB), batch of {size} took {:.3} s, Error: {message}",
+                        filled * 32 / 1024,
+                        started.elapsed().as_secs_f64()
+                    );
                     break;
                 }
             }
@@ -762,6 +772,35 @@ fn fill(opened: &NativeOpened, payload: Option<u64>) -> (usize, bool) {
         }
     }
     (filled, true)
+}
+
+/// Time the owned phases every command needs before any retention work: a
+/// maintenance opening (its incarnation runs under a write epoch) and a first
+/// checked read under a read epoch. A failure names its phase and time on the
+/// line that the lane receipt captures.
+fn probe_owned_phases(fixture: &NativeFixture) -> Vec<(&'static str, f64)> {
+    use crate::human_authority::startup::HumanOwnedStartupBundle;
+    let started = std::time::Instant::now();
+    let opened = HumanOwnedStartupBundle::open_native_sqlite_for_maintenance(
+        fixture.owned_request().0,
+        fixture.source("A").source_id,
+    );
+    let open = started.elapsed().as_secs_f64();
+    let bundle = opened.unwrap_or_else(|error| {
+        panic!("Error stage=maintenance_open seconds={open:.3}: {error:#}")
+    });
+    let source = bundle.owner().source_token(bundle.source_id()).unwrap();
+    let epochs = OwnedEpochs {
+        owner: bundle.owner(),
+        source: &source,
+    };
+    let started = std::time::Instant::now();
+    let head = bundle.store().unwrap().epoch_head(&epochs);
+    let read = started.elapsed().as_secs_f64();
+    if let Err(error) = head {
+        panic!("Error stage=first_epoch_read open={open:.3} seconds={read:.3}: {error:#}");
+    }
+    vec![("maintenance_open", open), ("first_epoch_read", read)]
 }
 
 /// While a command holds the owned sources (here during a backup of the
@@ -839,7 +878,7 @@ fn offline_commands_recover(fixture: &NativeFixture, homes: &Path) -> Vec<(&'sta
     let backup = homes.join("backup-1").display().to_string();
     let attest = "--confirm-control-stopped";
     let checkpoints = "--without-signed-checkpoints";
-    let mut times = Vec::new();
+    let mut times = probe_owned_phases(fixture);
 
     let (exit, planned, seconds) = offline(
         fixture,
@@ -852,7 +891,7 @@ fn offline_commands_recover(fixture: &NativeFixture, homes: &Path) -> Vec<(&'sta
             attest,
         ],
     );
-    assert_eq!(exit, 0, "{planned}");
+    assert_eq!(exit, 0, "stage=plan seconds={seconds:.3} {planned}");
     times.push(("plan", seconds));
     let last = planned["plan"]["last_seq"].as_i64().unwrap().to_string();
     let sha = planned["plan_sha256"].as_str().unwrap().to_owned();
@@ -873,7 +912,7 @@ fn offline_commands_recover(fixture: &NativeFixture, homes: &Path) -> Vec<(&'sta
             attest,
         ],
     );
-    assert_eq!(exit, 0, "{applied}");
+    assert_eq!(exit, 0, "stage=apply seconds={seconds:.3} {applied}");
     assert!(applied["reclaimed_events"].as_i64().unwrap() > 0);
     times.push(("apply", seconds));
     let (exit, verified, seconds) = offline(
@@ -889,14 +928,17 @@ fn offline_commands_recover(fixture: &NativeFixture, homes: &Path) -> Vec<(&'sta
     assert_eq!(
         (exit, verified["verdict"].as_str()),
         (0, Some("verified")),
-        "{verified}"
+        "stage=verify seconds={seconds:.3} {verified}"
     );
     times.push(("verify", seconds));
     let (exit, created, seconds) = offline(
         fixture,
         &["audit-backup", "create", "--backup-dir", &backup, attest],
     );
-    assert_eq!(exit, 0, "{created}");
+    assert_eq!(
+        exit, 0,
+        "stage=backup_create seconds={seconds:.3} {created}"
+    );
     times.push(("backup_create", seconds));
     let (exit, checked, seconds) = offline(
         fixture,
@@ -905,7 +947,7 @@ fn offline_commands_recover(fixture: &NativeFixture, homes: &Path) -> Vec<(&'sta
     assert_eq!(
         (exit, checked["verdict"].as_str()),
         (0, Some("verified")),
-        "{checked}"
+        "stage=backup_verify seconds={seconds:.3} {checked}"
     );
     times.push(("backup_verify", seconds));
     times.push((
