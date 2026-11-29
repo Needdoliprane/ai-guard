@@ -41,3 +41,12 @@ lib audit::kubernetes_session::effects::tests::a_reopened_store_revalidates_the_
 lib runtime::kubernetes::session_driver::tests::a_workspace_is_claimed_created_once_and_bound_by_its_exact_uid
 lib runtime::kubernetes::session_driver::tests::a_ledger_refusal_sends_nothing
 bin:agentsandbox human_sources_cli::broker_identity::runtime_kind_tests::enrollment_accepts_each_single_authority_kind_including_kubernetes
+lib api::kubernetes_sessions::lifecycle::tests::saturated_audit_refuses_abandonment_without_releasing_quota
+lib api::kubernetes_sessions::lifecycle::tests::successor_abandonment_uses_only_the_gateway_tenant_policy
+lib api::kubernetes_sessions::lifecycle::tests::broker_identity_precedes_path_and_body_for_session_lifecycle
+lib api::kubernetes_sessions::lifecycle::tests::authenticated_incomplete_body_times_out_without_reserving_quota
+lib audit::kubernetes_session::tests::confirmation_refuses_closed_reservations_and_a_close_authorization
+lib audit::kubernetes_session::effects::tests::the_store_rederives_digests_and_applies_the_tenant_storage_policy
+lib audit::kubernetes_session::effects::tests::the_chain_is_ordered_and_a_claim_uid_is_never_reused
+lib audit::kubernetes_session::effects::tests::a_claimed_step_refused_before_send_closes_without_effect
+lib audit::broker_registry::owned_reconciliation::tests::committed_lost_response_is_acknowledged_under_original_actor_after_real_rotation_without_write
