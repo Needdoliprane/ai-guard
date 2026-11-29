@@ -1,7 +1,7 @@
 //! Owned checkpoint persistence and self views for the proposed
 //! `broker_supervision_owned_v2` profile. The owned guard admits exactly the
-//! retained descriptor format (14 or 15) on a scoped transaction; the legacy
-//! `checkpoint::require_schema12` lane (12|13, unscoped) is neither consulted
+//! retained descriptor format (14, 15 or native 16) on a scoped transaction;
+//! the legacy `checkpoint::require_schema12` lane (12|13, unscoped) is neither consulted
 //! nor widened. A checkpoint stays a `DeclaredPartial` list of at most 100
 //! declared heads within 32 KiB, with `has_more`: an empty list is not zero
 //! activity, and nothing here refreshes heartbeat liveness, changes a worker,

@@ -7,7 +7,7 @@
 //! scoped transaction. The engaged identity is rebuilt inside that transaction
 //! from the Store's own retained source, `tenant_binding`, `control_meta` and
 //! the exact `user_version`, which must equal the retained descriptor format
-//! (14 or 15). The legacy unscoped lanes (6–13, checkpoints 12–13) are not
+//! (14, 15 or native 16). The legacy unscoped lanes (6–13, checkpoints 12–13) are not
 //! extended and no format grants a permission. Presence operations and the
 //! maintenance grant-receipt read use the `Business` class; grant and
 //! revocation use `IdentityAuthority` under a write epoch. A heartbeat stays a
@@ -113,7 +113,7 @@ pub(crate) struct OwnedRetainedSourceFacts {
 
 impl OwnedRetainedSourceFacts {
     /// Only a tenant Store source whose retained descriptor requires exactly
-    /// format 14 or 15 participates. The descriptor is an expectation; the
+    /// format 14, 15 or 16 participates. The descriptor is an expectation; the
     /// checked transaction still verifies the physical source and marker.
     pub(crate) fn from_token(token: &OwnedSourceToken) -> OwnedChecked<Self> {
         let descriptor = token.descriptor();
@@ -173,7 +173,7 @@ impl OwnedRetainedSourceFacts {
         self.namespace_id
     }
 
-    /// Owned format required by the retained descriptor (14 or 15).
+    /// Owned format required by the retained descriptor (14, 15 or 16).
     pub(crate) fn format(&self) -> OwnedSourceFormatV2 {
         self.format
     }
@@ -349,7 +349,7 @@ pub(super) fn latest_receipt(
 impl Store {
     /// Exact retained-source guard of every owned entry, before any read,
     /// replay or mutation: the caller's facts equal the Store's retained
-    /// source, the format equals its descriptor (14 or 15), and the tenant
+    /// source, the format equals its descriptor (14, 15 or 16), and the tenant
     /// binding and control namespace equal the retained descriptor.
     pub(in crate::audit) fn owned_source(
         &self,

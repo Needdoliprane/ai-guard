@@ -195,7 +195,11 @@ fn final_profile_refuses_old_profile_and_unadmitted_source_format() {
     value["version"] = Value::from(1);
     let old: OwnedBrokerIdentityViewV2 = serde_json::from_value(value).unwrap();
     assert!(old.validate().is_err());
-    assert_eq!(OwnedSourceFormatV2::from_verified(16), None);
+    assert_eq!(
+        OwnedSourceFormatV2::from_verified(16),
+        Some(OwnedSourceFormatV2::Format16)
+    );
+    assert_eq!(OwnedSourceFormatV2::from_verified(17), None);
     assert_eq!(
         OwnedBrokerOperationV2::classify("GET", "/api/v1/owned/brokers/heartbeats/reconcile"),
         None

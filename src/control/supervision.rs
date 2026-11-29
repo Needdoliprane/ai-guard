@@ -290,15 +290,12 @@ impl HostClockSampleV1 {
 
 impl SupervisionStateV1 {
     pub fn validate(&self) -> anyhow::Result<()> {
-        invalid(
-            self.version == 1
-                && [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-                    .contains(&self.schema_version),
-        )?;
+        // 16 is the native Store16, served only through its owned scope.
+        invalid(self.version == 1 && (1..=16).contains(&self.schema_version))?;
         if let Some(namespace) = &self.control_namespace_uuid {
             uuid(namespace)?;
         }
-        if [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&self.schema_version) {
+        if (3..=16).contains(&self.schema_version) {
             invalid(
                 self.control_namespace_uuid.is_some()
                     && self.protocols == [SupervisionProtocolV1::BrokerSupervisionV1],
@@ -997,7 +994,7 @@ mod schema14_human_source_metadata_tests {
         worker.role = "worker".into();
         assert!(worker.validate().is_err());
         let mut unknown = state;
-        unknown.schema_version = 16;
+        unknown.schema_version = 17;
         assert!(unknown.validate().is_err());
     }
 }

@@ -17,7 +17,7 @@
 //! | profile | Store format | operations | access |
 //! |---|---|---|---|
 //! | legacy presence | 6–13 heartbeat, 12–13 checkpoint | legacy routes | unscoped legacy Store |
-//! | `broker_supervision_owned_v2` | exactly 14 or 15, equal to the retained source descriptor and its verified marker | the seven [`OwnedBrokerOperationV2`] | scoped `HumanSourceAccess` only |
+//! | `broker_supervision_owned_v2` | exactly 14, 15 or native 16, equal to the retained source descriptor and its verified marker | the seven [`OwnedBrokerOperationV2`] | scoped `HumanSourceAccess` only |
 //!
 //! No format is served by both profiles and no format grants a permission. A
 //! future format is refused by [`OwnedSourceFormatV2::from_verified`] until a
@@ -487,17 +487,20 @@ impl OwnedBrokerOperationV2 {
 
 /// Store formats admitted by the owned profile. The value must come from the
 /// real scoped transaction after source and marker revalidation, never from a
-/// client DTO.
+/// client DTO. A Store16 is admitted only as a native source: its owned
+/// startup and scoped transactions verify that origin (G05 store16-open).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnedSourceFormatV2 {
     Format14,
     Format15,
+    Format16,
 }
 impl OwnedSourceFormatV2 {
     pub const fn from_verified(format: u32) -> Option<Self> {
         match format {
             14 => Some(Self::Format14),
             15 => Some(Self::Format15),
+            16 => Some(Self::Format16),
             _ => None,
         }
     }
@@ -505,6 +508,7 @@ impl OwnedSourceFormatV2 {
         match self {
             Self::Format14 => 14,
             Self::Format15 => 15,
+            Self::Format16 => 16,
         }
     }
 }

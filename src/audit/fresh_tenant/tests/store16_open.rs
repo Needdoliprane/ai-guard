@@ -202,3 +202,62 @@ fn a_native_store16_grants_the_registry_reads_and_reopens_with_them() -> anyhow:
     }
     Ok(())
 }
+
+/// The scoped owned supervision of one retained source, as the owned gate
+/// reads it: supervision state, the scoped arm lookup and the bearer of the
+/// enrolled broker authenticated in its discovery window.
+fn serve_owned_supervision(
+    bundle: &HumanOwnedStartupBundle,
+    source: Uuid,
+    format: u32,
+) -> anyhow::Result<()> {
+    use crate::audit::kubernetes_session::owned_tests::TOKEN;
+    use crate::audit::{OwnedBrokerWindow, OwnedRetainedSourceFacts};
+    use crate::broker_registry::owned_supervision::OwnedSourceFormatV2;
+    let token = bundle.owner.source_token(source)?;
+    let store = &bundle.stores[&source];
+    let epoch = bundle.owner.try_read_epoch()?;
+    let access = HumanSourceAccess::read(&epoch, &token)?;
+    let state = store.supervision_state_scoped(&access)?;
+    assert_eq!(state.schema_version, format);
+    assert_eq!(
+        state.protocols,
+        [SupervisionProtocolV1::BrokerSupervisionV1]
+    );
+    assert!(
+        store
+            .execution_arm_scoped(&access, &Uuid::new_v4().to_string())?
+            .is_none()
+    );
+    let facts = OwnedRetainedSourceFacts::from_token(&token)?;
+    assert_eq!(
+        Some(facts.format()),
+        OwnedSourceFormatV2::from_verified(format)
+    );
+    let generation = store.modern_discovery_generation(&access)?;
+    let window = OwnedBrokerWindow::new(generation, TOKEN);
+    let broker = store.owned_window_authenticate(&access, &window, &facts)?;
+    assert_eq!(broker.tenant_id(), TENANT);
+    Ok(())
+}
+
+/// (f) A native Store16 serves its scoped owned supervision like a Store15:
+/// the state names its physical format with the supervision protocol, the
+/// scoped arm lookup passes the format gate, and an owned broker enrolled by
+/// the identity-authority entries authenticates with the Store16 source
+/// format. After a reopen the same broker authenticates again.
+#[test]
+fn a_native_store16_serves_scoped_owned_supervision_across_a_reopen() -> anyhow::Result<()> {
+    use crate::audit::kubernetes_session::owned_tests::enroll;
+    for (create, format) in PROFILES.into_iter().zip([15_u32, 16]) {
+        let native = create(&[TENANT])?;
+        let source = native.descriptor.source_id;
+        let bundle = native.open()?;
+        enroll(&bundle, source)?;
+        serve_owned_supervision(&bundle, source, format)?;
+        drop(bundle);
+        let bundle = native.open()?;
+        serve_owned_supervision(&bundle, source, format)?;
+    }
+    Ok(())
+}

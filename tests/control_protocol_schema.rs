@@ -342,6 +342,8 @@ async fn human_worker_feature_is_advertised_only_after_the_explicit10_migration(
 
 #[tokio::test]
 async fn schema11_and12_protocols_match_active_and_inactive_schema_constraints_and_reject16() {
+    // The name predates the native Store16 (G05 store16-open, 29 November
+    // 2026): the future-format negative below now uses 17.
     // A delivered schema that rejects the real v11/v12 responses must fail
     // here even when those DTOs satisfy the Rust contract. No schema validator
     // dependency or fabricated Store/HTTP response replaces the real route.
@@ -417,14 +419,15 @@ async fn schema11_and12_protocols_match_active_and_inactive_schema_constraints_a
     }
 
     // This negative changes only the version/active fields of a valid served
-    // DTO. It tests public Rust validation, not a claim that Store serves v16.
+    // DTO. It tests public Rust validation, not a claim that Store serves v17.
+    // The native Store16 is served only through its owned scope.
     for active in [false, true] {
         let mut future = last_protocol.clone();
-        future.schema_version = 16;
+        future.schema_version = 17;
         future.active = active;
         assert!(
             future.validate().is_err(),
-            "schema16 must remain unsupported"
+            "schema17 must remain unsupported"
         );
     }
     for pointer in [
@@ -433,8 +436,8 @@ async fn schema11_and12_protocols_match_active_and_inactive_schema_constraints_a
     ] {
         let allowed = schema.pointer(pointer).and_then(Value::as_array).unwrap();
         assert!(
-            !allowed.iter().any(|value| value.as_u64() == Some(16)),
-            "delivered schema must reject16 at {pointer}"
+            !allowed.iter().any(|value| value.as_u64() == Some(17)),
+            "delivered schema must reject17 at {pointer}"
         );
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -456,14 +459,14 @@ fn schema14_descriptive_dto_and_published_json_contract_agree() {
     assert!(!protocol.active);
     assert_eq!(
         schema["properties"]["schema_version"]["enum"],
-        serde_json::json!((1..=15).collect::<Vec<_>>())
+        serde_json::json!((1..=16).collect::<Vec<_>>())
     );
     let rules = schema["allOf"].as_array().unwrap();
     let supervised = rules
         .iter()
         .find(|rule| {
             rule["if"]["properties"]["schema_version"]["enum"]
-                == serde_json::json!((3..=15).collect::<Vec<_>>())
+                == serde_json::json!((3..=16).collect::<Vec<_>>())
         })
         .expect("every supervised metadata generation has the same shape, even inactive");
     assert_eq!(
@@ -492,13 +495,13 @@ fn schema14_descriptive_dto_and_published_json_contract_agree() {
     missing_protocol.protocols.clear();
     assert!(missing_protocol.validate().is_err());
     let mut future = protocol;
-    future.schema_version = 16;
+    future.schema_version = 17;
     assert!(future.validate().is_err());
     assert!(
         !schema["properties"]["schema_version"]["enum"]
             .as_array()
             .unwrap()
-            .contains(&Value::from(16))
+            .contains(&Value::from(17))
     );
 }
 
@@ -529,7 +532,8 @@ fn schema15_extends_the_descriptive_protocol_contract_without_lifecycle_authorit
         ] {
             let allowed = schema.pointer(pointer).and_then(Value::as_array).unwrap();
             assert!(allowed.contains(&Value::from(15)), "{pointer}");
-            assert!(!allowed.contains(&Value::from(16)), "{pointer}");
+            assert!(allowed.contains(&Value::from(16)), "{pointer}");
+            assert!(!allowed.contains(&Value::from(17)), "{pointer}");
         }
     }
 }

@@ -298,11 +298,18 @@ fn require_v3(
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&version) {
         Ok(())
-    } else if matches!(version, 14 | 15) && access.is_some() {
+    } else if access.is_some() && owned_supervision_format(db, version)? {
         db.require_business_access()
     } else {
         Err(ControlFailure::MigrationRequired.into())
     }
+}
+/// The owned formats of the scoped supervision entries: Store14, Store15 and
+/// a native Store16, which keeps the Store15 supervision catalog (G05
+/// store16-open). The caller has established the scoped access.
+fn owned_supervision_format(db: &Connection, version: i64) -> anyhow::Result<bool> {
+    Ok(matches!(version, 14 | 15)
+        || (version == 16 && super::fresh_tenant::inherited_format(db)? == 15))
 }
 pub(in crate::audit) fn namespace(db: &Connection) -> anyhow::Result<String> {
     Ok(db.query_row(
@@ -1198,9 +1205,10 @@ impl Store {
         tx: &CheckedTransaction<'_>,
     ) -> anyhow::Result<SupervisionStateV1> {
         let schema_version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let supported = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&schema_version)
-            || (matches!(schema_version, 14 | 15) && tx.source_access.is_some());
-        if matches!(schema_version, 14 | 15) && tx.source_access.is_some() {
+        let owned =
+            tx.source_access.is_some() && owned_supervision_format(tx, i64::from(schema_version))?;
+        let supported = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&schema_version) || owned;
+        if owned {
             tx.require_business_access()?;
         }
         let state = SupervisionStateV1 {
