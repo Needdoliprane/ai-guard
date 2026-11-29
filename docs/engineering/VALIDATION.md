@@ -1,5 +1,54 @@
 # Validation courante
 
+## 29 novembre 2026 — installation et réouverture SQLite sur Docker et Podman
+
+**PASS sur chaque moteur** pour le parcours SQLite neuf du gel
+`be79a9f10b182e897e75f94c8135e87b079d30cb`, arbre
+`a4f672a4b0cf8e4dadb34b178e1cc0e5578175f8`. Docker Engine 29.9.3 rootful avec
+Compose 5.7.1 et Podman 6.1.4 rootless avec Docker Compose 5.0.2 ont utilisé
+le même ID d’image Linux ARM64 et le même utilisateur `1000:1000`.
+L’image construite dans Docker a été transférée vers Podman.
+
+`sha256:1e40d80e6603e30c0eefed7cbd3b08fb6a65eeb102d21a1bc7613a682d80dc63`
+
+Chaque essai crée son propre volume, initialise directement Store15 et
+vérifie l’identité nominative sur le gateway et le dashboard. Il effectue
+une lecture de ressources auditée, arrête la pile, puis la redémarre sur
+le même volume sans initialisation. Un autre conteneur gateway reprend
+la même installation. Le témoin lit les deux captures du volume arrêté,
+vérifie la liaison physique SQLite et retrouve le premier événement intact
+après réouverture. Les reçus des deux lectures correspondent aux événements
+27 et 33 sur chaque volume. Le WAL était absent lors des quatre captures.
+
+| Moteur | Durée de la recette | SHA-256 du manifeste privé |
+|---|---:|---|
+| Docker Desktop | 44,056 s | `c32ddb1323503e9fac7d840ecaca8805cff6462c7452d2d1aef6a082b1cc4600` |
+| Podman rootless | 20,641 s | `1813a3d29caafeabf99ee5880e69a98dbe04e1f3febdd85c9fc3157ffa740166` |
+
+Les deux projets sont arrêtés et les volumes jetables sont conservés. La
+preuve couvre l’installation et la réouverture SQLite de la pile de
+contrôle locale. G06 garde ses autres critères de stockage et de restauration.
+[Recette Compose](LOCAL_CLOUD_TESTS.md#recette-compose-de-première-installation-sqlite-v1)
+
+## 29 novembre 2026 — genèses E2 et Auth5 et diagnostic après STOP
+
+Le donneur E2 `0754843b` passe quatre tests exacts sur l’historique de
+politique tenant/session, le plafond appliqué à une ressource active et
+les refus de provenance du canal. Le gel expérimental `61343818`, arbre
+`ab1d42df8748189f41d03c8bb4a876990291a6dc`, compile ensuite une fois et
+passe **7/7** tests exacts. Les tests éprouvent la genèse E2 liée au
+plafond et le rollback sur erreur, la reprise de son préfixe, la
+supervision Store15 inactive, la réouverture Store15/Auth5 sous un même
+Owner et le diagnostic de l’erreur de réconciliation après STOP. Le
+test de plafond sur ressource active est rejoué sur ce gel composé.
+
+Le profil Store16 reste fermé à l’ouverture par le gateway. Le test
+Auth5 crée des sources neuves en logiciel. Le test STOP vérifie le
+diagnostic de l’exécuteur quand son transport est encore présent.
+La reprise froide sur moteur et le raccord OIDC public restent ouverts.
+Reçu privé des sept cas
+`9d9a6f9a6f8533d9c08a1abacd48d4cc9de2bd86f4e3c380b14aa361a7f4b742`.
+
 ## 29 novembre 2026 — projections Compose sur Podman rootless
 
 L’image ARM64 de `6831381c` a été construite sur Docker et transférée
@@ -26,7 +75,7 @@ après redémarrage local. Reçu expurgé du verdict
 `df07a3f2cc8f81f47bb2ecf57ba734267067b68a983cc99cff50d134f97dc0b9`.
 Sur le vrai Podman, ce même CLI a aussi refusé le manifeste précédent
 avant de créer une configuration, un volume ou un conteneur.
-Le test complet doit encore démarrer sur l’image reconstruite du gel.
+La recette complète sur l’image reconstruite est consignée ci-dessus.
 [Recette Compose](LOCAL_CLOUD_TESTS.md#recette-compose-de-première-installation-sqlite-v1)
 
 ## 29 novembre 2026 — budget borné de lecture locale et reprise du Store15

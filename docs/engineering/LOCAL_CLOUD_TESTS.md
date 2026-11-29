@@ -6,7 +6,7 @@ Observer les trois workers actifs pendant une même période, avec leur identifi
 
 ## Recette Compose de première installation SQLite V1
 
-Cette recette porte sur une pile de contrôle et un seul moteur. Elle ne lance aucun worker, fournisseur IA ou service SSO. Sur le gel logiciel `985b702f` / `cfc7e4db`, le parcours Compose physique reste **NOT_RUN**. Le CLI fournit le reçu de lecture et la liaison du Store. La preuve indépendante demande deux captures du volume arrêté et leur lecture par le témoin Rust.
+Cette recette porte sur une pile de contrôle et un seul moteur. Elle ne lance aucun worker, fournisseur IA ou service SSO. Le gel `be79a9f1` passe la recette séparément sur Docker Desktop ARM64 et Podman rootless ARM64. Le CLI fournit le reçu de lecture et la liaison du Store. La preuve indépendante demande deux captures du volume arrêté et leur lecture par le témoin Rust. [Résultats sur les deux moteurs](VALIDATION.md#29-novembre-2026--installation-et-réouverture-sqlite-sur-docker-et-podman).
 
 ### Prévol en lecture seule
 

@@ -1,4 +1,13 @@
-# Synthèse courante — 28 novembre 2026
+# Synthèse courante — 29 novembre 2026
+
+Le gel `be79a9f1` passe l’installation SQLite neuve et la réouverture
+sur Docker Desktop ARM64 et Podman rootless ARM64. Sur chaque volume,
+le CLI confirme l’identité sur le gateway et le dashboard. Le témoin
+retrouve les événements des lectures avant et après changement d’instance.
+Les deux piles dédiées sont arrêtées.
+[Validation Compose](VALIDATION.md#29-novembre-2026--installation-et-réouverture-sqlite-sur-docker-et-podman).
+
+## Relevé du 28 novembre 2026
 
 Le candidat local `660da49b` vérifie l’empreinte d’incarnation
 Review et rejoue les neuf colonnes des bindings dans l’instantané
