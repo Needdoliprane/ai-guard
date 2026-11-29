@@ -54,3 +54,4 @@ lib api::human_sources::journal_tests::dashboard::owned_dashboard_relays_the_ses
 lib audit::egress::fixtures::identity_markers_tests::owned_store15_session_launch_is_durable_idempotent_and_fenced
 lib api::human::epoch_error_tests::expired_authority_is_a_transient_identity_read_refusal
 human_admin_api session_launch_route_is_served_and_refuses_without_owned_coverage
+lib api::oidc::gateway::admission_tests::owned_admission_tests::identity_sync_retires_fresh_oidc_contexts_when_a_generation_changes
