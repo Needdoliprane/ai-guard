@@ -127,6 +127,22 @@ La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.
 
+## 29 novembre 2026 — complément de coordination
+
+Complète l'[entrée du jour](#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright). Le coordinateur unique, Claude Code, porte les affectations, l'intégration, le push, le registre canonique dans le checkout principal et la fermeture des ressources. Les worktrees et branches de Codex sont repris depuis leur état Git, après commit de son travail non commité. Avant toute reprise ou affectation, le coordinateur vérifie qu'aucun autre coordinateur n'écrit encore : date du registre, écritures récentes dans les worktrees, processus Cargo et pushes récents. Un doute se soumet au mainteneur.
+
+Pour la compilation, des lots concurrents utilisent chacun leur propre build-dir et leur propre cible, avec créneaux et espace disque bornés : un build-dir partagé sérialise les builds et fait s'écraser des exécutables de test de sources différentes sous le même nom. L'exécutable probant est localisé par `--message-format=json` et copié avec son empreinte avant exécution. Cette règle prime sur le cache commun de `WORKSPACE_LIFECYCLE.md` (§Ouvrir, point 3) jusqu'à sa révision. Des worktrees compatibles utilisés l'un après l'autre peuvent garder ce cache commun.
+
+## 29 novembre 2026 — gouvernance des agents simplifiée
+
+À la demande du mainteneur (« harmoniser le .claude, le simplifier ; il y a beaucoup d'historique, un mélange de choix, arbitrages »), la coordination retient :
+
+- `AGENTS.md` ne porte que les règles durables et neutres vis-à-vis de l'outil, chacune énoncée une fois, avec un lien vers le contrat canonique et vers la décision datée. Les arbitrages datés restent dans ce journal ; l'avancement et les preuves restent dans `CURRENT_STATE.md`, `VALIDATION.md`, `WORK_TRACKING.md` et `AUDIT_FOLLOWUP.md`.
+- `CLAUDE.md` importe `AGENTS.md` et n'ajoute que les points propres à Claude Code. Les correspondances par outil (Luna, GPT-6.2 Astra, Daybreak, invocation des skills) tiennent dans une section courte d'`AGENTS.md`.
+- `PROMPT_PRODUCTION.md` devient un renvoi sans règle propre ; ses nuances absentes d'`AGENTS.md` (mode local sans compte cloud obligatoire, authentification dans les parcours, autorité de facturation à démontrer, preuves propres à Linux x86_64 et à macOS ARM64) y sont reprises ; la mise en garde sur les neuf vues de consultation existantes reste portée par `ui.md`. `.claude/rules/storage.md` résume le contrat de stockage, qui doit recevoir les règles MySQL owned du 29 novembre.
+- Le tableau des skills `ai-guard-*` est retiré : ces skills n'ont jamais existé. Les procédures correspondantes sont dans `TEST_STRATEGY.md`, `LOCAL_CLOUD_TESTS.md`, `AUDIT_FOLLOWUP.md` et `RELEASE_CHECKLIST.md`.
+- Aucune obligation n'est retirée. Les règles encore absentes de leur contrat canonique (exception d'audit, `StopSession`, arrêt local d'urgence, règles MySQL owned, interdictions de fermeture des worktrees) restent énoncées dans `AGENTS.md` jusqu'à l'alignement de ces contrats.
+
 ## 28 novembre 2026 — initialisation native du stockage V1
 
 Le mainteneur demande une première installation sur une base neuve. Le
@@ -151,6 +167,10 @@ actuelles et autorisé leur remise à zéro. Cette action locale se limite
 à la base identifiée de l'installation et à ses fichiers SQLite associés.
 Les secrets, configurations, volumes de preuve et environnements
 distants gardent leur propre périmètre.
+
+## 28 novembre 2026 — escalade des blocages techniques et mandat obligatoire
+
+À la demande du mainteneur, un blocage technique établi est confié systématiquement à un sous-agent du modèle le plus capable, à l'effort maximal (GPT-6.2 Astra `max` sous Codex), avec un mandat borné. Les mandats indépendants partent en parallèle ; on exige un correctif vérifiable ou la dépendance précise qui le rend impossible, avec preuve et décision attendue (commit `601cac54`). La coordination précise, en application des règles de refus d'outillage, que l'escalade ne s'applique jamais à une opération refusée par l'outillage. Chaque affectation ou réaffectation suit un mandat écrit et transmis avant le premier outil du sous-agent : objectif et raison, périmètre, données et environnement, opérations, livrable et acceptation (commit `7db7f51c`). Règles sans date dans `AGENTS.md`, §Délégation.
 
 ## 16 novembre — sous-profil Source17 de fédération : code et tests locaux autorisés
 
@@ -232,6 +252,10 @@ Setup1 reste V3/config1 ; SetupV2 est un autre lot, non livré par cette tranche
 Les 28 résultats logiciels ont leurs deux sources explicites ; ils ne
 qualifient ni disponibilité infinie, provider/SSO, runtime, reprise physique,
 100 workers ou facturation. G09 FAIL, 0/12 gates globaux clos.
+
+## 9 novembre 2026 — la délégation porte sur l'implémentation
+
+Retour du mainteneur : le parallélisme doit faire avancer les gros chantiers d'implémentation, pas seulement les tests, revues et notes. Chaque chantier indépendant ouvert reçoit un propriétaire de développement, un périmètre et un livrable de code vérifiable. On nomme la dépendance qui empêche réellement de coder, on poursuit les autres chantiers et on réaffecte les agents disponibles sans attendre de relance (commit `696efd18`). Règle sans date dans `AGENTS.md`, §Méthode de travail.
 
 ## 8 novembre — propriété des connexions pour le lifecycle Gateway S2
 
@@ -1407,6 +1431,18 @@ Environ cinq minutes est une cible ergonomique à mesurer, sans promesse ni gara
 
 Le [contrat fonctionnel](../sso.md), les fonctionnalités du [plan](IMPLEMENTATION_PLAN.md) et la [matrice de qualification](TEST_STRATEGY.md#identité-individuelle-sso-et-découverte--à-qualifier) détaillent l'acceptation. **Décision et documentation uniquement à ce stade** : aucun connecteur OIDC, realm, profil Compose ou test réel supplémentaire n'est revendiqué livré par cette entrée ; aucun gate clôturé. Le stockage et les frontières de déploiement existants sont conservés ; un changement structurel ultérieur conserve son obligation de proposition motivée.
 
+## 30 octobre 2026 — exécution des tests et vrai Codex dans un worker
+
+Le mainteneur demande de confier aux sous-agents Luna l'orchestration et l'exécution des tests, de privilégier les comportements réels et les vérifications ciblées, sans relance systématique de la matrice E2E. Il autorise un vrai Codex dans un worker pour la qualification, sous les contrôles de credentials et de confinement applicables ; cette autorisation ne donne aucun accès à une infrastructure cloud ou PKI externe. Depuis le 29 novembre, sous la coordination de Claude Code, le coordinateur choisit l'équivalent disponible pour les tests et le nomme dans le mandat (`AGENTS.md`, §Notes par outil). L'autorisation d'un vrai Codex comme client produit (G07) est distincte de l'arrêt de Codex comme coordinateur. Les résultats historiques obtenus avec l'alias `haiku` ne sont pas rétroactivement qualifiés Haiku 5.5 (`claude-haiku-5-5`).
+
+## 30 octobre 2026 — signature visuelle OVPT
+
+Le mainteneur fournit deux visuels OVPT, logo blanc sur noir et bannière noire sur fond clair, et demande leur adaptation au logo et à l'icône de l'onglet. OVPT devient la signature visuelle ; ai-guard reste le nom du produit. Sont préservés le mot-symbole massif, les lettres nettes, l'espace, le séparateur sobre et la devise « Omnia Vincit Progressus Technologicus ». À 16–32 px, une déclinaison lisible remplace une bannière comprimée. Aucun effet orbital ou 3D, aucune police distante ni propriété juridique déduite des visuels. Détail et réalisation : [ui.md, complément OVPT et thème sombre](../ui.md#complément-ovpt-et-thème-sombre--demande-du-30-octobre-2026).
+
+## 30 octobre 2026 — langage du front
+
+Le mainteneur autorise TypeScript, JavaScript ou Python pour le frontend. TypeScript est conservé pour le front existant et ses tests JS/TS ; tout autre code applicatif et toute automatisation propre au projet restent en Rust. Source : consigne inscrite dans `AGENTS.md` depuis la base `fa75d6ef` (30 octobre). `AGENTS.md`, §Architecture et langages, porte la règle sans date.
+
 ## 30 octobre — révisions de supervision V2 dans le journal existant
 
 Décision d'implémentation à l'intérieur du broker permanent déjà autorisé : enveloppe typée V2 avec domaine de hash propre, payload runner V1 conservé et vrais DTO de décision/admission/arm/claim/helpers/export. Pas de JSON libre nouveau ni fichier de supervision parallèle. La promotion conserve rev0/bytes/plans historiques et refuse tout préfixe V1 ayant contenu managed ; une tête vide ne suffit pas. Après V2, aucun retour via advance V1, même en replay. Les requêtes naissent pending dans une révision durable avant leur réponse connue ; helper préparé avant owned. L'autorité complète reste dans le vrai contexte managed, obligatoire dès préparation runtime, sans duplication déclarative. Les reçus référencés et parents historiques sont liés causalement, sans constituer une preuve d'authenticité ou un permis rechargeable.
@@ -1688,6 +1724,10 @@ le socle d'audit Legacy sous verrou, puis ferme sa connexion.
 La préparation des cibles et la compatibilité avec les anciens lecteurs
 ont été précisées dans la [décision du 25 novembre](#25-novembre-2026--g06-initialisation-mysql-owned-sur-base-neuve).
 [Contrat de stockage](ARCHITECTURE_CONTRACT.md#stockage-sql-par-tenant)
+
+## 22 novembre 2026 — signalement privé ouvert aux tiers
+
+Le dépôt étant public pour les validations GitHub Actions, le signalement privé de vulnérabilités GitHub est activé pour les tiers (commit `6949a5d0` : `SECURITY.md`, `SECURITY.fr.md` et `RELEASE_CHECKLIST.md` mis à jour, activation alors confirmée par l'API GitHub). Cela complète l'[entrée du 21 novembre](#21-novembre-2026--périmètre-de-la-v1-et-répartition-des-responsabilités-dinfrastructure), qui prévoyait cette activation au passage public. Aucune adresse électronique, prime ni délai de réponse n'est proposé. L'activation est consignée dans `RELEASE_CHECKLIST.md` (confirmation par l'API GitHub le 22 novembre 2026) ; le test du canal, de la réception à la réponse, reste exigé avant publication.
 
 ## 24 novembre 2026 — Qualification de capacité G10
 
