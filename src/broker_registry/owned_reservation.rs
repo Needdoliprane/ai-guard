@@ -36,6 +36,8 @@ pub const MAX_OWNED_RESERVATION_RESULT_BYTES: usize = 512 * 1024;
 
 const REQUEST_DOMAIN: &str = "ai-guard:broker-reservation-owned:v1:request";
 const ATTRIBUTION_DOMAIN: &str = "ai-guard:broker-reservation-owned:v1:attribution";
+const SETTLEMENT_DOMAIN: &str = "ai-guard:broker-reservation-owned:v1:settlement";
+pub const OWNED_SETTLEMENT_VERSION_V1: u32 = 1;
 
 fn check(ok: bool, code: Code) -> OwnedChecked<()> {
     if ok { Ok(()) } else { Err(code) }
@@ -300,6 +302,85 @@ impl OwnedReservationAttributionV1 {
     pub fn digest(&self) -> anyhow::Result<String> {
         self.validate()?;
         content_hash(ATTRIBUTION_DOMAIN, self)
+    }
+}
+
+/// What the presenter states about the runtime object of a never-claimed
+/// worker when it settles it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnedSettlementEvidenceV1 {
+    /// No runtime object of this attempt exists.
+    Absent,
+    /// The runtime object of this attempt's durable creation was removed.
+    Removed,
+}
+
+/// Provenance of that evidence: seen by the presenter in the runtime, or
+/// only stated by it. Neither is verified by the control plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnedSettlementProvenanceV1 {
+    Declared,
+    Observed,
+}
+
+/// Settlement of an owned worker whose start was never claimed (H2): its
+/// quota is released into `cancelled`, nothing is created or started. The
+/// operation identity is the mutation identity in `worker_mutations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedSettlementRequestV1 {
+    pub version: u32,
+    pub operation_id: String,
+    pub worker_id: String,
+    pub attempt_id: String,
+    pub expected_revision: u64,
+    pub evidence: OwnedSettlementEvidenceV1,
+    pub provenance: OwnedSettlementProvenanceV1,
+    /// Time of the observation or statement, as the presenter gives it.
+    pub observed_at: String,
+}
+
+impl OwnedSettlementRequestV1 {
+    pub fn validate(&self) -> OwnedChecked<()> {
+        check(
+            self.version == OWNED_SETTLEMENT_VERSION_V1
+                && self.expected_revision > 0
+                && parse_time(&self.observed_at).is_ok(),
+            Code::InvalidRequest,
+        )?;
+        for id in [&self.operation_id, &self.worker_id, &self.attempt_id] {
+            uuid_field(id)?;
+        }
+        Ok(())
+    }
+}
+
+/// Who presented a settlement, recorded by the control plane with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OwnedSettlementPresenterV1 {
+    /// The attributed broker incarnation, authenticated in the transaction.
+    Broker {
+        broker_id: String,
+        incarnation_id: String,
+    },
+}
+
+/// The durable settlement input: the request and its recorded presenter.
+/// Its hash covers both, so the same request from another presenter is
+/// another input under the same operation identity, hence a conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedSettlementV1 {
+    pub request: OwnedSettlementRequestV1,
+    pub presenter: OwnedSettlementPresenterV1,
+}
+
+impl OwnedSettlementV1 {
+    pub fn input_hash(&self) -> anyhow::Result<String> {
+        content_hash(SETTLEMENT_DOMAIN, self)
     }
 }
 

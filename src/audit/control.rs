@@ -631,6 +631,12 @@ fn validate_projections(
                 "invalid control revision or immutable identity"
             );
             if let Some(previous) = previous {
+                // Only the supervision input carries an owned settlement.
+                anyhow::ensure!(
+                    stored.event.kind != "control.worker.transition"
+                        || record.action != worker_transition::OWNED_SETTLEMENT_ACTION,
+                    "owned settlement outside its supervision input"
+                );
                 if stored.event.kind == "control.worker.transition"
                     && matches!(record.action.as_str(), "prepare" | "create_issued")
                 {
@@ -2017,9 +2023,10 @@ impl Store {
     /// checked transaction, which the caller commits, for the worker whose
     /// owned `attribution` the engaged broker presented (the entry compared
     /// its broker and incarnation). Only an owned source format admits it. A
-    /// creating transition requires the live execution authority and a
-    /// still-current attribution at `now`; the start claim stays exclusive to
-    /// the armed claim. An exact replay returns the original receipt.
+    /// creating transition (Prepare, CreateIssued) requires the live execution
+    /// authority and a still-current attribution at `now`; `Created` is the
+    /// observation of a durable CreateIssued; the start claim stays exclusive
+    /// to the armed claim. An exact replay returns the original receipt.
     pub(in crate::audit) fn mutate_owned_worker_in(
         &self,
         tx: &CheckedTransaction<'_>,
@@ -2036,12 +2043,15 @@ impl Store {
             return worker_transition::replay(mutation, &input_hash, &record, &stored);
         }
         let worker = load_worker(tx, &mutation.worker_id)?.ok_or(ControlFailure::NotFound)?;
-        require_execution_step(tx, &mutation.transition)?;
+        // `Created` follows a durable CreateIssued (the transition requires
+        // it): it observes the creation the authority issued, so it creates
+        // nothing and is recorded after a restart too.
+        if !matches!(&mutation.transition, WorkerTransitionV1::Created { .. }) {
+            require_execution_step(tx, &mutation.transition)?;
+        }
         if matches!(
             &mutation.transition,
-            WorkerTransitionV1::Prepare
-                | WorkerTransitionV1::CreateIssued
-                | WorkerTransitionV1::Created { .. }
+            WorkerTransitionV1::Prepare | WorkerTransitionV1::CreateIssued
         ) {
             supervision::owned_admission::require_current(tx, &self.tenant_id, attribution, now)
                 .map_err(supervision::owned_admission::closed_as_conflict)?;

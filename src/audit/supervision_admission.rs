@@ -3,7 +3,7 @@ pub(crate) use super::control::supervision::{Input, Record};
 use super::worker_admission::{self, ControlRecord};
 use crate::{
     broker_registry::owned_reservation::{
-        OwnedReservationAttributionV1, OwnedSupervisedReservationRequestV1,
+        OwnedReservationAttributionV1, OwnedSettlementV1, OwnedSupervisedReservationRequestV1,
     },
     control::{
         AdmissionResultV1, ControlFailure, MutationReceiptV1, QuotaPolicyV1, SupervisedAdmissionV1,
@@ -79,11 +79,28 @@ impl Record {
         }
     }
 
+    /// The owned settlement record: its input (request and presenter) and the
+    /// worker mutation written in the same event. It carries no attribution:
+    /// the reservation's attribution stays the single source of it.
+    pub(crate) fn owned_settlement(
+        settlement: OwnedSettlementV1,
+        worker_record: Option<ControlRecord>,
+    ) -> Self {
+        Self {
+            version: OWNED_RECORD_VERSION,
+            input: Input::OwnedSettlement(Box::new(settlement)),
+            worker_record,
+            attribution: None,
+        }
+    }
+
     /// Exactly one closed pairing: version 3 with an attribution for an owned
-    /// reservation, version 2 without one for every other input.
+    /// reservation, version 3 without one for an owned settlement, version 2
+    /// without one for every other input.
     pub(crate) fn version_matches(&self) -> bool {
         match (&self.input, &self.attribution) {
             (Input::OwnedAdmission(_), Some(_)) => self.version == OWNED_RECORD_VERSION,
+            (Input::OwnedSettlement(_), None) => self.version == OWNED_RECORD_VERSION,
             (Input::OwnedAdmission(_), None) | (_, Some(_)) => false,
             (_, None) => self.version == RECORD_VERSION,
         }

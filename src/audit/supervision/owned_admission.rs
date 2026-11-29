@@ -251,11 +251,12 @@ pub(in crate::audit) fn worker_attribution(
 }
 
 /// The attribution is still current for a new execution step: the broker's
-/// current grant for the same incarnation (a renewal keeps the reservation
-/// while it still covers the reserved authority and runtime kind; a new
-/// incarnation never takes it over), revalidated with its current credential
-/// binding by the shared registry check, and the current nominative Session
-/// grant with its initiator. Any revocation closes the operation as
+/// current grant, for the same incarnation and still covering the reserved
+/// authority and runtime kind, revalidated with its current credential binding
+/// by the shared registry check (a rotated binding stays admitted; a grant
+/// names one incarnation, so a later grant is a new incarnation, which never
+/// takes the worker over), and the current nominative Session grant with its
+/// initiator. Any revocation closes the operation as
 /// `PermissionDenied`; every other error keeps its class.
 pub(in crate::audit) fn require_current(
     db: &Connection,

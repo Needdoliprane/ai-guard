@@ -13,10 +13,15 @@ use crate::{
         AuditCapacityPolicyV1, WorkloadAuditPolicyV1, decision_codec,
         workload::owned_broker_identity::OwnedBrokerBindingStepV1,
     },
-    broker_registry::{BrokerAuthorityV1, BrokerGrantMutationV1, BrokerRevocationV1},
+    broker_registry::{
+        BrokerAuthorityV1, BrokerGrantMutationV1, BrokerRevocationV1,
+        owned_reservation::{
+            OWNED_SETTLEMENT_VERSION_V1, OwnedSettlementEvidenceV1, OwnedSettlementProvenanceV1,
+        },
+    },
     control::{
         AdmissionRefusalV1, AdmissionV1, DecisionPhaseV1, DecisionReceiptV1, SecurityPresetV1,
-        SupervisedAdmissionV1, SupervisionProtocolV1, WorkerStateV1,
+        SupervisedAdmissionV1, SupervisionProtocolV1, WorkerStateV1, WorkerV1,
     },
     control_fs::{Directory, PrivateFile},
     human_authority::{
@@ -45,6 +50,8 @@ const ORGANIZATION: &str = "organization-A";
 const BEARER: &str = "synthetic-owned-reservation-broker-bearer-0000000";
 const OTHER_BEARER: &str = "synthetic-owned-reservation-other-broker-bearer00";
 const TENANT_B_BEARER: &str = "synthetic-owned-reservation-tenant-b-bearer-0000";
+pub(crate) const ROTATED_BEARER: &str = "synthetic-owned-reservation-rotated-bearer-000000";
+pub(crate) const REINCARNATED_BEARER: &str = "synthetic-owned-reservation-reincarnated-bearer0";
 
 /// A fresh native union with tenants A and B, reopenable as an operator
 /// restart does.
@@ -588,6 +595,23 @@ impl OwnedReservationSetupForTest {
     }
 }
 
+/// A settlement request for `worker` at its current revision.
+pub(crate) fn settlement(
+    worker: &WorkerV1,
+    evidence: OwnedSettlementEvidenceV1,
+) -> OwnedSettlementRequestV1 {
+    OwnedSettlementRequestV1 {
+        version: OWNED_SETTLEMENT_VERSION_V1,
+        operation_id: Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        evidence,
+        provenance: OwnedSettlementProvenanceV1::Observed,
+        observed_at: chrono::Utc::now().to_rfc3339(),
+    }
+}
+
 /// Outcome of an owned worker step job.
 pub(crate) type StepOutcome = OwnedChecked<Result<MutationResultV1, Refusal>>;
 
@@ -631,6 +655,70 @@ impl OwnedReservationSetupForTest {
         self.step(token, |store, access, window, facts, identity| {
             store.owned_mutate_worker(access, window, facts, identity, mutation)
         })
+    }
+
+    /// One reservation job of the setup broker, committed or replayed.
+    pub(crate) fn reserve_for_test(
+        &self,
+        request: &OwnedSupervisedReservationRequestV1,
+    ) -> OwnedSupervisedReservationResultV1 {
+        recorded(reserve(&self.native, "A", self.broker.token, request))
+    }
+
+    /// The owned settlement presented by the broker of `token`.
+    pub(crate) fn settle_for_test(
+        &self,
+        token: &str,
+        request: &OwnedSettlementRequestV1,
+    ) -> StepOutcome {
+        self.step(token, |store, access, window, facts, identity| {
+            store.owned_settle_unclaimed(access, window, facts, identity, request)
+        })
+    }
+
+    /// Rotate the setup broker's binding to `token`: same credential and
+    /// incarnation, binding revision 2.
+    pub(crate) fn rotate_for_test(&self, token: &str) {
+        let native = &self.native;
+        let source = native.source("A");
+        let epoch = native.bundle().owner.try_write_epoch().unwrap();
+        native
+            .store("A")
+            .owned_broker_binding_issue(
+                &epoch,
+                &source,
+                OwnedBrokerBindingStepV1::Rotate,
+                &WorkloadBindingIssueV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    credential_id: self.broker.grant.credential_id.clone(),
+                    expected_revision: 1,
+                    subject: WorkloadSubjectV1::Broker {
+                        broker_id: self.broker.grant.broker_id.clone(),
+                        incarnation_id: self.broker.grant.incarnation_id.clone(),
+                    },
+                    sha256_digest: hex::encode(Sha256::digest(token.as_bytes())),
+                    expires_at: self.broker.grant.not_after.clone(),
+                },
+            )
+            .unwrap();
+    }
+
+    /// A later grant of the setup broker (revision 2): a new incarnation and
+    /// credential with the same authorities, bound to `token`.
+    pub(crate) fn reincarnate_for_test(&self, token: &'static str) -> Broker {
+        enroll(
+            &self.native,
+            "A",
+            BrokerGrantMutationV1 {
+                operation_id: Uuid::new_v4().to_string(),
+                expected_revision: Some(1),
+                credential_id: Uuid::new_v4().to_string(),
+                incarnation_id: Uuid::new_v4().to_string(),
+                ..self.broker.grant.clone()
+            },
+            token,
+        )
     }
 
     /// Another current broker of tenant A, covering its own Docker authority.

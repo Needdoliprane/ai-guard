@@ -12,7 +12,9 @@
 //! Inside that transaction, in this order, every refusal before any write:
 //! 1. the requested subject equals the engaged subject (tenant, namespace,
 //!    source, format, installation, closure, broker, incarnation, credential,
-//!    grant revision);
+//!    grant revision); a grant names one incarnation, so a rotated binding of
+//!    that incarnation keeps the subject and a later grant is another
+//!    incarnation;
 //! 2. an existing operation is replayed only for the same request hash and
 //!    returns its original receipt (sequence and hash); other content under
 //!    the same operation is a conflict;
@@ -43,7 +45,8 @@ use crate::{
         owned_reservation::{
             OWNED_RESERVATION_PROFILE_V1, OWNED_RESERVATION_VERSION_V1,
             OwnedReservationAttributionV1, OwnedReservationRefusalV1 as Refusal,
-            OwnedReservationSubjectV1, OwnedSupervisedReservationRequestV1,
+            OwnedReservationSubjectV1, OwnedSettlementPresenterV1, OwnedSettlementRequestV1,
+            OwnedSettlementV1, OwnedSupervisedReservationRequestV1,
             OwnedSupervisedReservationResultV1,
         },
         owned_supervision::{OwnedChecked, OwnedSupervisionErrorCodeV2 as Code},
@@ -115,6 +118,32 @@ fn step_failure(store: &Store, error: &anyhow::Error) -> Step {
     }
 }
 
+/// The operation identity already holds another input (another payload, or
+/// another rail's record): an operation conflict, never a state refusal.
+fn operation_taken(store: &Store, tx: &Connection, input: &Input) -> Result<(), Step> {
+    let input_hash = input.hash().map_err(|error| step_failure(store, &error))?;
+    match supervision::load_record(tx, input.operation_id()) {
+        Ok(None) => Ok(()),
+        Ok(Some((_, record))) => {
+            let same = record.input.action() == input.action()
+                && record
+                    .input
+                    .hash()
+                    .map_err(|error| step_failure(store, &error))?
+                    == input_hash;
+            if same {
+                Ok(())
+            } else {
+                Err(Step::Refused(Refusal::OperationConflict))
+            }
+        }
+        Err(error) if error.downcast_ref::<ControlFailure>() == Some(&ControlFailure::Conflict) => {
+            Err(Step::Refused(Refusal::OperationConflict))
+        }
+        Err(error) => Err(step_failure(store, &error)),
+    }
+}
+
 fn published(
     stored: &StoredEvent,
     record: &Record,
@@ -161,6 +190,8 @@ impl Store {
         self.owned_business(access, &proof, true, |tx, clock| {
             let current = self.owned_current(tx, clock, facts, identity)?;
             let subject = OwnedReservationSubjectV1::from_engaged(&current.identity.subject);
+            // A grant names one incarnation (the registry refuses a reused
+            // incarnation), so the exact subject is also the incarnation.
             if subject != request.subject {
                 return Ok(Err(Refusal::IdentityMismatch));
             }
@@ -298,13 +329,16 @@ impl Store {
             |tx, clock| {
                 let current = self.owned_current(tx, clock, facts, identity)?;
                 let engaged = &current.identity.subject;
-                let result = owned_admission::presented_attribution(
+                owned_admission::presented_attribution(
                     tx,
                     &request.worker_id,
                     (engaged.broker_id.as_str(), engaged.incarnation_id.as_str()),
                 )
-                .and_then(|_| self.claim_armed_start_in(tx, access, request, clock.at()))
                 .map_err(|error| step_failure(self, &error))?;
+                operation_taken(self, tx, &Input::WorkerClaim(Box::new(request.clone())))?;
+                let result = self
+                    .claim_armed_start_in(tx, access, request, clock.at())
+                    .map_err(|error| step_failure(self, &error))?;
                 self.owned_public(&result)?;
                 Ok(result)
             },
@@ -342,6 +376,59 @@ impl Store {
                     self.mutate_owned_worker_in(tx, mutation, &attribution, clock.at())
                 })
                 .map_err(|error| step_failure(self, &error))?;
+                self.owned_public(&result)?;
+                Ok(result)
+            },
+        ))
+    }
+
+    /// Settlement of a never-claimed owned worker (H2), presented by its
+    /// attributed broker incarnation, authenticated in this transaction. It
+    /// needs neither the live execution authority nor a grant that still
+    /// covers the reservation: it creates nothing and releases the quota of a
+    /// worker whose start was never claimed. The presenter is recorded with
+    /// the request; a claimed, settled or terminal worker is a
+    /// `StateConflict`. Every refusal rolls back.
+    // The owned settlement route is pending (native-session lot).
+    #[allow(dead_code)]
+    pub(crate) fn owned_settle_unclaimed(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        request: &OwnedSettlementRequestV1,
+    ) -> OwnedChecked<Result<MutationResultV1, Refusal>> {
+        request.validate()?;
+        let proof = OwnedProof::Windowed(window, identity);
+        step_outcome(self.owned_business_with::<MutationResultV1, Step>(
+            access,
+            &proof,
+            true,
+            |tx, clock| {
+                let current = self.owned_current(tx, clock, facts, identity)?;
+                let engaged = &current.identity.subject;
+                let settlement = OwnedSettlementV1 {
+                    request: request.clone(),
+                    presenter: OwnedSettlementPresenterV1::Broker {
+                        broker_id: engaged.broker_id.clone(),
+                        incarnation_id: engaged.incarnation_id.clone(),
+                    },
+                };
+                owned_admission::presented_attribution(
+                    tx,
+                    &request.worker_id,
+                    (engaged.broker_id.as_str(), engaged.incarnation_id.as_str()),
+                )
+                .map_err(|error| step_failure(self, &error))?;
+                operation_taken(
+                    self,
+                    tx,
+                    &Input::OwnedSettlement(Box::new(settlement.clone())),
+                )?;
+                let result = self
+                    .settle_unclaimed_in(tx, access, &settlement)
+                    .map_err(|error| step_failure(self, &error))?;
                 self.owned_public(&result)?;
                 Ok(result)
             },

@@ -8,12 +8,16 @@ use super::*;
 use crate::{
     audit::{
         OwnedRetainedSourceFacts,
-        broker_registry::owned_reservation::tests::OwnedReservationSetupForTest,
+        broker_registry::owned_reservation::tests::{
+            OwnedReservationSetupForTest, REINCARNATED_BEARER, ROTATED_BEARER,
+            request as owned_request, settlement,
+        },
     },
     broker_registry::{
         BrokerRegistryFailureV1,
         owned_reservation::{
-            OwnedReservationRefusalV1 as Refusal, OwnedSupervisedReservationResultV1,
+            OwnedReservationRefusalV1 as Refusal, OwnedSettlementEvidenceV1,
+            OwnedSupervisedReservationResultV1,
         },
         owned_supervision::OwnedSupervisionErrorCodeV2 as Code,
     },
@@ -75,6 +79,43 @@ fn armed(
     reserved: &OwnedSupervisedReservationResultV1,
     intent_hash: &str,
 ) -> (ArmedStartClaimV1, WorkerV1) {
+    let mut worker = create_issued(setup, reserved, intent_hash);
+    let mut observed = seed::inspection(&worker);
+    observed.container_id = format!("{:064x}", Uuid::new_v4().as_u128());
+    worker = transition(
+        setup,
+        &worker,
+        WorkerTransitionV1::Created {
+            inspection: observed,
+        },
+    );
+    let bundle = setup.native.bundle();
+    let mut arm = seed::worker_arm(&worker, intent_hash);
+    arm.clock.observed_utc = Some((chrono::Utc::now() - chrono::Duration::seconds(2)).to_rfc3339());
+    let armed = scoped(bundle, |store, access| {
+        store.arm_execution_scoped(access, &arm)
+    })
+    .unwrap();
+    let claim = ArmedStartClaimV1 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        emitter_id: Uuid::new_v4().to_string(),
+        arm_receipt: armed.receipt,
+        clock_check: seed::host_clock(100_000_000_001),
+    };
+    (claim, worker)
+}
+
+/// Prepare, verified import and the durable CreateIssued of the reserved
+/// worker.
+fn create_issued(
+    setup: &OwnedReservationSetupForTest,
+    reserved: &OwnedSupervisedReservationResultV1,
+    intent_hash: &str,
+) -> WorkerV1 {
     let bundle = setup.native.bundle();
     let mut worker = reserved.admission.worker.clone().unwrap();
     worker = transition(setup, &worker, WorkerTransitionV1::Prepare);
@@ -148,33 +189,7 @@ fn armed(
         )
     })
     .unwrap();
-    worker = transition(setup, &worker, WorkerTransitionV1::CreateIssued);
-    let mut observed = seed::inspection(&worker);
-    observed.container_id = format!("{:064x}", Uuid::new_v4().as_u128());
-    worker = transition(
-        setup,
-        &worker,
-        WorkerTransitionV1::Created {
-            inspection: observed,
-        },
-    );
-    let mut arm = seed::worker_arm(&worker, intent_hash);
-    arm.clock.observed_utc = Some((chrono::Utc::now() - chrono::Duration::seconds(2)).to_rfc3339());
-    let armed = scoped(bundle, |store, access| {
-        store.arm_execution_scoped(access, &arm)
-    })
-    .unwrap();
-    let claim = ArmedStartClaimV1 {
-        version: 1,
-        operation_id: Uuid::new_v4().to_string(),
-        worker_id: worker.worker_id.clone(),
-        attempt_id: worker.attempt.attempt_id.clone(),
-        expected_revision: worker.revision,
-        emitter_id: Uuid::new_v4().to_string(),
-        arm_receipt: armed.receipt,
-        clock_check: seed::host_clock(100_000_000_001),
-    };
-    (claim, worker)
+    transition(setup, &worker, WorkerTransitionV1::CreateIssued)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -371,4 +386,203 @@ fn native_store15_another_broker_cannot_present_the_owned_worker() {
         Some(ClaimDispositionV1::AlreadyConsumed)
     );
     assert_eq!(replay.receipt, claimed.receipt);
+}
+
+/// H2: a worker whose start was never claimed releases its quota after a
+/// restart. CreateIssued, then the restart (the new incarnation's execution
+/// authority is not live yet), then the broker's settlement, and the native
+/// activation of the new incarnation finds the Store quiescent.
+#[test]
+fn native_store15_settlement_after_restart_lets_native_activation_succeed() {
+    let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let intent = setup.request.admission.intent_hash.clone();
+    let issued = create_issued(&setup, &reserved, &intent);
+    assert!(issued.attempt.create_operation_id.is_some());
+    setup.native.reopen();
+    // A creating step needs the live authority of the new incarnation.
+    assert_eq!(
+        setup
+            .transition_for_test(
+                setup.broker.token,
+                &seed::mutation(&issued, WorkerTransitionV1::Prepare)
+            )
+            .unwrap()
+            .unwrap_err(),
+        Refusal::SupervisionInactive
+    );
+    let request = settlement(&issued, OwnedSettlementEvidenceV1::Removed);
+    let settled = setup
+        .settle_for_test(setup.broker.token, &request)
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.worker.state, WorkerStateV1::Cancelled);
+    assert!(!settled.worker.quota_held);
+    assert_eq!(settled.worker.revision, issued.revision + 1);
+    assert_eq!(settled.disposition, None);
+    // The exact replay returns the same receipt without a new event.
+    let after = head(setup.native.bundle());
+    let replay = setup
+        .settle_for_test(setup.broker.token, &request)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.receipt, settled.receipt);
+    assert_eq!(head(setup.native.bundle()), after);
+    // Another payload under the same operation is a conflict.
+    let mut divergent = request.clone();
+    divergent.evidence = OwnedSettlementEvidenceV1::Absent;
+    assert_eq!(
+        setup
+            .settle_for_test(setup.broker.token, &divergent)
+            .unwrap()
+            .unwrap_err(),
+        Refusal::OperationConflict
+    );
+    assert_eq!(head(setup.native.bundle()), after);
+    setup.native.activate();
+    // The settlement replays at the next open.
+    setup.native.reopen();
+    assert_eq!(
+        setup
+            .settle_for_test(setup.broker.token, &request)
+            .unwrap()
+            .unwrap()
+            .receipt,
+        settled.receipt
+    );
+}
+
+/// H2 refusals, each with the audit head unchanged: another broker, removal
+/// evidence before any creation, a claimed start and a settled worker.
+#[test]
+fn native_store15_settlement_refuses_other_brokers_claimed_and_settled_workers() {
+    let (setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let intent = setup.request.admission.intent_hash.clone();
+    let token = setup.broker.token;
+    let other = setup.other_broker_for_test();
+    let reserved_worker = reserved.admission.worker.clone().unwrap();
+    let before = head(setup.native.bundle());
+    let absent = settlement(&reserved_worker, OwnedSettlementEvidenceV1::Absent);
+    assert_eq!(
+        setup.settle_for_test(other, &absent).unwrap().unwrap_err(),
+        Refusal::Forbidden
+    );
+    let removed = settlement(&reserved_worker, OwnedSettlementEvidenceV1::Removed);
+    assert_eq!(
+        setup.settle_for_test(token, &removed).unwrap().unwrap_err(),
+        Refusal::InvalidRequest
+    );
+    assert_eq!(head(setup.native.bundle()), before);
+
+    let (claim, _) = armed(&setup, &reserved, &intent);
+    let claimed = setup.claim_for_test(token, &claim).unwrap().unwrap();
+    let started = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .settle_for_test(
+                token,
+                &settlement(&claimed.worker, OwnedSettlementEvidenceV1::Absent)
+            )
+            .unwrap()
+            .unwrap_err(),
+        Refusal::StateConflict
+    );
+    assert_eq!(head(setup.native.bundle()), started);
+
+    // A second reservation, settled from Reserved, then settled again.
+    let admission = setup
+        .native
+        .seed_decision(&setup.broker.grant.authorities[0].authority_id);
+    setup
+        .native
+        .session_grant(&admission.launch.session_id, 1, true);
+    let second = owned_request(setup.request.subject.clone(), admission);
+    let reserved = setup.reserve_for_test(&second);
+    let worker = reserved.admission.worker.unwrap();
+    let settled = setup
+        .settle_for_test(
+            token,
+            &settlement(&worker, OwnedSettlementEvidenceV1::Absent),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.worker.state, WorkerStateV1::Cancelled);
+    let terminal = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .settle_for_test(
+                token,
+                &settlement(&settled.worker, OwnedSettlementEvidenceV1::Absent)
+            )
+            .unwrap()
+            .unwrap_err(),
+        Refusal::StateConflict
+    );
+    assert_eq!(head(setup.native.bundle()), terminal);
+}
+
+/// M1: a rotated binding of the reservation's incarnation (same credential,
+/// new bearer, binding revision 2) keeps the reservation replayable and the
+/// worker claimable with the current grant.
+#[test]
+fn native_store15_rotated_binding_keeps_the_reservation_claimable() {
+    let (setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let intent = setup.request.admission.intent_hash.clone();
+    let (claim, _) = armed(&setup, &reserved, &intent);
+    setup.rotate_for_test(ROTATED_BEARER);
+    let before = head(setup.native.bundle());
+    // The replaced digest is no longer bound: no broker is authenticated.
+    assert_eq!(
+        setup
+            .claim_for_test(setup.broker.token, &claim)
+            .unwrap_err(),
+        Code::AuthenticationRequired
+    );
+    assert_eq!(head(setup.native.bundle()), before);
+    let claimed = setup
+        .claim_for_test(ROTATED_BEARER, &claim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.disposition, Some(ClaimDispositionV1::EmitOnce));
+    assert_eq!(claimed.worker.state, WorkerStateV1::StartIssued);
+}
+
+/// M1: a later grant of the same broker is a new incarnation (the registry
+/// refuses a reused one). It never takes the worker over: neither its claim
+/// nor its settlement is admitted, and the earlier incarnation's bearer no
+/// longer authenticates; the audit head is unchanged.
+#[test]
+fn native_store15_new_incarnation_never_takes_the_worker_over() {
+    let (setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let intent = setup.request.admission.intent_hash.clone();
+    let (claim, worker) = armed(&setup, &reserved, &intent);
+    let later = setup.reincarnate_for_test(REINCARNATED_BEARER);
+    assert_ne!(
+        later.grant.incarnation_id,
+        setup.broker.grant.incarnation_id
+    );
+    let before = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .claim_for_test(REINCARNATED_BEARER, &claim)
+            .unwrap()
+            .unwrap_err(),
+        Refusal::Forbidden
+    );
+    assert_eq!(
+        setup
+            .settle_for_test(
+                REINCARNATED_BEARER,
+                &settlement(&worker, OwnedSettlementEvidenceV1::Removed),
+            )
+            .unwrap()
+            .unwrap_err(),
+        Refusal::Forbidden
+    );
+    assert_eq!(
+        setup
+            .claim_for_test(setup.broker.token, &claim)
+            .unwrap_err(),
+        Code::Forbidden
+    );
+    assert_eq!(head(setup.native.bundle()), before);
 }
