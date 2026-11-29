@@ -3,8 +3,13 @@ use super::worker_transition::{
     self, ObservationClass, allocation_source, apply_worker_transition, classify_observation,
 };
 use super::*;
+use crate::control::egress_flow::{IdV1, SourceFactsV1, ValidateV1};
 use crate::control::*;
 
+#[path = "control16_catalog/suffix/channel_origin.rs"]
+pub(in crate::audit) mod channel_origin;
+#[cfg(all(test, unix))]
+mod native16_worker_tests;
 mod owned_cleanup;
 #[cfg(all(test, unix))]
 mod owned_cleanup_tests;
@@ -249,6 +254,24 @@ pub(super) fn initialize_genesis(
 /// Reconstruct every column and row from the authenticated audit, never repair it.
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    validate_projections(db, version, None, false)
+}
+
+/// The constructor replays the inherited ledger before the first flow event.
+pub(super) fn validate_fresh_inherited_prefix(
+    tx: &Transaction<'_>,
+    origin: &fresh_tenant::FreshTenantOrigin,
+) -> anyhow::Result<()> {
+    fresh_tenant::verify_first_receipt(tx, origin.first_receipt())?;
+    validate_projections(tx, fresh_tenant::inherited_format(tx)?, None, false)
+}
+
+fn validate_projections(
+    db: &Connection,
+    version: i64,
+    native_e2: Option<&AuthorityReceiptV1>,
+    bound_supervision: bool,
+) -> anyhow::Result<()> {
     if version == 1 {
         return Ok(());
     }
@@ -316,12 +339,18 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
         );
     let mut workers: BTreeMap<String, WorkerV1> = BTreeMap::new();
     let mut cleanup_history = owned_cleanup::History::default();
-    let mut overlay = supervision::Replay::new(db, version, namespace.clone())?;
+    let mut overlay = supervision::Replay::new(db, version, namespace.clone(), bound_supervision)?;
     let mut statement=db.prepare("SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE seq>?1 AND kind GLOB 'control.*' ORDER BY seq")?;
-    let events = statement
-        .query_map([genesis_seq], row_event)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for stored in events {
+    for stored in statement.query_map([genesis_seq], row_event)? {
+        let stored = stored?;
+        if let Some(genesis) = native_e2
+            && SOURCE16_EGRESS_PREFIXES
+                .iter()
+                .any(|&prefix| stored.event.kind.starts_with(prefix))
+        {
+            control16_catalog::suffix::check_separate_event(&stored, genesis)?;
+            continue;
+        }
         if stored.event.kind.starts_with("control.audit_retention.") {
             // Replayed in full by retention::ledger::validate above.
             anyhow::ensure!(
@@ -589,7 +618,7 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
                 hash(&worker.policy_hash)?;
                 hash(&worker.receipt.request_hash)?;
                 hash(&worker.receipt.audit_hash)?;
-                validate_admission_input(db, worker, &record, stored.seq)?;
+                validate_admission_input_at(db, worker, &record, stored.seq, native_e2.is_some())?;
             }
             expected
                 .get_mut("workers")
@@ -674,22 +703,9 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     overlay.finish(db)?;
     super::identity::validate(db)?;
     for (table, query) in TABLE_QUERIES {
-        let mut statement = db.prepare(query)?;
-        let count = statement.column_count();
-        let rows = statement
-            .query_map([], |row| {
-                (0..count)
-                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let expected_rows = expected
-            .remove(table)
-            .context("missing reconstruction")?
-            .into_values()
-            .collect::<Vec<_>>();
+        let rows = expected.remove(table).context("missing reconstruction")?;
         anyhow::ensure!(
-            rows == expected_rows,
+            projection_matches(db, table, query, rows, native_e2.is_some())?,
             "control projection differs from audit: {table}"
         );
     }
@@ -707,6 +723,232 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     }
     super::egress::validate(db)?;
     Ok(())
+}
+
+fn projection_matches(
+    db: &Connection,
+    table: &str,
+    query: &str,
+    expected: TableRows,
+    native_e2: bool,
+) -> anyhow::Result<bool> {
+    let mut statement = db.prepare(query)?;
+    if native_e2 {
+        let columns = statement.column_names().collect::<Vec<_>>();
+        return native_projection_matches(db, table, &columns, expected);
+    }
+    let width = statement.column_count();
+    let mut rows = statement.query([])?;
+    for values in expected.values() {
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        if values.len() != width {
+            return Ok(false);
+        }
+        for (index, value) in values.iter().enumerate() {
+            if row.get_ref(index)? != rusqlite::types::ValueRef::from(value) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(rows.next()?.is_none())
+}
+
+/// The native catalogue and UTF-8 encoding have been checked on this transaction.
+/// Use physical rows throughout so a sort or index lookup cannot read an unchecked key.
+fn native_projection_matches(
+    db: &Connection,
+    table: &str,
+    columns: &[&str],
+    mut expected: TableRows,
+) -> anyhow::Result<bool> {
+    use rusqlite::types::{Value, ValueRef};
+
+    let count = i64::try_from(expected.len())?;
+    let limit = count
+        .checked_add(1)
+        .context("projection row count overflow")?;
+    let count_matches: bool = db.query_row(
+        &format!("SELECT COUNT(*)=?1 FROM (SELECT 1 FROM main.{table} NOT INDEXED LIMIT ?2)"),
+        [count, limit],
+        |row| row.get(0),
+    )?;
+    if !count_matches || expected.is_empty() {
+        return Ok(count_matches);
+    }
+    let key = columns.first().context("projection key missing")?;
+    let max_key = expected
+        .keys()
+        .map(String::len)
+        .max()
+        .context("projection key missing")?;
+    let mut keys = db.prepare(&format!(
+        "SELECT rowid, CASE WHEN typeof({key})='integer' THEN {key}
+          WHEN typeof({key})='text' AND octet_length({key})<=?1 THEN {key} END
+         FROM main.{table} NOT INDEXED"
+    ))?;
+    let parameters = (1..=columns.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>();
+    let shapes = columns
+        .iter()
+        .zip(&parameters)
+        .map(|(column, parameter)| {
+            format!(
+                "typeof({column})=typeof({parameter}) AND \
+                 octet_length({column}) IS octet_length({parameter})"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    // CASE is lazy. Direct octet_length(column) uses the SQLite record header before
+    // comparing any stored values. IS preserves NULL and the checked storage classes.
+    let mut compare = db.prepare(&format!(
+        "SELECT CASE WHEN {shapes} THEN ({}) IS ({}) END FROM main.{table} NOT INDEXED WHERE rowid=?{}",
+        columns.join(","),
+        parameters.join(","),
+        columns.len() + 1,
+    ))?;
+    let mut rows = keys.query([i64::try_from(max_key)?])?;
+    while let Some(row) = rows.next()? {
+        let values = match row.get_ref(1)? {
+            ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|key| expected.remove(key)),
+            ValueRef::Integer(1) => expected.remove("1"),
+            _ => None,
+        };
+        let Some(values) = values else {
+            return Ok(false);
+        };
+        let rowid = Value::Integer(row.get(0)?);
+        let parameters = rusqlite::params_from_iter(values.iter().chain([&rowid]));
+        let matches: Option<bool> = compare.query_row(parameters, |row| row.get(0))?;
+        if !matches.with_context(|| {
+            format!("control projection cell type or byte length differs from audit: {table}")
+        })? {
+            return Ok(false);
+        }
+    }
+    Ok(expected.is_empty())
+}
+
+#[cfg(all(test, unix))]
+impl Store {
+    pub(crate) fn append_native16_worker_admission_for_test(
+        tx: &Transaction<'_>,
+    ) -> anyhow::Result<()> {
+        let namespace: String = tx.query_row(
+            "SELECT namespace_uuid FROM control_meta WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        native16_worker_tests::append_admission(tx, &namespace, |_| Ok(()))?;
+        Ok(())
+    }
+}
+
+/// Replay the inherited projections on the read transaction that verified the E2 genesis.
+pub(in crate::audit) fn verify_native16_inherited_projections(
+    tx: &Transaction<'_>,
+    genesis: &AuthorityReceiptV1,
+) -> anyhow::Result<()> {
+    invalid(tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Read)?;
+    verify_native16_projection_rows(tx, genesis)
+}
+
+pub(in crate::audit) fn verify_native16_projection_rows(
+    tx: &Transaction<'_>,
+    genesis: &AuthorityReceiptV1,
+) -> anyhow::Result<()> {
+    replay_native16_projections(tx, genesis, true)
+}
+
+fn replay_native16_projections(
+    tx: &Transaction<'_>,
+    genesis: &AuthorityReceiptV1,
+    bound_supervision: bool,
+) -> anyhow::Result<()> {
+    // The inherited replay dispatches on canonical, case-sensitive names.
+    let kinds: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM events WHERE lower(kind)='control'
+                   OR (lower(kind) GLOB 'control.*' AND kind<>lower(kind)))",
+        [],
+        |row| row.get(0),
+    )?;
+    invalid(kinds)?;
+    validate_projections(
+        tx,
+        fresh_tenant::inherited_format(tx)?,
+        Some(genesis),
+        bound_supervision,
+    )?;
+    let early_worker: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_mutations WHERE event_seq<=?1)",
+        [genesis.seq],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !early_worker,
+        "worker activity precedes native E2 initialization"
+    );
+    Ok(())
+}
+
+/// A reader of inherited worker snapshots for a single checked SQLite read
+/// transaction. A later phase must supply its own historical Arm and channel.
+pub(in crate::audit) struct Native16WorkerHistory<'view, 'db> {
+    tx: &'view Transaction<'db>,
+    genesis_seq: i64,
+    last_seq: i64,
+    tenant: String,
+    source_id: IdV1,
+    namespace: IdV1,
+}
+
+impl<'view, 'db> Native16WorkerHistory<'view, 'db> {
+    pub(in crate::audit) fn verify(
+        tx: &'view Transaction<'db>,
+        first: &AuthorityReceiptV1,
+        limits: Source16EgressLimitsV1,
+    ) -> anyhow::Result<Self> {
+        let genesis = control16_catalog::suffix::verified_audit_prefix(tx, first, limits)?;
+        invalid(tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Read)?;
+        replay_native16_projections(tx, &genesis, false)?;
+        let anchor = review_authority::replay(tx)?.anchor;
+        Ok(Self {
+            tx,
+            genesis_seq: genesis.seq,
+            last_seq: audit_head(tx)?.0,
+            tenant: anchor.tenant_id,
+            source_id: IdV1::new(anchor.source_id)?,
+            namespace: IdV1::new(anchor.durable_namespace_id)?,
+        })
+    }
+
+    pub(in crate::audit) fn worker_at(
+        &self,
+        source: &SourceFactsV1,
+        worker: &IdV1,
+        before_seq: i64,
+    ) -> anyhow::Result<Option<WorkerV1>> {
+        self.require_source_before(source, before_seq)?;
+        worker_snapshot_before(self.tx, worker.as_str(), before_seq)
+    }
+
+    fn require_source_before(&self, source: &SourceFactsV1, before_seq: i64) -> anyhow::Result<()> {
+        source.validate()?;
+        invalid(
+            self.tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Read
+                && self.genesis_seq < before_seq
+                && before_seq <= self.last_seq
+                && source.tenant_id == self.tenant
+                && source.source_id == self.source_id
+                && source.control_namespace_uuid == self.namespace
+                && source.selected_storage_profile_id == "local_posix_flock_v1",
+        )
+    }
 }
 
 pub(in crate::audit) fn worker_at(
@@ -839,7 +1081,9 @@ pub(super) fn quota_usage_before(
     policy: &QuotaPolicyV1,
 ) -> anyhow::Result<QuotaUsageV1> {
     policy.validate()?;
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    // A native E2 tenant inherits this accounting from its verified origin.
+    // The caller replays the worker, CREATE and session projections.
+    let version = fresh_tenant::inherited_format(db)?;
     invalid([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version))?;
     let (head, _) = audit_head(db)?;
     invalid(before_seq > 0 && head.checked_add(1).is_some_and(|end| before_seq <= end))?;
@@ -1693,11 +1937,22 @@ impl Store {
     }
 }
 
+#[cfg(test)]
 fn validate_admission_input(
     db: &Connection,
     worker: &WorkerV1,
     record: &ControlRecord,
     admission_seq: i64,
+) -> anyhow::Result<()> {
+    validate_admission_input_at(db, worker, record, admission_seq, false)
+}
+
+fn validate_admission_input_at(
+    db: &Connection,
+    worker: &WorkerV1,
+    record: &ControlRecord,
+    admission_seq: i64,
+    native_prefix: bool,
 ) -> anyhow::Result<()> {
     let source = db
         .query_row(
@@ -1714,11 +1969,33 @@ fn validate_admission_input(
         .get(super::decision_codec::LEGACY_NAMED_ORIGIN)
         .is_some()
     {
+        anyhow::ensure!(
+            !native_prefix,
+            "legacy named decision on a native E2 tenant"
+        );
         // The named admission's structural fact separately checks the
         // confirmation and broker provenance of this exact decision.
         super::legacy_session_prepare::require_named_admission_link(db, &source, admission_seq)?;
         super::decision_codec::find_receipt(
             [source.clone()],
+            &admission.decision_request,
+            &worker.receipt.request_hash,
+        )?
+    } else if native_prefix {
+        let mut query = db.prepare(
+            "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE seq<?1
+             AND kind='security.decision' AND json_extract(payload,'$.data.request_id')=?2
+             AND json_type(payload,'$.data.legacy_named_confirmation') IS NULL ORDER BY seq LIMIT 3"
+        )?;
+        // At most one initial and one approved event may identify this request.
+        let events = query
+            .query_map(
+                params![admission_seq, admission.decision_request.request_id],
+                row_event,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        super::decision_codec::find_receipt(
+            events,
             &admission.decision_request,
             &worker.receipt.request_hash,
         )?
@@ -1734,13 +2011,45 @@ fn validate_admission_input(
         linked.seq == source.seq && linked.hash == source.hash,
         "admission input differs from its linked decision or journal"
     );
-    let policy = record
+    let evidence = record
         .admission_policy
         .as_ref()
-        .and_then(|policy| policy.get("quota"))
-        .context("historical worker admission quota policy is missing")?;
-    let quota: QuotaPolicyV1 = serde_json::from_value(policy.clone())
-        .context("historical worker admission quota policy is invalid")?;
+        .context("historical worker admission policy is missing")?;
+    if native_prefix {
+        let fields = evidence
+            .as_object()
+            .context("invalid recorded worker admission policy")?;
+        invalid(
+            fields.len() == 5
+                && fields.contains_key("jev")
+                && evidence["policy_hash"].as_str() == Some(worker.policy_hash.as_str()),
+        )?;
+        for field in ["deterministic", "fresh"] {
+            let decision: Decision = serde_json::from_value(evidence[field].clone())?;
+            invalid(
+                decision.outcome == Outcome::Allow
+                    && (field != "deterministic" || decision.engine == "deterministic")
+                    && serde_json::to_value(&decision)? == evidence[field],
+            )?;
+        }
+        // A settled Kubernetes effect releases shared tenant quota. Its
+        // historical reader does not reconstruct the writer's terminal proof.
+        let settled: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE kind='control.kubernetes.session_effect.settled' AND seq<?1)",
+            [admission_seq], |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !settled,
+            "native worker admission requires verified Kubernetes effect settlement"
+        );
+    }
+    let quota: QuotaPolicyV1 = serde_json::from_value(
+        evidence
+            .get("quota")
+            .context("historical worker admission quota policy is missing")?
+            .clone(),
+    )
+    .context("historical worker admission quota policy is invalid")?;
     quota.validate()?;
     let usage = quota_usage_before(db, admission_seq, &quota)?;
     anyhow::ensure!(

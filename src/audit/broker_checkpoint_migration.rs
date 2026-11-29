@@ -57,7 +57,7 @@ fn checked_marker(event: &Event) -> anyhow::Result<(Genesis, Origin)> {
 }
 
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
-    let schema: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let schema = crate::audit::fresh_tenant::inherited_format(db)?;
     let rows = read_markers(db, GENESIS_KIND)?;
     if schema < 12 {
         anyhow::ensure!(

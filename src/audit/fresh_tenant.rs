@@ -1,6 +1,7 @@
 //! Native origin for a newly created tenant Store. Its public result describes
 //! the source for the manifest; only the owned startup protocol retains it.
 use super::*;
+use crate::control::egress_flow::Source16EgressLimitsV1;
 use crate::human_authority::{
     HumanAuthorityMarkerReceiptV1, HumanSourceDescriptorV1, HumanSourceKindV1,
     SourceStorageBindingV1,
@@ -8,10 +9,39 @@ use crate::human_authority::{
 use uuid::Uuid;
 
 pub(in crate::audit) mod catalog_origin;
+pub(in crate::audit) mod flow_genesis;
 #[cfg(test)]
 mod tests;
 
 const BINDING_DOMAIN: &str = "ai-guard:fresh-tenant-storage:v1";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FreshTenantProfile {
+    #[default]
+    Store15,
+    Store16(Source16EgressLimitsV1),
+}
+
+impl FreshTenantProfile {
+    fn format(self) -> u32 {
+        match self {
+            Self::Store15 => 15,
+            Self::Store16(_) => 16,
+        }
+    }
+
+    fn is_store15(&self) -> bool {
+        *self == Self::Store15
+    }
+
+    fn validate(self) -> anyhow::Result<()> {
+        if let Self::Store16(limits) = self {
+            limits.validate()?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +50,8 @@ pub(super) struct TenantCreationV1 {
     source_id: Uuid,
     tenant_id: String,
     storage_binding_digest: String,
+    #[serde(default, skip_serializing_if = "FreshTenantProfile::is_store15")]
+    profile: FreshTenantProfile,
 }
 
 impl TenantCreationV1 {
@@ -35,8 +67,10 @@ impl TenantCreationV1 {
         )?;
         let event = &first.event;
         let zero = "0".repeat(64);
+        self.profile.validate()?;
         anyhow::ensure!(
-            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 15
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?
+                == self.profile.format()
                 && seq == 1
                 && first.seq == 1
                 && first.hash == hash
@@ -121,6 +155,22 @@ fn read_creation(
     )))
 }
 
+/// Review, E1 and the earlier catalogs keep their own record contracts on a
+/// native16 Store. Its first durable event identifies the inherited profile.
+/// Readers of those projections cannot use this to admit a service writer.
+pub(in crate::audit) fn inherited_format(db: &Connection) -> anyhow::Result<i64> {
+    let physical: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if physical == 16 {
+        let (creation, _) = read_creation(db)?.context("missing native format16 origin")?;
+        anyhow::ensure!(
+            matches!(creation.profile, FreshTenantProfile::Store16(_)),
+            "format16 differs from the initial tenant profile"
+        );
+        return Ok(15);
+    }
+    Ok(physical)
+}
+
 /// Both directions matter: migrated markers cannot describe a native origin.
 pub(super) fn verify_genesis_origin(
     db: &Connection,
@@ -154,6 +204,7 @@ pub(super) fn verify_anchor(
         anyhow::ensure!(
             creation.installation_id == anchor.installation_id
                 && creation.source_id == anchor.source_id
+                && creation.profile.format() == anchor.format
                 && creation.tenant_id == anchor.tenant_id,
             "tenant authority differs from its initial source"
         );
@@ -220,6 +271,27 @@ impl Store {
         max_events: u64,
         capacity: AuditCapacityPolicyV1,
     ) -> anyhow::Result<HumanSourceDescriptorV1> {
+        Self::create_fresh_owned_tenant_with_profile(
+            path,
+            tenant_id,
+            installation_id,
+            redactor,
+            max_events,
+            capacity,
+            FreshTenantProfile::Store15,
+        )
+    }
+
+    pub(crate) fn create_fresh_owned_tenant_with_profile(
+        path: &Path,
+        tenant_id: &str,
+        installation_id: Uuid,
+        redactor: Redactor,
+        max_events: u64,
+        capacity: AuditCapacityPolicyV1,
+        profile: FreshTenantProfile,
+    ) -> anyhow::Result<HumanSourceDescriptorV1> {
+        profile.validate()?;
         validate_tenant_id(tenant_id)?;
         capacity.validate(max_events)?;
         anyhow::ensure!(
@@ -275,7 +347,7 @@ impl Store {
             },
         )
         .with_capacity_policy(capacity)?;
-        let descriptor = store.initialize_fresh_tenant(installation_id, binding)?;
+        let descriptor = store.initialize_fresh_tenant(installation_id, binding, profile)?;
         store
             .db
             .into_inner()
@@ -295,6 +367,7 @@ impl Store {
         &self,
         installation_id: Uuid,
         binding: SourceStorageBindingV1,
+        profile: FreshTenantProfile,
     ) -> anyhow::Result<HumanSourceDescriptorV1> {
         let mut db = self
             .db
@@ -312,6 +385,7 @@ impl Store {
             source_id,
             tenant_id: self.tenant_id.clone(),
             storage_binding_digest: crate::control::content_hash(BINDING_DOMAIN, &binding)?,
+            profile,
         };
         for (_, _, sql) in SCHEMA
             .iter()
@@ -320,12 +394,17 @@ impl Store {
         {
             tx.execute_batch(sql)?;
         }
+        if let FreshTenantProfile::Store16(_) = profile {
+            for (_, _, sql) in control16_catalog::SCHEMA {
+                tx.execute_batch(sql)?;
+            }
+        }
         tx.execute("INSERT INTO quota(id,bytes) VALUES(1,0)", [])?;
         tx.execute(
             "INSERT INTO tenant_binding(singleton,tenant_id,schema_version) VALUES(1,?1,1)",
             [&self.tenant_id],
         )?;
-        tx.pragma_update(None, "user_version", 15)?;
+        tx.pragma_update(None, "user_version", profile.format())?;
         control::initialize_genesis(&tx, self.max_events, &self.redactor, Some(creation))?;
         let (seq, hash) = audit_head(&tx)?;
         let origin = FreshTenantOrigin {
@@ -333,7 +412,7 @@ impl Store {
         };
         verify_first_receipt(&tx, origin.first_receipt())?;
         // The workload catalog seeds the clock floor from the real first row.
-        // Every subsequent append uses the ordinary format15 floor and budgets.
+        // Each later genesis uses the floor and budgets of the inherited ledger.
         workload::initialize(self, &tx)?;
         self.initialize_supervision(&tx)?;
         self.initialize_identity(&tx)?;
@@ -350,8 +429,8 @@ impl Store {
         kubernetes_session::initialize_fresh(self, &tx, &origin)?;
         broker_checkpoint_migration::initialize_fresh(self, &tx, &origin)?;
         kubernetes_admission::initialize_fresh_recovery(self, &tx, &origin)?;
-        self.initialize_human_rights(&tx)?;
-        let prepare = session_prepare::marker_event(&tx)?;
+        self.initialize_fresh_human_rights(&tx, &origin)?;
+        let prepare = session_prepare::fresh_marker_event(&tx, &origin)?;
         session_prepare::install_schema(&tx)?;
         let input = serde_json::to_value(&prepare)?;
         let (prepare, payload) = self.prepare_event(prepare)?;
@@ -367,7 +446,7 @@ impl Store {
             version: 2,
             protocol: review_authority::SOURCE_PROTOCOL.into(),
             from_format: None,
-            format: 15,
+            format: profile.format(),
             migration_id: None,
             first_receipt: Some(origin.first_receipt().clone()),
             installation_id,
@@ -386,9 +465,26 @@ impl Store {
             review_authority::AuthorityRecordV1::SourceAnchor(anchor),
             Some(&clock),
         )?;
-        let clock = workload::capture_control_time(&tx)?;
+        let mut clock = workload::capture_control_time(&tx)?;
         egress::initialize_fresh(self, &tx, &origin, &clock)?;
-        review_startup::verify_store_contents(&tx, &self.tenant_id, false)?;
+        match profile {
+            FreshTenantProfile::Store15 => {
+                review_startup::verify_store_contents(&tx, &self.tenant_id, false)?;
+            }
+            FreshTenantProfile::Store16(limits) => {
+                validate_native16_catalog(&tx)?;
+                // Only inherited records exist at this point. Their complete
+                // projection replay runs before appending the final E2 event.
+                control::validate_fresh_inherited_prefix(&tx, &origin)?;
+                clock = workload::capture_control_time(&tx)?;
+                flow_genesis::initialize(self, &tx, &origin, limits, &clock)?;
+                Self::validate_metadata(&tx, &self.tenant_id)?;
+                anyhow::ensure!(
+                    Self::check_integrity(&tx)?.valid,
+                    "invalid native format16 chain"
+                );
+            }
+        }
         verify_backing(&tx, &self.backing)?;
         let descriptor = HumanSourceDescriptorV1 {
             source_id,
@@ -397,7 +493,7 @@ impl Store {
             durable_namespace_id: namespace,
             tenant_id: Some(self.tenant_id.clone()),
             storage_binding: binding,
-            required_format: 15,
+            required_format: profile.format(),
             authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
                 seq: receipt.seq,
                 hash: receipt.hash,

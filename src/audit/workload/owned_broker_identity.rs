@@ -245,7 +245,7 @@ fn backup_digest(
 
 /// Read-only, immutable SQLite URI of an absolute UTF-8 path: no lock, no
 /// journal, no shared memory and no write on the backup or its directory.
-fn immutable_uri(path: &Path) -> anyhow::Result<String> {
+pub(in crate::audit) fn immutable_uri(path: &Path) -> anyhow::Result<String> {
     let text = path.to_str().context("backup path must be UTF-8")?;
     let mut uri = String::from("file:");
     for byte in text.bytes() {

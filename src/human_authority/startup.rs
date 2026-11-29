@@ -9,6 +9,8 @@ use crate::{
             AuthenticationReviewStartup,
         },
     },
+    control::Source16EgressLimitsV1,
+    control_fs::SQLITE_INITIALIZATION_LOCK_NAME,
     redaction::Redactor,
 };
 use anyhow::{Result, ensure};
@@ -145,6 +147,32 @@ fn check_setup_publication(
     }
 }
 
+/// Public, data-free reasons for stopping native SQLite16 before any writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeStore16StartupRefusal {
+    WriterUnavailable,
+    AttributedReplayRequired,
+    AuthenticationPreflightUnavailable,
+}
+
+impl std::fmt::Display for NativeStore16StartupRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::WriterUnavailable => {
+                "Native SQLite16 catalogue, source binding and inactive E2 history verified. The service writer is unavailable."
+            }
+            Self::AttributedReplayRequired => {
+                "Native SQLite16 startup requires attributed replay of E2 activity."
+            }
+            Self::AuthenticationPreflightUnavailable => {
+                "Native SQLite16 startup with Auth5 requires a read-only authentication preflight."
+            }
+        })
+    }
+}
+
+impl std::error::Error for NativeStore16StartupRefusal {}
+
 /// No public owner/Store getter: only the adopted gateway constructor consumes
 /// this result. An intermediate source is never published after partial CAS.
 pub struct HumanOwnedStartupBundle {
@@ -178,7 +206,63 @@ impl HumanOwnedStartupBundle {
         request: HumanOwnedStartupRequest,
         stage: &Directory,
     ) -> Result<Self> {
-        OwnedStartupPreparation::acquire_for(request, true, Some(stage))?.open(|| Ok(()))
+        OwnedStartupPreparation::acquire_for(request, true, Some(stage), &BTreeMap::new())?
+            .open(|| Ok(()))
+    }
+
+    /// Use the private tenant limits resolved for this exact source union.
+    pub fn open_native_sqlite_with_limits(
+        request: HumanOwnedStartupRequest,
+        limits: &BTreeMap<Uuid, Source16EgressLimitsV1>,
+    ) -> Result<Self> {
+        let expected: BTreeSet<_> = request
+            .configuration
+            .sources
+            .iter()
+            .filter(|source| {
+                source.kind == HumanSourceKindV1::TenantStore && source.required_format == 16
+            })
+            .map(|source| source.source_id)
+            .collect();
+        ensure!(
+            expected == limits.keys().copied().collect(),
+            "SQLite16 limits differ from the tenant source union"
+        );
+        if limits.is_empty() {
+            return Self::open_native_sqlite(request);
+        }
+        for source in &request.configuration.sources {
+            let options = request.sources.get(&source.source_id);
+            ensure!(
+                matches!(
+                    (source.kind, source.required_format, options),
+                    (
+                        HumanSourceKindV1::TenantStore,
+                        16,
+                        Some(HumanOwnedSourceOptions::TenantStore { .. })
+                    ) | (
+                        HumanSourceKindV1::AuthenticationLedger,
+                        5,
+                        Some(HumanOwnedSourceOptions::AuthenticationLedger { .. })
+                    )
+                ),
+                "configured source options differ from the SQLite16 profile"
+            );
+        }
+        let preflight = OwnedStartupPreparation::acquire_with_limits(request, true, limits)?;
+        let has_auth = preflight
+            .owner
+            .closure()
+            .sources
+            .iter()
+            .any(|source| source.kind == HumanSourceKindV1::AuthenticationLedger);
+        let refusal = if has_auth {
+            NativeStore16StartupRefusal::AuthenticationPreflightUnavailable
+        } else {
+            NativeStore16StartupRefusal::WriterUnavailable
+        };
+        preflight.owner.begin_close();
+        Err(refusal.into())
     }
 }
 
@@ -188,6 +272,7 @@ pub(crate) struct OwnedStartupPreparation {
     owner: OwnedHumanSources,
     sources: BTreeMap<Uuid, HumanOwnedSourceOptions>,
     require_native: bool,
+    native16_limits: BTreeMap<Uuid, Source16EgressLimitsV1>,
 }
 
 impl OwnedStartupPreparation {
@@ -214,13 +299,22 @@ impl OwnedStartupPreparation {
     }
 
     fn acquire(request: HumanOwnedStartupRequest, require_native: bool) -> Result<Self> {
-        Self::acquire_for(request, require_native, None)
+        Self::acquire_for(request, require_native, None, &BTreeMap::new())
+    }
+
+    fn acquire_with_limits(
+        request: HumanOwnedStartupRequest,
+        require_native: bool,
+        limits: &BTreeMap<Uuid, Source16EgressLimitsV1>,
+    ) -> Result<Self> {
+        Self::acquire_for(request, require_native, None, limits)
     }
 
     fn acquire_for(
         request: HumanOwnedStartupRequest,
         require_native: bool,
         setup_stage: Option<&Directory>,
+        limits: &BTreeMap<Uuid, Source16EgressLimitsV1>,
     ) -> Result<Self> {
         // Check exact source set and resolve all policy constraints before
         // SQLite. The owner retains manifest/configuration/physical locks.
@@ -252,6 +346,30 @@ impl OwnedStartupPreparation {
                 capacity_plan.validate()?;
             }
         }
+        for descriptor in request
+            .configuration
+            .sources
+            .iter()
+            .filter(|d| d.kind == HumanSourceKindV1::TenantStore)
+        {
+            let selected = limits.get(&descriptor.source_id).copied();
+            Store::validate_review_startup_profile(
+                descriptor.kind,
+                descriptor.required_format,
+                selected,
+            )?;
+            // Fresh Store16 genesis provisioned the SQLite lock. Check its name before
+            // the Owner can initialize its own lock, then open it again under the Owner.
+            if selected.is_some() {
+                let parent = open_bound_parent(&descriptor.storage_binding)?;
+                ensure!(
+                    parent
+                        .private_entry(OsStr::new(SQLITE_INITIALIZATION_LOCK_NAME))?
+                        .is_some(),
+                    "native SQLite16 preflight requires the existing SQLite initialization lock"
+                );
+            }
+        }
         let published = check_setup_publication(&request, setup_stage)?;
         let owner = OwnedHumanSources::acquire(request.manifest, request.configuration)?;
         if let Some(published) = published {
@@ -269,7 +387,10 @@ impl OwnedStartupPreparation {
             for descriptor in &owner.closure().sources {
                 if descriptor.kind == HumanSourceKindV1::TenantStore {
                     let source = owner.source_token(descriptor.source_id)?;
-                    Store::preflight_native_review_startup(&source)?;
+                    let _ = Store::preflight_native_review_startup(
+                        &source,
+                        limits.get(&descriptor.source_id).copied(),
+                    )?;
                 }
             }
         }
@@ -277,7 +398,36 @@ impl OwnedStartupPreparation {
             owner,
             sources: request.sources,
             require_native,
+            native16_limits: limits.clone(),
         })
+    }
+
+    pub(crate) fn first_incarnation_options(
+        &self,
+        source: &OwnedSourceToken,
+    ) -> Result<(Source16EgressLimitsV1, &HumanOwnedSourceOptions)> {
+        let sources = &self.owner.closure().sources;
+        ensure!(
+            self.require_native
+                && sources.len() == self.native16_limits.len()
+                && sources
+                    .iter()
+                    .all(|d| d.kind == HumanSourceKindV1::TenantStore && d.required_format == 16)
+                && self
+                    .owner
+                    .source_token(source.source_id())?
+                    .same_owner_and_source(source),
+            "first SQLite16 incarnation requires the preflighted tenant source union"
+        );
+        let limits = self
+            .native16_limits
+            .get(&source.source_id())
+            .ok_or_else(|| anyhow::anyhow!("missing SQLite16 tenant limits"))?;
+        let options = self
+            .sources
+            .get(&source.source_id())
+            .ok_or_else(|| anyhow::anyhow!("missing SQLite16 tenant options"))?;
+        Ok((*limits, options))
     }
 
     pub(crate) fn open_for_local_reader(

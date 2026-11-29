@@ -477,7 +477,7 @@ fn runtime_name(kind: BrokerRuntimeKindV1) -> anyhow::Result<String> {
 }
 
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = crate::audit::fresh_tenant::inherited_format(db)?;
     if ![6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version) {
         return Ok(());
     }

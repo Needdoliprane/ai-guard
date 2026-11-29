@@ -2,7 +2,7 @@
 //! Private directories and qualified DAC/ACL semantics protect against other
 //! local UIDs, not the control UID, root or storage administrators.
 use crate::{
-    control_fs::{Directory, PrivateEntryIdentity, absolute_path},
+    control_fs::{Directory, PrivateEntryIdentity, SQLITE_INITIALIZATION_LOCK_NAME, absolute_path},
     human_authority::SourceStorageBindingV1,
 };
 use anyhow::{Context, Result, ensure};
@@ -48,6 +48,13 @@ pub(super) struct StoreStorage {
 
 const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+enum Preparation {
+    OpenOrCreate,
+    CreateNew,
+    OpenExisting,
+    Native16Preflight,
+}
+
 fn uses_reserved_sqlite_name(name: &[u8]) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with(b".ai-guard-sqlite-")
@@ -65,8 +72,7 @@ pub(super) struct InitializationGuard {
 }
 
 impl InitializationGuard {
-    fn acquire(parent: &Directory) -> Result<Self> {
-        let file = parent.sqlite_initialization_lock()?;
+    fn acquire(parent: &Directory, file: File) -> Result<Self> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             // SAFETY: file is the retained reserved initialization-lock FD.
@@ -95,21 +101,26 @@ impl InitializationGuard {
 
 impl StoreStorage {
     pub(super) fn open(path: &Path) -> Result<(Self, InitializationGuard)> {
-        Self::prepare(path, false, false)
+        Self::prepare(path, Preparation::OpenOrCreate)
     }
 
     pub(super) fn create_new(path: &Path) -> Result<(Self, InitializationGuard)> {
-        Self::prepare(path, true, false)
+        Self::prepare(path, Preparation::CreateNew)
     }
 
     pub(super) fn open_existing(path: &Path) -> Result<(Self, InitializationGuard)> {
-        Self::prepare(path, false, true)
+        Self::prepare(path, Preparation::OpenExisting)
+    }
+
+    pub(super) fn open_for_native16_preflight(path: &Path) -> Result<(Self, InitializationGuard)> {
+        Self::prepare(path, Preparation::Native16Preflight)
     }
 
     /// Prepare another VFS connection to this exact retained main.
     pub(super) fn prepare_sibling(&self) -> Result<(Self, InitializationGuard)> {
         self.verify_names()?;
-        let guard = InitializationGuard::acquire(&self.parent)?;
+        let guard =
+            InitializationGuard::acquire(&self.parent, self.parent.sqlite_initialization_lock()?)?;
         // The lock may have waited for another initializer. Check the same
         // retained identity again before handing the name to SQLite.
         self.verify_names()?;
@@ -127,11 +138,12 @@ impl StoreStorage {
         ))
     }
 
-    fn prepare(
-        path: &Path,
-        new_only: bool,
-        existing_only: bool,
-    ) -> Result<(Self, InitializationGuard)> {
+    fn prepare(path: &Path, mode: Preparation) -> Result<(Self, InitializationGuard)> {
+        let new_only = matches!(mode, Preparation::CreateNew);
+        let existing_only = matches!(
+            mode,
+            Preparation::OpenExisting | Preparation::Native16Preflight
+        );
         let path = absolute_path(path)?;
         let name = path
             .file_name()
@@ -169,7 +181,18 @@ impl StoreStorage {
             existing.is_some() || !sidecars,
             "orphan SQLite sidecars exist; preserve them and restore the intended database before reopening"
         );
-        let guard = InitializationGuard::acquire(&parent)?;
+        let lock = match mode {
+            Preparation::Native16Preflight => parent
+                .open_private_stream(SQLITE_INITIALIZATION_LOCK_NAME)
+                .context(
+                    "native SQLite16 preflight requires the existing SQLite initialization lock",
+                )?
+                .0,
+            Preparation::OpenOrCreate | Preparation::CreateNew | Preparation::OpenExisting => {
+                parent.sqlite_initialization_lock()?
+            }
+        };
+        let guard = InitializationGuard::acquire(&parent, lock)?;
         let existing = parent.private_entry(&name)?;
         ensure!(
             !existing_only || existing.is_some(),
