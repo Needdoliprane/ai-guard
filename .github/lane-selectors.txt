@@ -21,7 +21,8 @@ lib setup::v2_tests::v2_bootstrap_retry_fault_cuts_preserve_binding_receipts_and
 lib setup::v2_tests::native_oidc::https_setup_publishes_both_store15s_and_auth5_with_their_native_receipts
 lib setup::v2_tests::native_oidc::diagnostic_recognizes_native_setup_before_envelope_and_refuses_linked_markers
 
-# Audit retention & egress policy core
+# Audit retention, human rights marker & egress policy core
+lib audit::human_rights::tests::new_read_actions_wait_for_the_marker_with_the_head_unchanged
 lib audit::retention::native_tests::a_native_store_is_born_with_retention_and_refuses_install_and_unscoped_entries
 lib audit::egress::a1_tests::actual_checked_e1_stale_discovery_refuses_before_a_policy_operation
 
