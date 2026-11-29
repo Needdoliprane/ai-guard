@@ -76,3 +76,7 @@ human_admin_api configuration_lists_kinds_and_modes_never_addresses_or_paths
 lib audit::session_message::composition_tests::composition_delivers_two_turns_then_stop_closes_right_and_channel
 lib api::oidc::gateway::admission_tests::owned_admission_tests::an_owned_logout_without_any_epoch_owes_a_source_unavailable_close
 lib api::oidc::gateway::admission_tests::owned_admission_tests::an_unattributed_startup_debt_gates_nothing_and_is_settled
+lib audit::session_message::native15_tests::broker_refuses_oidc_initiator_on_bind_and_emission_revalidation
+lib audit::session_message::native15_tests::oidc_prepare_requires_not_after_deadline
+lib api::oidc::gateway::admission_tests::owned_admission_tests::an_oidc_session_expired_just_before_commit_is_refused
+lib api::oidc::gateway::admission_tests::owned_admission_tests::cross_session_oidc_replay_and_consume_do_not_leak_state
