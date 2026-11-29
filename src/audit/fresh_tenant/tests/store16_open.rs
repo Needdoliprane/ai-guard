@@ -197,6 +197,7 @@ fn a_native_store16_grants_the_registry_reads_and_reopens_with_them() -> anyhow:
         drop(epoch);
         drop(token);
         drop(bundle);
+        native.assert_cold();
         // The reopen replays the grants in the complete identity validation.
         drop(native.open()?);
     }
@@ -256,6 +257,7 @@ fn a_native_store16_serves_scoped_owned_supervision_across_a_reopen() -> anyhow:
         enroll(&bundle, source)?;
         serve_owned_supervision(&bundle, source, format)?;
         drop(bundle);
+        native.assert_cold();
         let bundle = native.open()?;
         serve_owned_supervision(&bundle, source, format)?;
     }
@@ -335,6 +337,7 @@ impl Operator {
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         for _ in 0..2 {
+            self.native.assert_cold();
             let bundle = self.native.open()?;
             let token = bundle.owner.source_token(self.source)?;
             let epoch = bundle.owner.try_read_epoch()?;
@@ -449,6 +452,7 @@ fn a_native_store16_carries_the_session_preparation_capability() -> anyhow::Resu
         let native = create(&[TENANT])?;
         let source = native.descriptor.source_id;
         for _ in 0..2 {
+            native.assert_cold();
             let bundle = native.open()?;
             let token = bundle.owner.source_token(source)?;
             let epoch = bundle.owner.try_read_epoch()?;

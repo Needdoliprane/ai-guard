@@ -88,6 +88,7 @@ fn activated_once_per_startup_incarnation(create: Create) -> anyhow::Result<()> 
     // A new startup proves quiescence again for its own incarnation; the
     // previous record is kept and validated by the reopen.
     drop(bundle);
+    native.assert_cold();
     let bundle = native.open()?;
     assert!(
         !lease_active(&bundle, source),
@@ -103,6 +104,7 @@ fn activated_once_per_startup_incarnation(create: Create) -> anyhow::Result<()> 
     assert_eq!(bound[0], first[0]);
     assert!(bound[0] < bound[1], "one record per distinct incarnation");
     drop(bundle);
+    native.assert_cold();
     native.open()?;
     Ok(())
 }
@@ -138,6 +140,7 @@ fn refused_activation_write(create: Create) -> anyhow::Result<()> {
 
     // A later startup of the same file activates normally.
     drop(bundle);
+    native.assert_cold();
     let bundle = native.open()?;
     assert!(matches!(
         outcome(&bundle, source)?,
@@ -208,6 +211,7 @@ fn one_refused_tenant_activation(create: Create) -> anyhow::Result<()> {
     }
     // A later startup activates both tenants and reports nothing.
     drop(bundle);
+    native.assert_cold();
     let bundle = native.open()?;
     assert!(bundle.activate_native_execution()?.is_empty());
     assert!(lease_active(&bundle, refused[0]) && lease_active(&bundle, activated[0]));

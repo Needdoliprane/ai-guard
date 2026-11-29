@@ -157,6 +157,25 @@ impl Native {
         })
     }
 
+    /// Before a reopen, every Store16 of the union has no SQLite companion
+    /// left, so a refused reopen comes from the startup and never from a
+    /// connection or bundle still held by the test.
+    pub(in crate::audit) fn assert_cold(&self) {
+        for descriptor in &self.descriptors {
+            if descriptor.required_format != 16 {
+                continue;
+            }
+            for suffix in ["-journal", "-wal", "-shm"] {
+                let mut name = descriptor.storage_binding.path().into_os_string();
+                name.push(suffix);
+                assert!(
+                    !std::path::Path::new(&name).exists(),
+                    "a SQLite companion {suffix} remains before the reopen"
+                );
+            }
+        }
+    }
+
     /// The real owned startup of the native file, as the gateway opens it:
     /// a Store16 union goes through its cold preflight with its tenant limits.
     pub(in crate::audit) fn open(&self) -> anyhow::Result<HumanOwnedStartupBundle> {
