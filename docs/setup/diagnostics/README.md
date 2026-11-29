@@ -960,10 +960,10 @@ One code has one status, one axis and one basis. Some codes have a second messag
 | `registry.empty` | `error` | `tenants` | `inferred` | The registry declares no tenant. |
 | `registry.tenant_id_invalid` | `error` | `tenants` | `observed` | A tenant identifier is refused by the product validator. |
 | `registry.tenant_id_duplicate` | `error` | `tenants` | `inferred` | A tenant identifier appears more than once. |
-| `registry.reference_empty` | `error` | `tenants` | `inferred` | A tenant has an empty store or key file reference. |
+| `registry.reference_empty` | `error` | `tenants` | `inferred` | A tenant has a missing or empty store or key file reference. An owned MySQL tenant has no key file reference. |
 | `registry.storage_invalid` | `error` | `tenants` | `observed` | A tenant must declare exactly one storage selector: `data` or a valid `storage` profile. Correct the registry supplied with `--tenants-file`. |
 | `registry.mysql_unavailable` | `error` | `tenants` | `observed` | This gateway cannot serve the declared MySQL profile. Keep the destination in the registry supplied with `--tenants-file` and use a gateway that supports the profile. |
-| `registry.mysql_owned_unavailable` | `error` | `tenants` | `observed` | The tenant selects a MySQL owned source. The runtime catalogue and retained authority required for admission are unavailable. Keep the configured source and use a gateway that supports it. |
+| `registry.mysql_owned_unavailable` | `error` | `tenants` | `observed` | The tenant selects a MySQL owned source and this gateway was built without MySQL storage. Keep the configured source and use a gateway built with MySQL storage. |
 | `registry.mysql_owned_technical_credential` | `error` | `tenants` | `observed` | An owned MySQL tenant declares a runner or viewer key file. Such a tenant has no runner/viewer credential; its members sign in with their own nominative identities. Remove both references from this tenant and keep those of the other tenants. |
 | `registry.policy_invalid` | `error` | `tenants` | `observed` | A tenant policy is refused by the product validator; the details name the policy. An audit-capacity or a workload-audit policy is judged for the event bound given with `--max-events`. |
 | `registry.policy_refused_at_assumed_event_bound` | `unknown` | `tenants` | `inferred` | An audit-capacity or a workload-audit policy is refused at 100000 events, the gateway default that this tool assumes when `--max-events` is not given. A gateway started with another bound may accept it. |

@@ -125,8 +125,9 @@ pouvoir référencer les tables de la cible et garder `foreign_key_checks` et
   [Schéma SQLite 15](../../../src/audit/egress/schema.rs) ·
   [Ordre des écritures SQLite](../../../src/audit/egress/mutation.rs)
 - **Publication commune.** Le préparateur sélectionne explicitement le format
-  14 ou 15. Le lecteur Legacy exige toujours le format 1. Le gateway garde
-  fermée l’admission MySQL owned. Les preuves du propriétaire d’exécution,
+  14 ou 15. Le lecteur Legacy exige toujours le format 1. Le gateway ouvre
+  un tenant MySQL owned ; ses routes humaines et techniques restent fermées.
+  Les preuves du propriétaire d’exécution,
   de son epoch et des droits d’écriture limités au tenant restent ouvertes.
   [Lecteur MySQL](../../../src/mysql_storage/audit.rs) · [Fixture Legacy](GATEWAY_FIXTURE.md)
 

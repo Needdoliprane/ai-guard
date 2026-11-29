@@ -279,8 +279,9 @@ autres projections restent vides. Une correspondance exacte rend la même
 tête de publication. Une cible incomplète, étrangère, divergente ou passée
 au-delà de la publication initiale est refusée et conservée.
 
-La recette physique du catalogue étendu reste `NOT_RUN`. L’admission MySQL
-owned par le gateway reste fermée.
+La recette physique du catalogue étendu reste `NOT_RUN`. Un gateway ouvre
+un tenant MySQL owned comme décrit plus bas ; ses routes humaines et
+techniques restent fermées.
 [Publication et vérification](OWNED_PREPARATION.md#garde-et-publication)
 
 Sur MySQL 8.4.13 sous Docker Desktop ARM64, `prepare-mysql-owned` construit
@@ -295,7 +296,8 @@ l’état contrôlé.
 
 L’opérateur prend en charge tout transfert d’historique lors d’un changement
 de stockage. Un gateway compilé sans stockage MySQL refuse ce profil, et le
-diagnostic hors ligne affiche alors `registry.mysql_owned_unavailable`. Un
+diagnostic hors ligne compilé sans stockage MySQL affiche alors
+`registry.mysql_owned_unavailable`. Un
 gateway compilé avec ouvre la source par la closure des sources humaines,
 comme le décrit
 [Démarrage du gateway sur un tenant MySQL owned](#démarrage-du-gateway-sur-un-tenant-mysql-owned).
@@ -318,11 +320,19 @@ GRANT SHOW_ROUTINE ON *.* TO 'gateway_a'@'192.0.2.10';
 Ne pas accorder `DELETE` : le Store ne supprime jamais de ligne et refuse un
 compte qui le détient. L’historique ne fait que s’allonger ; sans `DELETE`,
 un credential d’exécution divulgué ne peut pas retirer la fin de la chaîne,
-ce que le rejeu du préfixe restant ne révélerait pas à lui seul. TRIGGER et
+ce que le rejeu du préfixe restant ne révélerait pas à lui seul. Refuser
+`DELETE` n’empêche que la suppression : avec `UPDATE`, un tel credential
+peut encore réécrire la chaîne de façon cohérente, ses liens étant des
+empreintes sans clé. Les points de contrôle signés relèvent d’un gate
+distinct. TRIGGER et
 EVENT rendent visibles au compte les
 triggers et events du schéma, et SHOW_ROUTINE ses routines. TRIGGER et
 EVENT permettent aussi au compte de créer des triggers et des events dans
-son schéma. Le Store ne détecte un objet étranger qu’à l’ouverture de la
+son schéma. MySQL 8.4 active le journal binaire par défaut et refuse alors la
+création d’un trigger à un compte sans `SUPER` (erreur 1419) tant que
+`log_bin_trust_function_creators` garde sa valeur par défaut `0`. Le garder à
+`0` en production ; seul le serveur jetable de la recette le règle à `1`, pour
+son trigger de fixture. Le Store ne détecte un objet étranger qu’à l’ouverture de la
 source : durcir donc le compte en limitant son hôte à l’adresse du gateway,
 en réservant au gateway son mot de passe et sa clé client, sans le réutiliser
 ailleurs et, si votre déploiement MySQL le permet, en auditant le DDL du
@@ -388,8 +398,11 @@ la première incarnation. Elle porte ensuite une ligne : reçus de l’ancre et
 de la dernière incarnation, révision et autorité recalculée depuis la chaîne,
 en JSON canonique avec son SHA-256 séparé par domaine
 (`ai-guard:mysql-review-authority-projection:v1`). Le Store compare cette ligne à la chaîne
-rejouée à chaque ouverture et dans chaque transaction d’écriture, et la
-vérification opérateur `--verify-chain` applique la même comparaison exacte.
+rejouée à chaque ouverture et dans chaque transaction d’écriture. La
+vérification opérateur `--verify-chain` applique les contrôles de
+l’ouverture : cette comparaison exacte, les tables `runner_review_bindings`
+et `egress_policy_*` vides, et le refus d’un type d’événement de contrôle
+qu’un tenant MySQL owned ne prend pas en charge.
 
 La recette du Store `tests/mysql_owned_runtime.rs` exerce ces règles sur deux
 schémas neufs, au format 14 avec mot de passe et TLS puis au format 15 avec
@@ -448,9 +461,13 @@ trois entrées privées qui doivent concorder :
   serveur, le schéma canonique, l’hôte, le port et le reçu de l’ancre de
   création en séquence 2 ;
 - l’enveloppe de credentials, fournie avec `--human-credentials-envelope`
-  exactement quand l’union contient aussi un tenant SQLite. Une union de
-  tenants MySQL owned seulement n’a pas d’enveloppe, et l’option est alors
-  refusée.
+  exactement quand l’union contient aussi un tenant SQLite. Sans elle, le
+  démarrage est refusé avec `owned_envelope_required`. Une union de tenants
+  MySQL owned seulement n’a pas d’enveloppe, et l’option est alors refusée
+  avec `owned_envelope_refused`.
+
+Une entrée de registre qui déclare `storage.owned_source` est refusée hors
+du mode `owned_sources`, et dans ce mode tout tenant MySQL doit la déclarer.
 
 Avant toute connexion, le gateway compare le registre à la closure ; toute
 différence refuse le démarrage. Le propriétaire retenu ouvre ensuite le

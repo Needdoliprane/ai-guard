@@ -667,8 +667,8 @@ catalogue! {
     RegistryReferenceEmpty = "registry.reference_empty" {
         axis: Tenants, status: Error, basis: Inferred,
         consumer: "agentsandbox gateway",
-        message: "A tenant entry has an empty store reference or an empty key file reference.",
-        action: "Write the three references of each listed tenant: its store and its two key files.",
+        message: "A tenant entry has a missing or empty store reference or key file reference.",
+        action: "Write the references of each listed tenant: its store and, except for an owned MySQL tenant, its two key files.",
         commands: &[product(&["gateway"], &[])],
     }
     RegistryStorageInvalid = "registry.storage_invalid" {
@@ -688,8 +688,8 @@ catalogue! {
     RegistryMySqlOwnedUnavailable = "registry.mysql_owned_unavailable" {
         axis: Tenants, status: Error, basis: Observed,
         consumer: "agentsandbox gateway",
-        message: "The tenant selects a MySQL owned source. This gateway lacks the runtime catalogue and retained authority required for admission.",
-        action: "Keep the selected target in the private registry supplied with --tenants-file. Use a gateway that supports MySQL owned sources. Preparing or verifying the source is a separate operator step.",
+        message: "The tenant selects a MySQL owned source. This gateway was built without MySQL storage.",
+        action: "Keep the selected target in the private registry supplied with --tenants-file. Use a gateway built with MySQL storage. Preparing or verifying the source is a separate operator step.",
         commands: &[product(&["gateway"], &["--tenants-file"])],
     }
     RegistryMySqlOwnedTechnicalCredential = "registry.mysql_owned_technical_credential" {

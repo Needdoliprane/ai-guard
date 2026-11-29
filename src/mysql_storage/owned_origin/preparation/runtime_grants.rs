@@ -1,9 +1,11 @@
 //! Exact grants of the execution account of a MySQL owned source.
 //!
-//! The account reads, inserts and updates rows only. Seeing the triggers and
-//! events of its schema requires the TRIGGER and EVENT privileges on that
-//! schema, and seeing its routines requires the global SHOW_ROUTINE
-//! privilege. The preparation account keeps every other DDL privilege.
+//! The account reads, inserts and updates rows: DML without DELETE. Seeing
+//! the triggers and events of its schema requires the TRIGGER and EVENT
+//! privileges on that schema, which also allow creating them; each opening
+//! refuses any it finds. Seeing routines requires the global SHOW_ROUTINE
+//! privilege. Only the preparation account holds table, index and catalogue
+//! DDL.
 //!
 //! DELETE is refused: the Store never deletes a row, and the history is
 //! append-only. Without DELETE, a leaked execution credential cannot remove
@@ -28,7 +30,7 @@ pub struct MysqlOwnedRuntimeGrantsRefused;
 impl fmt::Display for MysqlOwnedRuntimeGrantsRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(
-            "MySQL owned execution account requires exactly SELECT, INSERT, UPDATE, TRIGGER and EVENT on its schema and SHOW_ROUTINE globally, without DELETE, roles or DDL",
+            "MySQL owned execution account requires exactly SELECT, INSERT, UPDATE, TRIGGER and EVENT on its schema and SHOW_ROUTINE globally, without DELETE, roles, or table and catalogue DDL",
         )
     }
 }
