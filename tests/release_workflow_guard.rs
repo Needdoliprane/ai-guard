@@ -23,6 +23,12 @@ struct Member<'a> {
     mode: u32,
 }
 
+const FIXTURE_NOTICE: Member<'static> = Member {
+    path: "NOTICE",
+    content: "Copyright 2000 Synthetic test fixture\n",
+    mode: 0o644,
+};
+
 fn archive(parent: &Path, root: &str, members: &[Member]) -> PathBuf {
     let base = parent.join(root);
     fs::create_dir_all(&base).unwrap();
@@ -79,6 +85,7 @@ fn native(notices: Option<&str>) -> Vec<Member<'_>> {
             content: "licence\n",
             mode: 0o644,
         },
+        FIXTURE_NOTICE,
         Member {
             path: "bin/agentsandbox",
             content: "binary\n",
@@ -112,6 +119,7 @@ fn metadata(with_sbom: bool) -> Vec<Member<'static>> {
             content: "licence\n",
             mode: 0o644,
         },
+        FIXTURE_NOTICE,
         Member {
             path: "manifest/release-manifest.json",
             content: "{}\n",
@@ -204,42 +212,44 @@ fn metadata_archive_needs_manifest_sbom_and_sums() {
     );
 }
 
+fn frontend(with_vite: bool) -> Vec<Member<'static>> {
+    let mut members = vec![
+        Member {
+            path: "BUILD-INFO",
+            content: "tag\n",
+            mode: 0o644,
+        },
+        Member {
+            path: "LICENSE",
+            content: "licence\n",
+            mode: 0o644,
+        },
+        FIXTURE_NOTICE,
+        Member {
+            path: "index.html",
+            content: "<html>\n",
+            mode: 0o644,
+        },
+        Member {
+            path: "assets/app.js",
+            content: "js\n",
+            mode: 0o644,
+        },
+    ];
+    if with_vite {
+        members.push(Member {
+            path: "licenses/vite-LICENSE.md",
+            content: "vite\n",
+            mode: 0o644,
+        });
+    }
+    members
+}
+
 #[test]
 fn frontend_archive_keeps_its_vite_attribution_requirement() {
     let dir = tempfile::tempdir().unwrap();
     let root = format!("ai-guard-{TAG}-frontend");
-    let frontend = |with_vite: bool| {
-        let mut members = vec![
-            Member {
-                path: "BUILD-INFO",
-                content: "tag\n",
-                mode: 0o644,
-            },
-            Member {
-                path: "LICENSE",
-                content: "licence\n",
-                mode: 0o644,
-            },
-            Member {
-                path: "index.html",
-                content: "<html>\n",
-                mode: 0o644,
-            },
-            Member {
-                path: "assets/app.js",
-                content: "js\n",
-                mode: 0o644,
-            },
-        ];
-        if with_vite {
-            members.push(Member {
-                path: "licenses/vite-LICENSE.md",
-                content: "vite\n",
-                mode: 0o644,
-            });
-        }
-        members
-    };
     let green = archive(&dir.path().join("green"), &root, &frontend(true));
     assert!(check(&green, &root, "frontend").0);
     let red = archive(&dir.path().join("red"), &root, &frontend(false));
@@ -248,6 +258,42 @@ fn frontend_archive_keeps_its_vite_attribution_requirement() {
         !ok && output.contains("vite-LICENSE.md"),
         "missing Vite licence accepted: {output}"
     );
+}
+
+#[test]
+fn every_release_archive_requires_a_nonempty_project_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    for (target, mut members) in [
+        ("x86_64-unknown-linux-gnu", native(Some("notices\n"))),
+        ("aarch64-apple-darwin", native(Some("notices\n"))),
+        ("frontend", frontend(true)),
+        ("release-metadata", metadata(true)),
+    ] {
+        let root = format!("ai-guard-{TAG}-{target}");
+        let fixtures = dir.path().join(target);
+        let green = archive(&fixtures.join("green"), &root, &members);
+        let (ok, output) = check(&green, &root, target);
+        assert!(ok, "{target} with project NOTICE refused: {output}");
+
+        members.retain(|member| member.path != "NOTICE");
+        let missing = archive(&fixtures.join("missing"), &root, &members);
+        let (ok, output) = check(&missing, &root, target);
+        assert!(
+            !ok && output.contains("expected one nonempty regular member: NOTICE"),
+            "{target} without project NOTICE: {output}"
+        );
+
+        members.push(Member {
+            content: "",
+            ..FIXTURE_NOTICE
+        });
+        let empty = archive(&fixtures.join("empty"), &root, &members);
+        let (ok, output) = check(&empty, &root, target);
+        assert!(
+            !ok && output.contains("expected one nonempty regular member: NOTICE"),
+            "{target} with empty project NOTICE: {output}"
+        );
+    }
 }
 
 #[test]
@@ -266,6 +312,7 @@ fn release_archive_requires_one_directory_root_and_unique_ordinary_members() {
         ("release/manifest/sbom.cdx.json", regular),
         ("release/manifest/SHA256SUMS", regular),
         ("release/README.txt", regular),
+        ("release/NOTICE", regular),
     ];
     let root = ("release/", directory);
     let parent = ("release/manifest/", directory);
@@ -273,7 +320,13 @@ fn release_archive_requires_one_directory_root_and_unique_ordinary_members() {
         let writer = GzEncoder::new(fs::File::create(&file).unwrap(), Compression::fast());
         let mut archive = Builder::new(writer);
         for &(path, kind) in prefix.iter().chain(&contents) {
-            let bytes: &[u8] = if kind.is_file() { b"x" } else { b"" };
+            let bytes: &[u8] = if path == "release/NOTICE" {
+                FIXTURE_NOTICE.content.as_bytes()
+            } else if kind.is_file() {
+                b"x"
+            } else {
+                b""
+            };
             let mut header = Header::new_ustar();
             header.set_entry_type(kind);
             header.set_size(bytes.len() as u64);

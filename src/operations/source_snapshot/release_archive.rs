@@ -21,7 +21,7 @@ pub(super) fn verify(archive: &Path, root: &str, target: &str, native_bins: &str
 
 fn verify_members(archive: &Path, root: &str, target: &str, native_bins: &str) -> Result<()> {
     ensure!(valid_component(root), "invalid release root {root:?}");
-    let mut required = vec!["BUILD-INFO", "LICENSE"];
+    let mut required = vec!["BUILD-INFO", "LICENSE", "NOTICE"];
     let mut binaries = BTreeSet::new();
     match target {
         "release-metadata" => required.extend([
