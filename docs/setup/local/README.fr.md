@@ -421,6 +421,7 @@ La copie exclut des noms sensibles connus et des répertoires de dépendances/ca
 | Pile indisponible, ou `named operator access was not confirmed within 45 seconds` | Consulter `ps` et les journaux bornés du projet Compose choisi. Vérifier les deux ports hôte et l’identité nominative retournée par chaque service. Pour arrêter la pile après un démarrage en erreur, utiliser `down` avec le même nom, la même configuration, la même source et les mêmes options moteur. [Consulter une pile CLI](#cli-up-stack) |
 | HTTP 429 via l'ingress | Distinguer les [budgets de lecture/échange](#bornes-du-relais-http) des quotas amont à l'aide du message retourné. Réduire les requêtes parallèles et réessayer une lecture lorsque la capacité est disponible. Vérifier la session enregistrée avant de répéter un lancement. |
 | HTTP 408 ou 413 pendant l'envoi d'un corps | Vérifier les délais de 5 secondes au total/2 secondes sans fragment et la limite de 256 Kio. Réduire le contenu ou corriger l'émetteur bloqué ; modifier le fichier dotenv ne relève pas ces bornes. |
+| Démarrage du gateway owned refusé après un arrêt brutal, avec un fichier `<store>.sqlite-journal` à côté d'une base Store16 | Une écriture interrompue a laissé son journal de rollback. Suivre [journal d'un Store16 après une écriture interrompue](#store16-hot-journal) ; ne jamais supprimer ce journal. |
 | HTTP 503 avec pénurie de descripteurs d'audit (`EMFILE`/`ENFILE`) | Conserver la session et l'identité de l'opération. Une fois les descripteurs disponibles, reprendre une lecture autorisée qui atteint la validation du Store ; consulter la [reprise des descripteurs d'audit](#reprise-des-descripteurs-daudit) avant de rejouer une mutation. |
 | Non authentifié ou interdit | Se reconnecter avec l'identité et le tenant/périmètre autorisés. Ne pas remplacer une permission utilisateur manquante par une clé runner. |
 | Refus de politique ou review | Lire le motif et le périmètre demandé. Adapter la demande ou obtenir une approbation pour cette demande exacte. |
@@ -567,6 +568,39 @@ ls -ld "$AIGUARD_TMP"/ai-guard-distribution-*
 Ne considérer que les répertoires appartenant à votre compte : sous un `/tmp` partagé, la liste montre aussi les copies d'autres comptes, que vous ne pouvez ni lire ni supprimer. Lire le `manifest.json` de chaque répertoire si sa préparation était terminée, et lui appliquer les étapes 3 à 6 ; il n'y a aucun groupe de processus enregistré à rechercher.
 
 La conservation et son message ont été exercés avec des processus de fixture Rust sous Linux ARM64. Les commandes d'inspection ci-dessus sont des outils standard et n'ont pas été exécutées dans le cadre de cette validation ; aucun vrai moteur, ni macOS, n'était impliqué.
+
+<a id="store16-hot-journal"></a>
+
+### Journal d'un Store16 après une écriture interrompue
+
+Un Store16 natif garde le journal de rollback de SQLite (mode `DELETE`), car chaque démarrage owned le lit d'abord à froid et refuse tout fichier compagnon SQLite. Si le gateway ou l'hôte s'arrête pendant une écriture, SQLite laisse le journal de la transaction non validée, `<store>.sqlite-journal`, à côté de la base. Le démarrage owned suivant refuse alors avant d'ouvrir le moindre writer. Le gateway affiche son refus générique :
+
+```text
+Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks.
+```
+
+La cause relevée par le démarrage, que le gateway n'affiche pas encore, est `native SQLite16 preflight requires absent SQLite companions`. Le cas se reconnaît au fichier journal présent à côté d'une base Store16 sans fichiers `-wal` ni `-shm`. ai-guard ne le répare pas automatiquement. Le journal contient les pages d'origine qui annulent la transaction interrompue : le supprimer, le renommer ou le tronquer seul corrompt la base. Reprendre à la main :
+
+1. Arrêter le gateway et tout processus qui peut ouvrir les bases de l'installation (brokers, commandes de maintenance, sauvegardes), suspendre leurs redémarrages automatiques et vérifier qu'aucun processus ne garde les fichiers, par exemple avec `lsof /chemin/vers/<store>.sqlite`.
+2. Sous le compte propriétaire des fichiers, copier ensemble la base et son journal dans un nouveau répertoire privé, et relever leur SHA-256 (`shasum -a 256` sous macOS) :
+
+   ```sh
+   install -d -m 0700 /chemin/vers/preuves
+   cp -p /chemin/vers/<store>.sqlite /chemin/vers/<store>.sqlite-journal /chemin/vers/preuves/
+   sha256sum /chemin/vers/preuves/*
+   ```
+
+3. Gateway toujours arrêté et sous le même compte, ouvrir une fois la base avec le shell en ligne de commande de SQLite. L'ouverture annule la transaction interrompue à partir du journal, puis retire le journal :
+
+   ```sh
+   sqlite3 -safe -cmd 'PRAGMA trusted_schema=OFF' /chemin/vers/<store>.sqlite 'PRAGMA integrity_check;'
+   ```
+
+   La seule réponse acceptée est `ok`.
+4. Vérifier que `<store>.sqlite-journal` a disparu, qu'aucun fichier `-wal` ou `-shm` n'est apparu, et que la base a gardé son inode, son propriétaire et le mode `0600` (`ls -li /chemin/vers/`). Son en-tête doit toujours désigner le journal de rollback : `od -An -tu1 -j18 -N2 /chemin/vers/<store>.sqlite` affiche `1 1`.
+5. Redémarrer le gateway. Le démarrage owned refait son prévol à froid et sa validation complète, puis inscrit une nouvelle incarnation. La transaction annulée n'a jamais été validée : rien de ce qu'elle aurait autorisé n'a pris effet. Ne rejouer une opération interrompue que par son chemin idempotent, avec son identité d'origine.
+
+Si la vérification ne répond pas `ok`, si le journal est toujours là ou si le redémarrage est encore refusé, s'arrêter : garder intacts la base, son journal et les deux copies, ne pas supprimer de fichiers pour réessayer, et traiter le cas comme un incident de stockage. Une copie restaurée n'est jamais remise en service. Cette procédure ne concerne qu'un Store16 ; un Store15 utilise le journal WAL, que SQLite reprend quand le gateway le rouvre.
 
 ### Reprise des descripteurs d'audit
 
