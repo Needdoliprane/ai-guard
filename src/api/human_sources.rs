@@ -1282,7 +1282,48 @@ const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
         "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/terminals",
         &["POST"],
     ),
+    ("/api/v1/owned/brokers/launch-inbox", &["POST"]),
+    (
+        "/api/v1/owned/brokers/launches/{operation_id}",
+        &["GET", "HEAD"],
+    ),
+    (
+        "/api/v1/owned/brokers/launches/{operation_id}/decision",
+        &["POST"],
+    ),
     ("/api/v1/owned/brokers/self", &["GET", "HEAD"]),
+    ("/api/v1/owned/brokers/supervised-reservations", &["POST"]),
+    (
+        "/api/v1/owned/brokers/workers/{id}/armed-start-claims",
+        &["POST"],
+    ),
+    ("/api/v1/owned/brokers/workers/{id}/arms", &["POST"]),
+    (
+        "/api/v1/owned/brokers/workers/{id}/arms/{arm_id}",
+        &["GET", "HEAD"],
+    ),
+    ("/api/v1/owned/brokers/workers/{id}/events", &["POST"]),
+    (
+        "/api/v1/owned/brokers/workers/{id}/export-requests",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/helper-cleanup",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/helper-observations",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/helper-start-claims",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/provider-activity",
+        &["POST"],
+    ),
+    ("/api/v1/owned/brokers/workers/{id}/transitions", &["POST"]),
     ("/api/v1/quota", &["GET", "HEAD"]),
     ("/api/v1/relay/channels/admissions", &["POST"]),
     ("/api/v1/relay/channels/{id}/claims", &["POST"]),
@@ -1373,6 +1414,7 @@ pub(super) async fn route_gate(
         || super::control_transport::owned_protocol_request(&request)
         || super::control_transport::owned_broker_request(&request)
         || super::control_transport::owned_kubernetes_session_request(&request)
+        || super::control_transport::owned_execution_request(&request)
         || super::control_transport::owned_policy_request(&request)
         || super::control_transport::owned_policy_inspection_request(&request)
         || request.method() == "GET"

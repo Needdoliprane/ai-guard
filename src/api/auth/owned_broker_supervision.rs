@@ -46,6 +46,9 @@ use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::OwnedSemaphorePermit;
 
+/// The same owned broker proof admits the separate execution profile.
+pub(in crate::api) mod execution;
+
 /// Bearer bounds of the scoped workload authentication, checked before any
 /// Store work so that a malformed bearer never reaches a source.
 const MIN_BEARER_BYTES: usize = 32;

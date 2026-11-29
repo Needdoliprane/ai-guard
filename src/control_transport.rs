@@ -49,6 +49,9 @@ pub enum ControlRouteIdentity {
     BrokerPresence,
     BrokerSession,
     WorkerRelay,
+    /// Closed `broker_execution_owned_v1` members, authenticated by the owned
+    /// broker binding only.
+    BrokerExecution,
 }
 
 /// Exact reserved owned policy methods; classification alone grants no authority.
@@ -171,6 +174,16 @@ pub fn control_route(method: &Method, path: &str) -> Option<ControlRouteIdentity
     .is_some()
     {
         return Some(ControlRouteIdentity::BrokerSession);
+    }
+    // Exact owned execution targets are classified before the generic table:
+    // their canonical identifiers and methods are fixed by the shared contract.
+    if crate::broker_registry::owned_execution::OwnedExecutionTargetV1::classify(
+        method.as_str(),
+        path,
+    )
+    .is_some()
+    {
+        return Some(ControlRouteIdentity::BrokerExecution);
     }
     let (path, v1) = if let Some(path) = path.strip_prefix("/api/v1/") {
         (path, true)
@@ -427,5 +440,59 @@ mod reconciliation_tests {
                 Err(InvalidControlQuery)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod owned_execution_route_tests {
+    use super::*;
+    use crate::broker_registry::owned_execution::{
+        OwnedBrokerExecutionOperationV1 as Operation, OwnedExecutionRouteScopeV1 as Scope,
+        OwnedExecutionTargetV1 as Target,
+    };
+
+    #[test]
+    fn execution_members_classify_only_as_broker_execution_with_their_method() {
+        let id = uuid::Uuid::parse_str("3c4d5e6f-7081-4a92-8b3c-4d5e6f708192").unwrap();
+        for operation in Operation::ALL {
+            let target = match operation.scope() {
+                Scope::Broker => Target::broker(operation),
+                Scope::Launch => Target::launch(operation, id),
+                Scope::Worker => Target::worker(operation, id),
+                Scope::WorkerArm => Target::worker_arm(id, id),
+            }
+            .unwrap();
+            let method = Method::from_bytes(operation.method().as_bytes()).unwrap();
+            assert_eq!(
+                control_route(&method, &target.path()),
+                Some(ControlRouteIdentity::BrokerExecution),
+                "{}",
+                target.path()
+            );
+            let other = if method == Method::GET {
+                Method::POST
+            } else {
+                Method::GET
+            };
+            assert_eq!(control_route(&other, &target.path()), None);
+        }
+        assert_eq!(
+            control_route(&Method::GET, "/api/v1/owned/brokers/identity"),
+            Some(ControlRouteIdentity::BrokerPresence)
+        );
+        assert_eq!(
+            control_route(
+                &Method::POST,
+                "/api/v1/workers/3c4d5e6f-7081-4a92-8b3c-4d5e6f708192/transitions"
+            ),
+            Some(ControlRouteIdentity::Runner)
+        );
+        assert_eq!(
+            control_route(
+                &Method::POST,
+                "/api/v1/owned/brokers/workers/3C4D5E6F-7081-4A92-8B3C-4D5E6F708192/transitions"
+            ),
+            None
+        );
     }
 }

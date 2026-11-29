@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 
 mod checkpoint;
 mod federation;
+/// Owned broker-execution profile: closed operation set, routes and codes.
+pub mod owned_execution;
 /// Proposed owned broker-supervision profile: pure shared contract only.
 pub mod owned_supervision;
 pub use checkpoint::{

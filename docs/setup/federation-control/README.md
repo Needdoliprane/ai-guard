@@ -373,6 +373,66 @@ redaction screen, never altered; a refusal after a possible commit is
 presence permits, and the gateway's Store read lane with the human reads;
 their latency under the three-worker recipe is not measured (`NOT_RUN`).
 
+## Owned execution routes (control side)
+
+The native session chain uses a separate closed profile,
+`broker_execution_owned_v1` (coordination decision of 29 November 2026). The
+presence profile keeps its seven operations; a new execution operation needs
+a new version of this profile, never an extension of the presence one. The
+same owned broker binding authenticates both profiles; a human, worker,
+runner, viewer or other technical credential never authenticates here.
+
+| Member | Method and gateway-root path | Body | Response |
+|---|---|---|---|
+| launch inbox (read) | `POST /api/v1/owned/brokers/launch-inbox` | ≤ 1 KiB | ≤ 64 KiB |
+| launch material | `GET /api/v1/owned/brokers/launches/{launch_operation_id}` | none | ≤ 512 KiB |
+| initial decision | `POST /api/v1/owned/brokers/launches/{launch_operation_id}/decision` | ≤ 1 KiB | ≤ 64 KiB |
+| supervised reservation | `POST /api/v1/owned/brokers/supervised-reservations` | ≤ 256 KiB | ≤ 512 KiB |
+| worker transition | `POST /api/v1/owned/brokers/workers/{worker_id}/transitions` | ≤ 256 KiB | ≤ 512 KiB |
+| Arm | `POST /api/v1/owned/brokers/workers/{worker_id}/arms` | ≤ 256 KiB | ≤ 512 KiB |
+| Arm read | `GET /api/v1/owned/brokers/workers/{worker_id}/arms/{arm_id}` | none | ≤ 512 KiB |
+| armed start claim | `POST /api/v1/owned/brokers/workers/{worker_id}/armed-start-claims` | ≤ 64 KiB | ≤ 512 KiB |
+| helper start claim | `POST /api/v1/owned/brokers/workers/{worker_id}/helper-start-claims` | ≤ 64 KiB | ≤ 64 KiB |
+| helper observation | `POST /api/v1/owned/brokers/workers/{worker_id}/helper-observations` | ≤ 64 KiB | ≤ 16 KiB |
+| helper cleanup | `POST /api/v1/owned/brokers/workers/{worker_id}/helper-cleanup` | ≤ 64 KiB | ≤ 16 KiB |
+| export request | `POST /api/v1/owned/brokers/workers/{worker_id}/export-requests` | ≤ 64 KiB | ≤ 16 KiB |
+| execution events | `POST /api/v1/owned/brokers/workers/{worker_id}/events` | ≤ 256 KiB | ≤ 16 KiB |
+| provider activity | `POST /api/v1/owned/brokers/workers/{worker_id}/provider-activity` | ≤ 256 KiB | ≤ 16 KiB |
+
+Identifiers are lowercase hyphenated non-nil UUIDs, compared byte for byte.
+There is no query, HEAD alias, trailing slash or prefix match; another
+spelling is `404 unknown_control_route`, another method
+`405 control_method_not_allowed`, both before authentication. The bounds of
+the members whose typed request is not yet wired are the transport maxima;
+each member fixes its own bound when it is wired.
+
+The gate authenticates the bearer exactly as for presence, takes one of the
+tenant's eight **execution** permits (separate from the four presence
+permits), attaches a private marker and the retained work, then reads the
+bounded body. A handler without them answers `503 identity_unavailable`
+before any body, Store or audit work. Refusals use the closed execution
+envelope `{"error":{"code","message","retry_action","profile":"broker_execution_owned_v1"}}`:
+
+| Code | HTTP | Retry action |
+|---|---|---|
+| `owned_execution_authentication_required` | 401 | `contact_operator` |
+| `owned_execution_forbidden` (human or technical credential, revoked or out-of-scope binding) | 403 | `contact_operator` |
+| `owned_execution_invalid_request`, `owned_execution_protocol_mismatch` | 400 | `contact_operator` |
+| `owned_execution_not_found` (also another tenant's resource) | 404 | `contact_operator` |
+| `owned_execution_identity_mismatch`, `owned_execution_operation_conflict`, `owned_execution_state_conflict`, `owned_execution_launch_closed`, `owned_execution_clock_uncertain` | 409 | `contact_operator` |
+| `owned_execution_format_not_admitted` | 503 | `contact_operator` |
+| `owned_execution_supervision_inactive`, `owned_execution_source_rebuild_required`, `owned_execution_operation_not_available`, `owned_execution_audit_unavailable`, `owned_execution_response_unpublishable`, `owned_execution_credential_ambiguous` | 503 | `wait_for_operator` |
+| `owned_execution_unavailable` | 503 | `retry_same_operation` |
+| `owned_execution_response_withheld` | 503 | `reconcile_same_operation` |
+
+**Current state:** the routes, bounds, gate and codes exist. No member is
+wired to a Store operation yet: an authenticated broker receives
+`503 owned_execution_operation_not_available` for every member. Nothing
+reserves, starts, stops, settles or exports through this profile until each
+member's slice lands with its tests. Gate refusals are verified offline on a
+natively prepared gateway; an admitted broker binding, the three-worker
+recipe and Linux execution are `NOT_RUN`.
+
 ## Owned human broker page
 
 On an owned gateway, `GET /api/v1/human/owned/brokers` (query `limit` 1–100,

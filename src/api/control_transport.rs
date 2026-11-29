@@ -2,7 +2,9 @@
 //! Existing handlers authenticate/revalidate again at their normal boundaries.
 use super::*;
 use crate::{
-    broker_registry::owned_supervision::OwnedBrokerOperationV2,
+    broker_registry::{
+        owned_execution::OwnedExecutionTargetV1, owned_supervision::OwnedBrokerOperationV2,
+    },
     control::kubernetes_session::owned::{
         OwnedKubernetesSessionOperationV2, OwnedKubernetesSessionTargetV2,
     },
@@ -24,6 +26,7 @@ use tokio::sync::Semaphore;
 const RUNNER_OPERATIONS: usize = 16;
 const BROKER_PRESENCE: usize = 4;
 const BROKER_SESSION_OPERATIONS: usize = 4;
+const BROKER_EXECUTION_OPERATIONS: usize = 8;
 const WORKER_RELAY_OPERATIONS: usize = 8;
 const MAX_BODY: usize = 262_144;
 const MAX_SOURCE15_CLEANUP_BODY: usize = 8_192;
@@ -157,10 +160,41 @@ pub(super) fn owned_broker_request(request: &Request) -> bool {
             .is_some_and(|work| work.operation() == operation)
 }
 
+/// Produced only here after owned execution authentication and admission to
+/// the tenant's execution capacity, for the exactly classified target.
+#[derive(Clone, Copy)]
+pub(super) struct OwnedExecutionRoute(OwnedExecutionTargetV1);
+impl OwnedExecutionRoute {
+    pub(super) fn target(self) -> OwnedExecutionTargetV1 {
+        self.0
+    }
+}
+
+/// The private marker and retained work of the gate, for the exact matched
+/// execution route template, method and target; never a client claim.
+pub(super) fn owned_execution_request(request: &Request) -> bool {
+    let Some(route) = request.extensions().get::<OwnedExecutionRoute>().copied() else {
+        return false;
+    };
+    let target = route.target();
+    let operation = target.operation();
+    request.method().as_str() == operation.method()
+        && request.uri().query().is_none()
+        && request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|path| path.as_str() == operation.gateway_template())
+        && request
+            .extensions()
+            .get::<Arc<auth::owned_broker_supervision::execution::OwnedBrokerExecutionWork>>()
+            .is_some_and(|work| work.target() == target)
+}
+
 pub(super) struct ControlCapacity {
     runner: Arc<Semaphore>,
     presence: Arc<Semaphore>,
     broker_sessions: Arc<Semaphore>,
+    broker_executions: Arc<Semaphore>,
     worker_relay: Arc<Semaphore>,
 }
 impl ControlCapacity {
@@ -169,6 +203,7 @@ impl ControlCapacity {
             runner: Arc::new(Semaphore::new(RUNNER_OPERATIONS)),
             presence: Arc::new(Semaphore::new(BROKER_PRESENCE)),
             broker_sessions: Arc::new(Semaphore::new(BROKER_SESSION_OPERATIONS)),
+            broker_executions: Arc::new(Semaphore::new(BROKER_EXECUTION_OPERATIONS)),
             worker_relay: Arc::new(Semaphore::new(WORKER_RELAY_OPERATIONS)),
         }
     }
@@ -298,10 +333,15 @@ async fn gate(
         request.uri().path(),
     );
     let owned_session = owned_session_target.as_ref().map(|target| target.operation);
+    let owned_execution =
+        OwnedExecutionTargetV1::classify(request.method().as_str(), request.uri().path());
     let source15_cleanup = source15_cleanup_route(request.method(), request.uri().path());
     if source15_cleanup && matches!(mount, Mount::PublicNest)
         || state.owned_human.is_none()
-            && (owned_broker.is_some() || owned_session.is_some() || source15_cleanup)
+            && (owned_broker.is_some()
+                || owned_session.is_some()
+                || owned_execution.is_some()
+                || source15_cleanup)
     {
         return refused(
             StatusCode::NOT_FOUND,
@@ -326,7 +366,8 @@ async fn gate(
             || source15_cleanup
             || policy_route
             || owned_broker.is_some()
-            || owned_session.is_some())
+            || owned_session.is_some()
+            || owned_execution.is_some())
     {
         let method = if request.method() == "HEAD" {
             &axum::http::Method::GET
@@ -385,6 +426,8 @@ async fn gate(
         operation.request_limit()
     } else if let Some(operation) = owned_session {
         operation.request_limit()
+    } else if let Some(target) = owned_execution {
+        target.operation().request_limit()
     } else if identity == ControlRouteIdentity::BrokerSession {
         LEGACY_NAMED_ADMISSION_REQUEST_BYTES
     } else {
@@ -396,6 +439,7 @@ async fn gate(
     let mut owned_policy_identity = None;
     let mut owned_broker_identity = None;
     let mut owned_session_identity = None;
+    let mut owned_execution_identity = None;
     let semaphore = match identity {
         ControlRouteIdentity::Runner => {
             if state.owned_human.is_some() && policy_route {
@@ -441,6 +485,29 @@ async fn gate(
                 };
             let capacity = identity.tenant().control_capacity.broker_sessions.clone();
             owned_session_identity = Some(identity);
+            capacity
+        }
+        ControlRouteIdentity::BrokerExecution => {
+            // The classification is the same exact target; any divergence is
+            // refused before authentication, capacity or body polling.
+            if owned_execution.is_none() {
+                return refused(
+                    StatusCode::NOT_FOUND,
+                    "unknown_control_route",
+                    "Unknown control transport route.",
+                );
+            }
+            let identity = match auth::owned_broker_supervision::execution::authenticate(
+                &state,
+                &parts.headers,
+            )
+            .await
+            {
+                Ok(identity) => identity,
+                Err(code) => return super::owned_executions::refusal(code).into_response(),
+            };
+            let capacity = identity.tenant().control_capacity.broker_executions.clone();
+            owned_execution_identity = Some(identity);
             capacity
         }
         ControlRouteIdentity::BrokerPresence | ControlRouteIdentity::BrokerSession => {
@@ -521,6 +588,12 @@ async fn gate(
         parts.extensions.insert(Arc::new(
             identity.accept_kubernetes_session(route, operation),
         ));
+        None
+    } else if let (Some(target), Some(identity)) = (owned_execution, owned_execution_identity) {
+        parts.extensions.insert(OwnedExecutionRoute(target));
+        parts
+            .extensions
+            .insert(Arc::new(identity.accept(target, operation)));
         None
     } else {
         Some(operation)
