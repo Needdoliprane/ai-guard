@@ -553,6 +553,17 @@ fn require_session_owner(
 
 /// The binding checks shared by enqueue and the effect point, in priority
 /// order: STOP, then the original deadline, then the resolved channel.
+/// A session's committed human STOP closes every new input and every pending
+/// emission, whatever the conversation binding's own status.
+fn require_unstopped(tx: &Connection, session_id: &str) -> anyhow::Result<()> {
+    let session = Uuid::parse_str(session_id).map_err(|_| failure(IdentityFailureV1::NotFound))?;
+    anyhow::ensure!(
+        !super::owned_session_stop::session_stopped(tx, session)?,
+        SessionMessageFailureV1::SessionClosed
+    );
+    Ok(())
+}
+
 fn require_emittable_binding(
     binding: &SessionConversationBindingV1,
     now: chrono::DateTime<chrono::Utc>,
@@ -618,6 +629,7 @@ fn revalidate_emission_binding(
     let binding =
         conversation_row(tx, &row.session_id)?.ok_or(failure(IdentityFailureV1::NotFound))?;
     let expires_at = require_emittable_binding(&binding, now)?;
+    require_unstopped(tx, &row.session_id)?;
     anyhow::ensure!(
         binding.status == SessionConversationStatusV1::Active,
         SessionMessageFailureV1::ChannelNotAdmitted
@@ -693,6 +705,7 @@ impl Store {
             failure(IdentityFailureV1::NotFound)
         );
         require_emittable_binding(&binding, clock.at())?;
+        require_unstopped(&tx, &session_id)?;
         anyhow::ensure!(
             binding.input_epoch == request.expected_input_epoch,
             SessionMessageFailureV1::BindingChanged

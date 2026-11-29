@@ -158,14 +158,16 @@ pub(crate) fn fixture_template() -> SessionLaunchTemplateV1 {
 /// Offline catalogue session of one tenant source in the maintenance union:
 /// provisions targets and commits nominative launches through the real Store
 /// entries, before any gateway opens the same union.
-struct Catalogue<'a> {
-    bundle: &'a HumanOwnedStartupBundle,
-    tenant: &'static str,
-    principal: PrincipalRefV1,
+pub(super) struct Catalogue<'a> {
+    pub(super) bundle: &'a HumanOwnedStartupBundle,
+    pub(super) tenant: &'static str,
+    pub(super) principal: PrincipalRefV1,
 }
 
 impl Catalogue<'_> {
-    fn source(&self) -> anyhow::Result<(crate::human_authority::OwnedSourceToken, &Store)> {
+    pub(super) fn source(
+        &self,
+    ) -> anyhow::Result<(crate::human_authority::OwnedSourceToken, &Store)> {
         let source_id = self
             .bundle
             .owner
@@ -184,7 +186,7 @@ impl Catalogue<'_> {
         ))
     }
 
-    fn provision(
+    pub(super) fn provision(
         &self,
         target_id: Uuid,
         revision: u64,
@@ -224,12 +226,56 @@ impl Catalogue<'_> {
         Ok(())
     }
 
-    fn launch(&self, target_id: Uuid, revision: u64) -> anyhow::Result<SessionLaunchReceiptV1> {
+    pub(super) fn launch(
+        &self,
+        target_id: Uuid,
+        revision: u64,
+    ) -> anyhow::Result<SessionLaunchReceiptV1> {
         self.launch_within(target_id, revision, chrono::Duration::hours(4))
     }
 
+    /// The current personal scope of this principal and the discovery
+    /// generation, as the gateway would build them for a request. An OIDC
+    /// context carries the ceiling of its verified token; this offline
+    /// operator's token grants launch_session. A local one has no ceiling.
+    pub(super) fn scope(
+        &self,
+    ) -> anyhow::Result<(
+        crate::identity::AuthorizedScopeV1,
+        crate::audit::HumanDiscoveryGeneration,
+    )> {
+        let (token, store) = self.source()?;
+        let epoch = self.bundle.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, &token)?;
+        let membership = store
+            .identity_memberships_scoped(&access, &self.principal)?
+            .into_iter()
+            .next()
+            .context("fixture operator membership absent")?;
+        let revision = store.identity_authorization_revision_scoped(&access)?;
+        let generation = store.modern_discovery_generation(&access)?;
+        let scope = crate::identity::authorize_context(
+            &self.principal,
+            &membership,
+            ContextModeV1::Personal,
+            membership.revision,
+        )
+        .map_err(|failure| anyhow::anyhow!("fixture operator context refused: {failure:?}"))?
+        .at_authorization_revision(revision);
+        let scope = if matches!(self.principal, PrincipalRefV1::HumanOidc { .. }) {
+            scope
+                .restrict_capabilities([HumanCapabilityV1::LaunchSession].into_iter().collect())
+                .map_err(|failure| {
+                    anyhow::anyhow!("fixture operator ceiling refused: {failure:?}")
+                })?
+        } else {
+            scope
+        };
+        Ok((scope, generation))
+    }
+
     /// One local human of this tenant and organization, with a bearer.
-    fn provision_local(
+    pub(super) fn provision_local(
         &self,
         name: &str,
         capabilities: &[HumanCapabilityV1],
@@ -375,30 +421,7 @@ impl Catalogue<'_> {
         ttl: chrono::Duration,
     ) -> anyhow::Result<SessionLaunchReceiptV1> {
         let (token, store) = self.source()?;
-        let current = || -> anyhow::Result<_> {
-            let epoch = self.bundle.owner.try_read_epoch()?;
-            let access = HumanSourceAccess::read(&epoch, &token)?;
-            let membership = store
-                .identity_memberships_scoped(&access, &self.principal)?
-                .into_iter()
-                .next()
-                .context("fixture operator membership absent")?;
-            let revision = store.identity_authorization_revision_scoped(&access)?;
-            let generation = store.modern_discovery_generation(&access)?;
-            let scope = crate::identity::authorize_context(
-                &self.principal,
-                &membership,
-                ContextModeV1::Personal,
-                membership.revision,
-            )
-            .map_err(|failure| anyhow::anyhow!("fixture operator context refused: {failure:?}"))?
-            .at_authorization_revision(revision)
-            // An OIDC context always carries the ceiling of its verified
-            // token; this offline operator's token grants launch_session.
-            .restrict_capabilities([HumanCapabilityV1::LaunchSession].into_iter().collect())
-            .map_err(|failure| anyhow::anyhow!("fixture operator ceiling refused: {failure:?}"))?;
-            Ok((scope, generation))
-        };
+        let current = || self.scope();
         let expires_at =
             (chrono::Utc::now() + ttl).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let (scope, generation) = current()?;
@@ -676,6 +699,44 @@ fn enrolled(plan_dir: &Path, broker_id: Uuid) -> anyhow::Result<EnrolledBroker> 
     })
 }
 
+/// The natively prepared two-tenant owned installation of the fixture, under
+/// `files`, with its OIDC operators; returns its root and the OIDC issuer.
+pub(super) fn prepare_root(files: &Path) -> anyhow::Result<(PathBuf, String)> {
+    let root = files.join("native");
+    let config: Value = serde_json::from_str(include_str!(
+        "../../docs/setup/sso/examples/gateway.https.json"
+    ))?;
+    let issuer = config["gateway"]["provider"]["issuer"]
+        .as_str()
+        .context("fixture issuer absent")?
+        .to_owned();
+    let identity = |subject: String| {
+        json!({
+            "principal": {"kind": "human_oidc", "issuer": issuer, "subject": subject},
+            "display_name": format!("Fixture {subject}"),
+            "capabilities": ["launch_session"],
+        })
+    };
+    let manifest = json!({
+        "version": 2,
+        "gateway": config["gateway"],
+        "authentication_policy": config["authentication_audit"]["policy"],
+        "capacity_plan": config["authentication_audit"]["capacity_plan"],
+        "ca_bundle_pem": include_str!("../../tests/diagnose_support/fixtures/public-test-root.pem"),
+        "tenants": [
+            {"tenant_id": TENANT_A, "organization_id": "org-a", "identities": [
+                identity(format!("{TENANT_A}-operator")),
+                identity(format!("{TENANT_A}-operator-2")),
+            ]},
+            {"tenant_id": TENANT_B, "organization_id": "org-b", "identities": [
+                identity(format!("{TENANT_B}-operator")),
+            ]},
+        ],
+    });
+    crate::setup::prepare_owned_gateway_fixture(&root, manifest)?;
+    Ok((root, issuer))
+}
+
 impl NativeBrokerFixture {
     pub(crate) fn new() -> anyhow::Result<Self> {
         Self::with(FollowUp::None)
@@ -685,38 +746,7 @@ impl NativeBrokerFixture {
         let files = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(std::env::temp_dir().canonicalize()?)?;
-        let root = files.path().join("native");
-        let config: Value = serde_json::from_str(include_str!(
-            "../../docs/setup/sso/examples/gateway.https.json"
-        ))?;
-        let issuer = config["gateway"]["provider"]["issuer"]
-            .as_str()
-            .context("fixture issuer absent")?
-            .to_owned();
-        let identity = |subject: String| {
-            json!({
-                "principal": {"kind": "human_oidc", "issuer": issuer, "subject": subject},
-                "display_name": format!("Fixture {subject}"),
-                "capabilities": ["launch_session"],
-            })
-        };
-        let manifest = json!({
-            "version": 2,
-            "gateway": config["gateway"],
-            "authentication_policy": config["authentication_audit"]["policy"],
-            "capacity_plan": config["authentication_audit"]["capacity_plan"],
-            "ca_bundle_pem": include_str!("../../tests/diagnose_support/fixtures/public-test-root.pem"),
-            "tenants": [
-                {"tenant_id": TENANT_A, "organization_id": "org-a", "identities": [
-                    identity(format!("{TENANT_A}-operator")),
-                    identity(format!("{TENANT_A}-operator-2")),
-                ]},
-                {"tenant_id": TENANT_B, "organization_id": "org-b", "identities": [
-                    identity(format!("{TENANT_B}-operator")),
-                ]},
-            ],
-        });
-        crate::setup::prepare_owned_gateway_fixture(&root, manifest)?;
+        let (root, issuer) = prepare_root(files.path())?;
         let (broker_a_id, broker_b_id) = (Uuid::new_v4(), Uuid::new_v4());
         // Offline catalogue: targets, preparations and launches are committed
         // before the enrollment session and before any gateway start.

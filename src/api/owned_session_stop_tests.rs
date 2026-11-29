@@ -438,3 +438,154 @@ async fn a_stop_inbox_lists_only_the_stops_of_launches_designated_to_the_broker(
     }
     Ok(())
 }
+
+/// Number of events of one kind in tenant A's Store file.
+fn kind_count(root: &std::path::Path, kind: &str) -> anyhow::Result<i64> {
+    let db = rusqlite::Connection::open_with_flags(
+        root.join("tenants").join(TENANT_A).join("audit.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    Ok(
+        db.query_row("SELECT count(*) FROM events WHERE kind=?1", [kind], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+/// After a STOP, SendSessionMessage refuses with `session_closed` and a
+/// message queued before it is never emitted, on a natively created source
+/// whose conversation channel was bound by the trusted control.
+#[test]
+fn a_stop_closes_new_input_and_every_pending_emission() -> anyhow::Result<()> {
+    use super::fixture::Catalogue;
+    use crate::audit::session_message::{
+        EMISSION_ISSUED_KIND, ENQUEUED_KIND, SessionMessageFailureV1,
+    };
+    use crate::control::{
+        session_control::{
+            BindSessionConversationV1, IssueSessionMessageEmissionV1, SessionConversationChannelV1,
+            SessionMessageRequestV1,
+        },
+        session_stop::SessionStopRequestV1,
+    };
+    use crate::identity::HumanCapabilityV1::{LaunchSession, ReadMetadata, SendSessionMessage};
+    let files = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let (root, _) = super::fixture::prepare_root(files.path())?;
+    let (bundle, _technical) = crate::setup::open_owned_maintenance_fixture(&root)?;
+    let tenant = Catalogue {
+        bundle: &bundle,
+        tenant: TENANT_A,
+        principal: serde_json::from_value(json!({
+            "kind": "human_local",
+            "installation_id": uuid::Uuid::new_v4().to_string(),
+            "account_id": uuid::Uuid::new_v4().to_string(),
+        }))?,
+    };
+    let launcher = tenant.provision_local(
+        "message sender",
+        &[LaunchSession, SendSessionMessage, ReadMetadata],
+    )?;
+    let owner = Catalogue {
+        bundle: &bundle,
+        tenant: TENANT_A,
+        principal: launcher.principal.clone(),
+    };
+    let target = uuid::Uuid::new_v4();
+    owner.provision(target, 1, None)?;
+    let launch = owner.launch(target, 1)?;
+    let session = uuid::Uuid::parse_str(&launch.session_id)?;
+    let (token, store) = owner.source()?;
+    let binding = {
+        let epoch = bundle.owner.try_write_epoch()?;
+        store.bind_session_conversation_scoped(
+            &epoch,
+            &token,
+            &BindSessionConversationV1 {
+                version: 1,
+                operation_id: uuid::Uuid::new_v4(),
+                session_id: launch.session_id.clone(),
+                expected_input_epoch: 0,
+                channel: SessionConversationChannelV1 {
+                    broker_id: "fixture-broker".into(),
+                    broker_incarnation: "fixture-incarnation".into(),
+                    worker_id: "fixture-worker".into(),
+                    attempt_id: "fixture-attempt".into(),
+                    runtime_instance: "fixture-runtime".into(),
+                    provider: "codex".into(),
+                    protocol: "codex-app-server-v2".into(),
+                },
+            },
+        )?
+    };
+    let send = |operation_id| -> anyhow::Result<()> {
+        let (scope, generation) = owner.scope()?;
+        let epoch = bundle.owner.try_write_epoch()?;
+        store
+            .modern_session_message_send(
+                &epoch,
+                &token,
+                &scope,
+                &SessionMessageRequestV1 {
+                    version: 1,
+                    operation_id,
+                    session_id: session,
+                    expected_input_epoch: binding.input_epoch,
+                    content: "synthetic fixture instruction".into(),
+                },
+                generation,
+            )
+            .map(|_| ())
+    };
+    let pending = uuid::Uuid::new_v4();
+    send(pending)?;
+    assert_eq!(kind_count(&root, ENQUEUED_KIND)?, 1);
+    {
+        let (scope, generation) = owner.scope()?;
+        let epoch = bundle.owner.try_write_epoch()?;
+        let (receipt, _) = store.owned_session_stop(
+            &epoch,
+            &token,
+            &scope,
+            session,
+            &SessionStopRequestV1 {
+                version: 1,
+                operation_id: uuid::Uuid::new_v4(),
+            },
+            generation,
+            |_| Ok(()),
+        )?;
+        assert!(!receipt.replayed);
+    }
+    // New input is refused with the documented reason, without an event.
+    let refused = send(uuid::Uuid::new_v4()).unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<SessionMessageFailureV1>(),
+        Some(&SessionMessageFailureV1::SessionClosed),
+        "{refused:#}"
+    );
+    assert_eq!(kind_count(&root, ENQUEUED_KIND)?, 1);
+    // The message queued before the STOP is never emitted.
+    let refused = {
+        let epoch = bundle.owner.try_write_epoch()?;
+        store
+            .issue_session_message_emission_scoped(
+                &epoch,
+                &token,
+                &IssueSessionMessageEmissionV1 {
+                    version: 1,
+                    operation_id: pending,
+                    expected_binding_fingerprint: binding.fingerprint()?,
+                },
+            )
+            .unwrap_err()
+    };
+    assert_eq!(
+        refused.downcast_ref::<SessionMessageFailureV1>(),
+        Some(&SessionMessageFailureV1::SessionClosed),
+        "{refused:#}"
+    );
+    assert_eq!(kind_count(&root, EMISSION_ISSUED_KIND)?, 0);
+    Ok(())
+}
