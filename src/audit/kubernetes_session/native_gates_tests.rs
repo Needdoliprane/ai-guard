@@ -7,9 +7,10 @@
 //! Kubernetes authority, the reservation and effect entries admit only the
 //! Legacy formats 11 to 13, their unscoped transactions refuse an owned
 //! source, and the existing effect maintenance refuses it too. Each refusal
-//! leaves the audit head unchanged, before and after a reopen of the same
-//! file. A Docker grant on the same source and write epoch is the contrast
-//! that isolates the Kubernetes refusal.
+//! leaves the audit head unchanged; a reopen of the same file appends only
+//! the owned startup's own incarnation record and installs no capability.
+//! A Docker grant on the same source and write epoch is the contrast that
+//! isolates the Kubernetes refusal.
 //!
 //! This oracle describes the source; it qualifies no session, cluster or
 //! runtime. A change that admits one of these capabilities updates it in the
@@ -165,6 +166,25 @@ fn observe(bundle: &HumanOwnedStartupBundle, source: Uuid) -> anyhow::Result<Obs
     })
 }
 
+/// Kind and previous hash of every event after `seq`, in order.
+fn appended_after(
+    bundle: &HumanOwnedStartupBundle,
+    source: Uuid,
+    seq: i64,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let token = bundle.owner.source_token(source)?;
+    let epoch = bundle.owner.try_read_epoch()?;
+    let access = HumanSourceAccess::read(&epoch, &token)?;
+    bundle.stores[&source].with_modern_read(&access, |tx| {
+        let mut statement =
+            tx.prepare("SELECT kind,prev_hash FROM events WHERE seq>?1 ORDER BY seq")?;
+        let rows = statement
+            .query_map([seq], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+}
+
 fn grant(kind: BrokerRuntimeKindV1) -> BrokerGrantMutationV1 {
     BrokerGrantMutationV1 {
         version: 1,
@@ -275,16 +295,34 @@ fn fresh_native_store15_admits_no_kubernetes_v2_session_capability_before_arbitr
     );
     assert_eq!(observe(&bundle, source)?, initial, "refusals left no trace");
 
-    // The same file reopens through the owned startup with the same head.
+    // The same file reopens through the owned startup. Its only new event is
+    // the startup's own incarnation record, chained to the refusals' head.
     drop(bundle);
     let bundle = native.open()?;
-    assert_eq!(observe(&bundle, source)?, initial, "reopened unchanged");
+    let reopened = observe(&bundle, source)?;
+    assert_eq!(
+        appended_after(&bundle, source, initial.head.0)?,
+        [(
+            crate::audit::review_authority::INCARNATION_KIND.to_owned(),
+            initial.head.1.clone()
+        )]
+    );
+    assert_eq!(reopened.events, initial.events + 1);
+    assert_eq!(
+        (
+            reopened.format,
+            reopened.effect_ledger,
+            reopened.effect_tables
+        ),
+        (initial.format, initial.effect_ledger, initial.effect_tables),
+        "reopened without a Kubernetes capability"
+    );
 
     // Contrast: the same entry, source and epoch admit a Docker authority,
     // so the refusal above is the Kubernetes gate and nothing else.
     owned_grant(&bundle, source, &grant(BrokerRuntimeKindV1::Docker))?;
     let granted = observe(&bundle, source)?;
-    assert!(granted.events > initial.events && granted.head != initial.head);
+    assert!(granted.events > reopened.events && granted.head != reopened.head);
     assert_eq!(granted.format, 15);
     assert!(!granted.effect_ledger && granted.effect_tables == 0);
     Ok(())
