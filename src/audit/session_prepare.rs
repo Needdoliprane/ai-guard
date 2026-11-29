@@ -528,6 +528,22 @@ impl Store {
         request: &SessionLaunchPrepareRequestV1,
         expected: HumanDiscoveryGeneration,
     ) -> anyhow::Result<(SessionPrepareReceiptV1, Option<HumanDiscoveryGeneration>)> {
+        self.modern_session_launch_prepare_guarded(epoch, source, scope, request, expected, &|| {
+            Ok::<(), anyhow::Error>(())
+        })
+    }
+
+    /// `modern_session_launch_prepare` whose caller re-proves its live session
+    /// and context immediately before COMMIT, after every Store validation.
+    pub(crate) fn modern_session_launch_prepare_guarded(
+        &self,
+        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
+        source: &crate::human_authority::OwnedSourceToken,
+        scope: &AuthorizedScopeV1,
+        request: &SessionLaunchPrepareRequestV1,
+        expected: HumanDiscoveryGeneration,
+        still_authorized: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<(SessionPrepareReceiptV1, Option<HumanDiscoveryGeneration>)> {
         request
             .validate()
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?;
@@ -613,7 +629,7 @@ impl Store {
         )?;
         // Prepare changes no identity authorization revision and no workload
         // binding: the discovery generation is unchanged, so no rebuild.
-        self.commit_authorized(tx, &clock)?;
+        self.commit_authorized_guarded(tx, &clock, still_authorized)?;
         Ok((preparation_receipt(request, &stored, false), None))
     }
 
@@ -638,6 +654,22 @@ impl Store {
         scope: &AuthorizedScopeV1,
         request: &SessionLaunchRequestV1,
         expected: HumanDiscoveryGeneration,
+    ) -> anyhow::Result<(SessionLaunchReceiptV1, Option<HumanDiscoveryGeneration>)> {
+        self.modern_session_launch_guarded(epoch, source, scope, request, expected, &|| {
+            Ok::<(), anyhow::Error>(())
+        })
+    }
+
+    /// `modern_session_launch` whose caller re-proves its live session and
+    /// context immediately before COMMIT, after every Store validation.
+    pub(crate) fn modern_session_launch_guarded(
+        &self,
+        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
+        source: &crate::human_authority::OwnedSourceToken,
+        scope: &AuthorizedScopeV1,
+        request: &SessionLaunchRequestV1,
+        expected: HumanDiscoveryGeneration,
+        still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<(SessionLaunchReceiptV1, Option<HumanDiscoveryGeneration>)> {
         request
             .validate()
@@ -859,7 +891,7 @@ impl Store {
             human_modern::discovery_generation(&tx)?,
             grant_receipt.authorization_revision,
         )?;
-        self.commit_authorized(tx, &clock)?;
+        self.commit_authorized_guarded(tx, &clock, still_authorized)?;
         Ok((receipt, next))
     }
 

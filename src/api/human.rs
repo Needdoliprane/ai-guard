@@ -29,6 +29,9 @@ pub(super) struct HumanAccessState {
     broker_publication_pause: std::sync::Mutex<Option<BrokerPublicationPause>>,
     #[cfg(test)]
     event_publication_pause: std::sync::Mutex<Option<event_read_test_hook::Pause>>,
+    /// Test-only: runs once inside the session effect's pre-COMMIT check.
+    #[cfg(test)]
+    pub(super) before_session_commit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 #[cfg(test)]
 struct BrokerPublicationPause {
@@ -61,6 +64,8 @@ impl HumanAccessState {
             broker_publication_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             event_publication_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_session_commit: std::sync::Mutex::new(None),
         }
     }
     #[cfg(test)]
@@ -498,49 +503,61 @@ impl FromRequestParts<GatewayState> for VerifiedHuman {
     type Rejection = (StatusCode, Json<Value>);
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
         let headers = parts.headers.clone();
-        let owned_oidc = parts
+        let bearer = if parts
             .extensions
             .get::<axum::extract::MatchedPath>()
-            .is_some_and(|path| owned_oidc_route(&parts.method, path.as_str()));
+            .is_some_and(|path| owned_oidc_route(&parts.method, path.as_str()))
+        {
+            OwnedBearer::LocalOrAdmittedOidc
+        } else {
+            OwnedBearer::LocalOnly
+        };
         state
-            .blocking_identity(move |state| {
-                if owned_oidc {
-                    authenticate_request(&state, &headers, true)
-                } else {
-                    authenticate(&state, &headers)
-                }
-            })
+            .blocking_identity(move |state| authenticate_request(&state, &headers, bearer))
             .await
     }
 }
-/// Owned routes whose handlers bind an admitted native OIDC session proof to
-/// its registered context and that context's own tenant source: identity,
-/// resource reads and the session launch journey. The handlers still require
-/// the current membership, the mapped claim ceiling, LaunchSession and the
-/// target ACL. Every other owned route keeps refusing a non-local bearer.
-fn owned_oidc_route(method: &axum::http::Method, path: &str) -> bool {
-    use axum::http::Method;
-    (method == Method::GET
-        && matches!(
-            path,
-            "/api/v1/human/identity"
-                | "/api/v1/human/resources"
-                | "/api/v1/human/owned/sessions/preparations/{operation_id}"
-        ))
-        || (method == Method::POST
-            && matches!(
-                path,
-                "/api/v1/human/owned/sessions/prepare" | "/api/v1/human/owned/sessions/launch"
-            ))
+/// Which bearer kinds an owned route admits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnedBearer {
+    LocalOnly,
+    LocalOrAdmittedOidc,
+}
+/// Mount point of `routes()` in the gateway router.
+const HUMAN_API_PREFIX: &str = "/api/v1";
+const IDENTITY_ROUTE: &str = "/human/identity";
+const RESOURCES_ROUTE: &str = "/human/resources";
+const SESSION_PREPARE_ROUTE: &str = "/human/owned/sessions/prepare";
+const SESSION_LAUNCH_ROUTE: &str = "/human/owned/sessions/launch";
+const SESSION_PREPARATION_ROUTE: &str = "/human/owned/sessions/preparations/{operation_id}";
+/// The closed allowlist of owned routes that admit an OIDC session proof, as
+/// (method, path under the `/api/v1` mount), registered by `routes()`. Their
+/// handlers bind the proof to its registered context and that context's own
+/// tenant source, then still require the current membership, the mapped claim
+/// ceiling and, for launches, LaunchSession and the target ACL. HEAD is not
+/// admitted. Every other owned route keeps refusing a non-local bearer.
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 5] = [
+    (axum::http::Method::GET, IDENTITY_ROUTE),
+    (axum::http::Method::GET, RESOURCES_ROUTE),
+    (axum::http::Method::GET, SESSION_PREPARATION_ROUTE),
+    (axum::http::Method::POST, SESSION_PREPARE_ROUTE),
+    (axum::http::Method::POST, SESSION_LAUNCH_ROUTE),
+];
+fn owned_oidc_route(method: &axum::http::Method, matched: &str) -> bool {
+    matched.strip_prefix(HUMAN_API_PREFIX).is_some_and(|path| {
+        OWNED_OIDC_ROUTES
+            .iter()
+            .any(|(allowed, route)| allowed == method && *route == path)
+    })
 }
 fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<VerifiedHuman> {
-    authenticate_request(state, headers, false)
+    authenticate_request(state, headers, OwnedBearer::LocalOnly)
 }
 
 fn authenticate_request(
     state: &GatewayState,
     headers: &HeaderMap,
-    owned_oidc: bool,
+    bearer: OwnedBearer,
 ) -> ApiResult<VerifiedHuman> {
     if !state.valid_credentials {
         return Err(failure(
@@ -560,7 +577,7 @@ fn authenticate_request(
     })?;
     if let Some(owned) = &state.owned_human {
         if !crate::identity::local_credential_format(token) {
-            if !owned_oidc {
+            if bearer != OwnedBearer::LocalOrAdmittedOidc {
                 return Err(super::human_sources::unavailable());
             }
             return authenticate_oidc(state, token);
@@ -989,6 +1006,39 @@ fn owned_context_source(
     Ok(source)
 }
 
+/// Re-prove, immediately before a session effect commits, that the caller's
+/// registered context is still live and, for an OIDC proof, that its exact
+/// admitted session is still registered. A logout landing after the handler's
+/// checks therefore rolls the effect back instead of committing it.
+fn session_still_authorized(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    context: &RegisteredContext,
+) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if let Some(hook) = state
+        .human
+        .before_session_commit
+        .lock()
+        .ok()
+        .and_then(|mut hook| hook.take())
+    {
+        hook();
+    }
+    context
+        .ensure_valid()
+        .map_err(|_| IdentityFailureV1::ContextRevoked)?;
+    if let HumanProofSource::Oidc(session) = &proof.source
+        && !state
+            .oidc
+            .as_ref()
+            .is_some_and(|oidc| oidc.owned_session_admitted(session))
+    {
+        return Err(IdentityFailureV1::IdentityRevoked.into());
+    }
+    Ok(())
+}
+
 fn selected_context(
     state: &GatewayState,
     proof: &VerifiedHuman,
@@ -1250,7 +1300,7 @@ pub(super) async fn session_launch_prepare(
     let prepare = session_prepare_body(Request::from_parts(parts, body)).await?;
     let selected = headers.clone();
     run_human(&state, &proof, Some(&headers), move |state, proof| {
-        let (_, tenant, scope) = selected_context(&state, &proof, &selected)?;
+        let (context, tenant, scope) = selected_context(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human
@@ -1259,7 +1309,9 @@ pub(super) async fn session_launch_prepare(
         // A local proof keeps its own source; an admitted OIDC proof uses the
         // registered context's tenant, already matched to this proof.
         let source = owned_context_source(&state, &proof, &tenant)?;
-        let receipt = owned.session_launch_prepare(source, store, &scope, &prepare)?;
+        let receipt = owned.session_launch_prepare(source, store, &scope, &prepare, &|| {
+            session_still_authorized(&state, &proof, &context)
+        })?;
         Ok(Json(receipt))
     })
     .await
@@ -1309,7 +1361,7 @@ pub(super) async fn session_launch(
     let launch = session_launch_body(Request::from_parts(parts, body)).await?;
     let selected = headers.clone();
     run_human(&state, &proof, Some(&headers), move |state, proof| {
-        let (_, tenant, scope) = selected_context(&state, &proof, &selected)?;
+        let (context, tenant, scope) = selected_context(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human
@@ -1318,7 +1370,9 @@ pub(super) async fn session_launch(
         // A local proof keeps its own source; an admitted OIDC proof uses the
         // registered context's tenant, already matched to this proof.
         let source = owned_context_source(&state, &proof, &tenant)?;
-        let receipt = owned.session_launch(source, store, &scope, &launch)?;
+        let receipt = owned.session_launch(source, store, &scope, &launch, &|| {
+            session_still_authorized(&state, &proof, &context)
+        })?;
         Ok(Json(receipt))
     })
     .await
@@ -1572,7 +1626,7 @@ async fn legacy_session_confirm(
 
 pub(super) fn routes() -> Router<GatewayState> {
     Router::new()
-        .route("/human/identity", get(identity))
+        .route(IDENTITY_ROUTE, get(identity))
         .route(
             "/human/legacy/sessions/prepare",
             post(legacy_session_prepare),
@@ -1582,21 +1636,18 @@ pub(super) fn routes() -> Router<GatewayState> {
             post(legacy_session_confirm),
         )
         .route(
-            "/human/owned/sessions/prepare",
+            SESSION_PREPARE_ROUTE,
             post(session_launch_prepare).layer(axum::extract::DefaultBodyLimit::max(
                 SESSION_PREPARE_BODY_MAX_BYTES,
             )),
         )
         .route(
-            "/human/owned/sessions/launch",
+            SESSION_LAUNCH_ROUTE,
             post(session_launch).layer(axum::extract::DefaultBodyLimit::max(
                 SESSION_LAUNCH_BODY_MAX_BYTES,
             )),
         )
-        .route(
-            "/human/owned/sessions/preparations/{operation_id}",
-            get(session_preparation),
-        )
+        .route(SESSION_PREPARATION_ROUTE, get(session_preparation))
         .route(
             "/human/owned/sessions/messages",
             post(session_message_send).layer(axum::extract::DefaultBodyLimit::max(
@@ -1638,7 +1689,7 @@ pub(super) fn routes() -> Router<GatewayState> {
         )
         .route("/human/owned/admin/grants", post(admin::change_owned_grant))
         .route("/human/admin/configuration", get(admin::configuration))
-        .route("/human/resources", get(resources))
+        .route(RESOURCES_ROUTE, get(resources))
         .route("/human/events", get(events))
         .route("/human/events/recent", get(recent::recent))
         .route("/human/events/{id}", get(event))
@@ -1949,6 +2000,10 @@ fn identity_sync(
             .iter()
             .any(|(index, observed)| owned.discovery_generation(*index) != Some(*observed))
         {
+            // The contexts just registered no longer describe the source.
+            if let HumanProofSource::Oidc(session) = &proof.source {
+                state.human.retire_oidc_contexts(session);
+            }
             return Err(context_failure("context_revoked"));
         }
     }

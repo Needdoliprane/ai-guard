@@ -597,18 +597,28 @@ impl OwnedHumanGateway {
     /// claim and changes no authorization revision, so the discovery generation
     /// is unchanged. An exact replay returns the original receipt; a divergent
     /// intent under the same operation is a conflict; revocation closes it.
+    /// `still_authorized` re-proves the caller's live session and context
+    /// immediately before COMMIT.
     pub(super) fn session_launch_prepare(
         &self,
         index: usize,
         store: &Store,
         scope: &AuthorizedScopeV1,
         request: &crate::control::session_control::SessionLaunchPrepareRequestV1,
+        still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> ApiResult<crate::control::session_control::SessionPrepareReceiptV1> {
         self.change_delegated_identity(
             index,
             human::session_prepare_failure,
             |epoch, source, expected| {
-                store.modern_session_launch_prepare(epoch, source, scope, request, expected)
+                store.modern_session_launch_prepare_guarded(
+                    epoch,
+                    source,
+                    scope,
+                    request,
+                    expected,
+                    still_authorized,
+                )
             },
         )
     }
@@ -620,18 +630,28 @@ impl OwnedHumanGateway {
     /// exactly. An exact replay returns the original receipt; a divergent intent
     /// under the same operation, a consumed preparation or a changed target is a
     /// conflict; revocation closes it.
+    /// `still_authorized` re-proves the caller's live session and context
+    /// immediately before COMMIT.
     pub(super) fn session_launch(
         &self,
         index: usize,
         store: &Store,
         scope: &AuthorizedScopeV1,
         request: &crate::control::session_control::SessionLaunchRequestV1,
+        still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> ApiResult<crate::control::session_control::SessionLaunchReceiptV1> {
         self.change_delegated_identity(
             index,
             human::session_launch_failure,
             |epoch, source, expected| {
-                store.modern_session_launch(epoch, source, scope, request, expected)
+                store.modern_session_launch_guarded(
+                    epoch,
+                    source,
+                    scope,
+                    request,
+                    expected,
+                    still_authorized,
+                )
             },
         )
     }
@@ -1087,7 +1107,7 @@ const OWNED_HUMAN_GET_PATHS: &[&str] = &[
 ];
 
 // Exact existing route templates, reviewed in CONTRACT_W0_R2.
-const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
+pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/egress/channel-openings", &["POST"]),
     ("/api/v1/egress/connect-permits", &["POST"]),
     ("/api/v1/egress/decisions", &["POST"]),

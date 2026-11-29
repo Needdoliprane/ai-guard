@@ -120,6 +120,12 @@ struct Registry {
     native: HashMap<Uuid, NativeIntent>,
     rate: Option<gateway::StartWindow>,
     tenant_limits: Option<RegistryTenantLimits>,
+    /// Owned logout closes not yet recorded in Auth5. Access was removed first
+    /// (revocation-first logout); each close is settled before new access opens.
+    owned_close_debt: Vec<gateway::OwnedCloseDebt>,
+    /// A full debt could not retain a close: owned admissions stay refused for
+    /// the life of this process.
+    owned_close_debt_overflow: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -378,7 +384,9 @@ impl OidcGateway {
         owned: &human_sources::OwnedHumanGateway,
     ) -> ApiResult<OidcHumanProof> {
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        // Unknown input cannot select an Auth5 source or a tenant.
+        // Unknown input cannot select an Auth5 source or a tenant. Without an
+        // admitted session in this process it is an invalid credential, told
+        // apart from an outage, and decided before any source is read.
         if !self
             .registry
             .lock()
@@ -387,7 +395,7 @@ impl OidcGateway {
             .values()
             .any(|s| s.proof.digest == digest)
         {
-            return Err(human_sources::unavailable());
+            return Err(credential_invalid());
         }
         if owned.credential_collision(&digest) {
             return Err(credential_invalid());
@@ -487,6 +495,21 @@ impl OidcGateway {
             return Err(credential_invalid());
         }
         Ok(())
+    }
+
+    /// The exact admitted session of this proof is still registered: same
+    /// digest and generation, not rotating. Memory only, never a source read.
+    pub(super) fn owned_session_admitted(&self, proof: &OidcHumanProof) -> bool {
+        self.registry.lock().is_ok_and(|registry| {
+            registry
+                .sessions
+                .get(&proof.authentication_id)
+                .is_some_and(|session| {
+                    session.proof.digest == proof.digest
+                        && session.proof.generation == proof.generation
+                        && !session.rotating
+                })
+        })
     }
 
     /// Scope candidates only. Each tenant still supplies its current account,

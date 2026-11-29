@@ -29,6 +29,9 @@ pub(super) struct DurableAuthenticationAudit {
     pub(super) review_source: Option<crate::human_authority::OwnedSourceToken>,
     #[cfg(test)]
     pub(super) postcommit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only: refuse every append as if the ledger were full.
+    #[cfg(test)]
+    pub(super) append_fault: AtomicBool,
 }
 
 pub(super) fn connection(backing: &StoreStorage, read_only: bool) -> Result<Connection> {
@@ -272,6 +275,8 @@ impl DurableAuthenticationAudit {
             review_source: None,
             #[cfg(test)]
             postcommit_hook: Mutex::new(None),
+            #[cfg(test)]
+            append_fault: AtomicBool::new(false),
         })
     }
 
@@ -305,6 +310,8 @@ impl DurableAuthenticationAudit {
             review_source: None,
             #[cfg(test)]
             postcommit_hook: Mutex::new(None),
+            #[cfg(test)]
+            append_fault: AtomicBool::new(false),
         }
     }
 
@@ -480,6 +487,10 @@ impl DurableAuthenticationAudit {
         entry: format::Entry,
         candidates: Option<AuthenticationTenantCandidatesV1>,
     ) -> Result<AuthenticationMutationV1> {
+        #[cfg(test)]
+        if self.append_fault.load(Ordering::Acquire) {
+            return Err(AuthenticationAuditFailureV1::Capacity.into());
+        }
         self.healthy()?;
         if let Some(access) = access {
             access.check(true)?;

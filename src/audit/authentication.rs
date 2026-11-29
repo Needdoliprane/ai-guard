@@ -304,6 +304,13 @@ pub struct AuthenticationAudit {
 }
 
 impl AuthenticationAudit {
+    /// Test-only: make every later append fail as a full ledger would.
+    #[cfg(test)]
+    pub(crate) fn set_test_append_fault(&self, failing: bool) {
+        self.inner
+            .append_fault
+            .store(failing, std::sync::atomic::Ordering::Release);
+    }
     /// Pure setup preflight using the same canonical payloads and budget checks
     /// as actual V4 initialization. This grants no identity or authority.
     pub(crate) fn validate_new_v4(
@@ -899,8 +906,6 @@ impl AuthenticationAudit {
             )?
             .receipt)
     }
-    // Owned authentication ledger read; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn session_current_owned(
         &self,
         access: &AuthenticationSourceAccess<'_>,
