@@ -92,7 +92,13 @@ async fn fresh_auth5_validates_native_profile_and_one_use_intent_under_the_curre
         let redactor = Redactor::new(
             tenants
                 .iter()
-                .flat_map(|tenant| [tenant.runner_token.clone(), tenant.viewer_token.clone()])
+                .flat_map(|tenant| tenant.technical.iter())
+                .flat_map(|technical| {
+                    [
+                        technical.runner_token.clone(),
+                        technical.viewer_token.clone(),
+                    ]
+                })
                 .collect(),
         );
         let prepared = load_owned_sources(
@@ -112,10 +118,11 @@ async fn fresh_auth5_validates_native_profile_and_one_use_intent_under_the_curre
             tenants
                 .iter()
                 .map(|t| {
+                    let technical = t.technical.as_ref().unwrap();
                     (
                         t.tenant_id.clone(),
-                        t.runner_token.clone(),
-                        t.viewer_token.clone(),
+                        technical.runner_token.clone(),
+                        technical.viewer_token.clone(),
                     )
                 })
                 .collect(),

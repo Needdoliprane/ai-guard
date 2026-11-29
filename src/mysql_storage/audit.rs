@@ -3102,7 +3102,11 @@ mod tests {
         assert!(!busy.is::<RequiredAuditVerificationFailed>());
         assert!(matches!(&held.connection, ConnectionState::Pending));
         drop(held);
-        drop(store.lock_confirmed_within(Duration::from_millis(20)).await?);
+        drop(
+            store
+                .lock_confirmed_within(Duration::from_millis(20))
+                .await?,
+        );
 
         let mut confirmed = store.confirmed.lock().await;
         assert!(matches!(&confirmed.connection, ConnectionState::Pending));

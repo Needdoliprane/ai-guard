@@ -106,8 +106,12 @@ pub struct TenantFiles {
     pub data: Option<PathBuf>,
     #[serde(default, deserialize_with = "deserialize_present")]
     pub storage: Option<TenantStorageFiles>,
-    pub runner_token_file: PathBuf,
-    pub viewer_token_file: PathBuf,
+    /// Required for every tenant except an owned MySQL tenant, which has no
+    /// runner/viewer credential and refuses both (decision of 29 November).
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub runner_token_file: Option<PathBuf>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub viewer_token_file: Option<PathBuf>,
     #[serde(default)]
     pub worker_quota: QuotaPolicyV1,
     pub audit_capacity_policy: Option<AuditCapacityPolicyV1>,
@@ -767,13 +771,11 @@ pub fn inspect_registry(path: &Path, max_events: u64) -> RegistryInspection {
         if !seen.insert(tenant.tenant_id.clone()) {
             refuse(FindingCode::RegistryTenantIdDuplicate, None);
         }
+        let mut owned_mysql = false;
         let data = match storage_for_gateway(tenant.data.as_deref(), tenant.storage.as_ref()) {
             Ok(SelectedTenantStorage::Sqlite(path)) => resolve(path),
             Ok(SelectedTenantStorage::MySql(profile)) => {
-                // The configured profile lacks an active gateway path.
-                if profile.owned_source.is_some() {
-                    refuse(FindingCode::RegistryMySqlOwnedUnavailable, None);
-                }
+                owned_mysql = profile.owned_source.is_some();
                 // Same private references the gateway opens at startup.
                 for reference in [Some(&profile.password_file), Some(&profile.ca_file)]
                     .into_iter()
@@ -808,11 +810,22 @@ pub fn inspect_registry(path: &Path, max_events: u64) -> RegistryInspection {
                 None
             }
         };
-        let runner_token_file = resolve(&tenant.runner_token_file);
-        let viewer_token_file = resolve(&tenant.viewer_token_file);
-        // `load`: "Référence de fichier vide".
-        if runner_token_file.is_none() || viewer_token_file.is_none() {
-            refuse(FindingCode::RegistryReferenceEmpty, None);
+        let runner_token_file = tenant.runner_token_file.as_deref().and_then(resolve);
+        let viewer_token_file = tenant.viewer_token_file.as_deref().and_then(resolve);
+        match (
+            owned_mysql,
+            &tenant.runner_token_file,
+            &tenant.viewer_token_file,
+        ) {
+            // `load`: an owned MySQL tenant has no runner/viewer credential.
+            (true, None, None) => {}
+            (true, _, _) => refuse(FindingCode::RegistryMySqlOwnedTechnicalCredential, None),
+            // `load`: "Référence de fichier vide" or a missing reference.
+            (false, _, _) => {
+                if runner_token_file.is_none() || viewer_token_file.is_none() {
+                    refuse(FindingCode::RegistryReferenceEmpty, None);
+                }
+            }
         }
         inspection.tenants.push(RegistryTenant {
             tenant_id: tenant.tenant_id,

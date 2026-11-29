@@ -88,7 +88,13 @@ pub(super) struct ExplicitOwnedSourcesArgs {
 pub(super) fn technical_tokens(tenants: &[ConfiguredTenant]) -> Vec<String> {
     tenants
         .iter()
-        .flat_map(|tenant| [tenant.runner_token.clone(), tenant.viewer_token.clone()])
+        .flat_map(|tenant| tenant.technical.iter())
+        .flat_map(|technical| {
+            [
+                technical.runner_token.clone(),
+                technical.viewer_token.clone(),
+            ]
+        })
         .collect()
 }
 

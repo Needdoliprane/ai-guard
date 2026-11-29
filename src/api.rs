@@ -263,9 +263,14 @@ struct ControlProof {
 }
 impl TenantState {
     fn from_gateway(tenant: TenantGateway<TenantStore>, shared_io: Arc<store_io::Gate>) -> Self {
+        Self::new(tenant.tenant_id, tenant.store, shared_io)
+    }
+
+    /// A tenant without technical credentials: an owned MySQL tenant.
+    fn new(tenant_id: String, store: TenantStore, shared_io: Arc<store_io::Gate>) -> Self {
         Self {
-            tenant_id: tenant.tenant_id,
-            store: tenant.store,
+            tenant_id,
+            store,
             streams: Arc::new(tokio::sync::Semaphore::new(
                 human_streams::TOTAL_STREAM_LIMIT,
             )),

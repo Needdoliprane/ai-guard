@@ -86,7 +86,9 @@ pub(super) struct OwnedHumanGateway {
     pub(super) sources: Vec<OwnedSourceToken>,
     discovery_generations: Vec<arc_swap::ArcSwap<HumanDiscoveryGeneration>>,
     candidates: CandidateIndex,
-    pub(super) registry: Arc<auth::ReviewCredentialRegistry>,
+    /// Absent exactly when no tenant has runner/viewer credentials: an owned
+    /// MySQL tenant has none.
+    pub(super) registry: Option<Arc<auth::ReviewCredentialRegistry>>,
     authentication: Option<(Arc<AuthenticationAudit>, OwnedSourceToken)>,
     coverage: AtomicUsize,
     usages: AtomicUsize,
@@ -856,8 +858,33 @@ impl GatewayState {
     /// The complete already opened bundle and exact configured technical
     /// credentials enter together. No legacy opener/integrity/metadata scan.
     pub fn for_owned_human_sources(
-        mut bundle: HumanOwnedStartupBundle,
+        bundle: HumanOwnedStartupBundle,
         credentials: PrivateFile,
+        tokens: Vec<(String, String, String)>,
+        policy: Policy,
+        jev: Option<JevBackend>,
+        redactor: Redactor,
+    ) -> anyhow::Result<Self> {
+        Self::for_owned_human_sources_with_mysql(
+            bundle,
+            Some(credentials),
+            tokens,
+            policy,
+            jev,
+            redactor,
+        )
+    }
+
+    /// As `for_owned_human_sources`, with the union's owned MySQL tenants.
+    /// `tokens` names the SQLite tenants, which keep runner/viewer
+    /// credentials and come first. Each MySQL tenant follows with none: it is
+    /// absent from the credential index, the envelope registry, the technical
+    /// redaction and the discovery of local credentials, and its index has no
+    /// file source, so every owned route that needs one answers unavailable.
+    /// `credentials` is absent exactly when `tokens` is empty.
+    pub fn for_owned_human_sources_with_mysql(
+        mut bundle: HumanOwnedStartupBundle,
+        credentials: Option<PrivateFile>,
         tokens: Vec<(String, String, String)>,
         policy: Policy,
         jev: Option<JevBackend>,
@@ -887,11 +914,38 @@ impl GatewayState {
                 store: TenantStore::from(Arc::new(store)),
             });
         }
+        anyhow::ensure!(bundle.stores.is_empty(), "incomplete human tenant union");
+        let technical_tenants = gateways.len();
+        #[cfg(feature = "mysql-storage")]
+        let mut mysql_tenants = Vec::new();
+        #[cfg(feature = "mysql-storage")]
+        for descriptor in bundle.owner.closure().mysql_sources.clone() {
+            anyhow::ensure!(
+                ids.insert(descriptor.tenant_id.clone()),
+                "duplicate human tenant"
+            );
+            let (_token, tenant) = bundle
+                .mysql_stores
+                .remove(&descriptor.source_id)
+                .ok_or_else(|| anyhow::anyhow!("retained human store absent"))?;
+            mysql_tenants.push((descriptor.tenant_id, TenantStore::Mysql(tenant)));
+        }
+        #[cfg(feature = "mysql-storage")]
         anyhow::ensure!(
-            !gateways.is_empty() && bundle.stores.is_empty(),
+            bundle.mysql_stores.is_empty()
+                && (mysql_tenants.is_empty()
+                    || bundle.authentication.is_none() && bundle.gateway_oidc.is_none()),
+            "incomplete human tenant union or owned OIDC with a MySQL tenant"
+        );
+        anyhow::ensure!(
+            !ids.is_empty() && credentials.is_some() == (technical_tenants > 0),
             "incomplete human tenant union"
         );
-        let index = CredentialIndex::for_tenants(&gateways)?;
+        let index = if gateways.is_empty() {
+            CredentialIndex::default()
+        } else {
+            CredentialIndex::for_tenants(&gateways)?
+        };
         let redactor = gateways.iter().fold(redactor, |redactor, tenant| {
             redactor.union(&Redactor::new(vec![
                 tenant.runner_token.clone(),
@@ -912,23 +966,42 @@ impl GatewayState {
             )?;
             jev.validate_redaction(&redactor)?;
         }
+        #[cfg(feature = "mysql-storage")]
+        anyhow::ensure!(
+            mysql_tenants
+                .iter()
+                .all(|(_, store)| store.owned_redaction_covers(&redactor)),
+            "owned source redaction configuration differs"
+        );
         let io = Arc::new(store_io::Gate::new(true));
-        let tenants = gateways
+        #[allow(unused_mut)]
+        let mut tenants = gateways
             .into_iter()
             .map(|gateway| TenantState::from_gateway(gateway, io.clone()))
             .collect::<Vec<_>>();
+        #[cfg(feature = "mysql-storage")]
+        tenants.extend(
+            mysql_tenants
+                .into_iter()
+                .map(|(tenant_id, store)| TenantState::new(tenant_id, store, io.clone())),
+        );
         let human = Arc::new(human::HumanAccessState::for_tenants(
             tenants.iter().map(|tenant| tenant.tenant_id.as_str()),
         )?);
-        let registry = Arc::new(auth::ReviewCredentialRegistry::from_private_file(
-            credentials,
-            bundle.owner.clone(),
-            &index,
-            &tenants,
-        )?);
+        let registry = credentials
+            .map(|credentials| {
+                auth::ReviewCredentialRegistry::from_private_file(
+                    credentials,
+                    bundle.owner.clone(),
+                    &index,
+                    &tenants[..technical_tenants],
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
         let mut candidates = CandidateIndex::default();
         let mut discovery_generations = Vec::new();
-        for (i, tenant) in tenants.iter().enumerate() {
+        for (i, tenant) in tenants.iter().enumerate().take(technical_tenants) {
             let epoch = bundle.owner.try_read_epoch()?;
             let access = HumanSourceAccess::read(&epoch, &sources[i])?;
             let store = tenant.store.sqlite()?;

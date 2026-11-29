@@ -64,16 +64,17 @@ impl ResolvedInputs {
         );
         crate::gateway_config::validate_policies(&tenants, max_events)?;
         for tenant in &tenants {
+            let technical = tenant.technical()?;
             for (kind, role, path) in [
                 (
                     PrivateInputKindV1::RunnerToken,
                     TechnicalCredentialRoleV1::Runner,
-                    &tenant.runner_token_file,
+                    &technical.runner_token_file,
                 ),
                 (
                     PrivateInputKindV1::ViewerToken,
                     TechnicalCredentialRoleV1::Viewer,
-                    &tenant.viewer_token_file,
+                    &technical.viewer_token_file,
                 ),
             ] {
                 let file = budget.read(path, 1024)?;
@@ -134,7 +135,13 @@ impl ResolvedInputs {
         let redactor = Redactor::new(
             tenants
                 .iter()
-                .flat_map(|tenant| [tenant.runner_token.clone(), tenant.viewer_token.clone()])
+                .flat_map(|tenant| tenant.technical.iter())
+                .flat_map(|technical| {
+                    [
+                        technical.runner_token.clone(),
+                        technical.viewer_token.clone(),
+                    ]
+                })
                 .collect(),
         );
         let oidc_public = oidc
@@ -167,7 +174,13 @@ impl ResolvedInputs {
         Redactor::new(
             self.tenants
                 .iter()
-                .flat_map(|tenant| [tenant.runner_token.clone(), tenant.viewer_token.clone()])
+                .flat_map(|tenant| tenant.technical.iter())
+                .flat_map(|technical| {
+                    [
+                        technical.runner_token.clone(),
+                        technical.viewer_token.clone(),
+                    ]
+                })
                 .collect(),
         )
     }
@@ -367,8 +380,8 @@ impl ResolvedInputs {
                     credential_id: identity.credential_id,
                     generation: identity.generation,
                     token: match identity.role {
-                        TechnicalCredentialRoleV1::Runner => &tenant.runner_token,
-                        TechnicalCredentialRoleV1::Viewer => &tenant.viewer_token,
+                        TechnicalCredentialRoleV1::Runner => &tenant.technical()?.runner_token,
+                        TechnicalCredentialRoleV1::Viewer => &tenant.technical()?.viewer_token,
                     },
                 })
             })

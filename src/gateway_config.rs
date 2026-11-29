@@ -25,13 +25,34 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub struct ConfiguredTenant {
-    pub tenant_id: String,
-    pub storage: ConfiguredStorage,
+/// Runner/viewer credentials of a tenant that still has them. An owned MySQL
+/// tenant has none: only nominative human identities reach it (decision of
+/// 29 November).
+#[derive(Clone)]
+pub struct TechnicalTokens {
     pub runner_token_file: PathBuf,
     pub viewer_token_file: PathBuf,
     pub runner_token: String,
     pub viewer_token: String,
+}
+
+/// An owned MySQL tenant declares a runner or viewer key file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MysqlOwnedTechnicalCredentialRefused;
+impl std::fmt::Display for MysqlOwnedTechnicalCredentialRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "An owned MySQL tenant has no runner/viewer credential. Remove runner_token_file and viewer_token_file from this tenant; its members sign in with their own nominative identities",
+        )
+    }
+}
+impl std::error::Error for MysqlOwnedTechnicalCredentialRefused {}
+
+pub struct ConfiguredTenant {
+    pub tenant_id: String,
+    pub storage: ConfiguredStorage,
+    /// `None` exactly for an owned MySQL tenant.
+    pub technical: Option<TechnicalTokens>,
     pub worker_quota: agentsandbox::control::QuotaPolicyV1,
     pub audit_capacity_policy: Option<agentsandbox::audit::AuditCapacityPolicyV1>,
     pub workload_audit_policy: Option<agentsandbox::audit::WorkloadAuditPolicyV1>,
@@ -47,20 +68,14 @@ pub struct ConfiguredTenant {
         Option<agentsandbox::control::kubernetes_session::effects::KubernetesSessionEffectPolicyV2>,
 }
 
-/// MySQL owned startup requires retained ownership and the runtime projections.
-/// A configuration or a preparation receipt alone cannot open admission.
-pub fn refuse_owned_sources_on_mysql(tenants: &[ConfiguredTenant], owned: bool) -> Result<()> {
-    #[cfg(feature = "mysql-storage")]
-    anyhow::ensure!(
-        !owned
-            || !tenants
-                .iter()
-                .any(|tenant| matches!(tenant.storage, ConfiguredStorage::Mysql(_))),
-        "owned human sources are not available on a MySQL tenant yet. Gateway admission requires the runtime catalogue and retained authority"
-    );
-    #[cfg(not(feature = "mysql-storage"))]
-    let _ = (tenants, owned);
-    Ok(())
+impl ConfiguredTenant {
+    /// The tenant's runner/viewer credentials, for the operations that still
+    /// use them. An owned MySQL tenant has none and refuses them.
+    pub fn technical(&self) -> Result<&TechnicalTokens> {
+        self.technical.as_ref().context(
+            "This operation uses the tenant's runner/viewer credentials; an owned MySQL tenant has none",
+        )
+    }
 }
 
 /// The tenant's selected audit backend with its private material, already read.
@@ -73,6 +88,29 @@ pub enum ConfiguredStorage {
 }
 
 impl ConfiguredStorage {
+    /// A MySQL target bound to an owned source descriptor.
+    pub fn is_owned_mysql(&self) -> bool {
+        match self {
+            Self::Sqlite(_) => false,
+            #[cfg(feature = "mysql-storage")]
+            Self::Mysql(target) => target.owned_source.is_some(),
+        }
+    }
+
+    /// Both reads of the registry select the same target and private material.
+    pub(crate) fn same_target(&self, other: &Self) -> Result<bool> {
+        Ok(match (self, other) {
+            (Self::Sqlite(path), Self::Sqlite(other)) => {
+                agentsandbox::control_fs::absolute_path(path)?
+                    == agentsandbox::control_fs::absolute_path(other)?
+            }
+            #[cfg(feature = "mysql-storage")]
+            (Self::Mysql(target), Self::Mysql(other)) => target.same_target(other),
+            #[cfg(feature = "mysql-storage")]
+            _ => false,
+        })
+    }
+
     /// Offline maintenance and the human-source migration target SQLite files.
     pub fn sqlite_path(&self) -> Result<&Path> {
         match self {
@@ -151,6 +189,73 @@ impl MysqlTarget {
             installation_id: source.installation_id,
             source_id: source.source_id,
         })
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.database == other.database
+            && self.username == other.username
+            && self.namespace == other.namespace
+            && self.password == other.password
+            && self.ca_pem == other.ca_pem
+            && self.client_identity == other.client_identity
+            && self.owned_source == other.owned_source
+    }
+
+    /// The registry's owned source and the retained closure's descriptor name
+    /// the same target and identities. Any difference refuses startup before
+    /// a connection: the closure, not the registry, is the authority.
+    pub(crate) fn require_closure_binding(
+        &self,
+        tenant_id: &str,
+        expected: &agentsandbox::human_authority::HumanMysqlSourceDescriptorV1,
+    ) -> Result<()> {
+        let request = self
+            .owned_source_request(tenant_id)
+            .ok_or(MysqlOwnedSourceDescriptorRequired)?;
+        let binding = &expected.storage_binding;
+        anyhow::ensure!(
+            expected.tenant_id == tenant_id
+                && expected.source_id == request.source_id
+                && expected.installation_id == request.installation_id
+                && expected.durable_namespace_id == request.namespace_id
+                && expected.required_format == u32::from(request.schema_version)
+                && binding.server_uuid == request.server_uuid
+                && binding.schema == self.database
+                && binding.host.eq_ignore_ascii_case(&self.host)
+                && binding.port == self.port,
+            agentsandbox::human_authority::HumanAuthorityFailure::StorageBindingMismatch
+        );
+        Ok(())
+    }
+
+    /// The tenant's owned MySQL Store, unopened: startup verification and the
+    /// named lock happen when the retained owner opens the source.
+    pub(crate) fn owned_store(
+        &self,
+        tenant_id: &str,
+        redactor: &agentsandbox::redaction::Redactor,
+        max_events: u64,
+        capacity: Option<agentsandbox::audit::AuditCapacityPolicyV1>,
+    ) -> Result<agentsandbox::mysql_storage::audit::MysqlAuditStore> {
+        let request = self
+            .owned_source_request(tenant_id)
+            .ok_or(MysqlOwnedSourceDescriptorRequired)?;
+        let mut store = agentsandbox::mysql_storage::audit::MysqlAuditStore::new(
+            self.endpoint(),
+            self.credentials(),
+            tenant_id,
+            self.namespace,
+            redactor.union(&agentsandbox::redaction::Redactor::new(vec![
+                self.password.clone(),
+            ])),
+            i64::try_from(max_events).context("invalid audit capacity")?,
+        )?;
+        if let Some(policy) = capacity {
+            store = store.with_capacity_policy(policy)?;
+        }
+        store.with_owned_source(request)
     }
 
     pub(crate) fn validate_owned_source_request(
@@ -721,26 +826,42 @@ fn load_registry_bytes(
             ids.insert(tenant.tenant_id.clone()),
             "Identifiant de tenant dupliqué"
         );
-        let runner_token_file = resolve(tenant.runner_token_file)?;
-        let viewer_token_file = resolve(tenant.viewer_token_file)?;
-        let runner_token = load_token(&runner_token_file)?;
-        let viewer_token = load_token(&viewer_token_file)?;
-        for credential in [&runner_token, &viewer_token] {
-            // Keep only hashes in the uniqueness index; raw credentials stay in
-            // the configured identities and the redactor, never diagnostics.
-            use sha2::Digest;
-            anyhow::ensure!(
-                credentials.insert(sha2::Sha256::digest(credential.as_bytes())),
-                "Credentials ambigus : chaque identité doit avoir un secret distinct"
-            );
-        }
+        let technical = match (
+            data.is_owned_mysql(),
+            tenant.runner_token_file,
+            tenant.viewer_token_file,
+        ) {
+            (true, None, None) => None,
+            (true, _, _) => return Err(MysqlOwnedTechnicalCredentialRefused.into()),
+            (false, Some(runner), Some(viewer)) => {
+                let runner_token_file = resolve(runner)?;
+                let viewer_token_file = resolve(viewer)?;
+                let runner_token = load_token(&runner_token_file)?;
+                let viewer_token = load_token(&viewer_token_file)?;
+                for credential in [&runner_token, &viewer_token] {
+                    // Keep only hashes in the uniqueness index; raw credentials
+                    // stay in the configured identities and the redactor.
+                    use sha2::Digest;
+                    anyhow::ensure!(
+                        credentials.insert(sha2::Sha256::digest(credential.as_bytes())),
+                        "Credentials ambigus : chaque identité doit avoir un secret distinct"
+                    );
+                }
+                Some(TechnicalTokens {
+                    runner_token_file,
+                    viewer_token_file,
+                    runner_token,
+                    viewer_token,
+                })
+            }
+            (false, _, _) => anyhow::bail!(
+                "Référence de fichier vide : runner_token_file et viewer_token_file sont requis pour ce tenant"
+            ),
+        };
         result.push(ConfiguredTenant {
             tenant_id: tenant.tenant_id,
             storage: data,
-            runner_token_file,
-            viewer_token_file,
-            runner_token,
-            viewer_token,
+            technical,
             worker_quota: tenant.worker_quota,
             audit_capacity_policy: tenant.audit_capacity_policy,
             workload_audit_policy: tenant.workload_audit_policy,
@@ -860,7 +981,11 @@ pub fn validate_policies_for(
                 .context("Politique d'effets de session Kubernetes invalide")?;
         }
         agentsandbox::tenancy::validate_tenant_id(&tenant.tenant_id)?;
-        for credential in [&tenant.runner_token, &tenant.viewer_token] {
+        for credential in tenant
+            .technical
+            .iter()
+            .flat_map(|technical| [&technical.runner_token, &technical.viewer_token])
+        {
             use sha2::Digest;
             anyhow::ensure!(
                 credentials.insert(sha2::Sha256::digest(credential.as_bytes())),
@@ -1110,8 +1235,9 @@ mod tests {
                 .join("a.sqlite")
         );
         assert!(!tenants[0].storage.sqlite_path().unwrap().exists());
-        assert_eq!(tenants[0].runner_token, "r".repeat(48));
-        assert_eq!(tenants[0].viewer_token, "v".repeat(48));
+        let technical = tenants[0].technical().unwrap();
+        assert_eq!(technical.runner_token, "r".repeat(48));
+        assert_eq!(technical.viewer_token, "v".repeat(48));
     }
 
     #[test]
@@ -1213,13 +1339,18 @@ mod tests {
             .mode(0o600)
             .open(path)
             .unwrap();
+        // An owned MySQL tenant has no runner/viewer key file.
         let tenants = profiles
             .iter()
             .map(|(tenant_id, storage)| {
-                json!({
-                    "tenant_id":tenant_id,"runner_token_file":"absent-runner",
-                    "viewer_token_file":"absent-viewer","storage":storage
-                })
+                if storage.get("owned_source").is_some() {
+                    json!({"tenant_id":tenant_id,"storage":storage})
+                } else {
+                    json!({
+                        "tenant_id":tenant_id,"runner_token_file":"absent-runner",
+                        "viewer_token_file":"absent-viewer","storage":storage
+                    })
+                }
             })
             .collect::<Vec<_>>();
         let registry = json!({"version":1,"tenants":tenants});
@@ -1279,17 +1410,10 @@ mod tests {
                 "00000000-0000-4000-8000-000000000004"
             );
             assert_eq!(target.credentials().client_identity.is_some(), mtls);
-            assert!(refuse_owned_sources_on_mysql(&tenants, true).is_err());
+            assert!(tenant.technical.is_none() && tenant.storage.is_owned_mysql());
             let inspection =
                 agentsandbox::diagnostics::gateway_files::inspect_registry(&registry, 100_000);
-            assert_eq!(
-                inspection
-                    .refusals
-                    .iter()
-                    .map(|refusal| refusal.code)
-                    .collect::<Vec<_>>(),
-                [agentsandbox::diagnostics::catalogue::FindingCode::RegistryMySqlOwnedUnavailable]
-            );
+            assert!(inspection.refusals.is_empty());
         }
     }
 
@@ -1857,22 +1981,111 @@ mod tests {
 
     #[cfg(feature = "mysql-storage")]
     #[test]
-    fn owned_sources_are_refused_explicitly_on_a_mysql_tenant() {
+    fn only_an_owned_mysql_tenant_has_no_runner_viewer_key_files() {
+        use agentsandbox::diagnostics::{catalogue::FindingCode, gateway_files::inspect_registry};
         let dir = tempfile::tempdir().unwrap();
-        let resolve = |path: PathBuf| -> Result<PathBuf> { Ok(path) };
-        let target = MysqlTarget::load(&mysql_files(dir.path(), false), &resolve).unwrap();
-        let (_dir, path, value) = fixture();
-        std::fs::write(&path, value.to_string()).unwrap();
-        std::fs::write(path.with_file_name("runner"), "r".repeat(48)).unwrap();
-        let mut tenants = load(&path).unwrap();
-        refuse_owned_sources_on_mysql(&tenants, true).unwrap();
-        tenants[0].storage = ConfiguredStorage::Mysql(Box::new(target));
-        refuse_owned_sources_on_mysql(&tenants, false).unwrap();
-        let refusal = refuse_owned_sources_on_mysql(&tenants, true).unwrap_err();
-        assert!(
-            refusal
-                .to_string()
-                .contains("not available on a MySQL tenant")
+        let registry = dir.path().join("gateway.json");
+        let _ = mysql_files(dir.path(), true);
+        let mut storage = mysql_preparation_storage("gateway_a");
+        storage["owned_source"] = mysql_owned_source_fixture(15);
+        let codes = |registry: &Path| {
+            inspect_registry(registry, 100_000)
+                .refusals
+                .iter()
+                .map(|refusal| refusal.code)
+                .collect::<Vec<_>>()
+        };
+
+        // Declaring key files for an owned MySQL tenant is refused before any
+        // of them is read, by the loader and by the diagnostics alike.
+        let value = json!({"version":1,"tenants":[{
+            "tenant_id":"tenant-a","storage":storage,
+            "runner_token_file":"runner","viewer_token_file":"viewer"
+        }]});
+        std::fs::write(&registry, value.to_string()).unwrap();
+        let bytes = std::fs::read(&registry).unwrap();
+        let refusal = load_registry_bytes(&registry, &bytes, true, |_| {
+            panic!("an owned MySQL tenant must not read key files")
+        })
+        .err()
+        .expect("key files of an owned MySQL tenant must be refused");
+        assert!(refusal.is::<MysqlOwnedTechnicalCredentialRefused>());
+        assert_eq!(
+            codes(&registry),
+            [FindingCode::RegistryMySqlOwnedTechnicalCredential]
         );
+        for field in ["runner_token_file", "viewer_token_file"] {
+            let mut one = value.clone();
+            one["tenants"][0].as_object_mut().unwrap().remove(field);
+            std::fs::write(&registry, one.to_string()).unwrap();
+            let bytes = std::fs::read(&registry).unwrap();
+            assert!(
+                load_registry_bytes(&registry, &bytes, true, |_| unreachable!())
+                    .err()
+                    .is_some_and(|error| error.is::<MysqlOwnedTechnicalCredentialRefused>())
+            );
+        }
+
+        // Every other tenant still requires both key files.
+        let value = json!({"version":1,"tenants":[{"tenant_id":"tenant-a","data":"a.sqlite"}]});
+        std::fs::write(&registry, value.to_string()).unwrap();
+        let bytes = std::fs::read(&registry).unwrap();
+        assert!(load_registry_bytes(&registry, &bytes, true, |_| unreachable!()).is_err());
+        assert_eq!(codes(&registry), [FindingCode::RegistryReferenceEmpty]);
+    }
+
+    #[cfg(feature = "mysql-storage")]
+    #[test]
+    fn the_registry_target_must_match_the_retained_closure_descriptor() {
+        use agentsandbox::human_authority::{
+            HumanAuthorityFailure, HumanAuthorityMarkerReceiptV1, HumanMysqlSourceDescriptorV1,
+            MysqlSourceBindingV1,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = mysql_files(dir.path(), true);
+        files.owned_source = serde_json::from_value(mysql_owned_source_fixture(15)).unwrap();
+        let resolve = |path: PathBuf| -> Result<PathBuf> { Ok(path) };
+        let target = MysqlTarget::load(&files, &resolve).unwrap();
+        let exact = HumanMysqlSourceDescriptorV1 {
+            source_id: "00000000-0000-4000-8000-000000000004".parse().unwrap(),
+            installation_id: "00000000-0000-4000-8000-000000000003".parse().unwrap(),
+            durable_namespace_id: target.namespace,
+            tenant_id: "tenant-a".into(),
+            storage_binding: MysqlSourceBindingV1 {
+                server_uuid: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+                schema: "audit_a".into(),
+                host: "DB.example.invalid".into(),
+                port: 3306,
+            },
+            required_format: 15,
+            authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
+                seq: 2,
+                hash: "a".repeat(64),
+            },
+        };
+        target.require_closure_binding("tenant-a", &exact).unwrap();
+        for change in 0..9 {
+            let mut descriptor = exact.clone();
+            let binding = &mut descriptor.storage_binding;
+            match change {
+                0 => binding.host = "db2.example.invalid".into(),
+                1 => binding.port = 3307,
+                2 => binding.schema = "audit_b".into(),
+                3 => binding.server_uuid = uuid::Uuid::from_u128(9),
+                4 => descriptor.required_format = 14,
+                5 => descriptor.source_id = uuid::Uuid::from_u128(5),
+                6 => descriptor.installation_id = uuid::Uuid::from_u128(6),
+                7 => descriptor.durable_namespace_id = uuid::Uuid::from_u128(7),
+                _ => descriptor.tenant_id = "tenant-b".into(),
+            }
+            let refusal = target
+                .require_closure_binding("tenant-a", &descriptor)
+                .err()
+                .unwrap_or_else(|| panic!("change {change} must be refused"));
+            assert_eq!(
+                refusal.downcast_ref::<HumanAuthorityFailure>(),
+                Some(&HumanAuthorityFailure::StorageBindingMismatch)
+            );
+        }
     }
 }

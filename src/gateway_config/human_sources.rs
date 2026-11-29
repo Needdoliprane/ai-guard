@@ -11,9 +11,9 @@ use agentsandbox::{
     control_fs::{PrivateFile, absolute_path},
     human_authority::{
         HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanConfigurationFileKindV1,
-        HumanConfigurationFileV1, HumanOidcConfigurationV1, HumanSourceDescriptorV1,
-        HumanSourceKindV1, HumanSourcesConfigurationV1, HumanTenantPublicPoliciesV1,
-        ResolvedHumanControlPublicV1, canonical_control_bytes,
+        HumanConfigurationFileV1, HumanMysqlSourceDescriptorV1, HumanOidcConfigurationV1,
+        HumanSourceDescriptorV1, HumanSourceKindV1, HumanSourcesConfigurationV1,
+        HumanTenantPublicPoliciesV1, ResolvedHumanControlPublicV1, canonical_control_bytes,
         migration::operator::parse_private_token_file,
         startup::{
             HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
@@ -99,14 +99,14 @@ pub fn validate_human_mode(
             manifest.is_none() && envelope.is_none(),
             "owned human references require explicit owned_sources mode"
         ),
-        "owned_sources" => anyhow::ensure!(
-            manifest.is_some()
-                && envelope.is_some()
-                && tenants.is_some()
-                && !initialize_stores
-                && !initialize_oidc,
-            "owned human sources require an existing manifest, envelope and tenant registry; initialization and automatic migration are refused"
-        ),
+        // The envelope is checked against the tenants once they are loaded:
+        // a union of owned MySQL tenants only has none.
+        "owned_sources" => {
+            anyhow::ensure!(
+                manifest.is_some() && tenants.is_some() && !initialize_stores && !initialize_oidc,
+                "owned human sources require an existing manifest and tenant registry; initialization and automatic migration are refused"
+            )
+        }
         _ => anyhow::bail!("unknown human source mode"),
     }
     Ok(())
@@ -121,6 +121,9 @@ pub fn load_owned_tenants(path: &Path) -> Result<Vec<ConfiguredTenant>> {
     result.map_err(|error| {
         if error.is::<super::MysqlOwnedSourceDescriptorRequired>() {
             return super::MysqlOwnedSourceDescriptorRequired.into();
+        }
+        if error.is::<super::MysqlOwnedTechnicalCredentialRefused>() {
+            return super::MysqlOwnedTechnicalCredentialRefused.into();
         }
         anyhow::anyhow!(
             "Owned human tenant configuration invalid or unavailable; preserve existing sources and check private configuration files"
@@ -150,6 +153,58 @@ pub struct PreparedOwnedSources {
     pub credentials: PrivateFile,
 }
 
+/// The gateway's opened union. The envelope is absent exactly when every
+/// tenant is an owned MySQL tenant, which has no runner/viewer credential.
+pub struct OwnedGatewaySources {
+    pub bundle: HumanOwnedStartupBundle,
+    pub credentials: Option<PrivateFile>,
+}
+
+/// An owned maintenance command met a MySQL tenant source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnedMysqlMaintenanceUnavailable;
+impl std::fmt::Display for OwnedMysqlMaintenanceUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "owned_mysql_maintenance_unavailable: this owned maintenance command reads SQLite tenant sources only and refuses a union holding a MySQL tenant source, before any effect",
+        )
+    }
+}
+impl std::error::Error for OwnedMysqlMaintenanceUnavailable {}
+
+/// The credential envelope was given for a union of owned MySQL tenants
+/// only, or omitted while a tenant still has runner/viewer credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedEnvelopeSelectionRefused {
+    RequiredForSqliteTenant,
+    AbsentForMysqlOnlyUnion,
+}
+impl std::fmt::Display for OwnedEnvelopeSelectionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RequiredForSqliteTenant => {
+                "owned_envelope_required: a SQLite tenant keeps runner/viewer credentials; give --human-credentials-envelope"
+            }
+            Self::AbsentForMysqlOnlyUnion => {
+                "owned_envelope_refused: a union of owned MySQL tenants only has no runner/viewer envelope; remove --human-credentials-envelope"
+            }
+        })
+    }
+}
+impl std::error::Error for OwnedEnvelopeSelectionRefused {}
+
+/// Owned OIDC was selected with an owned MySQL tenant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnedMysqlOidcUnavailable;
+impl std::fmt::Display for OwnedMysqlOidcUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "owned_mysql_oidc_unavailable: owned OIDC is not available with a MySQL tenant yet; start this union with local nominative identities",
+        )
+    }
+}
+impl std::error::Error for OwnedMysqlOidcUnavailable {}
+
 /// Retained private files and resolved metadata, without an owner or database.
 pub(crate) struct ResolvedOwnedSources {
     pub(crate) manifest: PrivateFile,
@@ -157,17 +212,43 @@ pub(crate) struct ResolvedOwnedSources {
     pub(crate) files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
     pub(crate) token_files: Vec<PrivateFile>,
     sources: Vec<HumanSourceDescriptorV1>,
+    mysql_sources: Vec<HumanMysqlSourceDescriptorV1>,
     pub(crate) source16_egress_limits: BTreeMap<uuid::Uuid, Source16EgressLimitsV1>,
     options: BTreeMap<uuid::Uuid, HumanOwnedSourceOptions>,
-    credentials: PrivateFile,
+    credentials: Option<PrivateFile>,
     gateway_oidc: Option<ResolvedHumanOidcPublicV1>,
 }
 
 impl ResolvedOwnedSources {
+    /// Owned maintenance commands read SQLite tenant sources only.
+    fn require_file_sources_only(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.mysql_sources.is_empty(),
+            OwnedMysqlMaintenanceUnavailable
+        );
+        Ok(())
+    }
+
+    /// Maintenance opening: SQLite tenant sources and their envelope only.
     pub(crate) fn open_gateway(
-        mut self,
+        self,
         require_compose_binding: bool,
     ) -> Result<PreparedOwnedSources> {
+        self.require_file_sources_only()?;
+        let opened = self.open_owned_gateway(require_compose_binding)?;
+        Ok(PreparedOwnedSources {
+            bundle: opened.bundle,
+            credentials: opened
+                .credentials
+                .context("owned human credential envelope required")?,
+        })
+    }
+
+    /// Gateway opening of the whole union, MySQL tenant sources included.
+    pub(crate) fn open_owned_gateway(
+        mut self,
+        require_compose_binding: bool,
+    ) -> Result<OwnedGatewaySources> {
         if require_compose_binding {
             agentsandbox::operations::native_compose::verify_expected_local_source(&self.manifest)?;
         }
@@ -189,33 +270,41 @@ impl ResolvedOwnedSources {
                 .with_gateway_oidc(public)
                 .map_err(owned_startup_refused)?;
         }
-        Ok(PreparedOwnedSources {
+        Ok(OwnedGatewaySources {
             bundle,
             credentials,
         })
     }
 
     pub(crate) fn into_startup_request(self) -> Result<(HumanOwnedStartupRequest, PrivateFile)> {
+        self.require_file_sources_only()?;
         anyhow::ensure!(
             self.source16_egress_limits.is_empty(),
             "Owned SQLite16 startup requires verification of the E2 catalogue and limits"
         );
         let (request, credentials, _) = self.into_startup_parts()?;
-        Ok((request, credentials))
+        Ok((
+            request,
+            credentials.context("owned human credential envelope required")?,
+        ))
     }
 
     fn into_startup_parts(
         self,
     ) -> Result<(
         HumanOwnedStartupRequest,
-        PrivateFile,
+        Option<PrivateFile>,
         BTreeMap<uuid::Uuid, Source16EgressLimitsV1>,
     )> {
         for file in &self.token_files {
             file.revalidate()?;
         }
-        let configuration =
-            HumanSourcesConfigurationV1::new(self.sources, self.configuration, self.files)?;
+        let configuration = HumanSourcesConfigurationV1::with_mysql_sources(
+            self.sources,
+            self.mysql_sources,
+            self.configuration,
+            self.files,
+        )?;
         let request = HumanOwnedStartupRequest {
             manifest: self.manifest,
             configuration,
@@ -227,6 +316,11 @@ impl ResolvedOwnedSources {
     /// Maintenance cannot rely on the later gateway credential registry.
     /// Check the same private envelope and independently read token roles here.
     pub(crate) fn validate_for_maintenance(&self, tenants: &[ConfiguredTenant]) -> Result<()> {
+        self.require_file_sources_only()?;
+        let credentials = self
+            .credentials
+            .as_ref()
+            .context("owned human credential envelope required")?;
         let closure = HumanAuthorityClosureV1::from_bytes(self.manifest.bytes())?;
         HumanSourcesConfigurationV1::new(
             self.sources.clone(),
@@ -236,15 +330,16 @@ impl ResolvedOwnedSources {
         let configured = tenants
             .iter()
             .map(|tenant| {
-                (
+                let technical = tenant.technical()?;
+                Ok((
                     tenant.tenant_id.as_str(),
-                    tenant.runner_token.as_str(),
-                    tenant.viewer_token.as_str(),
-                )
+                    technical.runner_token.as_str(),
+                    technical.viewer_token.as_str(),
+                ))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         validate_owned_technical_credentials_configuration(
-            self.credentials.bytes(),
+            credentials.bytes(),
             &closure,
             &configured,
         )?;
@@ -293,6 +388,16 @@ fn owned_startup_refused(error: anyhow::Error) -> anyhow::Error {
     if let Some(refusal) = error.downcast_ref::<NativeStore16StartupRefusal>() {
         return (*refusal).into();
     }
+    // Named MySQL-tenant refusals carry no path or source bytes.
+    if let Some(refusal) = error.downcast_ref::<OwnedMysqlOidcUnavailable>() {
+        return (*refusal).into();
+    }
+    if let Some(refusal) = error.downcast_ref::<OwnedMysqlMaintenanceUnavailable>() {
+        return (*refusal).into();
+    }
+    if let Some(refusal) = error.downcast_ref::<OwnedEnvelopeSelectionRefused>() {
+        return (*refusal).into();
+    }
     anyhow::anyhow!(
         "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks."
     )
@@ -329,6 +434,7 @@ pub fn load_owned_sources(
     result.map_err(owned_startup_refused)
 }
 
+/// Maintenance resolution: SQLite tenant sources with their envelope.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_owned_sources(
     manifest_path: &Path,
@@ -341,40 +447,93 @@ pub(crate) fn resolve_owned_sources(
     mapping_revision: Option<u64>,
     redactor: Redactor,
 ) -> Result<ResolvedOwnedSources> {
+    let resolved = resolve_owned_gateway_sources(
+        manifest_path,
+        Some(envelope_path),
+        control_path,
+        oidc_path,
+        tenants,
+        max_events,
+        control_revision,
+        mapping_revision,
+        redactor,
+    )?;
+    resolved.require_file_sources_only()?;
+    Ok(resolved)
+}
+
+/// Gateway resolution of the whole union. The envelope is given exactly when
+/// a tenant still has runner/viewer credentials, i.e. is not owned MySQL.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_owned_gateway_sources(
+    manifest_path: &Path,
+    envelope_path: Option<&Path>,
+    control_path: &Path,
+    oidc_path: Option<&Path>,
+    tenants: &[ConfiguredTenant],
+    max_events: u64,
+    control_revision: u64,
+    mapping_revision: Option<u64>,
+    redactor: Redactor,
+) -> Result<ResolvedOwnedSources> {
     let result = (|| -> Result<_> {
+        let technical_tenants = tenants
+            .iter()
+            .any(|tenant| !tenant.storage.is_owned_mysql());
+        let mysql_tenants = tenants.iter().any(|tenant| tenant.storage.is_owned_mysql());
+        anyhow::ensure!(
+            envelope_path.is_some() == technical_tenants,
+            if technical_tenants {
+                OwnedEnvelopeSelectionRefused::RequiredForSqliteTenant
+            } else {
+                OwnedEnvelopeSelectionRefused::AbsentForMysqlOnlyUnion
+            }
+        );
+        anyhow::ensure!(
+            oidc_path.is_none() || !mysql_tenants,
+            OwnedMysqlOidcUnavailable
+        );
         let manifest = PrivateFile::open(
             &absolute_path(manifest_path)?,
             agentsandbox::human_authority::MAX_HUMAN_MANIFEST_BYTES as u64,
         )?;
         let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes())?;
         let control = PrivateFile::open(&absolute_path(control_path)?, 1_048_576)?;
-        let credentials = PrivateFile::open(&absolute_path(envelope_path)?, 1_048_576)?;
+        let credentials = envelope_path
+            .map(|path| PrivateFile::open(&absolute_path(path)?, 1_048_576))
+            .transpose()?;
         let (reloaded, token_files) = load_owned_tenants_from_registry(&control)?;
         anyhow::ensure!(
             tenants.len() == reloaded.len(),
             "tenant configuration changed"
         );
+        let technical = |tenant: &ConfiguredTenant| {
+            tenant.technical.as_ref().map(|technical| {
+                (
+                    technical.runner_token.clone(),
+                    technical.viewer_token.clone(),
+                )
+            })
+        };
         for tenant in tenants {
             let other = reloaded
                 .iter()
                 .find(|other| other.tenant_id == tenant.tenant_id)
                 .context("tenant configuration changed")?;
             anyhow::ensure!(
-                absolute_path(tenant.storage.sqlite_path()?)?
-                    == absolute_path(other.storage.sqlite_path()?)?
-                    && tenant.runner_token == other.runner_token
-                    && tenant.viewer_token == other.viewer_token
+                tenant.storage.same_target(&other.storage)?
+                    && technical(tenant) == technical(other)
                     && tenant.source16_egress_limits == other.source16_egress_limits,
                 "tenant configuration changed"
             );
         }
-        let mut files = vec![
-            (HumanConfigurationFileKindV1::ControlConfiguration, control),
-            (
+        let mut files = vec![(HumanConfigurationFileKindV1::ControlConfiguration, control)];
+        if let Some(credentials) = &credentials {
+            files.push((
                 HumanConfigurationFileKindV1::TechnicalCredentials,
                 credentials.clone(),
-            ),
-        ];
+            ));
+        }
         let (oidc_public, authentication) = match oidc_path {
             None => {
                 anyhow::ensure!(
@@ -542,6 +701,49 @@ pub(crate) fn resolve_owned_sources(
             options.insert(descriptor.source_id, option);
             sources.push(descriptor);
         }
+        #[cfg(not(feature = "mysql-storage"))]
+        let mysql_sources: Vec<HumanMysqlSourceDescriptorV1> = Vec::new();
+        #[cfg(not(feature = "mysql-storage"))]
+        anyhow::ensure!(
+            closure.mysql_sources.is_empty(),
+            "MySQL tenant sources require a gateway built with MySQL storage"
+        );
+        #[cfg(feature = "mysql-storage")]
+        let mut mysql_sources = Vec::new();
+        #[cfg(feature = "mysql-storage")]
+        for expected in &closure.mysql_sources {
+            let tenant = tenants
+                .iter()
+                .find(|tenant| tenant.tenant_id == expected.tenant_id)
+                .context("configured human tenant source absent")?;
+            let super::ConfiguredStorage::Mysql(target) = &tenant.storage else {
+                anyhow::bail!("configured physical source differs");
+            };
+            // The private registry and the retained closure name the same
+            // target and identities; the Store checks them again on opening.
+            target.require_closure_binding(&tenant.tenant_id, expected)?;
+            anyhow::ensure!(
+                seen.insert(tenant.tenant_id.clone()),
+                "duplicate tenant in the human source union"
+            );
+            let store = target.owned_store(
+                &tenant.tenant_id,
+                &redactor,
+                max_events,
+                tenant.audit_capacity_policy.clone(),
+            )?;
+            let handle = tokio::runtime::Handle::try_current()
+                .context("owned MySQL tenant sources open inside the gateway runtime")?;
+            options.insert(
+                expected.source_id,
+                HumanOwnedSourceOptions::MysqlTenantStore {
+                    tenant: std::sync::Arc::new(agentsandbox::tenant_store::MysqlTenant::new(
+                        store, handle,
+                    )),
+                },
+            );
+            mysql_sources.push(expected.clone());
+        }
         anyhow::ensure!(
             seen == tenants
                 .iter()
@@ -559,6 +761,7 @@ pub(crate) fn resolve_owned_sources(
             configuration,
             files,
             sources,
+            mysql_sources,
             source16_egress_limits,
             options,
             credentials,

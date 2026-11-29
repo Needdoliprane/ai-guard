@@ -352,6 +352,8 @@ pub(in crate::api) async fn authenticate(
                 .map_err(|_| human_sources::unavailable())?;
             let credential = owned
                 .registry
+                .as_ref()
+                .ok_or_else(human_sources::unavailable)?
                 .authenticate(&token)
                 .map_err(|_| human_sources::unavailable())?;
             if credential.tenant_id() != tenant.tenant_id

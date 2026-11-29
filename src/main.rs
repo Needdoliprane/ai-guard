@@ -546,10 +546,12 @@ fn configured_local_tenant(args: &GatewayArgs) -> Result<gateway_config::Configu
     Ok(gateway_config::ConfiguredTenant {
         tenant_id: "local".into(),
         storage: gateway_config::ConfiguredStorage::Sqlite(args.data.clone()),
-        runner_token_file: args.runner_token_file.clone(),
-        viewer_token_file: args.viewer_token_file.clone(),
-        runner_token: read_token(&args.runner_token_file)?,
-        viewer_token: read_token(&args.viewer_token_file)?,
+        technical: Some(gateway_config::TechnicalTokens {
+            runner_token_file: args.runner_token_file.clone(),
+            viewer_token_file: args.viewer_token_file.clone(),
+            runner_token: read_token(&args.runner_token_file)?,
+            viewer_token: read_token(&args.viewer_token_file)?,
+        }),
         worker_quota: agentsandbox::control::QuotaPolicyV1 {
             version: 1,
             max_active_workers: args.worker_limit,
@@ -613,13 +615,11 @@ async fn serve_owned_human_gateway(
     jev: Option<JevBackend>,
     redactor: Redactor,
 ) -> Result<()> {
-    let prepared = gateway_config::human_sources::resolve_owned_sources(
+    let prepared = gateway_config::human_sources::resolve_owned_gateway_sources(
         args.human_sources_manifest
             .as_deref()
             .context("owned human manifest required")?,
-        args.human_credentials_envelope
-            .as_deref()
-            .context("owned human credential envelope required")?,
+        args.human_credentials_envelope.as_deref(),
         args.tenants_file
             .as_deref()
             .context("owned human tenant configuration required")?,
@@ -631,30 +631,38 @@ async fn serve_owned_human_gateway(
         args.human_oidc_mapping_revision,
         redactor.clone(),
     )?
-    .open_gateway(args.require_native_compose_binding)?;
+    .open_owned_gateway(args.require_native_compose_binding)?;
     serve_prepared_owned_human_gateway(args, tenants, prepared, policy, jev, redactor).await
 }
 
 async fn serve_prepared_owned_human_gateway(
     args: &GatewayArgs,
     tenants: Vec<gateway_config::ConfiguredTenant>,
-    prepared: gateway_config::human_sources::PreparedOwnedSources,
+    prepared: gateway_config::human_sources::OwnedGatewaySources,
     policy: Policy,
     jev: Option<JevBackend>,
     redactor: Redactor,
 ) -> Result<()> {
     let policies = GatewaySessionPolicies::from_tenants(&tenants);
+    // An owned MySQL tenant has no runner/viewer credential.
     let tokens = tenants
         .iter()
-        .map(|tenant| {
-            (
-                tenant.tenant_id.clone(),
-                tenant.runner_token.clone(),
-                tenant.viewer_token.clone(),
-            )
+        .filter_map(|tenant| {
+            tenant.technical.as_ref().map(|technical| {
+                (
+                    tenant.tenant_id.clone(),
+                    technical.runner_token.clone(),
+                    technical.viewer_token.clone(),
+                )
+            })
         })
         .collect();
-    let mut state = GatewayState::for_owned_human_sources(
+    let mysql_tenants = tenants
+        .iter()
+        .filter(|tenant| tenant.storage.is_owned_mysql())
+        .map(|tenant| tenant.tenant_id.clone())
+        .collect::<Vec<_>>();
+    let mut state = GatewayState::for_owned_human_sources_with_mysql(
         prepared.bundle,
         prepared.credentials,
         tokens,
@@ -691,8 +699,11 @@ async fn serve_prepared_owned_human_gateway(
         .control_listen
         .map(|address| (address, api::gateway_control_router(state.clone())));
     let router = api::gateway_router(state);
-    server.serve((args.listen,router),control,shutdown_signal()?,|listen,_|{
+    server.serve((args.listen,router),control,shutdown_signal()?,move |listen,_|{
         eprintln!("Gateway {} — owned human sources; identity/resources adopted; remaining modern routes closed",listen);
+        for tenant in &mysql_tenants {
+            eprintln!("Tenant {tenant} — owned MySQL source opened; runner/viewer routes closed (no technical credential); human routes closed until MySQL human reads");
+        }
         Ok(())
     }).await
 }
@@ -834,7 +845,6 @@ async fn run() -> Result<()> {
             } else {
                 vec![configured_local_tenant(&args)?]
             };
-            gateway_config::refuse_owned_sources_on_mysql(&tenants, owned_sources)?;
             #[cfg(feature = "mysql-storage")]
             if tenants.iter().any(|tenant| {
                 matches!(&tenant.storage, gateway_config::ConfiguredStorage::Mysql(_))
@@ -843,14 +853,21 @@ async fn run() -> Result<()> {
                     args.initialize_supervised_stores.is_none(),
                     "--initialize-supervised-stores creates SQLite origins; a MySQL target is prepared by its operator"
                 );
+                // Owned startup names its own refusal for OIDC.
                 anyhow::ensure!(
-                    args.oidc_config.is_none(),
+                    owned_sources || args.oidc_config.is_none(),
                     "legacy OIDC source separation is not available on a MySQL tenant"
                 );
             }
             let mut secrets: Vec<String> = tenants
                 .iter()
-                .flat_map(|tenant| [tenant.runner_token.clone(), tenant.viewer_token.clone()])
+                .flat_map(|tenant| tenant.technical.iter())
+                .flat_map(|technical| {
+                    [
+                        technical.runner_token.clone(),
+                        technical.viewer_token.clone(),
+                    ]
+                })
                 .collect();
             let jev = match selected_jev {
                 SelectedJev::Disabled => None,
@@ -929,10 +946,11 @@ async fn run() -> Result<()> {
             let backup_root = if let Some(root) = args.initialize_supervised_stores.as_deref() {
                 let mut credential_files: Vec<&Path> = tenants
                     .iter()
-                    .flat_map(|tenant| {
+                    .flat_map(|tenant| tenant.technical.iter())
+                    .flat_map(|technical| {
                         [
-                            tenant.runner_token_file.as_path(),
-                            tenant.viewer_token_file.as_path(),
+                            technical.runner_token_file.as_path(),
+                            technical.viewer_token_file.as_path(),
                         ]
                     })
                     .collect();
@@ -976,11 +994,14 @@ async fn run() -> Result<()> {
                         target.database,
                         if target.client_identity.is_some() { "required" } else { "absent" },
                     )));
+                    let technical = tenant.technical.context(
+                    "This gateway uses the tenant's runner/viewer credentials; an owned MySQL tenant has none",
+                )?;
                     gateways.push(TenantGateway {
                         tenant_id: tenant.tenant_id,
                         store,
-                        runner_token: tenant.runner_token,
-                        viewer_token: tenant.viewer_token,
+                        runner_token: technical.runner_token,
+                        viewer_token: technical.viewer_token,
                     });
                     continue;
                 }
@@ -1093,11 +1114,14 @@ async fn run() -> Result<()> {
                 sqlite_event_count = sqlite_event_count
                     .checked_add(check.event_count)
                     .context("Nombre d'événements hors limite")?;
+                let technical = tenant.technical.context(
+                    "This gateway uses the tenant's runner/viewer credentials; an owned MySQL tenant has none",
+                )?;
                 gateways.push(TenantGateway {
                     tenant_id: tenant.tenant_id,
                     store: TenantStore::from(store),
-                    runner_token: tenant.runner_token,
-                    viewer_token: tenant.viewer_token,
+                    runner_token: technical.runner_token,
+                    viewer_token: technical.viewer_token,
                 });
             }
             let tenant_count = gateways.len();

@@ -692,6 +692,13 @@ catalogue! {
         action: "Keep the selected target in the private registry supplied with --tenants-file. Use a gateway that supports MySQL owned sources. Preparing or verifying the source is a separate operator step.",
         commands: &[product(&["gateway"], &["--tenants-file"])],
     }
+    RegistryMySqlOwnedTechnicalCredential = "registry.mysql_owned_technical_credential" {
+        axis: Tenants, status: Error, basis: Observed,
+        consumer: "agentsandbox gateway",
+        message: "An owned MySQL tenant declares a runner or viewer key file. An owned MySQL tenant has no runner/viewer credential; its members sign in with their own nominative identities.",
+        action: "Remove runner_token_file and viewer_token_file from this tenant in the registry supplied with --tenants-file. Keep the key files of the other tenants.",
+        commands: &[product(&["gateway"], &["--tenants-file"])],
+    }
     RegistryPolicyInvalid = "registry.policy_invalid" {
         axis: Tenants, status: Error, basis: Observed,
         consumer: "agentsandbox gateway",

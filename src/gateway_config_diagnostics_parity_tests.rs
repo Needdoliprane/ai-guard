@@ -187,8 +187,14 @@ fn registry_parity(path: &Path, max_events: u64, case: &str) -> bool {
                 (
                     tenant.tenant_id.clone(),
                     Some(tenant.storage.sqlite_path().unwrap().to_owned()),
-                    Some(tenant.runner_token_file.clone()),
-                    Some(tenant.viewer_token_file.clone()),
+                    tenant
+                        .technical
+                        .as_ref()
+                        .map(|technical| technical.runner_token_file.clone()),
+                    tenant
+                        .technical
+                        .as_ref()
+                        .map(|technical| technical.viewer_token_file.clone()),
                 )
             })
             .collect();

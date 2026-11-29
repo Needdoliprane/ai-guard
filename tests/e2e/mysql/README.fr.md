@@ -294,26 +294,32 @@ l’état contrôlé.
 [Reçu du CLI et preuve distincte du libtest](OWNED_PREPARATION.md#recettes-physiques)
 
 L’opérateur prend en charge tout transfert d’historique lors d’un changement
-de stockage. Le démarrage du gateway sur ce profil MySQL owned reste
-refusé tant que le catalogue d’exécution et l’autorité retenue sont
-indisponibles. Le diagnostic hors ligne affiche
-`registry.mysql_owned_unavailable`. Le reçu de publication ou de
-vérification couvre la commande opérateur. Le démarrage du gateway, l’epoch
-du propriétaire, la restauration et SQL-04 à SQL-06 exigent des contrôles
-distincts.
+de stockage. Un gateway compilé sans stockage MySQL refuse ce profil, et le
+diagnostic hors ligne affiche alors `registry.mysql_owned_unavailable`. Un
+gateway compilé avec ouvre la source par la closure des sources humaines,
+comme le décrit
+[Démarrage du gateway sur un tenant MySQL owned](#démarrage-du-gateway-sur-un-tenant-mysql-owned).
+Le reçu de publication ou de vérification couvre seulement la commande
+opérateur. Le démarrage du gateway, l’epoch du propriétaire, la restauration
+et SQL-04 à SQL-06 exigent des contrôles distincts.
 
 ## Compte d’exécution d’une source owned
 
 Le Store d’exécution d’une source owned se connecte avec son propre compte
 d’exécution, jamais avec le compte de préparation. Lui accorder exactement
-ces droits, avec le nom du schéma écrit littéralement (`_` et `%` échappés) :
+ces droits, avec le nom du schéma écrit littéralement (`_` et `%` échappés)
+et l’hôte limité à l’adresse du gateway (`192.0.2.10` la représente) :
 
 ```sql
-GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER, EVENT ON `tenant\_a\_audit`.* TO 'gateway_a'@'%';
-GRANT SHOW_ROUTINE ON *.* TO 'gateway_a'@'%';
+GRANT SELECT, INSERT, UPDATE, TRIGGER, EVENT ON `tenant\_a\_audit`.* TO 'gateway_a'@'192.0.2.10';
+GRANT SHOW_ROUTINE ON *.* TO 'gateway_a'@'192.0.2.10';
 ```
 
-`DELETE` est facultatif. TRIGGER et EVENT rendent visibles au compte les
+Ne pas accorder `DELETE` : le Store ne supprime jamais de ligne et refuse un
+compte qui le détient. L’historique ne fait que s’allonger ; sans `DELETE`,
+un credential d’exécution divulgué ne peut pas retirer la fin de la chaîne,
+ce que le rejeu du préfixe restant ne révélerait pas à lui seul. TRIGGER et
+EVENT rendent visibles au compte les
 triggers et events du schéma, et SHOW_ROUTINE ses routines. TRIGGER et
 EVENT permettent aussi au compte de créer des triggers et des events dans
 son schéma. Le Store ne détecte un objet étranger qu’à l’ouverture de la
@@ -321,10 +327,11 @@ source : durcir donc le compte en limitant son hôte à l’adresse du gateway,
 en réservant au gateway son mot de passe et sa clé client, sans le réutiliser
 ailleurs et, si votre déploiement MySQL le permet, en auditant le DDL du
 schéma. Le Store refuse
-le compte s’il a un rôle actif, un `REVOKE`, une option de délégation, un
-second grant ou un grant à joker sur le schéma, un grant de table, de colonne
-ou de routine, un autre droit global ou un droit DDL comme `CREATE`. Seul le
-compte de préparation détient le DDL. Utiliser `REQUIRE SSL` pour le profil
+le compte s’il a `DELETE`, un rôle actif, un `REVOKE`, une option de
+délégation, un second grant ou un grant à joker sur le schéma, un grant de
+table, de colonne ou de routine, un autre droit global ou un droit DDL comme
+`CREATE`. Seul le compte de préparation détient le DDL des tables, des index
+et du catalogue. Utiliser `REQUIRE SSL` pour le profil
 mot de passe et `REQUIRE X509` pour le profil mTLS.
 
 À chaque ouverture, sur la session dédiée qui détient le verrou de la source,
@@ -361,11 +368,19 @@ mot de passe et mTLS. Sa configuration JSON privée désigne le point d’accès
 loopback, l’UUID serveur attendu, la CA, les comptes de préparation et
 d’exécution de chaque profil, un compte d’exécution qui détient aussi
 `CREATE`, un certificat client d’une autre CA, un schéma témoin et un compte
-de fixture qui ne détient que `CONNECTION_ADMIN`, ainsi que `SELECT`,
-`UPDATE` et `TRIGGER` sur les deux schémas (MySQL n'accorde un droit sur une
-table qu'une fois celle-ci créée). Ce compte de
-fixture termine la session dédiée, pose un trigger étranger et fait diverger
-la projection Review, que l’ouverture et `--verify-chain` doivent refuser.
+de fixture. Les comptes de la recette détiennent exactement :
+
+| Compte | Droits | Portée |
+|---|---|---|
+| Préparation (`operator`) | DDL des tables, des index et du catalogue, DML ; pour le seul oracle History d’`OWNED_PREPARATION.md`, aussi `DELETE` | Son schéma jetable |
+| Exécution (`runtime`) | `SELECT`, `INSERT`, `UPDATE`, `TRIGGER`, `EVENT`, `SHOW_ROUTINE` global, jamais `DELETE` | Son schéma |
+| Exécution surdotée | Les droits d’exécution plus `CREATE`, à refuser | Son schéma |
+| Fixture (`admin`) | `CONNECTION_ADMIN`, et `SELECT`, `UPDATE`, `TRIGGER` sur les deux schémas (MySQL n’accorde un droit sur une table qu’une fois celle-ci créée) | Les deux schémas jetables |
+
+Ces droits de fixture sont propres à la recette et n’appartiennent jamais à
+une installation. Le compte de fixture termine la session dédiée, pose un
+trigger étranger et fait diverger la projection Review, que l’ouverture et
+`--verify-chain` doivent refuser.
 
 ```sh
 AI_GUARD_MYSQL_OWNED_RUNTIME_QA_CONFIG="$QA_MYSQL_PRIVATE_DIR/runtime-qa.json" \
@@ -373,6 +388,45 @@ AI_GUARD_MYSQL_OWNED_RUNTIME_QA_CONFIG="$QA_MYSQL_PRIVATE_DIR/runtime-qa.json" \
   --ignored --exact owned_runtime_store_reopens_extends_and_closes_its_epoch --test-threads=1
 ```
 
-Cette recette couvre seulement le Store. Le démarrage du gateway sur une
-source MySQL owned, l’action CLI nominative et la closure de la source
-humaine restent fermés.
+Cette recette couvre le Store et l’ouverture de la source par le
+propriétaire retenu d’une closure de sources humaines (`owned_startup`). Le
+démarrage du gateway ci-dessous a sa propre recette et son verdict dans
+`docs/engineering/`.
+
+## Démarrage du gateway sur un tenant MySQL owned
+
+En mode `owned_sources`, le gateway ouvre un tenant MySQL owned à partir de
+trois entrées privées qui doivent concorder :
+
+- l’entrée du registre des tenants, avec `storage.owned_source` et **sans**
+  `runner_token_file` ni `viewer_token_file`. Un tenant MySQL owned n’a
+  aucun credential runner/viewer ; en déclarer un est refusé
+  (`registry.mysql_owned_technical_credential`). Tout autre tenant garde ses
+  deux fichiers de clé ;
+- la closure des sources humaines, dont l’entrée `mysql_sources` lie le
+  tenant, la source, l’installation, le namespace, le format, l’UUID
+  serveur, le schéma canonique, l’hôte, le port et le reçu de l’ancre de
+  création en séquence 2 ;
+- l’enveloppe de credentials, fournie avec `--human-credentials-envelope`
+  exactement quand l’union contient aussi un tenant SQLite. Une union de
+  tenants MySQL owned seulement n’a pas d’enveloppe, et l’option est alors
+  refusée.
+
+Avant toute connexion, le gateway compare le registre à la closure ; toute
+différence refuse le démarrage. Le propriétaire retenu ouvre ensuite le
+Store, qui prouve les droits, le catalogue et toute la chaîne, compare son
+ancre à la closure et inscrit une incarnation Review sous l’epoch d’écriture
+du propriétaire.
+
+Sur un tel tenant, ces routes sont fermées, en échec fermé :
+
+| Famille de routes | Comportement |
+|---|---|
+| Routes runner et viewer | Fermées : le tenant n’a aucun credential runner/viewer, aucun bearer technique ne l’atteint (`401`). |
+| Routes humaines de ce tenant | Fermées jusqu’aux lectures humaines MySQL : aucun credential humain local de ce tenant n’est découvert (`401`). |
+| OIDC owned | Démarrage refusé avec `owned_mysql_oidc_unavailable` quand l’union contient un tenant MySQL owned. |
+| Commandes de maintenance owned (`human-sources` fresh, binding Review, activation, identité broker) | Refusées avant tout effet avec `owned_mysql_maintenance_unavailable`. |
+| Politiques workload, rétention du relais et autres politiques propres à SQLite | Refusées à la validation du registre, comme avant. |
+
+Les tenants SQLite de la même union gardent leurs routes et leurs
+credentials.

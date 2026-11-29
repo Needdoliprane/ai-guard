@@ -60,13 +60,14 @@ fn provision(args: ProvisionReviewBindingArgs) -> Result<String> {
     let configured = tenants
         .iter()
         .map(|tenant| {
-            (
+            let technical = tenant.technical()?;
+            Ok((
                 tenant.tenant_id.as_str(),
-                tenant.runner_token.as_str(),
-                tenant.viewer_token.as_str(),
-            )
+                technical.runner_token.as_str(),
+                technical.viewer_token.as_str(),
+            ))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     provision_first_native_review_binding(
         request,
         &configured,

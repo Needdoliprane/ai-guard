@@ -436,7 +436,7 @@ mod tests {
         let output = root.path().join("reader");
         let initial = native_state(&database)?;
         let configured = load_owned_tenants(&installation.registry)?;
-        let token = &configured[0].runner_token;
+        let token = &configured[0].technical()?.runner_token;
         for is_name in [true, false] {
             let mut args = select(&installation, &output, false)?;
             if is_name {

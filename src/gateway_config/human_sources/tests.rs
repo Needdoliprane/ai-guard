@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 
+#[cfg(all(unix, feature = "mysql-storage"))]
+mod mysql_gateway;
 #[cfg(unix)]
 mod native_oidc;
 #[cfg(unix)]
@@ -39,14 +41,15 @@ fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Resu
 
     let tenants = load_owned_tenants(&installation.registry)?;
     assert_eq!(tenants.len(), 1);
-    assert!(tenants[0].runner_token != tenants[0].viewer_token);
+    let technical = tenants[0].technical()?;
+    assert!(technical.runner_token != technical.viewer_token);
     for path in [
         &database,
         &installation.registry,
         &installation.envelope,
         &installation.manifest,
-        &tenants[0].runner_token_file,
-        &tenants[0].viewer_token_file,
+        &technical.runner_token_file,
+        &technical.viewer_token_file,
     ] {
         let facts = fs::symlink_metadata(path)?;
         assert!(facts.is_file());
@@ -269,7 +272,13 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
     let redactor = Redactor::new(vec![credential.clone()]).with_secrets(
         tenants
             .iter()
-            .flat_map(|tenant| [tenant.runner_token.clone(), tenant.viewer_token.clone()]),
+            .flat_map(|tenant| tenant.technical.iter())
+            .flat_map(|technical| {
+                [
+                    technical.runner_token.clone(),
+                    technical.viewer_token.clone(),
+                ]
+            }),
     );
     for _ in 0..2 {
         let loaded = load_owned_sources(
@@ -289,10 +298,11 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
             tenants
                 .iter()
                 .map(|tenant| {
+                    let technical = tenant.technical.as_ref().unwrap();
                     (
                         tenant.tenant_id.clone(),
-                        tenant.runner_token.clone(),
-                        tenant.viewer_token.clone(),
+                        technical.runner_token.clone(),
+                        technical.viewer_token.clone(),
                     )
                 })
                 .collect(),
@@ -318,7 +328,9 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
             identity.contexts[0].capabilities,
             [HumanCapabilityV1::ReadMetadata]
         );
-        let refused = router.oneshot(get(&tenants[0].runner_token)?).await?;
+        let refused = router
+            .oneshot(get(&tenants[0].technical()?.runner_token)?)
+            .await?;
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = to_bytes(refused.into_body(), 4_096)
             .await
@@ -369,10 +381,12 @@ fn tenant(id: &str) -> ConfiguredTenant {
     ConfiguredTenant {
         tenant_id: id.into(),
         storage: crate::gateway_config::ConfiguredStorage::Sqlite("/private/data".into()),
-        runner_token_file: "/private/runner".into(),
-        viewer_token_file: "/private/viewer".into(),
-        runner_token: "synthetic-PRIVATE-runner".into(),
-        viewer_token: "synthetic-PRIVATE-viewer".into(),
+        technical: Some(crate::gateway_config::TechnicalTokens {
+            runner_token_file: "/private/runner".into(),
+            viewer_token_file: "/private/viewer".into(),
+            runner_token: "synthetic-PRIVATE-runner".into(),
+            viewer_token: "synthetic-PRIVATE-viewer".into(),
+        }),
         worker_quota: Default::default(),
         audit_capacity_policy: None,
         workload_audit_policy: None,
@@ -404,7 +418,7 @@ fn public_digest_sorts_tenants_excludes_credentials_and_paths_and_binds_effectiv
         assert!(!text.contains(private), "private field leaked");
     }
     tenants.reverse();
-    tenants[0].runner_token = "another-private-secret".into();
+    tenants[0].technical.as_mut().unwrap().runner_token = "another-private-secret".into();
     tenants[0].storage =
         crate::gateway_config::ConfiguredStorage::Sqlite("/elsewhere/sensitive".into());
     assert_eq!(
@@ -498,9 +512,10 @@ fn owned_tenants_load_private_role_files_without_opening_the_store() {
     let [tenant] = tenants.as_slice() else {
         panic!("expected one configured tenant");
     };
-    assert_eq!(tenant.runner_token_file, runner_file);
-    assert_eq!(tenant.viewer_token_file, viewer_file);
-    assert!(tenant.runner_token == runner && tenant.viewer_token == viewer);
+    let technical = tenant.technical.as_ref().unwrap();
+    assert_eq!(technical.runner_token_file, runner_file);
+    assert_eq!(technical.viewer_token_file, viewer_file);
+    assert!(technical.runner_token == runner && technical.viewer_token == viewer);
 
     fs::set_permissions(&viewer_file, fs::Permissions::from_mode(0o640)).unwrap();
     assert!(load_owned_tenants(&registry).is_err());
