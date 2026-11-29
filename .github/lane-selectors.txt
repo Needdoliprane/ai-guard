@@ -1,3 +1,0 @@
-# suite-green-2: two remaining cases of the module (dropped at integration).
-lib broker::service::server::legacy_worker_terminal::tests::legacy_terminal_target_requires_the_same_current_running_worker
-lib broker::service::server::legacy_worker_terminal::tests::legacy_terminal_target_reads_the_exact_running_worker_without_effects
