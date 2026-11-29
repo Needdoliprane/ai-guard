@@ -1807,7 +1807,7 @@ async fn owned_startup_closes_every_session_a_previous_process_left_active() -> 
     // Two admissions with their held closes fit tenant A's part.
     let (issuer, client) = prepare(&root, 8, false)?;
     let left = reader_token(&issuer, &client, "left-active");
-    let (id, records) = {
+    let (id, left_active) = {
         let (state, _oidc, public, native) = owned_routers(&root).await?;
         let session = admit_native_session(&public, &native, &left).await?;
         let id = Uuid::parse_str(session["authentication_id"].as_str().unwrap())?;
@@ -1815,22 +1815,29 @@ async fn owned_startup_closes_every_session_a_previous_process_left_active() -> 
         // The process ends without a logout.
         (id, owned_records(&state)?)
     };
-    let (state, oidc, public, native) = owned_routers(&root).await?;
-    assert_eq!(
-        owned_session_state(&state, id)?,
-        Some(SessionState::Closed {
-            reason: Reason::Interrupted
-        })
-    );
-    // Exactly the Expiration intention and its close, with nothing left owed.
-    assert_eq!(owned_records(&state)?, records + 2);
-    assert!(oidc.registry.lock().unwrap().owned_close_debt.is_empty());
-    let profile = call(&public, "/auth/oidc/cli-profile", None, None).await?.1;
-    assert_eq!(
-        profile["owned_close_debt"],
-        json!({"count":0,"oldest_age_seconds":null,"last_failure":null,"latched":false}),
-        "{profile}"
-    );
+    let reconciled = {
+        let (state, oidc, public, _native) = owned_routers(&root).await?;
+        assert_eq!(
+            owned_session_state(&state, id)?,
+            Some(SessionState::Closed {
+                reason: Reason::Interrupted
+            })
+        );
+        assert!(oidc.registry.lock().unwrap().owned_close_debt.is_empty());
+        let profile = call(&public, "/auth/oidc/cli-profile", None, None).await?.1;
+        assert_eq!(
+            profile["owned_close_debt"],
+            json!({"count":0,"oldest_age_seconds":null,"last_failure":null,"latched":false}),
+            "{profile}"
+        );
+        owned_records(&state)?
+    };
+    // A startup with nothing left Active writes only what any startup does
+    // (its source incarnation): the reconciliation above wrote exactly the
+    // Expiration intention and its close on top of that.
+    let (state, _oidc, public, native) = owned_routers(&root).await?;
+    let plain = owned_records(&state)? - reconciled;
+    assert_eq!(reconciled - left_active, plain + 2);
     assert_eq!(
         error_code(&call(&public, "/api/v1/human/identity", Some(&left), None).await?),
         (StatusCode::UNAUTHORIZED, json!("credential_invalid"))
