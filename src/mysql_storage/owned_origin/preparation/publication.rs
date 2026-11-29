@@ -14,13 +14,19 @@ use super::super::{OwnedAuditLock, decode_row, driver_error};
 use super::{CheckedEmptyTarget, audit_manifest, control_genesis};
 use crate::audit::{
     MAX_REVIEW_BINDING_RECORD_BYTES, ReviewBindingProjection, ReviewBindingRow,
+    decision_codec::{self, DecisionFailure},
     event_codec::prepare_event,
+    supervision_admission,
 };
 use crate::broker_registry::parse_time;
 use crate::model::Event;
-use crate::mysql_storage::audit::{
-    AuditChainMismatch, AuditHead, Binding, EncodedEvent, EventColumns, ExpectedAuditBinding,
-    decode_event_columns, owned_genesis_event, require_owned_genesis,
+use crate::mysql_storage::{
+    audit::{
+        AuditChainMismatch, AuditHead, Binding, EVENTS, EncodedEvent, EventColumns,
+        ExpectedAuditBinding, ProjectedEventColumns, decode_event_columns, owned_genesis_event,
+        require_owned_genesis,
+    },
+    decision, worker,
 };
 use crate::redaction::Redactor;
 use anyhow::{Context, Result, anyhow, ensure};
@@ -176,7 +182,8 @@ async fn verify_snapshot(
                 replay_published_prefix(&mut tx, &head, draft).await?;
             }
             AuditRange::History => {
-                let (anchor, bindings) = replay_anchored_chain(&mut tx, &head, draft).await?;
+                let (anchor, bindings) =
+                    replay_anchored_chain(&mut tx, &head, draft, AuditRange::History).await?;
                 let rows: Vec<Row> = tx
                     .query(
                         "SELECT r.singleton,r.source_id,r.anchor_seq,r.anchor_hash, \
@@ -207,6 +214,7 @@ async fn replay_anchored_chain(
     tx: &mut Transaction<'_>,
     bound: &AuditHead,
     draft: &FreshAnchorDraft<'_>,
+    range: AuditRange,
 ) -> Result<(AuditHead, ReviewBindingProjection)> {
     ensure!(
         bound.seq >= control_genesis::FRESH_HEAD,
@@ -216,12 +224,10 @@ async fn replay_anchored_chain(
     // The limit also bounds the cursor drain when a check fails early.
     let limit = u64::try_from(bound.seq)? + 1;
     let mut control = control_genesis::Replay::open(tx).await?;
+    let mut decisions = decision::ProjectionReplay::default();
+    let mut worker_events = 0;
     let mut result = tx
-        .exec_iter(
-            "SELECT seq,event_id,received_at,prev_hash,hash,payload \
-             FROM ai_guard_audit_event ORDER BY seq LIMIT ?",
-            (limit,),
-        )
+        .exec_iter(format!("{EVENTS} LIMIT ?"), (limit,))
         .await
         .map_err(driver_error)?;
     let request = draft.request();
@@ -238,14 +244,27 @@ async fn replay_anchored_chain(
             .await
             .map_err(driver_error)?
             .context(missing_origin)?;
-        let genesis: EventColumns = decode_row(genesis)?;
-        let anchor: EventColumns = decode_row(anchor)?;
+        let genesis = unindexed_origin(genesis)?;
+        let anchor = unindexed_origin(anchor)?;
         let mut time_floor = parse_time(&genesis.2)?.max(parse_time(&anchor.2)?);
         let anchor = verify_owned_origin_prefix([genesis, anchor], draft)?;
         let mut head = anchor.clone();
         let mut bindings = ReviewBindingProjection::default();
         while let Some(row) = result.next().await.map_err(driver_error)? {
-            let (next, event) = verify_owned_tail_row(head, decode_row(row)?, bound)?;
+            let (
+                seq,
+                id,
+                received,
+                prev,
+                hash,
+                payload,
+                request_id,
+                phase,
+                request_hash,
+                worker_request,
+            ): ProjectedEventColumns = decode_row(row)?;
+            let (next, event) =
+                verify_owned_tail_row(head, (seq, id, received, prev, hash, payload), bound)?;
             control.observe(&event.stored, &request.tenant_id, &namespace, time_floor)?;
             time_floor = time_floor.max(parse_time(&event.stored.received_at)?);
             bindings.observe_for_source(
@@ -254,6 +273,26 @@ async fn replay_anchored_chain(
                 request.source_id,
                 request.namespace_id,
             )?;
+            let kind = event.stored.event.kind.as_str();
+            if matches!(kind, worker::KIND | supervision_admission::KIND) {
+                worker_events += 1;
+            }
+            // The other event families have their own replay contracts.
+            // An index attached to any of those events still fails the
+            // shared decision verifier.
+            if kind == decision_codec::KIND
+                || request_id.is_some()
+                || phase.is_some()
+                || request_hash.is_some()
+            {
+                decisions.observe(
+                    event.stored,
+                    request_id,
+                    phase,
+                    request_hash,
+                    worker_request,
+                )?;
+            }
             head = next;
         }
         Ok::<_, anyhow::Error>((anchor, head, bindings, time_floor))
@@ -264,8 +303,30 @@ async fn replay_anchored_chain(
     let (anchor, head, bindings, time_floor) = replayed?;
     drained?;
     require_owned_head(&head, bound)?;
+    match range {
+        // Fresh has only the five required events. The expected worker and
+        // decision projections are empty, as are the other non-control tables.
+        AuditRange::Fresh => {
+            audit_manifest::require_empty_projections(tx, request.schema_version).await?;
+        }
+        AuditRange::History => {
+            decisions.verify_count(tx).await?;
+            worker::verify_projections(tx, &namespace, worker_events, decisions.worker_history())
+                .await?;
+        }
+    }
     control.verify(tx, time_floor).await?;
     Ok((anchor, bindings))
+}
+
+fn unindexed_origin(row: Row) -> Result<EventColumns> {
+    let (seq, id, received, prev, hash, payload, request_id, phase, request_hash, _):
+        ProjectedEventColumns = decode_row(row)?;
+    ensure!(
+        request_id.is_none() && phase.is_none() && request_hash.is_none(),
+        DecisionFailure::AmbiguousHistory
+    );
+    Ok((seq, id, received, prev, hash, payload))
 }
 
 async fn verify_review_bindings(
@@ -462,8 +523,8 @@ async fn replay_published_prefix(
         bound.seq == control_genesis::FRESH_HEAD,
         "MySQL owned publication prefix is not the fresh source"
     );
-    replay_anchored_chain(tx, bound, draft).await?;
-    audit_manifest::require_empty_projections(tx, draft.request().schema_version).await
+    replay_anchored_chain(tx, bound, draft, AuditRange::Fresh).await?;
+    Ok(())
 }
 
 /// Verify ordered stored rows through the declared head. Only the origin

@@ -116,7 +116,11 @@ impl Replay {
             let expected = expected_rows
                 .remove(table)
                 .context("missing broker registry projection")?;
-            let mut records = tx.exec_iter(query, ()).await.map_err(driver_error)?;
+            let limit = u64::try_from(expected.len())? + 1;
+            let mut records = tx
+                .exec_iter(format!("{query} LIMIT ?"), (limit,))
+                .await
+                .map_err(driver_error)?;
             for expected_row in expected {
                 let actual = records.next().await.map_err(driver_error)?;
                 ensure!(

@@ -5,7 +5,8 @@ use super::{
     prepare_owned_fresh_source, verify_owned_audit_chain,
 };
 use crate::{
-    audit::{event_codec::prepare_event, review_binding_fixture},
+    audit::{event_codec::prepare_event, review_binding_fixture, worker_admission::ControlRecord},
+    control::{AdmissionRefusalV1, QuotaPolicyV1},
     control_fs::PrivateFile,
     diagnostics::gateway_files::{
         MySqlAuthenticationFiles, SelectedTenantStorage, decode_tenant_registry,
@@ -16,7 +17,7 @@ use crate::{
         MAX_CERTIFICATE_BYTES, MAX_PASSWORD_BYTES, MAX_PRIVATE_KEY_BYTES, MysqlAuthentication,
         MysqlClientIdentity, MysqlCredentials, MysqlEndpoint, MysqlProbeError,
         audit::{AuditHead, MysqlAuditStore},
-        connect_options, driver_error, open_verified,
+        connect_options, driver_error, open_verified, worker,
     },
     redaction::Redactor,
 };
@@ -684,12 +685,78 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             after_binding_refusal?
                 == Some((
                     head.seq,
-                    head.hash,
+                    head.hash.clone(),
                     head.payload_bytes,
                     receipt.head_seq,
                     binding.snapshot_hash,
                 )),
             "refusing the Review binding at a different sequence changed the retained state"
+        );
+
+        // A valid journal extension still requires the matching worker projection.
+        // Use a refusal receipt so the fixture never reserves a worker or quota.
+        let refusal = ControlRecord {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            action: "admit".into(),
+            input_hash: "0".repeat(64),
+            previous_revision: None,
+            worker: None,
+            snapshot_hash: None,
+            observation: None,
+            allocation: None,
+            refusal: Some(AdmissionRefusalV1::Quota),
+            admission_policy: Some(serde_json::json!({"quota": QuotaPolicyV1::default()})),
+        };
+        let (event, payload) = prepare_event(&redactor, worker::event(&refusal)?)?;
+        let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
+        let mut tx = witness
+            .start_transaction(TxOpts::default())
+            .await
+            .map_err(driver_error)?;
+        witness_lock.verify(&mut tx).await?;
+        tx.exec_drop(
+            "UPDATE runner_review_bindings SET last_event_seq=? WHERE binding_id=?",
+            (binding.last_event_seq, &binding.binding_id),
+        )
+        .await
+        .map_err(driver_error)?;
+        super::publication::insert_event(&mut tx, &mut head, &event, &payload).await?;
+        tx.exec_drop(
+            "UPDATE ai_guard_audit_state SET head_seq=?,head_hash=?,payload_bytes=? WHERE singleton=1",
+            (head.seq, &head.hash, head.payload_bytes),
+        )
+        .await
+        .map_err(driver_error)?;
+        tx.commit().await.map_err(driver_error)?;
+        witness_lock.release(&mut witness).await?;
+        ensure!(
+            verify_history()
+                .await
+                .err()
+                .context("history accepted an incomplete worker projection")?
+                .to_string()
+                == "MySQL worker audit event lacks its projection",
+            "expected the worker journal/projection consistency refusal"
+        );
+
+        let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
+        let mut tx = witness
+            .start_transaction(TxOpts::default())
+            .await
+            .map_err(driver_error)?;
+        witness_lock.verify(&mut tx).await?;
+        worker::persist(&mut tx, &refusal, head.seq).await?;
+        tx.commit().await.map_err(driver_error)?;
+        witness_lock.release(&mut witness).await?;
+        let verified = verify_history().await?;
+        ensure!(
+            (
+                verified.head_seq,
+                verified.head_hash,
+                verified.payload_bytes
+            ) == (head.seq, head.hash, head.payload_bytes),
+            "the matched worker projection must verify without changing the audit head"
         );
         witness.disconnect().await.map_err(driver_error)?;
     }

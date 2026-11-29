@@ -14,8 +14,9 @@ par l’opérateur. L’installation sélectionne directement le format 14 ou 15
    obtenu sur une connexion fermée ne donne aucun droit d’écrire.
 2. Sur une cible non vide, vérifier dans un seul instantané en lecture seule
    le format demandé, le manifeste, la cible physique, le tenant, le namespace,
-   l’ancre de l’opération exacte et la tête du préfixe initial. Le reçu exige
-   les projections vides de cet état initial. Une cible Legacy, étrangère,
+   l’ancre de l’opération exacte et la tête du préfixe initial. Les trois
+   marqueurs de genèse doivent correspondre au journal et les autres
+   projections doivent rester vides. Une cible Legacy, étrangère,
    divergente, partielle ou déjà passée au-delà de l’état initial est refusée
    sans DDL ni transaction d’écriture. Un verrou perdu ou un inventaire
    incertain ferme la préparation.
@@ -28,12 +29,12 @@ par l’opérateur. L’installation sélectionne directement le format 14 ou 15
 4. Vérifier le catalogue exact et la capacité à tenir les écritures durables.
    Dans une seule transaction InnoDB, poser les genèses et projections
    obligatoires, puis vérifier leur cohérence avec l’origine, la tête calculée
-   et la barrière d’epoch. Publier la sentinelle 14 ou 15 avec cette même
+   et le verrou SQL. Publier la sentinelle 14 ou 15 avec cette même
    transaction. Avant le commit elle reste invisible aux autres connexions.
 5. Après commit, relire sur la connexion verrouillée, dans un nouvel instantané.
    Confirmer le manifeste du format, le lien serveur/base/tenant/namespace,
    la genèse, les marqueurs obligatoires, la chaîne et les projections
-   vérifiées, la tête durable et l’epoch attendues. Le reçu de succès exige
+   vérifiées et la tête durable. Le reçu de succès exige
    cette relecture et une libération certaine du verrou. Après une réponse
    perdue, refaire la vérification intégrale sous verrou en lecture seule.
    Une préparation incomplète ou incertaine reste fermée.
@@ -81,11 +82,12 @@ avant les [réservations worker](../../../schema/mysql/workers-v1.sql), puis
 l’observation et l’allocation du [cycle de vie worker](../../../schema/mysql/worker-lifecycle-v1.sql).
 Les tables de [supervision](../../../schema/mysql/supervision-v1.sql) et de
 [supervision worker](../../../schema/mysql/worker-supervision-v1.sql)
-suivent dans cet ordre. Les cinq [projections egress](../../../schema/mysql/egress-owned-v1.sql)
-sont créées en dernier et exclusivement au format 15.
-Après les créations internes, la même connexion verrouillée relit dans une
-transaction de lecture les douze tables InnoDB du format 14 ou les dix-sept
-du format 15, avec leurs colonnes, index et contraintes. Une table egress
+suivent dans cet ordre. Le manifeste ajoute les mêmes DDL d’[identité](../../../schema/mysql/identity-v1.sql),
+de [workload](../../../schema/mysql/workload-v1.sql) et de [registre broker](../../../schema/mysql/broker-registry-v1.sql)
+aux deux formats. Les cinq [projections egress](../../../schema/mysql/egress-owned-v1.sql)
+sont créées en dernier au format 15.
+La connexion verrouillée vérifie les 30 tables InnoDB du format 14 ou les
+35 du format 15, avec leurs colonnes, index et contraintes. Une table egress
 en 14 ou une table egress manquante en 15 entraîne un refus. Le contrôle
 compare l’expression qui réserve l’unicité aux bindings actifs et les
 clés étrangères, y compris les colonnes ordonnées des liens composites.
@@ -100,8 +102,8 @@ L’allocation est unique par tentative et par observation terminale, et son
 snapshot conserve le contrat d’allocation non facturable.
 Les deux projections de supervision restent vides. Les index primaires
 et uniques déclarés couvrent leurs trois clés étrangères.
-Toutes les tables doivent être vides, y compris les singletons et projections.
-Une reprise refuse ce socle comme cible partielle. Le compte opérateur doit
+Toutes les tables doivent être vides avant la publication.
+Une reprise refuse un catalogue incomplet ou une cible sans singleton publié. Le compte opérateur doit
 pouvoir référencer les tables de la cible et garder `foreign_key_checks` et
 `unique_checks` actifs dans la session d’installation.
 
@@ -121,105 +123,41 @@ pouvoir référencer les tables de la cible et garder `foreign_key_checks` et
   le rejeu durable et la validation de cette séquence restent à livrer.
   [Schéma SQLite 15](../../../src/audit/egress/schema.rs) ·
   [Ordre des écritures SQLite](../../../src/audit/egress/mutation.rs)
-- **Publication commune.** Les projections MySQL existantes couvrent une partie
-  du socle. Le lecteur MySQL d’origine actuel passe par le binding v1 et les
-  relectures Legacy. Il reste à attester ensemble tous les marqueurs du
-  format, la chaîne, le tenant, le namespace, l’origine physique, la tête
-  et l’epoch avant de publier le singleton. Les droits runtime restent
-  bornés à leur tenant. [Lecteur MySQL](../../../src/mysql_storage/audit.rs) ·
-  [Fixture Legacy](GATEWAY_FIXTURE.md)
+- **Publication commune.** Le préparateur sélectionne explicitement le format
+  14 ou 15. Le lecteur Legacy exige toujours le format 1. Le gateway garde
+  fermée l’admission MySQL owned. Les preuves du propriétaire d’exécution,
+  de son epoch et des droits d’écriture limités au tenant restent ouvertes.
+  [Lecteur MySQL](../../../src/mysql_storage/audit.rs) · [Fixture Legacy](GATEWAY_FIXTURE.md)
 
 ## Raccord de l’ancre neuve avant publication
 
-1. Figer la demande depuis la configuration opérateur de confiance. Elle doit
-   nommer le format exact, le tenant, le namespace et les UUID de
-   l’installation et de la source, ainsi que la cible physique attendue
-   (UUID serveur et schéma canonique). Réserver un identifiant d’opération
-   stable et lier son contenu à la même demande au rejeu. Définir le
-   discriminant et les octets de l’événement de création neuve avant de les
-   écrire. `SourceAnchorV1` valide `from_format = 13` et l’ID de migration
-   comme ID d’événement. La genèse egress SQLite décrit également une
-   transition et porte un ID de migration. Réutiliser les reçus `seq/hash`,
-   le tenant, le namespace et les liens de préfixe dans une forme neuve
-   explicite. Le reçu d’ancre sert ensuite au descripteur privé attendu.
-   Le préparateur interne vérifie déjà la demande d’ancre avant le DDL et
-   peut refuser un historique divergent lors d’une réentrée. L’écriture de
-   l’ancre et la publication du singleton sont posées par la transaction
-   interne de publication ; le raccord runtime au gateway reste à livrer.
-   [Ancre SQLite](../../../src/audit/review_authority.rs) ·
-   [Genèse egress SQLite](../../../src/audit/egress/types.rs) ·
-   [Ancre neuve MySQL](../../../src/mysql_storage/owned_origin/fresh_anchor.rs) ·
-   [Publication MySQL](../../../src/mysql_storage/owned_origin/preparation/publication.rs)
-2. Fermer le manifeste commun et ses marqueurs. Les douze ou dix-sept tables
-   actuelles forment le socle audit, décision, revue, réservation worker,
-   cycle de vie et supervision, avec egress en format 15. La genèse et le
-   rejeu des marqueurs de supervision restent à raccorder côté owned.
-   `control_projections()` exige identité et workload, tandis que le registre
-   broker reste facultatif dans ce lecteur. Fixer les capacités owned
-   obligatoires et les intégrer au manifeste exact avec les DDL MySQL
-   existants et leur rejeu. `verify_empty_in_transaction` relit le manifeste
-   actuel et l’absence de lignes dans la transaction appelante. Il vérifie
-   avant et après lecture la session, le détenteur du verrou, l’UUID serveur
-   et le schéma courant canonique. Il refait la preuve de visibilité du
-   catalogue et vérifie les contraintes activées dans cette session. Le garde
-   devra couvrir le manifeste étendu avant que l’écrivain puisse l’utiliser.
-   [Garde de préparation](../../../src/mysql_storage/owned_origin/preparation/audit_manifest.rs) ·
-   [Lecteur MySQL](../../../src/mysql_storage/audit.rs)
-3. Construire le vérificateur des préfixes owned et le lecteur de singleton
-   exact 14/15. Réutiliser le codec d’événement et de hachage, le calcul de
-   `AuditHead`, la lecture de chaîne et les rejeux MySQL compatibles. La
-   genèse `control.mysql.audit.genesis` lie déjà tenant et namespace à la
-   séquence 1. Si le marqueur de supervision actuel est retenu, il doit
-   rester à la séquence 2. Le lecteur `binding` de Legacy doit continuer
-   à n’accepter que 1.
-   `verify_bound` peut inspirer la relecture d’un binding préparé en mémoire
-   avant insertion du singleton, après séparation explicite des marqueurs
-   owned. Rejouer les projections d’autorité et de binding à partir des
-   événements, puis comparer leurs lignes et leurs empreintes. En 15,
-   rejouer aussi la genèse egress. Elle doit référencer l’ancre antérieure
-   exacte, le même tenant et namespace et le préfixe immédiatement précédent.
-   [Codec commun](../../../src/audit/event_codec.rs) ·
-   [Rejeu egress](../../../src/audit/egress/replay.rs)
-4. Après le DDL, commencer une transaction InnoDB d’écriture bornée sur la
-   connexion verrouillée. Vérifier que la cible reste durable et inscriptible.
-   Refaire le garde vide avant le premier insert, puis composer
-   la genèse audit, les genèses communes convenues, l’ancre neuve et, en 15,
-   la genèse egress. Réutiliser la préparation d’événement, le contrôle de
-   capacité et l’insertion d’événement existants. Relire les marqueurs après
-   masquage, la chaîne, les projections et la tête calculée dans cette
-   transaction. Insérer en dernier l’unique singleton avec format, tenant,
-   namespace, séquence, empreinte et octets cumulés. Relire ce singleton
-   avant `COMMIT`, puis vérifier à nouveau la cible sous verrou dans un
-   nouvel instantané avant tout reçu. Le bootstrap Legacy part d’une
-   sentinelle 1 et la met à jour. Le nouveau parcours exige une sentinelle
-   absente jusqu’à cette insertion. [Bootstrap MySQL](../../../src/mysql_storage/audit.rs)
+Le préparateur vérifie l’opération exacte avec les UUID d’installation,
+de source et de serveur, le tenant, le namespace, le format et le schéma
+canonique issus de la configuration de confiance. Il vérifie de nouveau
+l’absence de lignes dans la transaction InnoDB sur la connexion verrouillée.
+[Ancre MySQL](../../../src/mysql_storage/owned_origin/fresh_anchor.rs) ·
+[Publication](../../../src/mysql_storage/owned_origin/preparation/publication.rs)
 
-   **État livré (interne).** `publication::publish` pose, dans une transaction
-   InnoDB bornée sur la connexion verrouillée, la genèse audit (séquence 1),
-   l’ancre neuve (séquence 2) puis l’unique singleton 14/15 après le garde vide
-   `verify_empty_in_transaction` et le contrôle durable inscriptible. Il relit
-   le singleton et rejoue le préfixe fermé avant `COMMIT`, et `verify_published`
-   revérifie le format, l’origine, le tenant, le namespace, la tête et le
-   manifeste physique sous verrou dans un nouvel instantané après commit.
-   `prepare_owned_fresh_source` enchaîne installation et publication sur une
-   cible vide. Sur une cible déjà publiée, il relit l’ancre exacte avec la
-   chaîne et vérifie les projections vides sous le même verrou, en lecture
-   seule. Le reçu porte sur la publication initiale. La genèse egress du
-   format 15, les marqueurs de supervision owned, le chemin d’écriture owned
-   sur 14/15 et le raccord du gateway restent à livrer. Le lecteur Legacy
-   reste fermé à ces versions. Le raccord du gateway exige sa propre preuve
-   d’admission et d’epoch. Le rejeu exact du CLI a sa recette physique.
-   [Publication MySQL](../../../src/mysql_storage/owned_origin/preparation/publication.rs) · [Recettes physiques](#recettes-physiques)
-5. Sur commit ou réponse incertains, rapprocher l’opération exacte par une
-   relecture intégrale sous verrou. Un état partiel ou divergent reste
-   fermé, sans nouvelle genèse ni DDL de reprise. La résolution d’une
-   préparation ne donne aucune autorité d’admission. Le descripteur et le
-   propriétaire retenu actuels portent des identités de fichiers POSIX.
-   Avant tout raccord runtime, il faut la liaison MySQL explicite à la
-   source attendue et sa validation par le véritable propriétaire sous la
-   barrière d’epoch. Le verrou SQL atteste la session de la base.
-   [Descripteur actuel](../../../src/human_authority/manifest.rs) ·
-   [Epoch et propriétaire](../../../src/human_authority.rs)
+| Séquence | Événement | Projection à la publication |
+|---|---|---|
+| 1 | `control.mysql.audit.genesis` | Lie le tenant et le namespace |
+| 2 | `control.mysql.owned.source_anchor` | Lie la demande et la cible exactes |
+| 3 | `control.identity.genesis` | `ai_guard_identity_meta`, révision d’autorisation 0 |
+| 4 | `control.workload.genesis` | `ai_guard_workload_meta` |
+| 5 | `control.broker_registry.genesis` | `ai_guard_broker_registry_meta` |
+
+Le singleton est écrit en dernier avec la tête en séquence 5. La publication
+rejoue la chaîne et les projections, puis revérifie la session et le verrou
+avant le commit. Une nouvelle lecture sur cette connexion verrouillée compare
+le catalogue et le même préfixe avant la remise du reçu. Après une réponse
+incertaine, `--verify-only` avec les mêmes paramètres lit cet état sans
+relancer la préparation. Un état partiel ou divergent reste fermé.
+
+Les tables Review, supervision et egress restent vides à l’état initial.
+Leurs preuves d’activation, l’admission nominative par le gateway et la
+restauration restent ouvertes. Les recettes physiques de ce catalogue
+étendu restent `NOT_RUN`.
+[Recettes physiques](#recettes-physiques)
 
 ## Vérification en lecture seule d’une chaîne existante
 
@@ -246,6 +184,12 @@ l’empreinte d’incarnation peuvent être toutes deux absentes. Si elles sont
 renseignées, l’empreinte doit correspondre exactement à celle de l’événement
 à cette séquence dans la chaîne vérifiée.
 
+History rapproche les projections worker et les reçus de décision du
+journal avant de rejouer les projections identité, workload et registre broker.
+Toutes ces lectures utilisent la même transaction. Chaque comparaison
+d’identité, de workload et de registre lit au plus une ligne de plus que le
+rejeu en attend, afin de détecter une ligne surnuméraire.
+
 History rejoue aussi les marqueurs provision et révocation des bindings
 Review. Il lie chaque marqueur au tenant, au namespace et à la source de
 l’ancre de création. Chaque ligne de `runner_review_bindings` doit correspondre
@@ -264,7 +208,9 @@ Sans option, la commande conserve le mode de préparation fraîche.
 La vérification a un budget de huit secondes. Si le délai expire, aucun reçu
 n’est produit et la libération du verrou côté MySQL reste non confirmée.
 Vérifier l’état de la session avant de reprendre l’administration du schéma.
-Sur `981a2eac`, l’opération Rust et le processus CLI passent sur MySQL
+La recette physique du catalogue 30/35 et du rejeu worker reste `NOT_RUN`.
+Les résultats antérieurs s’appliquent au catalogue 12/17 de leurs gels.
+Sur `981a2eac` du 28 novembre, l’opération Rust et le processus CLI passent sur MySQL
 8.4.13 avec 14/TLS et 15/mTLS pour le contrôle de la séquence. Une connexion
 témoin vérifie la tête, la projection Review et la libération du verrou
 après les appels. Le libtest sur `10f995df` vérifie aussi le refus d’une
@@ -274,12 +220,12 @@ reste à exécuter.
 
 ## Recettes physiques
 
-- **Libtest `e992a5a1`.** Le sélecteur
+- **Libtest `e992a5a1` du 26 novembre (12/17 tables).** Le sélecteur
   `owned_fresh_source_publishes_once_and_refuses_reentry` passe en TLS puis
   en mTLS sur MySQL 8.4.13 ARM64. Il exerce les formats 14 et 15, le refus à
   la réentrée sur une cible non vide et le refus au niveau du Store Legacy.
   [Validation du libtest](../../../docs/engineering/VALIDATION.md#27-novembre-2026--publication-unique-mysql-owned-14-et-15)
-- **CLI `38b64857`.** `prepare-mysql-owned` passe sur MySQL 8.4.13 sous
+- **CLI `38b64857` du 27 novembre (12/17 tables).** `prepare-mysql-owned` passe sur MySQL 8.4.13 sous
   Docker Desktop ARM64, format 14 avec mot de passe et TLS et format 15 avec
   mot de passe et mTLS. Chaque publication sur cible neuve atteint la
   séquence 2. La réinvocation exacte restitue les mêmes octets de reçu et
@@ -352,8 +298,9 @@ une opération de l’opérateur lors d’un changement de stockage.
   cibles MySQL 8.4 jetables, avec `AI_GUARD_MYSQL_OWNED_PUBLISH_14_QA_REGISTRY`
   et `AI_GUARD_MYSQL_OWNED_PUBLISH_15_QA_REGISTRY`. Utiliser le même UUID de
   serveur attendu que dans le reste de la recette. L’oracle vérifie la
-  publication initiale, le retour de la même tête après perte simulée du
-  reçu et les refus sur demande divergente. Sur la projection Review de
+  publication initiale, l’ancre en séquence 2, les trois marqueurs et la
+  tête en séquence 5. Il vérifie le retour de la même tête après perte
+  simulée du reçu et les refus sur demande divergente. Sur la projection Review de
   fixture dont la séquence et l’empreinte d’incarnation référencent la
   chaîne, l’appel Rust à `verify_owned_audit_chain` vérifie le reçu et la
   conservation de la tête et de la ligne. Il refuse aussi une empreinte
@@ -363,6 +310,9 @@ une opération de l’opérateur lors d’un changement de stockage.
   un marqueur de binding Review et la projection exacte, puis déplace
   uniquement la séquence de cette projection vers un autre événement
   existant. History accepte la ligne exacte et refuse la séquence divergente.
+  Sur une extension du journal qui constate un refus de réservation, History
+  refuse la projection worker manquante. Il retrouve la même tête après
+  enregistrement de la projection correspondante.
   Exécuter le format 14 avec mot de passe et TLS, puis le format 15 avec
   mot de passe et mTLS. Le libtest appelle l’opération Rust utilisée par
   `--verify-chain`. Le lancement du CLI, la résolution de ses registres et la

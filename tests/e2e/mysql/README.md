@@ -268,13 +268,21 @@ repeat the command with the same target, format and UUIDs and add
 `--verify-only`. This mode refuses an empty schema before installation and
 checks for an existing publication in a read-only snapshot on the locked SQL
 session. It verifies the manifest, the exact operation anchor, the tenant and
-namespace, the initial audit chain and head, and the empty projections. An
-exact match returns the same publication head. An incomplete, foreign or
-divergent target, or a target that has advanced beyond initial publication,
-is refused and preserved.
+namespace, the initial audit chain, and its projections. The catalogue has
+30 tables in format 14 and 35 in format 15. The creation anchor remains
+at sequence 2. The initial head at sequence 5 includes the identity,
+workload and broker registry genesis events and markers. The other
+projections are empty. An exact match returns the same publication head.
+An incomplete, foreign or divergent target, or a target that has advanced
+beyond initial publication, is refused and preserved.
+
+Physical acceptance of the extended catalogue is `NOT_RUN`. Owned MySQL
+admission by the gateway remains closed.
+[Publication and verification](OWNED_PREPARATION.md#garde-et-publication)
 
 On MySQL 8.4.13 under Docker Desktop ARM64, `prepare-mysql-owned` built from
-`38b64857` passed fresh publication and exact replay for format 14 with
+`38b64857` on 27 November exercised the 12-table and 17-table catalogues
+with their initial head at sequence 2. It passed publication and exact replay for format 14 with
 password and TLS and format 15 with password and mTLS. Both replays returned
 identical receipt bytes and preserved the initial audit head and projections.
 The CLI refused a different server UUID, mismatched registry targets and a

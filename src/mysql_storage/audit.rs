@@ -68,7 +68,8 @@ const MAX_CONTROL_COLLISION_CANDIDATES: usize = 512;
 const GENESIS: &str = "control.mysql.audit.genesis";
 const STATE: &str = "SELECT schema_version,tenant_id,namespace_id,head_seq,head_hash,payload_bytes FROM ai_guard_audit_state WHERE singleton=1";
 const LOCK_STATE: &str = "SELECT schema_version,tenant_id,namespace_id,head_seq,head_hash,payload_bytes FROM ai_guard_audit_state WHERE singleton=1 FOR UPDATE";
-const EVENTS: &str = "SELECT e.seq,e.event_id,e.received_at,e.prev_hash,e.hash,e.payload,
+pub(super) const EVENTS: &str =
+    "SELECT e.seq,e.event_id,e.received_at,e.prev_hash,e.hash,e.payload,
     d.request_id,d.human_approved,d.request_hash,
     EXISTS(SELECT 1 FROM ai_guard_worker w WHERE w.request_id=d.request_id)
     FROM ai_guard_audit_event e
@@ -260,7 +261,7 @@ pub(super) fn decode_row<T: mysql_async::prelude::FromRow>(row: Row) -> Result<T
 }
 
 pub(super) type EventColumns = (i64, String, String, String, String, String);
-type ProjectedEventColumns = (
+pub(super) type ProjectedEventColumns = (
     i64,
     String,
     String,
@@ -915,10 +916,9 @@ impl MysqlAuditStore {
     ) -> Result<VerifiedPrefix> {
         self.verify_binding(&bound)?;
         let mut head = AuditHead::empty();
-        let mut indexed = 0;
+        let mut decisions = decision::ProjectionReplay::default();
         let mut legacy_worker_events = 0;
         let mut supervised_worker_events = 0;
-        let mut worker_history = worker::DecisionHistory::new();
         let mut retains_confirmed_prefix = confirmed.seq == 0;
         let mut boundary = None;
         let metadata = supervision::metadata(tx).await?;
@@ -1032,19 +1032,7 @@ impl MysqlAuditStore {
                 );
                 retirement_resume_record(&stored.event)?;
             } else {
-                let is_decision = decision::verify_projection(
-                    &stored.event,
-                    request_id.as_deref(),
-                    phase,
-                    request_hash.as_deref(),
-                )?;
-                indexed += u64::from(is_decision);
-                if is_decision && worker_request == 1 {
-                    let id = request_id.context("MySQL worker decision index is missing")?;
-                    let receipts = worker_history.entry(id).or_default();
-                    ensure!(receipts.len() < 2, DecisionFailure::AmbiguousHistory);
-                    receipts.push(stored);
-                }
+                decisions.observe(stored, request_id, phase, request_hash, worker_request)?;
             }
             if workload.is_some() || broker_registry.is_some() {
                 ensure!(received.timestamp() > 0, WorkloadFailureV1::InvalidRequest);
@@ -1056,14 +1044,7 @@ impl MysqlAuditStore {
             }
         }
         result.drop_result().await.map_err(driver_error)?;
-        let decisions = tx
-            .query_first::<u64, _>("SELECT COUNT(*) FROM ai_guard_audit_decision")
-            .await
-            .map_err(driver_error)?;
-        ensure!(
-            decisions == Some(indexed),
-            DecisionFailure::AmbiguousHistory
-        );
+        decisions.verify_count(tx).await?;
         ensure!(
             head.seq > 0 && head == bound.head,
             "MySQL audit head mismatch"
@@ -1088,7 +1069,7 @@ impl MysqlAuditStore {
             tx,
             &self.namespace,
             legacy_worker_events + supervised_worker_events,
-            &worker_history,
+            decisions.worker_history(),
         )
         .await?;
         let identity = match identity {

@@ -531,7 +531,11 @@ impl Replay {
         for (table, query) in QUERIES {
             let expected = rows.remove(table).context("missing workload projection")?;
             // Use the binary protocol for typed integers and exact bytes.
-            let mut records = tx.exec_iter(query, ()).await.map_err(driver_error)?;
+            let limit = u64::try_from(expected.len())? + 1;
+            let mut records = tx
+                .exec_iter(format!("{query} LIMIT ?"), (limit,))
+                .await
+                .map_err(driver_error)?;
             for expected_row in expected {
                 let actual = records.next().await.map_err(driver_error)?;
                 ensure!(

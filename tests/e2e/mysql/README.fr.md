@@ -271,13 +271,21 @@ Après la perte d’un reçu, répéter la commande avec la même cible, le mêm
 format et les mêmes UUID, en ajoutant `--verify-only`. Ce mode refuse un
 schéma vide avant toute installation. Dans un instantané en lecture seule sur
 la session SQL verrouillée, il contrôle le manifeste, l’ancre exacte de
-l’opération, le tenant et le namespace, la chaîne et la tête initiales d’audit
-ainsi que les projections vides. Une correspondance exacte rend la même tête
-de publication. Une cible incomplète, étrangère, divergente ou passée au-delà
-de la publication initiale est refusée et conservée.
+l’opération, le tenant et le namespace, la chaîne et ses projections initiales.
+Le catalogue contient 30 tables au format 14 et 35 au format 15. L’ancre de
+création reste en séquence 2. La tête initiale en séquence 5 inclut les
+genèses et marqueurs d’identité, de workload et de registre broker. Les
+autres projections restent vides. Une correspondance exacte rend la même
+tête de publication. Une cible incomplète, étrangère, divergente ou passée
+au-delà de la publication initiale est refusée et conservée.
+
+La recette physique du catalogue étendu reste `NOT_RUN`. L’admission MySQL
+owned par le gateway reste fermée.
+[Publication et vérification](OWNED_PREPARATION.md#garde-et-publication)
 
 Sur MySQL 8.4.13 sous Docker Desktop ARM64, `prepare-mysql-owned` construit
-depuis `38b64857` passe la publication sur base neuve et le rejeu exact au
+depuis `38b64857` du 27 novembre a exercé les catalogues de 12 et 17 tables
+avec leur tête initiale en séquence 2. La publication et le rejeu exact passent au
 format 14 avec mot de passe et TLS et au format 15 avec mot de passe et mTLS.
 Chaque rejeu restitue les mêmes octets de reçu et préserve la tête d’audit
 initiale et les projections. Le CLI refuse un UUID serveur différent, des

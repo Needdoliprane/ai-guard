@@ -5,12 +5,12 @@ use crate::{
     },
     model::{DecisionRequest, Event, StoredEvent, event_kind_in_namespace},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use mysql_async::{Row, Transaction, prelude::Queryable};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{audit::decode_event, driver_error};
+use super::{audit::decode_event, driver_error, worker};
 
 pub(super) fn require_ordinary(kind: &str) -> Result<()> {
     require_ordinary_kind(kind)?;
@@ -114,6 +114,56 @@ pub(super) fn verify_projection(
             Ok(false)
         }
         _ => Err(DecisionFailure::AmbiguousHistory.into()),
+    }
+}
+
+/// Collect the indexed receipts needed by worker replay as the verified
+/// audit prefix is streamed. This does not open a second snapshot.
+#[derive(Default)]
+pub(super) struct ProjectionReplay {
+    indexed: u64,
+    workers: worker::DecisionHistory,
+}
+
+impl ProjectionReplay {
+    pub(super) fn observe(
+        &mut self,
+        stored: StoredEvent,
+        request_id: Option<String>,
+        phase: Option<u8>,
+        request_hash: Option<String>,
+        worker_request: u8,
+    ) -> Result<()> {
+        let is_decision = verify_projection(
+            &stored.event,
+            request_id.as_deref(),
+            phase,
+            request_hash.as_deref(),
+        )?;
+        self.indexed += u64::from(is_decision);
+        if is_decision && worker_request == 1 {
+            let id = request_id.context("MySQL worker decision index is missing")?;
+            let receipts = self.workers.entry(id).or_default();
+            ensure!(receipts.len() < 2, DecisionFailure::AmbiguousHistory);
+            receipts.push(stored);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn verify_count(&self, tx: &mut Transaction<'_>) -> Result<()> {
+        let decisions = tx
+            .query_first::<u64, _>("SELECT COUNT(*) FROM ai_guard_audit_decision")
+            .await
+            .map_err(driver_error)?;
+        ensure!(
+            decisions == Some(self.indexed),
+            DecisionFailure::AmbiguousHistory
+        );
+        Ok(())
+    }
+
+    pub(super) fn worker_history(&self) -> &worker::DecisionHistory {
+        &self.workers
     }
 }
 
