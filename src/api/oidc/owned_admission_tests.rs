@@ -1382,6 +1382,8 @@ async fn admitted_oidc_bearer_is_refused_on_every_owned_route_outside_the_allowl
     }
     // Control: without any bearer the routes that the owned route gate admits
     // answer an authentication refusal, so the 503 above is the bearer gate's.
+    // The owned OIDC fixture has no local credential, so this no-bearer control
+    // stands in for a local-credential control on these routes.
     for (method, path) in [
         ("GET", "/api/v1/human/events"),
         ("POST", "/api/v1/human/owned/sessions/messages"),
@@ -1705,5 +1707,59 @@ async fn an_oidc_session_withdrawn_just_before_commit_is_its_own_refusal() -> an
     );
     assert_eq!(tenant_a_audit(&fixture.root)?, audited);
     assert!(fixture.preparations("tenant-a")?.is_empty());
+    Ok(())
+}
+
+/// identity_sync retires the contexts it has just registered for an OIDC
+/// session when a source's discovery generation changes under it.
+#[tokio::test]
+async fn identity_sync_retires_fresh_oidc_contexts_when_a_generation_changes() -> anyhow::Result<()>
+{
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 16, false)?;
+    let first = controlled::signed_token(
+        &issuer,
+        &client,
+        "reader",
+        None,
+        &["reader"],
+        "generation",
+        300,
+    );
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    admit_native_session(&public, &native, &first).await?;
+    let proof = oidc
+        .registry
+        .lock()
+        .unwrap()
+        .sessions
+        .values()
+        .find(|session| session.proof.digest == raw_digest(&first))
+        .map(|session| session.proof.clone())
+        .unwrap();
+    // Positive control: an unchanged generation keeps the registered contexts.
+    let (status, _) = call(&public, "/api/v1/human/identity", Some(&first), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(state.human.live_oidc_contexts(&proof) > 0);
+    let index = state
+        .tenants
+        .iter()
+        .position(|tenant| tenant.tenant_id == "tenant-a")
+        .unwrap();
+    let changed = state.clone();
+    *state.human.before_identity_generation_check.lock().unwrap() = Some(Box::new(move || {
+        changed
+            .owned_human
+            .as_ref()
+            .unwrap()
+            .advance_discovery_generation_for_test(index);
+    }));
+    let refused = call(&public, "/api/v1/human/identity", Some(&first), None).await?;
+    assert_eq!(
+        error_code(&refused),
+        (StatusCode::FORBIDDEN, json!("context_revoked"))
+    );
+    assert_eq!(state.human.live_oidc_contexts(&proof), 0);
     Ok(())
 }

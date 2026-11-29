@@ -534,7 +534,9 @@ promesse terminale de la clôture réserve alors cette même borne au lieu des
 peuvent donc jamais prendre la place dont une déconnexion a besoin. Une
 admission refusée la libère. Le coût d’une session sur sa durée de vie ne
 change pas ; seule la concurrence de pointe change : chaque session ouverte
-retient deux enregistrements et sa borne de clôture. La réouverture
+retient deux enregistrements et sa borne de clôture. La borne n’autorise
+jamais une écriture : chaque clôture réelle reste imputée à la part, donc une
+borne sous-estimée échoue fermée au lieu de dépasser. La réouverture
 reconstruit ces réserves depuis l’historique validé, sans changement de
 format. Dimensionner `max_records` et `max_serialized_bytes`
 pour les sessions ouvertes simultanément attendues, en plus de leur

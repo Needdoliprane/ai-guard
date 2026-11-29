@@ -520,7 +520,9 @@ then reserves the same terminal bound instead of the general 32,768 bytes.
 Later admissions and refreshes can therefore never take the room a logout
 needs. A rejected admission releases it. The lifetime cost of a session is
 unchanged; only peak concurrency is: each open session holds two records and
-its close bound. Reopening reconstructs these reservations from validated
+its close bound. The bound never authorizes a write: each actual close is
+still charged against the part, so an under-sized bound fails closed instead
+of overspending. Reopening reconstructs these reservations from validated
 history, without a format change. Size `max_records` and
 `max_serialized_bytes` for the expected concurrent open sessions in
 addition to their committed history.

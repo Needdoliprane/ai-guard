@@ -442,6 +442,16 @@ impl OwnedHumanGateway {
         ))
     }
 
+    /// Test-only: publish the next generation of one source, as a concurrent
+    /// delegated change would.
+    #[cfg(test)]
+    pub(super) fn advance_discovery_generation_for_test(&self, index: usize) {
+        let generation = &self.discovery_generations[index];
+        generation.store(std::sync::Arc::new(
+            (**generation.load()).advanced_for_test(),
+        ));
+    }
+
     /// Read the expected generation while holding the owner's read or write
     /// epoch. The checked Store still compares it to the durable projection.
     pub(super) fn discovery_generation(&self, index: usize) -> Option<HumanDiscoveryGeneration> {

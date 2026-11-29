@@ -32,6 +32,9 @@ pub(super) struct HumanAccessState {
     /// Test-only: runs once inside the session effect's pre-COMMIT check.
     #[cfg(test)]
     pub(super) before_session_commit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only: runs once before identity_sync re-checks its generations.
+    #[cfg(test)]
+    pub(super) before_identity_generation_check: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 #[cfg(test)]
 struct BrokerPublicationPause {
@@ -41,6 +44,11 @@ struct BrokerPublicationPause {
 impl HumanAccessState {
     pub(super) fn close_contexts(&self) {
         self.contexts.close();
+    }
+    /// Test-only: live contexts registered for this OIDC session.
+    #[cfg(test)]
+    pub(super) fn live_oidc_contexts(&self, proof: &oidc::OidcHumanProof) -> usize {
+        self.contexts.live_for_credential(&proof.digest)
     }
     pub(super) fn retire_oidc_contexts(&self, proof: &oidc::OidcHumanProof) {
         self.contexts.retire_credential(
@@ -66,6 +74,8 @@ impl HumanAccessState {
             event_publication_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_session_commit: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_identity_generation_check: std::sync::Mutex::new(None),
         }
     }
     #[cfg(test)]
@@ -2020,6 +2030,16 @@ fn identity_sync(
         && oidc_tenants.is_some()
     {
         reauthenticate(&state, &proof)?;
+        #[cfg(test)]
+        if let Some(hook) = state
+            .human
+            .before_identity_generation_check
+            .lock()
+            .ok()
+            .and_then(|mut hook| hook.take())
+        {
+            hook();
+        }
         if oidc_generations
             .iter()
             .any(|(index, observed)| owned.discovery_generation(*index) != Some(*observed))

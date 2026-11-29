@@ -26,6 +26,15 @@ impl std::fmt::Display for HumanDiscoveryStale {
 impl std::error::Error for HumanDiscoveryStale {}
 
 impl HumanDiscoveryGeneration {
+    /// Test-only: the next authorization revision, as a delegated change
+    /// would publish it.
+    #[cfg(test)]
+    pub(crate) fn advanced_for_test(self) -> Self {
+        Self {
+            authorization_revision: self.authorization_revision + 1,
+            ..self
+        }
+    }
     pub(super) fn after_delegated_change(
         self,
         observed: Self,
