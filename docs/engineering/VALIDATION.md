@@ -1,5 +1,38 @@
 # Validation courante
 
+## 29 novembre 2026 — préparation SQLite native avec OIDC HTTPS
+
+**PASS 7/7** sur macOS ARM64 au gel
+`a19c82e9f38fee3acce47eb862356354f1b1be3d`, arbre
+`61f3216dbb03e0ac0718bb9fe411e6e6c58c16b2`. Cargo a lié la bibliothèque
+et le harnais de tests du binaire avec `--locked --offline --features
+mysql-storage`. Le checkout est resté propre. Chaque sélecteur a été listé
+puis exécuté séparément avec `--exact`.
+
+| Parcours | Observation |
+|---|---|
+| Installation HTTPS avec AC explicite | Deux Store15 et une Auth5 sont créés directement. L’ouverture reprend les reçus natifs aux mêmes identités physiques. Le manifeste de préparation et une copie hors de la fermeture sont refusés. |
+| Interruption avant publication | Les sources déjà commitées restent intactes et la reprise refuse de publier sans fermeture. |
+| Interruption après renommage | La reprise confirme la fermeture visible. Elle conserve les fichiers SQLite, leurs compagnons et la révision d’Owner. |
+| Diagnostic | Le diagnostic distingue préparation et publication et refuse un marqueur lié. |
+| Rejeu historique V1 | Le test confirme le sens des reçus V1 sur ce gel. |
+| Empreinte publique | La bibliothèque et le binaire lient les paramètres de contrôle et les tenants résolus. Le témoin gateway vérifie l’ordre canonique et exclut les chemins privés et credentials de l’empreinte. |
+
+Le premier cas écrit son compte rendu avant le marqueur libtest `ok`.
+Le verdict initial du parseur est corrigé dans un supplément sans réexécuter
+le test. Les sept résumés libtest donnent chacun un test passé et zéro échec.
+
+- Reçu du build — `54461bb90f0e6544e8d5ada04a55e56476b2b71c636e979f7cef7101384faa59`
+- Reçu des sept cas — `40ce04bc9b5647cce311b3d6fe5f37522d9b5c3274d407fb3ba589a2840cd288`
+- Supplément de lecture du verdict — `fdaca5b46d4a340b36a81ba0a1c0a95a0734ce73f1cc6593e7f0e2853d048d32`
+- Libtest — `35a9f2e5051038948beb572abf7f0e0316183500926858520c8602c08906fede`
+- Harnais du binaire — `4b6817e61db4cb669b2d6c0f1ba8a735f82a48cde602ef1b649c3db927eb9bfd`
+
+La preuve s’arrête au stockage, à la publication et à l’empreinte de
+configuration. L’installation sans AC, la reprise d’un ancien staging
+HTTPS, la connexion à un IdP réel et l’ouverture via un gateway déployé
+gardent chacune leur qualification.
+
 ## 29 novembre 2026 — installation et réouverture SQLite sur Docker et Podman
 
 **PASS sur chaque moteur** pour le parcours SQLite neuf du gel
