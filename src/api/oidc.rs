@@ -646,9 +646,8 @@ async fn cli_profile(State(state): State<GatewayState>) -> ApiResult<Json<Value>
                         // Counts, an age and a reason only: never a session
                         // or a person. Served here: the owned OIDC profile
                         // refuses /auth/oidc/status.
-                        profile.0["owned_close_debt"] = gateway::owned_close_debt_status(
-                            &oidc.registry.lock().map_err(|_| audit_unavailable())?,
-                        );
+                        let registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
+                        profile.0["owned_close_debt"] = gateway::owned_close_debt_status(&registry);
                     }
                     Ok(profile)
                 })

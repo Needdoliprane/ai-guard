@@ -2213,7 +2213,7 @@ mod tests {
     }
 
     /// The charged size of `entry`, exactly as the ledger stores it.
-    fn charged(owner: &CapacityOwner, entry: &format::Entry) -> u64 {
+    fn stored_bytes(owner: &CapacityOwner, entry: &format::Entry) -> u64 {
         format::checked_json(
             &format::Entry::Charged {
                 charge: owner.clone(),
@@ -2268,14 +2268,14 @@ mod tests {
             (AuthenticationActionV1::Expiration, Unknown, Interrupted),
         ] {
             let start = intention(&a, action);
-            let opened = charged(
+            let opened = stored_bytes(
                 &tenant,
                 &format::Entry::Authentication {
                     record: start.clone(),
                 },
             );
             // The longest receipt sequence a real terminal can carry.
-            let closed = charged(
+            let closed = stored_bytes(
                 &tenant,
                 &close_of(&a, &start, receipt_at(u64::MAX), outcome, reason),
             );
@@ -2297,7 +2297,7 @@ mod tests {
             access_fingerprint: a.access_fingerprint,
             membership_recovery: true,
         };
-        let admission_bytes = charged(&tenant, &admission);
+        let admission_bytes = stored_bytes(&tenant, &admission);
         let admit = format::Entry::Session {
             mutation: Box::new(format::SessionMutation::Admit {
                 record: terminal(
@@ -2310,7 +2310,7 @@ mod tests {
                 binding: a.clone(),
             }),
         };
-        let admit_bytes = charged(&tenant, &admit);
+        let admit_bytes = stored_bytes(&tenant, &admit);
         // A's part after admitting `a`: the intention, its terminal and the
         // held close, exactly as replay accounts them.
         let admitted_budget = |bytes: u64| {
@@ -2387,7 +2387,7 @@ mod tests {
         let opened = format::Entry::Authentication {
             record: logout.clone(),
         };
-        let opened_bytes = charged(&tenant, &opened);
+        let opened_bytes = stored_bytes(&tenant, &opened);
         assert_eq!(budget.owner(&opened).unwrap(), Some(tenant.clone()));
         budget
             .validate(&opened, Some(&tenant), opened_bytes)
@@ -2397,7 +2397,7 @@ mod tests {
             .accept(&opened, Some(&tenant), opened_bytes, &started)
             .unwrap();
         let close = close_of(&a, &logout, started, Succeeded, UserRequested);
-        let close_bytes = charged(&tenant, &close);
+        let close_bytes = stored_bytes(&tenant, &close);
         let room = part - admission_bytes - admit_bytes - opened_bytes;
         assert!(close_bytes <= room);
         failure(
