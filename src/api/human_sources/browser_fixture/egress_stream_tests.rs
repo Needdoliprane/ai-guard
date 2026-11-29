@@ -1,12 +1,17 @@
-//! Owned metadata stream over the real Store15 and a real runtime owned writer.
+//! Owned metadata stream over a fresh native Store15 and a real runtime owned writer.
 //!
 //! The session egress policy revocation is appended by the owned control route
 //! after the live start, so the stream delivers a genuinely new authorized
 //! event. Credentials, contexts and receipts are the gateway's own; no mock
-//! store, synthetic SSE frame or fixture page stands in for the gateway. These
-//! are gateway tests; they live here to reuse the egress fixture's provisioning.
+//! store, synthetic SSE frame, legacy adoption or fixture page stands in for
+//! the gateway. These are gateway tests; they live here to reuse the egress
+//! policy setup helpers.
 use super::*;
-use crate::audit::HumanSourceAccess;
+use crate::{
+    audit::HumanSourceAccess, control::review_binding::ReviewSessionPermissionV1,
+    control_fs::PrivateFile, human_authority::native_fixture::NativeFixture,
+    identity::TrustedControlComponentV1,
+};
 use axum::{
     Router,
     body::Body,
@@ -134,6 +139,179 @@ fn stream_receipts(database: &rusqlite::Connection) -> i64 {
         .unwrap()
 }
 
+fn installer_mutation(installation_id: Uuid, change: IdentityChangeV1) -> IdentityMutationV1 {
+    IdentityMutationV1 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        actor: PrincipalRefV1::trusted_control(
+            installation_id,
+            TrustedControlComponentV1::Installer,
+        ),
+        change,
+    }
+}
+
+fn provision_native_review_binding(
+    bundle: &HumanOwnedStartupBundle,
+    credentials: &PrivateFile,
+    owner: &PrincipalRefV1,
+) -> Result<()> {
+    let envelope: Value = serde_json::from_slice(credentials.bytes())
+        .context("synthetic technical credentials envelope invalid")?;
+    let credential_id = envelope["entries"]
+        .as_array()
+        .context("synthetic technical credentials entries absent")?
+        .iter()
+        .find(|entry| entry["tenant_id"] == TENANT && entry["role"] == "runner")
+        .and_then(|entry| entry["credential_id"].as_str())
+        .context("synthetic tenant runner credential_id absent")?;
+    let descriptor = bundle
+        .owner
+        .closure()
+        .sources
+        .iter()
+        .find(|source| source.tenant_id.as_deref() == Some(TENANT) && source.required_format == 15)
+        .context("synthetic native Store15 source absent")?;
+    let source = bundle.owner.source_token(descriptor.source_id)?;
+    let store = bundle
+        .stores
+        .get(&descriptor.source_id)
+        .context("synthetic native Store15 absent")?;
+    let mut command = crate::control::review_binding::tests::provision();
+    command.binding.tenant_id = TENANT.into();
+    command.policy.tenant_id = TENANT.into();
+    command.binding.credential_id = credential_id.into();
+    command.binding.control_namespace_uuid = descriptor.durable_namespace_id.to_string();
+    command.policy.control_namespace_uuid = command.binding.control_namespace_uuid.clone();
+    command.binding.closure_id = bundle.owner.closure().closure_id.to_string();
+    command.binding.closure_revision = bundle.owner.closure().closure_revision;
+    command.binding.closure_digest = bundle.owner.closure().closure_digest.clone();
+    command.binding.control_config_public_digest = bundle
+        .owner
+        .closure()
+        .configuration
+        .public_config_digest
+        .clone();
+    command.policy.organization_scope = "synthetic-org".into();
+    command.policy.owner = owner.clone();
+    command.policy.shares.clear();
+    command.policy.owner_permissions = vec![ReviewSessionPermissionV1::Content];
+    command.binding.session_binding_policy_digest = command.policy.digest()?;
+    let epoch = bundle.owner.try_write_epoch()?;
+    store.provision_review_binding(&epoch, &source, &command)?;
+    epoch.check()?;
+    Ok(())
+}
+
+fn provision_native_humans(
+    bundle: &HumanOwnedStartupBundle,
+    resource: &ResourceRefV1,
+) -> Result<(String, String)> {
+    let descriptor = bundle
+        .owner
+        .closure()
+        .sources
+        .iter()
+        .find(|source| source.tenant_id.as_deref() == Some(TENANT) && source.required_format == 15)
+        .context("synthetic native Store15 source absent")?;
+    let installation = descriptor.installation_id;
+    let source = bundle.owner.source_token(descriptor.source_id)?;
+    let store = bundle
+        .stores
+        .get(&descriptor.source_id)
+        .context("synthetic native Store15 absent")?;
+    let provision = |display_name: &str| -> Result<(PrincipalRefV1, String)> {
+        let principal = PrincipalRefV1::HumanLocal {
+            installation_id: installation.to_string(),
+            account_id: Uuid::new_v4().to_string(),
+        };
+        let bearer = generate_local_credential()?;
+        let epoch = bundle.owner.try_write_epoch()?;
+        store.provision_local_human_scoped(
+            &epoch,
+            &source,
+            &LocalHumanProvisionV1 {
+                version: 1,
+                mutations: [
+                    installer_mutation(
+                        installation,
+                        IdentityChangeV1::Account {
+                            expected_revision: 0,
+                            account: HumanAccountV1 {
+                                version: 1,
+                                principal: principal.clone(),
+                                display_name: display_name.into(),
+                                revision: 1,
+                                active: true,
+                            },
+                        },
+                    ),
+                    installer_mutation(
+                        installation,
+                        IdentityChangeV1::Credential {
+                            expected_revision: 0,
+                            binding: LocalCredentialV1 {
+                                version: 1,
+                                credential_id: Uuid::new_v4().to_string(),
+                                principal: principal.clone(),
+                                sha256_digest: hex::encode(Sha256::digest(bearer.as_bytes())),
+                                revision: 1,
+                                active: true,
+                                expires_at: None,
+                            },
+                        },
+                    ),
+                    installer_mutation(
+                        installation,
+                        IdentityChangeV1::Membership {
+                            expected_revision: 0,
+                            membership: MembershipV1 {
+                                version: 1,
+                                membership_id: Uuid::new_v4().to_string(),
+                                principal: principal.clone(),
+                                tenant_id: TENANT.into(),
+                                organization_scope: ORGANIZATION.into(),
+                                revision: 1,
+                                active: true,
+                                capabilities: [HumanCapabilityV1::ReadMetadata]
+                                    .into_iter()
+                                    .collect(),
+                            },
+                        },
+                    ),
+                ],
+            },
+        )?;
+        epoch.check()?;
+        Ok((principal, bearer))
+    };
+    let (owner, owner_bearer) = provision(OWNER_NAME)?;
+    let (_, reader_bearer) = provision(READER_NAME)?;
+    let epoch = bundle.owner.try_write_epoch()?;
+    store.mutate_identity_scoped(
+        &epoch,
+        &source,
+        &installer_mutation(
+            installation,
+            IdentityChangeV1::ResourceGrant {
+                expected_revision: 0,
+                grant: ResourceGrantV1 {
+                    version: 1,
+                    tenant_id: TENANT.into(),
+                    organization_scope: ORGANIZATION.into(),
+                    resource: resource.clone(),
+                    owner,
+                    revision: 1,
+                    active: true,
+                    shares: vec![],
+                },
+            },
+        ),
+    )?;
+    epoch.check()?;
+    Ok((owner_bearer, reader_bearer))
+}
+
 /// Revokes one local credential out of band, through the existing scoped
 /// writer, as the offline tool does with the control stopped. The running
 /// gateway did not make this change, so its next read finds a changed
@@ -169,19 +347,22 @@ async fn revoke_credential_out_of_band(state: &GatewayState, bearer: &str) {
         .mutate_identity_scoped(
             &epoch,
             &owned.sources[index],
-            &mutation(IdentityChangeV1::Credential {
-                expected_revision,
-                binding,
-            }),
+            &installer_mutation(
+                owned.owner.closure().installation_id,
+                IdentityChangeV1::Credential {
+                    expected_revision,
+                    binding,
+                },
+            ),
         )
         .unwrap();
     drop(access);
     drop(epoch);
 }
 
-/// A real owned gateway on Store15 with one session, its owner and a reader
-/// without any grant, the tenant and session policies installed by the owned
-/// control route, and the session revocation request ready to send.
+/// A real owned gateway on a fresh native Store15 with one session, its owner
+/// and a reader without any grant, the tenant and session policies installed
+/// by the owned control route, and the session revocation request ready to send.
 struct Journal {
     // Fields drop in declaration order: the fixture files, last, outlive the gateway.
     state: GatewayState,
@@ -194,7 +375,7 @@ struct Journal {
     owner: String,
     reader: String,
     connection: rusqlite::Connection,
-    _files: Box<dyn std::any::Any>,
+    _fixture: NativeFixture,
 }
 
 async fn journal() -> Journal {
@@ -202,18 +383,17 @@ async fn journal() -> Journal {
         kind: ResourceKindV1::Session,
         resource_id: Uuid::new_v4().to_string(),
     };
-    let declared = resource.resource_id.clone();
-    let mut files = Store::owned_control_fixture_with_legacy_setup_for_test(15, move |store| {
-        // A grant needs a preceding event for its exact Session.
-        let mut event = Event::new("fixture.egress-stream-session");
-        event.session_id = Some(declared);
-        event.source = "fixture".into();
-        event.provenance = "declared".into();
-        event.coverage = "generic".into();
-        store.append(event).unwrap();
-    });
-    let (bundle, credentials, tokens) = files.take_startup();
-    let (owner, reader) = provision_humans(&bundle, &resource).unwrap();
+    let fixture = NativeFixture::new_owned_local();
+    // A grant needs a preceding event for its exact Session.
+    let mut event = Event::new("fixture.egress-stream-session");
+    event.session_id = Some(resource.resource_id.clone());
+    event.source = "fixture".into();
+    event.provenance = "declared".into();
+    event.coverage = "generic".into();
+    fixture.seed_events(TENANT, vec![event]);
+    let (bundle, credentials, tokens) = fixture.owned_startup();
+    provision_native_review_binding(&bundle, &credentials, fixture.principal()).unwrap();
+    let (owner, reader) = provision_native_humans(&bundle, &resource).unwrap();
     let descriptor = bundle
         .owner
         .closure()
@@ -262,7 +442,7 @@ async fn journal() -> Journal {
         owner,
         reader,
         connection,
-        _files: Box::new(files),
+        _fixture: fixture,
     }
 }
 

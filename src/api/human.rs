@@ -2076,11 +2076,8 @@ async fn stream(
                 // closing gateway ends at once, and after the bound the last
                 // refusal ends the stream with its own class: `retry` for a busy
                 // owner lock, `contact_operator` for a persistent fault.
-                Err((status,Json(_error))) if owned && status == StatusCode::SERVICE_UNAVAILABLE && busy < OWNED_STREAM_BUSY_POLLS
+                Err((status, _)) if owned && status == StatusCode::SERVICE_UNAVAILABLE && busy < OWNED_STREAM_BUSY_POLLS
                     && state.owned_human.as_ref().is_some_and(|owned| owned.healthy()) => {
-                    // Test builds name the skipped refusal so a lane receipt keeps it.
-                    #[cfg(test)]
-                    eprintln!("Error: owned stream poll skipped {_error}");
                     busy += 1;
                 },
                 Err((_,Json(error))) => {
