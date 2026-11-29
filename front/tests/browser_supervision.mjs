@@ -83,17 +83,24 @@ async function stopStack(force = false) {
   }
 }
 
-async function closeChromium(browserContext, browserInstance) {
+async function closeBrowserResourcesWithin(browserContext, browserInstance, milliseconds) {
   const deadline = new AbortController();
   try {
     const failures = await Promise.race([
       closeBrowserResources(browserContext, browserInstance).catch(() => null),
-      wait(10000, null, { signal: deadline.signal }),
+      wait(milliseconds, null, { signal: deadline.signal }),
     ]);
     return failures?.length === 0;
   } finally {
     deadline.abort();
   }
+}
+
+async function closeChromium(browserContext, browserInstance) {
+  const contextClosed = !browserContext || await closeBrowserResourcesWithin(browserContext, null, 5000);
+  // Give the browser its own attempt even when closing the context timed out.
+  const browserClosed = !browserInstance || await closeBrowserResourcesWithin(null, browserInstance, browserContext ? 5000 : 10000);
+  return contextClosed && browserClosed;
 }
 
 async function stopAfterStartupFailure(reason, browserInstance) {
