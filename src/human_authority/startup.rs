@@ -3,7 +3,8 @@
 use super::*;
 use crate::{
     audit::{
-        AuditCapacityPolicyV1, ReviewStoreStartup, Store, WorkloadAuditPolicyV1,
+        AuditCapacityPolicyV1, NativeContentsPreflight, ReviewStoreStartup, Store,
+        WorkloadAuditPolicyV1,
         authentication::{
             AuthenticationAudit, AuthenticationAuditPolicyV1, AuthenticationCapacityPlanV1,
             AuthenticationReviewStartup,
@@ -372,6 +373,8 @@ pub(crate) struct OwnedStartupPreparation {
     sources: BTreeMap<Uuid, HumanOwnedSourceOptions>,
     require_native: bool,
     native16_limits: BTreeMap<Uuid, Source16EgressLimitsV1>,
+    /// The union preflight's read-only full content checks, by tenant source.
+    preflights: BTreeMap<Uuid, NativeContentsPreflight>,
 }
 
 impl OwnedStartupPreparation {
@@ -494,14 +497,16 @@ impl OwnedStartupPreparation {
             published.durable_bootstrap()?;
             owner.owner.revalidate()?;
         }
+        let mut preflights = BTreeMap::new();
         if require_native {
             for descriptor in &owner.closure().sources {
                 if descriptor.kind == HumanSourceKindV1::TenantStore {
                     let source = owner.source_token(descriptor.source_id)?;
-                    let _ = Store::preflight_native_review_startup(
+                    let preflight = Store::preflight_native_review_contents(
                         &source,
                         limits.get(&descriptor.source_id).copied(),
                     )?;
+                    preflights.insert(descriptor.source_id, preflight);
                 }
             }
         }
@@ -510,6 +515,7 @@ impl OwnedStartupPreparation {
             sources: request.sources,
             require_native,
             native16_limits: limits.clone(),
+            preflights,
         })
     }
 
@@ -563,6 +569,7 @@ impl OwnedStartupPreparation {
             self.sources,
             self.require_native,
             selected,
+            &self.preflights,
             check_preparation,
         );
         if result.is_err() {
@@ -578,6 +585,7 @@ impl HumanOwnedStartupBundle {
         mut options: BTreeMap<Uuid, HumanOwnedSourceOptions>,
         require_native: bool,
         selected: Option<Uuid>,
+        preflights: &BTreeMap<Uuid, NativeContentsPreflight>,
         check_preparation: impl Fn() -> Result<()>,
     ) -> Result<Self> {
         let mut opened = Vec::new();
@@ -599,17 +607,32 @@ impl HumanOwnedStartupBundle {
                         ..
                     },
                     HumanSourceKindV1::TenantStore,
-                ) => Opening::Store(Store::open_review_startup_with_origin(
-                    &descriptor.storage_binding.path(),
-                    descriptor
+                ) => {
+                    let path = descriptor.storage_binding.path();
+                    let tenant = descriptor
                         .tenant_id
                         .as_deref()
-                        .ok_or_else(|| anyhow::anyhow!("source tenant absent"))?,
-                    redactor.clone(),
-                    *max_events,
-                    &source,
-                    require_native,
-                )?),
+                        .ok_or_else(|| anyhow::anyhow!("source tenant absent"))?;
+                    Opening::Store(match preflights.get(&descriptor.source_id) {
+                        // The union preflight has just checked these contents.
+                        Some(preflight) => Store::open_review_startup_preflighted(
+                            &path,
+                            tenant,
+                            redactor.clone(),
+                            *max_events,
+                            &source,
+                            preflight,
+                        )?,
+                        None => Store::open_review_startup_with_origin(
+                            &path,
+                            tenant,
+                            redactor.clone(),
+                            *max_events,
+                            &source,
+                            require_native,
+                        )?,
+                    })
+                }
                 (
                     HumanOwnedSourceOptions::AuthenticationLedger {
                         redactor, policy, ..

@@ -70,6 +70,16 @@ enum Contents {
     /// before any effect.
     CatalogOnly,
 }
+/// Minted only by the union preflight, after its read-only full content check
+/// of one owned source. The opener that follows under the same owner then
+/// checks source, catalog and authority on its own read-only probe, and its
+/// writer checks the whole contents again before the Store exists: every
+/// opening still checks every byte before any effect, twice instead of three
+/// times.
+pub(crate) struct NativeContentsPreflight {
+    source: OwnedSourceToken,
+}
+
 impl OpeningAuthority<'_> {
     fn check(&self) -> anyhow::Result<()> {
         match self {
@@ -394,6 +404,7 @@ fn probe_review<T>(
     tenant: &str,
     authority: &OpeningAuthority<'_>,
     native16_limits: Option<Source16EgressLimitsV1>,
+    contents: Contents,
     observe: impl FnOnce(&Transaction<'_>, Option<&authority::AuthoritySnapshot>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     if let Some(limits) = native16_limits {
@@ -419,6 +430,7 @@ fn probe_review<T>(
                 tenant,
                 authority,
                 Some((source, limits)),
+                contents,
                 observe,
             )
         })();
@@ -440,7 +452,7 @@ fn probe_review<T>(
         backing.path(),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    probe_review_connection(probe, backing, tenant, authority, None, observe)
+    probe_review_connection(probe, backing, tenant, authority, None, contents, observe)
 }
 
 fn probe_review_connection<T>(
@@ -449,6 +461,7 @@ fn probe_review_connection<T>(
     tenant: &str,
     authority: &OpeningAuthority<'_>,
     native16: Option<(&OwnedSourceToken, Source16EgressLimitsV1)>,
+    contents: Contents,
     observe: impl FnOnce(&Transaction<'_>, Option<&authority::AuthoritySnapshot>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     probe.busy_timeout(std::time::Duration::ZERO)?;
@@ -460,7 +473,7 @@ fn probe_review_connection<T>(
                 &tx, backing, tenant, source, limits, false,
             )?)
         } else {
-            authority.verify(backing, &tx, tenant)?;
+            authority.verify_with(backing, &tx, tenant, contents)?;
             None
         };
         let result = observe(&tx, snapshot.as_ref())?;
@@ -534,12 +547,15 @@ fn prepared_review_state(tx: &Transaction<'_>) -> anyhow::Result<PreparedStoreSt
     })
 }
 
+/// `probe` is `Full` unless the union preflight has just checked these
+/// contents read-only under the same owner (`NativeContentsPreflight`).
 fn open_review(
     path: &Path,
     tenant: &str,
     redactor: Redactor,
     max_events: u64,
     authority: OpeningAuthority<'_>,
+    probe: Contents,
 ) -> anyhow::Result<Store> {
     validate_tenant_id(tenant)?;
     anyhow::ensure!(max_events <= i64::MAX as u64, "invalid audit capacity");
@@ -547,7 +563,7 @@ fn open_review(
     let (kind, format, ..) = authority.descriptor_fields();
     Store::validate_review_startup_profile(kind, format, None)?;
     let (backing, _initialization) = StoreStorage::open_existing(path)?;
-    probe_review(&backing, tenant, &authority, None, |_, _| Ok(()))?;
+    probe_review(&backing, tenant, &authority, None, probe, |_, _| Ok(()))?;
     let mut db = Connection::open_with_flags(
         backing.path(),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -1376,6 +1392,7 @@ impl Store {
             redactor,
             max_events,
             OpeningAuthority::Maintenance(token),
+            Contents::Full,
         )?;
         token.check()?;
         Ok(ReviewStoreMaintenance {
@@ -1398,6 +1415,18 @@ impl Store {
             }
             _ => Err(ReviewAuthorityFailure::Required.into()),
         }
+    }
+
+    /// The union preflight of one native tenant source, with the proof that
+    /// its whole contents were checked read-only under this owner.
+    pub(crate) fn preflight_native_review_contents(
+        source: &OwnedSourceToken,
+        limits: Option<Source16EgressLimitsV1>,
+    ) -> anyhow::Result<NativeContentsPreflight> {
+        Self::preflight_native_review_startup(source, limits)?;
+        Ok(NativeContentsPreflight {
+            source: source.clone(),
+        })
     }
 
     pub(crate) fn preflight_native_review_startup(
@@ -1469,7 +1498,14 @@ impl Store {
         } else {
             StoreStorage::open_existing(&path)?
         };
-        probe_review(&backing, tenant, &authority, limits, observe)
+        probe_review(
+            &backing,
+            tenant,
+            &authority,
+            limits,
+            Contents::Full,
+            observe,
+        )
     }
 
     pub(crate) fn open_review_startup_for_tenant(
@@ -1501,6 +1537,44 @@ impl Store {
         )
     }
 
+    /// The native Store15 opener after the union preflight of this exact
+    /// source: its read-only probe checks source, catalog and authority, and
+    /// its writer checks the whole contents before the Store exists.
+    pub(crate) fn open_review_startup_preflighted(
+        path: &Path,
+        tenant_id: &str,
+        redactor: Redactor,
+        max_events: u64,
+        source: &OwnedSourceToken,
+        preflight: &NativeContentsPreflight,
+    ) -> anyhow::Result<ReviewStoreStartup> {
+        // A proof for another source or owner is an argument refusal.
+        if !preflight.source.same_owner_and_source(source)
+            || source.descriptor().required_format != 15
+        {
+            return Err(ReviewAuthorityFailure::Required.into());
+        }
+        let authority = OpeningAuthority::Startup {
+            source,
+            require_native: true,
+        };
+        let store = open_review(
+            path,
+            tenant_id,
+            redactor,
+            max_events,
+            authority,
+            Contents::CatalogOnly,
+        )?;
+        source.revalidate_authority()?;
+        Ok(ReviewStoreStartup {
+            store,
+            source: source.clone(),
+            require_native: true,
+            first_native16: None,
+        })
+    }
+
     pub(crate) fn open_review_startup_with_preparation(
         path: &Path,
         tenant_id: &str,
@@ -1515,7 +1589,14 @@ impl Store {
             require_native,
         };
         let Some(preparation) = preparation else {
-            let store = open_review(path, tenant_id, redactor, max_events, authority)?;
+            let store = open_review(
+                path,
+                tenant_id,
+                redactor,
+                max_events,
+                authority,
+                Contents::Full,
+            )?;
             source.revalidate_authority()?;
             return Ok(ReviewStoreStartup {
                 store,
@@ -1551,9 +1632,14 @@ impl Store {
         validate_tenant_id(tenant_id)?;
         anyhow::ensure!(max_events <= i64::MAX as u64, "invalid audit capacity");
         let (backing, guard) = StoreStorage::open_for_native16_preflight(path)?;
-        let mut state = probe_review(&backing, tenant_id, &authority, Some(limits), |tx, _| {
-            prepared_review_state(tx)
-        })?;
+        let mut state = probe_review(
+            &backing,
+            tenant_id,
+            &authority,
+            Some(limits),
+            Contents::Full,
+            |tx, _| prepared_review_state(tx),
+        )?;
         // The immutable connection and raw main descriptor have both closed.
         let db = Connection::open_with_flags(
             backing.path(),

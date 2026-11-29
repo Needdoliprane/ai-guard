@@ -168,17 +168,30 @@ fn open_binding_store(
         anyhow::bail!("native tenant Store options are unavailable");
     };
     check()?;
-    let mut opening = Store::open_review_startup_with_origin(
-        &descriptor.storage_binding.path(),
-        descriptor
-            .tenant_id
-            .as_deref()
-            .context("native tenant is absent")?,
-        redactor.clone(),
-        *max_events,
-        source,
-        true,
-    )?;
+    let path = descriptor.storage_binding.path();
+    let tenant = descriptor
+        .tenant_id
+        .as_deref()
+        .context("native tenant is absent")?;
+    let mut opening = match preparation.preflights.get(&source.source_id()) {
+        // The union preflight has just checked these contents.
+        Some(preflight) => Store::open_review_startup_preflighted(
+            &path,
+            tenant,
+            redactor.clone(),
+            *max_events,
+            source,
+            preflight,
+        )?,
+        None => Store::open_review_startup_with_origin(
+            &path,
+            tenant,
+            redactor.clone(),
+            *max_events,
+            source,
+            true,
+        )?,
+    };
     opening.configure_owned_read_policies(capacity.clone(), workload.clone(), retention.clone())?;
     ensure!(
         chrono::Utc::now() >= opening.durable_wall_floor()?,

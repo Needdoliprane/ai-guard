@@ -231,7 +231,8 @@ pub(crate) use review_binding::{
     MAX_REVIEW_BINDING_RECORD_BYTES, Projection as ReviewBindingProjection, ReviewBindingRow,
 };
 pub(crate) use review_startup::{
-    ReviewStoreMaintenance, ReviewStoreMaintenanceWriter, ReviewStoreStartup,
+    NativeContentsPreflight, ReviewStoreMaintenance, ReviewStoreMaintenanceWriter,
+    ReviewStoreStartup,
 };
 #[cfg(test)]
 pub(crate) mod kubernetes_admission_state_tests;

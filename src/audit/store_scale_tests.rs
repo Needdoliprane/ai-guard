@@ -212,11 +212,13 @@ fn open_startup(
         )?)
     });
     let source = owner.source_token(source_id).unwrap();
-    phases.run("preflight", || {
-        Store::preflight_native_review_startup(&source, None)
+    let preflight = phases.run("preflight", || {
+        Store::preflight_native_review_contents(&source, None)
     });
     let mut startup = phases.run("open", || {
-        Store::open_review_startup_with_origin(&path, tenant, redactor, max_events, &source, true)
+        Store::open_review_startup_preflighted(
+            &path, tenant, redactor, max_events, &source, &preflight,
+        )
     });
     startup
         .configure_owned_read_policies(capacity, workload, retention)
@@ -254,8 +256,8 @@ fn owned_epochs_reuse_the_opening_validation_of_the_store() {
     phases.run("first_write", || started.write(vec![activity(8, 200)]));
     phases.run("second_read", || started.head());
     publish_report(&format!("small {}", phases.summary()));
-    // The opening checks the whole Store on the union preflight, the opener's
-    // read-only probe and its writer. Nothing held under an epoch checks it.
+    // The opening checks the whole Store on the union preflight, read-only,
+    // and in its writer. Nothing held under an epoch checks it.
     assert_eq!(
         [
             "preflight",
@@ -267,10 +269,56 @@ fn owned_epochs_reuse_the_opening_validation_of_the_store() {
             "second_read"
         ]
         .map(|name| phases.checks(name)),
-        [FULL, [2, 2, 2], NONE, NONE, NONE, NONE, NONE],
+        [FULL, FULL, NONE, NONE, NONE, NONE, NONE],
         "{}",
         phases.summary()
     );
+}
+
+#[test]
+fn a_union_preflight_proof_opens_only_its_own_source() {
+    let fixture = NativeFixture::new_owned_local();
+    let (request, _, _) = fixture.owned_request();
+    let a = fixture.source("A");
+    let Some(HumanOwnedSourceOptions::TenantStore {
+        redactor,
+        max_events,
+        ..
+    }) = request.sources.get(&a.source_id)
+    else {
+        panic!("fixture tenant options");
+    };
+    let owner = OwnedHumanSources::acquire(request.manifest, request.configuration).unwrap();
+    let source = owner.source_token(a.source_id).unwrap();
+    let other = owner.source_token(fixture.source("B").source_id).unwrap();
+    let foreign = Store::preflight_native_review_contents(&other, None).unwrap();
+    let refused = Store::open_review_startup_preflighted(
+        &a.storage_binding.path(),
+        "A",
+        redactor.clone(),
+        *max_events,
+        &source,
+        &foreign,
+    );
+    assert_eq!(
+        refused.err().and_then(|error| error
+            .downcast::<review_authority::ReviewAuthorityFailure>()
+            .ok()),
+        Some(review_authority::ReviewAuthorityFailure::Required)
+    );
+    // Without its own proof, the opener's read-only probe checks the whole
+    // contents again before its writer does.
+    let checks = content_check_probe::counts();
+    Store::open_review_startup_with_origin(
+        &a.storage_binding.path(),
+        "A",
+        redactor.clone(),
+        *max_events,
+        &source,
+        true,
+    )
+    .unwrap();
+    assert_eq!(checks_since(checks), [2, 2, 2]);
 }
 
 #[test]
@@ -678,7 +726,7 @@ fn assert_bounded(test: &str, phases: &Phases, filled: &BulkyFill, fill_checks: 
     }
     assert_eq!(
         ["preflight", "open", "wall_floor", "union_startup"].map(|name| phases.checks(name)),
-        [FULL, [2, 2, 2], NONE, [6, 6, 6]],
+        [FULL, FULL, NONE, [4, 4, 4]],
         "Error stage=opening_checks {report}"
     );
 }
