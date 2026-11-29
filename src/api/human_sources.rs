@@ -140,7 +140,20 @@ impl Drop for HumanOwnedUsage {
 /// and the epoch's own checks are unchanged, and no Store work starts before
 /// the epoch is held.
 pub(super) const WRITER_GATE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
-const WRITER_GATE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+pub(super) const WRITER_GATE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Whether a Store error is the zero-wait contention refusal (`Store.db`,
+/// SQLite busy/locked, or lease/capacity mutex). Any other error (invalid
+/// owner, schema, integrity, quota or IO fault) returns at once.
+pub(super) fn is_store_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<crate::audit::ReviewAccessFailure>()
+        == Some(&crate::audit::ReviewAccessFailure::Busy)
+}
+
+enum ReadAtFailure {
+    Busy,
+    Other((StatusCode, Json<Value>)),
+}
 /// Test builds count the busy polls of every writer, so a regression can wait
 /// until a writer is seen waiting.
 #[cfg(test)]
@@ -502,6 +515,64 @@ impl OwnedHumanGateway {
         Ok(result)
     }
 
+    /// Bounded retry for a writer's own read-only authentication/authorization
+    /// step when a concurrent stream poll or page read briefly holds the owner
+    /// gate or `Store.db` mutex. Never retries durable, integrity, stale
+    /// discovery or business failures, and always drops the read epoch before
+    /// sleeping. Ordinary GET/stream reads stay zero-wait via [`Self::read`].
+    fn read_for_writer<T>(
+        &self,
+        index: usize,
+        store: &Store,
+        mut work: impl FnMut(&crate::audit::HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> ApiResult<T> {
+        let deadline = std::time::Instant::now() + WRITER_GATE_WAIT;
+        loop {
+            self.check()?;
+            let source = self.sources.get(index).ok_or_else(unavailable)?;
+            let epoch = match self.owner.try_read_epoch() {
+                Ok(epoch) => epoch,
+                Err(crate::human_authority::HumanAuthorityFailure::GateBusy)
+                    if std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(
+                        WRITER_GATE_POLL
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    if matches!(
+                        error,
+                        crate::human_authority::HumanAuthorityFailure::OwnerInvalid
+                            | crate::human_authority::HumanAuthorityFailure::StorageBindingMismatch
+                            | crate::human_authority::HumanAuthorityFailure::ConfigurationMismatch
+                    ) {
+                        self.coverage.store(INVALID, Ordering::Release);
+                    }
+                    return Err(epoch_failure(error));
+                }
+            };
+            let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
+            match self.try_read_at(index, store, &access, &mut work) {
+                Ok(result) => {
+                    epoch.check().map_err(|_| unavailable())?;
+                    self.check()?;
+                    return Ok(result);
+                }
+                Err(ReadAtFailure::Busy) if std::time::Instant::now() < deadline => {
+                    drop(epoch);
+                    std::thread::sleep(
+                        WRITER_GATE_POLL
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                }
+                Err(ReadAtFailure::Busy) => return Err(busy()),
+                Err(ReadAtFailure::Other(error)) => return Err(error),
+            }
+        }
+    }
+
     fn read_at<T>(
         &self,
         index: usize,
@@ -531,18 +602,80 @@ impl OwnedHumanGateway {
         self.check()?;
         Ok(result)
     }
+
+    fn try_read_at<T>(
+        &self,
+        index: usize,
+        store: &Store,
+        access: &HumanSourceAccess<'_>,
+        work: impl FnOnce(&HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> Result<T, ReadAtFailure> {
+        self.check().map_err(ReadAtFailure::Other)?;
+        let expected = self
+            .discovery_generation(index)
+            .ok_or_else(|| ReadAtFailure::Other(unavailable()))?;
+        let map_store = |error: anyhow::Error| {
+            if is_store_busy(&error) {
+                ReadAtFailure::Busy
+            } else {
+                ReadAtFailure::Other(human::store_failure(error))
+            }
+        };
+        if store
+            .modern_discovery_generation(access)
+            .map_err(map_store)?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(ReadAtFailure::Other(unavailable()));
+        }
+        let result = work(access).map_err(map_store)?;
+        if store
+            .modern_discovery_generation(access)
+            .map_err(map_store)?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(ReadAtFailure::Other(unavailable()));
+        }
+        self.check().map_err(ReadAtFailure::Other)?;
+        Ok(result)
+    }
     pub(super) fn authenticate(
         &self,
         index: usize,
         store: &Store,
         digest: &[u8; 32],
     ) -> ApiResult<Option<VerifiedLocalCredentialV1>> {
+        self.authenticate_with_wait(index, store, digest, false)
+    }
+    pub(super) fn authenticate_for_writer(
+        &self,
+        index: usize,
+        store: &Store,
+        digest: &[u8; 32],
+    ) -> ApiResult<Option<VerifiedLocalCredentialV1>> {
+        self.authenticate_with_wait(index, store, digest, true)
+    }
+    fn authenticate_with_wait(
+        &self,
+        index: usize,
+        store: &Store,
+        digest: &[u8; 32],
+        wait_for_busy: bool,
+    ) -> ApiResult<Option<VerifiedLocalCredentialV1>> {
         if self.source(digest)? != Some(index) {
             return Err(unavailable());
         }
-        let verified = self.read(index, store, |access| {
-            store.modern_authenticate_local_digest(access, digest)
-        })?;
+        let verified = if wait_for_busy {
+            self.read_for_writer(index, store, |access| {
+                store.modern_authenticate_local_digest(access, digest)
+            })?
+        } else {
+            self.read(index, store, |access| {
+                store.modern_authenticate_local_digest(access, digest)
+            })?
+        };
         // A complete candidate was actually present at startup. Its removal
         // without an adopted writer makes discovery stale, not an absent key.
         if verified.is_none() {
@@ -572,6 +705,19 @@ impl OwnedHumanGateway {
         mode: ContextModeV1,
     ) -> ApiResult<AuthorizedScopeV1> {
         self.read(index, store, |access| {
+            store.modern_authorize_human_context(access, principal, membership, revision, mode)
+        })
+    }
+    pub(super) fn authorize_for_writer(
+        &self,
+        index: usize,
+        store: &Store,
+        principal: &PrincipalRefV1,
+        membership: &str,
+        revision: u64,
+        mode: ContextModeV1,
+    ) -> ApiResult<AuthorizedScopeV1> {
+        self.read_for_writer(index, store, |access| {
             store.modern_authorize_human_context(access, principal, membership, revision, mode)
         })
     }

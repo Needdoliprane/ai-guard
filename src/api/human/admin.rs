@@ -371,11 +371,11 @@ pub(super) async fn change_owned_membership(
         return Err(super::super::human_sources::unavailable());
     }
     let (mut parts, body) = request.into_parts();
-    let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
     let path = Path::<String>::from_request_parts(&mut parts, &state).await;
     let headers = parts.headers.clone();
     change_membership(
-        proof,
+        VerifiedWriterHuman(proof),
         State(state),
         headers,
         path,
@@ -391,7 +391,7 @@ pub(super) async fn change_owned_membership(
 /// same receipt; a different change under the same operation is a conflict.
 /// On the owned profile the change runs under the source's write epoch.
 pub(super) async fn change_membership(
-    proof: VerifiedHuman,
+    VerifiedWriterHuman(proof): VerifiedWriterHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
@@ -404,8 +404,8 @@ pub(super) async fn change_membership(
         .parse()
         .map_err(|_| invalid_membership_request())?;
     let selected = headers.clone();
-    run_human(&state, &proof, Some(&selected), move |state, proof| {
-        let (_, tenant, scope) = selected_context(&state, &proof, &headers)?;
+    run_human_writer(&state, &proof, Some(&selected), move |state, proof| {
+        let (_, tenant, scope) = selected_context_for_writer(&state, &proof, &headers)?;
         let store = tenant.store.sqlite_api()?;
         let receipt = match (&state.owned_human, &proof.source) {
             (Some(owned), HumanProofSource::Local(source)) => {
@@ -418,7 +418,7 @@ pub(super) async fn change_membership(
         };
         // The change bumped the authorization revision, so the selecting
         // context is no longer current: publication checks the credential.
-        reauthenticate(&state, &proof)?;
+        reauthenticate_for_writer(&state, &proof)?;
         Ok(Json(HumanMembershipChangeReceiptV1 {
             version: 1,
             operation_id: receipt.operation_id,
@@ -491,17 +491,23 @@ pub(super) async fn change_owned_grant(
         return Err(super::super::human_sources::unavailable());
     }
     let (mut parts, body) = request.into_parts();
-    let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
     let headers = parts.headers.clone();
     let (_, change) = grant_change_body(Request::from_parts(parts, body)).await?;
-    change_grant(proof, State(state), headers, Ok(Json(change))).await
+    change_grant(
+        VerifiedWriterHuman(proof),
+        State(state),
+        headers,
+        Ok(Json(change)),
+    )
+    .await
 }
 
 /// `POST /api/v1/human/admin/grants`: a delegated replacement of the shares
 /// of one existing grant of the context's organization. Durable with its
 /// audit before the receipt; exact replay returns the same receipt.
 pub(super) async fn change_grant(
-    proof: VerifiedHuman,
+    VerifiedWriterHuman(proof): VerifiedWriterHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
     body: Result<Json<HumanGrantChangeV1>, axum::extract::rejection::JsonRejection>,
@@ -512,8 +518,8 @@ pub(super) async fn change_grant(
         .parse()
         .map_err(|_| invalid_grant_request())?;
     let selected = headers.clone();
-    run_human(&state, &proof, Some(&selected), move |state, proof| {
-        let (_, tenant, scope) = selected_context(&state, &proof, &headers)?;
+    run_human_writer(&state, &proof, Some(&selected), move |state, proof| {
+        let (_, tenant, scope) = selected_context_for_writer(&state, &proof, &headers)?;
         let store = tenant.store.sqlite_api()?;
         let receipt = match (&state.owned_human, &proof.source) {
             (Some(owned), HumanProofSource::Local(source)) => {
@@ -524,7 +530,7 @@ pub(super) async fn change_grant(
                 .human_change_grant(&scope, &change)
                 .map_err(grant_change_failure)?,
         };
-        reauthenticate(&state, &proof)?;
+        reauthenticate_for_writer(&state, &proof)?;
         Ok(Json(HumanGrantChangeReceiptV1 {
             version: 1,
             operation_id: receipt.operation_id,

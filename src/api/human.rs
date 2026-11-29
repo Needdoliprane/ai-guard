@@ -487,6 +487,26 @@ impl VerifiedHuman {
         }
     }
 }
+impl VerifiedHuman {
+    async fn from_request_parts_for_writer(
+        parts: &mut Parts,
+        state: &GatewayState,
+    ) -> ApiResult<Self> {
+        let headers = parts.headers.clone();
+        state
+            .blocking_identity(move |state| authenticate_with_wait(&state, &headers, true))
+            .await
+    }
+}
+struct VerifiedWriterHuman(VerifiedHuman);
+impl FromRequestParts<GatewayState> for VerifiedWriterHuman {
+    type Rejection = (StatusCode, Json<Value>);
+    async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
+        VerifiedHuman::from_request_parts_for_writer(parts, state)
+            .await
+            .map(Self)
+    }
+}
 impl FromRequestParts<GatewayState> for VerifiedHuman {
     type Rejection = (StatusCode, Json<Value>);
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
@@ -497,6 +517,13 @@ impl FromRequestParts<GatewayState> for VerifiedHuman {
     }
 }
 fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<VerifiedHuman> {
+    authenticate_with_wait(state, headers, false)
+}
+fn authenticate_with_wait(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    wait_for_busy: bool,
+) -> ApiResult<VerifiedHuman> {
     if !state.valid_credentials {
         return Err(failure(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -527,9 +554,13 @@ fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<Verified
             )
         })?;
         let usage = owned.admit()?;
-        let credential = owned
-            .authenticate(source, state.tenants[source].store.sqlite_api()?, &digest)?
-            .ok_or_else(super::human_sources::unavailable)?;
+        let store = state.tenants[source].store.sqlite_api()?;
+        let credential = if wait_for_busy {
+            owned.authenticate_for_writer(source, store, &digest)?
+        } else {
+            owned.authenticate(source, store, &digest)?
+        }
+        .ok_or_else(super::human_sources::unavailable)?;
         return Ok(VerifiedHuman {
             credential: HumanAuthenticationProof {
                 principal: credential.principal,
@@ -735,17 +766,27 @@ pub(super) fn reject_control_collision(
     Ok(())
 }
 fn reauthenticate(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> {
+    reauthenticate_with_wait(state, proof, false)
+}
+fn reauthenticate_for_writer(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> {
+    reauthenticate_with_wait(state, proof, true)
+}
+fn reauthenticate_with_wait(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    wait_for_busy: bool,
+) -> ApiResult<()> {
     if let Some(owned) = &state.owned_human {
         let HumanProofSource::Local(source) = proof.source else {
             return Err(super::human_sources::unavailable());
         };
-        let verified = owned
-            .authenticate(
-                source,
-                state.tenants[source].store.sqlite_api()?,
-                &proof.digest,
-            )?
-            .ok_or_else(super::human_sources::unavailable)?;
+        let store = state.tenants[source].store.sqlite_api()?;
+        let verified = if wait_for_busy {
+            owned.authenticate_for_writer(source, store, &proof.digest)?
+        } else {
+            owned.authenticate(source, store, &proof.digest)?
+        }
+        .ok_or_else(super::human_sources::unavailable)?;
         if verified.principal != proof.credential.principal
             || verified.credential_id != proof.credential.credential_id
             || verified.revision != proof.credential.revision
@@ -898,6 +939,21 @@ fn selected_context(
     proof: &VerifiedHuman,
     headers: &HeaderMap,
 ) -> ApiResult<(Arc<RegisteredContext>, TenantState, AuthorizedScopeV1)> {
+    selected_context_with_wait(state, proof, headers, false)
+}
+fn selected_context_for_writer(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    headers: &HeaderMap,
+) -> ApiResult<(Arc<RegisteredContext>, TenantState, AuthorizedScopeV1)> {
+    selected_context_with_wait(state, proof, headers, true)
+}
+fn selected_context_with_wait(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    headers: &HeaderMap,
+    wait_for_busy: bool,
+) -> ApiResult<(Arc<RegisteredContext>, TenantState, AuthorizedScopeV1)> {
     let (context, tenant) = registered_context(state, proof, headers)?;
     let binding = &context.binding;
     let mut scope = if let Some(owned) = &state.owned_human {
@@ -907,14 +963,26 @@ fn selected_context(
         if tenant.tenant_id != state.tenants[source].tenant_id {
             return Err(super::human_sources::unavailable());
         }
-        owned.authorize(
-            source,
-            tenant.store.sqlite_api()?,
-            &proof.credential.principal,
-            &binding.membership_id,
-            binding.membership_revision,
-            binding.mode,
-        )?
+        let store = tenant.store.sqlite_api()?;
+        if wait_for_busy {
+            owned.authorize_for_writer(
+                source,
+                store,
+                &proof.credential.principal,
+                &binding.membership_id,
+                binding.membership_revision,
+                binding.mode,
+            )?
+        } else {
+            owned.authorize(
+                source,
+                store,
+                &proof.credential.principal,
+                &binding.membership_id,
+                binding.membership_revision,
+                binding.mode,
+            )?
+        }
     } else {
         tenant
             .store
@@ -957,6 +1025,33 @@ where
     T: Send + 'static,
     F: FnOnce(GatewayState, VerifiedHuman) -> ApiResult<T> + Send + 'static,
 {
+    run_human_with_wait(state, proof, headers, false, operation).await
+}
+
+async fn run_human_writer<T, F>(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    headers: Option<&HeaderMap>,
+    operation: F,
+) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(GatewayState, VerifiedHuman) -> ApiResult<T> + Send + 'static,
+{
+    run_human_with_wait(state, proof, headers, true, operation).await
+}
+
+async fn run_human_with_wait<T, F>(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    headers: Option<&HeaderMap>,
+    wait_for_busy: bool,
+    operation: F,
+) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(GatewayState, VerifiedHuman) -> ApiResult<T> + Send + 'static,
+{
     let usage = state
         .owned_human
         .as_ref()
@@ -984,7 +1079,7 @@ where
         true,
         move || {
             let _usage = usage;
-            reauthenticate(&state, &proof)?;
+            reauthenticate_with_wait(&state, &proof, wait_for_busy)?;
             operation(state, proof)
         },
     )
@@ -1154,12 +1249,12 @@ pub(super) async fn session_launch_prepare(
         return Err(super::human_sources::unavailable());
     }
     let (mut parts, body) = request.into_parts();
-    let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
     let headers = parts.headers.clone();
     let prepare = session_prepare_body(Request::from_parts(parts, body)).await?;
     let selected = headers.clone();
-    run_human(&state, &proof, Some(&headers), move |state, proof| {
-        let (_, tenant, scope) = selected_context(&state, &proof, &selected)?;
+    run_human_writer(&state, &proof, Some(&headers), move |state, proof| {
+        let (_, tenant, scope) = selected_context_for_writer(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human
@@ -1213,12 +1308,12 @@ pub(super) async fn session_launch(
         return Err(super::human_sources::unavailable());
     }
     let (mut parts, body) = request.into_parts();
-    let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
     let headers = parts.headers.clone();
     let launch = session_launch_body(Request::from_parts(parts, body)).await?;
     let selected = headers.clone();
-    run_human(&state, &proof, Some(&headers), move |state, proof| {
-        let (_, tenant, scope) = selected_context(&state, &proof, &selected)?;
+    run_human_writer(&state, &proof, Some(&headers), move |state, proof| {
+        let (_, tenant, scope) = selected_context_for_writer(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human
@@ -1301,12 +1396,12 @@ pub(super) async fn session_message_send(
         return Err(super::human_sources::unavailable());
     }
     let (mut parts, body) = request.into_parts();
-    let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
     let headers = parts.headers.clone();
     let message = session_message_body(Request::from_parts(parts, body)).await?;
     let selected = headers.clone();
-    run_human(&state, &proof, Some(&headers), move |state, proof| {
-        let (_, tenant, scope) = selected_context(&state, &proof, &selected)?;
+    run_human_writer(&state, &proof, Some(&headers), move |state, proof| {
+        let (_, tenant, scope) = selected_context_for_writer(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human

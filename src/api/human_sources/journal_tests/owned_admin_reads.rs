@@ -20,15 +20,17 @@ fn grant(fixture: &Fixture, capabilities: &[HumanCapabilityV1]) {
 }
 
 /// Native owned Store15 helpers using `NativeFixture` (`Store::create_fresh_owned_tenant`)
-/// and `TrustedControl` (`Installer`) scoped mutations.
+/// and `TrustedControl` (`Installer`) scoped mutations. Taking `&NativeOpened`
+/// lets a test seed everything under one startup incarnation instead of
+/// reopening the entire union on every helper call.
 fn native_grant(
-    fixture: &crate::human_authority::native_fixture::NativeFixture,
+    opened: &crate::human_authority::native_fixture::NativeOpened,
+    principal: &PrincipalRefV1,
     capabilities: &[HumanCapabilityV1],
 ) {
-    let opened = fixture.open();
     let mut members = opened.read("B", |store, access| {
         store
-            .identity_memberships_scoped(access, fixture.principal())
+            .identity_memberships_scoped(access, principal)
             .unwrap()
     });
     assert_eq!(members.len(), 1);
@@ -49,14 +51,15 @@ fn native_grant(
 /// through the scoped `TrustedControl` installer writer. Each state is reached
 /// by a real revision after an active creation.
 fn native_seed_member(
-    fixture: &crate::human_authority::native_fixture::NativeFixture,
+    opened: &crate::human_authority::native_fixture::NativeOpened,
+    owner_principal: &PrincipalRefV1,
     organization: &str,
     account_active: bool,
     membership_active: bool,
 ) -> MembershipV1 {
     let PrincipalRefV1::HumanLocal {
         installation_id, ..
-    } = fixture.principal()
+    } = owner_principal
     else {
         panic!("fixture must retain its local human identity");
     };
@@ -64,7 +67,6 @@ fn native_seed_member(
         installation_id: installation_id.clone(),
         account_id: uuid::Uuid::new_v4().to_string(),
     };
-    let opened = fixture.open();
     let mut account = HumanAccountV1 {
         version: 1,
         principal: principal.clone(),
@@ -122,12 +124,11 @@ fn native_seed_member(
 }
 
 fn native_seed_event(
-    fixture: &crate::human_authority::native_fixture::NativeFixture,
+    opened: &crate::human_authority::native_fixture::NativeOpened,
     tenant: &str,
     resource: &str,
     owner: &PrincipalRefV1,
 ) {
-    let opened = fixture.open();
     let mut event = Event::new("fixture.owned-journal");
     event.session_id = Some(resource.into());
     event.data = json!({"private_note": "synthetic-private-journal-content"});
@@ -157,9 +158,11 @@ fn native_seed_delegated_membership(
     fixture: &crate::human_authority::native_fixture::NativeFixture,
 ) -> MembershipV1 {
     use HumanCapabilityV1 as C;
-    let membership = native_seed_member(fixture, "synthetic-org", true, true);
+    let opened = fixture.open();
+    let membership = native_seed_member(&opened, fixture.principal(), "synthetic-org", true, true);
     native_grant(
-        fixture,
+        &opened,
+        fixture.principal(),
         &[
             C::ReadMetadata,
             C::ReadTenantMetadata,
@@ -219,27 +222,37 @@ async fn owned_sources_serve_the_summary_memberships_and_configuration() {
     let fixture = NativeFixture::new_owned_local();
     // Besides the reader: a withdrawn membership, an active membership whose
     // account is deactivated, and a member of another organization.
-    let organization = fixture.open().read("B", |store, access| {
-        store
-            .identity_memberships_scoped(access, fixture.principal())
-            .unwrap()[0]
-            .organization_scope
-            .clone()
-    });
-    native_seed_member(&fixture, &organization, true, false);
-    native_seed_member(&fixture, &organization, false, true);
-    native_seed_member(&fixture, "synthetic-other-organization", true, true);
-    native_grant(
-        &fixture,
-        &[
-            C::ReadMetadata,
-            C::ReadTenantMetadata,
-            C::ReadBrokerRegistry,
-            C::ReadWorkerRegistry,
-            C::ReadMemberships,
-            C::ReadConfiguration,
-        ],
-    );
+    {
+        let opened = fixture.open();
+        let organization = opened.read("B", |store, access| {
+            store
+                .identity_memberships_scoped(access, fixture.principal())
+                .unwrap()[0]
+                .organization_scope
+                .clone()
+        });
+        native_seed_member(&opened, fixture.principal(), &organization, true, false);
+        native_seed_member(&opened, fixture.principal(), &organization, false, true);
+        native_seed_member(
+            &opened,
+            fixture.principal(),
+            "synthetic-other-organization",
+            true,
+            true,
+        );
+        native_grant(
+            &opened,
+            fixture.principal(),
+            &[
+                C::ReadMetadata,
+                C::ReadTenantMetadata,
+                C::ReadBrokerRegistry,
+                C::ReadWorkerRegistry,
+                C::ReadMemberships,
+                C::ReadConfiguration,
+            ],
+        );
+    }
     let (bundle, credentials, tokens) = fixture.owned_startup();
     let state = GatewayState::for_owned_human_sources(
         bundle,
@@ -2240,16 +2253,21 @@ async fn owned_stream_ends_with_context_revoked_after_a_delegated_grant_change()
     use crate::human_authority::native_fixture::NativeFixture;
     use HumanCapabilityV1 as C;
     let fixture = NativeFixture::new_owned_local();
-    let member = native_seed_member(&fixture, "synthetic-org", true, true);
-    native_grant(
-        &fixture,
-        &[C::ReadMetadata, C::ManageGrants, C::ReadMemberships],
-    );
     let resource = ResourceRefV1 {
         kind: ResourceKindV1::Session,
         resource_id: "owned-stream-grant-session".into(),
     };
-    native_seed_event(&fixture, "B", &resource.resource_id, fixture.principal());
+    let member = {
+        let opened = fixture.open();
+        let member = native_seed_member(&opened, fixture.principal(), "synthetic-org", true, true);
+        native_grant(
+            &opened,
+            fixture.principal(),
+            &[C::ReadMetadata, C::ManageGrants, C::ReadMemberships],
+        );
+        native_seed_event(&opened, "B", &resource.resource_id, fixture.principal());
+        member
+    };
     stream_ends_after_online_change(fixture, OnlineChange::Grant(resource, member.principal)).await;
 }
 
