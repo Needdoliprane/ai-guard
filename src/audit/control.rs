@@ -702,22 +702,9 @@ fn validate_projections(
     overlay.finish(db)?;
     super::identity::validate(db)?;
     for (table, query) in TABLE_QUERIES {
-        let mut statement = db.prepare(query)?;
-        let count = statement.column_count();
-        let rows = statement
-            .query_map([], |row| {
-                (0..count)
-                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let expected_rows = expected
-            .remove(table)
-            .context("missing reconstruction")?
-            .into_values()
-            .collect::<Vec<_>>();
+        let rows = expected.remove(table).context("missing reconstruction")?;
         anyhow::ensure!(
-            rows == expected_rows,
+            projection_matches(db, table, query, rows, native_e2.is_some())?,
             "control projection differs from audit: {table}"
         );
     }
@@ -735,6 +722,130 @@ fn validate_projections(
     }
     super::egress::validate(db)?;
     Ok(())
+}
+
+fn projection_matches(
+    db: &Connection,
+    table: &str,
+    query: &str,
+    expected: TableRows,
+    native_e2: bool,
+) -> anyhow::Result<bool> {
+    let mut statement = db.prepare(query)?;
+    if native_e2 {
+        let columns = statement.column_names().collect::<Vec<_>>();
+        return native_projection_matches(db, table, &columns, expected);
+    }
+    let width = statement.column_count();
+    let mut rows = statement.query([])?;
+    for values in expected.values() {
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        if values.len() != width {
+            return Ok(false);
+        }
+        for (index, value) in values.iter().enumerate() {
+            if row.get_ref(index)? != rusqlite::types::ValueRef::from(value) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(rows.next()?.is_none())
+}
+
+/// The native catalogue and UTF-8 encoding have been checked on this transaction.
+/// Use physical rows throughout so a sort or index lookup cannot read an unchecked key.
+fn native_projection_matches(
+    db: &Connection,
+    table: &str,
+    columns: &[&str],
+    mut expected: TableRows,
+) -> anyhow::Result<bool> {
+    use rusqlite::types::{Value, ValueRef};
+
+    let count = i64::try_from(expected.len())?;
+    let limit = count
+        .checked_add(1)
+        .context("projection row count overflow")?;
+    let count_matches: bool = db.query_row(
+        &format!("SELECT COUNT(*)=?1 FROM (SELECT 1 FROM main.{table} NOT INDEXED LIMIT ?2)"),
+        [count, limit],
+        |row| row.get(0),
+    )?;
+    if !count_matches || expected.is_empty() {
+        return Ok(count_matches);
+    }
+    let key = columns.first().context("projection key missing")?;
+    let max_key = expected
+        .keys()
+        .map(String::len)
+        .max()
+        .context("projection key missing")?;
+    let mut keys = db.prepare(&format!(
+        "SELECT rowid, CASE WHEN typeof({key})='integer' THEN {key}
+          WHEN typeof({key})='text' AND octet_length({key})<=?1 THEN {key} END
+         FROM main.{table} NOT INDEXED"
+    ))?;
+    let parameters = (1..=columns.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>();
+    let shapes = columns
+        .iter()
+        .zip(&parameters)
+        .map(|(column, parameter)| {
+            format!(
+                "typeof({column})=typeof({parameter}) AND \
+                 octet_length({column}) IS octet_length({parameter})"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    // CASE is lazy. Direct octet_length(column) uses the SQLite record header before
+    // comparing any stored values. IS preserves NULL and the checked storage classes.
+    let mut compare = db.prepare(&format!(
+        "SELECT CASE WHEN {shapes} THEN ({}) IS ({}) END FROM main.{table} NOT INDEXED WHERE rowid=?{}",
+        columns.join(","),
+        parameters.join(","),
+        columns.len() + 1,
+    ))?;
+    let mut rows = keys.query([i64::try_from(max_key)?])?;
+    while let Some(row) = rows.next()? {
+        let values = match row.get_ref(1)? {
+            ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|key| expected.remove(key)),
+            ValueRef::Integer(1) => expected.remove("1"),
+            _ => None,
+        };
+        let Some(values) = values else {
+            return Ok(false);
+        };
+        let rowid = Value::Integer(row.get(0)?);
+        let parameters = rusqlite::params_from_iter(values.iter().chain([&rowid]));
+        let matches: Option<bool> = compare.query_row(parameters, |row| row.get(0))?;
+        if !matches.with_context(|| {
+            format!("control projection cell type or byte length differs from audit: {table}")
+        })? {
+            return Ok(false);
+        }
+    }
+    Ok(expected.is_empty())
+}
+
+#[cfg(all(test, unix))]
+impl Store {
+    pub(crate) fn append_native16_worker_admission_for_test(
+        tx: &Transaction<'_>,
+    ) -> anyhow::Result<()> {
+        let namespace: String = tx.query_row(
+            "SELECT namespace_uuid FROM control_meta WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        native16_worker_tests::append_admission(tx, &namespace, |_| Ok(()))?;
+        Ok(())
+    }
 }
 
 /// Replay the inherited projections on the read transaction that verified the E2 genesis.

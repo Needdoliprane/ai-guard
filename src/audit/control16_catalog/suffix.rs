@@ -132,19 +132,41 @@ fn verified_audit_prefix_with(
     limits: Source16EgressLimitsV1,
     source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
 ) -> anyhow::Result<AuthorityReceiptV1> {
-    // The full catalogue validator reads inherited genesis records. First
-    // admit only the ordinary events table using its metadata and check every
-    // stored payload before either the catalogue or the Owner decodes one.
-    let events_sql: String = tx.query_row(
-        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='events' AND tbl_name='events'",
-        [], |row| row.get(0),
-    )?;
-    exact(
-        normalized_native16_inherited_schema(&events_sql)
-            == normalized_native16_inherited_schema(EVENTS_SCHEMA),
-    )?;
+    // Both the catalogue and the Owner read the inherited genesis. Admit its
+    // ordinary tables before applying byte guards to physical columns.
+    let (_, _, control_meta_sql) = control::SCHEMA
+        .into_iter()
+        .find(|(_, name, _)| *name == "control_meta")
+        .ok_or(SuffixFailure::ProjectionMismatch)?;
+    for (table, expected) in [
+        ("events", EVENTS_SCHEMA),
+        ("control_meta", control_meta_sql),
+    ] {
+        let sql: String = tx.query_row(
+            "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?1 AND tbl_name=?1",
+            [table],
+            |row| row.get(0),
+        )?;
+        exact(
+            normalized_native16_inherited_schema(&sql)
+                == normalized_native16_inherited_schema(expected),
+        )?;
+    }
     let encoding: String = tx.query_row("PRAGMA main.encoding", [], |row| row.get(0))?;
     exact(encoding == "UTF-8")?;
+    let bounded_genesis: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM main.control_meta NOT INDEXED LIMIT 1 OFFSET 1)
+            AND EXISTS(SELECT 1 FROM main.control_meta NOT INDEXED WHERE singleton=1
+                AND typeof(namespace_uuid)='text' AND octet_length(namespace_uuid)=36
+                AND typeof(genesis_seq)='integer'
+                AND typeof(genesis_hash)='text' AND octet_length(genesis_hash)=64)",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        bounded_genesis,
+        "native E2 control genesis projection has invalid storage bounds"
+    );
     // A retained chain may verify cryptographically with archived gaps. Until
     // archived records are replayed, such a chain cannot establish inactivity.
     // SQLite can count the bytes of a direct column without loading its text.
