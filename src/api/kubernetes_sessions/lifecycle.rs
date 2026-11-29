@@ -186,17 +186,11 @@ async fn protocol(SessionBroker(broker): SessionBroker, request: Request) -> Api
     }
     broker
         .blocking(|tenant, identity, redactor| {
-            let identity = tenant
+            let (identity, effects_installed) = tenant
                 .store
                 .sqlite_api()?
-                .broker_authenticated_identity(&identity)
+                .kubernetes_session_protocol_identity(&identity)
                 .map_err(|e| failure(&tenant.store, e))?;
-            if ![11, 12, 13].contains(&identity.schema_version) {
-                return Err(failure(
-                    &tenant.store,
-                    KubernetesSessionReservationFailureV2::MigrationRequired.into(),
-                ));
-            }
             output(
                 StatusCode::OK,
                 &SessionProtocolV2 {
@@ -204,7 +198,7 @@ async fn protocol(SessionBroker(broker): SessionBroker, request: Request) -> Api
                     identity,
                     reservation_policy_configured: tenant.session_reservation_policy.is_some(),
                     recovery_policy_configured: tenant.session_recovery_policy.is_some(),
-                    effects_available: tenant.session_effect_policy.is_some(),
+                    effects_available: effects_installed && tenant.session_effect_policy.is_some(),
                 },
                 &redactor,
             )

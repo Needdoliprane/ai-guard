@@ -1110,7 +1110,7 @@ impl Store {
         &self,
         identity: &BrokerIdentityV1,
     ) -> anyhow::Result<BrokerIdentityViewV1> {
-        self.broker_authenticated_identity_with_access(None, identity)
+        self.with_authenticated_broker_identity(None, identity, |_, view| Ok(view))
     }
     // Scoped authorization variant; production wiring pending.
     #[allow(dead_code)]
@@ -1119,13 +1119,30 @@ impl Store {
         access: &HumanSourceAccess<'_>,
         identity: &BrokerIdentityV1,
     ) -> anyhow::Result<BrokerIdentityViewV1> {
-        self.broker_authenticated_identity_with_access(Some(access), identity)
+        self.with_authenticated_broker_identity(Some(access), identity, |_, view| Ok(view))
     }
-    fn broker_authenticated_identity_with_access(
+
+    pub(crate) fn kubernetes_session_protocol_identity(
+        &self,
+        identity: &BrokerIdentityV1,
+    ) -> anyhow::Result<(BrokerIdentityViewV1, bool)> {
+        use crate::control::kubernetes_session::KubernetesSessionReservationFailureV2;
+
+        self.with_authenticated_broker_identity(None, identity, |tx, view| {
+            if ![11, 12, 13].contains(&view.schema_version) {
+                return Err(KubernetesSessionReservationFailureV2::MigrationRequired.into());
+            }
+            let effects_installed = super::kubernetes_session::effects::enabled(tx)?;
+            Ok((view, effects_installed))
+        })
+    }
+
+    fn with_authenticated_broker_identity<T>(
         &self,
         access: Option<&HumanSourceAccess<'_>>,
         identity: &BrokerIdentityV1,
-    ) -> anyhow::Result<BrokerIdentityViewV1> {
+        read: impl FnOnce(&CheckedTransaction<'_>, BrokerIdentityViewV1) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let mut db = self
             .db
             .lock()
@@ -1168,8 +1185,9 @@ impl Store {
             binding_revision: identity.binding_revision(),
             grant_revision: identity.grant_revision(),
         };
+        let result = read(&tx, view)?;
         self.commit_authorized(tx, &clock)?;
-        Ok(view)
+        Ok(result)
     }
 
     /// Immutable ownership is historical provenance, never execution permission.
