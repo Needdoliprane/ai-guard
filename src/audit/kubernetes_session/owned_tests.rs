@@ -123,6 +123,22 @@ pub(crate) fn enroll_bearer(
     })
 }
 
+/// Provider arguments committed by the fixture profile. A handoff must carry
+/// exactly these: the profile keeps only their digest.
+pub(crate) const INVOCATION_ARGS: [&str; 11] = [
+    "exec",
+    "--client",
+    "codex",
+    "--auth-mode",
+    "api",
+    "--transport",
+    "batch",
+    "--preset-version",
+    "1",
+    "--prompt",
+    "public owned session fixture",
+];
+
 pub(crate) fn intent(
     installation_id: Uuid,
     control_namespace_uuid: Uuid,
@@ -161,20 +177,7 @@ pub(crate) fn intent(
             model: ChoiceSource::Cli,
         },
     };
-    let args = [
-        "exec",
-        "--client",
-        "codex",
-        "--auth-mode",
-        "api",
-        "--transport",
-        "batch",
-        "--preset-version",
-        "1",
-        "--prompt",
-        "public owned session fixture",
-    ]
-    .map(str::to_owned);
+    let args = INVOCATION_ARGS.map(str::to_owned);
     let profile = KubernetesSessionProfileV2::build(
         &broker.authority,
         &binding,

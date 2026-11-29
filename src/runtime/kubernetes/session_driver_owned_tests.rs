@@ -472,21 +472,19 @@ async fn owned_driver_attaches_once_carries_one_start_frame_then_settles_the_sam
     // frame, then the end of stdin and the worker's exit.
     let _egress = channel.take_egress();
     let (mut sender, mut events, _) = channel.split();
-    let args: Vec<String> = [
-        "exec",
-        "--client",
-        "codex",
-        "--auth-mode",
-        "api",
-        "--transport",
-        "batch",
-        "--preset-version",
-        "1",
-        "--prompt",
-        "public session fixture",
-    ]
-    .map(str::to_owned)
-    .to_vec();
+    // The invocation committed by the fixture profile, checked against its
+    // digest before the handoff carries it.
+    let args: Vec<String> = fixture::INVOCATION_ARGS.map(str::to_owned).to_vec();
+    intent
+        .profile()
+        .verify_invocation(
+            crate::runtime::kubernetes::session_profile::KubernetesSessionInvocationV2::new(
+                crate::provider::BOOTSTRAP_PROGRAM,
+                &args,
+            )
+            .map_err(failed)?,
+        )
+        .map_err(failed)?;
     let archive = tar::Builder::new(Vec::new()).into_inner()?;
     let handoff = HandoffV3::new(
         intent.profile(),
@@ -502,26 +500,29 @@ async fn owned_driver_attaches_once_carries_one_start_frame_then_settles_the_sam
         .await
         .map_err(failed)?;
     sender.send_archive(&archive).await.map_err(failed)?;
-    assert!(matches!(
-        next_event(&mut events).await?,
-        WorkerEventV3::Control(WorkerControlV3::Imported(_))
-    ));
+    let event = next_event(&mut events).await?;
+    assert!(
+        matches!(event, WorkerEventV3::Control(WorkerControlV3::Imported(_))),
+        "expected Imported, got {event:?}"
+    );
     sender
         .send_control(BrokerControlV3::Start)
         .await
         .map_err(failed)?;
-    assert!(matches!(
-        next_event(&mut events).await?,
-        WorkerEventV3::Control(WorkerControlV3::Started)
-    ));
+    let event = next_event(&mut events).await?;
+    assert!(
+        matches!(event, WorkerEventV3::Control(WorkerControlV3::Started)),
+        "expected Started, got {event:?}"
+    );
     sender
         .send_control(BrokerControlV3::StdinClose)
         .await
         .map_err(failed)?;
-    assert!(matches!(
-        next_event(&mut events).await?,
-        WorkerEventV3::Control(WorkerControlV3::Exited(_))
-    ));
+    let event = next_event(&mut events).await?;
+    assert!(
+        matches!(event, WorkerEventV3::Control(WorkerControlV3::Exited(_))),
+        "expected Exited, got {event:?}"
+    );
     assert!(
         attach::watched(events.next())
             .await
