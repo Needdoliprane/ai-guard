@@ -1,7 +1,11 @@
 use super::*;
 use crate::human_authority::migration::tests::Fixture;
 use rusqlite::{Connection, OpenFlags};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::Path,
+};
 
 const MAX_EVENTS: u64 = 10_000;
 
@@ -190,6 +194,101 @@ fn store16_head(path: &Path) -> Result<(i64, String, i64, String)> {
     ))
 }
 
+#[derive(PartialEq, Eq)]
+struct SqliteFixtureEntry {
+    suffix: &'static str,
+    identity: (u64, u64),
+    modified: (i64, i64),
+    changed: (i64, i64),
+    content: [u8; 32],
+}
+
+fn sqlite_fixture_entries(path: &Path) -> Result<Vec<SqliteFixtureEntry>> {
+    use sha2::{Digest, Sha256};
+    let mut entries = Vec::new();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let facts = match fs::symlink_metadata(&name) {
+            Ok(facts) => facts,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        assert!(facts.is_file());
+        entries.push(SqliteFixtureEntry {
+            suffix,
+            identity: (facts.dev(), facts.ino()),
+            modified: (facts.mtime(), facts.mtime_nsec()),
+            changed: (facts.ctime(), facts.ctime_nsec()),
+            content: Sha256::digest(fs::read(&name)?).into(),
+        });
+    }
+    Ok(entries)
+}
+
+#[test]
+fn native_store16_cold_preflight_preserves_the_main_and_all_companion_names() -> Result<()> {
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 1,
+        max_retained_flows: 2,
+    };
+    for case in ["delete", "wal", "-wal", "-shm", "-journal"] {
+        let (_temporary, directory) = private_directory()?;
+        let store = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
+        let path = store.storage_binding.path();
+        let source_id = store.source_id;
+        match case {
+            "wal" => {
+                // Set up a real, cleanly closed WAL main before recording the baseline.
+                let setup = Connection::open_with_flags(
+                    &path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?;
+                let mode: String =
+                    setup.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+                assert_eq!(mode, "wal");
+                setup.close().map_err(|(_, error)| error)?;
+            }
+            "delete" => {}
+            suffix => {
+                let name = format!("{}{suffix}", store.storage_binding.file_name);
+                directory.persistent_create(&name, b"retained fixture companion")?;
+            }
+        }
+        let union = StartupTestUnion::new(&directory, vec![store], None)?;
+        // Observe the original namespace exclusively through the filesystem.
+        let before = sqlite_fixture_entries(&path)?;
+        let expected_header = if case == "wal" { [2, 2] } else { [1, 1] };
+        assert_eq!(fs::read(&path)?[18..20], expected_header);
+        assert_eq!(before.len(), if case.starts_with('-') { 2 } else { 1 });
+        let Err(error) = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+            union.request()?,
+            &BTreeMap::from([(source_id, limits)]),
+        ) else {
+            anyhow::bail!("SQLite16 cold preflight returned a writer");
+        };
+        match case {
+            "delete" => assert_eq!(
+                error.downcast_ref(),
+                Some(&NativeStore16StartupRefusal::WriterUnavailable)
+            ),
+            "wal" => assert_eq!(
+                error.to_string(),
+                "native SQLite16 preflight requires a cold rollback SQLite16 header"
+            ),
+            _ => assert_eq!(
+                error.to_string(),
+                "native SQLite16 preflight requires absent SQLite companions"
+            ),
+        }
+        assert!(
+            sqlite_fixture_entries(&path)? == before,
+            "SQLite namespace changed for {case}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn native_store16_preflight_checks_every_tenant_before_any_writer() -> Result<()> {
     let (_temporary, directory) = private_directory()?;
@@ -246,6 +345,49 @@ fn native_store16_preflight_checks_every_tenant_before_any_writer() -> Result<()
         assert_eq!(store16_head(path)?, before[i]);
         assert_eq!(fs::read(path)?, files[i]);
     }
+    Ok(())
+}
+
+#[test]
+fn native_store16_bounds_event_bytes_before_decoding_the_source_anchor() -> Result<()> {
+    let (_temporary, directory) = private_directory()?;
+    let installation = Uuid::new_v4();
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 1,
+        max_retained_flows: 2,
+    };
+    let source = fresh_store16(&directory, "A", installation, limits)?;
+    let path = source.storage_binding.path();
+    let source_id = source.source_id;
+    {
+        let mut fixture = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let tx = fixture.transaction()?;
+        let payload = serde_json::to_string(&"x".repeat(128 * 1024))?;
+        assert_eq!(tx.execute(
+            "UPDATE events SET payload=?1 WHERE seq=1 OR kind='control.identity.human_rights.genesis'",
+            [payload],
+        )?, 2);
+        assert_eq!(tx.execute(
+            "UPDATE quota SET bytes=(SELECT SUM(length(CAST(payload AS BLOB))) FROM events) WHERE id=1", [],
+        )?, 1);
+        tx.commit()?;
+    }
+    let before = fs::read(&path)?;
+    let union = StartupTestUnion::new(&directory, vec![source], None)?;
+    let Err(error) = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+        union.request()?,
+        &BTreeMap::from([(source_id, limits)]),
+    ) else {
+        anyhow::bail!("oversized native audit record admitted");
+    };
+    assert_eq!(
+        error.to_string(),
+        "native E2 suffix needs a complete bounded audit history"
+    );
+    assert_eq!(fs::read(path)?, before);
     Ok(())
 }
 

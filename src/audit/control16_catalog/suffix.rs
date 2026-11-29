@@ -1,7 +1,10 @@
 //! Read-only E2 coverage on a single SQLite snapshot. Allocation links can be
 //! checked without using a broker credential. An active history also requires
 //! the attributed flow, channel, refusal and native clock replays.
-use crate::audit::{AuthorityReceiptV1, Store, egress, fresh_tenant, validate_native16_catalog};
+use crate::audit::{
+    AuthorityReceiptV1, EVENTS_SCHEMA, Store, egress, fresh_tenant,
+    normalized_native16_inherited_schema, validate_native16_catalog,
+};
 use crate::control::egress_flow::Source16EgressLimitsV1;
 use rusqlite::{Connection, Transaction, params};
 
@@ -86,16 +89,25 @@ impl Counts {
     }
 }
 
-/// The only complete case on this profile today is an E2 ledger with no
-/// post-genesis activity. Other audit families may legitimately have advanced.
-/// The caller separately verifies its retained source binding and the inherited
-/// application ledgers before service. This reader grants no authority.
-pub(in crate::audit) fn verify_inactive_suffix(
+#[cfg(test)]
+fn verify_inactive_suffix(
     tx: &Transaction<'_>,
     first: &AuthorityReceiptV1,
     limits: Source16EgressLimitsV1,
 ) -> anyhow::Result<()> {
-    let genesis = verified_audit_prefix(tx, first, limits)?;
+    verify_owned_inactive_suffix(tx, limits, |_| Ok(first.clone()))
+}
+
+/// The only complete case on this profile today is an E2 ledger with no
+/// post-genesis activity. Other audit families may legitimately have advanced.
+/// The caller separately verifies its retained source binding and the inherited
+/// application ledgers before service. This reader grants no authority.
+pub(in crate::audit) fn verify_owned_inactive_suffix(
+    tx: &Transaction<'_>,
+    limits: Source16EgressLimitsV1,
+    source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
+) -> anyhow::Result<()> {
+    let genesis = verified_audit_prefix_with(tx, limits, source_first)?;
     egress::validate(tx)?;
     verify_activity(tx, &genesis, limits)
 }
@@ -107,18 +119,38 @@ pub(in crate::audit) fn verified_audit_prefix(
     first: &AuthorityReceiptV1,
     limits: Source16EgressLimitsV1,
 ) -> anyhow::Result<AuthorityReceiptV1> {
-    validate_native16_catalog(tx)?;
+    verified_audit_prefix_with(tx, limits, |_| Ok(first.clone()))
+}
+
+fn verified_audit_prefix_with(
+    tx: &Transaction<'_>,
+    limits: Source16EgressLimitsV1,
+    source_first: impl FnOnce(&Transaction<'_>) -> anyhow::Result<AuthorityReceiptV1>,
+) -> anyhow::Result<AuthorityReceiptV1> {
+    // The full catalogue validator reads inherited genesis records. First
+    // admit only the ordinary events table using its metadata and check every
+    // stored payload before either the catalogue or the Owner decodes one.
+    let events_sql: String = tx.query_row(
+        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='events' AND tbl_name='events'",
+        [], |row| row.get(0),
+    )?;
+    exact(
+        normalized_native16_inherited_schema(&events_sql)
+            == normalized_native16_inherited_schema(EVENTS_SCHEMA),
+    )?;
     // A retained chain may verify cryptographically with archived gaps. Until
     // archived records are replayed, such a chain cannot establish inactivity.
     let complete: bool = tx.query_row(
         "SELECT COUNT(*)=MAX(seq) AND MIN(seq) IS 1 AND
-            NOT EXISTS(SELECT 1 FROM events WHERE length(CAST(payload AS BLOB))>131072)
-         FROM events",
+            NOT EXISTS(SELECT 1 FROM main.events NOT INDEXED WHERE length(CAST(payload AS BLOB))>131072)
+         FROM main.events NOT INDEXED",
         [],
         |r| r.get(0),
     )?;
     anyhow::ensure!(complete, SuffixFailure::IncompleteHistory);
-    let genesis = fresh_tenant::flow_genesis::verify_prefix(tx, first, limits)?;
+    validate_native16_catalog(tx)?;
+    let first = source_first(tx)?;
+    let genesis = fresh_tenant::flow_genesis::verify_prefix(tx, &first, limits)?;
     exact(Store::check_integrity(tx)?.valid)?;
     Ok(genesis)
 }
