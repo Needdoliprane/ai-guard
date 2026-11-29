@@ -532,11 +532,14 @@ impl Service {
                     Some(Arc::clone(&source)),
                 )
                 .await?;
-            if start_profile == super::super::profile::PrearmedStartProfile::DockerMinimal {
-                prepared
-                    .select_minimal_docker_start_profile(context.runtime())
-                    .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
+            // The registry admits an owned profile only with its minimal
+            // Docker start profile; no host configuration is ever used.
+            if start_profile != super::super::profile::PrearmedStartProfile::DockerMinimal {
+                return Err(BrokerErrorCodeV1::IncompatibleControl);
             }
+            prepared
+                .select_minimal_docker_start_profile(context.runtime())
+                .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
             if context.expected_generation() != preparation_generation
                 || job.cancel.current() != preparation_generation
             {

@@ -535,13 +535,14 @@ impl Registry {
                         egress_profiles.insert(profile.id.clone(), egress);
                     }
                     let (profile, selection, presence, relay) = profile.resolve()?;
-                    // An owned Docker profile starts only through its own
-                    // minimal client configuration, never the host's.
+                    // An owned profile starts only through its own minimal
+                    // client configuration, never the host's nor the
+                    // historical start profile; until a native Podman start
+                    // profile exists, that also means Docker.
                     ensure!(
                         !profile.owned_execution
-                            || profile.runtime != RuntimeKind::Docker
                             || selection == PrearmedStartProfile::DockerMinimal,
-                        "an owned Docker execution profile requires the docker_minimal start profile"
+                        "an owned execution profile requires the docker_minimal start profile"
                     );
                     ensure!(
                         start_profiles
@@ -1812,12 +1813,12 @@ mod tests {
 
         // Each variant is refused with its own reason: a runner key, a missing
         // owned presence, a credential, a managed client, a network, a source
-        // outside the roots, a duplicate or nil target, too many targets, and
-        // the host Docker start profile.
+        // outside the roots, a duplicate or nil target, too many targets, the
+        // historical start profile, and Podman before its native start profile.
         const UNQUALIFIED: &str =
             "owned execution profile carries a runner key or an unqualified option";
         const TARGET: &str = "invalid or duplicate native broker launch target";
-        let variants: [(fn(&mut serde_json::Value, &Path), &str); 11] = [
+        let variants: [(fn(&mut serde_json::Value, &Path), &str); 12] = [
             (
                 |p, base| p["runner_token_file"] = json!(base.join("runner-token-not-opened")),
                 UNQUALIFIED,
@@ -1874,7 +1875,11 @@ mod tests {
             ),
             (
                 |p, _| p["prearmed_start_profile"] = json!({"version": 1, "mode": "legacy"}),
-                "an owned Docker execution profile requires the docker_minimal start profile",
+                "an owned execution profile requires the docker_minimal start profile",
+            ),
+            (
+                |p, _| p["runtime"] = json!("podman"),
+                "minimal Docker start profile requires Docker",
             ),
         ];
         let refused = |wire: &serde_json::Value| -> String {
