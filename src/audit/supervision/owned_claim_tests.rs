@@ -23,8 +23,15 @@ use crate::{
     },
     control::{ControlFailure, QuotaPolicyV1},
     human_authority::{OwnedSourceToken, startup::HumanOwnedStartupBundle},
+    policy::Policy,
+    relay::RelayEndpointV1,
 };
 use uuid::Uuid;
+
+// The included fixture (`seed`) names these through `use super::*`.
+const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 #[path = "../../../tests/support/relay_admission_fixture.rs"]
 #[allow(dead_code)]
@@ -593,7 +600,7 @@ fn native_store15_owned_transition_refusals_leave_the_head_unchanged() {
         setup.native.seed_decision(&authority),
     )
     .admission;
-    let policy = crate::policy::Policy::default();
+    let policy = Policy::default();
     let decision = crate::policy::evaluate(&policy, &foreign.admission.decision_request);
     let foreign = scoped(setup.native.bundle(), |store, access| {
         store.admit_supervised_scoped(
