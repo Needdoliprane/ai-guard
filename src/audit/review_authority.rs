@@ -602,7 +602,24 @@ pub(super) fn verify_connection_main(
 }
 
 fn physical(store: &Store, db: &Connection, source: &OwnedSourceToken) -> anyhow::Result<()> {
-    exact(matches!(physical_format(store, db, source)?, 14 | 15))
+    require_owned_format(db, physical_format(store, db, source)?)
+}
+
+/// The owned source formats: Store14, Store15, and a Store16 of native origin
+/// (G05 store16-open). A Store16 without that origin is an admission refusal,
+/// never a compared mismatch, so it does not latch the owner.
+pub(super) fn require_owned_format(db: &Connection, format: u32) -> anyhow::Result<()> {
+    match format {
+        14 | 15 => Ok(()),
+        16 => {
+            if fresh_tenant::native_origin(db)? {
+                Ok(())
+            } else {
+                Err(ReviewAuthorityFailure::Required.into())
+            }
+        }
+        _ => exact(false),
+    }
 }
 
 fn physical_format(
@@ -676,8 +693,7 @@ pub(super) fn append_incarnation_in_transaction(
 ) -> anyhow::Result<AuthorityReceiptV1> {
     let (source, operation_id) = admission.checked_source(tx)?;
     id(operation_id)?;
-    let format = physical_format(store, tx, source)?;
-    exact(matches!(format, 14 | 15) || (format == 16 && expected_revision == 0))?;
+    require_owned_format(tx, physical_format(store, tx, source)?)?;
     let snapshot = replay(tx)?;
     let descriptor = source.descriptor();
     let closure = source.closure();
@@ -816,7 +832,7 @@ impl RetainedReviewAuthority {
         if !self.source.same_owner_and_source(source) {
             return Err(ReviewAuthorityFailure::Required.into());
         }
-        exact(matches!(connection_format(store, db, source)?, 14 | 15))?;
+        require_owned_format(db, connection_format(store, db, source)?)?;
         let snapshot = replay(db)?;
         exact(snapshot == self.snapshot)?;
         match_token(&snapshot, source)

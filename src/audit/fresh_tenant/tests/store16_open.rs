@@ -114,3 +114,40 @@ fn control_validation_replays_a_native_store16_and_refuses_an_unproven_projectio
     assert!(control::validate(&db).is_err());
     Ok(())
 }
+
+/// (c) The owned source format check admits a native Store16, again after a
+/// reopen. A Store15 under a format 16 header is refused without the
+/// compared mismatch that latches an owner; an unknown format stays one.
+#[test]
+fn the_owned_format_check_admits_only_a_native_store16() -> anyhow::Result<()> {
+    let root = private_directory()?;
+    let path = root.path().join("A.sqlite");
+    store16(&path, "A")?;
+    for _ in 0..2 {
+        let db = open_file(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        review_authority::require_owned_format(&db, 16)?;
+    }
+    let forged = root.path().join("B.sqlite");
+    create(&forged, Uuid::new_v4())?;
+    open_file(&forged, OpenFlags::SQLITE_OPEN_READ_WRITE)?.pragma_update(
+        None,
+        "user_version",
+        16,
+    )?;
+    let db = open_file(&forged, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let refused = review_authority::require_owned_format(&db, 16)
+        .err()
+        .context("a forged Store16 was admitted")?;
+    assert_ne!(
+        refused.downcast_ref(),
+        Some(&review_authority::ReviewAuthorityFailure::Mismatch)
+    );
+    let unknown = review_authority::require_owned_format(&db, 17)
+        .err()
+        .context("an unknown format was admitted")?;
+    assert_eq!(
+        unknown.downcast_ref(),
+        Some(&review_authority::ReviewAuthorityFailure::Mismatch)
+    );
+    Ok(())
+}
