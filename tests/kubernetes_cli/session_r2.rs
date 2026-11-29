@@ -1,6 +1,7 @@
 //! Exercise the native R2 operator CLI against the real broker API and Store.
 use super::{
-    CLUSTER_UID, NAMESPACE_UID, Pki, Server, TOKEN, command, private_write, refused, run, support,
+    CLUSTER_UID, NAMESPACE_UID, Pki, Server, TOKEN, WorkspaceReply, command, private_write,
+    refused, run, support,
 };
 use agentsandbox::{
     api::{GatewayState, TenantGateway, gateway_router},
@@ -18,7 +19,8 @@ use agentsandbox::{
                 KubernetesSessionEffectDispositionV2, KubernetesSessionEffectOutcomeV2,
                 KubernetesSessionEffectPolicyV2, KubernetesSessionEffectRequestV2,
                 KubernetesSessionEffectResultV2, KubernetesSessionEffectStateV2,
-                KubernetesSessionEffectSubjectV2, KubernetesSessionStoragePolicyV2,
+                KubernetesSessionEffectSubjectV2, KubernetesSessionSettlementV2,
+                KubernetesSessionStoragePolicyV2,
             },
         },
     },
@@ -42,7 +44,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{io::ErrorKind, path::Path, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, process::Command, task::JoinSet};
+use tokio::{net::TcpListener, process::Command, sync::oneshot, task::JoinSet};
 use uuid::Uuid;
 
 const TENANT: &str = "tenant-a";
@@ -455,16 +457,17 @@ pub(super) async fn exercise_workspace_observation() {
     let name = format!("ai-guard-ws-{}", attempt_id.simple());
     let get_claim =
         format!("GET /api/v1/namespaces/{TENANT}/persistentvolumeclaims/{name} HTTP/1.1");
-    kube.state.lock().unwrap().workspace = Some((
-        get_claim.clone(),
-        json!({
+    kube.state.lock().unwrap().workspace = Some(WorkspaceReply {
+        request_line: get_claim.clone(),
+        claim: json!({
             "apiVersion":"v1","kind":"PersistentVolumeClaim",
             "metadata":{"name":name,"namespace":TENANT,"uid":UID,"resourceVersion":"77"},
             "spec":{"accessModes":["ReadWriteOncePod"],"storageClassName":STORAGE_CLASS,
                 "volumeMode":"Filesystem","volumeName":"pvc-fixture","resources":{"requests":{"storage":"32Mi"}}},
             "status":{"phase":"Bound","accessModes":["ReadWriteOncePod"],"capacity":{"storage":"32Mi"}}
         }),
-    ));
+        pause: None,
+    });
     let observe = |selected_authority: &Path| {
         let mut command = session_command(&root, "observe-workspace");
         command
@@ -494,6 +497,48 @@ pub(super) async fn exercise_workspace_observation() {
     );
     assert!(kube.state.lock().unwrap().requests.is_empty());
     assert_eq!(checkpoint(), reserved);
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let broker_token = root.join("broker-token");
+    let unknown_bearer = "public-unrecognized-session-test-bearer-000000";
+    let technical_runner = "r".repeat(48);
+    for (bearer, status, diagnostic) in [
+        (
+            unknown_bearer,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "session control authentication",
+        ),
+        (
+            technical_runner.as_str(),
+            reqwest::StatusCode::FORBIDDEN,
+            "current broker scope or configured tenant policy refuses",
+        ),
+    ] {
+        assert_eq!(
+            http.get(format!("{gateway}/api/v1/brokers/identity"))
+                .bearer_auth(bearer)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            status,
+        );
+        private_write(&broker_token, bearer.as_bytes());
+        refused(
+            &observe(&authority_file).await,
+            diagnostic,
+            &[SECRET, TOKEN, bearer],
+        );
+        assert!(kube.state.lock().unwrap().requests.is_empty());
+        assert_eq!(checkpoint(), reserved);
+    }
+    private_write(&broker_token, SECRET.as_bytes());
 
     // Stage the exact first workspace CREATE through the real control routes.
     // The API server stands in for Kubernetes and declares the matching PVC below.
@@ -525,13 +570,6 @@ pub(super) async fn exercise_workspace_observation() {
         }),
         deadline: None,
     };
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
     let endpoint = format!("{gateway}/api/v1/brokers/kubernetes/session-reservations/{id}");
     let response = http
         .post(format!("{endpoint}/effects"))
@@ -612,7 +650,7 @@ pub(super) async fn exercise_workspace_observation() {
     chrono::DateTime::parse_from_rfc3339(report["claim"]["observed_at"].as_str().unwrap()).unwrap();
     assert_eq!(checkpoint(), applied);
 
-    kube.state.lock().unwrap().workspace.as_mut().unwrap().1["metadata"]["uid"] =
+    kube.state.lock().unwrap().workspace.as_mut().unwrap().claim["metadata"]["uid"] =
         json!("66666666-6666-4666-8666-666666666666");
     refused(
         &observe(&authority_file).await,
@@ -620,6 +658,50 @@ pub(super) async fn exercise_workspace_observation() {
         &[SECRET, TOKEN],
     );
     assert_eq!(checkpoint(), applied);
+
+    let (pvc_read, reached) = oneshot::channel();
+    let (resume, wait_for_settlement) = oneshot::channel();
+    {
+        let mut state = kube.state.lock().unwrap();
+        let workspace = state.workspace.as_mut().unwrap();
+        workspace.claim["metadata"]["uid"] = json!(UID);
+        workspace.pause = Some((pvc_read, wait_for_settlement));
+    }
+    let (output, settled) = tokio::join!(observe(&authority_file), async {
+        tokio::time::timeout(Duration::from_secs(15), reached)
+            .await
+            .unwrap()
+            .unwrap();
+        // Model a concurrent broker settling the attempt. The hold guarantees
+        // that the CLI already accepted the first central state.
+        let response = http
+            .post(format!("{endpoint}/settlements"))
+            .bearer_auth(SECRET)
+            .json(&KubernetesSessionSettlementV2 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                reservation_id: id.into(),
+                reservation_input_hash: intent.input_hash(TENANT).unwrap(),
+                expected_last_step: 1,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let state: KubernetesSessionEffectStateV2 = response.json().await.unwrap();
+        assert!(state.settled);
+        let settled = checkpoint();
+        resume.send(()).unwrap();
+        settled
+    });
+    assert_eq!(settled.0, applied.0 + 1);
+    assert_eq!(settled.2, 0);
+    refused(
+        &output,
+        "workspace observation became stale",
+        &[SECRET, TOKEN],
+    );
+    assert_eq!(checkpoint(), settled);
     let reads = [
         "GET /api/v1/namespaces/kube-system HTTP/1.1",
         "GET /api/v1/namespaces/tenant-a HTTP/1.1",
@@ -630,7 +712,7 @@ pub(super) async fn exercise_workspace_observation() {
     {
         let state = kube.state.lock().unwrap();
         assert!(state.authentication_valid);
-        assert_eq!(state.requests, reads.repeat(2));
+        assert_eq!(state.requests, reads.repeat(3));
     }
     server.shutdown().await;
 }

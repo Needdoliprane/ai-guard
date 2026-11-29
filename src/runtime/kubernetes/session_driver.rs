@@ -43,6 +43,7 @@ use super::{
         release_gate_request,
     },
 };
+use crate::broker::held_create_client::sessions::{SessionControlClientV2, SessionControlErrorV2};
 use crate::control::kubernetes_session::{
     KubernetesSessionReservationCurrentV2, KubernetesSessionReservationIntentV2,
     KubernetesSessionReservationStateV2,
@@ -65,18 +66,26 @@ use uuid::Uuid;
 pub(crate) enum SessionDriverErrorV2 {
     /// The ledger refused the record; for a claim, nothing was sent.
     Ledger(String),
+    Control(SessionControlErrorV2),
     /// No validated answer: the record may be durable. For a claim nothing
     /// was sent and the step stays open until an authorized recovery; a
     /// result is re-sent identically (same operation id) before this is
     /// returned.
     LedgerReceptionUnknown,
     /// The step was already claimed (a replay): observe, never send.
-    ObserveOnly { step: u32 },
+    ObserveOnly {
+        step: u32,
+    },
     /// The request was sent and its effect is unknown; ownership stays
     /// unknown and the quota stays held until an authorized recovery.
-    Uncertain { step: u32 },
+    Uncertain {
+        step: u32,
+    },
     /// The request was answered without effect (failed test or precondition).
-    NotApplied { step: u32, status: u16 },
+    NotApplied {
+        step: u32,
+        status: u16,
+    },
     /// A local refusal before any request or a closed observation error.
     Runtime(KubernetesSessionRuntimeError),
     /// The claim did not become `Bound` within the configured wait.
@@ -87,6 +96,8 @@ pub(crate) enum SessionDriverErrorV2 {
     ClaimStorageClassChanged,
     /// This reservation does not confirm a resumable first claim.
     WorkspaceResumeUnavailable,
+    /// The control state changed during the Kubernetes observation.
+    WorkspaceObservationStale,
 }
 impl fmt::Display for SessionDriverErrorV2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -94,6 +105,7 @@ impl fmt::Display for SessionDriverErrorV2 {
             Self::Ledger(reason) => {
                 write!(f, "Kubernetes session ledger refused the step: {reason}")
             }
+            Self::Control(error) => fmt::Display::fmt(error, f),
             Self::LedgerReceptionUnknown => f.write_str(
                 "the Kubernetes session ledger answer was lost; the record may be durable",
             ),
@@ -121,6 +133,9 @@ impl fmt::Display for SessionDriverErrorV2 {
             }
             Self::WorkspaceResumeUnavailable => {
                 f.write_str("the current reservation does not confirm this workspace claim")
+            }
+            Self::WorkspaceObservationStale => {
+                f.write_str("the Kubernetes workspace observation became stale")
             }
         }
     }
@@ -158,18 +173,15 @@ pub(crate) trait SessionLedgerV2 {
     ) -> Driven<KubernetesSessionReservationCurrentV2>;
 }
 
-fn ledger_error(
-    error: crate::broker::held_create_client::sessions::SessionControlErrorV2,
-) -> SessionDriverErrorV2 {
-    use crate::broker::held_create_client::sessions::SessionControlErrorV2 as E;
+fn ledger_error(error: SessionControlErrorV2) -> SessionDriverErrorV2 {
     match error {
-        E::ReceptionUnknown => SessionDriverErrorV2::LedgerReceptionUnknown,
-        other => SessionDriverErrorV2::Ledger(other.to_string()),
+        SessionControlErrorV2::ReceptionUnknown => SessionDriverErrorV2::LedgerReceptionUnknown,
+        other => SessionDriverErrorV2::Control(other),
     }
 }
 
 /// Production adapter: the authenticated broker HTTP client.
-impl SessionLedgerV2 for crate::broker::held_create_client::sessions::SessionControlClientV2 {
+impl SessionLedgerV2 for SessionControlClientV2 {
     async fn claim(
         &self,
         request: &KubernetesSessionEffectRequestV2,
@@ -194,11 +206,9 @@ impl SessionLedgerV2 for crate::broker::held_create_client::sessions::SessionCon
         &self,
         settlement: &KubernetesSessionSettlementV2,
     ) -> Driven<KubernetesSessionEffectStateV2> {
-        crate::broker::held_create_client::sessions::SessionControlClientV2::settle(
-            self, settlement,
-        )
-        .await
-        .map_err(ledger_error)
+        SessionControlClientV2::settle(self, settlement)
+            .await
+            .map_err(ledger_error)
     }
     async fn state(&self, reservation_id: &str) -> Driven<KubernetesSessionEffectStateV2> {
         self.effect_state(reservation_id)
@@ -270,7 +280,7 @@ pub(crate) async fn observe_provisioned_workspace(
         || latest.snapshot.state != current.snapshot.state
         || ledger.state(reservation_id).await? != state
     {
-        return Err(unavailable());
+        return Err(SessionDriverErrorV2::WorkspaceObservationStale);
     }
     Ok(claim)
 }

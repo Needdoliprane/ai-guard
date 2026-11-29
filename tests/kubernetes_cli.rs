@@ -20,6 +20,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
+    sync::oneshot,
     task::JoinSet,
 };
 use tokio_rustls::{
@@ -267,7 +268,12 @@ struct Behavior {
     namespace_phase: Option<String>,
     access_reviews: Vec<Value>,
     ssar_status: u16,
-    workspace: Option<(String, Value)>,
+    workspace: Option<WorkspaceReply>,
+}
+struct WorkspaceReply {
+    request_line: String,
+    claim: Value,
+    pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 struct Server {
     endpoint: String,
@@ -347,8 +353,9 @@ impl Server {
                                 let mut request_body = vec![0; content_length];
                                 if stream.read_exact(&mut request_body).await.is_err() { return; }
                                 let authorization = request.lines().find_map(|line| line.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("authorization")).map(|(_, value)| value.trim()));
-                                let (status, body) = {
+                                let (status, body, pause) = {
                                     let mut state = state.lock().unwrap();
+                                    let mut pause = None;
                                     state.requests.push(first.to_owned());
                                     let expected = state.expected_token.as_ref().map(|token| format!("Bearer {token}"));
                                     let valid = authorization == expected.as_deref();
@@ -361,8 +368,6 @@ impl Server {
                                             "GET /api/v1/namespaces/kube-system HTTP/1.1" => json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"kube-system","uid":CLUSTER_UID},"status":{"phase":"Active"}}),
                                             "GET /api/v1/namespaces/tenant-a HTTP/1.1" => json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"tenant-a","uid":NAMESPACE_UID,"labels":{"pod-security.kubernetes.io/enforce":"restricted"}},"status":{"phase":state.namespace_phase}}),
                                             "GET /version HTTP/1.1" => json!({"gitVersion":state.version}),
-                                            _ if let Some((target, claim)) = &state.workspace
-                                                && first == target.as_str() => claim.clone(),
                                             "POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews HTTP/1.1" => {
                                                 let query: Value = serde_json::from_slice(&request_body).unwrap();
                                                 state.access_reviews.push(query.clone());
@@ -372,11 +377,24 @@ impl Server {
                                                 json!({"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview",
                                                     "spec":query["spec"],"status":{"allowed":allowed,"denied":!allowed,"reason":BODY_CANARY}})
                                             }
-                                            _ => panic!("unexpected mutation or read outside the diagnostic scope"),
+                                            _ => {
+                                                let workspace = state.workspace.as_mut()
+                                                    .filter(|workspace| first == workspace.request_line.as_str())
+                                                    .expect("unexpected mutation or read outside the diagnostic scope");
+                                                pause = workspace.pause.take();
+                                                workspace.claim.clone()
+                                            }
                                         }
                                     };
-                                    (status, serde_json::to_vec(&body).unwrap())
+                                    (status, serde_json::to_vec(&body).unwrap(), pause)
                                 };
+                                if let Some((reached, resume)) = pause
+                                    && (reached.send(()).is_err()
+                                        || !tokio::time::timeout(Duration::from_secs(6), resume)
+                                            .await.is_ok_and(|result| result.is_ok()))
+                                {
+                                    return;
+                                }
                                 let mut response = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
                                 response.extend_from_slice(&body);
                                 let _ = stream.write_all(&response).await;

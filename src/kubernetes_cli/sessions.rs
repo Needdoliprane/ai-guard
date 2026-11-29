@@ -95,6 +95,7 @@ pub enum SessionCliErrorV2 {
     NoRetainedAbandonment,
     WorkspaceAuthority,
     WorkspaceNotConfirmed,
+    WorkspaceStale,
     WorkspaceReplaced,
     WorkspacePending,
     WorkspaceUnavailable,
@@ -117,6 +118,7 @@ impl std::fmt::Display for SessionCliErrorV2 {
             Self::NoRetainedAbandonment => "no abandonment is retained and this incarnation cannot create one; use the authorized control recovery procedure",
             Self::WorkspaceAuthority => "workspace observation requires valid private Kubernetes files for the exact authority of the retained reservation",
             Self::WorkspaceNotConfirmed => "the current reservation has no confirmed workspace claim for this observation. Inspect the retained reservation and effect state",
+            Self::WorkspaceStale => "the workspace observation became stale because the control state changed. Retry the observation against the current reservation",
             Self::WorkspaceReplaced => "the Kubernetes workspace claim no longer has the confirmed UID. Preserve the journal and inspect the reservation",
             Self::WorkspacePending => "the confirmed Kubernetes workspace claim is still Pending. Verify the configured StorageClass and retry the observation",
             Self::WorkspaceUnavailable => "workspace observation is unavailable. Verify the current broker grant, effect ledger and Bound ReadWriteOncePod claim",
@@ -154,7 +156,10 @@ impl From<RemoteSessionErrorV2> for SessionCliErrorV2 {
 impl From<SessionDriverErrorV2> for SessionCliErrorV2 {
     fn from(error: SessionDriverErrorV2) -> Self {
         match error {
+            SessionDriverErrorV2::Control(error) => error.into(),
+            SessionDriverErrorV2::LedgerReceptionUnknown => Self::ReceptionUnknown,
             SessionDriverErrorV2::WorkspaceResumeUnavailable => Self::WorkspaceNotConfirmed,
+            SessionDriverErrorV2::WorkspaceObservationStale => Self::WorkspaceStale,
             SessionDriverErrorV2::ClaimReplaced => Self::WorkspaceReplaced,
             SessionDriverErrorV2::Runtime(KubernetesSessionRuntimeError::WorkspaceClaimPending) => {
                 Self::WorkspacePending

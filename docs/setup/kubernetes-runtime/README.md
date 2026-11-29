@@ -765,7 +765,9 @@ claim name from the retained attempt and takes the UID from the ledger. With
 both in hand, it reads the exact PVC and its namespace anchors by HTTPS GET,
 then checks the reservation and effect state again. An unconfirmed CREATE stops
 before the Kubernetes read. A replaced UID, a Pending claim or unavailable
-evidence produces a diagnostic and a nonzero exit.
+evidence produces a diagnostic and a nonzero exit. If the reservation or effect
+state changes during the read, the command discards the stale observation.
+Control authentication and policy refusals have distinct diagnostics.
 
 The version 1 report contains the reservation ID, the live `Bound` claim
 projection including its UID, resource version and observation time, and

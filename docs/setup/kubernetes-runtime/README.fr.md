@@ -827,7 +827,9 @@ registre. Elle lit ensuite le PVC exact et ses ancrages de namespace par GET
 HTTPS, puis revérifie la réservation et l’état des effets. Un CREATE non
 confirmé arrête l’observation avant la lecture Kubernetes. Un UID remplacé,
 un claim `Pending` ou une preuve indisponible donne un diagnostic et un code
-de sortie non nul.
+de sortie non nul. Si la réservation ou l’état des effets change pendant la
+lecture, la commande écarte l’observation périmée. Les refus d’authentification
+et d’autorisation du contrôle ont des diagnostics distincts.
 
 Le rapport version 1 contient l’identifiant de réservation, la projection du
 claim `Bound` avec son UID, sa version de ressource et l’heure d’observation,
