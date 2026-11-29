@@ -535,7 +535,9 @@ mod driver {
             session::{SessionJournal, SessionJournalProtection},
             session_driver::{SessionDriverErrorV2, SessionDriverV2, SessionDriverWaitsV2},
             session_instance::tests::bound_claim,
-            session_pod::{KubernetesSessionPodRequestV2, tests::admitted},
+            session_pod::{
+                KubernetesSessionPodRequestV2, SESSION_TERMINAL_FINALIZER, tests::admitted,
+            },
             session_test_peer::{PeerReply, PeerRequest, SessionTestPeer},
         },
     };
@@ -660,8 +662,17 @@ mod driver {
                         let next = if body.contains("schedulingGates") {
                             without_gate(&held, "43")
                         } else {
+                            // The finalizer PATCH answers the Pod without the
+                            // session finalizer, as an API server applies it.
                             let mut released = terminated(&held);
                             released["metadata"]["resourceVersion"] = json!("50");
+                            if let Some(finalizers) =
+                                released["metadata"]["finalizers"].as_array_mut()
+                            {
+                                finalizers.retain(|value| {
+                                    value.as_str() != Some(SESSION_TERMINAL_FINALIZER)
+                                });
+                            }
                             released
                         };
                         PeerReply::json(200, &next)
@@ -740,7 +751,7 @@ mod driver {
         driver
             .release_finalizer(Subject::SessionPod, &instance, &observed)
             .await
-            .unwrap();
+            .map_err(|error| anyhow::anyhow!("finalizer release: {error:?}"))?;
         assert_eq!(effects(), ["POST", "PATCH", "PATCH"]);
         let settle = KubernetesSessionSettlementV2 {
             version: 1,
