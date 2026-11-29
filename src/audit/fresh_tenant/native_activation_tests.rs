@@ -1,8 +1,12 @@
 //! G11 F regressions on a fresh native Store15 opened through the real owned
-//! startup. No Legacy store, migration or fixture authority is involved.
+//! startup, and their Store16 variants (G05 store16-open, G11 grant). No
+//! Legacy store, migration or fixture authority is involved.
 use super::*;
 use crate::audit::kubernetes_session::native_gates_tests::Native;
 use crate::human_authority::startup::HumanOwnedStartupBundle;
+
+/// The fixture constructor of one native profile.
+type Create = fn(&[&str]) -> anyhow::Result<Native>;
 
 fn lease_active(bundle: &HumanOwnedStartupBundle, source: Uuid) -> bool {
     bundle.stores[&source]
@@ -50,7 +54,16 @@ fn outcome(
 
 #[test]
 fn a_quiescent_native_store15_is_activated_once_per_startup_incarnation() -> anyhow::Result<()> {
-    let native = Native::create()?;
+    activated_once_per_startup_incarnation(Native::create_many)
+}
+
+#[test]
+fn a_quiescent_native_store16_is_activated_once_per_startup_incarnation() -> anyhow::Result<()> {
+    activated_once_per_startup_incarnation(Native::create_store16)
+}
+
+fn activated_once_per_startup_incarnation(create: Create) -> anyhow::Result<()> {
+    let native = create(&["A"])?;
     let source = native.descriptor.source_id;
     let bundle = native.open()?;
     assert!(!lease_active(&bundle, source), "opening never activates");
@@ -96,7 +109,17 @@ fn a_quiescent_native_store15_is_activated_once_per_startup_incarnation() -> any
 
 #[test]
 fn a_refused_activation_write_leaves_the_audit_head_and_the_lease_inactive() -> anyhow::Result<()> {
-    let native = Native::create()?;
+    refused_activation_write(Native::create_many)
+}
+
+#[test]
+fn a_refused_store16_activation_write_leaves_the_audit_head_and_the_lease_inactive()
+-> anyhow::Result<()> {
+    refused_activation_write(Native::create_store16)
+}
+
+fn refused_activation_write(create: Create) -> anyhow::Result<()> {
+    let native = create(&["A"])?;
     let source = native.descriptor.source_id;
     let bundle = native.open()?;
     let before = observed(&native)?;
@@ -129,7 +152,16 @@ fn a_refused_activation_write_leaves_the_audit_head_and_the_lease_inactive() -> 
 /// name only the refused tenant.
 #[test]
 fn one_refused_tenant_activation_leaves_the_other_tenants_active() -> anyhow::Result<()> {
-    let native = Native::create_many(&["A", "B"])?;
+    one_refused_tenant_activation(Native::create_many)
+}
+
+#[test]
+fn one_refused_store16_tenant_activation_leaves_the_other_tenants_active() -> anyhow::Result<()> {
+    one_refused_tenant_activation(Native::create_store16)
+}
+
+fn one_refused_tenant_activation(create: Create) -> anyhow::Result<()> {
+    let native = create(&["A", "B"])?;
     let bundle = native.open()?;
     let heads = |native: &Native| -> anyhow::Result<Vec<(i64, String)>> {
         native
@@ -179,5 +211,44 @@ fn one_refused_tenant_activation_leaves_the_other_tenants_active() -> anyhow::Re
     let bundle = native.open()?;
     assert!(bundle.activate_native_execution()?.is_empty());
     assert!(lease_active(&bundle, refused[0]) && lease_active(&bundle, activated[0]));
+    Ok(())
+}
+
+/// F on Store16 (G05 store16-open): a worker admitted by an earlier life
+/// keeps a native Store16 from being quiescent. The startup leaves the lease
+/// inactive, writes nothing and names the tenant with its recovery action.
+#[test]
+fn a_native_store16_with_an_outstanding_worker_is_refused_activation() -> anyhow::Result<()> {
+    let native = Native::create_store16(&["A"])?;
+    let source = native.descriptor.source_id;
+    {
+        let mut db = Connection::open_with_flags(
+            native.descriptor.storage_binding.path(),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let tx = db.transaction()?;
+        Store::append_native16_worker_admission_for_test(&tx)?;
+        tx.commit()?;
+    }
+    let bundle = native.open()?;
+    let before = observed(&native)?;
+    assert_eq!(
+        outcome(&bundle, source)?,
+        NativeActivationOutcomeV1::NotQuiescent
+    );
+    assert!(!lease_active(&bundle, source));
+    assert_eq!(
+        observed(&native)?,
+        before,
+        "a refused activation writes nothing"
+    );
+    let diagnostics = bundle.activate_native_execution()?;
+    assert_eq!(diagnostics.len(), 1);
+    assert!(
+        diagnostics[0].contains("an earlier execution may be outstanding"),
+        "{diagnostics:?}"
+    );
+    assert!(!lease_active(&bundle, source));
+    assert_eq!(observed(&native)?, before);
     Ok(())
 }

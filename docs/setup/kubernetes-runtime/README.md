@@ -695,8 +695,12 @@ supervision state shows `active: false`. It still answers exact replays,
 observation, cleanup claims, terminals and settlements, but refuses any new
 reservation or effect that could start or move a workload. Once reconciled,
 restarting the gateway is the reactivation path. Abandonment and successor
-recovery are not on the owned port yet. A Store16 source still refuses the
-owned startup, so the owned port on Store16 is NOT_RUN. A source without a
+recovery are not on the owned port yet. A Store16 source opens through the
+owned startup: a cold preflight with its tenant E2 limits, then the same
+incarnation, activation and scoped owned supervision as a Store15, in its
+rollback journal. These have software tests; the owned Kubernetes session
+port itself has not run on Store16 (NOT_RUN), and a Store16 union with an
+Auth5 ledger is still refused at startup. A source without a
 native origin is never activated; V1 has no such source, so that case is
 NOT_APPLICABLE. These behaviours have
 software tests run on Linux by the lane check; no cluster is involved.

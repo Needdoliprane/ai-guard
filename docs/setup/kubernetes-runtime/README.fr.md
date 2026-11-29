@@ -757,7 +757,12 @@ règlements, mais refuse toute nouvelle réservation ou tout effet qui pourrait
 démarrer ou déplacer un workload. Une fois la réconciliation faite, le
 redémarrage du gateway est le moyen de réactivation. L'abandon et la reprise
 par un successeur ne sont pas encore sur le port owned. Une source Store16
-refuse toujours le démarrage owned : le port owned sur Store16 est NOT_RUN.
+s'ouvre par le démarrage owned : un prévol à froid avec les plafonds E2 de son
+tenant, puis la même incarnation, la même activation et la même supervision
+owned scopée qu'un Store15, dans son journal de rollback. Ces comportements
+ont des tests logiciels ; le port de session Kubernetes owned lui-même n'a pas
+tourné sur Store16 (NOT_RUN), et une union Store16 avec un ledger Auth5 reste
+refusée au démarrage.
 Une source sans origine native n'est jamais activée ; la V1 n'en a aucune,
 ce cas est donc NOT_APPLICABLE. Ces
 comportements ont des tests logiciels exécutés sous Linux par le lane check,
