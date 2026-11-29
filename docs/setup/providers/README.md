@@ -283,3 +283,9 @@ python3 -B tests/e2e/run_provider_case.py \
 The harness selects `claude-haiku-5-5` for Claude Code and `gpt-6-luna` for Codex. Use `--client codex` with its own profile. `--auth-mode subscription` requires a subscription profile and its provider login. Use `--transport tty` with a QA configuration dedicated to that run. For Podman, use `--runtime podman --runtime-endpoint local`. Add `--allow-rootful-runtime` according to the exception selected in the local guide. If Playwright is installed separately, set `CODEX_PRIMARY_RUNTIME_NODE_MODULES` to its absolute `node_modules` path. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to select a local Chromium.
 
 Retain `result.json`, worker provenance and dashboard evidence for each combination. For a browser failure, retain the sanitized HTML and PNG when the harness can capture the page. [Local stack setup](../local/README.md) · [Validation coverage](../../engineering/TEST_STRATEGY.md)
+
+If a TTY attempt fails and the harness verifies the exact terminal worker
+with its quota released, `tty_failure_audit` in `result.json` gives the
+tenant chain verification result. `verified` includes the event count and
+chain head from `verify-audit`. `unavailable` records a failed verification.
+The TTY verdict retains its own failure stage.

@@ -283,3 +283,10 @@ python3 -B tests/e2e/run_provider_case.py \
 Le harnais sélectionne `claude-haiku-5-5` pour Claude Code et `gpt-6-luna` pour Codex. Utiliser `--client codex` avec son profil dédié. `--auth-mode subscription` exige le profil d’abonnement et sa connexion fournisseur. Utiliser `--transport tty` sur une configuration de recette réservée à cet essai. Pour Podman, utiliser `--runtime podman --runtime-endpoint local`. Ajouter `--allow-rootful-runtime` selon l’exception choisie dans le guide local. Si Playwright est installé à part, `CODEX_PRIMARY_RUNTIME_NODE_MODULES` indique son répertoire `node_modules` absolu. `PLAYWRIGHT_CHROMIUM_EXECUTABLE` permet de désigner un Chromium local.
 
 Conserver `result.json`, la provenance du worker et la preuve du dashboard pour chaque combinaison. En cas d’échec navigateur, conserver le HTML et le PNG assainis quand la capture est disponible. [Installation locale de recette](../local/README.fr.md) · [Suivi des validations](../../engineering/TEST_STRATEGY.md)
+
+Si le TTY échoue et que le harnais confirme le worker terminal exact
+avec quota libéré, `tty_failure_audit` dans `result.json` indique le
+résultat de la vérification de la chaîne du tenant. `verified` inclut
+le nombre d’événements et la tête de chaîne renvoyés par `verify-audit`.
+`unavailable` signale un échec de cette vérification. Le verdict TTY
+conserve son propre stade d’échec.
