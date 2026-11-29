@@ -180,7 +180,7 @@ async fn verify_snapshot(
                 let rows: Vec<Row> = tx
                     .query(
                         "SELECT r.singleton,r.source_id,r.anchor_seq,r.anchor_hash, \
-                                r.incarnation_seq,r.incarnation_hash,e.hash \
+                                r.incarnation_seq,r.incarnation_hash,r.incarnation_revision,e.hash \
                          FROM review_authority_meta r \
                          LEFT JOIN ai_guard_audit_event e ON e.seq=r.incarnation_seq \
                          ORDER BY r.singleton LIMIT 2",
@@ -335,6 +335,7 @@ type ReviewReferenceColumns = (
     Vec<u8>,
     Option<i64>,
     Option<Vec<u8>>,
+    i64,
     Option<Vec<u8>>,
 );
 
@@ -346,7 +347,9 @@ fn require_review_references(
 ) -> Result<()> {
     match rows {
         [] => Ok(()),
-        [(singleton, source, seq, hash, incarnation_seq, incarnation_hash, event_hash)] => {
+        [
+            (singleton, source, seq, hash, incarnation_seq, incarnation_hash, revision, event_hash),
+        ] => {
             ensure!(
                 *singleton == 1
                     && source.as_slice() == source_id.to_string().as_bytes()
@@ -360,8 +363,11 @@ fn require_review_references(
                 "MySQL Review authority incarnation reference is outside the verified audit chain"
             );
             let matches_incarnation = match (incarnation_seq, incarnation_hash, event_hash) {
-                (None, None, None) => true,
-                (Some(_), Some(recorded), Some(verified)) => recorded == verified,
+                (None, None, None) => *revision == 0,
+                (Some(seq), Some(recorded), Some(verified)) => {
+                    // Each revision requires a separate event after the creation anchor.
+                    (1..=(*seq - anchor.seq)).contains(revision) && recorded == verified
+                }
                 _ => false,
             };
             ensure!(
@@ -678,7 +684,8 @@ mod tests {
             };
             let draft = origin_draft(&request)?;
             let [genesis, published] = origin_rows(&draft)?;
-            let tail = encoded_origin_row(3, published.4.clone(), Event::new("qa.mysql.history"))?;
+            let first = encoded_origin_row(3, published.4.clone(), Event::new("qa.mysql.history"))?;
+            let tail = encoded_origin_row(4, first.4.clone(), Event::new("qa.mysql.history"))?;
             let source = b"00000000-0000-0000-0000-00000000abcd".to_vec();
             let exact = (
                 1,
@@ -687,16 +694,19 @@ mod tests {
                 published.4.as_bytes().to_vec(),
                 None,
                 None,
+                0,
                 None,
             );
             let head = AuditHead {
-                seq: 3,
+                seq: 4,
                 hash: tail.4.clone(),
-                payload_bytes: (genesis.5.len() + published.5.len() + tail.5.len()) as u64,
+                payload_bytes: (genesis.5.len() + published.5.len() + first.5.len() + tail.5.len())
+                    as u64,
             };
 
             let anchor = verify_owned_origin_prefix([genesis, published], &draft)?;
-            let (replayed, _) = verify_owned_tail_row(anchor.clone(), tail, &head)?;
+            let (prefix, _) = verify_owned_tail_row(anchor.clone(), first, &head)?;
+            let (replayed, _) = verify_owned_tail_row(prefix, tail, &head)?;
             require_owned_head(&replayed, &head)?;
             let verify = |rows: &[ReviewReferenceColumns]| {
                 require_review_references(rows, request.source_id, &anchor, head.seq)
@@ -706,10 +716,33 @@ mod tests {
 
             let tail_hash = replayed.hash.into_bytes();
             let mut linked = exact.clone();
-            linked.4 = Some(3);
+            linked.4 = Some(head.seq);
             linked.5 = Some(tail_hash.clone());
-            linked.6 = Some(tail_hash.clone());
+            linked.6 = 1;
+            linked.7 = Some(tail_hash.clone());
             verify(std::slice::from_ref(&linked))?;
+            linked.6 = 2;
+            verify(std::slice::from_ref(&linked))?;
+
+            let mut self_reference = exact.clone();
+            self_reference.4 = Some(anchor.seq);
+            self_reference.5 = Some(exact.3.clone());
+            self_reference.6 = 1;
+            self_reference.7 = Some(exact.3.clone());
+            assert!(
+                verify(&[self_reference]).is_err(),
+                "the creation anchor cannot also be an incarnation"
+            );
+
+            for (mut row, revision) in
+                [(exact.clone(), 1), (linked.clone(), 0), (linked.clone(), 3)]
+            {
+                row.6 = revision;
+                assert!(
+                    verify(&[row]).is_err(),
+                    "the incarnation revision must fit the events after the creation anchor"
+                );
+            }
 
             let mut wrong_hash = linked.clone();
             wrong_hash.5 = Some(exact.3.clone());
@@ -721,9 +754,9 @@ mod tests {
             missing_sequence.5 = Some(tail_hash.clone());
             assert!(verify(&[missing_sequence]).is_err());
 
-            for absent_sequence in [0, 4] {
+            for absent_sequence in [0, 5] {
                 linked.4 = Some(absent_sequence);
-                linked.6 = None;
+                linked.7 = None;
                 let error = verify(std::slice::from_ref(&linked))
                     .expect_err("incarnation reference must resolve in the verified chain");
                 assert_eq!(
@@ -733,9 +766,9 @@ mod tests {
             }
 
             for divergent in [
-                (1, source.clone(), 3, tail_hash.clone(), None, None, None),
-                (1, source.clone(), 3, exact.3.clone(), None, None, None),
-                (1, source.clone(), 2, tail_hash, None, None, None),
+                (1, source.clone(), 3, tail_hash.clone(), None, None, 0, None),
+                (1, source.clone(), 3, exact.3.clone(), None, None, 0, None),
+                (1, source.clone(), 2, tail_hash, None, None, 0, None),
                 (
                     1,
                     b"00000000-0000-0000-0000-00000000ABCD".to_vec(),
@@ -743,9 +776,10 @@ mod tests {
                     exact.3.clone(),
                     None,
                     None,
+                    0,
                     None,
                 ),
-                (2, source, 2, exact.3.clone(), None, None, None),
+                (2, source, 2, exact.3.clone(), None, None, 0, None),
             ] {
                 assert!(verify(&[divergent]).is_err());
             }

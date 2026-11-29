@@ -368,8 +368,8 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             );
         }
 
-        // A linked fixture row exercises the SQL references checked by read-only
-        // history verification. Fresh verification still requires an empty projection.
+        // At the published anchor the fixture has no incarnation.
+        // Fresh verification still requires an empty projection.
         type ReviewFixtureState = (
             i64,
             Vec<u8>,
@@ -399,10 +399,9 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
                 "INSERT INTO review_authority_meta \
                  (singleton, source_id, anchor_seq, anchor_hash, incarnation_seq, \
                   incarnation_hash, incarnation_revision, snapshot_json, snapshot_hash) \
-                 VALUES (1, ?, 2, ?, 2, ?, 1, '{}', ?)",
+                 VALUES (1, ?, 2, ?, NULL, NULL, 0, '{}', ?)",
                 (
                     anchor.source_id.to_string(),
-                    &receipt.head_hash,
                     &receipt.head_hash,
                     "0".repeat(64),
                 ),
@@ -415,11 +414,13 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             .map_err(driver_error);
         witness_lock.release(&mut witness).await?;
         let before = before?.context("Review projection fixture is absent")?;
-        let (head_seq, head_hash, payload_bytes, _, _, _, _, incarnation_seq, ..) = &before;
+        let (head_seq, head_hash, payload_bytes, _, _, _, _, seq, hash, revision, ..) = &before;
         ensure!(
             *head_seq == receipt.head_seq
                 && head_hash.as_slice() == receipt.head_hash.as_bytes()
-                && *incarnation_seq == Some(receipt.head_seq),
+                && seq.is_none()
+                && hash.is_none()
+                && *revision == 0,
             "Review fixture differs from the published audit head"
         );
 
@@ -440,7 +441,7 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
         };
         let history = verify_history()
             .await
-            .context("owned audit chain verification failed on the linked Review fixture")?;
+            .context("owned audit chain verification failed on the initial Review fixture")?;
         ensure!(
             history.verification_mode == "owned_audit_chain"
                 && history.target_schema_version == version
@@ -489,18 +490,12 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             "refusing a divergent projection changed the retained state"
         );
 
-        // Keep the SQL reference valid while changing only the projected hash.
-        let mut divergent_hash = receipt.head_hash.as_bytes().to_vec();
-        divergent_hash[0] = if divergent_hash[0] == b'0' {
-            b'1'
-        } else {
-            b'0'
-        };
+        // The anchor has a real receipt but cannot be its own successor.
         let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
         let changed = witness
-            .exec_drop(
-                "UPDATE review_authority_meta SET incarnation_hash=? WHERE singleton=1",
-                (divergent_hash.as_slice(),),
+            .query_drop(
+                "UPDATE review_authority_meta SET incarnation_seq=anchor_seq, \
+                 incarnation_hash=anchor_hash, incarnation_revision=1 WHERE singleton=1",
             )
             .await
             .map_err(driver_error);
@@ -510,10 +505,10 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             verify_history()
                 .await
                 .err()
-                .context("history accepted a divergent incarnation hash")?
+                .context("history accepted the creation anchor as an incarnation")?
                 .to_string()
                 == "MySQL Review authority incarnation receipt differs from the verified audit chain",
-            "expected refusal of the divergent incarnation hash"
+            "expected refusal of the creation anchor as an incarnation"
         );
         let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
         let after_refusal = witness
@@ -522,14 +517,17 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             .map_err(driver_error);
         witness_lock.release(&mut witness).await?;
         let mut expected = before;
-        expected.8 = Some(divergent_hash);
+        expected.7 = Some(receipt.head_seq);
+        expected.8 = Some(receipt.head_hash.as_bytes().to_vec());
+        expected.9 = 1;
         ensure!(
             after_refusal?.as_ref() == Some(&expected),
-            "refusing a divergent incarnation hash changed the retained state"
+            "refusing the creation anchor as an incarnation changed the retained state"
         );
 
-        // Append a typed Review binding on this disposable target. The earlier
-        // fixture hash is restored in the same transaction as the new suffix.
+        // Restore the absent incarnation and append a typed Review binding together.
+        let clear_incarnation = "UPDATE review_authority_meta SET incarnation_seq=NULL, \
+                                 incarnation_hash=NULL, incarnation_revision=0 WHERE singleton=1";
         let mut head = AuditHead {
             seq: receipt.head_seq,
             hash: receipt.head_hash.clone(),
@@ -548,12 +546,9 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             .await
             .map_err(driver_error)?;
         witness_lock.verify(&mut tx).await?;
-        tx.exec_drop(
-            "UPDATE review_authority_meta SET incarnation_hash=? WHERE singleton=1",
-            (&receipt.head_hash,),
-        )
-        .await
-        .map_err(driver_error)?;
+        tx.query_drop(clear_incarnation)
+            .await
+            .map_err(driver_error)?;
         super::publication::insert_event(&mut tx, &mut head, &event, &payload).await?;
         tx.exec_drop(
             "UPDATE ai_guard_audit_state SET head_seq=?,head_hash=?,payload_bytes=? WHERE singleton=1",
@@ -590,17 +585,46 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             "Review binding replay returned a different audit head"
         );
 
-        // The new sequence still exists and satisfies the SQL foreign key.
+        // The new sequence exists, but the anchor's hash belongs to another event.
         let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
         let changed = witness
             .exec_drop(
-                "UPDATE runner_review_bindings SET last_event_seq=? WHERE binding_id=?",
-                (receipt.head_seq, &binding.binding_id),
+                "UPDATE review_authority_meta SET incarnation_seq=?,incarnation_hash=?, \
+                 incarnation_revision=1 WHERE singleton=1",
+                (head.seq, &receipt.head_hash),
             )
             .await
             .map_err(driver_error);
         witness_lock.release(&mut witness).await?;
         changed?;
+        ensure!(
+            verify_history()
+                .await
+                .err()
+                .context("history accepted a divergent incarnation hash")?
+                .to_string()
+                == "MySQL Review authority incarnation receipt differs from the verified audit chain",
+            "expected refusal of the divergent incarnation hash"
+        );
+
+        // Restore the authority row before checking the binding's own SQL reference.
+        let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
+        let mut tx = witness
+            .start_transaction(TxOpts::default())
+            .await
+            .map_err(driver_error)?;
+        witness_lock.verify(&mut tx).await?;
+        tx.query_drop(clear_incarnation)
+            .await
+            .map_err(driver_error)?;
+        tx.exec_drop(
+            "UPDATE runner_review_bindings SET last_event_seq=? WHERE binding_id=?",
+            (receipt.head_seq, &binding.binding_id),
+        )
+        .await
+        .map_err(driver_error)?;
+        tx.commit().await.map_err(driver_error)?;
+        witness_lock.release(&mut witness).await?;
         ensure!(
             verify_history()
                 .await
