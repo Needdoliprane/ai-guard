@@ -1,6 +1,7 @@
 use super::*;
 use crate::audit::{
-    AuditCapacityPolicyV1, audit_head, event_codec, fresh_tenant::FreshTenantProfile, workload,
+    AuditCapacityPolicyV1, AuditCapacityV1, audit_head, event_codec,
+    fresh_tenant::FreshTenantProfile, workload,
 };
 use crate::{model::Event, redaction::Redactor};
 use rusqlite::OpenFlags;
@@ -84,10 +85,15 @@ fn native16_audit_capacity_protects_policy_flow_and_channel_slots() -> anyhow::R
     let ledger = Ledger::create()?;
     let mut writer = ledger.open(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = writer.transaction()?;
-    let physical = crate::audit::AuditCapacityV1 {
-        events: 9,
-        bytes: 212_993,
+    let reserved = AuditCapacityV1 {
+        events: 8,
+        bytes: 212_992,
     };
+    let unreserved = AuditCapacityV1 {
+        events: 1,
+        bytes: 1,
+    };
+    let physical = reserved.add(unreserved)?;
     assert_eq!(egress::protected_capacity(&tx, physical)?, physical);
 
     // Isolate capacity accounting against the real catalog, independently of
@@ -129,20 +135,14 @@ fn native16_audit_capacity_protects_policy_flow_and_channel_slots() -> anyhow::R
         )?;
     }
 
-    assert_eq!(
-        egress::protected_capacity(&tx, physical)?,
-        crate::audit::AuditCapacityV1 {
-            events: 1,
-            bytes: 1
-        }
-    );
+    assert_eq!(egress::protected_capacity(&tx, physical)?, unreserved);
     for insufficient in [
-        crate::audit::AuditCapacityV1 {
-            events: 7,
+        AuditCapacityV1 {
+            events: reserved.events - 1,
             ..physical
         },
-        crate::audit::AuditCapacityV1 {
-            bytes: 212_991,
+        AuditCapacityV1 {
+            bytes: reserved.bytes - 1,
             ..physical
         },
     ] {
