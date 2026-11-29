@@ -11,13 +11,16 @@ use std::env;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::slice;
+use std::time::{Duration, Instant};
 
 const STANDARD: [&str; 5] = ["deps", "build", ".fingerprint", "incremental", "examples"];
 const LOCKS: [&str; 3] = [".cargo-build-lock", ".cargo-artifact-lock", ".cargo-lock"];
@@ -46,6 +49,7 @@ unsafe extern "C" {
     fn readdir(dir: *mut c_void) -> *const Dirent;
     fn closedir(dir: *mut c_void) -> c_int;
     fn __error() -> *mut c_int;
+    fn killpg(group: c_int, signal: c_int) -> c_int;
     fn openat(fd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     fn unlinkat(fd: c_int, path: *const c_char, flags: c_int) -> c_int;
     fn fgetattrlist(
@@ -263,8 +267,107 @@ fn git() -> Command {
     git
 }
 
+fn helper_output(cmd: &mut Command, timeout: Duration, limit: usize) -> Result<Output> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let started = Instant::now();
+    let (stdout, stdout_writer) = UnixStream::pair()?;
+    let (stderr, stderr_writer) = UnixStream::pair()?;
+    stdout.set_nonblocking(true)?;
+    stderr.set_nonblocking(true)?;
+    let spawned = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(stdout_writer))
+        .stderr(OwnedFd::from(stderr_writer))
+        .spawn();
+    // Command retains its copies of redirected descriptors, including on spawn failure.
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = spawned?;
+    let result = (|| {
+        let mut pipes = [Some(stdout), Some(stderr)];
+        let mut buffers = [Vec::new(), Vec::new()];
+        let mut remaining = limit;
+        let mut chunk = [0; 16 * 1024];
+        loop {
+            if started.elapsed() >= timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{program} timed out after {timeout:?}"),
+                ));
+            }
+            let mut progress = false;
+            for (pipe, bytes) in pipes.iter_mut().zip(&mut buffers) {
+                let Some(reader) = pipe else { continue };
+                match reader.read(&mut chunk) {
+                    Ok(0) => *pipe = None,
+                    Ok(n) if n > remaining => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::FileTooLarge,
+                            format!("{program} output exceeds {limit} bytes"),
+                        ));
+                    }
+                    Ok(n) => {
+                        bytes.extend_from_slice(&chunk[..n]);
+                        remaining -= n;
+                        progress = true;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        ()
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            // Keep the group leader unreaped while descendants can still hold a writer.
+            if pipes.iter().all(Option::is_none)
+                && let Some(status) = child.try_wait()?
+            {
+                let [stdout, stderr] = buffers;
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            if !progress {
+                std::thread::sleep(
+                    Duration::from_millis(5).min(timeout.saturating_sub(started.elapsed())),
+                );
+            }
+        }
+    })();
+    if let Err(cause) = result {
+        const SIGKILL: c_int = 9;
+        const ESRCH: i32 = 3;
+        let group_error =
+            (unsafe { killpg(child.id() as c_int, SIGKILL) } < 0).then(io::Error::last_os_error);
+        if group_error.is_some()
+            && let Err(err) = child.kill()
+            && child.try_wait()?.is_none()
+        {
+            return Err(io::Error::new(
+                cause.kind(),
+                format!("{cause}, could not stop helper: {err}"),
+            ));
+        }
+        child.wait()?;
+        if let Some(err) = group_error.filter(|e| e.raw_os_error() != Some(ESRCH)) {
+            return Err(io::Error::new(
+                cause.kind(),
+                format!("{cause}, group signal returned {err}, direct child reaped"),
+            ));
+        }
+        return Err(cause);
+    }
+    result
+}
+
 fn git_data(cmd: &mut Command, operation: &str) -> Result<Vec<u8>> {
-    let output = cmd.output()?;
+    let output = helper_output(cmd, Duration::from_secs(30), 1024 * 1024)?;
     if !output.status.success() || !output.stderr.is_empty() {
         return Err(bad(format!("Git could not verify {operation}")));
     }
@@ -423,7 +526,7 @@ impl SharedDirs {
     }
 }
 
-struct WorktreeTargets<'a> {
+struct RepositoryTargets<'a> {
     common: &'a Path,
     primary: &'a Path,
     build_dir: PathBuf,
@@ -432,8 +535,8 @@ struct WorktreeTargets<'a> {
     shared: SharedDirs,
 }
 
-impl<'a> WorktreeTargets<'a> {
-    fn load(common: &'a Path) -> Result<Self> {
+impl<'a> RepositoryTargets<'a> {
+    fn load(common: &'a Path, legacy: bool) -> Result<Self> {
         let primary = common
             .parent()
             .ok_or_else(|| bad("missing main checkout"))?;
@@ -454,6 +557,17 @@ impl<'a> WorktreeTargets<'a> {
                 shared.protect(path)?;
             }
         }
+        let registered = worktrees(common)?;
+        if legacy {
+            // A temporary target has no owning checkout. Protect every registered
+            // checkout's explicit build directory before it can enter this selection.
+            for checkout in &registered {
+                let declared = build_directory(checkout, primary)?;
+                if declared != build_dir {
+                    shared.protect(&declared)?;
+                }
+            }
+        }
         let mut primary_ancestors = HashSet::new();
         let device = dir_id(&anchored_dir(common)?)?.0;
         for path in primary.ancestors() {
@@ -467,7 +581,7 @@ impl<'a> WorktreeTargets<'a> {
             primary,
             build_dir,
             primary_ancestors,
-            registered: worktrees(common)?,
+            registered,
             shared,
         })
     }
@@ -506,7 +620,6 @@ impl<'a> WorktreeTargets<'a> {
         if build_directory(checkout, self.primary)? != self.build_dir {
             return Err(bad("checkout uses a different Cargo build-dir"));
         }
-        self.shared.disjoint(target)?;
         // Also check the index. Git can ignore the directory while it contains tracked files.
         git_data(
             git()
@@ -538,24 +651,31 @@ fn validate(
     root: &Root,
     base: &Path,
     device: u64,
-    worktree: Option<&WorktreeTargets<'_>>,
+    repo: &RepositoryTargets<'_>,
+    legacy: bool,
 ) -> Result<()> {
-    let permitted = match worktree {
-        Some(_) => {
-            normal(&root.path) && fs::canonicalize(&root.path)?.as_os_str() == root.path.as_os_str()
-        }
-        None => namespace(&root.path, base) && fs::canonicalize(&root.path)? == root.path,
-    };
-    if !permitted {
+    if !normal(&root.path)
+        || (legacy && !namespace(&root.path, base))
+        || fs::canonicalize(&root.path)?.as_os_str() != root.path.as_os_str()
+    {
         return Err(bad(format!(
             "outside permitted namespace: {}",
             root.path.display()
         )));
     }
-    if let Some(policy) = worktree {
-        policy.verify(&root.path)?;
-    }
+    repo.shared.disjoint(&root.path)?;
     let handle = anchored_dir(&root.path)?;
+    if legacy {
+        let owner = anchored_dir(
+            root.path
+                .parent()
+                .ok_or_else(|| bad("missing legacy target parent"))?,
+        )?;
+        verify_parent(&handle, &owner)?;
+        verify_parent(&owner, &anchored_dir(base)?)?;
+    } else {
+        repo.verify(&root.path)?;
+    }
     let m = handle.metadata()?;
     if (m.dev(), m.ino()) != (device, root.ino) {
         return Err(bad(format!(
@@ -575,7 +695,7 @@ fn validate(
     if lines.next() != Some(TAG) {
         return Err(bad("invalid CACHEDIR.TAG signature"));
     }
-    if worktree.is_some() && lines.next() != Some(CARGO_TAG) {
+    if !legacy && lines.next() != Some(CARGO_TAG) {
         return Err(bad("missing Cargo CACHEDIR.TAG creator line"));
     }
     Ok(())
@@ -651,7 +771,7 @@ struct Policy<'a> {
     direct: &'a HashSet<PathBuf>,
     keep_parents: &'a HashSet<PathBuf>,
     dev: u64,
-    shared: Option<&'a SharedDirs>,
+    shared: &'a SharedDirs,
     preserved_ids: HashSet<DirId>,
     preserved_parent_ids: HashSet<DirId>,
 }
@@ -704,13 +824,11 @@ fn collect(
         return Err(bad(format!("changed while scanning {}", full.display())));
     }
     if m.is_dir() {
-        if let Some(fence) = policy.shared {
-            verify_parent(&h, dir)?;
-            if fence.roots.contains(&(m.dev(), m.ino()))
-                || fence.ancestors.contains(&(m.dev(), m.ino()))
-            {
-                return Err(bad("directory overlaps the shared Cargo build directory"));
-            }
+        verify_parent(&h, dir)?;
+        if policy.shared.roots.contains(&(m.dev(), m.ino()))
+            || policy.shared.ancestors.contains(&(m.dev(), m.ino()))
+        {
+            return Err(bad("directory overlaps the shared Cargo build directory"));
         }
         let mut empty = true;
         for sub in names(&h)? {
@@ -743,10 +861,13 @@ fn consumers(roots: &[Root], worktrees: bool) -> Result<()> {
         // Each profile has an open lock descriptor in this process in both modes.
         // Require this positive control for every root before interpreting the scan.
         for root in roots {
-            let q = Command::new("/usr/sbin/lsof")
-                .args(["-nP", "-Fp", "+D"])
-                .arg(&root.path)
-                .output()?;
+            let q = helper_output(
+                Command::new("/usr/sbin/lsof")
+                    .args(["-nP", "-Fp", "+D"])
+                    .arg(&root.path),
+                Duration::from_secs(60),
+                1024 * 1024,
+            )?;
             if !matches!(q.status.code(), Some(0 | 1)) || !q.stderr.is_empty() {
                 return Err(bad("could not verify open files under worktree target"));
             }
@@ -776,9 +897,11 @@ fn consumers(roots: &[Root], worktrees: bool) -> Result<()> {
         }
         return Ok(());
     }
-    let q = Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-Fpn"])
-        .output()?;
+    let q = helper_output(
+        Command::new("/usr/sbin/lsof").args(["-nP", "-Fpn"]),
+        Duration::from_secs(60),
+        64 * 1024 * 1024,
+    )?;
     if !q.status.success() || !q.stderr.is_empty() {
         return Err(bad("could not verify system open-file inventory"));
     }
@@ -899,59 +1022,61 @@ fn remove(entry: &Entry) -> Result<()> {
     }
     Ok(())
 }
-fn free_kib(base: &Path) -> Option<i64> {
-    let o = Command::new("/bin/df").arg("-kP").arg(base).output().ok()?;
-    if !o.status.success() {
-        return None;
+fn free_kib(base: &Path) -> Result<i64> {
+    let o = helper_output(
+        Command::new("/bin/df").arg("-kP").arg(base),
+        Duration::from_secs(10),
+        16 * 1024,
+    )?;
+    if !o.status.success() || !o.stderr.is_empty() {
+        return Err(bad("df could not measure free space"));
     }
-    String::from_utf8(o.stdout)
-        .ok()?
-        .lines()
-        .last()?
-        .split_whitespace()
-        .nth(3)?
-        .parse()
+    std::str::from_utf8(&o.stdout)
         .ok()
+        .and_then(|text| text.lines().last())
+        .and_then(|line| line.split_whitespace().nth(3)?.parse().ok())
+        .filter(|n| *n >= 0)
+        .ok_or_else(|| bad("invalid df free-space measurement"))
 }
 fn run(
     apply: bool,
     roots: &[Root],
     keep: &HashSet<PathBuf>,
     direct: &HashSet<PathBuf>,
-    base: &Path,
-    worktree_repo: Option<&Path>,
+    common: &Path,
+    legacy_base: Option<&Path>,
 ) -> Result<()> {
+    let legacy = legacy_base.is_some();
+    let base = legacy_base.unwrap_or(common);
     let dev = fs::metadata(base)?.dev();
-    let worktree = worktree_repo.map(WorktreeTargets::load).transpose()?;
+    let repo = RepositoryTargets::load(common, legacy)?;
     let mut identities = HashSet::new();
     let mut ps = Vec::new();
     for r in roots {
-        validate(r, base, dev, worktree.as_ref())?;
+        validate(r, base, dev, &repo, legacy)?;
         let found = profiles(r)?;
-        if let Some(policy) = &worktree {
-            if !identities.insert((dev, r.ino)) {
-                return Err(bad("duplicate physical worktree target"));
-            }
-            if found.is_empty() {
-                return Err(bad("worktree target has no Cargo profiles"));
-            }
-            let target = anchored_dir(&r.path)?;
-            for p in &found {
-                verify_parent(&anchored_dir(p)?, &target)?;
-                policy.shared.disjoint(p)?;
-            }
+        if !identities.insert((dev, r.ino)) {
+            return Err(bad("duplicate physical target"));
+        }
+        if !legacy && found.is_empty() {
+            return Err(bad("worktree target has no Cargo profiles"));
+        }
+        let target = anchored_dir(&r.path)?;
+        for p in &found {
+            verify_parent(&anchored_dir(p)?, &target)?;
+            repo.shared.disjoint(p)?;
         }
         ps.extend(found);
     }
     if ps.is_empty() {
         return Err(bad("no Cargo profiles in selection"));
     }
-    let held = if apply || worktree.is_some() {
+    let held = if apply || !legacy {
         lock_profiles(&ps, dev, apply)?
     } else {
         Vec::new()
     };
-    consumers(roots, worktree.is_some())?;
+    consumers(roots, !legacy)?;
     let keep_parents: HashSet<PathBuf> = keep
         .iter()
         .flat_map(|x| x.ancestors().skip(1).map(Path::to_path_buf))
@@ -961,26 +1086,17 @@ fn run(
         direct,
         keep_parents: &keep_parents,
         dev,
-        shared: worktree.as_ref().map(|p| &p.shared),
-        preserved_ids: if worktree.is_some() {
-            existing_ids(keep)?
-        } else {
-            HashSet::new()
-        },
-        preserved_parent_ids: if worktree.is_some() {
-            existing_ids(&keep_parents)?
-        } else {
-            HashSet::new()
-        },
+        shared: &repo.shared,
+        preserved_ids: existing_ids(keep)?,
+        preserved_parent_ids: existing_ids(&keep_parents)?,
     };
     let mut plan = Plan::default();
     for p in &ps {
-        if worktree.is_some()
-            && p.ancestors()
-                .map(|p| dir_id(&anchored_dir(p)?))
-                .collect::<Result<Vec<_>>>()?
-                .iter()
-                .any(|id| policy.preserved_ids.contains(id))
+        if p.ancestors()
+            .map(|p| dir_id(&anchored_dir(p)?))
+            .collect::<Result<Vec<_>>>()?
+            .iter()
+            .any(|id| policy.preserved_ids.contains(id))
         {
             plan.skipped += 1;
             continue;
@@ -1016,26 +1132,24 @@ fn run(
     if !apply {
         return Ok(());
     }
-    let current = worktree_repo.map(WorktreeTargets::load).transpose()?;
+    let current = RepositoryTargets::load(common, legacy)?;
     for r in roots {
-        validate(r, base, dev, current.as_ref())?;
+        validate(r, base, dev, &current, legacy)?;
     }
-    if let Some(policy) = &current {
-        for p in &ps {
-            policy.shared.disjoint(p)?;
-        }
-        for e in plan.entries.iter().filter(|e| e.directory) {
-            if policy.shared.roots.contains(&(e.id.dev, e.id.ino))
-                || policy.shared.ancestors.contains(&(e.id.dev, e.id.ino))
-            {
-                return Err(bad(
-                    "planned directory overlaps the shared Cargo build directory",
-                ));
-            }
+    for p in &ps {
+        current.shared.disjoint(p)?;
+    }
+    for e in plan.entries.iter().filter(|e| e.directory) {
+        if current.shared.roots.contains(&(e.id.dev, e.id.ino))
+            || current.shared.ancestors.contains(&(e.id.dev, e.id.ino))
+        {
+            return Err(bad(
+                "planned directory overlaps the shared Cargo build directory",
+            ));
         }
     }
-    consumers(roots, worktree.is_some())?;
-    let before = free_kib(base);
+    consumers(roots, !legacy)?;
+    let before = free_kib(base)?;
     let mut done = 0;
     let mut done_dirs = 0;
     let mut done_blocks = 0;
@@ -1055,11 +1169,13 @@ fn run(
         }
     }
     drop(held);
-    let after = free_kib(base);
+    let after = free_kib(base).map_err(|err| bad(format!(
+        "removed_files={done} removed_dirs={done_dirs} allocated_kib_by_name={} volume_free_before_kib=Some({before}), final measurement failed: {err}", done_blocks / 2
+    )))?;
     println!(
-        "removed_files={done} removed_dirs={done_dirs} allocated_kib_by_name={} volume_free_before_kib={before:?} volume_free_after_kib={after:?} shared_volume_delta_kib={:?}",
+        "removed_files={done} removed_dirs={done_dirs} allocated_kib_by_name={} volume_free_before_kib=Some({before}) volume_free_after_kib=Some({after}) shared_volume_delta_kib=Some({})",
         done_blocks / 2,
-        before.zip(after).map(|(a, b)| b - a)
+        after - before
     );
     Ok(())
 }
@@ -1082,14 +1198,14 @@ fn main() -> std::process::ExitCode {
         } else {
             HashSet::new()
         };
-        let common = worktree.then(installation_git_dir).transpose()?;
+        let common = installation_git_dir()?;
         run(
             args[1] == "apply",
             &roots,
             &keep,
             &allow,
-            common.as_deref().unwrap_or(Path::new("/private/tmp")),
-            common.as_deref(),
+            &common,
+            (!worktree).then_some(Path::new("/private/tmp")),
         )
     })();
     match res {
@@ -1104,8 +1220,54 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::symlink;
     use std::process::Output;
+
+    fn fixture_dir() -> PathBuf {
+        PathBuf::from(env::var_os("AI_GUARD_PURGE_TEST_DIR").expect("private fixture parent"))
+    }
+
+    #[test]
+    fn helper_deadline_terminates_and_reaps_the_child() {
+        let pid_file = fixture_dir().join(format!("helper-{}.pid", std::process::id()));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo $$ > \"$1\"; exec /bin/sleep 3", "fixture"])
+            .arg(&pid_file);
+        let started = Instant::now();
+        let err = helper_output(&mut cmd, Duration::from_millis(350), 128).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        assert!(
+            !Command::new("/bin/kill")
+                .args(["-0", pid.trim()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        fs::remove_file(pid_file).unwrap();
+    }
+
+    #[test]
+    fn helper_bounds_both_streams_and_preserves_the_exit_status() {
+        let script = "printf 1234; printf 5678 >&2; exit 1";
+        let invoke = |limit| {
+            helper_output(
+                Command::new("/bin/sh").args(["-c", script]),
+                Duration::from_secs(3),
+                limit,
+            )
+        };
+        let err = invoke(7).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge, "{err}");
+        let out = invoke(8).unwrap();
+        assert_eq!(
+            (out.status.code(), &out.stdout[..], &out.stderr[..]),
+            (Some(1), &b"1234"[..], &b"5678"[..])
+        );
+    }
 
     struct GitFixture {
         scratch: PathBuf,
@@ -1146,11 +1308,14 @@ mod tests {
 
     impl GitFixture {
         fn new(name: &str, external: bool) -> Self {
-            let private = PathBuf::from(
-                env::var_os("AI_GUARD_PURGE_TEST_DIR").expect("private fixture parent"),
-            );
-            let scratch = private.join(format!(".fixture-{}-{name}", std::process::id()));
-            fs::create_dir(&scratch).unwrap();
+            Self::create(
+                fixture_dir().join(format!(".fixture-{}-{name}", std::process::id())),
+                external,
+            )
+        }
+
+        fn create(scratch: PathBuf, external: bool) -> Self {
+            fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
             let main = scratch.join("main");
             fs::create_dir(&main).unwrap();
             fixture_git(&main, &["init", "-q", "--template=", "."]);
@@ -1196,7 +1361,7 @@ mod tests {
             }
             let tool = main.join(".git/cache-tools/purge-rust-cache");
             fs::create_dir(tool.parent().unwrap()).unwrap();
-            fs::copy(private.join("purge-rust-cache"), &tool).unwrap();
+            fs::copy(fixture_dir().join("purge-rust-cache"), &tool).unwrap();
             fs::write(scratch.join("keep.txt"), "").unwrap();
             fs::write(scratch.join("direct.txt"), "").unwrap();
             cargo_target(&worktree.join("target"));
@@ -1372,6 +1537,58 @@ mod tests {
     }
 
     #[test]
+    fn legacy_protects_shared_aliases_build_dirs_and_physical_evidence() {
+        let f = GitFixture::create(
+            Path::new("/private/tmp").join(format!("ag-v1-purge-fixture-{}", std::process::id())),
+            false,
+        );
+        let target = f.scratch.join("target");
+        cargo_target(&target);
+        let candidate = target.join("debug/deps/candidate.o");
+        let alias = f.main.join(".git/cargo-cache/legacy-alias");
+        symlink(target.join("debug/deps"), &alias).unwrap();
+        refused(
+            f.check("plan", &target, false),
+            "overlaps the shared Cargo build directory",
+        );
+        refused(
+            f.check("apply", &target, false),
+            "overlaps the shared Cargo build directory",
+        );
+        fs::remove_file(alias).unwrap();
+        for variable in ["CARGO_BUILD_DIR", "CARGO_BUILD_BUILD_DIR"] {
+            refused(
+                f.command("apply", false)
+                    .env(variable, &target)
+                    .output()
+                    .unwrap(),
+                "overlaps the shared Cargo build directory",
+            );
+        }
+        let config = f.worktree.join(".cargo/config.toml");
+        fs::create_dir(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            format!("[build]\nbuild-dir = \"{}\"\n", target.display()),
+        )
+        .unwrap();
+        refused(
+            f.check("apply", &target, false),
+            "overlaps the shared Cargo build directory",
+        );
+        fs::remove_file(config).unwrap();
+        let evidence = f.scratch.join("proof-alias");
+        symlink(&candidate, &evidence).unwrap();
+        fs::write(
+            f.scratch.join("keep.txt"),
+            format!("{}\n", evidence.display()),
+        )
+        .unwrap();
+        assert!(accepted(f.check("apply", &target, false)).contains("removed_files=0"));
+        assert_eq!(fs::read(candidate).unwrap(), b"candidate");
+    }
+
+    #[test]
     fn refuses_wrong_identity_generic_tag_unsafe_config_and_missing_lock() {
         let f = GitFixture::new("guards", false);
         let target = f.target();
@@ -1467,12 +1684,9 @@ mod tests {
         assert!(hard.is_file() && shared_id == Identity::get(&fs::metadata(shared).unwrap()));
         assert!(accepted(f.check("apply", &target, true)).contains("removed_files=0"));
     }
-    fn fixture(name: &str) -> (PathBuf, PathBuf, Root) {
-        let tool =
-            PathBuf::from(env::var_os("AI_GUARD_PURGE_TEST_DIR").expect("private fixture parent"));
-        let scratch = tool.join(format!(".fixture-{}-{}", std::process::id(), name));
-        fs::create_dir(&scratch).unwrap();
-        let root = scratch.join(format!("ag-v1-{name}/target"));
+    fn fixture(name: &str) -> (GitFixture, PathBuf, Root) {
+        let repo = GitFixture::new(name, false);
+        let root = repo.scratch.join(format!("ag-v1-{name}/target"));
         let d = root.join("debug/deps/sub");
         fs::create_dir_all(&d).unwrap();
         fs::write(root.join("CACHEDIR.TAG"), TAG).unwrap();
@@ -1481,11 +1695,12 @@ mod tests {
             path: root.clone(),
             ino: fs::metadata(&root).unwrap().ino(),
         };
-        (scratch, root, r)
+        (repo, root, r)
     }
     #[test]
     fn plan_and_protected_apply() {
-        let (scope, root, r) = fixture("preserve");
+        let (repo, root, r) = fixture("preserve");
+        let common = repo.main.join(".git");
         let keep = root.join("debug/deps/sub/proof");
         let trash = root.join("debug/deps/sub/object");
         let custom = root.join("custom");
@@ -1504,13 +1719,21 @@ mod tests {
         let before = fs::metadata(&trash).unwrap();
         let ks = HashSet::from([keep.clone(), dest]);
         let al = HashSet::from([dirout.clone()]);
-        run(false, std::slice::from_ref(&r), &ks, &al, &scope, None).unwrap();
+        run(
+            false,
+            std::slice::from_ref(&r),
+            &ks,
+            &al,
+            &common,
+            Some(&repo.scratch),
+        )
+        .unwrap();
         assert!(trash.is_file() && dirout.is_file());
         assert_eq!(
             Identity::get(&before).ino,
             fs::metadata(&trash).unwrap().ino()
         );
-        run(true, &[r], &ks, &al, &scope, None).unwrap();
+        run(true, &[r], &ks, &al, &common, Some(&repo.scratch)).unwrap();
         assert!(
             !trash.exists()
                 && !dirout.exists()
@@ -1521,11 +1744,12 @@ mod tests {
         );
         assert_eq!(fs::metadata(&restore_dir).unwrap().ino(), parent_ino);
         assert!(!restore_dir.join("unused").exists());
-        fs::remove_dir_all(scope).unwrap();
     }
     #[test]
     fn reject_active_links_busy_and_wrong_identity() {
-        let (scope, root, r) = fixture("guard");
+        let (repo, root, r) = fixture("guard");
+        let common = repo.main.join(".git");
+        let scope = &repo.scratch;
         let a = HashSet::new();
         assert!(!namespace(
             Path::new("/private/tmp/unregistered-build/target"),
@@ -1535,27 +1759,28 @@ mod tests {
             path: r.path.clone(),
             ino: r.ino + 1,
         };
-        assert!(run(false, &[wrong], &a, &a, &scope, None).is_err());
+        assert!(run(false, &[wrong], &a, &a, &common, Some(scope)).is_err());
         let locked = File::open(root.join("debug/.cargo-lock")).unwrap();
         locked.try_lock().unwrap();
-        assert!(run(true, std::slice::from_ref(&r), &a, &a, &scope, None).is_err());
+        assert!(run(true, std::slice::from_ref(&r), &a, &a, &common, Some(scope)).is_err());
         drop(locked);
         let alias = scope.join("ag-v1-alias");
         std::os::unix::fs::symlink(root.parent().unwrap(), &alias).unwrap();
         assert!(
-            validate(
-                &Root {
+            run(
+                false,
+                &[Root {
                     path: alias.join("target"),
                     ino: r.ino
-                },
-                &scope,
-                fs::metadata(&scope).unwrap().dev(),
-                None
+                }],
+                &a,
+                &a,
+                &common,
+                Some(scope)
             )
             .is_err()
         );
         fs::write(root.join("CACHEDIR.TAG"), "invalid").unwrap();
-        assert!(run(false, &[r], &a, &a, &scope, None).is_err());
-        fs::remove_dir_all(scope).unwrap();
+        assert!(run(false, &[r], &a, &a, &common, Some(scope)).is_err());
     }
 }
