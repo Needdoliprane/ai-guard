@@ -218,8 +218,17 @@ fn designated(
     );
     // The revision the launch engaged, not the target's current one, names
     // the broker that may learn anything about it: a broker designated by a
-    // later revision gets the same answer as for an unknown launch.
-    if record.tenant_id != tenant || !engaged_designates(tx, tenant, launch, broker)? {
+    // later revision gets the same answer as for an unknown launch. While the
+    // engaged revision is the current one, the current record answers it.
+    let engaged = if record.revision == receipt.target_revision {
+        record
+            .execution
+            .as_ref()
+            .is_some_and(|execution| execution.broker_id.to_string() == broker.broker_id)
+    } else {
+        engaged_designates(tx, tenant, launch, broker)?
+    };
+    if record.tenant_id != tenant || !engaged {
         return Ok(Err(ExecutionCode::NotFound));
     }
     if record.revision != receipt.target_revision || !record.active {
@@ -254,6 +263,15 @@ const TARGET_PROVISION_KIND: &str = "control.session_prepare.target_provisioned"
 /// Whether the target revision a launch engaged designated this broker. A
 /// STOP reaches the broker the launch was designated to, even after the
 /// target was re-provisioned or deactivated.
+///
+/// Cost (review m7', recorded debt): the provisioning event of that exact
+/// target and revision is selected in SQLite through the `events_kind`
+/// index, so one lookup examines the tenant's provisioning events, P, and
+/// decodes at most one of them. P grows with every target revision ever
+/// provisioned; a bounded key needs the engaged broker on the launch row,
+/// which is a schema change of its own lot. The open-launch path does not
+/// call it: while the engaged revision is the current one, `designated`
+/// reads the current record.
 fn engaged_designates(
     db: &Connection,
     tenant: &str,
@@ -261,23 +279,32 @@ fn engaged_designates(
     broker: &BrokerV1,
 ) -> anyhow::Result<bool> {
     let receipt = &launch.receipt;
-    let mut statement = db.prepare(
-        "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind=?1 ORDER BY seq DESC",
-    )?;
-    let provisioned = statement.query_map([TARGET_PROVISION_KIND], crate::audit::row_event)?;
-    for stored in provisioned {
-        let command: ProvisionSessionLaunchTargetV1 = serde_json::from_value(stored?.event.data)?;
-        let record = command.target;
-        if record.launch_target_id == receipt.launch_target_id
-            && record.revision == receipt.target_revision
-        {
-            return Ok(record.tenant_id == tenant
-                && record
-                    .execution
-                    .is_some_and(|execution| execution.broker_id.to_string() == broker.broker_id));
-        }
-    }
-    Ok(false)
+    let stored = db
+        .query_row(
+            "SELECT seq,received_at,prev_hash,hash,payload FROM events
+             WHERE kind=?1
+               AND json_extract(payload,'$.data.target.launch_target_id')=?2
+               AND json_extract(payload,'$.data.target.revision')=?3
+             ORDER BY seq DESC LIMIT 1",
+            params![
+                TARGET_PROVISION_KIND,
+                receipt.launch_target_id.to_string(),
+                i64::try_from(receipt.target_revision)?,
+            ],
+            crate::audit::row_event,
+        )
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(false);
+    };
+    let command: ProvisionSessionLaunchTargetV1 = serde_json::from_value(stored.event.data)?;
+    let record = command.target;
+    Ok(record.launch_target_id == receipt.launch_target_id
+        && record.revision == receipt.target_revision
+        && record.tenant_id == tenant
+        && record
+            .execution
+            .is_some_and(|execution| execution.broker_id.to_string() == broker.broker_id))
 }
 
 fn namespace(db: &Connection) -> anyhow::Result<Uuid> {
