@@ -120,6 +120,90 @@ fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Resu
     Ok(())
 }
 
+/// Offline maintenance (`load_owned_sources`) records only its startup
+/// incarnation and leaves the serving execution authority inactive; the
+/// serving gateway (`open_owned_gateway`) records both its incarnation and one
+/// G11 F native activation on a quiescent native Store15.
+#[cfg(unix)]
+#[test]
+fn maintenance_opening_does_not_activate_execution_while_gateway_opening_does() -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temporary = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(fs::canonicalize(std::env::temp_dir())?)?;
+    let output = temporary.path().join("native");
+    let installation = initialize_native_owned_sqlite(&output, "tenant-a", None)?;
+    let database = output.join("events.sqlite");
+    let tenants = load_owned_tenants(&installation.registry)?;
+    let max_events = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG.parse()?;
+
+    let observed = || -> Result<(i64, String, i64)> {
+        let db = Connection::open_with_flags(
+            &database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let (seq, kind): (i64, String) = db.query_row(
+            "SELECT seq, kind FROM events ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let activations: i64 = db.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'control.execution_authority.native_activation'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((seq, kind, activations))
+    };
+
+    let (before_seq, _, before_activations) = observed()?;
+    assert_eq!(before_activations, 0);
+
+    let maintenance = load_owned_sources(
+        &installation.manifest,
+        &installation.envelope,
+        &installation.registry,
+        None,
+        &tenants,
+        max_events,
+        installation.control_revision,
+        None,
+        Redactor::new(vec![]),
+    )?;
+    drop(maintenance);
+    let (after_maintenance_seq, after_maintenance_kind, after_maintenance_activations) =
+        observed()?;
+    assert_eq!(after_maintenance_seq, before_seq + 1);
+    assert_eq!(
+        after_maintenance_kind,
+        "control.review_authority.incarnation"
+    );
+    assert_eq!(after_maintenance_activations, 0);
+
+    let gateway = resolve_owned_gateway_sources(
+        &installation.manifest,
+        Some(&installation.envelope),
+        &installation.registry,
+        None,
+        &tenants,
+        max_events,
+        installation.control_revision,
+        None,
+        Redactor::new(vec![]),
+    )?
+    .open_owned_gateway(false)?;
+    drop(gateway);
+    let (after_gateway_seq, after_gateway_kind, after_gateway_activations) = observed()?;
+    assert_eq!(after_gateway_seq, after_maintenance_seq + 2);
+    assert_eq!(
+        after_gateway_kind,
+        "control.execution_authority.native_activation"
+    );
+    assert_eq!(after_gateway_activations, 1);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn owned_gateway_and_broker_loader_refuse_a_native_copy_at_another_inode() -> Result<()> {
@@ -203,7 +287,7 @@ fn owned_gateway_and_broker_loader_refuse_a_native_copy_at_another_inode() -> Re
         None,
         Redactor::new(vec![]),
     )?;
-    assert!(resolved.open_gateway(false).is_err());
+    assert!(resolved.open_owned_gateway(false).is_err());
     assert!(
         load_owned_sources(
             &manifest_path,

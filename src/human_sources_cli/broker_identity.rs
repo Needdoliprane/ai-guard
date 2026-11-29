@@ -440,3 +440,100 @@ mod runtime_kind_tests {
         assert!(RuntimeKind::from_str("Kubernetes ", false).is_err());
     }
 }
+
+#[cfg(all(test, unix))]
+mod native_cli_tests {
+    use super::*;
+    use clap::Parser;
+    use rusqlite::{Connection, OpenFlags};
+    use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn cli_enroll_accepts_a_fresh_backup_without_activating_native_execution() -> Result<()> {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(fs::canonicalize(std::env::temp_dir())?)?;
+        let installation = crate::gateway_config::human_sources::initialize_native_owned_sqlite(
+            &root.path().join("installation"),
+            "broker-cli-tenant",
+            None,
+        )?;
+        let database = root.path().join("installation/events.sqlite");
+        let backups = root.path().join("backups");
+        let plans = root.path().join("plans");
+        for dir in [&backups, &plans] {
+            fs::create_dir(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let backup = agentsandbox::operations::backup_owned_tenant_store(
+            &database,
+            &backups.join("tenant.sqlite"),
+        )?;
+        let plan_dir = plans.join("enroll");
+        let not_after = (chrono::Utc::now() + chrono::Duration::days(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let words: Vec<OsString> = vec![
+            "agentsandbox".into(),
+            "human-sources".into(),
+            "broker-identity".into(),
+            "enroll".into(),
+            "--confirm-control-stopped".into(),
+            "--human-sources-manifest".into(),
+            installation.manifest.as_os_str().to_owned(),
+            "--human-credentials-envelope".into(),
+            installation.envelope.as_os_str().to_owned(),
+            "--tenants-file".into(),
+            installation.registry.as_os_str().to_owned(),
+            "--human-control-config-revision".into(),
+            installation.control_revision.to_string().into(),
+            "--backup-file".into(),
+            backup.path.as_os_str().to_owned(),
+            "--backup-sha256".into(),
+            backup.sha256.into(),
+            "--tenant-id".into(),
+            "broker-cli-tenant".into(),
+            "--new-broker".into(),
+            "--authority-id".into(),
+            "docker-1".into(),
+            "--runtime-kind".into(),
+            "docker".into(),
+            "--lease-seconds".into(),
+            "60".into(),
+            "--grant-not-after".into(),
+            not_after.into(),
+            "--gateway-origin".into(),
+            "http://127.0.0.1:18787".into(),
+            "--plan-dir".into(),
+            plan_dir.as_os_str().to_owned(),
+        ];
+        let args = match crate::Cli::try_parse_from(words)?.command {
+            crate::Command::HumanSources(crate::human_sources_cli::HumanSourcesArgs {
+                command:
+                    crate::human_sources_cli::HumanSourcesCommand::BrokerIdentity(BrokerIdentityArgs {
+                        command: BrokerIdentityCommand::Enroll(args),
+                    }),
+            }) => args,
+            _ => bail!("unexpected command"),
+        };
+        let output = enroll(args).map_err(|refused| anyhow::anyhow!("{refused}"))?;
+        let report: serde_json::Value = serde_json::from_slice(output.bytes())?;
+        assert_eq!(report["command"], "enroll");
+        assert_eq!(report["state"], "complete");
+        assert_eq!(report["tenant_id"], "broker-cli-tenant");
+        assert_eq!(report["completed_steps"], 2);
+        assert_eq!(report["total_steps"], 2);
+        assert!(plan_dir.join("bearer").is_file());
+        assert!(plan_dir.join("enrollment.json").is_file());
+        let db = Connection::open_with_flags(
+            &database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let activations: i64 = db.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'control.execution_authority.native_activation'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(activations, 0);
+        Ok(())
+    }
+}

@@ -230,13 +230,11 @@ impl ResolvedOwnedSources {
         Ok(())
     }
 
-    /// Maintenance opening: SQLite tenant sources and their envelope only.
-    pub(crate) fn open_gateway(
-        self,
-        require_compose_binding: bool,
-    ) -> Result<PreparedOwnedSources> {
+    /// Maintenance opening: SQLite tenant sources and their envelope only,
+    /// without activating the serving execution authority (G11 F).
+    pub(crate) fn open_maintenance(self) -> Result<PreparedOwnedSources> {
         self.require_file_sources_only()?;
-        let opened = self.open_owned_gateway(require_compose_binding)?;
+        let opened = self.open_union(false)?;
         Ok(PreparedOwnedSources {
             bundle: opened.bundle,
             credentials: opened
@@ -245,11 +243,28 @@ impl ResolvedOwnedSources {
         })
     }
 
-    /// Gateway opening of the whole union, MySQL tenant sources included.
+    /// Gateway opening of the whole union, MySQL tenant sources included,
+    /// activating each quiescent native SQLite source (G11 F).
     pub(crate) fn open_owned_gateway(
-        mut self,
+        self,
         require_compose_binding: bool,
     ) -> Result<OwnedGatewaySources> {
+        let opened = self.open_union(require_compose_binding)?;
+        // G11 F: the serving gateway activates each quiescent native source;
+        // a tenant left inactive is reported with its recovery action.
+        for diagnostic in opened
+            .bundle
+            .activate_native_execution()
+            .map_err(owned_startup_refused)?
+        {
+            eprintln!("{diagnostic}");
+        }
+        Ok(opened)
+    }
+
+    /// Shared opening of the retained union: acquires the physical owner locks,
+    /// verifies every source and records one startup incarnation per source.
+    fn open_union(mut self, require_compose_binding: bool) -> Result<OwnedGatewaySources> {
         if require_compose_binding {
             agentsandbox::operations::native_compose::verify_expected_local_source(&self.manifest)?;
         }
@@ -258,14 +273,6 @@ impl ResolvedOwnedSources {
             self.into_startup_parts().map_err(owned_startup_refused)?;
         let mut bundle = HumanOwnedStartupBundle::open_native_sqlite_with_limits(request, &limits)
             .map_err(owned_startup_refused)?;
-        // G11 F: the serving gateway activates each quiescent native source;
-        // a tenant left inactive is reported with its recovery action.
-        for diagnostic in bundle
-            .activate_native_execution()
-            .map_err(owned_startup_refused)?
-        {
-            eprintln!("{diagnostic}");
-        }
         if let Some(public) = gateway_oidc {
             bundle = bundle
                 .with_gateway_oidc(public)
@@ -411,6 +418,9 @@ fn owned_startup_refused(error: anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!(OWNED_STARTUP_REFUSED)
 }
 
+/// Offline maintenance opening of SQLite tenant sources and their envelope.
+/// Acquires every owner lock and records one startup incarnation per source,
+/// without activating the serving execution authority (G11 F).
 /// No ordinary Store/AuthLedger opener occurs here. Expected binding snapshots
 /// are rechecked by acquire and the actual floor/CAS/retain source protocol.
 #[allow(clippy::too_many_arguments)]
@@ -437,7 +447,7 @@ pub fn load_owned_sources(
             mapping_revision,
             redactor,
         )?
-        .open_gateway(false)
+        .open_maintenance()
     })();
     result.map_err(owned_startup_refused)
 }
