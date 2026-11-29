@@ -37,16 +37,35 @@ pub(crate) struct Broker {
 /// B1: one Kubernetes authority granted to a new owned broker, then its
 /// workload binding, both through the identity-authority entries.
 pub(crate) fn enroll(bundle: &HumanOwnedStartupBundle, source: Uuid) -> anyhow::Result<Broker> {
-    let token = bundle.owner.source_token(source)?;
-    let store = &bundle.stores[&source];
-    let authority = KubernetesAuthorityV1::new(
+    enroll_with(
+        bundle,
+        source,
+        authority("https://127.0.0.1:6443", &"a".repeat(64))?,
+    )
+}
+
+/// A Kubernetes authority of the `tenant-a` namespace for `endpoint`.
+pub(crate) fn authority(
+    endpoint: &str,
+    trust_sha256: &str,
+) -> anyhow::Result<KubernetesAuthorityV1> {
+    Ok(KubernetesAuthorityV1::new(
         Uuid::new_v4(),
-        "https://127.0.0.1:6443",
+        endpoint,
         "11111111-1111-4111-8111-111111111111",
         "tenant-a",
         "22222222-2222-4222-8222-222222222222",
-        &"a".repeat(64),
-    )?;
+        trust_sha256,
+    )?)
+}
+
+pub(crate) fn enroll_with(
+    bundle: &HumanOwnedStartupBundle,
+    source: Uuid,
+    authority: KubernetesAuthorityV1,
+) -> anyhow::Result<Broker> {
+    let token = bundle.owner.source_token(source)?;
+    let store = &bundle.stores[&source];
     let broker_id = Uuid::new_v4();
     let incarnation_id = Uuid::new_v4();
     let credential_id = Uuid::new_v4().to_string();

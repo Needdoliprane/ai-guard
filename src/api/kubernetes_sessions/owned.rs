@@ -229,7 +229,7 @@ async fn reserve(request: Request) -> Response {
     serve(
         admitted,
         Operation::Reserve,
-        |response| {
+        |response: &crate::control::kubernetes_session::KubernetesSessionReservationMutationResponseV2| {
             if response.replayed {
                 StatusCode::OK
             } else {
@@ -323,7 +323,7 @@ async fn claim_effect(request: Request) -> Response {
     serve(
         admitted,
         Operation::ClaimEffect,
-        |ack| {
+        |ack: &crate::control::kubernetes_session::effects::KubernetesSessionEffectClaimAckV2| {
             if ack.replayed {
                 StatusCode::OK
             } else {

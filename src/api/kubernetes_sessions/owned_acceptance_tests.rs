@@ -61,6 +61,13 @@ struct Served {
 /// the tenant policies, served on loopback, and two owned clients: the
 /// enrolled broker and an unbound bearer.
 async fn serve() -> anyhow::Result<Served> {
+    serve_for(None).await
+}
+
+/// `serve` with the Kubernetes authority of a local peer, when given.
+async fn serve_for(
+    authority: Option<crate::runtime::kubernetes::KubernetesAuthorityV1>,
+) -> anyhow::Result<Served> {
     let temporary = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)?;
@@ -106,7 +113,10 @@ async fn serve() -> anyhow::Result<Served> {
         sources: BTreeMap::from([(descriptor.source_id, options)]),
     })?;
     bundle.activate_native_execution()?;
-    let broker = fixture::enroll(&bundle, descriptor.source_id)?;
+    let broker = match authority {
+        Some(authority) => fixture::enroll_with(&bundle, descriptor.source_id, authority)?,
+        None => fixture::enroll(&bundle, descriptor.source_id)?,
+    };
     let (intent, policy) = fixture::intent(
         descriptor.installation_id,
         descriptor.durable_namespace_id,
@@ -398,4 +408,250 @@ async fn owned_port_holds_quota_after_declared_exit_and_settles_one_attempt_exac
             .is_err()
     );
     assert_eq!(durable(&served.database).unwrap(), after);
+}
+
+mod driver {
+    //! Driver tranche: the broker driver over the owned client, with one
+    //! owned raw TLS loopback peer standing in for the API server. The peer's
+    //! Pod bodies are declared fixtures (the request echoed with the identity
+    //! facts of a 201), never a qualified API server, scheduler or kubelet.
+    //! The attach and its start frame are not exercised here.
+    use super::*;
+    use crate::{
+        control_fs::Directory,
+        runtime::kubernetes::{
+            KubernetesCredentials, KubernetesRuntime,
+            session::{SessionJournal, SessionJournalProtection},
+            session_driver::{SessionDriverV2, SessionDriverWaitsV2},
+            session_instance::tests::bound_claim,
+            session_pod::{KubernetesSessionPodRequestV2, tests::admitted},
+            session_test_peer::{PeerReply, PeerRequest, SessionTestPeer},
+        },
+    };
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    const PEER_TOKEN: &str = "public-owned-session-driver-peer-token-0000000000000";
+
+    fn namespace(name: &str, uid: &str) -> PeerReply {
+        PeerReply::json(
+            200,
+            &json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name,"uid":uid},
+                "status":{"phase":"Active"}}),
+        )
+    }
+    fn not_found() -> PeerReply {
+        PeerReply::json(404, &json!({"kind":"Status","code":404}))
+    }
+    fn without_gate(pod: &Value, resource_version: &str) -> Value {
+        let mut pod = pod.clone();
+        if let Some(spec) = pod["spec"].as_object_mut() {
+            spec.remove("schedulingGates");
+        }
+        pod["metadata"]["resourceVersion"] = json!(resource_version);
+        pod
+    }
+    fn terminated(pod: &Value) -> Value {
+        let mut pod = without_gate(pod, "46");
+        pod["spec"]["nodeName"] = json!("node-a");
+        pod["status"] = json!({"phase":"Succeeded","containerStatuses":[{"name":"worker",
+            "restartCount":0,"containerID":"containerd://0123456789abcdef",
+            "imageID":"sha256:fedcba9876543210",
+            "state":{"terminated":{"exitCode":0,"reason":"Completed",
+                "startedAt":"2026-11-12T08:01:00Z","finishedAt":"2026-11-12T08:02:00Z"}}}]});
+        pod
+    }
+
+    #[tokio::test]
+    async fn owned_driver_creates_and_releases_one_pod_then_settles_its_observed_end_once() {
+        let peer = SessionTestPeer::start().await;
+        let ca = PrivateFile::open(peer.ca(), 64 * 1024).unwrap();
+        let trust = ca.digest().to_owned();
+        let authority = fixture::authority(peer.endpoint(), &trust).unwrap();
+        let served = serve_for(Some(authority)).await.unwrap();
+        let client = &served.client;
+        let intent = &served.intent;
+        client.reserve(intent).await.unwrap();
+        let confirmed = client.confirm(intent).await.unwrap();
+
+        // Local preparation of the confirmed reservation, then the workspace
+        // claim step recorded through the owned ledger (its PVC is a fixture).
+        let private = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let journal = SessionJournal::prepare_or_resume(
+            Directory::open_existing(private.path())
+                .unwrap()
+                .persistent_child("journal", true)
+                .unwrap()
+                .unwrap(),
+            SessionJournalProtection::new(Vec::new(), Vec::new()).unwrap(),
+            intent,
+            &confirmed,
+        )
+        .unwrap();
+        let binding = journal.bootstrap_binding().unwrap();
+        let mut chain = Chain {
+            served: &served,
+            step: 0,
+        };
+        let claim_digest = KubernetesSessionClaimRequestV2::render(intent, &storage())
+            .unwrap()
+            .target()
+            .request_sha256()
+            .to_owned();
+        let workspace = KubernetesSessionEffectRequestV2 {
+            storage: Some(storage()),
+            ..chain
+                .request(Subject::WorkspaceClaim, Action::Create, claim_digest)
+                .unwrap()
+        };
+        chain.applied(workspace, CLAIM_UID).await.unwrap();
+        let request = KubernetesSessionPodRequestV2::render_effectful(
+            intent,
+            &binding,
+            &bound_claim(intent, CLAIM_UID),
+            SessionPodPurposeV2::Session,
+        )
+        .unwrap();
+
+        // The peer: namespace anchors, one CREATE, the Pod at its name as the
+        // test advances it, and the two PATCH effects.
+        let held = admitted(&request);
+        let pod: Arc<Mutex<Option<Value>>> = Arc::default();
+        let pod_path = format!(
+            "/api/v1/namespaces/tenant-a/pods/{}",
+            request.target().pod_name()
+        );
+        {
+            let authority = intent.authority().clone();
+            let pod = pod.clone();
+            let held = held.clone();
+            let pod_path = pod_path.clone();
+            peer.respond(move |request: &PeerRequest| {
+                let current = pod.lock().unwrap().clone();
+                match (request.method(), request.target()) {
+                    ("GET", "/api/v1/namespaces/kube-system") => {
+                        namespace("kube-system", &authority.cluster_namespace_uid)
+                    }
+                    ("GET", "/api/v1/namespaces/tenant-a") => {
+                        namespace("tenant-a", &authority.namespace_uid)
+                    }
+                    ("GET", target) if target == pod_path => {
+                        current.map_or_else(not_found, |pod| PeerReply::json(200, &pod))
+                    }
+                    ("POST", "/api/v1/namespaces/tenant-a/pods?fieldValidation=Strict") => {
+                        PeerReply::json(201, &held)
+                    }
+                    ("PATCH", target) if target.starts_with(&pod_path) => {
+                        let body = String::from_utf8_lossy(request.body()).into_owned();
+                        let next = if body.contains("schedulingGates") {
+                            without_gate(&held, "43")
+                        } else {
+                            let mut released = terminated(&held);
+                            released["metadata"]["resourceVersion"] = json!("50");
+                            released
+                        };
+                        PeerReply::json(200, &next)
+                    }
+                    _ => not_found(),
+                }
+            });
+        }
+        let token = private.path().join("peer-token");
+        std::fs::write(&token, PEER_TOKEN).unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let runtime = KubernetesRuntime::connect(
+            intent.authority().clone(),
+            KubernetesCredentials::bearer(ca, PrivateFile::open(&token, 8192).unwrap()),
+        )
+        .unwrap();
+        let mut driver = SessionDriverV2::open(
+            &runtime,
+            client,
+            intent.clone(),
+            TENANT,
+            SessionDriverWaitsV2 {
+                bind: std::time::Duration::from_secs(30),
+                poll: std::time::Duration::from_millis(20),
+            },
+        )
+        .await
+        .unwrap();
+        let effects = || {
+            peer.requests()
+                .into_iter()
+                .filter(|request| request.method() != "GET")
+                .map(|request| request.method().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        // One CREATE held behind the gate, then one release with an armed
+        // deadline: each claimed once on the owned ledger before it is sent.
+        let instance = driver
+            .create_pod(Subject::SessionPod, &request)
+            .await
+            .unwrap();
+        assert_eq!(effects(), ["POST"]);
+        *pod.lock().unwrap() = Some(held.clone());
+        driver
+            .release_pod(
+                Subject::SessionPod,
+                &instance,
+                &KubernetesSessionDeadlineArmV2 {
+                    version: 1,
+                    arm_id: Uuid::new_v4().to_string(),
+                    deadline_at: "2026-11-21T19:10:00.000Z".into(),
+                    enforcer_receipt_sha256: "c".repeat(64),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(effects(), ["POST", "PATCH"]);
+
+        // The Pod is not terminal yet: no settlement, the quota stays held.
+        *pod.lock().unwrap() = Some(without_gate(&held, "43"));
+        assert!(driver.settle().await.is_err());
+        assert_eq!(durable(&served.database).unwrap().1, 1);
+
+        // The terminal of the same UID, the finalizer, then one settlement.
+        *pod.lock().unwrap() = Some(terminated(&held));
+        let (observed, state) = driver
+            .record_terminal(Subject::SessionPod, &instance, Some(0))
+            .await
+            .unwrap();
+        assert!(state.session_terminal);
+        assert_eq!(durable(&served.database).unwrap().1, 1);
+        driver
+            .release_finalizer(Subject::SessionPod, &instance, &observed)
+            .await
+            .unwrap();
+        assert_eq!(effects(), ["POST", "PATCH", "PATCH"]);
+        let settle = KubernetesSessionSettlementV2 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            reservation_id: intent.reservation_id().into(),
+            reservation_input_hash: intent.input_hash(TENANT).unwrap(),
+            expected_last_step: client
+                .effect_state(intent.reservation_id())
+                .await
+                .unwrap()
+                .last_step,
+        };
+        let settled = client.settle(&settle).await.unwrap();
+        assert!(settled.settled);
+        let after = durable(&served.database).unwrap();
+        assert_eq!(after.1, 0, "the settlement released the quota");
+        assert_eq!(client.settle(&settle).await.unwrap(), settled);
+        assert_eq!(durable(&served.database).unwrap(), after);
+        // No second start after the settlement: the driver claims nothing.
+        assert!(
+            driver
+                .create_pod(Subject::SessionPod, &request)
+                .await
+                .is_err()
+        );
+        assert_eq!(effects(), ["POST", "PATCH", "PATCH"]);
+    }
 }
