@@ -31,9 +31,12 @@ Les deux piles dédiées sont arrêtées.
 Sur SQLite local, deux identités nominatives de recette conservent leurs
 droits sur la même base après redémarrage du gateway. Le premier compte
 reçoit un reçu de lecture. Le second s’authentifie et conserve le refus
-de lecture lié à ses permissions. `verify-audit` retourne HTTP 503 avec
-le viewer de ce Store15. Le raccord au lecteur de la chaîne reste ouvert.
+de lecture lié à ses permissions. Le raccord Store15 de `verify-audit`
+est intégré. Le viewer configuré vérifie la chaîne locale du tenant
+après réouverture. Trois tests ciblés passent, dont les contrôles de
+compatibilité Store14 et du CLI historique.
 [Validation des deux comptes](VALIDATION.md#29-novembre-2026--deux-identités-après-réouverture-sqlite).
+[Vérification de la chaîne](VALIDATION.md#29-novembre-2026--vérification-de-la-chaîne-après-réouverture-store15).
 
 L’observation terminale Full3 après STOP est intégrée. Les tests à
 sélecteur exact vérifient la jointure du lecteur à l’arrêt et le rejeu

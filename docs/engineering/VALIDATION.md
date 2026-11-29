@@ -1,5 +1,27 @@
 # Validation courante
 
+## 29 novembre 2026 — vérification de la chaîne après réouverture Store15
+
+Le gel `60df6593280569062ae0c312aba1a8f99eb0dab8` (arbre `77adee00`)
+compile les trois harnais sur macOS ARM64 en 7 min 32 s. Le premier
+lancement a échoué à l’édition de liens. Le `PATH` du seul processus
+Cargo a été corrigé avant la reprise sur le même gel.
+
+| Sélecteur | Résultat |
+|---|---|
+| `fresh_owned_gateway_reopens_the_audited_local_operator` | RC 0, un test en 17,37 s. Le vrai CLI confirme la tête, le compte et la rétention du Store15 rouvert. Le test rejette les identités runner et humaine, un sélecteur de tenant et la méthode HEAD. |
+| `modern_route_matrix_closes_before_body_extractors_and_store` | RC 0, un test en 12,26 s. Store14 conserve le refus des routes concernées avant lecture du corps ou du Store. |
+| `verify_audit_uses_setup_v2_viewer_token_and_preserves_legacy_default` | RC 0, un test en 1,01 s. Les chemins de credential SetupV2 et historique fonctionnent. |
+
+Les trois sélecteurs sont joués séparément avec `--exact`. Le manifeste
+privé `4a3ba0cb2edb33451fe9b87d08b2c8cdede2bd8fe7454fc29be11271a68bff71`
+scelle 36 pièces, dont les reçus des deux tentatives Cargo et les
+harnais. Le correctif et ses tests rejoignent le candidat avec les
+mêmes octets dans `d18624e1`. Cette validation couvre le contrôle de
+la chaîne locale et du registre rapporté sur un Store15 neuf après
+arrêt et réouverture. Les archives de segment, la vérification signée,
+la restauration et les profils MySQL gardent leurs propres critères.
+
 ## 29 novembre 2026 — arrêt du lecteur terminal Full3
 
 Le gel `da1aebc11193ae1b848d62bada2197db3251fd9d` (arbre `48081625`)
@@ -94,6 +116,13 @@ processus est vide à la vérification. Le reçu privé
 et son journal sont scellés sous le manifeste
 `c0f2d155c2ca98082f92fe9e5aba3980e197c52df1264986522d26a972366f65`.
 G08 reste ouvert au périmètre complet des parcours et runtimes.
+
+Un essai distinct fait manquer délibérément l’exécutable Chromium
+au démarrage du même conducteur. Le harnais retourne RC 2 `BLOCKED`
+en 11,306 s, avec groupe vide, écoute de la fixture fermée et aucune
+capture. Le manifeste privé à six pièces
+`b7543d8df53c6509f4d7d587cbcba0f1013c6146d17c1c02363fe886b2520161`
+consigne le chemin d’arrêt sur prérequis manquant.
 
 ## 29 novembre 2026 — Journal HTTP et contrôle des notices de publication
 
