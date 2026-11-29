@@ -1178,6 +1178,12 @@ impl MysqlAuditStore {
                     DecisionFailure::AmbiguousHistory
                 );
                 retirement_resume_record(&stored.event)?;
+            } else if self.owned_source.is_some()
+                && owned_authority::is_unsupported_control_event(&stored.event.kind)
+            {
+                // An owned MySQL tenant has no runner binding and no egress
+                // policy yet; such an event has no verifier here.
+                anyhow::bail!(owned_authority::UnsupportedOwnedProjection);
             } else if owned_mysql_authority::is_incarnation(&stored.event.kind) {
                 ensure!(
                     request_id.is_none() && phase.is_none() && request_hash.is_none(),
@@ -1211,6 +1217,9 @@ impl MysqlAuditStore {
         );
         if let Some(authority) = &authority {
             owned_authority::require_projection(tx, authority).await?;
+        }
+        if let Some(source) = &self.owned_source {
+            owned_authority::require_unused_projections(tx, source.version()).await?;
         }
         ensure!(
             retains_confirmed_prefix,

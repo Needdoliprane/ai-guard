@@ -338,7 +338,11 @@ mot de passe et `REQUIRE X509` pour le profil mTLS.
 le Store vérifie ces droits, le catalogue exact du format choisi et l’absence
 de trigger, d’event, de routine et de partition dans le schéma. Il rejoue
 ensuite toute la chaîne et compare son ancre de création à la source
-configurée. Un contrôle en échec
+configurée. Un tenant MySQL owned n’a pas encore de binding Review runner
+ni de politique egress : `runner_review_bindings` et, au format 15, les cinq
+tables `egress_policy_*` doivent être vides, et un événement d’autorité
+Review autre qu’une incarnation ou un événement egress dans la chaîne est
+refusé. Un contrôle en échec
 n’écrit rien et la source reste fermée.
 
 La session dédiée attend au plus 8 secondes un verrou de ligne ou de

@@ -8,6 +8,64 @@ use crate::audit::owned_mysql_authority::{OwnedAuthorityRowV1, OwnedAuthoritySna
 use anyhow::{Context, Result, ensure};
 use mysql_async::{Row, Transaction, prelude::Queryable};
 
+/// Projections that an owned MySQL tenant does not use yet: it has no runner
+/// Review binding (no runner/viewer credential), and egress policy is not
+/// available on MySQL. They must stay empty, and no event may feed them.
+const UNUSED_PROJECTIONS: [(&str, u16); 6] = [
+    ("runner_review_bindings", 14),
+    ("egress_policy_meta", 15),
+    ("egress_policy_revisions", 15),
+    ("egress_policy_heads", 15),
+    ("egress_policy_operations", 15),
+    ("egress_policy_reservations", 15),
+];
+const UNSUPPORTED_NAMESPACES: [&str; 4] = [
+    "control.egress_policy",
+    "control.egress_channel",
+    "control.egress_context",
+    "control.egress_flow",
+];
+
+/// The owned MySQL source holds a row or an event of a projection it does
+/// not use yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnsupportedOwnedProjection;
+impl std::fmt::Display for UnsupportedOwnedProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "MySQL owned source holds a runner Review binding or an egress policy, which an owned MySQL tenant does not use; preserve the source",
+        )
+    }
+}
+impl std::error::Error for UnsupportedOwnedProjection {}
+
+/// A Review authority event other than an incarnation, or an egress event.
+pub(super) fn is_unsupported_control_event(kind: &str) -> bool {
+    (crate::model::event_kind_in_namespace(kind, "control.review_authority")
+        && !crate::audit::owned_mysql_authority::is_incarnation(kind))
+        || UNSUPPORTED_NAMESPACES
+            .iter()
+            .any(|namespace| crate::model::event_kind_in_namespace(kind, namespace))
+}
+
+/// Each unused projection of the selected format is empty in this snapshot.
+pub(super) async fn require_unused_projections(
+    tx: &mut Transaction<'_>,
+    version: u16,
+) -> Result<()> {
+    for (table, since) in UNUSED_PROJECTIONS {
+        if version < since {
+            continue;
+        }
+        let row = tx
+            .query_first::<Row, _>(format!("SELECT 1 FROM {table} LIMIT 1"))
+            .await
+            .map_err(driver_error)?;
+        ensure!(row.is_none(), UnsupportedOwnedProjection);
+    }
+    Ok(())
+}
+
 /// Bound on the snapshot read back from the projection.
 const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024;
 const MISMATCH: &str = "MySQL Review authority projection differs from the verified audit chain";
@@ -130,7 +188,30 @@ pub(super) async fn persist(
 
 #[cfg(test)]
 mod tests {
-    use super::{OwnedAuthorityRowV1, ProjectionColumns, matches};
+    use super::{OwnedAuthorityRowV1, ProjectionColumns, is_unsupported_control_event, matches};
+
+    #[test]
+    fn an_owned_mysql_history_refuses_runner_bindings_and_egress_events() {
+        for kind in [
+            "control.review_authority.binding",
+            "control.review_authority.genesis",
+            "control.egress_policy.genesis",
+            "control.egress_channel.claimed",
+            "control.egress_context.refused",
+            "control.egress_flow.genesis",
+        ] {
+            assert!(is_unsupported_control_event(kind), "{kind}");
+        }
+        for kind in [
+            "control.review_authority.incarnation",
+            "control.identity.mutation",
+            "control.workload.genesis",
+            "control.broker_registry.genesis",
+            "qa.g06.owned.first",
+        ] {
+            assert!(!is_unsupported_control_event(kind), "{kind}");
+        }
+    }
 
     #[test]
     fn the_projection_row_must_equal_the_replayed_authority() {

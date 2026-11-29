@@ -331,7 +331,10 @@ At each opening, on the dedicated session that holds the source lock, the
 Store checks these grants, the exact catalogue of the selected format and
 the absence of any trigger, event, routine or partition in the schema. It
 then replays the whole chain and compares its creation anchor with the
-configured source. A failed check
+configured source. An owned MySQL tenant has no runner Review binding and
+no egress policy yet: `runner_review_bindings` and, in format 15, the five
+`egress_policy_*` tables must be empty, and a Review authority event other
+than an incarnation or an egress event in the chain is refused. A failed check
 writes nothing and the source stays closed.
 
 The dedicated session waits at most 8 seconds for an outside row or
