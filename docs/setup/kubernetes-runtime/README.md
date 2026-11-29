@@ -733,7 +733,7 @@ The R2 HTTP contract exposes these routes under `/api/v1/brokers/kubernetes/`:
 
 | Method and suffix | Contract |
 |---|---|
-| GET `session-reservation-protocol` | Authenticated broker identity, schema, policy presence, effects unavailable |
+| GET `session-reservation-protocol` | Authenticated broker identity, store format and configured policies. `effects_available` requires both the tenant's effect policy and its durable effect ledger. |
 | POST `session-reservations` | Exact V2 intent; 201 fresh, 200 exact replay |
 | GET `session-reservations/{id}` | Descriptive reservation state for the authenticated broker |
 | POST `session-reservations/{id}/confirmations` | Version2, `request_id` nonce, `reservation_input_hash`; ACK bound to the same reserved state and broker |
@@ -855,9 +855,10 @@ session routes:
 - `POST .../terminals` records an observed Pod end.
 - `POST .../settlements` releases the quota.
 
-`SessionProtocolV2.effects_available` reports whether the tenant has a policy.
-The ledger itself is enabled once per tenant store, offline, on a store of
-format 11 to 13, with a new private backup path:
+`SessionProtocolV2.effects_available` is `true` when the tenant has an effect
+policy and its SQLite store (format 11–13) contains the ledger's durable
+activation marker. A failed store read returns an error. Enable the ledger once
+per tenant store, offline, using a new private backup path.
 
 ```sh
 agentsandbox enable-kubernetes-session-effects \

@@ -793,7 +793,7 @@ Le contrat HTTP R2 expose, sous `/api/v1/brokers/kubernetes/` :
 
 | Méthode et suffixe | Contrat |
 |---|---|
-| GET `session-reservation-protocol` | Identité broker authentifiée, schéma, présence des politiques, effets indisponibles |
+| GET `session-reservation-protocol` | Identité authentifiée du broker, format du Store et politiques configurées. `effects_available` exige à la fois la politique d’effets du tenant et son registre d’effets durable. |
 | POST `session-reservations` | Intention V2 exacte ; 201 fraîche, 200 rejeu exact |
 | GET `session-reservations/{id}` | État descriptif de la réservation du broker authentifié |
 | POST `session-reservations/{id}/confirmations` | Version2, nonce `request_id`, `reservation_input_hash` ; ACK lié au même état réservé et au broker |
@@ -916,9 +916,11 @@ routes de session :
 - `POST .../terminals` enregistre une fin de Pod observée.
 - `POST .../settlements` libère le quota.
 
-`SessionProtocolV2.effects_available` indique si le tenant a une politique. Le
-registre lui-même s'active une fois par Store de tenant, hors ligne, sur un
-Store de format 11 à 13, avec un nouveau chemin de sauvegarde privé :
+`SessionProtocolV2.effects_available` vaut `true` lorsque le tenant dispose d’une
+politique d’effets et que son Store SQLite (format 11 à 13) contient le marqueur
+durable d’activation du registre. Un échec de lecture du Store renvoie une erreur.
+Activez le registre une fois par Store, hors ligne, avec un nouveau chemin de
+sauvegarde privé.
 
 ```sh
 agentsandbox enable-kubernetes-session-effects \
