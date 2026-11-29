@@ -51,6 +51,20 @@ divergence produit un conflit. Le port de présence garde son périmètre.
 La variante d'une preuve broker jointe à la route du contrôle n'est pas
 retenue.
 
+Pour G06 MySQL owned, le compte d'exécution du gateway reçoit DML,
+TRIGGER, EVENT et SHOW_ROUTINE. Le gateway vérifie à chaque ouverture
+l'absence de trigger, d'event et de routine étrangers. Ces droits
+permettent aussi d'en créer ; les guides le signalent avec les mesures
+de durcissement associées. La coordination retient en outre, dans le
+contrat de stockage : l'identité, les workloads et le registre broker
+dans le catalogue owned 14/15 ; une liaison physique MySQL
+`{server_uuid, schéma canonique, hôte, port}` dans la closure de la
+source humaine, couverte par son empreinte et par chaque incarnation,
+avec le reçu d'ancre de la publication ; et un classement fail-closed
+des erreurs SQL. Un deadlock ou un dépassement d'attente de verrou
+annule la transaction et ferme l'epoch, puisque le verrou exclusif de
+la source exclut tout écrivain concurrent attendu.
+
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.
