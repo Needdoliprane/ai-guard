@@ -603,7 +603,7 @@ La préparation native écrit son marqueur avant l’intention et publie la clô
 | Situation | Constat | Action |
 |---|---|---|
 | Le répertoire n'existe pas | `layout.target_absent` | Vérifier d'abord le chemin, ou passer le répertoire d'une installation qui existe ailleurs. Sinon créer une installation par `init` ou `setup prepare`. |
-| Le répertoire ne contient aucune disposition reconnue | `layout.unrecognized` | Donner le répertoire passé à `init`, ou celui créé par `setup prepare`. Quand il contient `tenants.json` ou `oidc.json` sans enregistrement de setup, passer ces fichiers par `--tenants-file` et `--oidc-config` : le répertoire n'est pas inspecté comme une installation. Quand son nom a la forme d'un nom de staging, son registre a été lu pour dire ce qu'est le répertoire, et le message le dit. |
+| Le répertoire ne contient aucune disposition reconnue | `layout.unrecognized` | Donner le répertoire passé à `init`, ou celui créé par `setup prepare`. Pour les fichiers sans enregistrement de setup, utiliser `--tenants-file` pour `tenants.json` et `--oidc-config` pour `oidc.json`. Les deux options s’utilisent séparément ou ensemble en mode fichier. Quand son nom a la forme d'un nom de staging, son registre a été lu pour dire ce qu'est le répertoire, et le message le dit. |
 | Une installation préparée donnée en `--config-dir` | `layout.prepared_passed_as_config_dir` | La passer en `--installation-dir`. |
 | Un répertoire historique donné en `--installation-dir` | `layout.historical_passed_as_installation_dir` | Le passer en `--config-dir`. |
 | Les deux dispositions dans un même répertoire | `layout.mixed` | Préserver le répertoire. Ne pas l'initialiser de nouveau ; employer un répertoire distinct pour les commandes historiques. |

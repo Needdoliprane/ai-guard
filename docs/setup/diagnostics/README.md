@@ -603,7 +603,7 @@ Native setup writes its marker before the intent and publishes the closure as it
 | Situation | Finding | Action |
 |---|---|---|
 | The directory does not exist | `layout.target_absent` | Check the path first, or pass the directory of an installation that exists elsewhere. Otherwise create an installation with `init` or `setup prepare`. |
-| The directory holds no recognised layout | `layout.unrecognized` | Give the directory passed to `init`, or the one created by `setup prepare`. When it holds `tenants.json` or `oidc.json` without a setup record, pass those files with `--tenants-file` and `--oidc-config`: the directory is not inspected as an installation. When its name has the form of a staging name, its registry was read to tell what the directory is, and the message says so. |
+| The directory holds no recognised layout | `layout.unrecognized` | Give the directory passed to `init`, or the one created by `setup prepare`. For files without a setup record, use `--tenants-file` for `tenants.json` and `--oidc-config` for `oidc.json`. The two options work separately or together in file mode. When its name has the form of a staging name, its registry was read to tell what the directory is, and the message says so. |
 | A prepared installation given as `--config-dir` | `layout.prepared_passed_as_config_dir` | Pass it as `--installation-dir`. |
 | A historical directory given as `--installation-dir` | `layout.historical_passed_as_installation_dir` | Pass it as `--config-dir`. |
 | Both layouts in one directory | `layout.mixed` | Preserve the directory. Do not initialise it again; use a separate directory for the legacy commands. |
