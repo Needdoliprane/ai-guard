@@ -10,6 +10,7 @@ use crate::{
         },
     },
     control::Source16EgressLimitsV1,
+    control_fs::SQLITE_INITIALIZATION_LOCK_NAME,
     redaction::Redactor,
 };
 use anyhow::{Result, ensure};
@@ -146,9 +147,6 @@ impl HumanOwnedStartupBundle {
         if limits.is_empty() {
             return Self::open_native_sqlite(request);
         }
-        for value in limits.values() {
-            value.validate()?;
-        }
         for source in &request.configuration.sources {
             let options = request.sources.get(&source.source_id);
             ensure!(
@@ -252,6 +250,30 @@ impl OwnedStartupPreparation {
                 options
             {
                 capacity_plan.validate()?;
+            }
+        }
+        for descriptor in request
+            .configuration
+            .sources
+            .iter()
+            .filter(|d| d.kind == HumanSourceKindV1::TenantStore)
+        {
+            let selected = limits.get(&descriptor.source_id).copied();
+            Store::validate_review_startup_profile(
+                descriptor.kind,
+                descriptor.required_format,
+                selected,
+            )?;
+            // Fresh Store16 genesis provisioned the SQLite lock. Check its name before
+            // the Owner can initialize its own lock, then open it again under the Owner.
+            if selected.is_some() {
+                let parent = open_bound_parent(&descriptor.storage_binding)?;
+                ensure!(
+                    parent
+                        .private_entry(OsStr::new(SQLITE_INITIALIZATION_LOCK_NAME))?
+                        .is_some(),
+                    "native SQLite16 preflight requires the existing SQLite initialization lock"
+                );
             }
         }
         let owner = OwnedHumanSources::acquire(request.manifest, request.configuration)?;
