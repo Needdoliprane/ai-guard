@@ -112,8 +112,26 @@ exact `owned_review_reference_matches_the_fresh_anchor_before_the_history_tail`
 passe sur macOS ARM64 en 0,01 s après une compilation de 7 min 54 s.
 Le manifeste privé `82d12e8b2a592990b408add92118d7f0302eea7c4f837dad39c3765f6bfbdbd3`
 scelle 24 pièces. Ce test en mémoire exerce les lignes du journal.
-La publication et le rejeu sur les deux profils physiques TLS et
-mTLS restent à exécuter.
+
+Le même gel passe ensuite `owned_fresh_source_publishes_once_and_replays_exactly`
+en 4,25 s sur MySQL 8.4.13 Linux ARM64 dans Docker Desktop. Le
+serveur jetable écoute sur la boucle locale. Les deux schémas neufs
+utilisent TLS pour le format 14 et mTLS pour le format 15. La recette
+confirme la publication, le rejeu exact, la vérification de History
+et les refus de divergence.
+
+Les deux premiers essais physiques ont échoué. Le second a conservé
+le code MySQL 1142. Le conducteur avait donné les droits globaux
+d’inventaire aux opérateurs de test. Le manifeste de publication
+et la fixture requièrent aussi des écritures et des clés étrangères.
+La reprise vérifie `INSERT`, `UPDATE` et `REFERENCES` sur le nom
+littéral de chaque schéma, et lit le rendu de `SHOW GRANTS` sans
+l’échappement de la sortie batch. Le conteneur, le volume, le réseau,
+le port et les fichiers privés du dernier essai sont retirés.
+Seize pièces vérifiées, manifeste privé
+`a127ff1f42ebd38ab42495238ffa770319ea3bb330324d0a336740c017686d53`.
+Le premier usage via le gateway et la réouverture ordinaire de
+la source MySQL restent à qualifier.
 
 ## 29 novembre 2026 — vérification de la chaîne après réouverture Store15
 

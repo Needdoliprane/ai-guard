@@ -52,6 +52,14 @@ l’absence de rôle actif si `partial_revokes` est activé. Les droits restent
 stables pendant le contrôle. Le gateway et les autres comptes runtime
 gardent leurs droits bornés au tenant.
 
+Pour la publication et la recette History des formats 14 et 15, le
+compte opérateur de recette reçoit aussi `INSERT`, `UPDATE` et
+`REFERENCES` sur son seul schéma jetable. La recette vérifie ce grant
+sur le nom littéral du schéma, y compris les underscores, et vérifie
+la portée globale des droits d’inventaire. Le code MySQL 1142 indique
+un refus de privilège et la recette conserve le résultat en échec.
+[Preuve physique](../../../docs/engineering/VALIDATION.md#29-novembre-2026--validation-de-la-référence-review-dans-mysql-history)
+
 Le CLI examine les deux registres avant de lire un fichier d’authentification.
 Chaque registre associe une cible déclarée à un seul tenant. Le compte
 opérateur est réservé à la préparation sur l’hôte et le port configurés.

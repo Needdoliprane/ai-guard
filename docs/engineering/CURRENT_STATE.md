@@ -8,8 +8,10 @@ du routeur après préparation SQLite neuve et réouverture passe sur
 
 Le contrôle de cohérence MySQL History vérifie la référence de
 l’incarnation Review dans le journal du tenant. Le sélecteur
-exact passe sur `203da743` avec des lignes synthétiques. La recette
-physique TLS/mTLS et l’usage par le gateway ont leurs propres preuves.
+exact passe sur `203da743` avec des lignes synthétiques. Le même
+gel passe la publication et le rejeu sur deux bases neuves MySQL
+8.4.13 en TLS et mTLS. Le premier usage audité par le gateway et
+la réouverture restent ouverts.
 [Validation History](VALIDATION.md#29-novembre-2026--validation-de-la-référence-review-dans-mysql-history).
 
 Sur Docker Desktop ARM64, le CSI épinglé est inscrit, les 88 revues
