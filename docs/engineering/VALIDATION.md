@@ -1,5 +1,24 @@
 # Validation courante
 
+## 29 novembre 2026 — ACK STOP et observation du gardien Full3
+
+Sur la composition `a05036cf` (arbre `58f9c4ac`), la compilation
+du libtest sur macOS ARM64 passe en 7 min 40 s. Le sélecteur
+`full3_stop_ack_precedes_original_guardian_query_and_diagnostic`
+passe en 101,31 s. Il vérifie que l’ACK STOP complet est déjà lisible
+avant la première requête terminale validée au gardien d’origine.
+Le diagnostic rend `native_start=unknown`. La fixture vérifie les
+trois Arms, l’échéance, la jointure, la restitution du journal et
+la conservation du Worker, du quota, de l’usage et de la tête d’audit.
+
+Sur le même exécutable, le sélecteur d’admission Auth5 de
+`fdcb435a` échoue en 14,48 s. Le handler de composition donne 503
+au premier cas qui attend 201. Ce raccord est en correction.
+Manifeste privé des deux résultats, 28 pièces vérifiées,
+`bd98d3e7e2b561bb505f90d503119902d1f167cf141fb493ad28257e319fa865`.
+Les fichiers G09 vérifiés arrivent dans `58f8d51b`. Le terminal
+utilise un échantillon synthétique et le règlement moteur reste ouvert.
+
 ## 29 novembre 2026 — profil CLI et intention native Auth5
 
 Le gel `8da66068` (arbre `a772d0b1`) passe le sélecteur exact
