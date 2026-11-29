@@ -9,6 +9,7 @@
 //! ```text
 //! cargo run --locked --offline --example third_party_notices -- notices --allowed LIST --output FILE
 //! cargo run --locked --offline --example third_party_notices -- check --allowed LIST
+//! cargo run --locked --offline --example third_party_notices -- check --for-release --project-notice NOTICE --allowed LIST
 //! ```
 //!
 //! Both modes apply the same reviewed list (`.github/third-party-license-expressions.txt`):
@@ -25,6 +26,7 @@
 //!   `OR` expression and includes the choice in the generated notices.
 //!
 //! The release workflow passes `--for-release` to both modes, which forbids all `no-text:` exceptions.
+//! With `--project-notice FILE`, `check` also requires the project's copyright declaration.
 //!
 //! Anything else fails: an unlisted expression, an unlisted crate without expression, an unlisted
 //! crate without text. A `Cargo.lock` change that brings such a crate therefore needs a reviewed edit
@@ -39,6 +41,9 @@ use std::process::Command;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+#[path = "third_party_notices/project_notice.rs"]
+mod project_notice;
 
 const ROOT_PACKAGE: &str = "agentsandbox";
 const LICENSE_PREFIXES: [&str; 6] = [
@@ -154,6 +159,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mode = args.next().ok_or("expected `notices` or `check`")?;
     let mut output = None;
     let mut allowed = None;
+    let mut project_notice = None;
     let mut for_release = false;
     while let Some(flag) = args.next() {
         if flag == "--for-release" {
@@ -164,10 +170,18 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         match flag.as_str() {
             "--output" => output = Some(PathBuf::from(value)),
             "--allowed" => allowed = Some(PathBuf::from(value)),
+            "--project-notice" if mode == "check" && project_notice.is_none() => {
+                project_notice = Some(PathBuf::from(value));
+            }
+            "--project-notice" => return Err("--project-notice is accepted once by check".into()),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
     let path = allowed.ok_or("--allowed LIST is required")?;
+    if let Some(notice) = project_notice {
+        project_notice::check(&notice, MAX_TEXT_BYTES)
+            .map_err(|error| format!("project NOTICE {}: {error}", notice.display()))?;
+    }
     let list = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let policy = Policy::parse(&list)?;
     if for_release && !policy.no_text.is_empty() {
@@ -598,6 +612,44 @@ mod tests {
             );
             assert!(!output.exists());
         }
+    }
+
+    #[test]
+    fn pretag_checks_the_project_notice_and_then_the_third_party_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("allowed.txt");
+        let notice = dir.path().join("NOTICE");
+        std::fs::write(&allowed, "MIT\nno-text: fixture 1.0.0\n").unwrap();
+        let check = || {
+            run([
+                "check",
+                "--for-release",
+                "--project-notice",
+                notice.to_str().unwrap(),
+                "--allowed",
+                allowed.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(str::to_owned))
+            .unwrap_err()
+        };
+        std::fs::write(
+            &notice,
+            "Copyright [TODO-maintainer: insert year and legal name]",
+        )
+        .unwrap();
+        assert_eq!(
+            check(),
+            format!(
+                "project NOTICE {}: unresolved TODO-maintainer copyright placeholder",
+                notice.display()
+            )
+        );
+        std::fs::write(&notice, "Copyright 2026 Synthetic Test Holder").unwrap();
+        assert_eq!(
+            check(),
+            "release policy forbids `no-text:` exceptions; supply upstream licence texts with `supplement:`"
+        );
     }
 
     #[test]
