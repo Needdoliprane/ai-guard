@@ -1003,7 +1003,7 @@ impl GatewayState {
             "owned source redaction configuration differs"
         );
         let io = Arc::new(store_io::Gate::new(true));
-        #[allow(unused_mut)]
+        #[cfg_attr(not(feature = "mysql-storage"), allow(unused_mut))]
         let mut tenants = gateways
             .into_iter()
             .map(|gateway| TenantState::from_gateway(gateway, io.clone()))

@@ -859,16 +859,7 @@ async fn run() -> Result<()> {
                     "legacy OIDC source separation is not available on a MySQL tenant"
                 );
             }
-            let mut secrets: Vec<String> = tenants
-                .iter()
-                .flat_map(|tenant| tenant.technical.iter())
-                .flat_map(|technical| {
-                    [
-                        technical.runner_token.clone(),
-                        technical.viewer_token.clone(),
-                    ]
-                })
-                .collect();
+            let mut secrets = gateway_config::technical_secrets(&tenants);
             let jev = match selected_jev {
                 SelectedJev::Disabled => None,
                 SelectedJev::TypeSafe(source) => {
@@ -994,9 +985,9 @@ async fn run() -> Result<()> {
                         target.database,
                         if target.client_identity.is_some() { "required" } else { "absent" },
                     )));
-                    let technical = tenant.technical.context(
-                    "This gateway uses the tenant's runner/viewer credentials; an owned MySQL tenant has none",
-                )?;
+                    let technical = tenant
+                        .technical
+                        .context(gateway_config::NO_TECHNICAL_CREDENTIALS)?;
                     gateways.push(TenantGateway {
                         tenant_id: tenant.tenant_id,
                         store,
@@ -1114,9 +1105,9 @@ async fn run() -> Result<()> {
                 sqlite_event_count = sqlite_event_count
                     .checked_add(check.event_count)
                     .context("Nombre d'événements hors limite")?;
-                let technical = tenant.technical.context(
-                    "This gateway uses the tenant's runner/viewer credentials; an owned MySQL tenant has none",
-                )?;
+                let technical = tenant
+                    .technical
+                    .context(gateway_config::NO_TECHNICAL_CREDENTIALS)?;
                 gateways.push(TenantGateway {
                     tenant_id: tenant.tenant_id,
                     store: TenantStore::from(store),

@@ -132,18 +132,7 @@ impl ResolvedInputs {
             .transpose()?;
         bindings
             .sort_by(|a, b| (a.kind, &a.tenant_id, a.role).cmp(&(b.kind, &b.tenant_id, b.role)));
-        let redactor = Redactor::new(
-            tenants
-                .iter()
-                .flat_map(|tenant| tenant.technical.iter())
-                .flat_map(|technical| {
-                    [
-                        technical.runner_token.clone(),
-                        technical.viewer_token.clone(),
-                    ]
-                })
-                .collect(),
-        );
+        let redactor = Redactor::new(crate::gateway_config::technical_secrets(&tenants));
         let oidc_public = oidc
             .as_ref()
             .map(|prepared| {
@@ -171,18 +160,7 @@ impl ResolvedInputs {
         })
     }
     pub fn redactor(&self) -> Redactor {
-        Redactor::new(
-            self.tenants
-                .iter()
-                .flat_map(|tenant| tenant.technical.iter())
-                .flat_map(|technical| {
-                    [
-                        technical.runner_token.clone(),
-                        technical.viewer_token.clone(),
-                    ]
-                })
-                .collect(),
-        )
+        Redactor::new(crate::gateway_config::technical_secrets(&self.tenants))
     }
     pub fn options_for(
         &self,
