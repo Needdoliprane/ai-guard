@@ -109,6 +109,7 @@ impl Native {
                 files: bindings,
             },
             supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+            mysql_sources: Vec::new(),
         };
         // The closure lists its sources in ascending identifier order, as
         // native setup publishes them; `descriptors` keeps the tenant order.
