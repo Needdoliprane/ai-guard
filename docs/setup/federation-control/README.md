@@ -425,13 +425,15 @@ envelope `{"error":{"code","message","retry_action","profile":"broker_execution_
 | `owned_execution_unavailable` | 503 | `retry_same_operation` |
 | `owned_execution_response_withheld` | 503 | `reconcile_same_operation` |
 
-**Current state:** the routes, bounds, gate and codes exist. No member is
-wired to a Store operation yet: an authenticated broker receives
-`503 owned_execution_operation_not_available` for every member. Nothing
-reserves, starts, stops, settles or exports through this profile until each
-member's slice lands with its tests. Gate refusals are verified offline on a
-natively prepared gateway; an admitted broker binding, the three-worker
-recipe and Linux execution are `NOT_RUN`.
+**Current state:** the routes, bounds, gate and codes exist. Two of the 14
+members are wired to the Store: the launch inbox and the launch material,
+which serve only the launches designated to the authenticated broker. The
+other 12 answer `503 owned_execution_operation_not_available` to an admitted
+broker. Nothing reserves, starts, stops, settles or exports through this
+profile until each member's slice lands with its tests. The gate refusals,
+the admitted binding and the two wired reads are covered by offline tests on
+a natively prepared gateway; the three-worker recipe and runtime execution
+are `NOT_RUN`.
 
 ## Owned human broker page
 

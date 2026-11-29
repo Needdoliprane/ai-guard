@@ -448,13 +448,15 @@ Store ou audit. Les refus emploient l'enveloppe fermée d'exécution
 | `owned_execution_unavailable` | 503 | `retry_same_operation` |
 | `owned_execution_response_withheld` | 503 | `reconcile_same_operation` |
 
-**État actuel :** les routes, bornes, gate et codes existent. Aucun membre
-n'est encore raccordé à une opération du Store : un broker authentifié reçoit
-`503 owned_execution_operation_not_available` pour chaque membre. Rien n'est
-réservé, démarré, arrêté, réglé ou exporté par ce profil avant que la tranche
-de chaque membre n'arrive avec ses tests. Les refus du gate sont vérifiés hors
-ligne sur un gateway préparé nativement ; un binding broker admis, la recette
-à trois workers et l'exécution Linux sont `NOT_RUN`.
+**État actuel :** les routes, bornes, gate et codes existent. Deux des 14
+membres sont raccordés au Store : la boîte des lancements et le matériau de
+lancement, qui ne servent que les lancements désignés pour le broker
+authentifié. Les 12 autres répondent `503 owned_execution_operation_not_available`
+à un broker admis. Rien n'est réservé, démarré, arrêté, réglé ou exporté par
+ce profil avant que la tranche de chaque membre n'arrive avec ses tests. Les
+refus du gate, le binding admis et les deux lectures raccordées sont couverts
+par des tests hors ligne sur un gateway préparé nativement ; la recette à trois
+workers et l'exécution runtime sont `NOT_RUN`.
 
 ## Page humaine des brokers owned
 

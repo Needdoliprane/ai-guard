@@ -130,9 +130,12 @@ pub enum HumanCapabilityV1 {
     /// beyond it. Requires the marker.
     ApproveEgress,
     /// Personal right to stop a session in the caller's context, with that
-    /// session's ACL. The session's initiator may always stop its own session
-    /// without it; a tenant administrator may grant it. Separate from
-    /// LaunchSession, SendSessionMessage and every read. Requires the marker.
+    /// session's ACL. Separate from LaunchSession, SendSessionMessage and
+    /// every read. Requires the marker. Like every capability, an
+    /// administrator can grant it only if it holds it itself (delegation
+    /// ceiling). Target, not enforced yet: no stop route reads it before the
+    /// native stop slice (T7), which will also let a session's initiator stop
+    /// its own session without it.
     StopSession,
 }
 
