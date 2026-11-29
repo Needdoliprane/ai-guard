@@ -4,9 +4,9 @@ class Element extends EventTarget {
   constructor(tag, text = "") { super(); this.tag = tag; this.text = text; }
   get ownerDocument() { return document; }
   get parentElement() { return this.parent; }
-  get firstChild() { return this.children[0]; }
+  get firstChild() { return this.children[0] ?? null; }
   get childNodes() { return this.children; }
-  get firstElementChild() { return this.children.find((child) => child.tag !== "#text"); }
+  get firstElementChild() { return this.children.find((child) => child.tag !== "#text") ?? null; }
   get nextSibling() { return this.parent?.children[this.parent.children.indexOf(this) + 1] ?? null; }
   get nextElementSibling() {
     return this.parent?.children.slice(this.parent.children.indexOf(this) + 1).find((child) => child.tag !== "#text") ?? null;
