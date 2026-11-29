@@ -55,6 +55,11 @@ async fn call(
 
 /// The personal context the gateway offers this human in its tenant.
 async fn personal_context(router: &Router, human: &LocalHuman, tenant: &str) -> String {
+    offered_context(router, human, tenant, "personal").await
+}
+
+/// The context of `mode` the gateway offers this human in its tenant.
+async fn offered_context(router: &Router, human: &LocalHuman, tenant: &str, mode: &str) -> String {
     let (status, identity) = call(
         router,
         "GET",
@@ -69,9 +74,9 @@ async fn personal_context(router: &Router, human: &LocalHuman, tenant: &str) -> 
         .as_array()
         .unwrap()
         .iter()
-        .find(|context| context["tenant_id"] == tenant && context["mode"] == "personal")
+        .find(|context| context["tenant_id"] == tenant && context["mode"] == mode)
         .and_then(|context| context["id"].as_str())
-        .expect("the gateway offers the personal context")
+        .expect("the gateway offers that context")
         .to_owned()
 }
 
@@ -586,5 +591,37 @@ fn a_stop_closes_new_input_and_every_pending_emission() -> anyhow::Result<()> {
         "{refused:#}"
     );
     assert_eq!(kind_count(&root, EMISSION_ISSUED_KIND)?, 0);
+    Ok(())
+}
+
+/// Review m3' (29 November 2026): the STOP route serves a personal context
+/// only. The same holder, through an administration context, is refused
+/// `403 permission_denied` and nothing is requested; through its personal
+/// context the STOP is committed. (An OIDC proof is answered
+/// `503 identity_unavailable` before any context, on the owned gateway; no
+/// native fixture carries an OIDC proof, so that case is NOT_RUN here.)
+#[tokio::test]
+async fn an_administration_context_cannot_stop_a_session() -> anyhow::Result<()> {
+    let fixture = NativeBrokerFixture::with(FollowUp::LocalSessions)?;
+    let local = fixture.local.as_ref().expect("local sessions");
+    let human = crate::api::gateway_router(fixture.state.clone());
+    let session = local.a_launch.session_id.clone();
+    let administration =
+        offered_context(&human, &local.a_administrator, TENANT_A, "administration").await;
+    let (status, body) = call(
+        &human,
+        "POST",
+        &stop_path(&session),
+        &local.a_administrator.bearer,
+        Some(&administration),
+        Some(json!({"version": 1, "operation_id": uuid::Uuid::new_v4()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "permission_denied", "{body}");
+    assert_eq!(fixture.events_of_kind(TENANT_A, STOP_EVENT_KIND)?, 0);
+    let (status, body) = stop(&human, &local.a_administrator, TENANT_A, &session).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.events_of_kind(TENANT_A, STOP_EVENT_KIND)?, 1);
     Ok(())
 }

@@ -130,6 +130,9 @@ pub(crate) struct LocalSessions {
     pub(crate) a_unshared_stopper: LocalHuman,
     /// A `metadata` share on the session, without `stop_session`.
     pub(crate) a_reader: LocalHuman,
+    /// `stop_session` and an administration capability
+    /// (`read_tenant_metadata`), with a `metadata` share on the session.
+    pub(crate) a_administrator: LocalHuman,
     pub(crate) a_launch: SessionLaunchReceiptV1,
     pub(crate) b_launcher: LocalHuman,
     /// `stop_session` in tenant B, without access to tenant A.
@@ -689,13 +692,28 @@ fn catalogue(
         let a_unshared_stopper =
             a.provision_local("tenant A unshared stopper", &[StopSession, ReadMetadata])?;
         let a_reader = a.provision_local("tenant A reader", &[ReadMetadata])?;
+        let a_administrator = a.provision_local(
+            "tenant A administrator",
+            &[
+                StopSession,
+                ReadMetadata,
+                HumanCapabilityV1::ReadTenantMetadata,
+            ],
+        )?;
         let a_launch = local_session(&a, &a_launcher, broker_a, "local-a")?;
         Catalogue {
             bundle: &bundle,
             tenant: TENANT_A,
             principal: a_launcher.principal.clone(),
         }
-        .share_session(&a_launch, &[&a_stopper.principal, &a_reader.principal])?;
+        .share_session(
+            &a_launch,
+            &[
+                &a_stopper.principal,
+                &a_reader.principal,
+                &a_administrator.principal,
+            ],
+        )?;
         let b_launcher = b.provision_local("tenant B launcher", &[LaunchSession, ReadMetadata])?;
         let b_stopper = b.provision_local("tenant B stopper", &[StopSession, ReadMetadata])?;
         let b_launch = local_session(&b, &b_launcher, broker_b, "local-b")?;
@@ -704,6 +722,7 @@ fn catalogue(
             a_stopper,
             a_unshared_stopper,
             a_reader,
+            a_administrator,
             a_launch,
             b_launcher,
             b_stopper,
