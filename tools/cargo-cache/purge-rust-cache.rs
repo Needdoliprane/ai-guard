@@ -436,53 +436,97 @@ fn git_path(checkout: &Path, field: &str) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
-// Recognize the locally installed, two-line Cargo configuration. Reject a different
-// configuration before deciding which directory is shared. Never invoke Cargo.
-fn configured_build_directory(checkout: &Path, primary: &Path) -> Result<Option<PathBuf>> {
+#[derive(Default)]
+struct CargoDirectories {
+    build: Option<PathBuf>,
+    target: Option<PathBuf>,
+}
+
+// Accept only literal directory settings in [build]. This also rejects includes
+// and other TOML forms whose effective output directory cannot be verified here.
+fn cargo_directories(dir: &Path, shared_build: bool) -> Result<Option<CargoDirectories>> {
+    for name in ["config", "config.toml"] {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(_) => (),
+        }
+        let file = OpenOptions::new().read(true).custom_flags(4).open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(bad("invalid local Cargo configuration"));
+        }
+        let unsupported = || {
+            if shared_build {
+                bad(format!(
+                    "cannot verify the final Cargo target-dir in configuration {}",
+                    path.display()
+                ))
+            } else {
+                bad("unsupported local Cargo build-dir configuration")
+            }
+        };
+        let mut text = String::new();
+        file.take(4097).read_to_string(&mut text).map_err(|e| {
+            bad(format!(
+                "cannot read Cargo configuration {}: {e}",
+                path.display()
+            ))
+        })?;
+        let mut lines = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        let section = lines.next();
+        if text.len() > 4096 || (section != Some("[build]") && !(shared_build && section.is_none()))
+        {
+            return Err(unsupported());
+        }
+        let mut directories = CargoDirectories::default();
+        for line in lines {
+            let (key, value) = line.split_once('=').ok_or_else(&unsupported)?;
+            let slot = match key.trim() {
+                "build-dir" => &mut directories.build,
+                "target-dir" if shared_build => &mut directories.target,
+                _ => return Err(unsupported()),
+            };
+            if slot.is_some() {
+                return Err(unsupported());
+            }
+            let literal = value
+                .trim()
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .filter(|v| !v.contains(['"', '\\', '{', '}']) && !v.chars().any(char::is_control))
+                .map(Path::new)
+                .filter(|p| normal(p))
+                .ok_or_else(&unsupported)?;
+            *slot = Some(literal.to_owned());
+        }
+        if !shared_build && directories.build.is_none() {
+            return Err(unsupported());
+        }
+        return Ok(Some(directories));
+    }
+    Ok(None)
+}
+
+fn build_directory(checkout: &Path, primary: &Path) -> Result<PathBuf> {
     let boundary = if checkout.starts_with(primary) {
         primary
     } else {
         checkout
     };
     for ancestor in checkout.ancestors().take_while(|p| p.starts_with(boundary)) {
-        for name in ["config", "config.toml"] {
-            let path = ancestor.join(".cargo").join(name);
-            match fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-                Ok(_) => (),
-            }
-            let f = OpenOptions::new().read(true).custom_flags(4).open(path)?;
-            if !f.metadata()?.is_file() {
-                return Err(bad("invalid local Cargo configuration"));
-            }
-            let mut text = String::new();
-            f.take(4097).read_to_string(&mut text)?;
-            let mut lines = text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'));
-            let section = lines.next();
-            let setting = lines.next().and_then(|l| l.split_once('='));
-            if text.len() > 4096 || section != Some("[build]") || lines.next().is_some() {
-                return Err(bad("unsupported local Cargo build-dir configuration"));
-            }
-            let path = setting
-                .filter(|(k, _)| k.trim() == "build-dir")
-                .and_then(|(_, v)| v.trim().strip_prefix('"')?.strip_suffix('"'))
-                .filter(|v| !v.contains(['"', '\\', '{', '}']) && !v.chars().any(char::is_control))
-                .map(Path::new)
-                .filter(|p| normal(p))
-                .ok_or_else(|| bad("expected an absolute literal Cargo build-dir"))?;
-            return Ok(Some(path.to_owned()));
+        if let Some(config) = cargo_directories(&ancestor.join(".cargo"), false)?
+            && let Some(path) = config.build
+        {
+            return Ok(path);
         }
     }
-    Ok(None)
-}
-
-fn build_directory(checkout: &Path, primary: &Path) -> Result<PathBuf> {
-    configured_build_directory(checkout, primary)?
-        .ok_or_else(|| bad("missing managed Cargo build-dir configuration for this worktree"))
+    Err(bad(
+        "missing managed Cargo build-dir configuration for this worktree",
+    ))
 }
 
 #[derive(Default)]
@@ -568,7 +612,14 @@ impl<'a> RepositoryTargets<'a> {
         let primary = common
             .parent()
             .ok_or_else(|| bad("missing main checkout"))?;
-        let build_dir = build_directory(primary, primary)?;
+        let shared_build = matches!(scope, Scope::SharedBuild);
+        let build_dir = if shared_build {
+            cargo_directories(&primary.join(".cargo"), true)?
+                .and_then(|config| config.build)
+                .ok_or_else(|| bad("missing managed Cargo build-dir in the main checkout"))?
+        } else {
+            build_directory(primary, primary)?
+        };
         let cache_parent = common.join("cargo-cache");
         if build_dir.parent() != Some(cache_parent.as_path()) {
             return Err(bad(
@@ -577,11 +628,39 @@ impl<'a> RepositoryTargets<'a> {
         }
         let registered = worktrees(common)?;
         let mut configured_shared = HashSet::new();
-        let protected = if matches!(scope, Scope::SharedBuild) {
+        let protected = if shared_build {
             let mut finals = ProtectedDirs::default();
-            configured_shared.insert(build_dir.clone());
+            let cargo_home = env::var_os("CARGO_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env::home_dir().map(|home| home.join(".cargo")))
+                .filter(|path| normal(path))
+                .ok_or_else(|| {
+                    bad("cannot verify the final Cargo target-dir without an absolute Cargo home")
+                })?;
+            if let Some(config) = cargo_directories(&cargo_home, true)?
+                && let Some(target) = config.target
+            {
+                finals.protect_existing(&target)?;
+            }
             for checkout in registered.iter().map(PathBuf::as_path).chain([primary]) {
-                if let Some(declared) = configured_build_directory(checkout, primary)?
+                let boundary = if checkout.starts_with(primary) {
+                    primary
+                } else {
+                    checkout
+                };
+                let mut declared = None;
+                for ancestor in checkout.ancestors() {
+                    let Some(config) = cargo_directories(&ancestor.join(".cargo"), true)? else {
+                        continue;
+                    };
+                    if let Some(target) = config.target {
+                        finals.protect_existing(&target)?;
+                    }
+                    if ancestor.starts_with(boundary) && declared.is_none() {
+                        declared = config.build;
+                    }
+                }
+                if let Some(declared) = declared
                     && declared.parent() == Some(cache_parent.as_path())
                 {
                     configured_shared.insert(declared);
@@ -1025,16 +1104,62 @@ fn profiles(root: &Root) -> Result<Vec<PathBuf>> {
     }
     Ok(found)
 }
+
+struct ProfileLocks {
+    path: PathBuf,
+    dir: File,
+    locks: Vec<(&'static str, File)>,
+}
+
+impl ProfileLocks {
+    fn verify_build_lock(&self) -> Result<()> {
+        let dir = anchored_dir(&self.path)?;
+        if dir_id(&dir)? != dir_id(&self.dir)? {
+            return Err(bad(format!(
+                "Cargo profile identity changed: {}",
+                self.path.display()
+            )));
+        }
+        let root = self
+            .path
+            .parent()
+            .ok_or_else(|| bad("missing cache root"))?;
+        verify_parent(&dir, &anchored_dir(root)?)?;
+        let lock = self
+            .locks
+            .iter()
+            .find(|(name, _)| *name == BUILD_LOCK)
+            .ok_or_else(|| bad("missing held Cargo build lock"))?;
+        let changed = || {
+            bad(format!(
+                "Cargo build lock identity changed: {}",
+                self.path.join(BUILD_LOCK).display()
+            ))
+        };
+        let current = child(&dir, OsStr::new(BUILD_LOCK), false)
+            .map_err(|_| changed())?
+            .metadata()?;
+        if !current.is_file()
+            || current.nlink() != 1
+            || current.len() != 0
+            || Identity::get(&current) != Identity::get(&lock.1.metadata()?)
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
 fn lock_profiles(
     profiles: &[PathBuf],
     device: u64,
     acquire: bool,
     shared_build: bool,
-) -> Result<Vec<File>> {
+) -> Result<Vec<ProfileLocks>> {
     let mut held = Vec::new();
     for p in profiles {
         let dir = anchored_dir(p)?;
-        let previous = held.len();
+        let mut locks = Vec::new();
         for n in LOCKS {
             match child(&dir, OsStr::new(n), false) {
                 Ok(f) => {
@@ -1047,7 +1172,7 @@ fn lock_profiles(
                             bad(format!("busy Cargo lock {}: {e}", p.join(n).display()))
                         })?;
                     }
-                    held.push(f);
+                    locks.push((n, f));
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     if shared_build && n == BUILD_LOCK {
@@ -1057,9 +1182,14 @@ fn lock_profiles(
                 Err(e) => return Err(e),
             }
         }
-        if held.len() == previous {
+        if locks.is_empty() {
             return Err(bad(format!("no Cargo locks under {}", p.display())));
         }
+        held.push(ProfileLocks {
+            path: p.clone(),
+            dir,
+            locks,
+        });
     }
     Ok(held)
 }
@@ -1241,6 +1371,11 @@ fn run(
     }
     consumers(roots, !legacy)?;
     let before = free_kib(base)?;
+    if shared_build {
+        for profile in &held {
+            profile.verify_build_lock()?;
+        }
+    }
     let mut done = 0;
     let mut done_dirs = 0;
     let mut done_blocks = 0;
@@ -1514,6 +1649,7 @@ mod tests {
             fs::write(&list, lines).unwrap();
             let mut cmd = Command::new(&self.tool);
             cmd.current_dir(&self.main)
+                .env("CARGO_HOME", self.scratch.join("cargo-home"))
                 .env_remove("CARGO_TARGET_DIR")
                 .env_remove("CARGO_BUILD_TARGET_DIR")
                 .args(["plan", "--shared-build"])
@@ -1643,6 +1779,47 @@ mod tests {
             "overlaps a final Cargo target",
         );
         assert_eq!(fs::read(candidate).unwrap(), b"candidate");
+    }
+
+    #[test]
+    fn shared_build_lock_is_bound_to_its_original_name_and_profile() {
+        let f = GitFixture::new("shared-lock", false);
+        let profile = f.shared.join("debug");
+        let lock = profile.join(BUILD_LOCK);
+        fs::write(&lock, []).unwrap();
+        let held = lock_profiles(
+            std::slice::from_ref(&profile),
+            fs::metadata(&profile).unwrap().dev(),
+            true,
+            true,
+        )
+        .unwrap();
+        held[0].verify_build_lock().unwrap();
+        fs::rename(&lock, profile.join("previous.lock")).unwrap();
+        fs::write(&lock, []).unwrap();
+        assert!(
+            held[0]
+                .verify_build_lock()
+                .unwrap_err()
+                .to_string()
+                .contains("Cargo build lock identity changed")
+        );
+
+        let moved = f.shared.join("previous-profile");
+        fs::rename(profile, &moved).unwrap();
+        fs::create_dir(f.shared.join("debug")).unwrap();
+        fs::write(lock, []).unwrap();
+        assert!(
+            held[0]
+                .verify_build_lock()
+                .unwrap_err()
+                .to_string()
+                .contains("Cargo profile identity changed")
+        );
+        assert_eq!(
+            fs::read(moved.join("deps/candidate.o")).unwrap(),
+            b"candidate"
+        );
     }
 
     #[test]
