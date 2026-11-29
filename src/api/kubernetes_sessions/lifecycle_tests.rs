@@ -48,10 +48,22 @@ fn case_with_capacity(capacity: Option<crate::audit::WorkloadAuditPolicyV1>) -> 
         Some(capacity) => f.store.with_workload_audit_policy(capacity).unwrap(),
         None => f.store,
     });
-    let state = GatewayState::for_tenants(
+    let state = gateway_for_store(store.clone())
+        .with_kubernetes_session_reservation_policies(vec![("tenant-a".into(), policy)])
+        .unwrap();
+    Case {
+        directory: f._directory,
+        store,
+        intent,
+        router: gateway_router(state),
+    }
+}
+
+fn gateway_for_store(store: Arc<Store>) -> GatewayState {
+    GatewayState::for_tenants(
         vec![TenantGateway {
             tenant_id: "tenant-a".into(),
-            store: store.clone(),
+            store,
             runner_token: RUNNER.into(),
             viewer_token: VIEWER.into(),
         }],
@@ -60,14 +72,6 @@ fn case_with_capacity(capacity: Option<crate::audit::WorkloadAuditPolicyV1>) -> 
         Redactor::new(vec![]),
     )
     .unwrap()
-    .with_kubernetes_session_reservation_policies(vec![("tenant-a".into(), policy)])
-    .unwrap();
-    Case {
-        directory: f._directory,
-        store,
-        intent,
-        router: gateway_router(state),
-    }
 }
 
 fn close(intent: &KubernetesSessionReservationIntentV2) -> KubernetesSessionReservationCloseV2 {
@@ -78,6 +82,83 @@ fn close(intent: &KubernetesSessionReservationIntentV2) -> KubernetesSessionRese
         reservation_input_hash: intent.input_hash("tenant-a").unwrap(),
         expected_revision: 1,
         reason: KubernetesSessionReservationCloseReasonV2::PreparationAbandoned,
+    }
+}
+
+#[tokio::test]
+async fn protocol_reports_effects_only_with_tenant_policy_and_durable_ledger() {
+    use crate::control::kubernetes_session::effects::{
+        KubernetesSessionEffectPolicyV2, KubernetesSessionStoragePolicyV2,
+    };
+
+    async fn read_protocol(router: &Router) -> SessionProtocolV2 {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get(PROTOCOL_PATH)
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    let case = case();
+    assert_eq!(post(&case, BASE, &case.intent).await.0, StatusCode::CREATED);
+    let policy = KubernetesSessionEffectPolicyV2 {
+        version: 1,
+        authorities: vec![case.intent.authority().clone()],
+        storage: KubernetesSessionStoragePolicyV2 {
+            version: 1,
+            allowed_storage_classes: vec!["ai-guard-rwop".into()],
+            max_capacity_mib: 4096,
+        },
+        claim_window_seconds: 30,
+    };
+    let configured = gateway_router(
+        gateway_for_store(case.store.clone())
+            .with_kubernetes_session_effect_policies(vec![("tenant-a".into(), policy)])
+            .unwrap(),
+    );
+    let usage = || {
+        let quota = case
+            .store
+            .worker_quota(&crate::control::QuotaPolicyV1::default())
+            .unwrap();
+        (
+            quota.held_workers,
+            quota.held_cpu_millis,
+            quota.held_memory_bytes,
+        )
+    };
+    let quota = usage();
+    assert_eq!(quota.0, 1);
+
+    for ledger_installed in [false, true] {
+        if ledger_installed {
+            let report = case
+                .store
+                .enable_kubernetes_session_effects_v1(
+                    &case.directory.path().join("before-effects.sqlite"),
+                )
+                .unwrap();
+            assert_eq!((report.from_version, report.to_version), (11, 11));
+        }
+        let head = case.store.head().unwrap();
+        let protocol = read_protocol(&configured).await;
+        assert_eq!(protocol.identity.schema_version, 11);
+        assert_eq!(protocol.effects_available, ledger_installed);
+        let without_policy = read_protocol(&case.router).await;
+        assert_eq!(without_policy.identity, protocol.identity);
+        assert!(!without_policy.effects_available);
+        assert_eq!(case.store.head().unwrap(), head);
+        assert_eq!(usage(), quota);
     }
 }
 
