@@ -608,9 +608,16 @@ fn v1_and_v2_metadata_cancel_envelopes_fit_the_counted_growth_bound() {
         );
 
         for cancel_count in 1..=3_u64 {
+            // Native cancellations record their origin; the bound covers the
+            // largest one (a human STOP) as well as a record without origin.
+            let origin = (cancel_count % 2 == 1).then(|| {
+                crate::broker::lifecycle::CancelOriginV1::HumanStop {
+                    stop_operation_id: Uuid::new_v4(),
+                }
+            });
             fixture
                 .stop_journal()
-                .append_cancel(fixture.operation_id, Uuid::new_v4())
+                .append_cancel_from(fixture.operation_id, Uuid::new_v4(), origin)
                 .unwrap();
             let job = fixture.journal.load(fixture.operation_id).unwrap().unwrap();
             let lifecycle = job

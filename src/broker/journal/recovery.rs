@@ -334,6 +334,8 @@ pub struct CancelStopProjectionV1 {
     operation_id: Uuid,
     command_id: Uuid,
     receipt: LocalCommandReceiptV1,
+    /// The recorded origin of this cancellation, absent for a historical one.
+    origin: Option<crate::broker::lifecycle::CancelOriginV1>,
     stops: Vec<RecoveredStopV1>,
     cancel_prefixes: Vec<ConfirmedCancelPrefixV1>,
     named_reservation: Option<Box<NamedReservationStop>>,
@@ -768,6 +770,9 @@ impl CancelStopProjectionV1 {
     pub fn receipt(&self) -> &LocalCommandReceiptV1 {
         &self.receipt
     }
+    pub fn origin(&self) -> Option<&crate::broker::lifecycle::CancelOriginV1> {
+        self.origin.as_ref()
+    }
     pub fn stops(&self) -> &[RecoveredStopV1] {
         &self.stops
     }
@@ -1003,6 +1008,17 @@ impl StopJournal {
         operation_id: Uuid,
         command_id: Uuid,
     ) -> JournalResult<CancelStopProjectionV1> {
+        self.append_cancel_from(operation_id, command_id, None)
+    }
+
+    /// The same durable cancellation, recording the origin its path
+    /// establishes; `None` keeps the historical record without an origin.
+    pub fn append_cancel_from(
+        &self,
+        operation_id: Uuid,
+        command_id: Uuid,
+        origin: Option<crate::broker::lifecycle::CancelOriginV1>,
+    ) -> JournalResult<CancelStopProjectionV1> {
         if command_id.is_nil() {
             return Err(JournalError::InvalidInput);
         }
@@ -1013,6 +1029,13 @@ impl StopJournal {
         if recovered.command_receipts.contains_key(&command_id) {
             let result = project_cancel(Arc::new(reader), recovered, incomplete, command_id)?
                 .ok_or(JournalError::Conflict)?;
+            // A replay repeats the recorded cancellation exactly, its origin
+            // included: the same command under another origin, or with none,
+            // is a conflict, so a local cancellation is never replayed as a
+            // human STOP (decision D4 of 29 November 2026).
+            if result.origin() != origin.as_ref() {
+                return Err(JournalError::Conflict);
+            }
             #[cfg(test)]
             stop_before_ack()?;
             return Ok(result);
@@ -1025,14 +1048,14 @@ impl StopJournal {
                 matches!(op, SupervisionOperationV1::Export { request, .. } if request.operation_id == id)
             }))
         { return Err(JournalError::Conflict); }
-        let command = crate::broker::lifecycle::LocalCommandV1::new(
+        let command = crate::broker::lifecycle::LocalCommandV1::cancel(
             operation_id,
             &metadata
                 .intent
                 .intent_hash()
                 .map_err(|_| JournalError::Corrupt)?,
             command_id,
-            LocalCommandRequestV1::CancelRequested,
+            origin,
         )?;
         let mut commands = metadata
             .checkpoint
@@ -1379,6 +1402,17 @@ fn project_cancel(
         .get(&command_id)
         .cloned()
         .ok_or(JournalError::Corrupt)?;
+    let origin = recovered
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.checkpoint.lifecycle())
+        .and_then(|lifecycle| {
+            lifecycle
+                .commands()
+                .iter()
+                .find(|command| command.command_id() == command_id)
+        })
+        .and_then(|command| command.origin().copied());
     let named_import = named_import_stop(&recovered, command_id, &receipt).map(Box::new);
     let cancel_prefixes = recovered
         .stops
@@ -1401,6 +1435,7 @@ fn project_cancel(
         operation_id: recovered.operation_id,
         command_id,
         receipt,
+        origin,
         stops,
         cancel_prefixes,
         named_reservation,

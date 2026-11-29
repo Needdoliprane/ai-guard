@@ -741,11 +741,15 @@ fn estimate_job(
         },
         SMALL,
     )?;
-    let cancel = LocalCommandV1::new(
+    // The largest cancellation record: a native one carries its origin, and a
+    // human STOP's UUID is its longest form.
+    let cancel = LocalCommandV1::cancel(
         operation_id,
         &intent_hash,
         operation_id,
-        LocalCommandRequestV1::CancelRequested,
+        Some(crate::broker::lifecycle::CancelOriginV1::HumanStop {
+            stop_operation_id: operation_id,
+        }),
     )?;
     // A separator also covers the empty-array case conservatively.
     let cancel_delta_bytes = add(count_bytes(&cancel, COMMANDS_LIMIT)?, 1)?;

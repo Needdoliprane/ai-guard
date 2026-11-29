@@ -204,6 +204,7 @@ impl RejectInput {
 pub struct CancelInputV1 {
     operation_id: Uuid,
     command_id: Uuid,
+    origin: Option<crate::broker::lifecycle::CancelOriginV1>,
 }
 impl CancelInputV1 {
     pub fn new(operation_id: Uuid, command_id: Uuid) -> JournalResult<Self> {
@@ -213,7 +214,13 @@ impl CancelInputV1 {
         Ok(Self {
             operation_id,
             command_id,
+            origin: None,
         })
+    }
+    /// The origin the recording path establishes; a replay must repeat it.
+    pub fn with_origin(mut self, origin: crate::broker::lifecycle::CancelOriginV1) -> Self {
+        self.origin = Some(origin);
+        self
     }
     pub fn operation_id(&self) -> Uuid {
         self.operation_id
@@ -2574,13 +2581,16 @@ fn serve_backend(
                 );
             }
             Command::AppendCancel { input, reply } => {
-                let result = match &backend {
-                    Backend::Full(journal) => StopJournal::from_full(journal)
-                        .append_cancel(input.operation_id, input.command_id),
-                    Backend::Stops(journal) => {
-                        journal.append_cancel(input.operation_id, input.command_id)
-                    }
-                };
+                let result =
+                    match &backend {
+                        Backend::Full(journal) => StopJournal::from_full(journal)
+                            .append_cancel_from(input.operation_id, input.command_id, input.origin),
+                        Backend::Stops(journal) => journal.append_cancel_from(
+                            input.operation_id,
+                            input.command_id,
+                            input.origin,
+                        ),
+                    };
                 let _ = respond(
                     &backend,
                     &status,
@@ -2878,6 +2888,9 @@ mod inventory_tests;
 #[path = "writer/legacy_worker_terminal_tests.rs"]
 mod legacy_worker_terminal_tests;
 
+#[cfg(all(test, unix))]
+#[path = "writer_cancel_origin_tests.rs"]
+mod cancel_origin_tests;
 #[cfg(all(test, unix))]
 #[path = "writer_status_projection_tests.rs"]
 mod status_projection_tests;

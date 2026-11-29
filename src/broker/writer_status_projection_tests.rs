@@ -9,7 +9,7 @@ use crate::{
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 
-fn accepted(journal: &Journal) -> AcceptedJobV1 {
+pub(super) fn accepted(journal: &Journal) -> AcceptedJobV1 {
     accepted_with_profile(journal, "strict")
 }
 fn accepted_with_profile(journal: &Journal, profile: &str) -> AcceptedJobV1 {

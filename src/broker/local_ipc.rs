@@ -314,7 +314,8 @@ fn check_path(path: &std::path::Path) -> IpcResult<()> {
     Ok(())
 }
 
-fn effective_uid() -> u32 {
+/// The broker's effective OS user, the only peer the private listener admits.
+pub(crate) fn effective_uid() -> u32 {
     // SAFETY: read-only process credential query.
     unsafe { libc::geteuid() }
 }

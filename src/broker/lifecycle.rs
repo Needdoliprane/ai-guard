@@ -138,6 +138,38 @@ impl LocalCommandRequestV1 {
     }
 }
 
+/// The authority that requested a durable cancellation (decisions H1/T7 and
+/// D4 of 29 November 2026). It is chosen by the broker path that records the
+/// cancellation, never by a request field: the StopInbox path records the
+/// human STOP it read, the private IPC records its own trusted local control.
+/// A historical cancellation carries no origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CancelOriginV1 {
+    /// A human STOP committed by the control plane and read, authenticated,
+    /// from the StopInbox: its attribution is the gateway's audit event.
+    HumanStop { stop_operation_id: Uuid },
+    /// The broker's own OS user over its private IPC. Declared: no central
+    /// audit attests it until its reconciliation.
+    TrustedControlLocal { local_uid: u32 },
+}
+
+impl CancelOriginV1 {
+    /// Provenance of the attribution itself.
+    pub const fn provenance(&self) -> &'static str {
+        match self {
+            Self::HumanStop { .. } => "observed",
+            Self::TrustedControlLocal { .. } => "declared",
+        }
+    }
+    fn validate(&self) -> JournalResult<()> {
+        match self {
+            Self::HumanStop { stop_operation_id } => require(!stop_operation_id.is_nil()),
+            Self::TrustedControlLocal { .. } => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalCommandV1 {
@@ -145,6 +177,10 @@ pub struct LocalCommandV1 {
     command_id: Uuid,
     input_hash: String,
     request: LocalCommandRequestV1,
+    /// Cancellations of the native owned paths only; absent otherwise, so a
+    /// historical record keeps its exact bytes and input hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<CancelOriginV1>,
 }
 #[derive(Clone, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -175,7 +211,8 @@ strict!(LocalCommandV1 {
     version: u32,
     command_id: Uuid,
     input_hash: String,
-    request: LocalCommandRequestV1
+    request: LocalCommandRequestV1,
+    origin: Option<CancelOriginV1>
 });
 strict!(BrokerCheckpointV3 { version: u32, broker: BrokerCheckpointV2, commands: Vec<LocalCommandV1> });
 
@@ -186,15 +223,43 @@ impl LocalCommandV1 {
         command_id: Uuid,
         request: LocalCommandRequestV1,
     ) -> JournalResult<Self> {
+        Self::with_origin(operation_id, intent_hash, command_id, request, None)
+    }
+    /// One cancellation with the origin its recording path establishes.
+    pub fn cancel(
+        operation_id: Uuid,
+        intent_hash: &str,
+        command_id: Uuid,
+        origin: Option<CancelOriginV1>,
+    ) -> JournalResult<Self> {
+        Self::with_origin(
+            operation_id,
+            intent_hash,
+            command_id,
+            LocalCommandRequestV1::CancelRequested,
+            origin,
+        )
+    }
+    fn with_origin(
+        operation_id: Uuid,
+        intent_hash: &str,
+        command_id: Uuid,
+        request: LocalCommandRequestV1,
+        origin: Option<CancelOriginV1>,
+    ) -> JournalResult<Self> {
         let mut value = Self {
             version: 1,
             command_id,
             input_hash: String::new(),
             request,
+            origin,
         };
         value.input_hash = value.context_hash(operation_id, intent_hash)?;
         value.validate_shape()?;
         Ok(value)
+    }
+    pub fn origin(&self) -> Option<&CancelOriginV1> {
+        self.origin.as_ref()
     }
     pub fn command_id(&self) -> Uuid {
         self.command_id
@@ -215,6 +280,8 @@ impl LocalCommandV1 {
             intent_hash: &'a str,
             command_id: Uuid,
             request: &'a LocalCommandRequestV1,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            origin: Option<&'a CancelOriginV1>,
         }
         Ok(digest(
             "ai-guard:broker-local-command:v1",
@@ -223,6 +290,7 @@ impl LocalCommandV1 {
                 intent_hash,
                 command_id: self.command_id,
                 request: &self.request,
+                origin: self.origin.as_ref(),
             })?,
         ))
     }
@@ -232,6 +300,13 @@ impl LocalCommandV1 {
         }
         require(!self.command_id.is_nil())?;
         valid_hash(&self.input_hash)?;
+        if let Some(origin) = &self.origin {
+            require(matches!(
+                self.request,
+                LocalCommandRequestV1::CancelRequested
+            ))?;
+            origin.validate()?;
+        }
         self.request.validate_shape()
     }
 }

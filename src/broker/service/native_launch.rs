@@ -281,8 +281,13 @@ impl Service {
         )
         .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
         let jobs = self.profile_jobs(&profile.id)?;
+        // The private listener admitted only this OS user; the origin comes
+        // from this path, never from the command identifier the caller chose.
+        let origin = crate::broker::lifecycle::CancelOriginV1::TrustedControlLocal {
+            local_uid: crate::broker::local_ipc::effective_uid(),
+        };
         let response = self
-            .cancel_for_profile(profile, &scope, jobs, operation, command)
+            .cancel_for_profile_from(profile, &scope, jobs, operation, command, Some(origin))
             .await?;
         write_bounded_broker_diagnostic(&json!({
             "version": 1,
@@ -706,13 +711,17 @@ impl Service {
             Ok(Some(_)) | Err(_) => return Err(()),
         }
         let jobs = self.profile_jobs(&profile.id).map_err(|_| ())?;
+        let origin = crate::broker::lifecycle::CancelOriginV1::HumanStop {
+            stop_operation_id: entry.stop_operation_id,
+        };
         match self
-            .cancel_for_profile(
+            .cancel_for_profile_from(
                 &profile,
                 &scope,
                 jobs,
                 operation,
                 native_stop_command(entry.stop_operation_id),
+                Some(origin),
             )
             .await
         {

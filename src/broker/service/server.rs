@@ -3029,6 +3029,20 @@ impl Service {
         operation: Uuid,
         command: Uuid,
     ) -> Result<Response, BrokerErrorCodeV1> {
+        self.cancel_for_profile_from(profile, scope, jobs, operation, command, None)
+            .await
+    }
+    /// The same durable STOP, recording the origin its native path
+    /// establishes (human STOP or trusted local control).
+    async fn cancel_for_profile_from(
+        &self,
+        profile: &ControlProfileV1,
+        scope: &JournalScopeV1,
+        jobs: Arc<ProfileJobs>,
+        operation: Uuid,
+        command: Uuid,
+        origin: Option<crate::broker::lifecycle::CancelOriginV1>,
+    ) -> Result<Response, BrokerErrorCodeV1> {
         check_ids(operation, command)?;
         let writer = self
             .profile_writers(&profile.id, scope, false)
@@ -3036,14 +3050,27 @@ impl Service {
             .stops();
         // Shutdown closes starts and Full admission, but a retained service
         // still accepts authenticated Cancel through the durable STOP path.
-        self.cancel(writer, jobs, operation, command).await
+        self.cancel_from(writer, jobs, operation, command, origin)
+            .await
     }
+    #[cfg(test)]
     async fn cancel(
         &self,
         writer: StopWriterClient,
         jobs: Arc<ProfileJobs>,
         operation: Uuid,
         command: Uuid,
+    ) -> Result<Response, BrokerErrorCodeV1> {
+        self.cancel_from(writer, jobs, operation, command, None)
+            .await
+    }
+    async fn cancel_from(
+        &self,
+        writer: StopWriterClient,
+        jobs: Arc<ProfileJobs>,
+        operation: Uuid,
+        command: Uuid,
+        origin: Option<crate::broker::lifecycle::CancelOriginV1>,
     ) -> Result<Response, BrokerErrorCodeV1> {
         check_ids(operation, command)?;
         let job = jobs.job(operation)?;
@@ -3068,6 +3095,10 @@ impl Service {
             // can mutate a STOP writer; it validates lifecycle/event/export
             // collisions from metadata without opening provider bindings.
             let input = CancelInputV1::new(operation, command).map_err(jobs::journal_error)?;
+            let input = match origin {
+                Some(origin) => input.with_origin(origin),
+                None => input,
+            };
             let projection = match writer.append_cancel(input).await {
                 Ok(projection) => projection,
                 Err(failure) => {
@@ -3083,11 +3114,17 @@ impl Service {
             drop(identity);
             projection
         } else {
-            writer
+            let projection = writer
                 .cancel_stop_projection(operation, command)
                 .await
                 .map_err(jobs::journal_error)?
-                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?
+                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+            // A confirmed replay repeats its recorded origin: a command made
+            // by the trusted local control never answers as a human STOP.
+            if projection.origin() != origin.as_ref() {
+                return Err(BrokerErrorCodeV1::Conflict);
+            }
+            projection
         };
         let projection = Arc::new(projection);
         let generation = job.cancel.current();
