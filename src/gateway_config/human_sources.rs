@@ -398,10 +398,19 @@ fn owned_startup_refused(error: anyhow::Error) -> anyhow::Error {
     if let Some(refusal) = error.downcast_ref::<OwnedEnvelopeSelectionRefused>() {
         return (*refusal).into();
     }
-    anyhow::anyhow!(
-        "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks."
-    )
+    // A live owner (a running gateway) keeps its typed contention as the
+    // root, without any path, so callers can name it.
+    use agentsandbox::human_authority::HumanAuthorityFailure::OwnerContended;
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref() == Some(&OwnerContended))
+    {
+        return anyhow::Error::new(OwnerContended).context(OWNED_STARTUP_REFUSED);
+    }
+    anyhow::anyhow!(OWNED_STARTUP_REFUSED)
 }
+
+const OWNED_STARTUP_REFUSED: &str = "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks.";
 
 /// No ordinary Store/AuthLedger opener occurs here. Expected binding snapshots
 /// are rechecked by acquire and the actual floor/CAS/retain source protocol.

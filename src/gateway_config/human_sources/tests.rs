@@ -84,6 +84,26 @@ fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Resu
             None,
             Redactor::new(vec![]),
         )?;
+        // A second opening while the owner is live names the contention as
+        // its typed root, under the same pathless message.
+        let busy = load_owned_sources(
+            &installation.manifest,
+            &installation.envelope,
+            &installation.registry,
+            None,
+            &tenants,
+            max_events,
+            installation.control_revision,
+            None,
+            Redactor::new(vec![]),
+        )
+        .err()
+        .context("a live owner must refuse a second opening")?;
+        assert_eq!(
+            busy.downcast_ref::<agentsandbox::human_authority::HumanAuthorityFailure>(),
+            Some(&agentsandbox::human_authority::HumanAuthorityFailure::OwnerContended)
+        );
+        assert!(busy.to_string().starts_with("Owned human startup refused."));
         drop(startup);
         assert_eq!(observations()?, (15, expected));
         assert_eq!(fs::read(&installation.manifest)?, bytes);
