@@ -45,24 +45,157 @@ fn redactor(material: &SecretMaterial) -> Redactor {
     )
 }
 
-pub(super) fn preflight(
-    manifest: &SetupManifest,
-    installation_id: Uuid,
-    material: &SecretMaterial,
-) -> Result<()> {
+pub(super) fn preflight(preparation: &Preparation, material: &SecretMaterial) -> Result<()> {
+    let manifest = &preparation.manifest;
     ensure!(
         selected(manifest) && manifest.tenants.len() < MAX_HUMAN_SOURCES,
         "invalid native OIDC source union"
     );
     AuthenticationAudit::validate_fresh_owned_source(
-        installation_id,
+        preparation.installation_id,
         &manifest.authentication_policy,
         manifest
             .capacity_plan
             .as_ref()
             .context("native authentication plan missing")?,
         &redactor(material),
-    )
+    )?;
+    bytes(preparation).context("native setup intention exceeds its bound")?;
+    bytes(material).context("native setup credential material exceeds its bound")?;
+    let registry = bytes(&installation::registry(preparation))
+        .context("native setup tenant registry exceeds its bound")?;
+    decode_tenant_registry(&registry)?;
+    bytes(&installation::oidc_configuration(preparation)?)
+        .context("native setup OIDC configuration exceeds its bound")?;
+    check_output_sizes(preparation)
+}
+
+const SIZING_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn binding_size_bound(path: &Path) -> Result<SourceStorageBindingV1> {
+    let parent = path
+        .parent()
+        .context("native setup source parent missing")?;
+    ensure!(
+        parent.to_str().is_some() && parent.as_os_str().len() <= 4096,
+        "native setup source parent cannot be encoded"
+    );
+    Ok(SourceStorageBindingV1 {
+        parent_path: parent.to_owned(),
+        file_name: path
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            .context("native setup source name cannot be encoded")?
+            .to_owned(),
+        parent_device: u64::MAX,
+        parent_inode: u64::MAX,
+        source_device: u64::MAX,
+        source_inode: u64::MAX,
+    })
+}
+
+fn check_output_sizes(preparation: &Preparation) -> Result<()> {
+    let native = settings(preparation)?;
+    let root = &preparation.final_path;
+    let id = Uuid::nil();
+    // Only serialization sizes are used here. No descriptor or receipt is
+    // constructed. UUIDs and hexadecimal hashes have fixed widths.
+    let source = |path: &Path, tenant: Option<&str>, kind, format, max_sequence| {
+        let binding = binding_size_bound(path)?;
+        Ok::<_, anyhow::Error>(serde_json::json!({
+            "source_id": id,
+            "kind": kind,
+            "installation_id": preparation.installation_id,
+            "durable_namespace_id": id,
+            "tenant_id": tenant,
+            "storage_binding": binding,
+            "required_format": format,
+            "authority_marker_receipt": {"seq": max_sequence, "hash": SIZING_HASH}
+        }))
+    };
+    let mut sources = Vec::new();
+    let mut tenants = Vec::new();
+    for tenant in &preparation.manifest.tenants {
+        sources.push(source(
+            &tenant_database(root, &tenant.tenant_id),
+            Some(tenant.tenant_id.as_str()),
+            HumanSourceKindV1::TenantStore,
+            15,
+            MAX_EVENTS,
+        )?);
+        // Authorization starts at revision zero and advances once for each
+        // account or membership mutation. Fresh audit sequences are contiguously
+        // allocated and bounded by the Store's physical event limit.
+        let mutations = 2 * tenant.identities.len();
+        let receipt = serde_json::json!({
+            "version": 1,
+            "operation_id": id,
+            "input_hash": SIZING_HASH,
+            "authorization_revision": mutations,
+            "audit_seq": MAX_EVENTS,
+            "audit_hash": SIZING_HASH
+        });
+        tenants.push(serde_json::json!({
+            "tenant_id": tenant.tenant_id,
+            "control_namespace_uuid": id,
+            "receipts": vec![receipt; mutations]
+        }));
+    }
+    sources.push(source(
+        &root.join("authentication.sqlite"),
+        None,
+        HumanSourceKindV1::AuthenticationLedger,
+        5,
+        3,
+    )?);
+    use HumanConfigurationFileKindV1::*;
+    let files = [
+        (ControlConfiguration, "tenants.json"),
+        (TechnicalCredentials, "technical-credentials.json"),
+        (OidcConfiguration, "oidc.json"),
+        (OidcTrustBundle, "ca-bundle.pem"),
+    ]
+    .into_iter()
+    .map(|(kind, name)| {
+        Ok(HumanConfigurationFileV1 {
+            kind,
+            storage_binding: binding_size_bound(&root.join(name))?,
+        })
+    })
+    .collect::<Result<_>>()?;
+    let mut closure = serde_json::to_value(HumanAuthorityClosureV1 {
+        version: 1,
+        installation_id: preparation.installation_id,
+        closure_id: native.closure_id,
+        closure_revision: 1,
+        closure_digest: SIZING_HASH.to_owned(),
+        sources: Vec::new(),
+        configuration: HumanAuthorityConfigurationV1 {
+            control_config_revision: native.control_revision,
+            public_config_digest: SIZING_HASH.to_owned(),
+            oidc: Some(HumanOidcConfigurationV1 {
+                public_config_digest: SIZING_HASH.to_owned(),
+                mapping_revision: native.mapping_revision,
+            }),
+            files,
+        },
+        supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+    })?;
+    closure["sources"] = serde_json::Value::Array(sources);
+    ensure!(
+        serde_json::to_vec(&closure)?.len() <= MAX_HUMAN_MANIFEST_BYTES,
+        "native setup closure exceeds its bound"
+    );
+    bytes(&serde_json::json!({
+        "version": preparation.version,
+        "installation_id": preparation.installation_id,
+        "closure_id": native.closure_id,
+        "closure_digest": SIZING_HASH,
+        "input_sha256": preparation.input_sha256,
+        "tenants": tenants
+    }))
+    .context("native setup completion exceeds its bound")?;
+    Ok(())
 }
 
 fn settings(preparation: &Preparation) -> Result<&NativeOwnedPreparation> {

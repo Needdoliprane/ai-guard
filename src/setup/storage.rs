@@ -22,6 +22,14 @@ pub(super) struct NativeIdentity {
     uid: u32,
 }
 impl NativeIdentity {
+    fn encoded_upper_bound() -> Self {
+        Self {
+            device: u64::MAX,
+            inode: u64::MAX,
+            uid: u32::MAX,
+        }
+    }
+
     fn from_metadata(facts: &Metadata) -> Self {
         Self {
             device: facts.dev(),
@@ -257,52 +265,62 @@ pub(super) fn prepare(manifest: impl Into<SetupManifest>, path: &Path) -> Result
             .collect::<Result<Vec<_>>>()?,
     };
     let native = native::selected(&manifest);
+    let staging_leaf = stage_name(&final_path);
+    // Size the actual intention before the destination exists. Only the
+    // directory and material file identities must wait for creation.
+    let mut preparation = Preparation {
+        version: if native { 3 } else { manifest.version },
+        installation_id,
+        input_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&manifest)?)),
+        final_path: final_path.clone(),
+        stage_path: if native {
+            final_path.clone()
+        } else {
+            parent.path().join(&staging_leaf)
+        },
+        directory: NativeIdentity::encoded_upper_bound(),
+        parent: NativeIdentity::directory(&parent)?,
+        secret_material: NativeIdentity::encoded_upper_bound(),
+        secret_material_sha256: "0".repeat(64),
+        operations: manifest
+            .tenants
+            .iter()
+            .map(|tenant| TenantOperations {
+                tenant_id: tenant.tenant_id.clone(),
+                identities: tenant
+                    .identities
+                    .iter()
+                    .map(|_| IdentityOperations {
+                        account: Uuid::new_v4(),
+                        membership: Uuid::new_v4(),
+                        membership_id: Uuid::new_v4(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        authentication_namespace_id: (!native && manifest.version == 2).then(Uuid::new_v4),
+        native_owned: native.then(|| NativeOwnedPreparation::new(&manifest)),
+        manifest,
+    };
     let stage = if native {
-        native::preflight(&manifest, installation_id, &material)?;
+        native::preflight(&preparation, &material)?;
         parent
-            .require_absent_child(&stage_name(&final_path))
+            .require_absent_child(&staging_leaf)
             .context("staging sibling must be absent for a new native installation")?;
         // Owner closure binds the final path. Reserve it once and keep it there.
         parent.exclusive_child(&leaf)?
     } else {
-        parent.exclusive_child(&stage_name(&final_path))?
+        parent.exclusive_child(&staging_leaf)?
     };
     let result = (|| {
         // This is retained recovery material, never a runtime credential file.
         // It is durable before the intent binds it, and is never regenerated.
         // A crash before a complete intent is retained is diagnostic-only.
         let secrets = save(&stage, "secret-material.json", &bytes(&material)?)?;
-        let preparation = Preparation {
-            version: if native { 3 } else { manifest.version },
-            installation_id,
-            input_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&manifest)?)),
-            final_path: final_path.clone(),
-            stage_path: stage.path().to_owned(),
-            directory: NativeIdentity::directory(&stage)?,
-            parent: NativeIdentity::directory(&parent)?,
-            secret_material: NativeIdentity::entry(&stage, "secret-material.json")?
-                .context("setup secret material unavailable")?,
-            secret_material_sha256: secrets.digest().to_owned(),
-            operations: manifest
-                .tenants
-                .iter()
-                .map(|tenant| TenantOperations {
-                    tenant_id: tenant.tenant_id.clone(),
-                    identities: tenant
-                        .identities
-                        .iter()
-                        .map(|_| IdentityOperations {
-                            account: Uuid::new_v4(),
-                            membership: Uuid::new_v4(),
-                            membership_id: Uuid::new_v4(),
-                        })
-                        .collect(),
-                })
-                .collect(),
-            authentication_namespace_id: (!native && manifest.version == 2).then(Uuid::new_v4),
-            native_owned: native.then(|| NativeOwnedPreparation::new(&manifest)),
-            manifest,
-        };
+        preparation.directory = NativeIdentity::directory(&stage)?;
+        preparation.secret_material = NativeIdentity::entry(&stage, "secret-material.json")?
+            .context("setup secret material unavailable")?;
+        preparation.secret_material_sha256 = secrets.digest().to_owned();
         let intent = save(&stage, "preparation.json", &bytes(&preparation)?)?;
         ensure!(intent.persistent_try_lock()?, "setup preparation is in use");
         stage.durable_bootstrap()?;
