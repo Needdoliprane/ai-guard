@@ -37,7 +37,8 @@ pub(crate) use super::managed::{
 /// Control channel of one execution: owned broker binding or runner transport.
 mod control_port;
 pub(crate) use control_port::{
-    ExecutionControlV1, OwnedExecutionClient, OwnedExecutionRefusal, OwnedExecutionTransport,
+    ExecutionControlV1, OWNED_DECISION_MEMBERS_AVAILABLE, OwnedExecutionClient,
+    OwnedExecutionRefusal, OwnedExecutionTransport,
 };
 mod executor;
 pub(crate) use executor::{BatchExecutor, BatchOutcome, deliver_cancellation};

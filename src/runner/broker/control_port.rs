@@ -95,9 +95,16 @@ pub(crate) struct OwnedExecutionClient {
     transport: Arc<dyn OwnedExecutionTransport>,
     redactor: Redactor,
     /// The enrolled broker authority, the runtime authority of every launch
-    /// this binding prepares (decision of 29 November 2026, point 4).
-    authority: Option<Uuid>,
+    /// this binding prepares (decision of 29 November 2026, point 4). An
+    /// owned channel never exists without it.
+    authority: Uuid,
 }
+
+/// The owned decision and supervised reservation members (G05/E3) are not
+/// wired yet. Until they are, an owned launch can never pass its Decision,
+/// so the broker completes its reservation as a durable rejection before
+/// any preparation, and the exchanges below refuse both members.
+pub(crate) const OWNED_DECISION_MEMBERS_AVAILABLE: bool = false;
 
 impl fmt::Debug for OwnedExecutionClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -106,18 +113,17 @@ impl fmt::Debug for OwnedExecutionClient {
 }
 
 impl OwnedExecutionClient {
-    pub(crate) fn new(transport: Arc<dyn OwnedExecutionTransport>, redactor: Redactor) -> Self {
+    /// One owned channel and the enrolled broker authority it carries.
+    pub(crate) fn new(
+        transport: Arc<dyn OwnedExecutionTransport>,
+        redactor: Redactor,
+        authority: Uuid,
+    ) -> Self {
         Self {
             transport,
             redactor,
-            authority: None,
+            authority,
         }
-    }
-
-    /// The same channel carrying its enrolled broker authority.
-    pub(crate) fn with_enrolled_authority(mut self, authority: Uuid) -> Self {
-        self.authority = Some(authority);
-        self
     }
 
     /// Exact member exchange: the shared contract fixes the method, the path
@@ -231,7 +237,7 @@ impl ExecutionControlV1 {
     pub(crate) fn enrolled_authority(&self) -> Option<Uuid> {
         match self {
             Self::Runner(_) => None,
-            Self::Owned(client) => client.authority,
+            Self::Owned(client) => Some(client.authority),
         }
     }
 
@@ -404,6 +410,7 @@ async fn runner_exchange(client: &AuditClient, input: Operation) -> Result<Opera
 /// and the supervised reservation are refused until their members are wired.
 async fn owned_exchange(client: &OwnedExecutionClient, input: Operation) -> Result<Operation> {
     Ok(match input {
+        // OWNED_DECISION_MEMBERS_AVAILABLE stays false until these are wired.
         Operation::Decision { .. } | Operation::Admission { .. } => {
             return Err(anyhow!(
                 "the owned decision and reservation members are not available to this broker"

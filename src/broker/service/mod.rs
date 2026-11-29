@@ -277,8 +277,8 @@ impl OwnedProfileExecution {
         let client = crate::runner::broker::OwnedExecutionClient::new(
             transport,
             crate::redaction::Redactor::new(literals),
-        )
-        .with_enrolled_authority(enrolled);
+            enrolled,
+        );
         Ok(Self {
             client: Arc::new(client),
             broker_id,

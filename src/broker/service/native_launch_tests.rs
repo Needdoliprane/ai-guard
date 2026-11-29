@@ -2,8 +2,10 @@
 //! launch material is read through the broker's own channel, bound to this
 //! broker, profile and target source, reserved once and replayed exactly
 //! from the durable journal. The fixture gateway is an in-process transport
-//! serving fixed material; no runtime, enforcer or provider is reachable, so
-//! every accepted preparation stops at the closed start gate.
+//! serving fixed material; no runtime or provider is reachable. While the
+//! owned decision member is unwired, every reservation is completed as a
+//! durable rejection before the start gate, whether it is closed (no
+//! enforcer) or open (a real admission-ready enforcer peer).
 
 use super::super::*;
 use super::*;
@@ -119,6 +121,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(materials: Vec<OwnedLaunchMaterialV1>) -> Result<Self> {
+        Self::with_enforcer(materials, None)
+    }
+
+    fn with_enforcer(
+        materials: Vec<OwnedLaunchMaterialV1>,
+        enforcer: Option<ServiceEnforcer>,
+    ) -> Result<Self> {
         let directory = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
@@ -149,6 +158,7 @@ impl Fixture {
             client: Arc::new(crate::runner::broker::OwnedExecutionClient::new(
                 transport,
                 Redactor::new(Vec::new()),
+                Uuid::from_u128(0x5eed_0000_0000_4000_8000_0000_0000_0001),
             )),
             broker_id: id(BROKER),
         };
@@ -169,8 +179,8 @@ impl Fixture {
                 complete: true,
             }),
             profiles: BTreeMap::from([(PROFILE.into(), Arc::new(ProfileJobs::new()))]),
-            // No enforcer: the start gate stays closed after reservation.
-            enforcer: None,
+            // Without an enforcer the start gate stays closed.
+            enforcer,
             stop_enforcer: None,
             blocking: Arc::new(Semaphore::new(1)),
             preparation: Arc::new(Semaphore::new(1)),
@@ -463,11 +473,11 @@ async fn a_launch_is_reserved_once_and_replayed_from_the_journal() {
         replayed,
     } = first
     else {
-        panic!("the closed start gate completes the reservation as a rejection");
+        panic!("the unwired decision member completes the reservation as a rejection");
     };
     assert_eq!(operation_id, operation);
     assert_eq!(phase, RejectionPhaseV1::SubmissionPreparation);
-    assert_eq!(code, RejectionCodeV1::PreparationFailed);
+    assert_eq!(code, RejectionCodeV1::DecisionUnavailable);
     assert!(!replayed);
     assert_eq!(fixture.calls(), 1);
     // A lost reply: the same launch is answered from the durable journal,
@@ -670,8 +680,7 @@ fn an_owned_channel_carries_only_a_canonical_enrolled_authority_of_its_runtime()
             calls: Mutex::new(Vec::new()),
         });
     let control = crate::runner::broker::ExecutionControlV1::Owned(Arc::new(
-        crate::runner::broker::OwnedExecutionClient::new(gateway, Redactor::new(Vec::new()))
-            .with_enrolled_authority(id),
+        crate::runner::broker::OwnedExecutionClient::new(gateway, Redactor::new(Vec::new()), id),
     ))
     .with_secrets(vec!["job-secret".into()]);
     assert_eq!(control.enrolled_authority(), Some(id));
@@ -719,11 +728,107 @@ async fn a_local_emergency_stop_takes_the_durable_stop_path_without_a_key() {
     );
 }
 
+/// Review M1 (29 November 2026): with the start gate open, an owned launch
+/// whose decision member is unwired is still rejected durably right after
+/// its reservation. Nothing reaches the start gate, the source, the
+/// submission preparation or the enforcer, and nothing waits for a
+/// reconciliation that no owned path could perform.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_start_gate_still_rejects_an_unwired_owned_launch_before_any_preparation() {
+    // A short root keeps the peer's Unix paths within their native bound.
+    let root = tempfile::Builder::new()
+        .prefix("ag-m1-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::var_os("AI_GUARD_TEST_D5_IPC_ROOT").unwrap_or_else(|| "/tmp".into()))
+        .unwrap();
+    let (enforcer, _peer) = super::super::full_owner_tests::empty_full_enforcer_in(
+        &root.path().canonicalize().unwrap(),
+    )
+    .await;
+    let launch_id = Uuid::new_v4();
+    let fixture = Fixture::with_enforcer(
+        vec![material(launch_id)],
+        Some(ServiceEnforcer::Native(enforcer.clone().into())),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.service.require_starts().await,
+        Ok(()),
+        "the start gate is open"
+    );
+    let reply = fixture
+        .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
+        .await
+        .unwrap();
+    let BrokerReplyV1::Rejected {
+        operation_id,
+        phase,
+        code,
+        replayed,
+        ..
+    } = reply
+    else {
+        panic!("an unwired decision member rejects the reservation");
+    };
+    assert_eq!(operation_id, Fixture::operation(launch_id));
+    assert_eq!(phase, RejectionPhaseV1::SubmissionPreparation);
+    assert_eq!(code, RejectionCodeV1::DecisionUnavailable);
+    assert!(!replayed);
+    assert_eq!(fixture.calls(), 1, "only the launch material was read");
+    let job = fixture
+        .service
+        .profile_jobs(PROFILE)
+        .unwrap()
+        .job(operation_id)
+        .unwrap();
+    assert!(job.source().unwrap().is_none(), "no source was opened");
+    assert_eq!(
+        enforcer.status().await.unwrap().slot_count(),
+        0,
+        "the enforcer received nothing"
+    );
+    // The durable rejection answers every replay; nothing is pending.
+    assert!(matches!(
+        fixture
+            .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
+            .await,
+        Ok(BrokerReplyV1::Rejected { replayed: true, .. })
+    ));
+    assert_eq!(fixture.calls(), 1);
+}
+
+/// Review n9: the retirement reconciler does not skip an owned profile, it
+/// checks that no accepted job exists there. Rejected launches leave nothing
+/// to retire and never fence the service.
+#[tokio::test(flavor = "current_thread")]
+async fn an_owned_profile_with_only_rejected_launches_has_nothing_to_retire() {
+    let launch_id = Uuid::new_v4();
+    let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
+    let profile = fixture.service.registry.profile(PROFILE).unwrap().clone();
+    // Before any reservation, there is no journal to scan.
+    assert_eq!(
+        fixture.service.refuse_unsettled_owned_jobs(&profile).await,
+        Ok(())
+    );
+    assert!(matches!(
+        fixture
+            .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
+            .await,
+        Ok(BrokerReplyV1::Rejected { .. })
+    ));
+    assert_eq!(
+        fixture.service.refuse_unsettled_owned_jobs(&profile).await,
+        Ok(())
+    );
+    assert!(!fixture.service.fenced.load(Ordering::SeqCst));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_human_stop_of_a_never_accepted_launch_needs_no_cancellation() {
     let launch_id = Uuid::new_v4();
     let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
-    // The launch is reserved here and rejected at the closed start gate.
+    // The launch is reserved here and rejected: its decision member is unwired.
     assert!(matches!(
         fixture
             .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))

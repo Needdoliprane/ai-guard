@@ -15,7 +15,7 @@ use std::{
     time::Instant,
 };
 
-struct NativeChild(Child);
+pub(super) struct NativeChild(Child);
 
 impl Drop for NativeChild {
     fn drop(&mut self) {
@@ -38,7 +38,12 @@ fn write_private(path: &Path, bytes: &[u8]) {
 /// Start the same fresh native test peer used by the BatchExecutor fixture.
 /// The child creates its own role and lease before publishing the endpoint.
 async fn empty_full_enforcer(seed: &ColdRecoverySeed) -> (EnforcerClient, NativeChild) {
-    let path = seed.root().join("fo");
+    empty_full_enforcer_in(seed.root()).await
+}
+
+/// The same admission-ready native test peer under any private root.
+pub(super) async fn empty_full_enforcer_in(root: &Path) -> (EnforcerClient, NativeChild) {
+    let path = root.join("fo");
     fs::create_dir(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let parent = Directory::open_existing(&path).unwrap();

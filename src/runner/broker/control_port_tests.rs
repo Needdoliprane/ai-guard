@@ -47,6 +47,7 @@ fn control(status: u16, answer: Value) -> (Arc<Fake>, ExecutionControlV1) {
     let client = OwnedExecutionClient::new(
         Arc::clone(&fake) as Arc<dyn OwnedExecutionTransport>,
         Redactor::new(vec![BEARER.into()]),
+        uuid::Uuid::from_u128(0x5eed_0000_0000_4000_8000_0000_0000_0002),
     );
     (fake, ExecutionControlV1::Owned(Arc::new(client)))
 }

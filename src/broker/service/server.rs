@@ -4306,17 +4306,73 @@ impl Service {
         }
     }
 
+    /// An owned profile holds no accepted job before its native terminal
+    /// path exists: its launches are rejected durably while the decision
+    /// member is unwired. A confirmed job head under it breaks that invariant
+    /// and fences the service, because no owned path could settle or retire
+    /// it; an incomplete scan is reported and retried on the next tick.
+    async fn refuse_unsettled_owned_jobs(
+        &self,
+        profile: &ControlProfileV1,
+    ) -> Result<(), BrokerErrorCodeV1> {
+        let scope = JournalScopeV1::new(
+            self.registry.data.installation_id,
+            &profile.tenant_id,
+            &profile.gateway,
+            profile.control_namespace_uuid,
+            &profile.id,
+        )
+        .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
+        // A profile that never reserved anything has no journal to scan.
+        if self.profile_jobs(&profile.id)?.writer.get().is_none() {
+            let root = self.root.clone();
+            let id = profile.id.clone();
+            let exists = self
+                .filesystem(move || {
+                    Ok(match root.persistent_child("journals", false)? {
+                        Some(journals) => journals.persistent_child(&id, false)?.is_some(),
+                        None => false,
+                    })
+                })
+                .await?;
+            if !exists {
+                return Ok(());
+            }
+        }
+        let page = self
+            .profile_writers(&profile.id, &scope, false)
+            .await?
+            .stops()
+            .recovery_inventory(None, 1)
+            .await
+            .map_err(jobs::journal_error)?;
+        if !page.entries().is_empty() {
+            self.fenced.store(true, Ordering::Release);
+            write_bounded_broker_diagnostic(&json!({
+                "version": 1,
+                "component": "broker",
+                "event": "owned_job_unsettled",
+                "reason_code": BrokerErrorCodeV1::NeedsReconciliation,
+            }));
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+        if page.incomplete() || !page.issues().is_empty() {
+            return Err(BrokerErrorCodeV1::Unavailable);
+        }
+        Ok(())
+    }
+
     async fn reconcile_retirement_audit_profile(
         self: Arc<Self>,
         profile: ControlProfileV1,
     ) -> Result<(), BrokerErrorCodeV1> {
         // This reconciliation authenticates with the historical runner key,
         // which an owned execution profile does not have. Its native
-        // terminal and settlement path is a separate slice; until then an
-        // owned job never reaches a Full3 worker (its decision member is
-        // closed), so no retirement can be pending here.
+        // terminal and settlement path is a separate slice (T6); until then
+        // no owned job is ever accepted, so none can reach a Full3 worker.
+        // That invariant is checked here rather than assumed.
         if profile.owned_execution {
-            return Ok(());
+            return self.refuse_unsettled_owned_jobs(&profile).await;
         }
         let jobs = self.profile_jobs(&profile.id)?;
         if let Some(owner) = jobs

@@ -396,6 +396,31 @@ impl Service {
             ReserveResult::Absent => return Err(BrokerErrorCodeV1::IncompatibleControl),
             ReserveResult::New(ticket) => ticket,
         };
+        // Until its decision member is wired, an owned launch can never pass
+        // its Decision, and an accepted job would wait for a reconciliation
+        // nothing can perform. The reservation is completed as a durable
+        // rejection before the start gate, the source, any preparation or an
+        // acceptance.
+        if !crate::runner::broker::OWNED_DECISION_MEMBERS_AVAILABLE {
+            job.result(Some(BrokerErrorCodeV1::IncompatibleControl));
+            write_bounded_broker_diagnostic(&json!({
+                "version": 1,
+                "component": "broker",
+                "event": "launch_admission_refused",
+                "stage": "decision_member",
+                "operation_id": operation,
+                "reason_code": BrokerErrorCodeV1::IncompatibleControl,
+            }));
+            let receipt = complete_rejection(
+                &writer,
+                operation,
+                ticket,
+                &job,
+                RejectionCodeV1::DecisionUnavailable,
+            )
+            .await?;
+            return Ok(Response::reply(rejected(&receipt, false)));
+        }
         let running = match job.enter() {
             Ok(running) => running,
             Err(error) => {
@@ -409,18 +434,19 @@ impl Service {
                 return Ok(Response::reply(rejected(&receipt, false)));
             }
         };
+        // Same classification as `submit`. Both entries keep their own copy
+        // until the historical runner path is retired, which removes the
+        // keyed `submit` and lets this sequence become the only one.
         let preparation = match Arc::clone(&self.preparation).acquire_owned().await {
             Ok(preparation) => preparation,
             Err(_) => {
                 job.result(Some(BrokerErrorCodeV1::Unavailable));
-                let receipt = complete_rejection(
-                    &writer,
-                    operation,
-                    ticket,
-                    &job,
-                    RejectionCodeV1::PreparationFailed,
-                )
-                .await?;
+                let code = if job.cancel.current() != preparation_generation {
+                    RejectionCodeV1::CancelledBeforeAcceptance
+                } else {
+                    RejectionCodeV1::PreparationFailed
+                };
+                let receipt = complete_rejection(&writer, operation, ticket, &job, code).await?;
                 return Ok(Response::reply(rejected(&receipt, false)));
             }
         };

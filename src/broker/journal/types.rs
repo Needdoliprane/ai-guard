@@ -600,7 +600,10 @@ rejection_enum!(RejectionPhaseV1 {
 });
 rejection_enum!(RejectionCodeV1 {
     PreparationFailed,
-    CancelledBeforeAcceptance
+    CancelledBeforeAcceptance,
+    /// An owned launch whose decision member is not available to this broker:
+    /// rejected durably before any start gate, source or preparation.
+    DecisionUnavailable
 });
 
 pub struct RejectionReceiptV1 {
