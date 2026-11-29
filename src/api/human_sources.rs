@@ -354,13 +354,11 @@ impl OwnedHumanGateway {
 
     pub(super) fn initial_oidc_admission(&self) -> ApiResult<OwnedInitialAdmission<'_>> {
         self.check()?;
-        let (audit, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
+        let (_, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
         let epoch = self.owner.try_write_epoch().map_err(|_| unavailable())?;
-        let access =
-            AuthenticationSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
-        audit
-            .verify_owned(&access)
-            .map_err(|_| oidc::audit_unavailable())?;
+        AuthenticationSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
+        // Only membership metadata is read before the Auth5 intention verifies
+        // the retained prefix and incarnation in its own write transaction.
         Ok(OwnedInitialAdmission {
             gateway: self,
             epoch,
