@@ -59,7 +59,7 @@ lib audit::authentication::source_authority_migration::tests::fresh_genesis::exc
 lib audit::authentication::source_authority_migration::tests::fresh_genesis::an_earlier_native_ledger_is_refused_with_recreate_required
 lib setup::v2_tests::native_oidc::https_setup_publishes_both_store15s_and_auth5_with_their_native_receipts
 lib setup::v2_tests::native_oidc::https_setup_confirms_a_visible_rename_without_reopening_sources
-lib gateway_config::human_sources::tests::native_oidc::fresh_auth5_validates_native_profile_and_one_use_intent_under_the_current_owner
+bin:agentsandbox gateway_config::human_sources::tests::native_oidc::fresh_auth5_validates_native_profile_and_one_use_intent_under_the_current_owner
 lib human_authority::startup::tests::native_authentication::fresh_store15_and_auth5_share_the_owner_across_native_reopen
 lib audit::authentication::budget::tests::each_real_close_fits_its_hold_and_a_byte_full_part_still_records_it
 lib audit::authentication::budget::tests::the_hold_pins_the_longest_action_outcome_and_reason
