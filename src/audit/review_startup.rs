@@ -64,10 +64,11 @@ enum Contents {
     /// Catalog, quota, every chain link and every control projection. Its
     /// cost grows with the whole Store.
     Full,
-    /// The catalog only. The caller proves that this connection has already
-    /// verified these contents: its validation marker still matches, or the
-    /// same snapshot was fully checked and then changed by its own appends.
-    Verified,
+    /// The catalog only. Each caller states why these contents need no check
+    /// at that point: a validated snapshot that still matches, its own appends
+    /// to a checked snapshot, or a full check that the same opening runs
+    /// before any effect.
+    CatalogOnly,
 }
 impl OpeningAuthority<'_> {
     fn check(&self) -> anyhow::Result<()> {
@@ -174,7 +175,7 @@ impl OpeningAuthority<'_> {
         };
         match contents {
             Contents::Full => verify_store_contents(db, tenant, in_place_anchor.is_some())?,
-            Contents::Verified => verify_catalog(db, in_place_anchor.is_some())?,
+            Contents::CatalogOnly => verify_catalog(db, in_place_anchor.is_some())?,
         }
         match self {
             Self::Maintenance(token) => {
@@ -553,10 +554,10 @@ fn open_review(
     )?;
     db.busy_timeout(std::time::Duration::ZERO)?;
     db.execute_batch("PRAGMA trusted_schema=OFF;")?;
-    // The read-only probe has just verified the contents, and the writer's
-    // first transaction verifies them again before any use. This check binds
-    // the writer to the same source before it selects its journal mode.
-    authority.verify_with(&backing, &db, tenant, Contents::Verified)?;
+    // This check only binds the writer to the same source before it selects
+    // its journal mode. The writer's first transaction below verifies the
+    // whole contents before the Store exists, so before any effect.
+    authority.verify_with(&backing, &db, tenant, Contents::CatalogOnly)?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
         PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=16777216;")?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -567,12 +568,12 @@ fn open_review(
     tx.commit()?;
     // A commit by another connection since that full check changes
     // data_version; only then are the contents verified again.
-    let version: i64 = db.pragma_query_value(None, "data_version", |row| row.get(0))?;
-    let contents = if version == state.validated_data_version && db.total_changes() == changes {
-        Contents::Verified
-    } else {
-        Contents::Full
-    };
+    let contents =
+        if validated::ValidatedSnapshot::new(state.validated_data_version, changes).matches(&db)? {
+            Contents::CatalogOnly
+        } else {
+            Contents::Full
+        };
     authority.verify_with(&backing, &db, tenant, contents)?;
     Ok(Store::from_prepared_connection(
         backing, db, tenant, redactor, max_events, state,
@@ -941,11 +942,17 @@ impl ReviewStoreStartup {
     /// source, catalog and authority only, so the incarnation epoch does not
     /// grow with the Store. Any other change verifies the contents again.
     fn contents(&self, db: &Connection) -> anyhow::Result<Contents> {
-        Ok(if self.store.contents_validated(db)? {
-            Contents::Verified
+        Ok(if self.store.validated.matches(db)? {
+            Contents::CatalogOnly
         } else {
             Contents::Full
         })
+    }
+
+    /// The Store that this startup will retain, for trust-window regressions.
+    #[cfg(test)]
+    pub(super) fn store_for_tests(&self) -> &Store {
+        &self.store
     }
 
     fn verify_startup(&self, db: &Connection) -> anyhow::Result<()> {
@@ -1136,13 +1143,14 @@ impl ReviewStoreStartup {
                     && snapshot.incarnation_receipt() == Some(&receipt),
             )?;
         } else {
-            // The appender has checked its own row, quota and time floor. The
-            // source, catalog and authority replay now cover the incarnation.
+            // This transaction began on a checked snapshot, and its appender
+            // has checked its own row, quota and time floor. The source,
+            // catalog and authority replay now cover the incarnation.
             self.authority().verify_with(
                 &self.store.backing,
                 &tx,
                 self.store.tenant_id(),
-                Contents::Verified,
+                Contents::CatalogOnly,
             )?;
         }
         let head = audit_head(&tx)?;
@@ -1162,8 +1170,11 @@ impl ReviewStoreStartup {
         capacity.publish(prefix);
         if self.first_native16.is_none() {
             // As a checked commit: the verified snapshot plus this append.
-            self.store.publish_validated_commit(version, changes);
+            self.store.validated.publish(version, changes);
         }
+        // A first native16 incarnation publishes nothing: `retain` refuses
+        // that Store, so no checked transaction ever reads these markers, and
+        // a later opening validates its own connection from the start.
         #[cfg(test)]
         after_commit();
         self.same_source(epoch, source)?;

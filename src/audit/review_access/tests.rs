@@ -26,8 +26,7 @@ fn legacy_header_refusal_precedes_suspended_recovery_and_cache_publication() {
     store.append(Event::new("fixture.before")).unwrap();
     let mut db = store.db.lock().unwrap();
     let floor = store.supervision_lease.state.lock().unwrap().floor.clone();
-    let version = store.validated_data_version.load(Ordering::Acquire);
-    let changes = store.validated_total_changes.load(Ordering::Acquire);
+    let validated = store.validated.values();
     let actual_format: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
@@ -47,14 +46,7 @@ fn legacy_header_refusal_precedes_suspended_recovery_and_cache_publication() {
     assert!(store.permanently_healthy());
     assert!(store.supervision_lease.suspended.load(Ordering::Acquire));
     assert_eq!(store.supervision_lease.state.lock().unwrap().floor, floor);
-    assert_eq!(
-        store.validated_data_version.load(Ordering::Acquire),
-        version
-    );
-    assert_eq!(
-        store.validated_total_changes.load(Ordering::Acquire),
-        changes
-    );
+    assert_eq!(store.validated.values(), validated);
     db.pragma_update(None, "user_version", actual_format)
         .unwrap();
     let tx = store.begin_checked(&mut db).unwrap();

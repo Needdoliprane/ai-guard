@@ -2,20 +2,22 @@
 //!
 //! An owned epoch bounds every phase held under it to two seconds. Such a
 //! phase must therefore cost what changed since this connection last verified
-//! its Store, never the size of the Store. The full content check (quota,
-//! every chain link, every control projection) runs when the Store opens,
-//! outside any epoch, and again whenever another connection, or an unchecked
-//! change of this one, has touched the database.
+//! its Store, never the size of the Store. A full content check sums every
+//! stored payload length against the quota (metadata), checks every chain
+//! link (chain) and replays every control projection (control);
+//! `content_check_probe` counts each part on the test thread. The full check
+//! runs when the Store opens, outside any epoch, and again whenever another
+//! connection, or an unchecked change of this one, has touched the database.
 //!
 //! Ordinary events are written by the test-only fixture seeder: fixture setup,
 //! never evidence of native event ingestion (R7).
 use super::*;
 use crate::human_authority::{
     OwnedHumanSources, OwnedSourceToken,
-    native_fixture::{NativeFixture, NativeOpened},
+    native_fixture::{BulkyFill, NativeFixture, ordinary_budget_refusal, thread_cpu_seconds},
     startup::{HumanOwnedSourceOptions, HumanOwnedStartupBundle},
 };
-use std::time::Instant;
+use std::{io::Write as _, time::Instant};
 
 /// The epoch itself bounds each phase held under it to two seconds of wall
 /// time: an expiry refuses the phase and fails the test. The margin is
@@ -26,19 +28,18 @@ const EPOCH_PHASE_SECONDS: f64 = 0.5;
 /// Half of the bound for one epoch that holds several transactions: the four
 /// of the startup incarnation, or a 64-event batch of 2 MiB.
 const EPOCH_COMPOSITE_SECONDS: f64 = 1.0;
-const BULKY_PADDING: usize = 32 * 1024;
 
-/// CPU time of this thread, so that a report separates work from waiting on a
-/// loaded host.
-fn thread_cpu_seconds() -> f64 {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a valid clock identifier and a writable timespec.
-    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
-    assert_eq!(result, 0, "thread CPU clock");
-    now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
+/// The parts of a full content check that one phase ran:
+/// `[metadata, chain, control]`.
+type Checks = [u64; 3];
+const NONE: Checks = [0, 0, 0];
+const FULL: Checks = [1, 1, 1];
+/// Recovery after a suspension: the quota sum, not the chain or the replay.
+const QUOTA_ONLY: Checks = [1, 0, 0];
+
+fn checks_since(before: Checks) -> Checks {
+    let now = content_check_probe::counts();
+    [now[0] - before[0], now[1] - before[1], now[2] - before[2]]
 }
 
 fn activity(index: usize, padding: usize) -> Event {
@@ -49,23 +50,23 @@ fn activity(index: usize, padding: usize) -> Event {
     event
 }
 
-/// One measured phase: its wall and CPU times and the whole-chain checks it ran.
+/// One measured phase: its wall and CPU times and the content checks it ran.
 #[derive(Debug)]
 struct Phase {
     name: &'static str,
     seconds: f64,
     cpu_seconds: f64,
-    chain_checks: u64,
+    checks: Checks,
 }
 
 #[derive(Debug, Default)]
 struct Phases(Vec<Phase>);
 
 impl Phases {
-    /// A failure names its phase, time and checks first, on the line that the
-    /// lane receipt captures, then the phases measured before it.
+    /// A failure names its phase, times and checks first, on the line that
+    /// the lane receipt captures, then the phases measured before it.
     fn run<T>(&mut self, name: &'static str, work: impl FnOnce() -> anyhow::Result<T>) -> T {
-        let checks = chain_check_probe::count();
+        let checks = content_check_probe::counts();
         let cpu = thread_cpu_seconds();
         let started = Instant::now();
         let result = work();
@@ -73,7 +74,7 @@ impl Phases {
             name,
             seconds: started.elapsed().as_secs_f64(),
             cpu_seconds: thread_cpu_seconds() - cpu,
-            chain_checks: chain_check_probe::count() - checks,
+            checks: checks_since(checks),
         };
         match result {
             Ok(value) => {
@@ -81,60 +82,74 @@ impl Phases {
                 value
             }
             Err(error) => panic!(
-                "Error stage={name} seconds={:.3} cpu={:.3} chain_checks={}: {error:#}; before: {}",
+                "Error stage={name} seconds={:.3} cpu={:.3} checks={:?}: {error:#}; before: {}",
                 phase.seconds,
                 phase.cpu_seconds,
-                phase.chain_checks,
+                phase.checks,
                 self.summary()
             ),
         }
     }
 
-    fn get(&self, name: &str) -> &Phase {
+    fn checks(&self, name: &str) -> Checks {
         self.0
             .iter()
             .rev()
             .find(|phase| phase.name == name)
             .unwrap_or_else(|| panic!("phase {name} was not measured"))
+            .checks
     }
 
-    fn checks(&self, name: &str) -> u64 {
-        self.get(name).chain_checks
-    }
-
-    /// `name=wall/cpu/checks`; consecutive repeats of one phase are merged
-    /// into their count, their largest times and their total checks.
+    /// `name=wall/cpu/metadata:chain:control`; consecutive repeats of one
+    /// phase are merged into their count, largest times and total checks.
     fn summary(&self) -> String {
-        let mut parts: Vec<(&str, usize, f64, f64, u64)> = Vec::new();
+        let mut parts: Vec<(&str, usize, f64, f64, Checks)> = Vec::new();
         for phase in &self.0 {
             match parts.last_mut() {
                 Some((name, count, wall, cpu, checks)) if *name == phase.name => {
                     *count += 1;
                     *wall = wall.max(phase.seconds);
                     *cpu = cpu.max(phase.cpu_seconds);
-                    *checks += phase.chain_checks;
+                    for (total, part) in checks.iter_mut().zip(phase.checks) {
+                        *total += part;
+                    }
                 }
                 _ => parts.push((
                     phase.name,
                     1,
                     phase.seconds,
                     phase.cpu_seconds,
-                    phase.chain_checks,
+                    phase.checks,
                 )),
             }
         }
         parts
             .iter()
-            .map(|(name, count, wall, cpu, checks)| {
+            .map(|(name, count, wall, cpu, [metadata, chain, control])| {
                 let repeated = if *count > 1 {
                     format!("x{count}max")
                 } else {
                     String::new()
                 };
-                format!("{name}{repeated}={wall:.3}s/{cpu:.3}s/{checks}")
+                format!("{name}{repeated}={wall:.3}s/{cpu:.3}s/{metadata}:{chain}:{control}")
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+/// lane-check keeps only its receipt. On a GitHub runner the report is
+/// appended there too, so a passing run still carries its measured margins.
+fn publish_report(report: &str) {
+    println!("store-scale {report}");
+    let Some(directory) = std::env::var_os("RUNNER_TEMP") else {
+        return;
+    };
+    let receipt = std::path::Path::new(&directory).join("lane-check-receipt.txt");
+    if receipt.is_file()
+        && let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&receipt)
+    {
+        let _ = writeln!(file, "  report: store-scale {report}");
     }
 }
 
@@ -167,11 +182,15 @@ impl Started {
     }
 }
 
-/// The owned startup of one tenant source, with the calls and order of
-/// `HumanOwnedStartupBundle::open_owned`: preflight, opener and durable wall
-/// floor outside any epoch, then one write epoch for the incarnation CAS and
-/// the retained authority.
-fn start(fixture: &NativeFixture, tenant: &str, phases: &mut Phases) -> Started {
+/// The owned startup of one tenant source up to its incarnation epoch, with
+/// the calls and order of `HumanOwnedStartupBundle::open_owned`: owner,
+/// union preflight, opener, policies and durable wall floor, all outside any
+/// epoch.
+fn open_startup(
+    fixture: &NativeFixture,
+    tenant: &str,
+    phases: &mut Phases,
+) -> (OwnedHumanSources, OwnedSourceToken, ReviewStoreStartup) {
     let (request, _, _) = fixture.owned_request();
     let descriptor = fixture.source(tenant);
     let (source_id, path) = (descriptor.source_id, descriptor.storage_binding.path());
@@ -203,6 +222,13 @@ fn start(fixture: &NativeFixture, tenant: &str, phases: &mut Phases) -> Started 
         .configure_owned_read_policies(capacity, workload, retention)
         .unwrap();
     phases.run("wall_floor", || startup.durable_wall_floor());
+    (owner, source, startup)
+}
+
+/// The whole owned startup of one tenant: `open_startup`, then one write
+/// epoch for the incarnation CAS and the retained authority.
+fn start(fixture: &NativeFixture, tenant: &str, phases: &mut Phases) -> Started {
+    let (owner, source, startup) = open_startup(fixture, tenant, phases);
     let store = phases.run("startup_epoch", || {
         let epoch = owner.try_write_epoch()?;
         let revision = startup.current_incarnation_revision(&epoch)?;
@@ -227,9 +253,9 @@ fn owned_epochs_reuse_the_opening_validation_of_the_store() {
     phases.run("first_read", || started.head());
     phases.run("first_write", || started.write(vec![activity(8, 200)]));
     phases.run("second_read", || started.head());
-    println!("store-scale small {}", phases.summary());
-    // The opening checks the chain on the union preflight, the read-only
-    // probe and the writer. Nothing held under an epoch checks it again.
+    publish_report(&format!("small {}", phases.summary()));
+    // The opening checks the whole Store on the union preflight, the opener's
+    // read-only probe and its writer. Nothing held under an epoch checks it.
     assert_eq!(
         [
             "preflight",
@@ -241,7 +267,7 @@ fn owned_epochs_reuse_the_opening_validation_of_the_store() {
             "second_read"
         ]
         .map(|name| phases.checks(name)),
-        [1, 2, 0, 0, 0, 0, 0],
+        [FULL, [2, 2, 2], NONE, NONE, NONE, NONE, NONE],
         "{}",
         phases.summary()
     );
@@ -265,11 +291,11 @@ fn a_rolled_back_checked_write_keeps_the_validated_snapshot() {
         "{:?}",
         refused.map(|stored| stored.len())
     );
-    let checks = chain_check_probe::count();
+    let checks = content_check_probe::counts();
     assert_eq!(started.head().unwrap(), before);
     let appended = started.write(vec![activity(4, 200)]).unwrap();
     assert_eq!(appended[0].seq, before.0 + 1);
-    assert_eq!(chain_check_probe::count() - checks, 0);
+    assert_eq!(checks_since(checks), NONE);
     assert!(started.store.healthy());
 }
 
@@ -290,9 +316,10 @@ fn an_unchecked_change_by_the_store_connection_is_verified_again() {
     let started = start(&fixture, "A", &mut Phases::default());
     let stored = started.write(vec![activity(0, 200)]).unwrap();
     alter_payload(&started.store.db.lock().unwrap(), stored[0].seq);
-    let checks = chain_check_probe::count();
+    let checks = content_check_probe::counts();
     assert!(started.head().is_err());
-    assert_eq!(chain_check_probe::count() - checks, 1);
+    // The quota still matches; the chain refuses, before any replay.
+    assert_eq!(checks_since(checks), [1, 1, 0]);
     assert!(!started.store.healthy());
 }
 
@@ -304,9 +331,9 @@ fn a_commit_by_another_connection_is_verified_again() {
     let other = Connection::open(started.store.backing.path()).unwrap();
     alter_payload(&other, stored[0].seq);
     drop(other);
-    let checks = chain_check_probe::count();
+    let checks = content_check_probe::counts();
     assert!(started.head().is_err());
-    assert_eq!(chain_check_probe::count() - checks, 1);
+    assert_eq!(checks_since(checks), [1, 1, 0]);
     assert!(!started.store.healthy());
 }
 
@@ -322,9 +349,9 @@ fn a_suspended_store_recovers_without_rechecking_its_unchanged_chain() {
         .suspended
         .store(true, Ordering::Release);
     assert!(!started.store.healthy());
-    let checks = chain_check_probe::count();
+    let checks = content_check_probe::counts();
     assert_eq!(started.head().unwrap().0, before[0].seq);
-    assert_eq!(chain_check_probe::count() - checks, 0);
+    assert_eq!(checks_since(checks), QUOTA_ONLY);
     assert!(started.store.healthy());
 }
 
@@ -341,69 +368,195 @@ fn a_suspended_store_changed_by_another_connection_is_verified_again() {
     let other = Connection::open(started.store.backing.path()).unwrap();
     alter_payload(&other, stored[0].seq);
     drop(other);
-    let checks = chain_check_probe::count();
+    let checks = content_check_probe::counts();
     assert!(started.head().is_err());
-    assert_eq!(chain_check_probe::count() - checks, 1);
+    assert_eq!(checks_since(checks), [1, 1, 0]);
     assert!(!started.store.permanently_healthy());
 }
 
-/// The seeding of one large tenant under the product's write epochs.
-struct Filled {
-    events: usize,
-    refused: bool,
-    max_batch_seconds: f64,
-    max_batch_cpu_seconds: f64,
-    chain_checks: u64,
+/// A scoped checked commit runs eight storage checks: two in each of its three
+/// source validations (the connection association checks the backing before
+/// and after comparing the binding), the pre-commit check of the backing
+/// third, and the name check after COMMIT last.
+const COMMIT_STORAGE_CHECKS: usize = 8;
+const PRE_COMMIT_CHECK: usize = 3;
+const POST_COMMIT_NAME_CHECK: usize = 8;
+
+/// Append one ordinary event in a scoped checked transaction, then install
+/// `hook` on the Store's storage checks after its DML and before its checked
+/// commit, and remove it once the commit returns.
+fn commit_with_hook(
+    started: &Started,
+    hook: impl FnMut() -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let epoch = started.owner.try_write_epoch()?;
+    let access = HumanSourceAccess::write(&epoch, &started.source)?;
+    let store = &started.store;
+    let (event, payload) = store.prepare_event(activity(0, 200))?;
+    let mut db = store
+        .db
+        .lock()
+        .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+    let tx = store.begin_checked_scoped(&mut db, &access, StoreOperationClass::Business)?;
+    store.append_with_capacity_class(&tx, event, payload, super::capacity::Class::OrdinaryWrite)?;
+    store.backing.test_hook.set(hook);
+    let result = store.commit_checked(tx);
+    store.backing.test_hook.set(|| Ok(()));
+    result
 }
 
-/// Seed bulky events in 64-event batches until `bytes` are written or the
-/// ordinary budget refuses, then single events until it refuses again. Every
-/// refusal must be a capacity refusal; every batch runs under its own epoch.
-fn fill(opened: &NativeOpened, bytes: Option<u64>) -> Filled {
-    let mut filled = Filled {
-        events: 0,
-        refused: false,
-        max_batch_seconds: 0.0,
-        max_batch_cpu_seconds: 0.0,
-        chain_checks: 0,
-    };
-    let checks = chain_check_probe::count();
-    for size in [MAX_EVENT_BATCH, 1] {
-        loop {
-            if bytes.is_some_and(|bytes| (filled.events * BULKY_PADDING) as u64 >= bytes) {
-                filled.chain_checks = chain_check_probe::count() - checks;
-                return filled;
-            }
-            let batch: Vec<Event> = (filled.events..filled.events + size)
-                .map(|index| activity(index, BULKY_PADDING))
-                .collect();
-            let cpu = thread_cpu_seconds();
-            let started = Instant::now();
-            let result = opened.write("A", |store, epoch, source| {
-                store.seed_fixture_events_scoped(epoch, source, batch)
-            });
-            let seconds = started.elapsed().as_secs_f64();
-            filled.max_batch_seconds = filled.max_batch_seconds.max(seconds);
-            filled.max_batch_cpu_seconds =
-                filled.max_batch_cpu_seconds.max(thread_cpu_seconds() - cpu);
-            match result {
-                Ok(stored) => filled.events += stored.len(),
-                Err(error) => {
-                    let message = format!("{error:#}");
-                    assert!(
-                        message.contains("audit capacity"),
-                        "Error stage=fill events={} (~{} MiB) batch={size} seconds={seconds:.3}: {message}",
-                        filled.events,
-                        filled.events * BULKY_PADDING / (1024 * 1024)
-                    );
-                    filled.refused = true;
-                    break;
-                }
-            }
+/// Fail only the `nth` storage check with EMFILE: a descriptor shortage,
+/// which suspends the Store instead of invalidating it.
+fn fail_storage_check(nth: usize) -> impl FnMut() -> anyhow::Result<()> + Send + 'static {
+    let mut calls = 0;
+    move || {
+        calls += 1;
+        if calls == nth {
+            return Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+                .context("injected descriptor shortage");
         }
+        Ok(())
     }
-    filled.chain_checks = chain_check_probe::count() - checks;
-    filled
+}
+
+#[test]
+fn a_scoped_checked_commit_runs_its_storage_checks_in_order() {
+    let fixture = NativeFixture::new_owned_local();
+    let started = start(&fixture, "A", &mut Phases::default());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    commit_with_hook(&started, move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .unwrap();
+    // The fault positions below depend on this order.
+    assert_eq!(calls.load(Ordering::SeqCst), COMMIT_STORAGE_CHECKS);
+}
+
+#[test]
+fn a_descriptor_shortage_before_commit_keeps_the_validated_snapshot() {
+    let fixture = NativeFixture::new_owned_local();
+    let started = start(&fixture, "A", &mut Phases::default());
+    let before = started.head().unwrap();
+    let error = commit_with_hook(&started, fail_storage_check(PRE_COMMIT_CHECK)).unwrap_err();
+    assert!(storage::descriptor_shortage(&error), "{error:#}");
+    // Suspended with DML to undo: the witness rolls it back and carries the
+    // validated snapshot over its rows.
+    assert!(
+        started
+            .store
+            .supervision_lease
+            .suspended
+            .load(Ordering::Acquire)
+    );
+    assert!(started.store.permanently_healthy());
+    let checks = content_check_probe::counts();
+    assert_eq!(started.head().unwrap(), before);
+    assert_eq!(checks_since(checks), QUOTA_ONLY);
+    assert!(started.store.healthy());
+}
+
+#[test]
+fn a_descriptor_shortage_after_a_known_commit_keeps_its_validation() {
+    let fixture = NativeFixture::new_owned_local();
+    let started = start(&fixture, "A", &mut Phases::default());
+    let before = started.head().unwrap();
+    let error = commit_with_hook(&started, fail_storage_check(POST_COMMIT_NAME_CHECK)).unwrap_err();
+    assert!(storage::descriptor_shortage(&error), "{error:#}");
+    assert!(
+        started
+            .store
+            .supervision_lease
+            .suspended
+            .load(Ordering::Acquire)
+    );
+    assert!(started.store.permanently_healthy());
+    let checks = content_check_probe::counts();
+    assert_eq!(
+        started.head().unwrap().0,
+        before.0 + 1,
+        "the COMMIT is known"
+    );
+    assert_eq!(checks_since(checks), QUOTA_ONLY);
+    assert!(started.store.healthy());
+}
+
+/// Where a foreign commit lands in the startup's trust window, after the
+/// opener's full check and before the Store is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Window {
+    BeforeRevision,
+    BeforeIncarnation,
+    BeforeRetain,
+}
+
+#[test]
+fn a_foreign_commit_inside_the_startup_window_is_verified_again() {
+    for window in [
+        Window::BeforeRevision,
+        Window::BeforeIncarnation,
+        Window::BeforeRetain,
+    ] {
+        let fixture = NativeFixture::new_owned_local();
+        let stored = fixture.seed_events("A", vec![activity(0, 200)]);
+        let (owner, source, startup) = open_startup(&fixture, "A", &mut Phases::default());
+        let tamper = || {
+            let other = Connection::open(fixture.source("A").storage_binding.path()).unwrap();
+            alter_payload(&other, stored[0].seq);
+        };
+        let epoch = owner.try_write_epoch().unwrap();
+        if window == Window::BeforeRevision {
+            tamper();
+        }
+        let checks = content_check_probe::counts();
+        let revision = startup.current_incarnation_revision(&epoch);
+        if window == Window::BeforeRevision {
+            assert!(revision.is_err(), "{window:?}");
+            assert_eq!(checks_since(checks), FULL, "{window:?}");
+            continue;
+        }
+        let revision = revision.unwrap();
+        if window == Window::BeforeIncarnation {
+            tamper();
+        }
+        let checks = content_check_probe::counts();
+        let appended = startup.append_incarnation(&epoch, &source, uuid::Uuid::new_v4(), revision);
+        if window == Window::BeforeIncarnation {
+            assert!(appended.is_err(), "{window:?}");
+            assert_eq!(checks_since(checks), FULL, "{window:?}");
+            continue;
+        }
+        appended.unwrap();
+        tamper();
+        let checks = content_check_probe::counts();
+        assert!(startup.retain(&epoch, &source).is_err(), "{window:?}");
+        assert_eq!(checks_since(checks), FULL, "{window:?}");
+    }
+}
+
+#[test]
+fn an_unchecked_change_by_the_startup_connection_is_verified_again() {
+    let fixture = NativeFixture::new_owned_local();
+    let stored = fixture.seed_events("A", vec![activity(0, 200)]);
+    let (owner, _source, startup) = open_startup(&fixture, "A", &mut Phases::default());
+    {
+        let store = startup.store_for_tests();
+        let db = store.db.lock().unwrap();
+        alter_payload(&db, stored[0].seq);
+        // Only the second branch of the predicate can see this change: no
+        // other connection committed, but this one changed a row.
+        let data_version: i64 = db
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap();
+        let (validated_version, validated_changes) = store.validated.values();
+        assert_eq!(data_version, validated_version);
+        assert_ne!(db.total_changes(), validated_changes);
+    }
+    let epoch = owner.try_write_epoch().unwrap();
+    let checks = content_check_probe::counts();
+    assert!(startup.current_incarnation_revision(&epoch).is_err());
+    assert_eq!(checks_since(checks), FULL);
 }
 
 /// At the cap, the remaining ordinary bytes admit a few small events, then the
@@ -411,14 +564,15 @@ fn fill(opened: &NativeOpened, bytes: Option<u64>) -> Filled {
 fn admitted_or_capped<T>(result: anyhow::Result<T>, at_cap: bool) -> anyhow::Result<bool> {
     match result {
         Ok(_) => Ok(true),
-        Err(error) if at_cap && format!("{error:#}").contains("audit capacity") => Ok(false),
+        Err(error) if at_cap && ordinary_budget_refusal(&error) => Ok(false),
         Err(error) => Err(error),
     }
 }
 
 /// Start the large tenant again and measure every phase held under an epoch:
 /// the startup incarnation, the first checked read and write, steady appends,
-/// a 64-event batch and a rolled-back write. None may check the whole chain.
+/// a 64-event batch, a rolled-back write and a recovery after a suspension.
+/// None checks the chain or replays the control projections.
 fn measure_owned_phases(fixture: &NativeFixture, at_cap: bool) -> Phases {
     let mut phases = Phases::default();
     let started = start(fixture, "A", &mut phases);
@@ -452,13 +606,21 @@ fn measure_owned_phases(fixture: &NativeFixture, at_cap: bool) -> Phases {
             result
                 .as_ref()
                 .is_err_and(|error| error.is::<EventIdConflict>()
-                    || (at_cap && format!("{error:#}").contains("audit capacity"))),
+                    || (at_cap && ordinary_budget_refusal(error))),
             "the conflicting write was not refused"
         );
         Ok(())
     });
     let after = phases.run("read_after_rollback", || started.head());
     assert_eq!(after, head, "{}", phases.summary());
+    // After a transient suspension: catalog, quota (one record header per
+    // event) and witness, not the chain while nothing has changed.
+    started
+        .store
+        .supervision_lease
+        .suspended
+        .store(true, Ordering::Release);
+    phases.run("recovery", || started.head());
     // Reported only: one full content check, as the opener runs it. Before
     // this lot, the startup epoch ran it five times and the first checked
     // transaction once more.
@@ -485,47 +647,38 @@ fn measure_owned_phases(fixture: &NativeFixture, at_cap: bool) -> Phases {
     phases
 }
 
-fn assert_bounded(phases: &Phases, filled: &Filled) {
+/// Every phase held under an epoch: its CPU time within its margin and its
+/// content checks exactly those expected. The opening's checks are exact too.
+fn assert_bounded(test: &str, phases: &Phases, filled: &BulkyFill, fill_checks: Checks) {
     let report = format!(
-        "fill events={} max_batch={:.3}s/{:.3}s/{}; {}",
+        "{test} fill events={} max_batch={:.3}s/{:.3}s checks={fill_checks:?}; {}",
         filled.events,
         filled.max_batch_seconds,
         filled.max_batch_cpu_seconds,
-        filled.chain_checks,
         phases.summary()
     );
-    println!("store-scale {report}");
+    publish_report(&report);
     assert!(
-        filled.max_batch_cpu_seconds < EPOCH_COMPOSITE_SECONDS && filled.chain_checks == 0,
+        filled.max_batch_cpu_seconds < EPOCH_COMPOSITE_SECONDS && fill_checks == NONE,
         "Error stage=fill_bound {report}"
     );
     for phase in &phases.0 {
-        let epoch_bound = !matches!(
-            phase.name,
-            "owner"
-                | "preflight"
-                | "open"
-                | "wall_floor"
-                | "union_startup"
-                | "full_content_check"
-                | "cold_capacity_scan"
+        let (bound, expected) = match phase.name {
+            "owner" | "preflight" | "open" | "wall_floor" | "union_startup"
+            | "full_content_check" | "cold_capacity_scan" => continue,
+            "startup_epoch" | "batch" => (EPOCH_COMPOSITE_SECONDS, NONE),
+            "recovery" => (EPOCH_PHASE_SECONDS, QUOTA_ONLY),
+            _ => (EPOCH_PHASE_SECONDS, NONE),
+        };
+        assert!(
+            phase.cpu_seconds < bound && phase.checks == expected,
+            "Error stage={} cpu_bound={bound}s {report}",
+            phase.name
         );
-        if epoch_bound {
-            let bound = if matches!(phase.name, "startup_epoch" | "batch") {
-                EPOCH_COMPOSITE_SECONDS
-            } else {
-                EPOCH_PHASE_SECONDS
-            };
-            assert!(
-                phase.cpu_seconds < bound && phase.chain_checks == 0,
-                "Error stage={} cpu_bound={bound}s {report}",
-                phase.name
-            );
-        }
     }
     assert_eq!(
-        ["preflight", "open", "wall_floor"].map(|name| phases.checks(name)),
-        [1, 2, 0],
+        ["preflight", "open", "wall_floor", "union_startup"].map(|name| phases.checks(name)),
+        [FULL, [2, 2, 2], NONE, [6, 6, 6]],
         "Error stage=opening_checks {report}"
     );
 }
@@ -534,7 +687,9 @@ fn assert_bounded(phases: &Phases, filled: &Filled) {
 fn owned_phases_stay_bounded_on_a_native_store_holding_64_mib_of_events() {
     let fixture = NativeFixture::new_owned_local();
     let opened = fixture.open();
-    let filled = fill(&opened, Some(64 * 1024 * 1024));
+    let checks = content_check_probe::counts();
+    let filled = opened.fill_bulky("A", Some(64 * 1024 * 1024));
+    let fill_checks = checks_since(checks);
     assert!(
         !filled.refused && filled.events >= 2048,
         "{}",
@@ -542,14 +697,16 @@ fn owned_phases_stay_bounded_on_a_native_store_holding_64_mib_of_events() {
     );
     drop(opened);
     let phases = measure_owned_phases(&fixture, false);
-    assert_bounded(&phases, &filled);
+    assert_bounded("64mib", &phases, &filled, fill_checks);
 }
 
 #[test]
 fn owned_phases_stay_bounded_on_a_native_store_at_its_ordinary_byte_cap() {
     let fixture = NativeFixture::new_owned_local();
     let opened = fixture.open();
-    let filled = fill(&opened, None);
+    let checks = content_check_probe::counts();
+    let filled = opened.fill_bulky("A", None);
+    let fill_checks = checks_since(checks);
     // About 160 MiB: the byte budget of a 256 MiB Store binds before its
     // 6,250-event ordinary budget.
     assert!(
@@ -559,5 +716,5 @@ fn owned_phases_stay_bounded_on_a_native_store_at_its_ordinary_byte_cap() {
     );
     drop(opened);
     let phases = measure_owned_phases(&fixture, true);
-    assert_bounded(&phases, &filled);
+    assert_bounded("cap", &phases, &filled, fill_checks);
 }

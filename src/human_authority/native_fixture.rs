@@ -135,6 +135,90 @@ impl NativeOpened {
                 .unwrap()
         })
     }
+
+    /// Seed bulky events in 64-event batches until `bytes` are written or the
+    /// ordinary write budget refuses, then single events until it refuses
+    /// again. Each batch runs under its own write epoch. Any refusal other
+    /// than the ordinary budget panics with its stage, size and batch time.
+    pub(crate) fn fill_bulky(&self, tenant: &str, bytes: Option<u64>) -> BulkyFill {
+        let mut filled = BulkyFill::default();
+        for size in [crate::audit::MAX_EVENT_BATCH, 1] {
+            loop {
+                if bytes.is_some_and(|bytes| (filled.events * BULKY_PADDING) as u64 >= bytes) {
+                    return filled;
+                }
+                let batch: Vec<Event> = (filled.events..filled.events + size)
+                    .map(bulky_event)
+                    .collect();
+                let cpu = thread_cpu_seconds();
+                let started = std::time::Instant::now();
+                let result = self.write(tenant, |store, epoch, source| {
+                    store.seed_fixture_events_scoped(epoch, source, batch)
+                });
+                let seconds = started.elapsed().as_secs_f64();
+                filled.max_batch_seconds = filled.max_batch_seconds.max(seconds);
+                filled.max_batch_cpu_seconds =
+                    filled.max_batch_cpu_seconds.max(thread_cpu_seconds() - cpu);
+                match result {
+                    Ok(stored) => filled.events += stored.len(),
+                    Err(error) => {
+                        assert!(
+                            ordinary_budget_refusal(&error),
+                            "Error stage=fill events={} (~{} MiB) batch={size} seconds={seconds:.3}: {error:#}",
+                            filled.events,
+                            filled.events * BULKY_PADDING / (1024 * 1024)
+                        );
+                        filled.refused = true;
+                        break;
+                    }
+                }
+            }
+        }
+        filled
+    }
+}
+
+/// Bytes of padding in a bulky event, so that the byte budget binds first.
+pub(crate) const BULKY_PADDING: usize = 32 * 1024;
+
+/// An ordinary event of about 32 KiB.
+pub(crate) fn bulky_event(index: usize) -> Event {
+    let mut event = Event::new("command.requested");
+    event.agent_id = Some(format!("agent-{}", index % 2));
+    event.sandbox_id = Some("sandbox-1".into());
+    event.data = serde_json::json!({"index": index, "padding": "x".repeat(BULKY_PADDING)});
+    event
+}
+
+/// What [`NativeOpened::fill_bulky`] wrote, with its slowest batch.
+#[derive(Debug, Default)]
+pub(crate) struct BulkyFill {
+    pub(crate) events: usize,
+    /// The ordinary write budget refused a batch.
+    pub(crate) refused: bool,
+    pub(crate) max_batch_seconds: f64,
+    pub(crate) max_batch_cpu_seconds: f64,
+}
+
+/// The ordinary write budget, and nothing else, refused this append.
+pub(crate) fn ordinary_budget_refusal(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<crate::audit::AuditCapacityFailureV1>()
+            == Some(&crate::audit::AuditCapacityFailureV1::OrdinaryWriteBudgetExhausted)
+    })
+}
+
+/// CPU time of this thread, so that a report separates work from waiting on
+/// a loaded host.
+pub(crate) fn thread_cpu_seconds() -> f64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid clock identifier and a writable timespec.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    assert_eq!(result, 0, "thread CPU clock");
+    now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
 }
 
 fn technical_token(tenant: &str, role: &str) -> String {

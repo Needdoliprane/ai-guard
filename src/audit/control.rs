@@ -300,6 +300,8 @@ pub(super) fn initialize_genesis(
 
 /// Reconstruct every column and row from the authenticated audit, never repair it.
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
+    #[cfg(test)]
+    super::content_check_probe::record(super::content_check_probe::Check::Control);
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     validate_projections(db, version, None, false)
 }

@@ -57,8 +57,12 @@ fn typed_code(error: &anyhow::Error, code: i32) -> bool {
     })
 }
 
+// A descriptor shortage suspends the Store without changing what its
+// connection has validated: a rolled-back transaction is carried over by its
+// witness and a known COMMIT publishes its own changes first. Recovery then
+// checks catalog, quota and witness, without the chain or the replay.
 #[test]
-fn descriptor_shortage_at_every_store_boundary_requires_full_validation_then_recovers() {
+fn descriptor_shortage_at_every_store_boundary_recovers_from_the_validated_snapshot() {
     for code in [libc::EMFILE, libc::ENFILE] {
         for (operation, nth, committed) in [
             ("events", 1, false),
@@ -88,7 +92,14 @@ fn descriptor_shortage_at_every_store_boundary_requires_full_validation_then_rec
             );
             // No explicit integrity endpoint, reopen, or lease reset: an ordinary
             // validating read must recover this same live origin automatically.
+            let checks = super::content_check_probe::counts();
             let events = store.events(&EventQuery::default()).unwrap();
+            let now = super::content_check_probe::counts();
+            assert_eq!(
+                [now[1] - checks[1], now[2] - checks[2]],
+                [0, 0],
+                "{operation}: recovery rescanned the unchanged chain"
+            );
             assert!(
                 store.healthy(),
                 "{operation}: resource error latched permanently"

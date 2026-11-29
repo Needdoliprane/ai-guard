@@ -138,11 +138,8 @@ impl Store {
                 // The prefix query establishes the read snapshot before its
                 // validation markers are compared. No write lock is requested.
                 lease.verify(&self.backing, &tx)?;
-                let version: i64 = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
                 anyhow::ensure!(
-                    version == self.validated_data_version.load(Ordering::Acquire)
-                        && tx.total_changes()
-                            == self.validated_total_changes.load(Ordering::Acquire),
+                    self.validated.matches(&tx)?,
                     "identity metadata snapshot has not been validated"
                 );
                 validate_schema(&tx, false)?;

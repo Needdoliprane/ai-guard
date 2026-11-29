@@ -14,7 +14,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -247,23 +247,39 @@ mod native_test_seed;
 pub(crate) mod read_test_observer;
 #[cfg(test)]
 mod store_scale_tests;
-/// Test-only count of the whole-chain checks run on this thread, so a test can
-/// assert which phases verify the full Store and which reuse its validation.
+/// Test-only counts of the three parts of a full content check run on this
+/// thread, so a test can assert which phases verify the whole Store and which
+/// reuse its validated snapshot.
 #[cfg(test)]
-pub(in crate::audit) mod chain_check_probe {
+pub(in crate::audit) mod content_check_probe {
     use std::cell::Cell;
+    #[derive(Clone, Copy)]
+    pub(in crate::audit) enum Check {
+        /// The quota against the sum of every stored payload length.
+        Metadata,
+        /// Every chain link, payload parse and projection column.
+        Chain,
+        /// The replay of every control record and projection.
+        Control,
+    }
     thread_local! {
-        static CHECKS: Cell<u64> = const { Cell::new(0) };
+        static CHECKS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
     }
-    pub(in crate::audit) fn record() {
-        CHECKS.with(|checks| checks.set(checks.get() + 1));
+    pub(in crate::audit) fn record(check: Check) {
+        CHECKS.with(|checks| {
+            let mut counts = checks.get();
+            counts[check as usize] += 1;
+            checks.set(counts);
+        });
     }
-    pub(in crate::audit) fn count() -> u64 {
+    /// `[metadata, chain, control]` so far on this thread.
+    pub(in crate::audit) fn counts() -> [u64; 3] {
         CHECKS.with(Cell::get)
     }
 }
 mod relay;
 mod relay_admission;
+mod validated;
 pub(crate) mod workload;
 pub(crate) use broker_registry::owned_supervision::{OwnedBrokerWindow, OwnedRetainedSourceFacts};
 pub(crate) use human::HumanProfileSnapshotV1;
@@ -361,8 +377,7 @@ pub struct Store {
     relay_retention_policy: crate::relay::RelayRetentionPolicyV1,
     egress_policy: Option<crate::control::egress_decision::EgressPolicySnapshot>,
     unhealthy: AtomicBool,
-    validated_data_version: AtomicI64,
-    validated_total_changes: AtomicU64,
+    validated: validated::ValidatedSnapshot,
     supervision_lease: Arc<SupervisionOrigin>,
     // Only a verified modern opener may retain this capability. Legacy
     // constructors leave it absent; an epoch or policy DTO cannot install it.
@@ -407,6 +422,9 @@ struct PreparedStoreState {
 }
 
 pub(crate) struct CheckedTransaction<'a> {
+    // Declared before `transaction`: when a checked transaction ends without
+    // its checked commit, the witness runs first and executes the ROLLBACK.
+    witness: validated::RollbackWitness<'a>,
     transaction: Transaction<'a>,
     connection: &'a Connection,
     origin: &'a Store,
@@ -415,44 +433,12 @@ pub(crate) struct CheckedTransaction<'a> {
     operation_class: StoreOperationClass,
     activate_supervision: bool,
     positive_bindings: Option<metadata::PositiveBindings>,
-    // Declared after `transaction`, so it runs once that field has rolled back.
-    rollback: RolledBackChanges<'a>,
 }
-/// A checked transaction that ends without its checked commit rolls back. Its
-/// rows then no longer exist, but SQLite still counts them in total_changes,
-/// which would make the next transaction rescan the whole Store. Once the
-/// connection is back in autocommit at the head recorded at begin, the
-/// snapshot validated at begin is again this connection's committed content,
-/// so its validation marker is carried over the rolled-back count.
-struct RolledBackChanges<'a> {
-    origin: &'a Store,
-    connection: &'a Connection,
-    validated_changes: u64,
-    begin_head: Option<(i64, String)>,
-}
-impl RolledBackChanges<'_> {
-    /// The checked commit is known: its own marker publication applies instead.
-    fn committed(&mut self) {
-        self.begin_head = None;
-    }
-}
-impl Drop for RolledBackChanges<'_> {
-    fn drop(&mut self) {
-        let Some(begin_head) = self.begin_head.take() else {
-            return;
-        };
-        if !self.connection.is_autocommit()
-            || !self.origin.healthy()
-            || audit_head(self.connection).ok() != Some(begin_head)
-        {
-            return;
-        }
-        let _ = self.origin.validated_total_changes.compare_exchange(
-            self.validated_changes,
-            self.connection.total_changes(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+impl CheckedTransaction<'_> {
+    /// An explicit rollback, through the same witness as a drop, reporting a
+    /// failed ROLLBACK.
+    fn rollback(mut self) -> anyhow::Result<()> {
+        self.witness.roll_back()
     }
 }
 impl<'a> std::ops::Deref for CheckedTransaction<'a> {
@@ -1324,7 +1310,8 @@ impl Store {
             capacity,
             positive_bindings,
         } = state;
-        let validated_total_changes = db.total_changes();
+        let validated =
+            validated::ValidatedSnapshot::new(validated_data_version, db.total_changes());
         let supervision_lease = Arc::new(SupervisionOrigin {
             capacity: Mutex::new(capacity),
             positive_bindings: arc_swap::ArcSwap::from_pointee(positive_bindings),
@@ -1357,8 +1344,7 @@ impl Store {
             relay_retention_policy: crate::relay::RelayRetentionPolicyV1::default(),
             egress_policy: None,
             unhealthy: AtomicBool::new(!initial_valid),
-            validated_data_version: AtomicI64::new(validated_data_version),
-            validated_total_changes: AtomicU64::new(validated_total_changes),
+            validated,
             supervision_lease,
             review_authority: None,
             #[cfg(test)]
@@ -1529,7 +1515,7 @@ impl Store {
         // unless another connection or an unchecked change of this one has
         // touched them; only then does recovery, which may run under an
         // owned epoch, check the whole chain and every projection again.
-        if !self.contents_validated(&tx)? {
+        if !self.validated.matches(&tx)? {
             anyhow::ensure!(Self::check_integrity(&tx)?.valid, "audit integrity failure");
             control::validate(&tx)?;
         }
@@ -1559,11 +1545,10 @@ impl Store {
             lease.active = true;
         }
         if before_snapshot == current_version {
-            self.validated_data_version
-                .store(current_version, Ordering::Release);
+            self.validated.publish(current_version, checked_changes);
+        } else {
+            self.validated.publish_changes(checked_changes);
         }
-        self.validated_total_changes
-            .store(checked_changes, Ordering::Release);
         self.supervision_lease
             .suspended
             .store(false, Ordering::Release);
@@ -1656,7 +1641,7 @@ impl Store {
             ) {
                 Ok(row) => stored.push(row),
                 Err(failure) => {
-                    tx.transaction.rollback()?;
+                    tx.rollback()?;
                     return Err(if failure.is::<EventIdConflict>() {
                         BatchConflict.into()
                     } else {
@@ -1705,25 +1690,6 @@ impl Store {
         db: &'a mut Connection,
     ) -> anyhow::Result<CheckedTransaction<'a>> {
         self.begin_checked_with_access(db, None, StoreOperationClass::Business)
-    }
-    /// Whether this connection still observes the snapshot that its last full
-    /// content check, checked commit or rolled-back checked transaction
-    /// retained. A commit by any other connection changes data_version; a
-    /// change by this one outside those paths changes total_changes.
-    fn contents_validated(&self, db: &Connection) -> anyhow::Result<bool> {
-        let version: i64 = db.pragma_query_value(None, "data_version", |row| row.get(0))?;
-        Ok(
-            version == self.validated_data_version.load(Ordering::Acquire)
-                && db.total_changes() == self.validated_total_changes.load(Ordering::Acquire),
-        )
-    }
-    /// After the known COMMIT of a transaction that began on a validated
-    /// snapshot and changed it only through this Store's own appenders.
-    fn publish_validated_commit(&self, data_version: i64, changes: u64) {
-        self.validated_data_version
-            .store(data_version, Ordering::Release);
-        self.validated_total_changes
-            .store(changes, Ordering::Release);
     }
     pub(crate) fn begin_checked_scoped<'a>(
         &'a self,
@@ -1805,8 +1771,9 @@ impl Store {
         // stable until this append is committed, without rescanning our own
         // unchanged chain for every event.
         let current_version: i64 = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
-        let changed = current_version != self.validated_data_version.load(Ordering::Acquire)
-            || tx.total_changes() != self.validated_total_changes.load(Ordering::Acquire);
+        let changed = !self
+            .validated
+            .matches_values(current_version, tx.total_changes());
         let verification = (|| -> anyhow::Result<(i64, String)> {
             // Schema checks also cover DDL/PRAGMA issued on this connection,
             // which need not advance either SQLite data_version or total_changes.
@@ -1851,15 +1818,22 @@ impl Store {
         // in-memory capacity and bindings publications separate it from this
         // marker, so it is not repeated here. The caller's helpers and the
         // commit checks validate again before any receipt or acknowledgement.
-        self.validated_data_version
-            .store(current_version, Ordering::Release);
         // This begin snapshot is now validated, including any earlier changes
         // of this connection that a full check above has just covered. No
         // statement of this transaction has run yet.
         let validated_changes = tx.total_changes();
-        self.validated_total_changes
-            .store(validated_changes, Ordering::Release);
+        self.validated.publish(current_version, validated_changes);
+        // From here the witness ends this transaction unless its checked
+        // commit does; SQLite's own drop must not roll it back first.
+        let mut tx = tx;
+        tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
         Ok(CheckedTransaction {
+            witness: validated::RollbackWitness::new(
+                self,
+                connection,
+                validated_changes,
+                begin_head,
+            ),
             transaction: tx,
             connection,
             origin: self,
@@ -1868,12 +1842,6 @@ impl Store {
             operation_class,
             activate_supervision: false,
             positive_bindings: None,
-            rollback: RolledBackChanges {
-                origin: self,
-                connection,
-                validated_changes,
-                begin_head: Some(begin_head),
-            },
         })
     }
     fn commit_checked(&self, tx: CheckedTransaction<'_>) -> anyhow::Result<()> {
@@ -1958,12 +1926,17 @@ impl Store {
             source_access,
             operation_class,
             activate_supervision,
-            mut rollback,
+            mut witness,
             ..
         } = tx;
         let result = (|| {
             transaction.commit()?;
-            rollback.committed();
+            witness.committed();
+            // Publish only our checked changes, before any fallible check: a
+            // later refusal or suspension then recovers without a full check.
+            // In particular, do not read and publish a new data_version after
+            // commit: a concurrent external commit must remain unvalidated.
+            self.validated.publish_changes(checked_changes);
             // Publish committed positive ownership before any fallible
             // filesystem observation. This is not an authority/ACK: a failed
             // observation still suspends the source until full recovery.
@@ -1986,11 +1959,6 @@ impl Store {
             if std::mem::take(&mut lease.pending_activation) {
                 lease.active = true;
             }
-            // Publish only our checked changes. In particular, do not read and
-            // publish a new data_version after commit: a concurrent external
-            // commit must remain unvalidated for the next transaction.
-            self.validated_total_changes
-                .store(checked_changes, Ordering::Release);
             Ok(())
         })();
         drop(capacity);
@@ -2396,8 +2364,9 @@ impl Store {
             let total_changes = tx.total_changes();
             let changed = !self.healthy()
                 || version_before_snapshot != current_version
-                || current_version != self.validated_data_version.load(Ordering::Acquire)
-                || total_changes != self.validated_total_changes.load(Ordering::Acquire);
+                || !self
+                    .validated
+                    .matches_values(current_version, total_changes);
             let mut integrity = if changed {
                 Self::validate_metadata(&tx, &self.tenant_id)?;
                 let integrity = Self::check_integrity(&tx)?;
@@ -2441,11 +2410,10 @@ impl Store {
                 // A commit racing the establishment of this read snapshot
                 // must not be acknowledged as a validated newer snapshot.
                 if version_before_snapshot == current_version {
-                    self.validated_data_version
-                        .store(current_version, Ordering::Release);
+                    self.validated.publish(current_version, total_changes);
+                } else {
+                    self.validated.publish_changes(total_changes);
                 }
-                self.validated_total_changes
-                    .store(total_changes, Ordering::Release);
             }
             Ok(integrity)
         })();
@@ -2497,6 +2465,8 @@ impl Store {
     }
 
     fn validate_metadata(db: &Connection, tenant_id: &str) -> anyhow::Result<()> {
+        #[cfg(test)]
+        content_check_probe::record(content_check_probe::Check::Metadata);
         Self::validate_tenant_binding(db, tenant_id)?;
         let (rows, used): (i64, i64) = db.query_row(
             "SELECT count(*),COALESCE(SUM(bytes),0) FROM quota WHERE id=1",
@@ -2521,7 +2491,7 @@ impl Store {
         use rusqlite::types::ValueRef;
 
         #[cfg(test)]
-        chain_check_probe::record();
+        content_check_probe::record(content_check_probe::Check::Chain);
         let schema: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         let time_floors = matches!(schema, 6..=16);
         let query = if time_floors {
