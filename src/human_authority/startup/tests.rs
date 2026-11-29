@@ -5,6 +5,8 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 const MAX_EVENTS: u64 = 10_000;
 
+mod native_authentication;
+
 struct StartupTestUnion {
     manifest: PrivateFile,
     closure: HumanAuthorityClosureV1,
@@ -12,9 +14,13 @@ struct StartupTestUnion {
 }
 
 impl StartupTestUnion {
-    fn new(directory: &Directory, mut sources: Vec<HumanSourceDescriptorV1>) -> Result<Self> {
+    fn new(
+        directory: &Directory,
+        mut sources: Vec<HumanSourceDescriptorV1>,
+        oidc: Option<HumanOidcConfigurationV1>,
+    ) -> Result<Self> {
         sources.sort_by_key(|source| source.source_id);
-        let files = vec![
+        let mut files = vec![
             (
                 HumanConfigurationFileKindV1::ControlConfiguration,
                 directory.persistent_create("control.json", b"synthetic control")?,
@@ -25,6 +31,16 @@ impl StartupTestUnion {
                     .persistent_create("technical.json", b"synthetic technical configuration")?,
             ),
         ];
+        if oidc.is_some() {
+            files.push((
+                HumanConfigurationFileKindV1::OidcConfiguration,
+                directory.persistent_create("oidc.json", b"synthetic OIDC configuration")?,
+            ));
+            files.push((
+                HumanConfigurationFileKindV1::OidcTrustBundle,
+                directory.persistent_create("trust.pem", b"synthetic trust configuration")?,
+            ));
+        }
         let config_files = files
             .iter()
             .map(|(kind, file)| {
@@ -44,7 +60,7 @@ impl StartupTestUnion {
             configuration: HumanAuthorityConfigurationV1 {
                 control_config_revision: 1,
                 public_config_digest: "ab".repeat(32),
-                oidc: None,
+                oidc,
                 files: config_files,
             },
             supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
@@ -65,17 +81,27 @@ impl StartupTestUnion {
             .sources
             .iter()
             .map(|source| {
-                let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
-                (
-                    source.source_id,
-                    HumanOwnedSourceOptions::TenantStore {
-                        redactor: Redactor::new(vec![]),
-                        max_events: MAX_EVENTS,
-                        workload: WorkloadAuditPolicyV1::resolved(MAX_EVENTS, &capacity),
-                        capacity,
-                        retention: Default::default(),
-                    },
-                )
+                let options = match source.kind {
+                    HumanSourceKindV1::TenantStore => {
+                        let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
+                        HumanOwnedSourceOptions::TenantStore {
+                            redactor: Redactor::new(vec![]),
+                            max_events: MAX_EVENTS,
+                            workload: WorkloadAuditPolicyV1::resolved(MAX_EVENTS, &capacity),
+                            capacity,
+                            retention: Default::default(),
+                        }
+                    }
+                    HumanSourceKindV1::AuthenticationLedger => {
+                        let (policy, capacity_plan) = native_authentication::policy_and_capacity();
+                        HumanOwnedSourceOptions::AuthenticationLedger {
+                            redactor: Redactor::new(vec![]),
+                            policy,
+                            capacity_plan,
+                        }
+                    }
+                };
+                (source.source_id, options)
             })
             .collect();
         Ok(HumanOwnedStartupRequest {
@@ -139,7 +165,8 @@ fn native_startup_refuses_an_adopted_store15_in_a_mixed_union() -> Result<()> {
     let native_source = fresh_source(&directory, "native", adopted_source.installation_id)?;
     let adopted_path = adopted_source.storage_binding.path();
     let native_path = native_source.storage_binding.path();
-    let configuration = StartupTestUnion::new(&directory, vec![adopted_source, native_source])?;
+    let configuration =
+        StartupTestUnion::new(&directory, vec![adopted_source, native_source], None)?;
     let adopted_before = source_state(&adopted_path)?;
     assert_eq!(adopted_before.0, 15);
     assert_eq!(source_state(&native_path)?, (15, 0));
@@ -185,7 +212,7 @@ fn native_startup_preflights_the_last_store_before_preparing_the_first_writer() 
     // Change only the manifest expectation. The second Store remains a complete
     // native database with a real, different anchor receipt.
     sources[1].authority_marker_receipt.seq += 1;
-    let configuration = StartupTestUnion::new(&directory, Vec::from(sources))?;
+    let configuration = StartupTestUnion::new(&directory, Vec::from(sources), None)?;
     let Err(refusal) = HumanOwnedStartupBundle::open_native_sqlite(configuration.request()?) else {
         panic!("native startup accepted a mismatched receipt");
     };
