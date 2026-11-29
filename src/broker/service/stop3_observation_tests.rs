@@ -7,7 +7,8 @@ use crate::{
     runner::broker::ColdRecoverySeed,
 };
 use anyhow::Context;
-use std::{io::Read, os::unix::net::UnixStream as StdStream, sync::Mutex};
+use futures_util::FutureExt;
+use std::{io::Read, os::unix::net::UnixStream as StdStream, panic::AssertUnwindSafe, sync::Mutex};
 use tokio::io::AsyncReadExt;
 
 fn already_written_stop_ack(mut socket: StdStream) -> Result<ReplyEnvelopeV1> {
@@ -98,13 +99,15 @@ async fn acknowledged_on_first_query(
     Ok((revision, checkpoint_hash, input_hash))
 }
 
-async fn read_diagnostic(operation: Uuid, revision: u64, output: UnixStream) -> Result<()> {
+async fn read_diagnostic(
+    owners: &FullOwners,
+    operation: Uuid,
+    revision: u64,
+    output: UnixStream,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     let mut bytes = Vec::new();
-    tokio::time::timeout(
-        Duration::from_secs(45),
-        output.take(257).read_to_end(&mut bytes),
-    )
-    .await??;
+    tokio::time::timeout_at(deadline, output.take(257).read_to_end(&mut bytes)).await??;
     ensure!(bytes.len() <= 256 && bytes.last() == Some(&b'\n'));
     let expected = json!({
         "version": 1, "component": "broker", "event": "worker_terminal_observed",
@@ -112,7 +115,21 @@ async fn read_diagnostic(operation: Uuid, revision: u64, output: UnixStream) -> 
         "source_head_revision": revision, "native_start": "unknown",
     });
     ensure!(serde_json::from_slice::<Value>(&bytes)? == expected);
-    Ok(())
+    // The output writer can close before the observation task returns. Reap
+    // its actual completed handle before admitting a second STOP observation.
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            match owners.observations.try_reserve() {
+                Ok(slot) => {
+                    drop(slot);
+                    return Ok(());
+                }
+                Err(retained_audit::OwnerError::Busy) => tokio::task::yield_now().await,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    })
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -122,15 +139,15 @@ async fn full3_stop_ack_precedes_original_guardian_query_and_diagnostic() -> Res
     let command = seed.cancel_id;
     let store = seed.store();
     let policy = QuotaPolicyV1::default();
-    let worker = store
-        .worker(&seed.worker_id)?
-        .context("missing Running Worker")?;
-    let quota = store.worker_quota(&policy)?;
-    let usage = store.worker_usage()?;
-    let audit_head = store.head()?;
     let calls = seed.root().join("calls");
-    let before = std::fs::read_to_string(&calls)?;
-    let verified: Result<()> = async {
+    let verified = AssertUnwindSafe(async {
+        let worker = store
+            .worker(&seed.worker_id)?
+            .context("missing Running Worker")?;
+        let quota = store.worker_quota(&policy)?;
+        let usage = store.worker_usage()?;
+        let audit_head = store.head()?;
+        let before = std::fs::read_to_string(&calls)?;
         ensure!(worker.state == WorkerStateV1::Running && worker.quota_held);
         ensure!(quota.held_workers == 1 && usage.is_empty());
         ensure!(before.lines().any(|call| call.starts_with("inspect ")));
@@ -151,21 +168,24 @@ async fn full3_stop_ack_precedes_original_guardian_query_and_diagnostic() -> Res
             seed.scope(),
             original.stop_client().await?,
         );
-        let serving = Arc::clone(&service);
-        let peer = OwnedIpcPeer::start(move |stream| {
-            let serving = Arc::clone(&serving);
-            async move {
-                Box::pin(serving.connection(stream)).await;
-                Ok(())
-            }
-        })
-        .await?;
-        let checked: Result<()> = async {
+        let mut owned_peer = None;
+        let checked = AssertUnwindSafe(async {
+            let serving = Arc::clone(&service);
+            let peer = owned_peer.insert(
+                OwnedIpcPeer::start(move |stream| {
+                    let serving = Arc::clone(&serving);
+                    async move {
+                        Box::pin(serving.connection(stream)).await;
+                        Ok(())
+                    }
+                })
+                .await?,
+            );
             let writer = jobs.writer.get().context("missing STOP capability")?;
             ensure!(writer.is_stop_only() && writer.full().is_none());
             let (output, capture) = capture_diagnostic(operation)?;
             let (revision, hash, input) = acknowledged_on_first_query(
-                &peer,
+                peer,
                 &original,
                 seed.scope(),
                 seed.fixture_runner(),
@@ -174,7 +194,7 @@ async fn full3_stop_ack_precedes_original_guardian_query_and_diagnostic() -> Res
             )
             .await?;
             original.supply_worker_sample(operation, command, started)?;
-            read_diagnostic(operation, revision, output).await?;
+            read_diagnostic(&service.full_owners, operation, revision, output).await?;
             drop(capture);
             let source = writer
                 .stops()
@@ -205,7 +225,7 @@ async fn full3_stop_ack_precedes_original_guardian_query_and_diagnostic() -> Res
             // The next real STOP invalidates the previous sample. Close the
             // service with its new observation owner waiting for this guardian.
             let (next_revision, _, _) = acknowledged_on_first_query(
-                &peer,
+                peer,
                 &original,
                 seed.scope(),
                 seed.fixture_runner(),
@@ -218,10 +238,14 @@ async fn full3_stop_ack_precedes_original_guardian_query_and_diagnostic() -> Res
                 service.full_owners.observations.try_reserve(),
                 Err(retained_audit::OwnerError::Busy)
             ));
-            Ok(())
-        }
+            Ok::<_, anyhow::Error>(())
+        })
+        .catch_unwind()
         .await;
-        let disconnected = peer.finish().await;
+        let disconnected = match owned_peer {
+            Some(peer) => peer.finish().await,
+            None => Ok(()),
+        };
         let (presence, _) = watch::channel(false);
         let shutdown = tokio::time::timeout(
             Duration::from_secs(15),
@@ -239,16 +263,30 @@ async fn full3_stop_ack_precedes_original_guardian_query_and_diagnostic() -> Res
         );
         drop(jobs);
         drop(service);
+        let mut checked = checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let shutdown = shutdown
+            .context("service shutdown exceeded 15 seconds")
+            .and_then(|result| result);
+        for outcome in [disconnected, shutdown] {
+            if let Err(close_error) = outcome {
+                checked = Err(match checked {
+                    Ok(()) => close_error,
+                    Err(check_error) => {
+                        check_error.context(format!("fixture cleanup also failed: {close_error:#}"))
+                    }
+                });
+            }
+        }
         checked?;
-        disconnected?;
-        shutdown??;
         ensure!(closed && original.worker_anchor(operation)? == (epoch, deadline));
         seed.check_journal_handoff().await;
-        Ok(())
-    }
+        Ok::<_, anyhow::Error>((worker, quota, usage, audit_head, before))
+    })
+    .catch_unwind()
     .await;
     original.finish().await;
-    verified?;
+    let (worker, quota, usage, audit_head, before) =
+        verified.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
     ensure!(
         canonical(&store.worker(&seed.worker_id)?.context("missing Worker")?)?
             == canonical(&worker)?
