@@ -278,7 +278,7 @@ struct BlockingSink {
 impl ActivitySink for BlockingSink {
     async fn deliver(&self, _batch: &[SpooledEvent]) -> anyhow::Result<()> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
-        Err(DeliveryRefusal::blocked(Some(403), "stop").into())
+        Err(DeliveryRefusal::new(Some(403), DeliveryClass::Blocked, DeliveryReason::Stop).into())
     }
 }
 
@@ -309,6 +309,49 @@ async fn a_deterministic_refusal_stops_after_one_report_and_keeps_the_batch() {
     assert_eq!(
         std::str::from_utf8(&diagnostics).unwrap(),
         "provider_activity phase=delivery state=blocked reason=stop gateway_http=403 unconfirmed_events=1\n"
+    );
+    assert_eq!(spool.batch().len(), 1);
+}
+
+#[derive(Default)]
+struct WaitingSink {
+    attempts: AtomicU64,
+}
+
+impl ActivitySink for WaitingSink {
+    async fn deliver(&self, _batch: &[SpooledEvent]) -> anyhow::Result<()> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        Err(DeliveryRefusal::new(
+            Some(503),
+            DeliveryClass::Wait,
+            DeliveryReason::WaitForOperator,
+        )
+        .into())
+    }
+}
+
+#[tokio::test]
+async fn waiting_for_the_operator_is_reported_once_and_never_ends_the_run_early() {
+    let spool = FixtureSpool::with_event();
+    let sink = WaitingSink::default();
+    let (_stop, stopped) = watch::channel(true);
+    let mut diagnostics = Vec::new();
+    // The drain budget is far below the slow cadence: one attempt, one report,
+    // then the run waits until its drain ends instead of stopping as blocked.
+    let outcome = forward_spool(
+        &spool,
+        &sink,
+        stopped,
+        Duration::from_millis(300),
+        &mut diagnostics,
+    )
+    .await;
+    assert_eq!(sink.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.blocked, None);
+    assert_eq!(outcome.undelivered, Some(1));
+    assert_eq!(
+        std::str::from_utf8(&diagnostics).unwrap(),
+        "provider_activity phase=delivery state=waiting reason=wait_for_operator gateway_http=503 unconfirmed_events=1\n"
     );
     assert_eq!(spool.batch().len(), 1);
 }

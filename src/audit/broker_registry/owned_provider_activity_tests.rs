@@ -2,17 +2,18 @@
 //! broker authentication and, for the broker half, the real collector, spool,
 //! forwarder and owned sink over loopback HTTP.
 //!
-//! Temporary fixture: the workers are admitted on the legacy Store before the
-//! owned migration (`owned_control_fixture_with_legacy_setup_for_test`),
-//! because no native path reserves a worker on a fresh Store yet. Port these
-//! tests to the native broker fixture once the execution profile reserves one.
+//! Removal debt, tracked in the register: the workers are admitted on the
+//! legacy Store before the owned migration
+//! (`owned_control_fixture_with_legacy_setup_for_test`), because no native
+//! path reserves a worker on a fresh Store yet. These tests move to the native
+//! broker fixture once the execution profile reserves one.
 //! The HTTP handler below stands in for the execution gate of the
 //! `ProviderActivity` member: it authenticates the bearer in the Store, then
 //! calls the same Store entry. Runtime facts are synthetic; no engine,
 //! provider or external network is used.
 use super::*;
 use crate::{
-    audit::{HumanEventFilterV1, OwnedBrokerBindingStepV1},
+    audit::{HumanEventFilterV1, OwnedBrokerBindingStepV1, egress::EgressStoreFailure},
     broker_registry::{BrokerAuthorityV1, BrokerGrantMutationV1, BrokerRuntimeKindV1},
     control::*,
     control_fs::{Directory, absolute_path},
@@ -25,7 +26,8 @@ use crate::{
     policy::{self, Policy},
     provider_activity::{
         ActivityChannel, ActivityClient, ActivityCollector, ActivityContext, ActivityLimits,
-        ActivitySpool, OwnedActivitySink, forward,
+        ActivitySpool, forward,
+        owned_sink::OwnedActivitySink,
         wire::{OwnedProviderActivityEventV1, OwnedProviderActivityRequestV1},
     },
     redaction::Redactor,
@@ -45,9 +47,15 @@ const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const BROKER_A: &str = "synthetic-owned-activity-broker-a-bearer-00000000000";
+const BROKER_A2: &str = "synthetic-owned-activity-broker-a2-bearer-0000000000";
 const BROKER_B: &str = "synthetic-owned-activity-broker-b-bearer-00000000000";
+const BROKER_C: &str = "synthetic-owned-activity-broker-c-bearer-00000000000";
 const AUTHORITY_A: &str = "6f1d3c52-8a8e-4a63-9a2b-2f0d5e0c7a41";
 const AUTHORITY_B: &str = "0b7c41a2-5d3e-4f60-8c19-7e2a9d4b6c13";
+const AUTHORITY_C: &str = "3a9e0d71-24c5-4b8f-9d06-51e7c2a8f4b2";
+const AUTHORITY_D: &str = "8c2f5b19-6e73-4d0a-b1c4-0a9d7e3f2b65";
+/// A value of the Store dictionary of the fixture (its review credentials).
+const DICTIONARY_SECRET: &str = "synthetic-A-viewer";
 const PROJECT: &str = "fixture-project";
 const SANDBOX: &str = "fixture-sandbox";
 const AGENT: &str = "fixture-agent";
@@ -113,7 +121,9 @@ struct Owned {
     claude: WorkerV1,
     codex: WorkerV1,
     foreign: WorkerV1,
-    broker_a: String,
+    /// Admitted under broker A's authority, never started.
+    reserved: WorkerV1,
+    grant_a: BrokerGrantMutationV1,
 }
 
 fn source_id(bundle: &HumanOwnedStartupBundle, tenant: &str) -> Uuid {
@@ -144,6 +154,7 @@ fn grant(authority: &str) -> BrokerGrantMutationV1 {
     }
 }
 
+/// The owned maintenance grant and a digest-only binding of its credential.
 fn enroll(
     bundle: &HumanOwnedStartupBundle,
     source: Uuid,
@@ -176,22 +187,44 @@ fn enroll(
     });
 }
 
-/// Tenant A: a Claude and a Codex worker under broker A's authority, and a
-/// worker under another authority. Tenant B: broker B, no worker. The
-/// fixture's review owner may read the Claude session's metadata.
+/// Tenant A: a Claude and a Codex worker under broker A's authority, one
+/// admitted there but never started, a worker under another authority and a
+/// second broker C. Tenant B: broker B, no worker. The fixture's review owner
+/// may read the Claude session's metadata.
 fn owned() -> (Box<dyn Send>, Arc<Owned>) {
     let mut seeded = None;
     let mut files = Store::owned_control_fixture_with_legacy_setup_for_test(15, |legacy| {
         let claude = relay_fixture::running_from(legacy, admission(legacy, AUTHORITY_A));
         let codex = relay_fixture::running_from(legacy, admission(legacy, AUTHORITY_A));
         let foreign = relay_fixture::running_now(legacy);
-        seeded = Some((claude, codex, foreign));
+        // A fourth active reservation needs a quota above the default three.
+        let request = relay_fixture::supervised_request(admission(legacy, AUTHORITY_A));
+        let policy = Policy::default();
+        let quota = QuotaPolicyV1 {
+            max_active_workers: 4,
+            max_cpu_millis: 8_000,
+            max_memory_bytes: 4 * 1024 * 1024 * 1024,
+            ..QuotaPolicyV1::default()
+        };
+        let reserved = legacy
+            .admit_supervised(
+                &request,
+                &policy,
+                policy::evaluate(&policy, &request.admission.decision_request),
+                json!(null),
+                &quota,
+            )
+            .unwrap()
+            .worker
+            .expect("the fourth reservation is admitted");
+        seeded = Some((claude, codex, foreign, reserved));
     });
-    let (claude, codex, foreign) = seeded.unwrap();
+    let (claude, codex, foreign, reserved) = seeded.unwrap();
     let (bundle, _, _) = files.take_startup();
     let (a, b) = (source_id(&bundle, "A"), source_id(&bundle, "B"));
     let grant_a = grant(AUTHORITY_A);
     enroll(&bundle, a, &grant_a, BROKER_A);
+    enroll(&bundle, a, &grant(AUTHORITY_C), BROKER_C);
     enroll(&bundle, b, &grant(AUTHORITY_B), BROKER_B);
     let token = bundle.owner.source_token(a).unwrap();
     let store = bundle.stores.get(&a).unwrap();
@@ -253,7 +286,8 @@ fn owned() -> (Box<dyn Send>, Arc<Owned>) {
         claude,
         codex,
         foreign,
-        broker_a: grant_a.broker_id,
+        reserved,
+        grant_a,
     };
     (Box::new(files), Arc::new(owned))
 }
@@ -306,16 +340,17 @@ fn snapshot(store: &Store) -> (i64, String, i64) {
         .unwrap()
 }
 
-fn stored(store: &Store, id: &str) -> Option<Event> {
+/// The durable sequence and payload of one event id.
+fn stored(store: &Store, id: &str) -> Option<(i64, Event)> {
     store
         .db
         .lock()
         .unwrap()
-        .query_row("SELECT payload FROM events WHERE id=?1", [id], |row| {
-            row.get::<_, String>(0)
+        .query_row("SELECT seq,payload FROM events WHERE id=?1", [id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })
         .ok()
-        .map(|payload| serde_json::from_str(&payload).unwrap())
+        .map(|(seq, payload)| (seq, serde_json::from_str(&payload).unwrap()))
 }
 
 fn session(worker: &WorkerV1) -> Uuid {
@@ -340,6 +375,16 @@ fn event(worker: &WorkerV1, seq: u64, kind: &str, text: &str) -> OwnedProviderAc
         "received_at":"2026-11-29T12:00:00.000Z"
     }});
     OwnedProviderActivityEventV1 { seq, event }
+}
+
+fn coverage(worker: &WorkerV1, seq: u64) -> OwnedProviderActivityEventV1 {
+    let mut entry = event(worker, seq, "activity.coverage", "");
+    entry.event.source = "runner".into();
+    entry.event.provenance = "observed".into();
+    entry.event.coverage = "partial".into();
+    let activity = entry.event.data["activity"].clone();
+    entry.event.data = json!({"version":1,"complete":false,"reason":"fixture","activity":activity});
+    entry
 }
 
 fn batch(
@@ -416,14 +461,19 @@ fn human_metadata(owned: &Owned) -> Vec<(String, String, String, String)> {
 }
 
 #[test]
-fn an_accepted_batch_is_durable_attributed_listed_and_replayed_exactly() {
+fn an_accepted_batch_is_durable_attributed_masked_listed_and_replayed_exactly() {
     let (_files, owned) = owned();
     let worker = &owned.claude;
     let request = batch(
         worker,
         vec![
             event(worker, 1, "message.declared", "visible assistant text"),
-            event(worker, 2, "tool.requested", "declared tool call"),
+            event(
+                worker,
+                2,
+                "tool.requested",
+                &format!("declared call naming {DICTIONARY_SECRET}"),
+            ),
         ],
     );
     let (a, b) = (owned.store(owned.a), owned.store(owned.b));
@@ -435,15 +485,15 @@ fn an_accepted_batch_is_durable_attributed_listed_and_replayed_exactly() {
         .unwrap();
     assert!(result.acknowledges(&worker.worker_id, &request));
     assert_eq!(result.session_id, worker.launch.session_id);
-    assert_eq!(result.broker_id, owned.broker_a);
-    let after = snapshot(a);
+    assert_eq!(result.broker_id, owned.grant_a.broker_id);
     assert_eq!(
-        after.0,
+        snapshot(a).0,
         before.0 + 2,
         "both events are durable before the result"
     );
     for (row, entry) in result.stored.iter().zip(&request.events) {
-        let durable = stored(a, &row.id).expect("acknowledged event is durable");
+        let (seq, durable) = stored(a, &row.id).expect("acknowledged event is durable");
+        assert_eq!(row.audit_seq, seq, "the result names the durable row");
         assert_eq!(
             (
                 durable.kind.as_str(),
@@ -453,8 +503,19 @@ fn an_accepted_batch_is_durable_attributed_listed_and_replayed_exactly() {
             (entry.event.kind.as_str(), "claude-adapter", "declared")
         );
         assert_eq!(durable.session_id, entry.event.session_id);
-        assert_eq!(durable.data["delivery"]["broker_id"], json!(owned.broker_a));
+        assert_eq!(
+            durable.data["delivery"],
+            json!({"version":1,"broker_id":owned.grant_a.broker_id})
+        );
     }
+    // The Store dictionary masked the declared text before persistence.
+    let (_, masked) = stored(a, &request.events[1].event.id).unwrap();
+    assert!(
+        !masked.data["text"]
+            .as_str()
+            .unwrap()
+            .contains(DICTIONARY_SECRET)
+    );
     assert_eq!(snapshot(b), other, "tenant B is untouched");
 
     // The authorized journal of tenant A lists the batch with its provenance.
@@ -482,115 +543,333 @@ fn an_accepted_batch_is_durable_attributed_listed_and_replayed_exactly() {
     // the whole batch, including its new event.
     let mut divergent = event(worker, 2, "tool.requested", "altered after acknowledgement");
     divergent.event.timestamp = request.events[1].event.timestamp.clone();
-    let mut conflict = batch(
-        worker,
-        vec![event(worker, 3, "message.declared", "never stored")],
-    );
-    conflict.events.insert(0, divergent);
-    conflict.events.sort_by_key(|entry| entry.seq);
+    let fresh_event = event(worker, 3, "message.declared", "never stored");
+    let conflict = batch(worker, vec![divergent, fresh_event.clone()]);
     assert_eq!(
         owned.post(owned.a, BROKER_A, &worker.worker_id, &conflict),
         Err(Code::OperationConflict)
     );
     assert_eq!(snapshot(a), current);
-    assert!(stored(a, &conflict.events[1].event.id).is_none());
+    assert!(stored(a, &fresh_event.event.id).is_none());
 }
 
 #[test]
-fn every_refusal_precedes_any_write_and_names_no_other_scope() {
+fn every_refusal_has_its_exact_code_and_precedes_any_write() {
     let (_files, owned) = owned();
-    let (claude, foreign) = (&owned.claude, &owned.foreign);
+    let (claude, foreign, reserved) = (&owned.claude, &owned.foreign, &owned.reserved);
     let (a, b) = (owned.store(owned.a), owned.store(owned.b));
     let before = (snapshot(a), snapshot(b));
-    let post = |source, bearer, worker: &WorkerV1, request: &OwnedProviderActivityRequestV1| {
-        owned.post(source, bearer, &worker.worker_id, request)
+    let one = |worker: &WorkerV1| batch(worker, vec![event(worker, 1, "message.declared", "x")]);
+    let edit = |change: &dyn Fn(&mut OwnedProviderActivityRequestV1)| {
+        let mut request = one(claude);
+        change(&mut request);
+        request
     };
-
-    // A worker of the same tenant under an authority outside the grant.
-    let mut other_authority = batch(foreign, vec![event(foreign, 1, "message.declared", "x")]);
-    other_authority.events[0].event.project_id = None;
-    other_authority.events[0].event.sandbox_id = None;
-    other_authority.events[0].event.agent_id = None;
-    assert_eq!(
-        post(owned.a, BROKER_A, foreign, &other_authority),
-        Err(Code::Forbidden)
-    );
-    // The broker's worker with another attempt.
-    let mut other_attempt = batch(claude, vec![event(claude, 1, "message.declared", "x")]);
-    other_attempt.attempt_id = foreign.attempt.attempt_id.clone();
-    other_attempt.events[0].event.data["activity"]["attempt_id"] =
-        json!(foreign.attempt.attempt_id);
-    assert_eq!(
-        post(owned.a, BROKER_A, claude, &other_attempt),
-        Err(Code::Forbidden)
-    );
-    // The session comes from the admission, never from the body.
-    let mut other_session = batch(claude, vec![event(claude, 1, "message.declared", "x")]);
-    other_session.events[0].event.session_id = Some(foreign.launch.session_id.clone());
-    assert_eq!(
-        post(owned.a, BROKER_A, claude, &other_session),
-        Err(Code::Forbidden)
-    );
-    // Correlation fields come from the admitted decision.
-    let mut other_sandbox = batch(claude, vec![event(claude, 1, "message.declared", "x")]);
-    other_sandbox.events[0].event.sandbox_id = Some("another-sandbox".into());
-    assert_eq!(
-        post(owned.a, BROKER_A, claude, &other_sandbox),
-        Err(Code::Forbidden)
-    );
-    // Ids are the spool identities of the admitted session and position: a
-    // broker cannot pre-claim another session's ids, nor shift a position.
-    let mut preclaim = batch(claude, vec![event(claude, 1, "message.declared", "x")]);
-    preclaim.events[0].event.id = crate::provider_activity::spool::event_id(session(foreign), 1);
-    assert_eq!(
-        post(owned.a, BROKER_A, claude, &preclaim),
-        Err(Code::InvalidRequest)
-    );
-    let mut shifted = batch(claude, vec![event(claude, 1, "message.declared", "x")]);
-    shifted.events[0].seq = 5;
-    assert_eq!(
-        post(owned.a, BROKER_A, claude, &shifted),
-        Err(Code::InvalidRequest)
-    );
-    // A provider record never becomes an observation.
-    let mut promoted = batch(claude, vec![event(claude, 1, "message.declared", "x")]);
-    promoted.events[0].event.provenance = "observed".into();
-    assert_eq!(
-        post(owned.a, BROKER_A, claude, &promoted),
-        Err(Code::InvalidRequest)
-    );
-    // The tenant comes from the credential: broker B cannot reach A's worker.
-    let valid = batch(claude, vec![event(claude, 1, "message.declared", "x")]);
-    assert_eq!(
-        post(owned.b, BROKER_B, claude, &valid),
-        Err(Code::Forbidden)
-    );
-    // An unknown bearer authenticates nowhere.
-    assert_eq!(
-        post(
+    // The foreign worker's decision names no project, sandbox or agent.
+    let mut foreign_batch = one(foreign);
+    let target = &mut foreign_batch.events[0].event;
+    target.project_id = None;
+    target.sandbox_id = None;
+    target.agent_id = None;
+    let cases: Vec<(
+        &str,
+        Uuid,
+        &str,
+        &WorkerV1,
+        OwnedProviderActivityRequestV1,
+        Code,
+    )> = vec![
+        (
+            "authority outside the grant",
+            owned.a,
+            BROKER_A,
+            foreign,
+            foreign_batch,
+            Code::Forbidden,
+        ),
+        (
+            "another attempt",
+            owned.a,
+            BROKER_A,
+            claude,
+            edit(&|request| {
+                request.attempt_id = foreign.attempt.attempt_id.clone();
+                request.events[0].event.data["activity"]["attempt_id"] =
+                    json!(foreign.attempt.attempt_id);
+            }),
+            Code::Forbidden,
+        ),
+        (
+            "session not of the admission",
+            owned.a,
+            BROKER_A,
+            claude,
+            edit(&|request| {
+                request.events[0].event.session_id = Some(foreign.launch.session_id.clone())
+            }),
+            Code::Forbidden,
+        ),
+        (
+            "sandbox not of the decision",
+            owned.a,
+            BROKER_A,
+            claude,
+            edit(&|request| request.events[0].event.sandbox_id = Some("another".into())),
+            Code::Forbidden,
+        ),
+        (
+            "trace not of the decision",
+            owned.a,
+            BROKER_A,
+            claude,
+            edit(&|request| request.events[0].event.trace_id = Some("another".into())),
+            Code::Forbidden,
+        ),
+        (
+            "id pre-claimed from another session",
+            owned.a,
+            BROKER_A,
+            claude,
+            edit(&|request| {
+                request.events[0].event.id =
+                    crate::provider_activity::spool::event_id(session(foreign), 1)
+            }),
+            Code::InvalidRequest,
+        ),
+        (
+            "position shifted from its id",
+            owned.a,
+            BROKER_A,
+            claude,
+            edit(&|request| request.events[0].seq = 5),
+            Code::InvalidRequest,
+        ),
+        (
+            "provider record promoted to an observation",
+            owned.a,
+            BROKER_A,
+            claude,
+            edit(&|request| request.events[0].event.provenance = "observed".into()),
+            Code::InvalidRequest,
+        ),
+        (
+            "a record after the coverage",
+            owned.a,
+            BROKER_A,
+            claude,
+            batch(
+                claude,
+                vec![
+                    coverage(claude, 1),
+                    event(claude, 2, "message.declared", "x"),
+                ],
+            ),
+            Code::InvalidRequest,
+        ),
+        (
+            "masking would change the trusted stamp",
+            owned.a,
+            BROKER_A,
+            claude,
+            edit(&|request| {
+                request.events[0].event.data["activity"]["client_version_label"] =
+                    json!(DICTIONARY_SECRET)
+            }),
+            Code::InvalidRequest,
+        ),
+        (
+            "an event above the persisted bound",
+            owned.a,
+            BROKER_A,
+            claude,
+            edit(&|request| request.events[0].event.data["text"] = json!("x".repeat(140 * 1024))),
+            Code::InvalidRequest,
+        ),
+        (
+            "a worker that never started",
+            owned.a,
+            BROKER_A,
+            reserved,
+            one(reserved),
+            Code::SequenceConflict,
+        ),
+        (
+            "a second broker of the same tenant",
+            owned.a,
+            BROKER_C,
+            claude,
+            one(claude),
+            Code::Forbidden,
+        ),
+        (
+            "a broker of another tenant",
+            owned.b,
+            BROKER_B,
+            claude,
+            one(claude),
+            Code::Forbidden,
+        ),
+        (
+            "an unknown bearer",
             owned.a,
             "synthetic-unknown-provider-activity-bearer-0000000",
             claude,
-            &valid
+            one(claude),
+            Code::AuthenticationRequired,
         ),
-        Err(Code::AuthenticationRequired)
-    );
+    ];
+    for (case, source, bearer, worker, request, expected) in cases {
+        assert_eq!(
+            owned.post(source, bearer, &worker.worker_id, &request),
+            Err(expected),
+            "{case}"
+        );
+    }
     assert_eq!((snapshot(a), snapshot(b)), before);
 }
 
 #[test]
-fn a_latched_audit_refuses_the_batch_without_any_write() {
+fn an_authority_removed_from_the_current_grant_no_longer_appends() {
+    let (_files, owned) = owned();
+    let a = owned.store(owned.a);
+    // The same broker, re-granted without the authority of its workers.
+    let regrant = BrokerGrantMutationV1 {
+        operation_id: Uuid::new_v4().to_string(),
+        expected_revision: Some(1),
+        credential_id: Uuid::new_v4().to_string(),
+        incarnation_id: Uuid::new_v4().to_string(),
+        authorities: vec![BrokerAuthorityV1 {
+            authority_id: AUTHORITY_D.into(),
+            runtime_kind: BrokerRuntimeKindV1::Docker,
+        }],
+        ..owned.grant_a.clone()
+    };
+    enroll(&owned.bundle, owned.a, &regrant, BROKER_A2);
+    let before = snapshot(a);
+    let worker = &owned.claude;
+    let request = batch(worker, vec![event(worker, 1, "message.declared", "x")]);
+    assert_eq!(
+        owned.post(owned.a, BROKER_A2, &worker.worker_id, &request),
+        Err(Code::Forbidden)
+    );
+    assert_eq!(snapshot(a), before);
+}
+
+#[test]
+fn a_suspended_store_is_temporary_and_a_latched_one_waits_for_the_operator() {
     let (_files, owned) = owned();
     let worker = &owned.claude;
     let a = owned.store(owned.a);
+    let request = batch(worker, vec![event(worker, 1, "message.declared", "x")]);
+    a.suspend_for_test(true);
+    let suspended = owned.post(owned.a, BROKER_A, &worker.worker_id, &request);
+    assert!(
+        matches!(suspended, Ok(_) | Err(Code::SupervisionUnavailable)),
+        "a suspended Store is never an unavailable audit: {suspended:?}"
+    );
+    a.suspend_for_test(false);
+    owned
+        .post(owned.a, BROKER_A, &worker.worker_id, &request)
+        .unwrap();
     let before = snapshot(a);
     a.latch_integrity_failure_for_test();
-    let request = batch(worker, vec![event(worker, 1, "message.declared", "x")]);
+    let later = batch(worker, vec![event(worker, 2, "message.declared", "y")]);
     assert_eq!(
-        owned.post(owned.a, BROKER_A, &worker.worker_id, &request),
+        owned.post(owned.a, BROKER_A, &worker.worker_id, &later),
         Err(Code::AuditUnavailable)
     );
     assert_eq!(snapshot(a), before);
+}
+
+#[test]
+fn an_exhausted_audit_refuses_mid_batch_and_rolls_the_whole_batch_back() {
+    let (_files, owned) = owned();
+    let worker = &owned.codex;
+    let a = owned.store(owned.a);
+    let mut seq = 0;
+    for _ in 0..400 {
+        let events = (0..64)
+            .map(|_| {
+                seq += 1;
+                event(worker, seq, "message.declared", "budget filler")
+            })
+            .collect();
+        let request = batch(worker, events);
+        let before = snapshot(a);
+        // A filler batch may meet an expired owner epoch on a loaded host:
+        // the same batch is retried, as the broker does.
+        let mut outcome = owned.post(owned.a, BROKER_A, &worker.worker_id, &request);
+        for _ in 0..5 {
+            if outcome != Err(Code::SupervisionUnavailable) {
+                break;
+            }
+            outcome = owned.post(owned.a, BROKER_A, &worker.worker_id, &request);
+        }
+        match outcome {
+            Ok(result) => assert_eq!(result.stored.len(), 64),
+            Err(code) => {
+                assert_eq!(code, Code::AuditUnavailable);
+                assert_eq!(snapshot(a), before, "the refused batch left no event");
+                for entry in &request.events {
+                    assert!(stored(a, &entry.event.id).is_none());
+                }
+                return;
+            }
+        }
+    }
+    panic!("the ordinary audit budget of the fixture was never reached");
+}
+
+#[test]
+fn append_refusals_are_classified_by_their_type() {
+    let (_files, owned) = owned();
+    let a = owned.store(owned.a);
+    let predates = crate::audit::retention::RetentionFailure::new(
+        crate::audit::retention::failure::code::EVENT_PREDATES_ARCHIVE,
+        "fixture",
+    );
+    let cases: Vec<(anyhow::Error, Code)> = vec![
+        (EventIdConflict.into(), Code::OperationConflict),
+        (predates.into(), Code::SequenceConflict),
+        (
+            crate::audit::retention::RetentionFailure::new(
+                crate::audit::retention::failure::code::AUDIT_CHAIN_INVALID,
+                "fixture",
+            )
+            .into(),
+            Code::SupervisionUnavailable,
+        ),
+        (
+            PhysicalCapacityExhausted::Events.into(),
+            Code::AuditUnavailable,
+        ),
+        (
+            PhysicalCapacityExhausted::Bytes.into(),
+            Code::AuditUnavailable,
+        ),
+        (
+            EgressStoreFailure::AuditReservationExhausted.into(),
+            Code::AuditUnavailable,
+        ),
+        (
+            anyhow::anyhow!("transient fixture failure"),
+            Code::SupervisionUnavailable,
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(append_failure(a, error), expected);
+    }
+    a.suspend_for_test(true);
+    assert_eq!(
+        append_failure(a, anyhow::anyhow!("transient fixture failure")),
+        Code::SupervisionUnavailable
+    );
+    a.suspend_for_test(false);
+    a.latch_integrity_failure_for_test();
+    assert_eq!(
+        append_failure(a, anyhow::anyhow!("transient fixture failure")),
+        Code::AuditUnavailable
+    );
 }
 
 /// Stand-in for the execution gate: bearer, route worker, closed refusal.
@@ -665,19 +944,20 @@ async fn drain(
     forward(collector.clone(), sink, stopped, budget).await
 }
 
-/// The broker half over loopback HTTP: real collectors for a Claude stream
-/// with hooks and a Codex stream, durable spools, forwarder and owned sink.
-/// Delivered events are durable with their provenance; a deterministic
-/// refusal and an unavailable audit both stop the run without advancing the
-/// marker, and reopening the spool finds every unacknowledged event.
+/// The broker half through the protected presence transport over loopback:
+/// real collectors for a Claude stream with hooks and a Codex stream, durable
+/// spools, forwarder and owned sink. Delivered events are durable with their
+/// provenance and without the bearer; a deterministic refusal stops the run,
+/// an unavailable audit waits without ending it early, and reopening the
+/// spool finds every unacknowledged event with its marker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_owned_sink_drains_only_acknowledged_batches_and_reports_blocked_ones() {
+async fn the_owned_sink_drains_only_acknowledged_batches_and_classifies_refusals() {
     let (_files, owned) = owned();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let gateway = format!("http://{}", listener.local_addr().unwrap());
     let app = axum::Router::new()
         .route(
-            "/api/v1/owned/brokers/workers/{id}/provider-activity",
+            "/control/api/v1/owned/brokers/workers/{id}/provider-activity",
             axum::routing::post(gate),
         )
         .with_state(Arc::clone(&owned));
@@ -689,9 +969,9 @@ async fn the_owned_sink_drains_only_acknowledged_batches_and_reports_blocked_one
     let root = Directory::open_existing(&absolute_path(temporary.path()).unwrap()).unwrap();
     let sink = |worker: &WorkerV1| {
         OwnedActivitySink::new(
-            &origin,
+            &gateway,
+            None,
             BROKER_A,
-            &crate::tls::ClientTrust::default(),
             &worker.worker_id,
             &worker.attempt.attempt_id,
         )
@@ -699,7 +979,8 @@ async fn the_owned_sink_drains_only_acknowledged_batches_and_reports_blocked_one
     };
     let a = owned.store(owned.a);
 
-    // Claude: stream records and hooks; Codex: exec stream.
+    // Claude: stream records, hooks and one record carrying the bearer;
+    // Codex: exec stream.
     let claude = collector(&root, &owned.claude, ActivityClient::ClaudeCode, true);
     claude.channel_state(ActivityChannel::Stdout, "opened", None);
     for line in CLAUDE_STREAM.lines() {
@@ -708,6 +989,11 @@ async fn the_owned_sink_drains_only_acknowledged_batches_and_reports_blocked_one
     for line in CLAUDE_HOOKS.lines().take(4) {
         claude.hook(line, false);
     }
+    claude.channel_state(
+        ActivityChannel::Stdout,
+        "suspended",
+        Some(&format!("fixture reason naming {BROKER_A}")),
+    );
     let codex = collector(&root, &owned.codex, ActivityClient::Codex, true);
     codex.channel_state(ActivityChannel::Stdout, "opened", None);
     for line in CODEX_EXEC.lines() {
@@ -729,9 +1015,10 @@ async fn the_owned_sink_drains_only_acknowledged_batches_and_reports_blocked_one
             outcome.last_error
         );
         for event in &spooled {
-            let durable = stored(a, &event.id).expect("delivered event is durable");
+            let (_, durable) = stored(a, &event.id).expect("delivered event is durable");
             assert_eq!(durable.provenance, event.provenance);
             assert_eq!(durable.session_id, event.session_id);
+            assert!(!serde_json::to_string(&durable).unwrap().contains(BROKER_A));
         }
     }
 
@@ -759,11 +1046,12 @@ async fn the_owned_sink_drains_only_acknowledged_batches_and_reports_blocked_one
     assert_eq!(blocked.undelivered, Some(1));
     assert_eq!(snapshot(a), durable);
 
-    // An unavailable audit waits for the operator: blocked, nothing stored.
+    // An unavailable audit waits for the operator: nothing stored, the run
+    // is not ended as blocked, and it ends only with its drain.
     a.latch_integrity_failure_for_test();
-    let unavailable = drain(&claude, &sink(&owned.claude), Duration::from_secs(60)).await;
-    assert_eq!(unavailable.blocked, Some("wait_for_operator"));
-    assert_eq!(unavailable.undelivered, Some(1));
+    let waiting = drain(&claude, &sink(&owned.claude), Duration::from_secs(3)).await;
+    assert_eq!(waiting.blocked, None);
+    assert_eq!(waiting.undelivered, Some(1));
     assert_eq!(claude.summary().unwrap().delivered_events, delivered);
     assert_eq!(snapshot(a), durable);
     drop(claude);

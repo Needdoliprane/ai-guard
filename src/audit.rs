@@ -283,6 +283,25 @@ impl std::fmt::Display for EventIdConflict {
 
 impl std::error::Error for EventIdConflict {}
 
+/// The physical audit capacity of this Store is exhausted, in events or in
+/// bytes. The message keeps the operator wording of the previous refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhysicalCapacityExhausted {
+    Events,
+    Bytes,
+}
+
+impl std::fmt::Display for PhysicalCapacityExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Events => "audit capacity exhausted; preserve audit and contact operator",
+            Self::Bytes => "audit byte capacity exhausted",
+        })
+    }
+}
+
+impl std::error::Error for PhysicalCapacityExhausted {}
+
 const SOURCE16_EGRESS_PREFIXES: [&str; 3] = [
     "control.egress_flow.",
     "control.egress_channel.",
@@ -1374,6 +1393,18 @@ impl Store {
             .invalidated
             .store(true, Ordering::Release);
     }
+    /// Test-only: the permanent integrity latch a storage failure sets.
+    #[cfg(test)]
+    pub(crate) fn latch_integrity_failure_for_test(&self) {
+        self.unhealthy.store(true, Ordering::Release);
+    }
+    /// Test-only: the transient suspension a descriptor shortage sets.
+    #[cfg(test)]
+    pub(crate) fn suspend_for_test(&self, suspended: bool) {
+        self.supervision_lease
+            .suspended
+            .store(suspended, Ordering::Release);
+    }
     fn storage_failure(&self, lease: &mut SupervisionLease, error: &anyhow::Error) {
         if review_access::admission_refusal(error, false) {
             return;
@@ -2075,10 +2106,9 @@ impl Store {
         if available.events < self.max_events && count >= available.events {
             return Err(egress::EgressStoreFailure::AuditReservationExhausted.into());
         }
-        anyhow::ensure!(
-            count < available.events,
-            "audit capacity exhausted; preserve audit and contact operator"
-        );
+        if count >= available.events {
+            return Err(PhysicalCapacityExhausted::Events.into());
+        }
         let used: i64 = tx.query_row("SELECT bytes FROM quota WHERE id=1", [], |r| r.get(0))?;
         let used_bytes = u64::try_from(used).context("invalid audit byte usage")?;
         let payload_bytes = u64::try_from(payload.len()).context("audit payload too large")?;
@@ -2089,12 +2119,12 @@ impl Store {
         {
             return Err(egress::EgressStoreFailure::AuditReservationExhausted.into());
         }
-        anyhow::ensure!(
-            used_bytes
-                .checked_add(payload_bytes)
-                .is_some_and(|next| next <= available.bytes),
-            "audit byte capacity exhausted"
-        );
+        if !used_bytes
+            .checked_add(payload_bytes)
+            .is_some_and(|next| next <= available.bytes)
+        {
+            return Err(PhysicalCapacityExhausted::Bytes.into());
+        }
         // During the explicit5→6 migration the projection is created/seeded
         // before its genesis events, while user_version still correctly is5.
         let project_time = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&schema)

@@ -5,6 +5,9 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
+/// Largest persisted event payload, after redaction.
+pub(crate) const MAX_EVENT_PAYLOAD_BYTES: usize = 131_072;
+
 pub(crate) fn prepare_event(
     redactor: &Redactor,
     mut event: Event,
@@ -16,7 +19,7 @@ pub(crate) fn prepare_event(
     let event: Event = serde_json::from_value(redactor.value(&serde_json::to_value(event)?))?;
     let payload = serde_json::to_string(&event)?;
     anyhow::ensure!(
-        payload.len() <= 131_072,
+        payload.len() <= MAX_EVENT_PAYLOAD_BYTES,
         "event exceeds 128 KiB after redaction"
     );
     Ok((event, payload))

@@ -4,25 +4,35 @@
 //!
 //! One checked `Business` transaction re-authenticates the same broker bearer
 //! inside its discovery window and rebuilds the engaged identity. The worker
-//! named by the route must exist, carry the attempt named by the request, and
-//! run under an execution authority that belongs to this broker both in the
-//! registry and in its current grant. The session is read from the worker's
-//! durable admission. Every event must carry it, and its id must be the spool
-//! identity of that session and of the submitted position, so that no broker
-//! can pre-claim another session's ids. The correlation fields must equal the
-//! admitted decision's. The events are masked by the Store dictionary, stamped
-//! with the delivering broker and appended with the ordinary tenant capacity
-//! in the same transaction: an identical replay returns the stored rows, and a
-//! different payload for a stored id rolls the whole batch back as
-//! `OperationConflict`. Every refusal precedes the commit, so a refused batch
-//! leaves no event. Nothing here changes a worker, a quota, a grant or an
-//! authority.
+//! named by the route must exist, carry the attempt named by the request, have
+//! started, and run under an execution authority that belongs to this broker
+//! both in the registry and in its current grant. The session is read from
+//! the worker's durable admission. Every event must carry it, and its id must
+//! be the spool identity of that session and of the submitted position, so
+//! that no broker can pre-claim another session's ids. The correlation fields
+//! must equal the admitted decision's. The events are stamped with the
+//! delivering broker, masked by the Store dictionary and appended with the
+//! ordinary tenant capacity in the same transaction: an identical replay
+//! returns the stored rows, and a different payload for a stored id rolls the
+//! whole batch back as `OperationConflict`. Every refusal precedes the
+//! commit, so a refused batch leaves no event. Nothing here changes a worker,
+//! a quota, a grant or an authority.
 //!
 //! Refusals use the presence codes of `broker_supervision_owned_v2`; the
-//! execution profile publishes them through its own closed envelope. The
-//! deterministic audit refusals are distinct from a temporary unavailability:
-//! an exhausted audit is `AuditUnavailable` (wait for the operator) and an
-//! event dated at or before the archive horizon is `SequenceConflict` (stop).
+//! execution profile publishes them through its own closed envelope. They are
+//! typed, never read from an error message:
+//! - an exhausted audit (ordinary budget, physical events or bytes, egress
+//!   reservation) and a latched Store are `AuditUnavailable`, wait for the
+//!   operator; a suspended Store stays a temporary unavailability;
+//! - an event dated at or before the archive horizon is `SequenceConflict`;
+//! - an event above the persisted payload bound after masking, or masking
+//!   that changes a trusted field, is `InvalidRequest`;
+//! - a worker that never started, or was cancelled, is `SequenceConflict`.
+//!
+//! A terminal worker that started keeps accepting its spooled activity, so
+//! that the broker's terminal replay delivers what it collected during the
+//! execution. A batch ends at its first coverage record; a coverage record
+//! already stored by an earlier batch is not looked up (limit).
 #![cfg_attr(
     not(test),
     expect(
@@ -36,7 +46,7 @@ use crate::{
         OwnedBrokerWindow, OwnedProof, OwnedRetainedSourceFacts, classify, owned_check,
     },
     broker_registry::owned_supervision::{OwnedChecked, OwnedSupervisionErrorCodeV2 as Code},
-    control::WorkerV1,
+    control::{WorkerStateV1, WorkerV1},
     provider_activity::{
         spool::event_id,
         wire::{
@@ -46,55 +56,58 @@ use crate::{
     },
 };
 
-/// Untyped physical capacity refusals of the shared ordinary appender.
-const CAPACITY_EXHAUSTED: [&str; 2] = [
-    "audit capacity exhausted; preserve audit and contact operator",
-    "audit byte capacity exhausted",
-];
-
 /// The trusted fields of one event, which masking must leave unchanged.
-type Binding<'a> = (
-    &'a str,
-    &'a str,
-    &'a str,
-    &'a str,
-    &'a str,
-    [Option<&'a str>; 7],
-    bool,
-    Option<&'a Value>,
-);
-fn binding(event: &Event) -> Binding<'_> {
-    (
-        event.id.as_str(),
-        event.kind.as_str(),
-        event.source.as_str(),
-        event.provenance.as_str(),
-        event.coverage.as_str(),
-        [
-            event.session_id.as_deref(),
-            event.project_id.as_deref(),
-            event.sandbox_id.as_deref(),
-            event.agent_id.as_deref(),
-            event.parent_agent_id.as_deref(),
-            event.correlation_id.as_deref(),
-            event.trace_id.as_deref(),
-        ],
-        event.command.is_none() && event.decision.is_none(),
-        event.data.get("activity"),
-    )
+#[derive(PartialEq)]
+struct Binding<'a> {
+    id: &'a str,
+    kind: &'a str,
+    source: &'a str,
+    provenance: &'a str,
+    coverage: &'a str,
+    correlation: [Option<&'a str>; 7],
+    unprivileged: bool,
+    activity: Option<&'a Value>,
+    delivery: Option<&'a Value>,
+}
+impl<'a> Binding<'a> {
+    fn of(event: &'a Event) -> Self {
+        Self {
+            id: &event.id,
+            kind: &event.kind,
+            source: &event.source,
+            provenance: &event.provenance,
+            coverage: &event.coverage,
+            correlation: [
+                event.session_id.as_deref(),
+                event.project_id.as_deref(),
+                event.sandbox_id.as_deref(),
+                event.agent_id.as_deref(),
+                event.parent_agent_id.as_deref(),
+                event.correlation_id.as_deref(),
+                event.trace_id.as_deref(),
+            ],
+            unprivileged: event.command.is_none() && event.decision.is_none(),
+            activity: event.data.get("activity"),
+            delivery: event.data.get(DELIVERY_KEY),
+        }
+    }
 }
 
-/// Closed classification of an append refusal inside the batch transaction.
+/// Typed classification of an append refusal inside the batch transaction.
 fn append_failure(store: &Store, error: anyhow::Error) -> Code {
     if error.is::<EventIdConflict>() {
         return Code::OperationConflict;
     }
-    if error.is::<crate::audit::retention::RetentionFailure>() {
+    // Only an event dated at or before the archive horizon is a sequence
+    // refusal; any other retention failure keeps the Store classification.
+    if crate::audit::retention::failure::refusal(&error).map(|failure| failure.code)
+        == Some(crate::audit::retention::failure::code::EVENT_PREDATES_ARCHIVE)
+    {
         return Code::SequenceConflict;
     }
-    if error.downcast_ref::<crate::audit::egress::EgressStoreFailure>()
-        == Some(&crate::audit::egress::EgressStoreFailure::AuditReservationExhausted)
-        || CAPACITY_EXHAUSTED.contains(&error.to_string().as_str())
+    if error.is::<PhysicalCapacityExhausted>()
+        || error.downcast_ref::<crate::audit::egress::EgressStoreFailure>()
+            == Some(&crate::audit::egress::EgressStoreFailure::AuditReservationExhausted)
     {
         return Code::AuditUnavailable;
     }
@@ -125,10 +138,10 @@ impl Admitted {
 }
 
 /// The admitted decision of this worker, read from its receipt in the same
-/// transaction. A missing or divergent decision record is audit evidence
-/// that cannot bind the batch: the batch is refused, never accepted.
-fn admitted(db: &Connection, worker: &WorkerV1) -> OwnedChecked<Admitted> {
-    let unavailable = Code::AuditUnavailable;
+/// transaction. A SQL failure keeps its own classification; a missing or
+/// divergent decision record is audit evidence that cannot bind the batch.
+fn admitted(store: &Store, db: &Connection, worker: &WorkerV1) -> OwnedChecked<Admitted> {
+    let absent = Code::AuditUnavailable;
     let (hash, payload) = db
         .query_row(
             "SELECT hash,payload FROM events WHERE seq=?1",
@@ -136,16 +149,16 @@ fn admitted(db: &Connection, worker: &WorkerV1) -> OwnedChecked<Admitted> {
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()
-        .map_err(|_| unavailable)?
-        .ok_or(unavailable)?;
-    let decision: Event = serde_json::from_str(&payload).map_err(|_| unavailable)?;
+        .map_err(|error| classify(store, &error.into()))?
+        .ok_or(absent)?;
+    let decision: Event = serde_json::from_str(&payload).map_err(|_| absent)?;
     owned_check(
         hash == worker.receipt.audit_hash
             && decision.kind == crate::audit::decision_codec::KIND
             && decision.data.get("request_id").and_then(Value::as_str)
                 == Some(worker.request_id.as_str())
             && decision.session_id.as_deref() == Some(worker.launch.session_id.as_str()),
-        unavailable,
+        absent,
     )?;
     let session = uuid::Uuid::parse_str(&worker.launch.session_id).map_err(|_| Code::Forbidden)?;
     Ok(Admitted {
@@ -159,6 +172,19 @@ fn admitted(db: &Connection, worker: &WorkerV1) -> OwnedChecked<Admitted> {
             decision.trace_id,
         ],
     })
+}
+
+/// Only a started worker carries live activity. A worker still reserved,
+/// preparing or created has no client yet, and a cancelled one never ran.
+fn started(worker: &WorkerV1) -> bool {
+    worker.attempt.start_operation_id.is_some()
+        && !matches!(
+            worker.state,
+            WorkerStateV1::Reserved
+                | WorkerStateV1::Preparing
+                | WorkerStateV1::Created
+                | WorkerStateV1::Cancelled
+        )
 }
 
 impl Store {
@@ -175,26 +201,43 @@ impl Store {
         request
             .validate(worker_id)
             .map_err(|_| Code::InvalidRequest)?;
-        // Mask before the lock with the Store dictionary, refuse a dictionary
-        // collision that would change a trusted field, then record the
-        // delivering broker, which is not secret and never masked.
+        // A batch ends at its coverage record: nothing follows a final bilan.
+        owned_check(
+            request
+                .events
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|entry| entry.event.kind != "activity.coverage"),
+            Code::InvalidRequest,
+        )?;
+        // Stamp the delivering broker, which is not secret, then mask once
+        // with the Store dictionary. A masking that changes a trusted field
+        // is refused; an oversized masked event is invalid, not retried.
         let mut prepared = Vec::with_capacity(request.events.len());
         for entry in &request.events {
             super::event_codec::require_ordinary_kind(&entry.event.kind)
                 .map_err(|_| Code::InvalidRequest)?;
-            let (mut masked, _) = self
-                .prepare_event(entry.event.clone())
-                .map_err(|error| classify(self, &error))?;
+            let mut stamped = entry.event.clone();
+            stamped
+                .data
+                .as_object_mut()
+                .ok_or(Code::InvalidRequest)?
+                .insert(
+                    DELIVERY_KEY.into(),
+                    serde_json::json!({"version": 1, "broker_id": identity.broker_id()}),
+                );
+            let (masked, payload) = self.prepare_event(stamped.clone()).map_err(|error| {
+                if self.permanently_healthy() {
+                    Code::InvalidRequest
+                } else {
+                    classify(self, &error)
+                }
+            })?;
             owned_check(
-                binding(&masked) == binding(&entry.event),
+                Binding::of(&masked) == Binding::of(&stamped),
                 Code::InvalidRequest,
             )?;
-            masked.data[DELIVERY_KEY] = serde_json::json!({
-                "version": 1,
-                "broker_id": identity.broker_id(),
-            });
-            let payload = serde_json::to_string(&masked).map_err(|_| Code::InvalidRequest)?;
-            owned_check(payload.len() <= 131_072, Code::InvalidRequest)?;
             prepared.push((entry.seq, masked, payload));
         }
         let proof = OwnedProof::Windowed(window, identity);
@@ -244,7 +287,8 @@ impl Store {
                         .any(|entry| entry.authority_id == authority),
                 Code::Forbidden,
             )?;
-            let admitted = admitted(tx, &worker)?;
+            owned_check(started(&worker), Code::SequenceConflict)?;
+            let admitted = admitted(self, tx, &worker)?;
             // Session and correlation come from the admission; ids from the
             // spool identity of that session. Both precede any id lookup.
             owned_check(
@@ -283,19 +327,10 @@ impl Store {
                 broker_id: current.broker.broker_id.clone(),
                 stored,
             };
-            value.validate().map_err(|_| Code::ResponseUnpublishable)?;
+            owned_check(value.valid(), Code::ResponseUnpublishable)?;
             self.owned_public(&value)?;
             Ok(value)
         })
-    }
-}
-
-#[cfg(test)]
-impl Store {
-    /// Test-only: the integrity latch a storage failure sets in production.
-    pub(crate) fn latch_integrity_failure_for_test(&self) {
-        self.unhealthy
-            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 

@@ -14,19 +14,18 @@
 pub mod collector;
 pub mod forwarder;
 pub mod hooks;
-pub mod owned_sink;
+pub(crate) mod owned_sink;
 pub(crate) mod session;
 pub mod spool;
 pub mod stdout;
-pub mod wire;
+pub(crate) mod wire;
 
 pub use collector::{
     ActivityChannel, ActivityClient, ActivityCollector, ActivityContext, ActivityLimits,
     ActivitySummary, Admission,
 };
-pub use forwarder::{ActivitySink, DeliveryClass, DeliveryRefusal, ForwardOutcome, forward};
+pub use forwarder::{ActivitySink, ForwardOutcome, forward};
 pub use hooks::{HookAck, HookFrame, HookPumpOutcome, HookTransport, pump_hooks};
-pub use owned_sink::OwnedActivitySink;
 pub use spool::{ActivitySpool, SpoolRecovery, SpooledEvent};
 pub use stdout::{
     LineFramer, PumpOutcome, StdoutTap, TapReceiver, pump, stdout_tap, stdout_tap_with_stall,

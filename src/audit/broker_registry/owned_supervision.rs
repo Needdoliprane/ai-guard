@@ -252,7 +252,9 @@ pub(super) fn classify(store: &Store, error: &anyhow::Error) -> Code {
     if error.downcast_ref::<ReviewAuthorityFailure>() == Some(&ReviewAuthorityFailure::Mismatch) {
         return Code::SourceRebuildRequired;
     }
-    if !store.healthy() {
+    // A permanently latched Store has lost its audit. A suspended one (for
+    // example a short descriptor shortage) recovers by itself: retry it.
+    if !store.permanently_healthy() {
         return Code::AuditUnavailable;
     }
     Code::SupervisionUnavailable

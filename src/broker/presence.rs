@@ -38,7 +38,8 @@ mod checkpoint_storage;
 mod checkpoint_storage_tests;
 #[cfg(test)]
 mod hash_tests;
-mod http;
+/// Protected bounded transport, shared with the owned execution channel.
+pub(crate) mod http;
 #[cfg(test)]
 mod http_tests;
 mod legacy_named_admission;

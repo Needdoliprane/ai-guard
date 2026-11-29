@@ -17,14 +17,14 @@ pub(super) fn certificates(file: &PrivateFile) -> Result<Vec<reqwest::Certificat
         })
         .collect()
 }
-pub(super) struct Client {
+pub(crate) struct Client {
     http: reqwest::Client,
     origin: reqwest::Url,
     authorization: header::HeaderValue,
 }
 /// Bounds of one protected exchange. A non-200 body stays transient memory.
 #[derive(Clone, Copy)]
-pub(super) struct Limits {
+pub(crate) struct Limits {
     pub request: u64,
     pub success: u64,
     pub error: u64,
@@ -46,7 +46,7 @@ impl Client {
     /// origin, HTTPS unless a loopback IP, HTTP/1 only, no proxy, redirect or
     /// automatic retry, bounded timeouts, an optional private CA replacing the
     /// public roots and a sensitive bearer header.
-    pub(super) fn build(gateway: &str, ca: Option<&PrivateFile>, token: &str) -> Result<Self> {
+    pub(crate) fn build(gateway: &str, ca: Option<&PrivateFile>, token: &str) -> Result<Self> {
         let origin = origin(gateway)?;
         let mut builder = reqwest::Client::builder()
             .https_only(origin.scheme() == "https")
@@ -117,7 +117,7 @@ impl Client {
     /// Protected exchange shared by both profiles, after the caller's exact
     /// route classification. It returns the status and the bounded JSON body;
     /// the caller alone interprets them and never keeps a non-200 body.
-    pub(super) async fn send_bounded(
+    pub(crate) async fn send_bounded(
         &self,
         method: reqwest::Method,
         path: &str,
