@@ -108,6 +108,17 @@ pub(super) fn require_owned_genesis(event: &Event, tenant: &str, namespace: &str
     Ok(())
 }
 
+/// The Store's single session is held by another operation beyond the wait
+/// bound. Nothing was read or written; the caller may retry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnedStoreBusy;
+impl fmt::Display for OwnedStoreBusy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MySQL audit Store is busy with another operation; retry")
+    }
+}
+impl std::error::Error for OwnedStoreBusy {}
+
 /// A failed or timed-out COMMIT cannot prove rollback.
 #[derive(Debug)]
 pub struct CommitUncertain;
@@ -949,6 +960,19 @@ impl MysqlAuditStore {
         Ok(connection)
     }
 
+    /// Wait, within a bound, for the Store's single session. A timeout here
+    /// is a retryable refusal: nothing was read or written, and the session
+    /// and its epoch are kept.
+    async fn lock_confirmed(&self) -> Result<MutexGuard<'_, Confirmed>> {
+        self.lock_confirmed_within(DEADLINE).await
+    }
+
+    async fn lock_confirmed_within(&self, bound: Duration) -> Result<MutexGuard<'_, Confirmed>> {
+        tokio::time::timeout(bound, self.confirmed.lock())
+            .await
+            .map_err(|_| OwnedStoreBusy.into())
+    }
+
     /// Remove the owned session before any SQL I/O. If the operation is
     /// cancelled or authority cannot be proved, only a new Store can reopen.
     async fn take_connection(
@@ -1622,9 +1646,10 @@ impl MysqlAuditStore {
         observer: Option<&mut ReadObserver<'_>>,
     ) -> Result<(VerifiedPrefix, Option<QuotaUsageV1>, bool)> {
         let mut proof_pending = true;
+        // As for writes, the budget starts once the session is held.
+        let mut confirmed = self.lock_confirmed().await?;
         let result = timeout_at(Instant::now() + DEADLINE, async {
             let verification_failure = |error| RequiredAuditVerificationFailed::tag(error, true);
-            let mut confirmed = self.confirmed.lock().await;
             let prior = confirmed.origin.take();
             let startup = matches!(&projection, Some(ReadProjection::ControlProjections));
             let mut connection = self
@@ -2089,16 +2114,16 @@ impl MysqlAuditStore {
     }
 
     async fn write(&self, operation: Mutation<'_>) -> Result<(Option<StoredEvent>, bool)> {
-        let deadline = Instant::now() + DEADLINE;
         let initialize_supervised = matches!(&operation, Mutation::InitializeSupervised);
         let batch = matches!(&operation, Mutation::AppendBatch { .. });
         let owned = self.owned_source.is_some();
         let mut proof_pending = owned || CONTROL_GUARD.try_with(|_| ()).is_ok();
+        // The operation budget starts once the session is held: waiting
+        // behind another operation never consumes it or closes the epoch.
+        let mut confirmed = self.lock_confirmed().await?;
+        let deadline = Instant::now() + DEADLINE;
         let verification_failure =
             |error| RequiredAuditVerificationFailed::tag(error, proof_pending);
-        let mut confirmed = timeout_at(deadline, self.confirmed.lock())
-            .await
-            .map_err(|_| verification_failure(MysqlProbeError::TimedOut.into()))?;
         let mut origin = confirmed.origin.take();
         let mut connection = timeout_at(deadline, self.take_connection(&mut confirmed, false))
             .await
@@ -3065,6 +3090,20 @@ mod tests {
                 "MySQL owned source has not completed startup verification"
             );
         }
+        // An operation queued behind a held session is refused retryably,
+        // before any SQL and without touching the session or its epoch.
+        let held = store.confirmed.lock().await;
+        let busy = store
+            .lock_confirmed_within(Duration::from_millis(20))
+            .await
+            .err()
+            .context("a held session must refuse the queued operation")?;
+        assert!(busy.is::<OwnedStoreBusy>());
+        assert!(!busy.is::<RequiredAuditVerificationFailed>());
+        assert!(matches!(&held.connection, ConnectionState::Pending));
+        drop(held);
+        drop(store.lock_confirmed_within(Duration::from_millis(20)).await?);
+
         let mut confirmed = store.confirmed.lock().await;
         assert!(matches!(&confirmed.connection, ConnectionState::Pending));
         // Exercise the closed state without needing a SQL session in this test.
