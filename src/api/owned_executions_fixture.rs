@@ -199,6 +199,23 @@ pub(super) struct Catalogue<'a> {
 }
 
 impl Catalogue<'_> {
+    /// The declared installer of the installation that created this tenant's
+    /// Store: the only trusted-control actor a native Store15/16 admits.
+    fn installer(&self) -> anyhow::Result<PrincipalRefV1> {
+        let descriptor = self
+            .bundle
+            .owner
+            .closure()
+            .sources
+            .iter()
+            .find(|source| source.tenant_id.as_deref() == Some(self.tenant))
+            .context("fixture tenant source absent")?;
+        Ok(PrincipalRefV1::trusted_control(
+            descriptor.installation_id,
+            crate::identity::TrustedControlComponentV1::Installer,
+        ))
+    }
+
     pub(super) fn source(
         &self,
     ) -> anyhow::Result<(crate::human_authority::OwnedSourceToken, &Store)> {
@@ -331,7 +348,8 @@ impl Catalogue<'_> {
             account_id: Uuid::new_v4().to_string(),
         };
         let bearer = crate::identity::generate_local_credential()?;
-        let change = |change| fixture_mutation(change);
+        let installer = self.installer()?;
+        let change = |change| fixture_mutation(&installer, change);
         let provision = LocalHumanProvisionV1 {
             version: 1,
             mutations: [
@@ -396,22 +414,25 @@ impl Catalogue<'_> {
             })
             .collect();
         shares.sort_by(|left, right| left.principal.cmp(&right.principal));
-        let mutation = fixture_mutation(IdentityChangeV1::ResourceGrant {
-            expected_revision: 1,
-            grant: ResourceGrantV1 {
-                version: 1,
-                tenant_id: self.tenant.into(),
-                organization_scope: self.organization(),
-                resource: ResourceRefV1 {
-                    kind: ResourceKindV1::Session,
-                    resource_id: launch.session_id.clone(),
+        let mutation = fixture_mutation(
+            &self.installer()?,
+            IdentityChangeV1::ResourceGrant {
+                expected_revision: 1,
+                grant: ResourceGrantV1 {
+                    version: 1,
+                    tenant_id: self.tenant.into(),
+                    organization_scope: self.organization(),
+                    resource: ResourceRefV1 {
+                        kind: ResourceKindV1::Session,
+                        resource_id: launch.session_id.clone(),
+                    },
+                    owner: self.principal.clone(),
+                    revision: 2,
+                    active: true,
+                    shares,
                 },
-                owner: self.principal.clone(),
-                revision: 2,
-                active: true,
-                shares,
             },
-        });
+        );
         let (token, store) = self.source()?;
         let epoch = self.bundle.owner.try_write_epoch()?;
         store.mutate_identity_scoped(&epoch, &token, &mutation)?;
@@ -449,10 +470,13 @@ impl Catalogue<'_> {
         let mut changed = membership.clone();
         changed.revision = membership.revision + 1;
         edit(&mut changed);
-        let mutation = fixture_mutation(IdentityChangeV1::Membership {
-            expected_revision: membership.revision,
-            membership: changed,
-        });
+        let mutation = fixture_mutation(
+            &self.installer()?,
+            IdentityChangeV1::Membership {
+                expected_revision: membership.revision,
+                membership: changed,
+            },
+        );
         let epoch = self.bundle.owner.try_write_epoch()?;
         store.mutate_identity_scoped(&epoch, &token, &mutation)?;
         Ok(())
@@ -465,19 +489,22 @@ impl Catalogue<'_> {
         capabilities: &[HumanCapabilityV1],
     ) -> anyhow::Result<()> {
         use crate::identity::{IdentityChangeV1, MembershipV1};
-        let mutation = fixture_mutation(IdentityChangeV1::Membership {
-            expected_revision: 0,
-            membership: MembershipV1 {
-                version: 1,
-                membership_id: Uuid::new_v4().to_string(),
-                principal: self.principal.clone(),
-                tenant_id: self.tenant.into(),
-                organization_scope: organization.into(),
-                revision: 1,
-                active: true,
-                capabilities: capabilities.iter().copied().collect(),
+        let mutation = fixture_mutation(
+            &self.installer()?,
+            IdentityChangeV1::Membership {
+                expected_revision: 0,
+                membership: MembershipV1 {
+                    version: 1,
+                    membership_id: Uuid::new_v4().to_string(),
+                    principal: self.principal.clone(),
+                    tenant_id: self.tenant.into(),
+                    organization_scope: organization.into(),
+                    revision: 1,
+                    active: true,
+                    capabilities: capabilities.iter().copied().collect(),
+                },
             },
-        });
+        );
         let (token, store) = self.source()?;
         let epoch = self.bundle.owner.try_write_epoch()?;
         store.mutate_identity_scoped(&epoch, &token, &mutation)?;
@@ -487,16 +514,19 @@ impl Catalogue<'_> {
     /// Deactivate this local principal's account, provisioned at revision 1.
     fn deactivate_account(&self, display_name: &str) -> anyhow::Result<()> {
         use crate::identity::{HumanAccountV1, IdentityChangeV1};
-        let mutation = fixture_mutation(IdentityChangeV1::Account {
-            expected_revision: 1,
-            account: HumanAccountV1 {
-                version: 1,
-                principal: self.principal.clone(),
-                display_name: display_name.into(),
-                revision: 2,
-                active: false,
+        let mutation = fixture_mutation(
+            &self.installer()?,
+            IdentityChangeV1::Account {
+                expected_revision: 1,
+                account: HumanAccountV1 {
+                    version: 1,
+                    principal: self.principal.clone(),
+                    display_name: display_name.into(),
+                    revision: 2,
+                    active: false,
+                },
             },
-        });
+        );
         let (token, store) = self.source()?;
         let epoch = self.bundle.owner.try_write_epoch()?;
         store.mutate_identity_scoped(&epoch, &token, &mutation)?;
@@ -549,17 +579,16 @@ impl Catalogue<'_> {
     }
 }
 
-/// A change of the trusted offline control, as the native setup applies it.
+/// A change of the trusted offline control, attributed as the native setup
+/// attributes its own: to the declared installer of the installation.
 fn fixture_mutation(
+    installer: &PrincipalRefV1,
     change: crate::identity::IdentityChangeV1,
 ) -> crate::identity::IdentityMutationV1 {
     crate::identity::IdentityMutationV1 {
         version: 1,
         operation_id: Uuid::new_v4().to_string(),
-        actor: PrincipalRefV1::LegacyControl {
-            credential_id: "fixture-offline-control".into(),
-            role: crate::identity::LegacyControlRoleV1::Runner,
-        },
+        actor: installer.clone(),
         change,
     }
 }
