@@ -809,6 +809,8 @@ impl RetainedReviewAuthority {
         db: &Connection,
         source: &OwnedSourceToken,
     ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        let _probe = comparison_probe::enter();
         if !self.source.same_owner_and_source(source) {
             return Err(ReviewAuthorityFailure::Required.into());
         }
@@ -819,6 +821,38 @@ impl RetainedReviewAuthority {
     }
 }
 
+/// Test-only observation of the physical comparison running on this thread,
+/// so a fault can target one comparison of a real checked transaction.
+#[cfg(test)]
+pub(super) mod comparison_probe {
+    use std::cell::Cell;
+    thread_local! {
+        static STARTED: Cell<u32> = const { Cell::new(0) };
+        static ACTIVE: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+    pub(in crate::audit) fn reset() {
+        STARTED.with(|started| started.set(0));
+    }
+    /// One-based sequence of the comparison now running, since `reset`.
+    pub(in crate::audit) fn active() -> Option<u32> {
+        ACTIVE.with(Cell::get)
+    }
+    pub(super) struct Guard;
+    pub(super) fn enter() -> Guard {
+        let sequence = STARTED.with(|started| {
+            let next = started.get() + 1;
+            started.set(next);
+            next
+        });
+        ACTIVE.with(|active| active.set(Some(sequence)));
+        Guard
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|active| active.set(None));
+        }
+    }
+}
 fn invalidate_mismatch<T>(source: &OwnedSourceToken, result: &anyhow::Result<T>) {
     if result.as_ref().is_err_and(|e| {
         e.downcast_ref::<ReviewAuthorityFailure>() == Some(&ReviewAuthorityFailure::Mismatch)
