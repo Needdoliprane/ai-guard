@@ -39,12 +39,38 @@ mkdir -p -m 700 "${outil%/*}"
 rustc +1.99.1 --edition=2024 -D warnings tools/cargo-cache/purge-rust-cache.rs -o "$outil"
 ```
 
-Les deux modes exigent un cache d’intermédiaires commun déjà configuré. Créer un répertoire sous `.git/cargo-cache/` par version de Cargo et plateforme. Dans le checkout principal, la configuration locale `.cargo/config.toml` doit contenir exactement ces deux lignes utiles, avec le chemin physique absolu du cache. Un worktree externe doit fournir la même configuration. Chaque checkout garde ses sorties finales dans son propre `target`.
+L’outil exige un cache d’intermédiaires commun configuré. Créer un répertoire sous `.git/cargo-cache/` par version de Cargo et plateforme. Dans le checkout principal, déclarer le chemin physique absolu du cache dans la configuration locale `.cargo/config.toml`. Un worktree externe doit fournir la même configuration. Chaque checkout garde ses sorties finales dans son propre `target` par défaut.
 
 ```toml
 [build]
 build-dir = "/chemin/physique/ai-guard/.git/cargo-cache/1.99.1-aarch64-apple-darwin"
 ```
+
+### Intermédiaires du cache commun
+
+Utiliser `--shared-build` pour purger uniquement les intermédiaires du cache commun. `cargo clean` peut aussi sélectionner le `target` final du manifeste Cargo et les preuves qu’il contient, y compris en mode `--dry-run`.
+
+Réserver ce cache aux intermédiaires Cargo. Dans `RACINES.tsv`, inscrire le chemin physique absolu de chaque `build-dir` déclaré dans la configuration locale du principal ou d’un worktree enregistré, une tabulation puis son inode obtenu avec `stat -f '%i'`. Les chemins doivent désigner des répertoires physiques directement sous le `cargo-cache` du Git commun et porter le marqueur `CACHEDIR.TAG` de Cargo. Conserver les preuves de qualification hors du cache. Dans `PROTEGES.txt`, inscrire exhaustivement les fichiers et répertoires à conserver et leurs destinations de restauration, à raison d’un chemin absolu par ligne.
+
+Le mode protège les `target` par défaut, les `target-dir` absolus déclarés dans les configurations vérifiées et les valeurs absolues des variables `CARGO_TARGET_DIR` et `CARGO_BUILD_TARGET_DIR`. Il examine `.cargo/config` ou `.cargo/config.toml` dans les worktrees et leurs ancêtres, ainsi que la configuration sous `CARGO_HOME` ou, par défaut, `~/.cargo`. Il accepte les fichiers vides ou contenant uniquement une section `[build]`, des commentaires et les clés `build-dir` ou `target-dir` sous forme de chemins absolus entre guillemets doubles. Les inclusions, chemins relatifs et autres formes sans cible finale vérifiable entraînent un refus. L’opérateur inventorie les chemins utilisés historiquement via `--target-dir` ou `--config` et ajoute à `PROTEGES.txt` ceux qui recoupent le cache. [Hiérarchie de configuration Cargo](https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure)
+
+Garder les configurations, les listes et les chemins sélectionnés stables du plan à la fin de l’application. Suspendre les opérations parallèles qui les modifient, y compris `cargo clean`, qui peut supprimer les verrous sans les prendre.
+
+```sh
+"$outil" plan --shared-build RACINES.tsv PROTEGES.txt
+```
+
+Vérifier les chemins et inodes affichés. La sélection parcourt exclusivement `deps`, `build`, `.fingerprint`, `incremental` et `examples` sous les profils natifs `debug` et `release`. Le mode refuse les fichiers directs et les racines du lot qui correspondent à un `target` final ou à un cache non déclaré. La présence d’un worktree ne bloque pas la purge. Le plan exige un verrou de compilation Cargo dans chaque profil et vérifie l’absence de consommateur ouvert. L’application recalcule le plan sous les verrous et valide les racines, les consommateurs, l’identité des profils et celle des verrous nommés avant le retrait.
+
+```sh
+"$outil" apply --shared-build RACINES.tsv PROTEGES.txt
+```
+
+Relancer le plan avec les mêmes listes et relever le delta d’espace libre du volume. Les intermédiaires sélectionnés sont recréés au prochain build Cargo avec la même toolchain et le même `build-dir`.
+
+### Cibles historiques et cibles de worktrees
+
+Pour ces deux modes, conserver la configuration locale à deux lignes `[build]` et `build-dir`, avec le chemin physique absolu du cache.
 
 Sélectionner les cibles régénérables dont les consommateurs sont libérés. Inscrire dans `RACINES.tsv` le chemin physique absolu de chaque `target`, une tabulation puis son inode décimal obtenu avec `stat -f '%i'`. `PROTEGES.txt` contient un chemin physique absolu de preuve ou de restauration par ligne, y compris lorsque la destination future est absente. La purge récursive se limite à `deps`, `build`, `.fingerprint`, `incremental` et `examples` sous `debug` ou `release`. Pour autoriser aussi des fichiers directement sous ces deux profils, ajouter une liste de leurs chemins absolus en dernier argument. Garder les listes hors des répertoires nettoyés.
 
