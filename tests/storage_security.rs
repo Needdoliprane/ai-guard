@@ -339,19 +339,66 @@ fn parallel_first_open_creates_one_private_database_and_preserves_all_events() {
     }
 }
 
+/// Take the reserved initialization lock for a fixture. A concurrent
+/// fork-without-exec-yet child of another test may briefly keep the previous
+/// holder's open file description alive, so wait (bounded) for it to exec.
+fn acquire_fixture_lock(lock: &fs::File) {
+    use std::os::fd::AsRawFd;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        // SAFETY: the separately reserved fixture lock is live, with no SQLite FD.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "initialization lock stayed held beyond a fork/exec window"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn fixture_lock_waits_for_forked_descriptor_holders() {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let directory = private_directory();
+    let path = directory.path().join("audit.sqlite");
+    drop(open(&path).unwrap());
+    let name = directory.path().join(".ai-guard-sqlite-open.lock");
+    let holder = fs::File::open(&name).unwrap();
+    acquire_fixture_lock(&holder);
+    let spawner = std::thread::spawn(|| {
+        let mut command = std::process::Command::new("/usr/bin/true");
+        // SAFETY: usleep is async-signal-safe; it only widens the fork-to-exec window.
+        unsafe {
+            command.pre_exec(|| {
+                libc::usleep(500_000);
+                Ok(())
+            });
+        }
+        command.status().unwrap();
+    });
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    drop(holder);
+    let probe = fs::File::open(&name).unwrap();
+    // SAFETY: probe is a private nonblocking test descriptor.
+    let naive = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(naive, -1, "a forked child must still hold the lock");
+    acquire_fixture_lock(&probe);
+    spawner.join().unwrap();
+}
+
 #[test]
 fn initialization_lock_timeout_preserves_existing_database() {
-    use std::os::fd::AsRawFd;
     let directory = private_directory();
     let path = directory.path().join("audit.sqlite");
     drop(open(&path).unwrap());
     let before = fs::read(&path).unwrap();
     let lock = fs::File::open(directory.path().join(".ai-guard-sqlite-open.lock")).unwrap();
-    // SAFETY: the separately reserved fixture lock is live, with no SQLite FD.
-    assert_eq!(
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    // The first open released its guard, but sibling tests fork helper
+    // processes: a child forked while the guard was held keeps the open file
+    // description (and its flock) until its exec closes the CLOEXEC copy.
+    acquire_fixture_lock(&lock);
     let started = std::time::Instant::now();
     let error = open(&path)
         .err()

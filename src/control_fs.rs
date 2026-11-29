@@ -214,7 +214,12 @@ impl Directory {
             };
             ensure!(
                 is_private_regular_entry(&facts),
-                "private database entry requires a regular single-link file, effective-UID ownership and mode 0600; existing data is never repaired"
+                "private database entry requires a regular single-link file, effective-UID ownership and mode 0600; existing data is never repaired (entry {:?}: type {:o}, mode {:o}, links {}, owner matches {})",
+                name,
+                facts.st_mode & libc::S_IFMT,
+                facts.st_mode & 0o7777,
+                facts.st_nlink,
+                facts.st_uid == effective_uid()
             );
             #[allow(clippy::unnecessary_cast)]
             Ok(Some(PrivateEntryIdentity {
