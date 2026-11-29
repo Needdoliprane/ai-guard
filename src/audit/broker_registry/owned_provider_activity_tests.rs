@@ -904,6 +904,8 @@ fn a_suspended_store_is_a_temporary_refusal_and_a_latched_one_waits_for_the_oper
     );
     assert!(a.healthy(), "neither suspended nor latched");
     assert_eq!(snapshot(a), before);
+    // The next gate authentication must run with descriptors available.
+    a.backing.test_hook.set(|| Ok(()));
     // Met by the Store's own backing check, it suspends the Store and still
     // refuses as a temporary unavailability, never as an unavailable audit.
     assert_eq!(
