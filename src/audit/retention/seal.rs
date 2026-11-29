@@ -198,6 +198,9 @@ impl Store {
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        // Historical formats only: an owned 15/16 chain is read under its
+        // epoch and source, never through this unscoped entry.
+        self.require_live_legacy(&db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
         self.backing.verify(&tx)?;
         self.select_sealed_in(&tx, worker_id, broker_head)

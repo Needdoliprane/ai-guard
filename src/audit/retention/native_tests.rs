@@ -418,6 +418,19 @@ fn a_full_native_store_recovers_ordinary_capacity_through_retention() {
     assert_eq!(verified.verdict, "verified", "{:?}", verified.failure);
 }
 
+fn absent_broker_head() -> SealBrokerHeadV1 {
+    SealBrokerHeadV1 {
+        operation_id: "operation-absent".into(),
+        head_revision: None,
+        head_hash: None,
+        worker_state: None,
+        quota_held: None,
+        runtime_status: None,
+        pending_rpc_count: None,
+        cancel_requested: false,
+    }
+}
+
 #[test]
 fn native_seal_selection_refuses_an_unknown_worker_without_effect() {
     let fixture = NativeFixture::new_owned_local();
@@ -425,23 +438,29 @@ fn native_seal_selection_refuses_an_unknown_worker_without_effect() {
     let before = head(&opened, "A");
     let refused = opened
         .read("A", |store, access| {
-            store.select_sealed_worker_scoped(
-                access,
-                "worker-absent",
-                &SealBrokerHeadV1 {
-                    operation_id: "operation-absent".into(),
-                    head_revision: None,
-                    head_hash: None,
-                    worker_state: None,
-                    quota_held: None,
-                    runtime_status: None,
-                    pending_rpc_count: None,
-                    cancel_requested: false,
-                },
-            )
+            store.select_sealed_worker_scoped(access, "worker-absent", &absent_broker_head())
         })
         .unwrap_err();
     assert_eq!(code_of(&refused), Some("seal_worker_not_found"));
+    assert_eq!(head(&opened, "A"), before);
+}
+
+#[test]
+fn the_historical_seal_selection_never_reads_a_native_chain() {
+    let fixture = NativeFixture::new_owned_local();
+    let opened = fixture.open();
+    let before = head(&opened, "A");
+    let refused = opened
+        .store("A")
+        .select_sealed_worker("worker-absent", &absent_broker_head())
+        .unwrap_err();
+    assert!(
+        refused
+            .chain()
+            .any(|cause| cause.downcast_ref::<ReviewAuthorityFailure>()
+                == Some(&ReviewAuthorityFailure::Required)),
+        "{refused:#}"
+    );
     assert_eq!(head(&opened, "A"), before);
 }
 
