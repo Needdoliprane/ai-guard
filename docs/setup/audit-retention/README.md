@@ -9,7 +9,7 @@ This guide describes the offline maintenance command `agentsandbox audit-retenti
 | Deployment | What this guide delivers | Executed evidence |
 |---|---|---|
 | Native V1 SQLite tenant Store at format 15, created fresh and opened through its owned sources, on host paths of the control account | `plan`, `apply`, `verify` and `export` with the [owned-source options](#native-v1-tenant-store). The capability exists from the Store's creation; `install` refuses it | Software tests only (see engineering); not a runtime qualification |
-| Native SQLite Store at format 16 | **Not served yet**: the native SQLite16 service writer is not available, so its owned sources cannot be opened for retention | `BLOCKED` |
+| Native SQLite Store at format 16 | **Not served yet**: the native SQLite16 owned startup and service writer are not available (engineering lot G05), so its owned sources cannot be opened for retention or backup | `BLOCKED` |
 | SQLite store at format 13 (`--data`) | Every command below, on the historical path. V1 creates no format 13 store; this path leaves with the Legacy removal | Software tests on macOS ARM64 only (see engineering) |
 | SQLite store at format 14 | **Not served**: format 14 leaves the product | `NOT_APPLICABLE` |
 | MySQL tenant store (password or password + mTLS) | **Not served yet**: parity is a separate open lot | `NOT_RUN` |
@@ -209,5 +209,8 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 - Reclaimed human read audits are verified as chained bytes; they are not re-validated against the identity projection at their position.
 - Event capacity counts stored events; the chain length keeps growing. Human read and workload audit budgets restart at each segment boundary.
 - Structural events are never reclaimed by this version; see above.
-- Format 16, MySQL and the Compose volume are not served yet; format 14 leaves the product. `audit-backup` serves native format 15 Stores only, and no restore procedure is delivered in V1.
+- Format 16 is **blocked** until the native SQLite16 owned startup and service writer are delivered (engineering lot G05); its retention and backup are not run. MySQL and the Compose volume are not served yet; format 14 leaves the product. `audit-backup` serves native format 15 Stores only, and no restore procedure is delivered in V1.
+- The read-only selection of a closed worker for sealing has a native entry, but its refusal of a pending export is **not exercised on a native Store** until native supervised worker admission exists (engineering items F/R1).
+- `reclaim_referenced_event` stays as a defensive refusal shared by both paths. No native state reaches it, because every projection references structural events that are never reclaimed; no test exercises it.
+- Opening the owned sources still requires the private technical credential envelope (`--human-credentials-envelope`) that the gateway requires today. These commands use no token from it; the envelope leaves with the removal of the shared technical credentials (engineering items R19/R20).
 - A refused opening of the owned sources is an operational error (exit status `1`) whose message names no private value; preserve the sources, manifest and credentials and check the same items as for a refused gateway start.

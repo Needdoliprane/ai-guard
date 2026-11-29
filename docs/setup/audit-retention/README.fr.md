@@ -9,7 +9,7 @@ Ce guide décrit la commande de maintenance hors ligne `agentsandbox audit-reten
 | Déploiement | Ce que fournit ce guide | Preuve exécutée |
 |---|---|---|
 | Base SQLite native V1 d’un tenant au format 15, créée neuve et ouverte par ses sources possédées, sur des chemins hôte du compte de contrôle | `plan`, `apply`, `verify` et `export` avec les [options des sources possédées](#base-native-v1-dun-tenant). La capacité existe dès la création de la base ; `install` la refuse | Tests logiciels uniquement (voir l’ingénierie) ; pas une qualification à l’exécution |
-| Base SQLite native au format 16 | **Pas encore servie** : l’écrivain de service SQLite16 natif n’est pas disponible, ses sources possédées ne peuvent donc pas être ouvertes pour la rétention | `BLOCKED` |
+| Base SQLite native au format 16 | **Pas encore servie** : le démarrage possédé et l’écrivain de service SQLite16 natifs ne sont pas disponibles (lot d’ingénierie G05), ses sources possédées ne peuvent donc pas être ouvertes pour la rétention ni la sauvegarde | `BLOCKED` |
 | Base SQLite au format 13 (`--data`) | Toutes les commandes ci-dessous, par le chemin historique. La V1 ne crée aucune base au format 13 ; ce chemin part avec le retrait du Legacy | Tests logiciels sur macOS ARM64 uniquement (voir l’ingénierie) |
 | Base SQLite au format 14 | **Non servie** : le format 14 sort du produit | `NOT_APPLICABLE` |
 | Base MySQL d’un tenant (mot de passe, ou mot de passe et mTLS) | **Pas encore servie** : la parité est un lot distinct encore ouvert | `NOT_RUN` |
@@ -209,5 +209,8 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 - Les audits de lecture humaine récupérés sont vérifiés comme octets chaînés ; ils ne sont pas revalidés contre la projection d’identité à leur position.
 - La capacité en événements compte les événements stockés ; la longueur de la chaîne continue de croître. Les budgets d’audit des lectures humaines et des workloads repartent à chaque borne de segment.
 - Cette version ne récupère jamais d’événement structurel ; voir plus haut.
-- Le format 16, MySQL et le volume Compose ne sont pas encore servis ; le format 14 sort du produit. `audit-backup` ne sert que les bases natives au format 15, et aucune procédure de restauration n’est livrée en V1.
+- Le format 16 est **bloqué** tant que le démarrage possédé et l’écrivain de service SQLite16 natifs ne sont pas livrés (lot d’ingénierie G05) ; sa rétention et sa sauvegarde ne sont pas exécutées. MySQL et le volume Compose ne sont pas encore servis ; le format 14 sort du produit. `audit-backup` ne sert que les bases natives au format 15, et aucune procédure de restauration n’est livrée en V1.
+- La sélection en lecture seule d’un worker clos pour le scellement a une entrée native, mais son refus d’un export en attente **n’est pas exercé sur une base native** tant que l’admission native des workers supervisés n’existe pas (éléments d’ingénierie F/R1).
+- `reclaim_referenced_event` reste un refus défensif commun aux deux chemins. Aucun état natif ne l’atteint, car chaque projection référence des événements structurels jamais récupérés ; aucun test ne l’exerce.
+- L’ouverture des sources possédées exige encore l’enveloppe privée des credentials techniques (`--human-credentials-envelope`) que le gateway exige aujourd’hui. Ces commandes n’en utilisent aucun jeton ; l’enveloppe part avec le retrait des credentials techniques partagés (éléments d’ingénierie R19/R20).
 - Un refus d’ouverture des sources possédées est une erreur opérationnelle (code de sortie `1`) dont le message ne nomme aucune valeur privée ; conserver les sources, le manifeste et les credentials, et vérifier les mêmes éléments que pour un refus de démarrage du gateway.
