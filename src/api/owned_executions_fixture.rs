@@ -107,7 +107,8 @@ pub(crate) struct InitiatorVariants {
     pub(crate) account_inactive: SessionLaunchReceiptV1,
     /// The initiator's membership was deactivated.
     pub(crate) membership_inactive: SessionLaunchReceiptV1,
-    /// The initiator's membership moved to another organization.
+    /// The initiator moved to another organization: its launching membership
+    /// was closed and a new one, still with launch_session, opened elsewhere.
     pub(crate) organization_changed: SessionLaunchReceiptV1,
     /// The target was re-provisioned without the initiator among its launchers.
     pub(crate) launcher_removed: SessionLaunchReceiptV1,
@@ -454,6 +455,32 @@ impl Catalogue<'_> {
         Ok(())
     }
 
+    /// A new active membership of this principal in `organization`.
+    fn add_membership(
+        &self,
+        organization: &str,
+        capabilities: &[HumanCapabilityV1],
+    ) -> anyhow::Result<()> {
+        use crate::identity::{IdentityChangeV1, MembershipV1};
+        let mutation = fixture_mutation(IdentityChangeV1::Membership {
+            expected_revision: 0,
+            membership: MembershipV1 {
+                version: 1,
+                membership_id: Uuid::new_v4().to_string(),
+                principal: self.principal.clone(),
+                tenant_id: self.tenant.into(),
+                organization_scope: organization.into(),
+                revision: 1,
+                active: true,
+                capabilities: capabilities.iter().copied().collect(),
+            },
+        });
+        let (token, store) = self.source()?;
+        let epoch = self.bundle.owner.try_write_epoch()?;
+        store.mutate_identity_scoped(&epoch, &token, &mutation)?;
+        Ok(())
+    }
+
     /// Deactivate this local principal's account, provisioned at revision 1.
     fn deactivate_account(&self, display_name: &str) -> anyhow::Result<()> {
         use crate::identity::{HumanAccountV1, IdentityChangeV1};
@@ -691,9 +718,19 @@ fn catalogue(
         let (owner, _, membership_inactive) =
             local_launch(&a, "initiator membership deactivated", broker_a)?;
         owner.change_membership(|membership| membership.active = false)?;
+        // A membership's organization is immutable: moving the initiator
+        // closes its launching membership and opens one in another
+        // organization, where it holds launch_session again.
         let (owner, _, organization_changed) =
             local_launch(&a, "initiator moved to another organization", broker_a)?;
-        owner.change_membership(|membership| membership.organization_scope = "org-z".into())?;
+        owner.change_membership(|membership| membership.active = false)?;
+        owner.add_membership(
+            "org-z",
+            &[
+                HumanCapabilityV1::LaunchSession,
+                HumanCapabilityV1::ReadMetadata,
+            ],
+        )?;
         let (_, target, launcher_removed) =
             local_launch(&a, "initiator removed from launchers", broker_a)?;
         // Re-provisioned by the operator: its launchers list only them.
