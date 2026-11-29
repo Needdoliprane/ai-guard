@@ -1310,7 +1310,7 @@ impl Store {
         )?;
         conflict(!existing)?;
         let schema: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if [8, 9, 10, 11, 12, 13].contains(&schema) {
+        if [8, 9, 10, 11, 12, 13, 14, 15, 16].contains(&schema) {
             let reserved: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM kubernetes_creates WHERE session_id=?1)",
                 [&admission.launch.session_id],
@@ -1318,7 +1318,7 @@ impl Store {
             )?;
             conflict(!reserved)?;
         }
-        if [11, 12, 13].contains(&schema) {
+        if [11, 12, 13, 14, 15, 16].contains(&schema) {
             let reserved: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM kubernetes_session_reservations WHERE session_id=?1)",
                 [&admission.launch.session_id],
@@ -1335,7 +1335,7 @@ impl Store {
             )?;
             let worker_id = uuid::Uuid::new_v4().to_string();
             let attempt_id = uuid::Uuid::new_v4().to_string();
-            if [11, 12, 13].contains(&schema) {
+            if [11, 12, 13, 14, 15, 16].contains(&schema) {
                 let duplicate: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM kubernetes_session_reservations WHERE worker_id=?1 OR attempt_id=?2)",
                     params![worker_id, attempt_id], |row| row.get(0))?;
@@ -1983,6 +1983,72 @@ impl Store {
                 .context("check manual ownership before generic worker creation")?;
                 supervision::can_create(&tx, &worker)?;
             }
+        }
+        let record = worker_transition::build_record(worker, mutation, input_hash)?;
+        let stored = self.persist_control_record(&tx, &record, false)?;
+        self.commit_checked(tx)?;
+        worker_transition::committed_result(&stored, &record)
+    }
+}
+
+impl Store {
+    /// Owned rail only (G05/E3): one worker transition on a scoped owned
+    /// source (format 14 or 15) for a worker reserved by
+    /// `broker_reservation_owned_v1`. Any other worker is refused, so no
+    /// historical rail gains a scoped entry. A creating transition requires
+    /// the live execution authority and a still-current attribution; the
+    /// start claim stays exclusive to the armed claim. An exact replay
+    /// returns the original receipt without a new check.
+    // The owned transition route is not wired yet (E3 owned chain).
+    #[allow(dead_code)]
+    pub(crate) fn mutate_owned_worker_scoped(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        mutation: &WorkerMutationV1,
+    ) -> anyhow::Result<MutationResultV1> {
+        let input_hash = worker_transition::validate_input(mutation, &self.redactor)?;
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        let tx = self.begin_checked_scoped(&mut db, access, StoreOperationClass::Business)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if !matches!(version, 14 | 15) {
+            return Err(ControlFailure::MigrationRequired.into());
+        }
+        tx.require_business_access()?;
+        if let Some((stored, record)) = load_operation(&tx, &mutation.operation_id)? {
+            let result = worker_transition::replay(mutation, &input_hash, &record, &stored)?;
+            self.commit_checked(tx)?;
+            return Ok(result);
+        }
+        let worker = load_worker(&tx, &mutation.worker_id)?.ok_or(ControlFailure::NotFound)?;
+        let (_, reservation) = supervision::owned_admission::worker_attribution(&tx, &worker)?
+            .ok_or(ControlFailure::Conflict)?;
+        let (_, _, attribution) = reservation.owned_admission()?;
+        let creating = matches!(
+            &mutation.transition,
+            WorkerTransitionV1::Prepare
+                | WorkerTransitionV1::CreateIssued
+                | WorkerTransitionV1::Created { .. }
+        );
+        if creating {
+            if !tx.lease.active {
+                return Err(ControlFailure::SupervisionInactive.into());
+            }
+            supervision::owned_admission::require_current(
+                &tx,
+                &self.tenant_id,
+                attribution,
+                super::workload::capture_control_time(&tx)?.at(),
+            )?;
+        }
+        conflict(!matches!(
+            &mutation.transition,
+            WorkerTransitionV1::StartClaim { .. }
+        ))?;
+        if matches!(&mutation.transition, WorkerTransitionV1::CreateIssued) {
+            supervision::can_create(&tx, &worker)?;
         }
         let record = worker_transition::build_record(worker, mutation, input_hash)?;
         let stored = self.persist_control_record(&tx, &record, false)?;
