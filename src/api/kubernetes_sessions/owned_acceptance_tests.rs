@@ -53,6 +53,8 @@ fn storage() -> KubernetesSessionStorageRequestV2 {
 
 struct Served {
     _temporary: tempfile::TempDir,
+    /// Loopback origin of the real gateway router, with a trailing slash.
+    gateway: String,
     database: PathBuf,
     broker: fixture::Broker,
     installation: Uuid,
@@ -181,6 +183,7 @@ async fn serve_for(
         "synthetic-owned-kubernetes-unbound-bearer-0000000000",
     )?;
     Ok(Served {
+        gateway,
         database: descriptor.storage_binding.path(),
         installation: descriptor.installation_id,
         namespace: descriptor.durable_namespace_id,
@@ -275,6 +278,70 @@ impl Chain<'_> {
             .await?;
         Ok(request)
     }
+}
+
+/// The owned handlers run inside the real `/api/v1` nest, which strips its
+/// prefix from the URI. Through the control nest the gate's classification
+/// reaches them: the protocol answers and an unknown canonical reservation is
+/// the Store's `404`, not a handler refusal. The same targets on the public
+/// mount carry no gate marker and are refused `503` before any Store work.
+#[tokio::test]
+async fn nested_owned_routes_take_their_target_from_the_gate_and_refuse_without_it()
+-> anyhow::Result<()> {
+    use crate::control::kubernetes_session::owned::{
+        OWNED_PREFIX, OwnedKubernetesSessionOperationV2 as Operation,
+    };
+    let served = serve().await?;
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let send = |method: &str, path: &str| {
+        let request = http
+            .request(
+                reqwest::Method::from_bytes(method.as_bytes()).expect("method"),
+                format!("{}{}", served.gateway, path.trim_start_matches('/')),
+            )
+            .bearer_auth(TOKEN)
+            .header(reqwest::header::ACCEPT, "application/json");
+        let request = if method == "POST" {
+            request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body("{}")
+        } else {
+            request
+        };
+        async move {
+            let response = request.send().await?;
+            let status = response.status();
+            let body: serde_json::Value = serde_json::from_slice(&response.bytes().await?)?;
+            anyhow::Ok((status, body))
+        }
+    };
+    let unknown = Uuid::new_v4().to_string();
+    let protocol = served.client.protocol().await?;
+    assert_eq!(protocol.identity.tenant_id, TENANT);
+    let (status, body) = send(
+        "GET",
+        &format!("/control{OWNED_PREFIX}/session-reservations/{unknown}"),
+    )
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "session_lifecycle_not_found");
+
+    let before = durable(&served.database)?;
+    for operation in Operation::ALL {
+        let path = operation.matched_path().replace("{id}", &unknown);
+        let (status, body) = send(operation.method(), &path).await?;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "{operation:?} {body}"
+        );
+        assert_eq!(
+            body["error"]["code"], "identity_unavailable",
+            "{operation:?}"
+        );
+    }
+    assert_eq!(durable(&served.database)?, before, "no Store trace");
+    Ok(())
 }
 
 #[tokio::test]

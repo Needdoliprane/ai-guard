@@ -65,24 +65,20 @@ struct Admitted {
 /// reaches a session entry.
 async fn admit(operation: Operation, request: Request) -> Result<Admitted, Response> {
     let (parts, body) = request.into_parts();
-    let marker = parts
-        .extensions
-        .get::<OwnedKubernetesSessionRoute>()
-        .cloned();
     let work = parts
         .extensions
         .get::<Arc<OwnedKubernetesSessionWork>>()
         .cloned();
-    let (Some(marker), Some(work)) = (marker, work) else {
+    let reservation_id = admitted(
+        operation,
+        parts.extensions.get::<OwnedKubernetesSessionRoute>(),
+        work.as_ref().map(|work| work.operation()),
+        parts.method.as_str(),
+        parts.uri.query().is_some(),
+    );
+    let (Some(work), Some(reservation_id)) = (work, reservation_id) else {
         return Err(human_sources::unavailable().into_response());
     };
-    if marker.operation() != operation
-        || work.operation() != operation
-        || parts.method.as_str() != operation.method()
-        || parts.uri.query().is_some()
-    {
-        return Err(human_sources::unavailable().into_response());
-    }
     if parts.headers.get_all(header::ORIGIN).iter().count() > 1
         || parts.headers.get_all("sec-fetch-site").iter().count() > 1
     {
@@ -97,9 +93,29 @@ async fn admit(operation: Operation, request: Request) -> Result<Admitted, Respo
     }
     Ok(Admitted {
         work,
-        reservation_id: marker.reservation_id().map(str::to_owned),
+        reservation_id,
         body,
     })
+}
+
+/// Admission from the gate's private extensions only: the route marker and
+/// the retained work of this exact operation, its method and no query. It
+/// returns the canonical reservation segment of the gate's classification.
+/// An absent or different marker or work refuses; nothing here reads the
+/// URI path, which this nested handler sees without its `/api/v1` prefix.
+fn admitted(
+    operation: Operation,
+    marker: Option<&OwnedKubernetesSessionRoute>,
+    work: Option<Operation>,
+    method: &str,
+    query: bool,
+) -> Option<Option<String>> {
+    let marker = marker?;
+    (marker.operation() == operation
+        && work? == operation
+        && method == operation.method()
+        && !query)
+        .then(|| marker.reservation_id().map(str::to_owned))
 }
 
 /// A closed R2 request DTO: one JSON content type, unique keys, bounded
@@ -451,3 +467,70 @@ async fn settle(request: Request) -> Response {
 #[cfg(test)]
 #[path = "owned_acceptance_tests.rs"]
 mod acceptance_tests;
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    const ID: &str = "4f1b2a3c-5d6e-4f70-8a91-b2c3d4e5f607";
+
+    /// The gate's classification of the complete `/api/v1` target.
+    fn marker(operation: Operation) -> OwnedKubernetesSessionRoute {
+        let path = operation.matched_path().replace("{id}", ID);
+        OwnedKubernetesSessionRoute::classified_for_test(
+            Operation::classify(operation.method(), &path).expect("exact target"),
+        )
+    }
+
+    #[test]
+    fn a_handler_admits_only_the_gate_marker_and_work_of_its_own_operation() {
+        for operation in Operation::ALL {
+            let expected = (!matches!(operation, Operation::Protocol | Operation::Reserve))
+                .then(|| ID.to_owned());
+            let own = marker(operation);
+            let method = operation.method();
+            assert_eq!(
+                admitted(operation, Some(&own), Some(operation), method, false),
+                Some(expected),
+                "{operation:?}"
+            );
+            // Absent marker or work: refused, the URI is never classified.
+            assert_eq!(
+                admitted(operation, None, Some(operation), method, false),
+                None
+            );
+            assert_eq!(admitted(operation, Some(&own), None, method, false), None);
+            // Exact method and no query.
+            let other_method = if method == "GET" { "POST" } else { "GET" };
+            assert_eq!(
+                admitted(operation, Some(&own), Some(operation), other_method, false),
+                None
+            );
+            assert_eq!(
+                admitted(operation, Some(&own), Some(operation), "HEAD", false),
+                None
+            );
+            assert_eq!(
+                admitted(operation, Some(&own), Some(operation), method, true),
+                None
+            );
+            // A marker or work of any other operation is refused.
+            for other in Operation::ALL
+                .into_iter()
+                .filter(|other| *other != operation)
+            {
+                let foreign = marker(other);
+                assert_eq!(
+                    admitted(operation, Some(&foreign), Some(operation), method, false),
+                    None,
+                    "{operation:?} admitted the marker of {other:?}"
+                );
+                assert_eq!(
+                    admitted(operation, Some(&own), Some(other), method, false),
+                    None,
+                    "{operation:?} admitted the work of {other:?}"
+                );
+            }
+        }
+    }
+}
