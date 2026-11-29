@@ -611,14 +611,28 @@ fn physical(store: &Store, db: &Connection, source: &OwnedSourceToken) -> anyhow
 pub(super) fn require_owned_format(db: &Connection, format: u32) -> anyhow::Result<()> {
     match format {
         14 | 15 => Ok(()),
-        16 => {
-            if fresh_tenant::native_origin(db)? {
-                Ok(())
-            } else {
-                Err(ReviewAuthorityFailure::Required.into())
-            }
-        }
+        16 => native16_or(db, ReviewAuthorityFailure::Required),
         _ => exact(false),
+    }
+}
+
+/// The comparison of an already retained source. It was admitted with its
+/// native origin, so a lost origin is a compared durable mismatch, which
+/// latches the owner (sec L2).
+pub(super) fn require_retained_owned_format(db: &Connection, format: u32) -> anyhow::Result<()> {
+    match format {
+        16 => native16_or(db, ReviewAuthorityFailure::Mismatch),
+        _ => require_owned_format(db, format),
+    }
+}
+
+/// A native Store16 origin, or `refusal` when the genesis has none; other
+/// genesis read errors keep their own diagnostic.
+fn native16_or(db: &Connection, refusal: ReviewAuthorityFailure) -> anyhow::Result<()> {
+    match fresh_tenant::native16_origin(db) {
+        Ok(_) => Ok(()),
+        Err(error) if error.is::<fresh_tenant::Native16OriginFailure>() => Err(refusal.into()),
+        Err(error) => Err(error),
     }
 }
 
@@ -832,7 +846,7 @@ impl RetainedReviewAuthority {
         if !self.source.same_owner_and_source(source) {
             return Err(ReviewAuthorityFailure::Required.into());
         }
-        require_owned_format(db, connection_format(store, db, source)?)?;
+        require_retained_owned_format(db, connection_format(store, db, source)?)?;
         let snapshot = replay(db)?;
         exact(snapshot == self.snapshot)?;
         match_token(&snapshot, source)

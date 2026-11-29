@@ -303,3 +303,35 @@ fn evidence_reader_releases_the_initialization_lock_before_its_scan_and_reads_on
     assert_eq!(live.head().unwrap(), 3);
     assert!(live.integrity().unwrap().valid);
 }
+
+/// G05 store16-open (sec L1): the evidence reader keeps refusing a native
+/// Store16 until signed checkpoints over it are qualified, as an
+/// operational limit of the build, without changing the file.
+#[test]
+fn evidence_reader_refuses_a_native_store16_as_unsupported() {
+    let directory = private_directory();
+    let path = std::fs::canonicalize(directory.path())
+        .unwrap()
+        .join("A.sqlite");
+    Store::create_fresh_owned_tenant_with_profile(
+        &path,
+        "A",
+        uuid::Uuid::new_v4(),
+        Redactor::new(vec![]),
+        10_000,
+        crate::audit::AuditCapacityPolicyV1::resolved(10_000),
+        crate::audit::fresh_tenant::FreshTenantProfile::Store16(
+            crate::control::egress_flow::Source16EgressLimitsV1 {
+                max_open_flows: 1,
+                max_retained_flows: 2,
+            },
+        ),
+    )
+    .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let Err(failure) = evidence::read_audit_evidence(&path, "A", &[1]) else {
+        panic!("signed checkpoint evidence was read from a native Store16");
+    };
+    assert_eq!(failure.code(), "audit_schema_unsupported");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}

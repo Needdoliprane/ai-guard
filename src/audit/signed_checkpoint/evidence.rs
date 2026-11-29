@@ -141,6 +141,16 @@ pub(super) fn read_with_observer(
         .with("user_version", user_version)
         .with("schema_objects", schema_objects));
     }
+    if user_version == 16 {
+        // The native Store16 catalog is admitted by the shared checks, but
+        // signed checkpoints over it are not qualified yet: refuse it as an
+        // operational limit of this build, before reading its contents.
+        return Err(Failure::new(
+            Code::AuditSchemaUnsupported,
+            "signed checkpoints over a native SQLite16 tenant Store are not supported by this build",
+        )
+        .with("user_version", user_version));
+    }
     if let Err(error) = validate_schema(&tx, false) {
         // With a positive version, this exact message means a version above
         // the ones this build knows: an operational limit of the build, not

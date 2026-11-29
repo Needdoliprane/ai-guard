@@ -172,6 +172,59 @@ fn the_owned_format_check_admits_only_a_native_store16() -> anyhow::Result<()> {
         unknown.downcast_ref(),
         Some(&review_authority::ReviewAuthorityFailure::Mismatch)
     );
+
+    // A Store16 whose chained genesis no longer records the native creation
+    // (rewritten consistently): admission refuses it as Required, without a
+    // latch, while the comparison of a retained source sees a Mismatch.
+    let lost = root.path().join("C.sqlite");
+    store16(&lost, "A")?;
+    {
+        let db = open_file(&lost, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let (seq, received, previous, payload): (i64, String, String, String) = db.query_row(
+            "SELECT seq,received_at,prev_hash,payload FROM events
+             WHERE seq=(SELECT genesis_seq FROM control_meta WHERE singleton=1)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        let mut event: serde_json::Value = serde_json::from_str(&payload)?;
+        event["data"]
+            .as_object_mut()
+            .context("genesis data")?
+            .remove("fresh_tenant")
+            .context("native creation")?;
+        let payload = serde_json::to_string(&event)?;
+        let hash = crate::audit::event_codec::digest(seq, &received, &previous, &payload);
+        db.execute(
+            "UPDATE events SET payload=?1,hash=?2 WHERE seq=?3",
+            rusqlite::params![payload, hash, seq],
+        )?;
+        db.execute(
+            "UPDATE control_meta SET genesis_hash=?1 WHERE singleton=1",
+            [&hash],
+        )?;
+    }
+    let db = open_file(&lost, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let origin = crate::audit::fresh_tenant::native16_origin(&db)
+        .err()
+        .context("a lost native origin was read")?;
+    assert_eq!(
+        origin.downcast_ref(),
+        Some(&crate::audit::fresh_tenant::Native16OriginFailure::Missing)
+    );
+    let admission = review_authority::require_owned_format(&db, 16)
+        .err()
+        .context("a Store16 without native origin was admitted")?;
+    assert_eq!(
+        admission.downcast_ref(),
+        Some(&review_authority::ReviewAuthorityFailure::Required)
+    );
+    let retained = review_authority::require_retained_owned_format(&db, 16)
+        .err()
+        .context("a retained Store16 lost its origin unnoticed")?;
+    assert_eq!(
+        retained.downcast_ref(),
+        Some(&review_authority::ReviewAuthorityFailure::Mismatch)
+    );
     Ok(())
 }
 

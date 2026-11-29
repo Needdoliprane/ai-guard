@@ -196,27 +196,44 @@ impl TenantOrigin {
 pub(in crate::audit) fn inherited_format(db: &Connection) -> anyhow::Result<i64> {
     let physical: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if physical == 16 {
-        let (creation, _) = read_creation(db)?.context("missing native format16 origin")?;
-        anyhow::ensure!(
-            matches!(creation.profile, FreshTenantProfile::Store16(_)),
-            "format16 differs from the initial tenant profile"
-        );
+        native16_origin(db)?;
         return Ok(15);
     }
     Ok(physical)
 }
 
+/// Why a physical Store16 has no admissible native origin. Any other error
+/// of the genesis read (a broken chained digest, a divergent prefix) keeps
+/// its own diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::audit) enum Native16OriginFailure {
+    /// The chained genesis records no native tenant creation.
+    Missing,
+    /// The native creation selected the Store15 profile.
+    Store15Profile,
+}
+
+impl std::fmt::Display for Native16OriginFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "missing native format16 origin",
+            Self::Store15Profile => "format16 differs from the initial tenant profile",
+        })
+    }
+}
+
+impl std::error::Error for Native16OriginFailure {}
+
 /// The first receipt and the E2 limits committed by the genesis of a native
-/// Store16. A Store15 profile or a source without native origin is refused.
+/// Store16. A Store15 profile or a source without native origin is refused
+/// with a typed `Native16OriginFailure`.
 pub(in crate::audit) fn native16_origin(
     db: &Connection,
 ) -> anyhow::Result<(AuthorityReceiptV1, Source16EgressLimitsV1)> {
-    let (creation, first) = read_creation(db)?.context("missing native format16 origin")?;
+    let (creation, first) = read_creation(db)?.ok_or(Native16OriginFailure::Missing)?;
     match creation.profile {
         FreshTenantProfile::Store16(limits) => Ok((first, limits)),
-        FreshTenantProfile::Store15 => {
-            anyhow::bail!("format16 differs from the initial tenant profile")
-        }
+        FreshTenantProfile::Store15 => Err(Native16OriginFailure::Store15Profile.into()),
     }
 }
 
