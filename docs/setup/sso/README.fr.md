@@ -8,10 +8,57 @@ La recette sur le candidat daté vérifie un gateway SQLite natif en loopback
 et une identité locale nominative. Pour commencer,
 créer une source privée neuve avec `human-sources initialize-native`.
 Le CLI `up --initialize-new` prépare séparément un projet Compose neuf
-et un volume vide. Les profils Compose Docker et Podman restent à
-qualifier. L’activation de Keycloak ou d’un autre fournisseur OIDC
-appartient à une recette distincte de la V1 native.
-[Accès local SQLite](../identity/README.fr.md#native-sqlite-v1) · [Compose](../local/README.fr.md#créer-la-configuration-de-la-pile) · [Recette datée](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
+et un volume vide. Docker Desktop et Podman rootless ont validé ce parcours
+SQLite local. Keycloak et les autres fournisseurs OIDC se qualifient
+séparément.
+[Accès local SQLite](../identity/README.fr.md#native-sqlite-v1) · [Compose](../local/README.fr.md#créer-la-configuration-de-la-pile) · [Recette datée](../../engineering/VALIDATION.md#29-novembre-2026--installation-et-réouverture-sqlite-sur-docker-et-podman)
+
+## Préparer la V1 native avec un fournisseur HTTPS approuvé
+
+Utilisez un manifeste Setup fermé de version 2 avec l’issuer exact, les
+clients publics Web et CLI, le plan fini de capacité d’authentification et
+les appartenances approuvées. Fournissez la chaîne d’AC publique du
+fournisseur dans le champ `ca_bundle_pem`, au format PEM contenant
+uniquement des certificats. Le profil natif HTTPS crée un Store15 SQLite
+par tenant et un audit Auth5 distinct pour la même installation.
+
+Exécutez la préparation avec l’UID de contrôle de confiance et une
+destination neuve sous un répertoire privé existant. Conservez les
+mêmes chemins absolus et le même UID à chaque démarrage du gateway,
+y compris dans un conteneur.
+
+```sh
+AIGUARD_BIN="/absolute/path/to/agentsandbox"
+INSTALLATION="/absolute/private/ai-guard/new-installation"
+
+"$AIGUARD_BIN" setup prepare \
+  --input /absolute/private/ai-guard/approved-manifest.json \
+  --output-dir "$INSTALLATION"
+
+"$AIGUARD_BIN" gateway \
+  --listen 127.0.0.1:8787 \
+  --tenants-file "$INSTALLATION/tenants.json" \
+  --oidc-config "$INSTALLATION/oidc.json" \
+  --human-source-mode owned_sources \
+  --human-sources-manifest "$INSTALLATION/closure/manifest.json" \
+  --human-credentials-envelope "$INSTALLATION/technical-credentials.json" \
+  --human-control-config-revision 1 \
+  --human-oidc-mapping-revision 1
+```
+
+Gardez ensemble les fichiers préparés et le répertoire `closure` publié.
+Avant publication, une préparation interrompue reste incomplète même
+si `completion.json` est présent à la racine. Conservez ce répertoire
+pour le diagnostic et choisissez une nouvelle destination.
+Gateway arrêté, la commande
+`setup resume --recovery-dir "$INSTALLATION" --confirm-control-stopped`
+vérifie la publication retenue.
+
+Le manifeste publié lie les deux révisions numériques initiales à `1`.
+La révision du mapping fournisseur dans le manifeste d’entrée reste une
+chaîne distincte. La disponibilité du fournisseur, la confiance du
+navigateur et la connexion réelle Web et CLI se qualifient séparément
+sur le fournisseur sélectionné.
 
 ## Référence SSO et procédures historiques
 
