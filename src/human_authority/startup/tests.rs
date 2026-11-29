@@ -1044,3 +1044,80 @@ fn native_store16_preflight_bounds_projection_cells_and_excess_rows_before_writi
     }
     Ok(())
 }
+
+#[test]
+fn native_store16_preflight_bounds_supervision_genesis_and_extra_arm() -> Result<()> {
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 1,
+        max_retained_flows: 2,
+    };
+    for extra_arm in [false, true] {
+        let (_temporary, directory) = private_directory()?;
+        let source = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
+        let selected = BTreeMap::from([(source.source_id, limits)]);
+        let path = source.storage_binding.path();
+        let union = StartupTestUnion::new(&directory, vec![source], None)?;
+        let preflight = || -> Result<anyhow::Error> {
+            HumanOwnedStartupBundle::open_native_sqlite_with_limits(union.request()?, &selected)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("SQLite16 preflight returned a writer"))
+        };
+        assert_eq!(
+            preflight()?.downcast_ref(),
+            Some(&NativeStore16StartupRefusal::WriterUnavailable)
+        );
+        let open_fixture = || {
+            Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+        };
+        if extra_arm {
+            let mut fixture = open_fixture()?;
+            let tx = fixture.transaction()?;
+            Store::append_native16_worker_admission_for_test(&tx)?;
+            tx.commit()?;
+            fixture.close().map_err(|(_, error)| error)?;
+            assert_eq!(
+                preflight()?.downcast_ref(),
+                Some(&NativeStore16StartupRefusal::WriterUnavailable)
+            );
+        }
+        let head = store16_head(&path)?;
+        let fixture = open_fixture()?;
+        fixture.pragma_update(None, "foreign_keys", true)?;
+        let refusal = if extra_arm {
+            // The row has real fixture parents. Its payload would exceed the
+            // connection's byte limit if read before the row-count check.
+            assert_eq!(
+                fixture.execute(
+                    "INSERT INTO execution_arms(arm_id,worker_id,attempt_id,subject_key,input_hash,payload_json,event_seq)
+                     SELECT w.admission_operation_id,w.worker_id,a.attempt_id,'fixture',?1,?2,w.last_event_seq
+                     FROM workers w JOIN worker_attempts a ON a.worker_id=w.worker_id",
+                    rusqlite::params!["ab".repeat(32), "x".repeat(512 * 1024)],
+                )?,
+                1
+            );
+            "supervision projection differs from audit: execution_arms"
+        } else {
+            let wide_hash = "é".repeat(64);
+            assert_eq!(wide_hash.len(), 128);
+            assert_eq!(
+                fixture.execute(
+                    "UPDATE supervision_meta SET genesis_hash=?1 WHERE singleton=1",
+                    [wide_hash],
+                )?,
+                1
+            );
+            "native E2 supervision genesis projection has invalid storage bounds"
+        };
+        fixture.close().map_err(|(_, error)| error)?;
+        let before = fixture_directory_entries(&directory)?;
+        let error = preflight()?;
+        assert_eq!(error.to_string(), refusal);
+        assert!(error.downcast_ref::<rusqlite::Error>().is_none());
+        assert_eq!(fixture_directory_entries(&directory)?, before);
+        assert_eq!(store16_head(&path)?, head);
+    }
+    Ok(())
+}

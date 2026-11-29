@@ -254,7 +254,7 @@ pub(super) fn initialize_genesis(
 /// Reconstruct every column and row from the authenticated audit, never repair it.
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    validate_projections(db, version, None)
+    validate_projections(db, version, None, false)
 }
 
 /// The constructor replays the inherited ledger before the first flow event.
@@ -263,13 +263,14 @@ pub(super) fn validate_fresh_inherited_prefix(
     origin: &fresh_tenant::FreshTenantOrigin,
 ) -> anyhow::Result<()> {
     fresh_tenant::verify_first_receipt(tx, origin.first_receipt())?;
-    validate_projections(tx, fresh_tenant::inherited_format(tx)?, None)
+    validate_projections(tx, fresh_tenant::inherited_format(tx)?, None, false)
 }
 
 fn validate_projections(
     db: &Connection,
     version: i64,
     native_e2: Option<&AuthorityReceiptV1>,
+    bound_supervision: bool,
 ) -> anyhow::Result<()> {
     if version == 1 {
         return Ok(());
@@ -338,7 +339,7 @@ fn validate_projections(
         );
     let mut workers: BTreeMap<String, WorkerV1> = BTreeMap::new();
     let mut cleanup_history = owned_cleanup::History::default();
-    let mut overlay = supervision::Replay::new(db, version, namespace.clone())?;
+    let mut overlay = supervision::Replay::new(db, version, namespace.clone(), bound_supervision)?;
     let mut statement=db.prepare("SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE seq>?1 AND kind GLOB 'control.*' ORDER BY seq")?;
     for stored in statement.query_map([genesis_seq], row_event)? {
         let stored = stored?;
@@ -861,6 +862,14 @@ pub(in crate::audit) fn verify_native16_projection_rows(
     tx: &Transaction<'_>,
     genesis: &AuthorityReceiptV1,
 ) -> anyhow::Result<()> {
+    replay_native16_projections(tx, genesis, true)
+}
+
+fn replay_native16_projections(
+    tx: &Transaction<'_>,
+    genesis: &AuthorityReceiptV1,
+    bound_supervision: bool,
+) -> anyhow::Result<()> {
     // The inherited replay dispatches on canonical, case-sensitive names.
     let kinds: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM events WHERE lower(kind)='control'
@@ -869,7 +878,12 @@ pub(in crate::audit) fn verify_native16_projection_rows(
         |row| row.get(0),
     )?;
     invalid(kinds)?;
-    validate_projections(tx, fresh_tenant::inherited_format(tx)?, Some(genesis))?;
+    validate_projections(
+        tx,
+        fresh_tenant::inherited_format(tx)?,
+        Some(genesis),
+        bound_supervision,
+    )?;
     let early_worker: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM worker_mutations WHERE event_seq<=?1)",
         [genesis.seq],
@@ -900,7 +914,8 @@ impl<'view, 'db> Native16WorkerHistory<'view, 'db> {
         limits: Source16EgressLimitsV1,
     ) -> anyhow::Result<Self> {
         let genesis = control16_catalog::suffix::verified_audit_prefix(tx, first, limits)?;
-        verify_native16_inherited_projections(tx, &genesis)?;
+        invalid(tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Read)?;
+        replay_native16_projections(tx, &genesis, false)?;
         let anchor = review_authority::replay(tx)?.anchor;
         Ok(Self {
             tx,
