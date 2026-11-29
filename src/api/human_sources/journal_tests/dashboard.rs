@@ -156,7 +156,8 @@ async fn owned_dashboard_events_metadata_forwards_exact_get_without_identity_pro
         ("GET", noncanonical),
         ("GET", format!("/api/human/events/{event}")),
         ("GET", "/api/v1/human/export".to_owned()),
-        ("GET", "/api/v1/human/stream".to_owned()),
+        ("GET", "/api/v1/human/stream?view=content".to_owned()),
+        ("HEAD", "/api/v1/human/stream".to_owned()),
     ] {
         let before = snapshot(&database);
         let response = dashboard
@@ -180,6 +181,45 @@ async fn owned_dashboard_events_metadata_forwards_exact_get_without_identity_pro
         assert_eq!(snapshot(&database), before);
     }
     assert_eq!(calls.load(Ordering::SeqCst), calls_before);
+
+    // The metadata stream is relayed once. From its start it delivers the
+    // authorized history, metadata only, after one durable `stream` receipt.
+    use futures_util::StreamExt;
+    let before = snapshot(&database);
+    let response = dashboard
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/api/v1/human/stream?view=metadata&limit=10")
+                .header("authorization", format!("Bearer {}", Fixture::bearer("B")))
+                .header("x-aiguard-context", &context)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut text = String::new();
+    let delivered = |text: &str| {
+        text.find("event: human_audit")
+            .is_some_and(|start| text[start..].contains("\n\n"))
+    };
+    while !delivered(&text) {
+        let chunk = tokio::time::timeout(Duration::from_secs(20), body.next())
+            .await
+            .expect("the first authorized batch is relayed")
+            .expect("the relayed stream stays open")
+            .unwrap();
+        text.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(text.contains(&event), "{text}");
+    assert!(!text.contains("synthetic-private-journal-content"));
+    assert_eq!(snapshot(&database).0, before.0 + 1);
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+    drop(body);
+    // Without a standing context the upstream stream ends at its next poll,
+    // so the gateway connection drains before the graceful shutdown.
+    state.human.close_contexts();
     server.close().await;
 }
 

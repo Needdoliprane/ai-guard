@@ -479,7 +479,7 @@ AI_GUARD_OWNED_BROWSER_ARTIFACTS="$QA_TMP/artifacts" \
   node front/tests/browser_owned_snapshot.mjs
 ```
 
-La fixture utilise une vraie migration Store15 et le gateway Rust sur loopback. Le propriétaire de la session voit le remplacement de la politique puis la demande de révocation après un rafraîchissement. Le second compte n’a aucun partage de cette session. Les reçus des mutations et des lectures sont vérifiés dans SQLite. Les données sont synthétiques et la politique ne lance aucune connexion. Le dossier privé contient le verdict et les captures assainies si une assertion échoue sur le dashboard authentifié.
+La fixture utilise une vraie migration Store15 et le gateway Rust sur loopback. Le propriétaire de la session voit le remplacement de la politique, puis la demande de révocation arrive en direct dans le Journal, sans nouvelle lecture ni réouverture du flux ; un rafraîchissement explicite relit ensuite les deux entrées. Le second compte n’a aucun partage de cette session. Les reçus des mutations et des lectures sont vérifiés dans SQLite. Les données sont synthétiques et la politique ne lance aucune connexion. Le dossier privé contient le verdict et les captures assainies si une assertion échoue sur le dashboard authentifié.
 
 ## Vérifier les profils locaux de Qwen et Keycloak
 

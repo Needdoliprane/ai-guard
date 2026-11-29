@@ -1,5 +1,5 @@
 //! `GET /human/events/recent`: the newest authorized events first.
-//! Legacy retains its sealed stream start; owned metadata is snapshot-only.
+//! The first page seals the stream start strictly after its snapshot bound.
 //!
 //! Additive read. It reuses the context, authorization, redaction, byte
 //! bounds and traversal budget of the other human pages, and the existing
@@ -28,14 +28,11 @@ pub(super) struct HumanRecentEventPageV1 {
     /// Older authorized events exist below this page.
     has_more: bool,
     next_cursor: Option<String>,
-    /// Legacy first page only: accepted by `/human/stream` with exactly the same
+    /// First page only: accepted by `/human/stream` with exactly the same
     /// `limit`, `view` and resource; the stream starts strictly after the
-    /// snapshot bound of this page. No audit position is exposed.
+    /// snapshot bound of this page. No audit position is exposed. The owned
+    /// profile streams metadata only; its content, detail and export stay closed.
     live_cursor: Option<String>,
-    /// The current owned metadata profile keeps content/detail/export/SSE
-    /// closed. This descriptive marker grants no permission. Legacy omits it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stream_mode: Option<&'static str>,
     read_receipt: HumanReadReceiptV1,
 }
 
@@ -60,8 +57,7 @@ fn recent_sync(
     query: &PageQuery,
 ) -> ApiResult<Json<HumanRecentEventPageV1>> {
     let (context, tenant, scope) = selected_context(state, proof, headers)?;
-    // The legacy live position is bound to the stream query. Merely deriving
-    // this query key creates no stream cursor or stream capability in owned.
+    // The live position is bound to the stream query of the same selection.
     let stream_key = query.key(Traversal::Stream)?;
     let key = RecentKey {
         route: "human_events_recent_v1",
@@ -121,7 +117,7 @@ fn recent_sync(
     if owned_profile {
         selected_context(state, proof, headers)?;
     }
-    let live = if first && !owned_profile {
+    let live = if first {
         let mut live = context.start(&stream_key, None).map_err(state_failure)?;
         live.after_event = page.upper_event;
         live.upper_event = None;
@@ -143,7 +139,6 @@ fn recent_sync(
         // counted against the traversal budget before any cursor is sealed.
         next_cursor: page.has_more.then(placeholder).flatten(),
         live_cursor: live.as_ref().and_then(|_| placeholder()),
-        stream_mode: owned_profile.then_some("snapshot_only"),
         read_receipt: page.receipt,
     };
     let size = serde_json::to_vec(&body)

@@ -1142,6 +1142,8 @@ const OWNED_HUMAN_GET_PATHS: &[&str] = &[
     "/api/v1/human/identity",
     "/api/v1/human/owned/brokers",
     "/api/v1/human/resources",
+    // Metadata only; the handler refuses content before any stream admission.
+    "/api/v1/human/stream",
     "/api/v1/human/summary",
     "/api/v1/human/workers",
 ];
@@ -1384,6 +1386,7 @@ pub(super) async fn route_gate(
                 .any(|source| source.descriptor().required_format == 15)
         || request.method() == "GET"
             && (OWNED_HUMAN_GET_PATHS.contains(&path)
+                && (path != "/api/v1/human/stream" || human::owned_stream_query(request.uri()))
                 || matches!(
                     template,
                     Some(HUMAN_EVENT_DETAIL_PATH | HUMAN_SESSION_CONVERSATION_PATH)

@@ -362,10 +362,11 @@ fn availability(operation: HumanOperationV1, facts: OperationFactsV1) -> Operati
     } else if facts.owned_profile
         && matches!(
             operation,
-            O::EventsReadContent | O::EventsExport | O::EventsStream | O::FederationRead
+            O::EventsReadContent | O::EventsExport | O::FederationRead
         )
     {
-        // Owned sources serve the two registries' metadata as separate reads.
+        // Owned sources serve event metadata (pages and stream) and the two
+        // registries' metadata as separate reads; content and export stay closed.
         A::ProfileUnavailable
     } else if requires_marker(operation) && !facts.human_rights_marker {
         A::MigrationRequired
@@ -524,11 +525,14 @@ mod tests {
         };
         let owned = catalogue(true);
         let legacy = catalogue(false);
-        assert_eq!(
-            entry(&owned, O::EventsReadMetadata).availability,
-            OperationAvailabilityV1::Available
-        );
-        for operation in [O::EventsReadContent, O::EventsExport, O::EventsStream] {
+        for operation in [O::EventsReadMetadata, O::EventsStream] {
+            assert_eq!(
+                entry(&owned, operation).availability,
+                OperationAvailabilityV1::Available,
+                "{operation:?} is served on the owned profile"
+            );
+        }
+        for operation in [O::EventsReadContent, O::EventsExport] {
             let owned = entry(&owned, operation);
             let legacy = entry(&legacy, operation);
             assert_eq!(owned.permission, OperationPermissionV1::Granted);

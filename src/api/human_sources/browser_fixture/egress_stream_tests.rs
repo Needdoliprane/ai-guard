@@ -1,0 +1,357 @@
+//! Owned metadata stream over the real Store15 and a real runtime owned writer.
+//!
+//! The session egress policy revocation is appended by the owned control route
+//! after the live start, so the stream delivers a genuinely new authorized
+//! event. Credentials, contexts and receipts are the gateway's own; no mock
+//! store, synthetic SSE frame or fixture page stands in for the gateway.
+use super::*;
+use crate::audit::HumanSourceAccess;
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode},
+};
+use futures_util::StreamExt;
+use tower::ServiceExt;
+
+const RECENT: &str = "/api/v1/human/events/recent?view=metadata&limit=10";
+const STREAM: &str = "/api/v1/human/stream?view=metadata&limit=10";
+
+async fn get(
+    router: &Router,
+    bearer: &str,
+    path: &str,
+    context: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = Request::get(path).header("authorization", format!("Bearer {bearer}"));
+    if let Some(context) = context {
+        request = request.header("x-aiguard-context", context);
+    }
+    let response = router
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 262_144)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn personal_context(router: &Router, bearer: &str) -> String {
+    let (status, identity) = get(router, bearer, "/api/v1/human/identity", None).await;
+    assert_eq!(status, StatusCode::OK, "{identity}");
+    identity["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|context| context["tenant_id"] == TENANT && context["mode"] == "personal")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn open(
+    router: &Router,
+    bearer: &str,
+    context: &str,
+    path: &str,
+) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header("authorization", format!("Bearer {bearer}"))
+                .header("x-aiguard-context", context)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// Complete SSE frames of one open response. Keep-alive comments are skipped.
+struct Frames {
+    body: axum::body::BodyDataStream,
+    buffer: String,
+}
+impl Frames {
+    fn new(response: axum::response::Response) -> Self {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("text/event-stream"))
+        );
+        Self {
+            body: response.into_body().into_data_stream(),
+            buffer: String::new(),
+        }
+    }
+    /// `Err` when no frame completed within the bound; `Ok(None)` at the end of the body.
+    async fn next(&mut self, within: Duration) -> Result<Option<(String, Value)>, ()> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if let Some(end) = self.buffer.find("\n\n") {
+                let frame = self.buffer[..end].to_owned();
+                self.buffer.drain(..end + 2);
+                let (mut event, mut data) = (None, String::new());
+                for line in frame.lines() {
+                    if let Some(value) = line.strip_prefix("event:") {
+                        event = Some(value.trim().to_owned());
+                    } else if let Some(value) = line.strip_prefix("data:") {
+                        data.push_str(value.trim_start());
+                    }
+                }
+                match event {
+                    Some(event) => return Ok(Some((event, serde_json::from_str(&data).unwrap()))),
+                    None => continue,
+                }
+            }
+            match tokio::time::timeout_at(deadline, self.body.next()).await {
+                Err(_) => return Err(()),
+                Ok(None) => return Ok(None),
+                Ok(Some(chunk)) => self
+                    .buffer
+                    .push_str(std::str::from_utf8(&chunk.unwrap()).unwrap()),
+            }
+        }
+    }
+}
+
+fn stream_receipts(database: &rusqlite::Connection) -> i64 {
+    database
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind='control.identity.access' AND json_extract(payload,'$.data.action')='stream'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Revokes one local credential through the existing scoped writer, as the
+/// offline operator would. The open streams poll under nonblocking read epochs.
+async fn revoke_credential(state: &GatewayState, bearer: &str) {
+    let owned = state.owned_human.as_ref().unwrap();
+    let index = state
+        .tenants
+        .iter()
+        .position(|tenant| tenant.tenant_id == TENANT)
+        .unwrap();
+    let store = state.tenants[index].store.sqlite().unwrap();
+    let digest: [u8; 32] = Sha256::digest(bearer.as_bytes()).into();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let epoch = loop {
+        if let Ok(epoch) = owned.owner.try_write_epoch() {
+            break epoch;
+        }
+        assert!(Instant::now() < deadline, "write epoch stayed busy");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let access = HumanSourceAccess::write(&epoch, &owned.sources[index]).unwrap();
+    let mut binding = store
+        .local_credential_binding_scoped(&access, &digest)
+        .unwrap()
+        .unwrap();
+    let expected_revision = binding.revision;
+    binding.revision += 1;
+    binding.active = false;
+    store
+        .mutate_identity_scoped(
+            &epoch,
+            &owned.sources[index],
+            &mutation(IdentityChangeV1::Credential {
+                expected_revision,
+                binding,
+            }),
+        )
+        .unwrap();
+    drop(access);
+    drop(epoch);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_closes_on_revocation() {
+    let resource = ResourceRefV1 {
+        kind: ResourceKindV1::Session,
+        resource_id: Uuid::new_v4().to_string(),
+    };
+    let declared = resource.resource_id.clone();
+    let mut files = Store::owned_control_fixture_with_legacy_setup_for_test(15, move |store| {
+        // A grant needs a preceding event for its exact Session.
+        let mut event = Event::new("fixture.egress-stream-session");
+        event.session_id = Some(declared);
+        event.source = "fixture".into();
+        event.provenance = "declared".into();
+        event.coverage = "generic".into();
+        store.append(event).unwrap();
+    });
+    let (bundle, credentials, tokens) = files.take_startup();
+    let (owner, reader) = provision_humans(&bundle, &resource).unwrap();
+    let descriptor = bundle
+        .owner
+        .closure()
+        .sources
+        .iter()
+        .find(|source| source.tenant_id.as_deref() == Some(TENANT))
+        .unwrap();
+    let database = descriptor.storage_binding.path();
+    let scope =
+        EgressPolicyExpectedScopeV1::new(TENANT, &descriptor.durable_namespace_id.to_string())
+            .unwrap();
+    let runner = tokens
+        .iter()
+        .find(|(tenant, _, _)| tenant == TENANT)
+        .map(|(_, runner, _)| runner.clone())
+        .unwrap();
+    let state = GatewayState::for_owned_human_sources(
+        bundle,
+        credentials,
+        tokens,
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap();
+    let mut servers = Servers::new(&state).unwrap();
+    let gateway = servers.bind(gateway_router(state.clone())).await.unwrap();
+    let client = AuditClient::new(&format!("http://{gateway}"), &runner).unwrap();
+    let mut receipts = Vec::new();
+    let revoke = install_policies(&client, &scope, &resource, &mut receipts)
+        .await
+        .unwrap();
+    let router = gateway_router(state.clone());
+    let owner_context = personal_context(&router, &owner).await;
+    let reader_context = personal_context(&router, &reader).await;
+
+    // Each first page seals its own live start after its snapshot bound.
+    let (status, page) = get(&router, &owner, RECENT, Some(&owner_context)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.get("stream_mode").is_none());
+    let listed: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["metadata"]["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        listed.contains(&receipts[1].event_id()),
+        "session policy listed"
+    );
+    assert!(
+        !listed.contains(&receipts[0].event_id()),
+        "tenant policy has no session"
+    );
+    let owner_live = page["live_cursor"].as_str().unwrap().to_owned();
+    let (status, reader_page) = get(&router, &reader, RECENT, Some(&reader_context)).await;
+    assert_eq!(status, StatusCode::OK, "{reader_page}");
+    assert!(reader_page["items"].as_array().unwrap().is_empty());
+    let reader_live = reader_page["live_cursor"].as_str().unwrap().to_owned();
+
+    let connection = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let before = stream_receipts(&connection);
+    // A content stream closes before any stream capacity or Store read.
+    let response = open(
+        &router,
+        &owner,
+        &owner_context,
+        "/api/v1/human/stream?view=content&limit=10",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let mut owner_stream = Frames::new(
+        open(
+            &router,
+            &owner,
+            &owner_context,
+            &format!("{STREAM}&cursor={owner_live}"),
+        )
+        .await,
+    );
+    let mut reader_stream = Frames::new(
+        open(
+            &router,
+            &reader,
+            &reader_context,
+            &format!("{STREAM}&cursor={reader_live}"),
+        )
+        .await,
+    );
+    // No replay of the page already read, and an empty poll records nothing.
+    assert!(
+        owner_stream
+            .next(Duration::from_millis(2_500))
+            .await
+            .is_err()
+    );
+    assert_eq!(stream_receipts(&connection), before);
+
+    let revoked = client.egress_revoke_policy(&revoke).await.unwrap();
+    assert_eq!(revoked.state(), EgressPolicyStateV1::RevokeRequested);
+    let (event, batch) = owner_stream
+        .next(Duration::from_secs(30))
+        .await
+        .expect("the new session event is delivered")
+        .expect("the stream stays open");
+    assert_eq!(event, "human_audit", "{batch}");
+    assert_eq!(batch["view"], "metadata");
+    assert_eq!(batch["context_id"], owner_context.as_str());
+    let items = batch["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{batch}");
+    assert_eq!(items[0]["metadata"]["id"], revoked.event_id());
+    assert_eq!(items[0]["metadata"]["kind"], REVOKE_REQUESTED);
+    assert_eq!(
+        items[0]["metadata"]["resource"]["resource_id"],
+        resource.resource_id.as_str()
+    );
+    assert!(items[0]["content"].is_null());
+    assert_eq!(
+        stream_receipts(&connection),
+        before + 1,
+        "exactly the delivered batch has a durable stream receipt"
+    );
+    // The reader holds no grant on this session: nothing reaches its stream.
+    assert!(
+        reader_stream
+            .next(Duration::from_millis(2_500))
+            .await
+            .is_err()
+    );
+    assert_eq!(stream_receipts(&connection), before + 1);
+
+    // A revoked credential ends the open stream with its refusal, then EOF.
+    revoke_credential(&state, &owner).await;
+    let (event, refusal) = owner_stream
+        .next(Duration::from_secs(30))
+        .await
+        .expect("the revocation is observed by the next poll")
+        .expect("the refusal precedes the end of the stream");
+    assert_eq!(event, "error", "{refusal}");
+    assert!(refusal["error"]["code"].is_string(), "{refusal}");
+    assert!(refusal.get("items").is_none());
+    assert!(
+        matches!(owner_stream.next(Duration::from_secs(5)).await, Ok(None)),
+        "the stream ends after its refusal"
+    );
+    let response = open(
+        &router,
+        &owner,
+        &owner_context,
+        &format!("{STREAM}&cursor={owner_live}"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(stream_receipts(&connection), before + 1);
+    drop(owner_stream);
+    drop(reader_stream);
+    drop(router);
+    servers.close().await.unwrap();
+}

@@ -2,7 +2,7 @@ import { button, el, icon } from "./dom.ts";
 import { formatDate } from "./model.ts";
 import { HumanApiClient, HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { HumanContractError, hasCanonicalEventId } from "./human-model.ts";
-import { ADMIN_DESTINATIONS, accessExplanation, adminDestinationState, can, destinationState } from "./access-model.ts";
+import { ADMIN_DESTINATIONS, accessExplanation, adminDestinationState, can, destinationState, grantedUnavailable } from "./access-model.ts";
 import type { AdminDestination } from "./access-model.ts";
 import { ConfigurationView, MembershipsView, UsageView } from "./admin-views.ts";
 import "./overview.css";
@@ -430,6 +430,9 @@ export class HumanDashboard {
   /** The content view also needs the per-resource content permission returned with the resource. */
   #canContent() { return can(this.#context, "events_read_content"); }
   #canExport() { return can(this.#context, "events_export"); }
+  /** Granted by the context but not served by the adopted source profile: the catalogue says so, not a page marker. */
+  #contentUnserved() { return this.#snapshotOnly() || grantedUnavailable(this.#context, "events_read_content") !== null; }
+  #exportUnserved() { return this.#snapshotOnly() || grantedUnavailable(this.#context, "events_export") !== null; }
   #canBrokers() { return can(this.#context, "brokers_read"); }
   #purgeBrokers() {
     this.#brokerGeneration++; this.#brokerAbort.abort(); this.#brokerAbort = new AbortController(); this.#brokers = readState();
@@ -1408,7 +1411,10 @@ export class HumanDashboard {
     const state = this.#resources;
     return el("section", "panel human-resource-panel", el("div", "panel-heading", el("div", "", el("h2", "", "Ressources de ce contexte"),
       el("p", "", "Source : registre des droits explicites du contrôle. Une page n’est pas un total du tenant et le journal n’est pas un inventaire runtime."))),
-      this.#snapshotOnly() ? el("p", "muted", "Contenu et export indisponibles pour ce profil : seules les métadonnées sont disponibles. Les droits accordés à vos ressources restent distincts de cette limite.") : null,
+      this.#contentUnserved() || this.#exportUnserved() ? el("p", "muted", this.#contentUnserved() && this.#exportUnserved() ?
+        "Contenu et export indisponibles pour ce profil : seules les métadonnées sont disponibles. Les droits accordés à vos ressources restent distincts de cette limite." :
+        this.#contentUnserved() ? "Contenu indisponible pour ce profil. Les droits accordés à vos ressources restent distincts de cette limite." :
+          "Export indisponible pour ce profil. Les droits accordés à vos ressources restent distincts de cette limite.") : null,
       this.#status(state), state.error ? this.#error(state.error, () => { void this.#loadResources(); }) : "",
       this.#streamError ? this.#error(this.#streamError, () => this.#startStream()) : "",
       !state.value ? empty(state.loading ? "Chargement des ressources…" : "Ressources inconnues", "La lecture doit réussir avant de conclure sur ce contexte.") :
@@ -1424,7 +1430,7 @@ export class HumanDashboard {
                 if (this.#mode === "resources" && this.#resources.value?.items.includes(item) && this.#canReadConversation(item))
                   this.#openView("sessions", item.resource.resource_id);
               }) : null,
-              badge(item.permissions.export ? this.#snapshotOnly() ? "Droit d’export accordé · indisponible pour ce profil" : "Export autorisé selon la projection" : "Export non autorisé"),
+              badge(item.permissions.export ? this.#exportUnserved() ? "Droit d’export accordé · indisponible pour ce profil" : "Export autorisé selon la projection" : "Export non autorisé"),
               // Delegated sharing: offered in the administration context when the catalogue grants and serves grants_manage.
               this.#context?.mode === "administration" && delegationOffers(this.#context).grants && this.#delegatedChange.phase === null ?
                 action("Gérer les partages", `resource-grants-${index}`, () => this.#editGrant(item.resource)) : null)))),
@@ -1476,7 +1482,7 @@ export class HumanDashboard {
       state.error ? this.#error(state.error, () => { void this.#loadEvents(); }) : "",
       state.error && selection.view === "content" ? el("div", "", el("p", "muted", "Le contenu n’a pas été lu. Vous pouvez demander les métadonnées depuis Ressources."),
         action("Revenir aux ressources", "human-content-resources", () => this.#openView("resources"))) : null,
-      this.#snapshotOnly() ? el("p", "muted", "Métadonnées uniquement pour ce profil. Le contenu et l’export sont indisponibles.") : null,
+      this.#contentUnserved() && this.#exportUnserved() ? el("p", "muted", "Métadonnées uniquement pour ce profil. Le contenu et l’export sont indisponibles.") : null,
       state.value?.archived_through_seq ? el("p", "notice notice-info retention-notice",
         `Historique archivé hors ligne jusqu’à l’événement n° ${state.value.archived_through_seq} : les événements retirés de la base vivante n’apparaissent ni dans ce journal ni dans ses exports. Leur vérification exige les archives de l’opérateur.`) : null,
       !state.value ? empty(state.loading ? "Chargement des événements…" : "Événements inconnus", "Une lecture absente ou refusée ne constitue pas une absence d’activité.") :
@@ -1577,7 +1583,8 @@ export class HumanDashboard {
     // Two server facts: the context offers the export operation, and this resource grants its own export.
     const offered = this.#canExport();
     const permitted = !!this.#selection?.item.permissions.export;
-    const covered = !this.#snapshotOnly();
+    // A granted export the profile does not serve is named as such, never as a missing grant.
+    const covered = !this.#exportUnserved();
     const status = el("p", "human-export-status", this.#exporting ? `${this.#exportPages} page(s) reçue(s), ${this.#exportBytes} octets · export encore partiel, aucun téléchargement.` : this.#exportMessage);
     status.setAttribute("role", "status");
     return el("section", "human-export", el("h3", "", "Exporter cette sélection"),
@@ -1586,7 +1593,7 @@ export class HumanDashboard {
         !covered || !offered || !permitted || this.#exporting || this.#resourceStreamAwaitingAccess()),
       this.#exporting ? action("Annuler l’export", "human-export-cancel", () => this.#exportAbort.abort()) : null,
       !covered ? el("p", "muted", "Export indisponible pour ce profil, même lorsque le droit d’export est accordé.") : null,
-      !offered ? el("p", "muted", "Ce contexte n’offre pas l’opération events_export : aucun export n’est émis.") : null,
+      !offered && covered ? el("p", "muted", "Ce contexte n’offre pas l’opération events_export : aucun export n’est émis.") : null,
       !permitted ? el("p", "muted", "Le contrôle n’accorde pas le droit d’export pour cette ressource.") : null, status);
   }
   async #export() {

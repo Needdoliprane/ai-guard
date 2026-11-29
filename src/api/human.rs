@@ -1869,6 +1869,12 @@ async fn export(
 ) -> ApiResult<Json<HumanPageV1<HumanEventItemV1>>> {
     event_page(proof, state, headers, query, None, true).await
 }
+/// The owned stream admits the metadata view only. A content (or unreadable)
+/// stream query closes before authentication, context or any Store read.
+pub(super) fn owned_stream_query(uri: &axum::http::Uri) -> bool {
+    Query::<PageQuery>::try_from_uri(uri)
+        .is_ok_and(|Query(query)| matches!(query.view, None | Some(HumanReadViewV1::Metadata)))
+}
 pub(super) fn owned_event_detail_query(uri: &axum::http::Uri) -> bool {
     Query::<PageQuery>::try_from_uri(uri).is_ok_and(|Query(query)| {
         !query.has_event_detail_filters()
@@ -2013,6 +2019,14 @@ async fn stream(
         })
         .await?;
     let key = query.key(Traversal::Stream)?;
+    // The owned profile streams metadata only, from the proof's own source.
+    // Content stays closed before any stream capacity or Store read is taken.
+    if state.owned_human.is_some()
+        && (key.view != HumanReadViewV1::Metadata
+            || !matches!(proof.source, HumanProofSource::Local(_)))
+    {
+        return Err(super::human_sources::unavailable());
+    }
     let mut cursor = context
         .start(&key, query.cursor.as_deref())
         .map_err(state_failure)?;
@@ -2082,19 +2096,50 @@ fn stream_poll(
         export: false,
         stream: true,
     };
-    let poll = tenant
-        .store
-        .sqlite_api()?
-        .human_events(
+    let poll = if let Some(owned) = &state.owned_human {
+        // Owned metadata only: the proof's own retained source, under its
+        // scoped read. The Store revalidates the scope in the same checked
+        // transaction and records a `stream` receipt only for a delivered batch.
+        let HumanProofSource::Local(source) = proof.source else {
+            return Err(super::human_sources::unavailable());
+        };
+        if key.view != HumanReadViewV1::Metadata {
+            return Err(super::human_sources::unavailable());
+        }
+        owned.events(
+            source,
+            tenant.store.sqlite_api()?,
             scope,
             &filter,
             cursor.after_event,
             cursor.upper_event,
             key.limit,
             &proof.redactor,
-        )
-        .map_err(store_failure)?;
+        )?
+    } else {
+        tenant
+            .store
+            .sqlite_api()?
+            .human_events(
+                scope,
+                &filter,
+                cursor.after_event,
+                cursor.upper_event,
+                key.limit,
+                &proof.redactor,
+            )
+            .map_err(store_failure)?
+    };
     reauthenticate(state, proof)?;
+    if state.owned_human.is_some() {
+        // A context revoked or re-revisioned while the read ran publishes nothing.
+        let (current_context, _, current) = selected_context(state, proof, headers)?;
+        if !Arc::ptr_eq(context, &current_context)
+            || current.authorization_revision() != scope.authorization_revision()
+        {
+            return Err(context_failure("context_revoked"));
+        }
+    }
     let Some(page) = poll.page else {
         cursor.after_event = poll.after_event;
         cursor.upper_event = None;

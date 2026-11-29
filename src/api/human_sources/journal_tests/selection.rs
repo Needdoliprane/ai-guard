@@ -74,7 +74,7 @@ async fn owned_events_metadata_cursor_is_query_bound() {
 
 #[tokio::test]
 async fn owned_events_metadata_refuses_unadopted_views_and_routes() {
-    // Keep content, live, export and HEAD outside the owned metadata routes.
+    // Keep content, content live, export and HEAD outside the owned metadata routes.
     let fixture = Fixture::new_owned();
     let event_id = seed_event(&fixture, "B", "owned-closed-b", fixture.principal());
     let state = state(&fixture);
@@ -98,7 +98,9 @@ async fn owned_events_metadata_refuses_unadopted_views_and_routes() {
         ("HEAD", "/api/v1/human/events".to_owned()),
         ("HEAD", format!("/api/v1/human/events/{event_id}")),
         ("GET", "/api/v1/human/export".to_owned()),
-        ("GET", "/api/v1/human/stream".to_owned()),
+        // The owned stream serves metadata only; content closes before the Store.
+        ("GET", "/api/v1/human/stream?view=content".to_owned()),
+        ("HEAD", "/api/v1/human/stream".to_owned()),
     ] {
         let request = axum::http::Request::builder()
             .method(method)

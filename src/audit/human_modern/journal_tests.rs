@@ -114,6 +114,7 @@ fn metadata_events_rejects_non_list_filters_before_read_audit() {
             },
             HumanEventFilterV1 {
                 stream: true,
+                event_id: Some(uuid::Uuid::new_v4().to_string()),
                 ..metadata()
             },
         ] {
@@ -149,6 +150,32 @@ fn metadata_events_rejects_non_list_filters_before_read_audit() {
             audit_head(&store.db.lock().unwrap()).unwrap().0,
             before.0 + 1
         );
+        // A metadata stream poll delivers the same authorized batch with its
+        // own receipt; an empty poll past the head records nothing.
+        let stream = HumanEventFilterV1 {
+            stream: true,
+            ..metadata()
+        };
+        let poll = store
+            .modern_human_events(access, &scope, &stream, 0, None, 25, &Redactor::new(vec![]))
+            .unwrap();
+        assert_eq!(poll.page.unwrap().items.len(), 2);
+        let head = audit_head(&store.db.lock().unwrap()).unwrap();
+        assert_eq!(head.0, before.0 + 2);
+        let idle = store
+            .modern_human_events(
+                access,
+                &scope,
+                &stream,
+                head.0,
+                None,
+                25,
+                &Redactor::new(vec![]),
+            )
+            .unwrap();
+        assert!(idle.page.is_none());
+        assert_eq!(idle.after_event, head.0);
+        assert_eq!(audit_head(&store.db.lock().unwrap()).unwrap(), head);
     });
 }
 
