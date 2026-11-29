@@ -3,7 +3,7 @@ use super::{
     MysqlCredentials, MysqlEndpoint, MysqlProbeError, broker_registry, connect_options, decision,
     driver_error,
     event_read::Selection,
-    identity, open_verified,
+    identity, open_verified, owned_authority,
     owned_origin::{
         MysqlOwnedPreparationRequest, OwnedAuditLock, OwnedAuditSource, verify_runtime_structure,
     },
@@ -12,14 +12,16 @@ use super::{
 };
 use crate::{
     audit::{
-        AuditCapacityFailureV1, AuditCapacityPolicyV1, AuditCapacityV1, EventQuery, Integrity,
-        MAX_EVENT_BATCH, RETIREMENT_RESUME_EVENT_KIND,
+        AuditCapacityFailureV1, AuditCapacityPolicyV1, AuditCapacityV1, AuthorityReceiptV1,
+        EventQuery, Integrity, MAX_EVENT_BATCH, RETIREMENT_RESUME_EVENT_KIND,
         capacity_policy::{PHYSICAL_BYTES, ReservedWrite},
         control_delivery_kind,
         decision_codec::{self, DecisionFailure},
         entities,
         event_codec::{digest, prepare_event},
-        overview, retirement_resume_record, supervision_admission, supervision_genesis,
+        overview,
+        owned_mysql_authority::{self, OwnedAuthoritySnapshotV1, OwnedIncarnationInputV1},
+        retirement_resume_record, supervision_admission, supervision_genesis,
         worker_admission::{self, ControlRecord},
         worker_transition,
         workload::projection::Change as WorkloadChange,
@@ -441,6 +443,27 @@ async fn require_transactional_schema(tx: &mut Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+/// One opening of an owned source, from its retained closure and owner.
+#[derive(Clone, Debug)]
+pub struct OwnedIncarnationRequestV1 {
+    pub operation_id: Uuid,
+    pub closure_id: Uuid,
+    pub closure_revision: u64,
+    pub closure_digest: String,
+    pub control_config_public_digest: String,
+    pub owner_incarnation: Uuid,
+    pub expected_revision: u64,
+}
+
+/// The committed incarnation event and the revision it established.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedIncarnationReceiptV1 {
+    pub revision: u64,
+    pub seq: i64,
+    pub hash: String,
+    pub replayed: bool,
+}
+
 pub struct MysqlAuditStore {
     options: Opts,
     database: String,
@@ -498,6 +521,8 @@ struct VerifiedPrefix {
     identity: Option<identity::Verified>,
     workload: Option<workload::Verified>,
     broker_registry: Option<broker_registry::Verified>,
+    /// Review authority replayed from the creation anchor of an owned source.
+    authority: Option<OwnedAuthoritySnapshotV1>,
 }
 
 type ReadObserver<'a> = dyn FnMut(&StoredEvent, &str) -> Result<()> + Send + 'a;
@@ -705,6 +730,11 @@ enum Mutation<'a> {
         input_hash: &'a str,
     },
     Workload(WorkloadChange),
+    AppendIncarnation {
+        operation_id: Uuid,
+        input: OwnedIncarnationInputV1,
+        expected_revision: u64,
+    },
 }
 
 enum AppendKind<'a> {
@@ -720,6 +750,8 @@ enum AppendKind<'a> {
     SupervisedAdmission(Box<supervision_admission::Record>),
     IssueWorkload(Box<workload::Issuance>),
     RevokeWorkload(Box<workload::Revocation>),
+    /// The authority before this incarnation; the event itself extends it.
+    OwnedIncarnation(Box<OwnedAuthoritySnapshotV1>),
 }
 
 struct PreparedWrite {
@@ -949,6 +981,7 @@ impl MysqlAuditStore {
         let mut workload = workload::Replay::open(tx).await?;
         let mut broker_registry = broker_registry::Replay::open(tx).await?;
         let mut control_time_floor = None;
+        let mut authority = None;
         let mut result = tx
             .query_iter(EVENTS)
             .await
@@ -972,6 +1005,14 @@ impl MysqlAuditStore {
             let anchor = self.owned_source.as_ref().filter(|_| head.seq == 2);
             if let Some(source) = anchor {
                 source.require_anchor(&encoded, &self.redactor)?;
+                // Review incarnations chain from this creation anchor.
+                authority = Some(OwnedAuthoritySnapshotV1::new(
+                    source.source_id(),
+                    AuthorityReceiptV1 {
+                        seq: head.seq,
+                        hash: head.hash.clone(),
+                    },
+                )?);
             }
             let EncodedEvent {
                 stored,
@@ -1054,6 +1095,15 @@ impl MysqlAuditStore {
                     DecisionFailure::AmbiguousHistory
                 );
                 retirement_resume_record(&stored.event)?;
+            } else if owned_mysql_authority::is_incarnation(&stored.event.kind) {
+                ensure!(
+                    request_id.is_none() && phase.is_none() && request_hash.is_none(),
+                    DecisionFailure::AmbiguousHistory
+                );
+                authority
+                    .as_mut()
+                    .context("MySQL Review incarnation requires an owned creation anchor")?
+                    .observe(&stored)?;
             } else {
                 decisions.observe(stored, request_id, phase, request_hash, worker_request)?;
             }
@@ -1076,6 +1126,9 @@ impl MysqlAuditStore {
             self.owned_source.is_none() || head.seq >= 2,
             "MySQL owned audit creation anchor is missing"
         );
+        if let Some(authority) = &authority {
+            owned_authority::require_projection(tx, authority).await?;
+        }
         ensure!(
             retains_confirmed_prefix,
             "MySQL audit does not extend its confirmed prefix"
@@ -1124,6 +1177,7 @@ impl MysqlAuditStore {
             identity,
             workload,
             broker_registry,
+            authority,
         };
         if self.owned_source.is_some() {
             prefix.control_projections()?;
@@ -1859,6 +1913,54 @@ impl MysqlAuditStore {
         .await
     }
 
+    /// Record one opening of an owned source as its next Review incarnation.
+    /// `expected_revision` is the revision read before this opening. An exact
+    /// replay after a lost acknowledgement returns the same receipt.
+    pub async fn append_owned_incarnation(
+        &self,
+        request: &OwnedIncarnationRequestV1,
+    ) -> Result<OwnedIncarnationReceiptV1> {
+        ensure!(
+            self.owned_source.is_some(),
+            "MySQL Review incarnation requires an owned source"
+        );
+        let next = request
+            .expected_revision
+            .checked_add(1)
+            .context("MySQL Review incarnation revision is outside its range")?;
+        let input = OwnedIncarnationInputV1 {
+            closure_id: request.closure_id,
+            closure_revision: request.closure_revision,
+            closure_digest: request.closure_digest.clone(),
+            control_config_public_digest: request.control_config_public_digest.clone(),
+            owner_incarnation: request.owner_incarnation,
+        };
+        let (stored, replayed) = self
+            .write(Mutation::AppendIncarnation {
+                operation_id: request.operation_id,
+                input,
+                expected_revision: request.expected_revision,
+            })
+            .await?;
+        let stored = stored.context("MySQL Review incarnation receipt missing")?;
+        Ok(OwnedIncarnationReceiptV1 {
+            revision: next,
+            seq: stored.seq,
+            hash: stored.hash,
+            replayed,
+        })
+    }
+
+    /// The Review incarnation revision recalculated from the verified chain.
+    pub async fn owned_incarnation_revision(&self) -> Result<u64> {
+        let (prefix, _, _) = self.read_verified(None, None).await?;
+        Ok(prefix
+            .authority
+            .as_ref()
+            .context("MySQL Review incarnation requires an owned source")?
+            .revision())
+    }
+
     /// Revoke a binding for a caller already authorized by trusted control.
     pub async fn revoke_workload_binding(
         &self,
@@ -2078,6 +2180,48 @@ impl MysqlAuditStore {
             }
             Mutation::InitializeSupervised => return Err(ControlFailure::Conflict.into()),
             Mutation::Append(event) => (event, AppendKind::Ordinary),
+            Mutation::AppendIncarnation {
+                operation_id,
+                input,
+                expected_revision,
+            } => {
+                let authority = prefix
+                    .authority
+                    .as_ref()
+                    .context("MySQL Review incarnation requires an owned source")?;
+                if let Some(previous) = event_by_id(tx, &operation_id.to_string()).await? {
+                    // A lost acknowledgement: the same opening is still current.
+                    ensure!(
+                        authority.current_is(&input)
+                            && expected_revision.checked_add(1) == Some(authority.revision())
+                            && authority.incarnation_receipt().is_some_and(|receipt| {
+                                receipt.seq == previous.seq && receipt.hash == previous.hash
+                            }),
+                        ControlFailure::Conflict
+                    );
+                    return Ok(PreparedWrite {
+                        stored: Some(previous),
+                        head,
+                        replayed: true,
+                    });
+                }
+                ensure!(
+                    authority.revision() == expected_revision,
+                    ControlFailure::Conflict
+                );
+                let event = authority.next_event(
+                    operation_id,
+                    &input,
+                    &AuthorityReceiptV1 {
+                        seq: head.seq,
+                        hash: head.hash.clone(),
+                    },
+                )?;
+                (
+                    event,
+                    AppendKind::OwnedIncarnation(Box::new(authority.clone())),
+                )
+            }
             Mutation::AppendBatch { events, receipts } => {
                 let initial_seq = head.seq;
                 for (event, payload) in events {
@@ -2255,14 +2399,24 @@ impl MysqlAuditStore {
         };
         let original = matches!(
             &kind,
-            AppendKind::IssueWorkload(_) | AppendKind::RevokeWorkload(_)
+            AppendKind::IssueWorkload(_)
+                | AppendKind::RevokeWorkload(_)
+                | AppendKind::OwnedIncarnation(_)
         )
         .then(|| serde_json::to_value(&event))
         .transpose()?;
         let (event, payload) = prepare_event(&self.redactor, event)
             .map_err(|_| anyhow!("invalid MySQL audit event"))?;
         if let Some(original) = original {
-            workload_valid(serde_json::to_value(&event)? == original)?;
+            let unchanged = serde_json::to_value(&event)? == original;
+            if matches!(&kind, AppendKind::OwnedIncarnation(_)) {
+                ensure!(
+                    unchanged,
+                    "MySQL Review incarnation would change under redaction"
+                );
+            } else {
+                workload_valid(unchanged)?;
+            }
         }
         let (decision_key, capacity_class) = match &kind {
             AppendKind::Ordinary => {
@@ -2297,6 +2451,13 @@ impl MysqlAuditStore {
             }
             AppendKind::IssueWorkload(_) => (None, ReservedWrite::Control),
             AppendKind::RevokeWorkload(_) => (None, ReservedWrite::IdentityMaintenance),
+            AppendKind::OwnedIncarnation(_) => {
+                ensure!(
+                    owned_mysql_authority::is_incarnation(&event.kind),
+                    "MySQL Review incarnation kind changed during preparation"
+                );
+                (None, ReservedWrite::Control)
+            }
         };
         if let Some(previous) = event_by_id(tx, &event.id).await? {
             ensure!(
@@ -2329,6 +2490,11 @@ impl MysqlAuditStore {
             }
             AppendKind::RevokeWorkload(revocation) => {
                 revocation.persist(tx, stored.seq).await?;
+            }
+            AppendKind::OwnedIncarnation(before) => {
+                let mut after = before.as_ref().clone();
+                after.observe(&stored)?;
+                owned_authority::persist(tx, before, &after).await?;
             }
             _ => {}
         }

@@ -914,5 +914,264 @@ impl Store {
     }
 }
 
+/// Incarnations of an owned MySQL source use the same record, kind and chain
+/// rules as a native tenant Store. Their creation anchor is the MySQL fresh
+/// anchor event, not a `SourceAnchorV1` record, so the replay starts from the
+/// anchor receipt and the configured source identity.
+pub(crate) mod owned_mysql {
+    use super::{
+        AuthorityReceiptV1, AuthorityRecordV1, INCARNATION_KIND, ReviewAuthorityFailure,
+        SOURCE_PROTOCOL, SourceIncarnationV1, decode, exact,
+    };
+    use crate::model::{Event, StoredEvent};
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+
+    /// The owner facts recorded by one opening, taken from the retained
+    /// closure and owner. They are descriptive; the epoch stays in the owner.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct OwnedIncarnationInputV1 {
+        pub(crate) closure_id: uuid::Uuid,
+        pub(crate) closure_revision: u64,
+        pub(crate) closure_digest: String,
+        pub(crate) control_config_public_digest: String,
+        pub(crate) owner_incarnation: uuid::Uuid,
+    }
+
+    /// The authority state recalculated from the chain. Its canonical JSON and
+    /// SHA-256 are the `snapshot_json` and `snapshot_hash` of the projection.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct OwnedAuthoritySnapshotV1 {
+        version: u32,
+        protocol: String,
+        source_id: uuid::Uuid,
+        anchor: AuthorityReceiptV1,
+        incarnation: Option<(SourceIncarnationV1, AuthorityReceiptV1)>,
+    }
+
+    /// One projection row, in the column order of `review_authority_meta`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct OwnedAuthorityRowV1 {
+        pub(crate) source_id: String,
+        pub(crate) anchor_seq: i64,
+        pub(crate) anchor_hash: String,
+        pub(crate) incarnation_seq: i64,
+        pub(crate) incarnation_hash: String,
+        pub(crate) incarnation_revision: i64,
+        pub(crate) snapshot_json: String,
+        pub(crate) snapshot_hash: String,
+    }
+
+    pub(crate) fn is_incarnation(kind: &str) -> bool {
+        kind == INCARNATION_KIND
+    }
+
+    impl OwnedAuthoritySnapshotV1 {
+        pub(crate) fn new(
+            source_id: uuid::Uuid,
+            anchor: AuthorityReceiptV1,
+        ) -> anyhow::Result<Self> {
+            exact(!source_id.is_nil())?;
+            anchor.validate()?;
+            Ok(Self {
+                version: 1,
+                protocol: SOURCE_PROTOCOL.into(),
+                source_id,
+                anchor,
+                incarnation: None,
+            })
+        }
+
+        pub(crate) fn revision(&self) -> u64 {
+            self.incarnation
+                .as_ref()
+                .map_or(0, |(record, _)| record.revision)
+        }
+
+        pub(crate) fn incarnation_receipt(&self) -> Option<&AuthorityReceiptV1> {
+            self.incarnation.as_ref().map(|(_, receipt)| receipt)
+        }
+
+        /// Whether the latest incarnation is exactly this opening.
+        pub(crate) fn current_is(&self, input: &OwnedIncarnationInputV1) -> bool {
+            self.incarnation
+                .as_ref()
+                .is_some_and(|(record, _)| same_owner(record, input))
+        }
+
+        /// The next incarnation event, chained to the current audit head.
+        pub(crate) fn next_event(
+            &self,
+            operation_id: uuid::Uuid,
+            input: &OwnedIncarnationInputV1,
+            head: &AuthorityReceiptV1,
+        ) -> anyhow::Result<Event> {
+            exact(!operation_id.is_nil())?;
+            head.validate()?;
+            let record = SourceIncarnationV1 {
+                version: 1,
+                protocol: SOURCE_PROTOCOL.into(),
+                anchor: self.anchor.clone(),
+                closure_id: input.closure_id,
+                closure_revision: input.closure_revision,
+                closure_digest: input.closure_digest.clone(),
+                control_config_public_digest: input.control_config_public_digest.clone(),
+                owner_incarnation: input.owner_incarnation,
+                revision: self
+                    .revision()
+                    .checked_add(1)
+                    .ok_or(ReviewAuthorityFailure::Mismatch)?,
+                previous_incarnation: self.incarnation_receipt().cloned(),
+                previous_seq: head.seq,
+                previous_hash: head.hash.clone(),
+            };
+            let record = AuthorityRecordV1::Incarnation(record);
+            record.validate()?;
+            let mut event = Event::new(record.kind());
+            event.id = operation_id.to_string();
+            event.coverage = "native".into();
+            event.data = serde_json::to_value(&record)?;
+            Ok(event)
+        }
+
+        /// Apply one stored event of the incarnation kind, in chain order.
+        pub(crate) fn observe(&mut self, stored: &StoredEvent) -> anyhow::Result<()> {
+            exact(stored.seq > self.anchor.seq)?;
+            let record = decode(stored)?;
+            exact(serde_json::to_value(&record)? == stored.event.data)?;
+            let AuthorityRecordV1::Incarnation(record) = record else {
+                return Err(ReviewAuthorityFailure::Mismatch.into());
+            };
+            exact(
+                record.anchor == self.anchor
+                    && self.revision().checked_add(1) == Some(record.revision)
+                    && record.previous_incarnation.as_ref() == self.incarnation_receipt(),
+            )?;
+            self.incarnation = Some((
+                record,
+                AuthorityReceiptV1 {
+                    seq: stored.seq,
+                    hash: stored.hash.clone(),
+                },
+            ));
+            Ok(())
+        }
+
+        /// The projection row, absent until the first incarnation.
+        pub(crate) fn row(&self) -> anyhow::Result<Option<OwnedAuthorityRowV1>> {
+            let Some((record, receipt)) = &self.incarnation else {
+                return Ok(None);
+            };
+            let snapshot_json = serde_json::to_string(self)?;
+            let snapshot_hash = hex::encode(Sha256::digest(snapshot_json.as_bytes()));
+            Ok(Some(OwnedAuthorityRowV1 {
+                source_id: self.source_id.to_string(),
+                anchor_seq: self.anchor.seq,
+                anchor_hash: self.anchor.hash.clone(),
+                incarnation_seq: receipt.seq,
+                incarnation_hash: receipt.hash.clone(),
+                incarnation_revision: i64::try_from(record.revision)?,
+                snapshot_json,
+                snapshot_hash,
+            }))
+        }
+    }
+
+    fn same_owner(record: &SourceIncarnationV1, input: &OwnedIncarnationInputV1) -> bool {
+        record.closure_id == input.closure_id
+            && record.closure_revision == input.closure_revision
+            && record.closure_digest == input.closure_digest
+            && record.control_config_public_digest == input.control_config_public_digest
+            && record.owner_incarnation == input.owner_incarnation
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::audit::event_codec::digest;
+
+        fn input(owner: u128) -> OwnedIncarnationInputV1 {
+            OwnedIncarnationInputV1 {
+                closure_id: uuid::Uuid::from_u128(10),
+                closure_revision: 1,
+                closure_digest: "c".repeat(64),
+                control_config_public_digest: "d".repeat(64),
+                owner_incarnation: uuid::Uuid::from_u128(owner),
+            }
+        }
+
+        fn stored(event: Event, seq: i64, prev_hash: &str) -> StoredEvent {
+            let payload = serde_json::to_string(&event).unwrap();
+            let received_at = event.timestamp.clone();
+            StoredEvent {
+                seq,
+                hash: digest(seq, &received_at, prev_hash, &payload),
+                prev_hash: prev_hash.into(),
+                received_at,
+                event,
+            }
+        }
+
+        #[test]
+        fn owned_incarnations_chain_from_the_mysql_anchor() -> anyhow::Result<()> {
+            let anchor = AuthorityReceiptV1 {
+                seq: 2,
+                hash: "a".repeat(64),
+            };
+            let source = uuid::Uuid::from_u128(4);
+            let mut replay = OwnedAuthoritySnapshotV1::new(source, anchor.clone())?;
+            assert_eq!(replay.row()?, None);
+            let head = AuthorityReceiptV1 {
+                seq: 6,
+                hash: "b".repeat(64),
+            };
+            let first = replay.next_event(uuid::Uuid::from_u128(20), &input(30), &head)?;
+            let first = stored(first, 7, &head.hash);
+            replay.observe(&first)?;
+            assert_eq!(replay.revision(), 1);
+            assert!(replay.current_is(&input(30)) && !replay.current_is(&input(31)));
+            let row = replay.row()?.expect("projection row after an incarnation");
+            assert_eq!(
+                (
+                    row.anchor_seq,
+                    row.incarnation_seq,
+                    row.incarnation_revision
+                ),
+                (2, 7, 1)
+            );
+            assert_eq!(
+                row.snapshot_hash,
+                hex::encode(Sha256::digest(row.snapshot_json.as_bytes()))
+            );
+
+            let head = AuthorityReceiptV1 {
+                seq: 7,
+                hash: first.hash.clone(),
+            };
+            let second = replay.next_event(uuid::Uuid::from_u128(21), &input(31), &head)?;
+            let second = stored(second, 8, &first.hash);
+            let mut again = OwnedAuthoritySnapshotV1::new(source, anchor.clone())?;
+            again.observe(&first)?;
+            again.observe(&second)?;
+            assert_eq!(again.revision(), 2);
+
+            // Out of order, repeated, or chained to another anchor: refused.
+            let mut skipped = OwnedAuthoritySnapshotV1::new(source, anchor.clone())?;
+            assert!(skipped.observe(&second).is_err());
+            assert!(again.observe(&second).is_err());
+            let mut foreign = OwnedAuthoritySnapshotV1::new(
+                source,
+                AuthorityReceiptV1 {
+                    seq: 2,
+                    hash: "e".repeat(64),
+                },
+            )?;
+            assert!(foreign.observe(&first).is_err());
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
