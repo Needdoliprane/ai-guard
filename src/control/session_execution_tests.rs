@@ -138,6 +138,9 @@ fn the_first_native_slice_admits_only_the_derivable_batch_subset() {
     case("limits", |t| t.cpu_millis = 4000);
     case("timeout", |t| t.timeout_seconds = 0);
     case("image", |t| t.image_id = "latest".into());
+    case("argv total", |t| {
+        t.command.argv = vec!["a".repeat(4096); 17]
+    });
     for (name, template) in cases {
         assert!(template.validate().is_err(), "{name}");
     }
@@ -237,4 +240,45 @@ fn inbox_pages_are_bounded_and_cursor_by_audit_sequence() {
         )
         .is_err()
     );
+}
+
+/// A version 1 catalogue record keeps its exact bytes and its provisioning
+/// input hash: the optional execution section of version 2 is never written
+/// for it, so a record committed before that section still replays.
+#[test]
+fn a_version_1_target_record_keeps_its_exact_bytes_and_input_hash() {
+    use crate::control::session_control::{
+        ProvisionSessionLaunchTargetV1, SessionLaunchTargetRecordV1,
+    };
+    const RECORD: &str = concat!(
+        r#"{"version":1,"launch_target_id":"22222222-2222-4222-8222-222222222222","#,
+        r#""revision":1,"tenant_id":"tenant-pin","organization_scope":"org-pin","#,
+        r#""active":true,"launchers":[{"kind":"human_local","#,
+        r#""installation_id":"33333333-3333-4333-8333-333333333333","#,
+        r#""account_id":"44444444-4444-4444-8444-444444444444"}]}"#
+    );
+    let record: SessionLaunchTargetRecordV1 = serde_json::from_str(RECORD).unwrap();
+    record.validate().unwrap();
+    assert!(record.execution.is_none());
+    assert_eq!(serde_json::to_string(&record).unwrap(), RECORD);
+    let command = ProvisionSessionLaunchTargetV1 {
+        version: 1,
+        operation_id: id("11111111-1111-4111-8111-111111111111"),
+        expected_revision: 0,
+        target: record,
+    };
+    assert_eq!(
+        serde_json::to_string(&command).unwrap(),
+        format!(
+            r#"{{"version":1,"operation_id":"11111111-1111-4111-8111-111111111111","expected_revision":0,"target":{RECORD}}}"#
+        )
+    );
+    assert_eq!(
+        command.input_hash().unwrap(),
+        "febb9a2864b6929307d8ab0fd419bece2ac2d01206ea7534b5e303655a0bea9c"
+    );
+    // A version 1 record carrying an execution section is not version 1.
+    let mut with_execution = command.target.clone();
+    with_execution.execution = Some(execution());
+    assert!(with_execution.validate().is_err());
 }

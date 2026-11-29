@@ -30,6 +30,8 @@ const POLICY_REQUEST_DOMAIN: &[u8] = b"ai-guard:owned-initial-policy-request:v1"
 pub const MAX_LAUNCH_INBOX_PAGE: u32 = 32;
 const MAX_COMMAND_ARGS: usize = 128;
 const MAX_COMMAND_ARG_BYTES: usize = 4096;
+/// Total argv bound, the same as the runtime command validation.
+const MAX_COMMAND_TOTAL_BYTES: usize = 64 * 1024;
 /// Placeholder used only to run the shared launch validator on a template.
 const TEMPLATE_PROBE_SESSION: Uuid = Uuid::from_u128(1);
 
@@ -112,7 +114,9 @@ impl SessionLaunchTemplateV1 {
                     .command
                     .argv
                     .iter()
-                    .all(|arg| arg.len() <= MAX_COMMAND_ARG_BYTES && !arg.contains('\0')),
+                    .all(|arg| arg.len() <= MAX_COMMAND_ARG_BYTES && !arg.contains('\0'))
+                && self.command.argv.iter().map(String::len).sum::<usize>()
+                    <= MAX_COMMAND_TOTAL_BYTES,
         )?;
         bounded(&self.command.cwd, MAX_COMMAND_ARG_BYTES)?;
         self.launch_spec(
