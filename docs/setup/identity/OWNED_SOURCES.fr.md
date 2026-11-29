@@ -10,7 +10,7 @@ agentsandbox human-sources initialize-native \
   --initial-operator-organization 'Organisation Exemple'
 ```
 
-La commande crée un Store15 et publie un registre privé de tenants, un manifeste de fermeture et une enveloppe de credentials techniques. Les deux options d’opérateur initial, renseignées ensemble, donnent accès aux métadonnées de ce tenant. Pour le CLI humain, fournir le chemin renvoyé dans `initial_operator.credential_file` à `--credential-file`.
+La commande crée un Store15 et publie un registre privé de tenants, un manifeste de fermeture et une enveloppe de credentials techniques. Les deux options d’opérateur initial, renseignées ensemble, provisionnent l’administrateur du tenant : le [guide d’identité](README.fr.md#créer-un-opérateur-nominatif-sur-un-store-sqlite-v1-neuf) liste les capacités par défaut et `--initial-operator-capabilities` enregistre un ensemble exact plus étroit. L’initialisation est attribuée à l’installateur déclaré `trusted_control`, jamais à un credential. Pour le CLI humain, fournir le chemin renvoyé dans `initial_operator.credential_file` à `--credential-file`.
 
 Utiliser les chemins et la révision de contrôle renvoyés par l’initialiseur pour démarrer ou rouvrir la même installation. Conserver ses données à ces emplacements et utiliser ses paramètres HTTP, TLS serveur et de décision réels.
 

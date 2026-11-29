@@ -212,9 +212,10 @@ fn native_first_review_binding_checks_the_named_recipients_and_replays_the_recor
     let mut installation = crate::gateway_config::human_sources::initialize_native_owned_sqlite(
         &native,
         TENANT,
+        // An explicit metadata-only operator: the unqualified recipient below.
         Some(InitialOwnedOperator {
-            name: "Metadata operator",
-            organization: ORG,
+            capabilities: [agentsandbox::identity::HumanCapabilityV1::ReadMetadata].into(),
+            ..InitialOwnedOperator::administrator("Metadata operator", ORG)
         }),
     )?;
     let owner = reader(&installation, &root.path().join("owner"), "Review owner")?;

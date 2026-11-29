@@ -19,7 +19,7 @@ use crate::control::session_control::{
 use crate::identity::{
     AuthorizedScopeV1, ContextModeV1, HumanCapabilityV1, IdentityChangeV1, IdentityFailureV1,
     IdentityMutationV1, LegacyControlRoleV1, PrincipalRefV1, ResourceGrantV1, ResourceKindV1,
-    ResourceRefV1,
+    ResourceRefV1, TrustedControlComponentV1,
 };
 use uuid::Uuid;
 
@@ -798,13 +798,24 @@ impl Store {
             active: true,
             shares: vec![],
         };
+        // Store15/16 attribute it to the closed launch component; the legacy
+        // Store14 history keeps its original LegacyControl actor.
+        let format: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let actor = if format >= 15 {
+            PrincipalRefV1::trusted_control(
+                source.descriptor().installation_id,
+                TrustedControlComponentV1::SessionLaunch,
+            )
+        } else {
+            PrincipalRefV1::LegacyControl {
+                credential_id: LAUNCH_GRANT_ACTOR.into(),
+                role: LegacyControlRoleV1::Runner,
+            }
+        };
         let mutation = IdentityMutationV1 {
             version: 1,
             operation_id: grant_operation_id.clone(),
-            actor: PrincipalRefV1::LegacyControl {
-                credential_id: LAUNCH_GRANT_ACTOR.into(),
-                role: LegacyControlRoleV1::Runner,
-            },
+            actor,
             change: IdentityChangeV1::ResourceGrant {
                 expected_revision: 0,
                 grant,

@@ -7,7 +7,7 @@ use crate::{
         HumanAuthorityClosureV1,
         startup::{HumanOwnedStartupBundle, HumanOwnedStartupRequest},
     },
-    identity::{HumanCapabilityV1, IdentityReceiptV1, LegacyControlRoleV1, PrincipalRefV1},
+    identity::{HumanCapabilityV1, IdentityReceiptV1, PrincipalRefV1, TrustedControlComponentV1},
     identity_cli::{LocalProvisionInput, prepare_local_provision},
 };
 use anyhow::{Context, Result, ensure};
@@ -34,6 +34,10 @@ impl InitialOwnedOperator<'_> {
                     && !value.chars().any(char::is_control)),
             "invalid initial operator name or organization"
         );
+        ensure!(
+            !self.capabilities.is_empty(),
+            "the initial operator needs at least one capability"
+        );
         Ok(())
     }
 }
@@ -45,6 +49,8 @@ struct InitialOperatorReceipt<'a> {
     closure_id: Uuid,
     source_id: Uuid,
     tenant_id: &'a str,
+    /// The exact capabilities of the initial membership.
+    capabilities: Vec<HumanCapabilityV1>,
     receipts: Vec<IdentityReceiptV1>,
 }
 
@@ -77,21 +83,19 @@ impl FreshDirectory {
             .as_deref()
             .context("missing native tenant")?;
         let namespace = source.durable_namespace_id.to_string();
-        // SAFETY: reading the current process's effective UID has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        // This is a recorded local installer actor. No Runner bearer or role
-        // assignment is attached to the new human account.
-        let actor = PrincipalRefV1::LegacyControl {
-            credential_id: format!("native-initial-operator:uid:{uid}:namespace:{namespace}"),
-            role: LegacyControlRoleV1::Runner,
-        };
+        // The declared installer of this installation, never a credential: no
+        // bearer or role assignment is attached to the new human account.
+        let actor = PrincipalRefV1::trusted_control(
+            closure.installation_id,
+            TrustedControlComponentV1::Installer,
+        );
         let secret = self.initial_operator_secret()?;
         let input = prepare_local_provision(LocalProvisionInput {
             namespace: &namespace,
             tenant_id,
             name: operator.name,
             organization: operator.organization,
-            capabilities: [HumanCapabilityV1::ReadMetadata].into(),
+            capabilities: operator.capabilities.clone(),
             secret: &secret,
             actor: &actor,
         })?;
@@ -126,6 +130,7 @@ impl FreshDirectory {
                 closure_id: closure.closure_id,
                 source_id: source.source_id,
                 tenant_id,
+                capabilities: operator.capabilities.iter().copied().collect(),
                 receipts,
             })?,
         )?;
@@ -159,10 +164,10 @@ fn interruption_after_initial_commit_preserves_credential_without_publishing() -
             &output,
             "tenant-a",
             100_000,
-            Some(InitialOwnedOperator {
-                name: "Fixture Operator",
-                organization: "fixture",
-            }),
+            Some(InitialOwnedOperator::administrator(
+                "Fixture Operator",
+                "fixture",
+            )),
             |_, _| Ok("a".repeat(64)),
         )
     };

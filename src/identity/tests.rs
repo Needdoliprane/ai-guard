@@ -159,3 +159,62 @@ fn resource_grant_rejects_ambiguous_shares_and_disabled_grants() {
     resource.active = false;
     assert!(!scope.permits_resource(&resource, ResourcePermissionV1::Metadata));
 }
+
+// The declared trusted-control actor is never a human principal: no account,
+// membership or local credential can bind it, so no authentication path can
+// produce it. Its wire form is closed.
+#[test]
+fn trusted_control_is_a_declared_actor_and_never_a_credential_holder() {
+    let installation = uuid::Uuid::from_u128(7);
+    for component in [
+        TrustedControlComponentV1::Installer,
+        TrustedControlComponentV1::SessionLaunch,
+    ] {
+        let actor = PrincipalRefV1::trusted_control(installation, component);
+        actor.validate().unwrap();
+        assert!(!actor.is_human());
+        let account = HumanAccountV1 {
+            version: 1,
+            principal: actor.clone(),
+            display_name: "Not a person".into(),
+            revision: 1,
+            active: true,
+        };
+        assert!(account.validate().is_err());
+        let mut member = membership(actor.clone());
+        assert!(member.validate().is_err());
+        member.principal = first();
+        member.validate().unwrap();
+        let credential = LocalCredentialV1 {
+            version: 1,
+            credential_id: "a5c7a7b0-4e3c-4a4c-9a35-1f9d2d6f2c11".into(),
+            principal: actor.clone(),
+            sha256_digest: "a".repeat(64),
+            revision: 1,
+            active: true,
+            expires_at: None,
+        };
+        assert!(credential.validate().is_err());
+        assert!(authorize_context(&actor, &member, ContextModeV1::Personal, 3).is_err());
+    }
+    let wire = serde_json::json!({
+        "kind": "trusted_control",
+        "installation_id": installation.to_string(),
+        "component": "installer",
+        "local_uid": 501,
+    });
+    let decoded: PrincipalRefV1 = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), wire);
+    let mut extra = wire.clone();
+    extra["credential_id"] = serde_json::json!("injected");
+    assert!(serde_json::from_value::<PrincipalRefV1>(extra).is_err());
+    let mut unknown = wire;
+    unknown["component"] = serde_json::json!("runner");
+    assert!(serde_json::from_value::<PrincipalRefV1>(unknown).is_err());
+    let foreign = PrincipalRefV1::TrustedControl {
+        installation_id: "not-a-uuid".into(),
+        component: TrustedControlComponentV1::Installer,
+        local_uid: 0,
+    };
+    assert!(foreign.validate().is_err());
+}

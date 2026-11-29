@@ -13,8 +13,8 @@ use crate::{
         startup::{HumanOwnedSourceOptions, HumanOwnedStartupRequest, OwnedStartupPreparation},
     },
     identity::{
-        HumanCapabilityV1, IdentityChangeV1, IdentityReceiptV1, LegacyControlRoleV1,
-        LocalHumanProvisionV1, PrincipalRefV1, generate_local_credential,
+        HumanCapabilityV1, IdentityChangeV1, IdentityReceiptV1, LocalHumanProvisionV1,
+        PrincipalRefV1, generate_local_credential,
     },
     redaction::Redactor,
 };
@@ -129,17 +129,12 @@ pub fn provision_native_local_reader(
         output_device: facts.dev(),
         output_inode: facts.ino(),
     };
-    // The actor is derived from the effective owner of the retained files. The
-    // runner control role here records the installer, separately from the reader.
-    // SAFETY: geteuid takes no arguments and reads only the current process.
-    let uid = unsafe { libc::geteuid() };
-    let actor = PrincipalRefV1::LegacyControl {
-        credential_id: format!(
-            "native-local-reader:uid:{uid}:namespace:{}",
-            scope.namespace
-        ),
-        role: LegacyControlRoleV1::Runner,
-    };
+    // The declared installer of this installation, separately from the reader:
+    // the effective owner of the retained files, never a credential.
+    let actor = PrincipalRefV1::trusted_control(
+        scope.installation_id,
+        crate::identity::TrustedControlComponentV1::Installer,
+    );
     let (plan_file, credential) = if resume {
         (
             output

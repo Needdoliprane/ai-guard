@@ -18,6 +18,7 @@ const MAX_EVENTS: u64 = 10_000;
 
 mod flow;
 mod framing;
+mod trusted_control;
 
 fn private_directory() -> anyhow::Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()

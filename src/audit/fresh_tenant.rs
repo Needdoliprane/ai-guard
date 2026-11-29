@@ -163,6 +163,12 @@ pub(in crate::audit) fn native_origin(db: &Connection) -> anyhow::Result<bool> {
     Ok(read_creation(db)?.is_some())
 }
 
+/// The installation that created this tenant natively: its genesis carries
+/// the fresh-tenant creation. A Store converted from a legacy history has none.
+pub(in crate::audit) fn native_installation(db: &Connection) -> anyhow::Result<Option<Uuid>> {
+    Ok(read_creation(db)?.map(|(creation, _)| creation.installation_id))
+}
+
 /// Review, E1 and the earlier catalogs keep their own record contracts on a
 /// native16 Store. Its first durable event identifies the inherited profile.
 /// This alone never admits a writer: the scoped owned entries (G11 C1) and

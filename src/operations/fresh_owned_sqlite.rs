@@ -19,7 +19,10 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 mod initial_operator;
@@ -28,15 +31,44 @@ mod tests;
 
 const INITIAL_REVISION: u64 = 1;
 
-/// An explicit local identity for the initial tenant's metadata reads.
+/// The initial operator's capabilities when the installation names none
+/// (decision of 29 November 2026): the tenant administrator reads and manages
+/// memberships and grants and reads the configuration, with the personal
+/// capabilities used by the product. The exact list enters the receipt and the
+/// identity audit; later memberships and grants are managed nominatively.
+pub const DEFAULT_INITIAL_OPERATOR_CAPABILITIES: [crate::identity::HumanCapabilityV1; 8] = {
+    use crate::identity::HumanCapabilityV1 as C;
+    [
+        C::ReadMetadata,
+        C::ReadContent,
+        C::ReadMemberships,
+        C::ManageMemberships,
+        C::ManageGrants,
+        C::ReadConfiguration,
+        C::LaunchSession,
+        C::SendSessionMessage,
+    ]
+};
+
+/// An explicit local identity provisioned as the initial tenant's operator.
 pub struct InitialOwnedOperator<'a> {
     pub name: &'a str,
     pub organization: &'a str,
+    /// Exact capabilities of its initial membership.
+    pub capabilities: BTreeSet<crate::identity::HumanCapabilityV1>,
 }
 
 impl<'a> InitialOwnedOperator<'a> {
+    /// The default initial tenant administrator.
+    pub fn administrator(name: &'a str, organization: &'a str) -> Self {
+        Self {
+            name,
+            organization,
+            capabilities: DEFAULT_INITIAL_OPERATOR_CAPABILITIES.into(),
+        }
+    }
     pub(super) fn for_compose(name: &'a str, organization: &'a str) -> Result<Self> {
-        let operator = Self { name, organization };
+        let operator = Self::administrator(name, organization);
         operator.validate()?;
         Ok(operator)
     }

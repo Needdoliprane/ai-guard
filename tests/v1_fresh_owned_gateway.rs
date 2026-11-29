@@ -3,9 +3,9 @@
 use agentsandbox::{
     audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG,
     identity::{
-        HumanCapabilityV1, HumanContextV1, HumanIdentityV1, HumanPageV1, HumanReadReceiptV1,
-        HumanResourceItemV1, IdentityChangeV1, IdentityReceiptV1, LocalHumanProvisionV1,
-        MembershipV1,
+        ContextModeV1, HumanCapabilityV1, HumanContextV1, HumanIdentityV1, HumanPageV1,
+        HumanReadReceiptV1, HumanResourceItemV1, IdentityChangeV1, IdentityReceiptV1,
+        LocalHumanProvisionV1, MembershipV1, PrincipalRefV1, TrustedControlComponentV1,
     },
     model::Event,
     policy::Policy,
@@ -55,7 +55,21 @@ struct Installation {
 struct InitialOperator {
     credential_file: PathBuf,
     receipt_file: PathBuf,
+    capabilities: Vec<HumanCapabilityV1>,
 }
+
+/// The default initial operator's exact membership (decision of 29 November
+/// 2026): the tenant administrator with the personal product capabilities.
+const ADMINISTRATOR: [HumanCapabilityV1; 8] = [
+    HumanCapabilityV1::ReadMetadata,
+    HumanCapabilityV1::ReadContent,
+    HumanCapabilityV1::ManageMemberships,
+    HumanCapabilityV1::ManageGrants,
+    HumanCapabilityV1::ReadMemberships,
+    HumanCapabilityV1::ReadConfiguration,
+    HumanCapabilityV1::LaunchSession,
+    HumanCapabilityV1::SendSessionMessage,
+];
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +79,7 @@ struct Enrollment {
     closure_id: Uuid,
     source_id: Uuid,
     tenant_id: String,
+    capabilities: Vec<HumanCapabilityV1>,
     receipts: Vec<IdentityReceiptV1>,
 }
 
@@ -294,6 +309,29 @@ fn durable_enrollment(
 ) -> Result<Enrollment> {
     let enrollment: Enrollment = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(enrollment.version == 1 && enrollment.tenant_id == TENANT);
+    ensure!(enrollment.capabilities == ADMINISTRATOR);
+    let [account, credential, membership] = provision.mutations.as_slice() else {
+        anyhow::bail!("expected exactly three enrollment mutations");
+    };
+    let IdentityChangeV1::Membership {
+        membership: member, ..
+    } = &membership.change
+    else {
+        anyhow::bail!("expected the third mutation to enroll the local membership");
+    };
+    ensure!(member.capabilities.iter().copied().eq(ADMINISTRATOR));
+    // The bootstrap is attributed to the declared installer of this exact
+    // installation, never to a technical credential.
+    let installer = PrincipalRefV1::trusted_control(
+        enrollment.installation_id,
+        TrustedControlComponentV1::Installer,
+    );
+    ensure!(
+        [account, credential, membership]
+            .iter()
+            .all(|mutation| mutation.actor == installer),
+        "enrollment is not attributed to the native installer"
+    );
     ensure!(enrollment.receipts.len() == 3);
     let db = readonly(database)?;
     let integrity: String = db.pragma_query_value(None, "quick_check", |row| row.get(0))?;
@@ -340,19 +378,32 @@ fn checked_identity(
     operator: &str,
     organization: &str,
 ) -> Result<HumanIdentityV1> {
+    use HumanCapabilityV1 as C;
     let identity: HumanIdentityV1 = serde_json::from_slice(output)?;
-    let [context] = identity.contexts.as_slice() else {
-        anyhow::bail!("expected one tenant context for the initial operator");
+    // The default initial operator is the tenant administrator: a personal
+    // context and an administration context over the same exact membership.
+    let [personal, administration] = identity.contexts.as_slice() else {
+        anyhow::bail!("expected personal and administration contexts for the initial operator");
     };
     ensure!(
         identity.version == 1
             && identity.display_name == operator
             && identity.authentication.method == "local_credential"
             && identity.contexts_complete
-            && context.tenant_id == tenant
-            && context.organization_scope == organization
-            && context.capabilities == [HumanCapabilityV1::ReadMetadata],
-        "initial operator lacks the expected local identity or exact read scope"
+            && [personal, administration].iter().all(|context| {
+                context.tenant_id == tenant && context.organization_scope == organization
+            })
+            && personal.mode == ContextModeV1::Personal
+            && personal.capabilities
+                == [
+                    C::ReadMetadata,
+                    C::ReadContent,
+                    C::LaunchSession,
+                    C::SendSessionMessage,
+                ]
+            && administration.mode == ContextModeV1::Administration
+            && administration.capabilities == ADMINISTRATOR,
+        "initial operator lacks the expected local identity or exact administrator scope"
     );
     Ok(identity)
 }
@@ -480,6 +531,7 @@ async fn fresh_owned_gateway_reopens_the_audited_local_operator() -> Result<()> 
     );
     ensure!(installation.human_sources_manifest == directory.join("closure/manifest.json"));
     let operator = &installation.initial_operator;
+    ensure!(operator.capabilities == ADMINISTRATOR);
     let operator_dir = directory.join("closure/initial-operator");
     ensure!(operator.credential_file == operator_dir.join("credential"));
     ensure!(operator.receipt_file == operator_dir.join("receipt.json"));

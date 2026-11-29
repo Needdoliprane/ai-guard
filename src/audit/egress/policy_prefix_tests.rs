@@ -2,8 +2,8 @@ use super::*;
 use crate::audit::fresh_tenant::FreshTenantProfile;
 use crate::control::egress_flow::Source16EgressLimitsV1;
 use crate::identity::{
-    IdentityChangeV1, IdentityMutationV1, LegacyControlRoleV1, PrincipalRefV1, ResourceGrantV1,
-    ResourceKindV1, ResourceRefV1,
+    IdentityChangeV1, IdentityMutationV1, PrincipalRefV1, ResourceGrantV1, ResourceKindV1,
+    ResourceRefV1,
 };
 use chrono::{DateTime, Utc};
 use std::{fs, os::unix::fs::PermissionsExt};
@@ -87,10 +87,10 @@ impl Journal {
         let mutation = IdentityMutationV1 {
             version: 1,
             operation_id: Uuid::new_v4().to_string(),
-            actor: PrincipalRefV1::LegacyControl {
-                credential_id: "fixture-control".into(),
-                role: LegacyControlRoleV1::Runner,
-            },
+            actor: PrincipalRefV1::trusted_control(
+                self.installation,
+                crate::identity::TrustedControlComponentV1::Installer,
+            ),
             change: IdentityChangeV1::ResourceGrant {
                 expected_revision: revision - 1,
                 grant: ResourceGrantV1 {

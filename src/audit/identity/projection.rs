@@ -7,8 +7,36 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::identity::{
     HumanAccountV1, HumanCapabilityV1, IdentityChangeV1, IdentityFailureV1, IdentityMutationV1,
     LegacyControlRoleV1, LocalCredentialV1, MembershipV1, PrincipalRefV1, ResourceGrantV1,
-    ResourcePermissionV1,
+    ResourceKindV1, ResourcePermissionV1, TrustedControlComponentV1,
 };
+
+/// A natively created Store15/16 attributes trusted identity work to the
+/// closed `TrustedControl` actor of the installation that created it, for
+/// writes and replay alike. `LegacyControl` stays decodable on legacy formats
+/// and in the converted histories of the Legacy adoption path, until the legacy
+/// removal deletes the variant. `TrustedControl` never enters a pre-Store15
+/// history.
+pub(crate) fn require_format_actor(
+    mutation: &IdentityMutationV1,
+    version: i64,
+    native_installation: Option<uuid::Uuid>,
+) -> anyhow::Result<()> {
+    let allowed = match (&mutation.actor, native_installation) {
+        (PrincipalRefV1::LegacyControl { .. }, native) => native.is_none(),
+        (
+            PrincipalRefV1::TrustedControl {
+                installation_id, ..
+            },
+            native,
+        ) => version >= 15 && native.is_none_or(|native| installation_id == &native.to_string()),
+        _ => true,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(IdentityFailureV1::PermissionDenied.into())
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Projection {
@@ -193,7 +221,33 @@ impl Projection {
             PrincipalRefV1::LegacyControl {
                 role: LegacyControlRoleV1::Runner,
                 ..
+            }
+            | PrincipalRefV1::TrustedControl {
+                component: TrustedControlComponentV1::Installer,
+                ..
             } => {}
+            // The launch transaction writes only the initial grant of the
+            // session it creates, owned by the launching human.
+            PrincipalRefV1::TrustedControl {
+                component: TrustedControlComponentV1::SessionLaunch,
+                ..
+            } => {
+                let IdentityChangeV1::ResourceGrant {
+                    expected_revision: 0,
+                    grant,
+                } = &mutation.change
+                else {
+                    return Err(IdentityFailureV1::PermissionDenied.into());
+                };
+                if !(grant.resource.kind == ResourceKindV1::Session
+                    && grant.revision == 1
+                    && grant.active
+                    && grant.shares.is_empty()
+                    && grant.owner.is_human())
+                {
+                    return Err(IdentityFailureV1::PermissionDenied.into());
+                }
+            }
             principal if principal.is_human() => {
                 let actor = self
                     .accounts

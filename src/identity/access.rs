@@ -220,6 +220,9 @@ impl LocalHumanProvisionV1 {
                     PrincipalRefV1::LegacyControl {
                         role: LegacyControlRoleV1::Runner,
                         ..
+                    } | PrincipalRefV1::TrustedControl {
+                        component: TrustedControlComponentV1::Installer,
+                        ..
                     }
                 )
                 && account_change.operation_id != binding_change.operation_id

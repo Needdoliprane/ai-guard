@@ -324,7 +324,7 @@ Runner control identity, admission, decisions, typed control reads/writes and tr
 
 Open `AIGUARD_DASHBOARD` in your browser. The gateway URL is for CLI/API access; `/healthz` reports service availability, not permission to run a worker or proof that an AI provider is authenticated.
 
-Native creation enrolls the named account with metadata-read access for the local tenant. In the dashboard’s human sign-in form, use the credential from `$AIGUARD_CONFIG/native-local/credential`, opened in a private editor. Keep technical runner and viewer keys in the trusted control plane. The [identity guide](../identity/README.md) covers resource permissions and the OIDC choice.
+Native creation enrolls the named account as the local tenant's administrator, with the personal session capabilities; the [identity guide](../identity/README.md#initialize-a-named-operator-on-a-fresh-v1-sqlite-store) lists the exact default capabilities. In the dashboard’s human sign-in form, use the credential from `$AIGUARD_CONFIG/native-local/credential`, opened in a private editor. Keep technical runner and viewer keys in the trusted control plane. The [identity guide](../identity/README.md) covers resource permissions and the OIDC choice.
 
 The dashboard presents session provenance, decisions, runtime observations and changes. A stale connection, partial coverage, denied request and empty result are different states. Use the displayed last observation and scope when deciding whether to refresh, reconnect or request access.
 

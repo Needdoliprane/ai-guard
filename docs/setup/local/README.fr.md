@@ -327,7 +327,7 @@ Identité de contrôle runner, admission, décisions, lectures/écritures de con
 
 Ouvrir `AIGUARD_DASHBOARD` dans le navigateur. L'URL gateway sert au CLI et aux API ; `/healthz` indique la disponibilité du service, pas l'autorisation de lancer un worker ni l'authentification auprès d'un fournisseur IA.
 
-La création native inscrit le compte nominatif avec le droit de lecture des métadonnées du tenant local. Dans le formulaire de connexion humaine du dashboard, saisir le credential de `$AIGUARD_CONFIG/native-local/credential` obtenu dans un éditeur privé. Conserver les clés techniques runner et viewer dans le contrôle. Le choix OIDC et les permissions des ressources sont documentés dans le [guide d’identité](../identity/README.fr.md).
+La création native inscrit le compte nominatif comme administrateur du tenant local, avec les capacités personnelles de session ; le [guide d’identité](../identity/README.fr.md#créer-un-opérateur-nominatif-sur-un-store-sqlite-v1-neuf) liste les capacités exactes par défaut. Dans le formulaire de connexion humaine du dashboard, saisir le credential de `$AIGUARD_CONFIG/native-local/credential` obtenu dans un éditeur privé. Conserver les clés techniques runner et viewer dans le contrôle. Le choix OIDC et les permissions des ressources sont documentés dans le [guide d’identité](../identity/README.fr.md).
 
 Le dashboard présente provenance des sessions, décisions, observations runtime et changements. Connexion périmée, couverture partielle, refus et résultat vide sont des états distincts. Utiliser la dernière observation et le périmètre affichés pour choisir entre actualisation, reconnexion et demande d'accès.
 

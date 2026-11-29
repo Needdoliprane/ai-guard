@@ -422,6 +422,11 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
         return Ok(());
     }
     let genesis = genesis(db)?;
+    let native_installation = if version >= 15 {
+        crate::audit::fresh_tenant::native_installation(db)?
+    } else {
+        None
+    };
     let tenant: String = db.query_row(
         "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
         [],
@@ -652,6 +657,7 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
             seen_worker_access,
             seen_rights_access,
         )?;
+        projection::require_format_actor(&record.mutation, version, native_installation)?;
         projection.apply(&record.mutation, &tenant, stored.seq)?;
         ensure_resource_known(db, &record.mutation, stored.seq)?;
         record.verify_revision(&projection)?;
@@ -1117,6 +1123,12 @@ impl Store {
         tx.require_identity_authority()?;
         mutation.validate()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let native_installation = if version >= 15 {
+            crate::audit::fresh_tenant::native_installation(tx)?
+        } else {
+            None
+        };
+        projection::require_format_actor(mutation, version, native_installation)?;
         let rights_access = super::human_rights::installed(tx)?;
         require_approval_capability_format(mutation, version, rights_access)?;
         super::human_brokers::require_mutation_capability(

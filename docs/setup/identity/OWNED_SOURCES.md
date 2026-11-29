@@ -10,7 +10,7 @@ agentsandbox human-sources initialize-native \
   --initial-operator-organization 'Example Organization'
 ```
 
-The command creates a Store15 and publishes a private tenant registry, closure manifest and technical credential envelope. The two initial-operator options together provision access to metadata for this tenant. For the human CLI, pass the path reported in `initial_operator.credential_file` to `--credential-file`.
+The command creates a Store15 and publishes a private tenant registry, closure manifest and technical credential envelope. The two initial-operator options together provision the tenant administrator: the [identity guide](README.md#initialize-a-named-operator-on-a-fresh-v1-sqlite-store) lists the default capabilities, and `--initial-operator-capabilities` records an exact narrower set. The bootstrap is attributed to the declared `trusted_control` installer, never to a credential. For the human CLI, pass the path reported in `initial_operator.credential_file` to `--credential-file`.
 
 Use the paths and control revision reported by the initializer to start or reopen the same installation. Keep the installation's data at those paths and use its actual HTTP binding, server TLS and decision settings.
 

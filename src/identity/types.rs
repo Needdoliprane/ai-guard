@@ -9,6 +9,17 @@ pub enum LegacyControlRoleV1 {
     Viewer,
 }
 
+/// The closed trusted-control component that acted. It names no credential:
+/// no authentication path produces it, and its attribution is declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustedControlComponentV1 {
+    /// Offline or bootstrap provisioning by the installation's OS operator.
+    Installer,
+    /// The session grant written inside a nominative launch transaction.
+    SessionLaunch,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PrincipalRefV1 {
@@ -23,6 +34,12 @@ pub enum PrincipalRefV1 {
     LegacyControl {
         credential_id: String,
         role: LegacyControlRoleV1,
+    },
+    /// Native trusted control (Store15/16): a declared actor, never a credential.
+    TrustedControl {
+        installation_id: String,
+        component: TrustedControlComponentV1,
+        local_uid: u32,
     },
 }
 
@@ -53,8 +70,24 @@ impl PrincipalRefV1 {
                 // is not approval of a provider or of the demo transport.
             }
             Self::LegacyControl { credential_id, .. } => text(credential_id, 128)?,
+            Self::TrustedControl {
+                installation_id, ..
+            } => uuid(installation_id)?,
         }
         Ok(())
+    }
+    /// A declared actor of this installation's effective OS user.
+    pub fn trusted_control(
+        installation_id: uuid::Uuid,
+        component: TrustedControlComponentV1,
+    ) -> Self {
+        // SAFETY: geteuid has no preconditions and observes this process only.
+        let local_uid = unsafe { libc::geteuid() };
+        Self::TrustedControl {
+            installation_id: installation_id.to_string(),
+            component,
+            local_uid,
+        }
     }
     pub fn is_human(&self) -> bool {
         matches!(self, Self::HumanLocal { .. } | Self::HumanOidc { .. })

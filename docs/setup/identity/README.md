@@ -52,9 +52,20 @@ destination is preserved and refused by the initializer.
 
 The initializer prints paths and a control revision. Open the private
 credential via `--credential-file` or the trusted human sign-in form.
-The initial account receives one local membership with `read_metadata`.
+By default the initial account is the tenant administrator: one local
+membership with `read_metadata`, `read_content`, `read_memberships`,
+`manage_memberships`, `manage_grants`, `read_configuration`,
+`launch_session` and `send_session_message`. `human identity` offers a
+personal context and an administration context over this membership. To
+record a narrower list, pass the exact comma-separated set with
+`--initial-operator-capabilities` (for example `read-metadata`); the report
+and `closure/initial-operator/receipt.json` print the recorded list. The
+bootstrap is attributed to the declared `trusted_control` installer of this
+installation and effective local UID, never to a credential; no
+authentication path produces that actor. Creating further accounts and
+credentials online from the dashboard is not available yet.
 An empty resource list is expected before resources are explicitly
-authorized. The loopback SQLite startup, sign-in and same-source reopen
+authorized; the session journey still requires an authorized launch target. The loopback SQLite startup, sign-in and same-source reopen
 were exercised on macOS ARM64 on the dated candidate.
 [Validation](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
 

@@ -53,9 +53,22 @@ refuse une destination existante ou partielle en préservant son contenu.
 
 L’initialiseur affiche des chemins et la révision du contrôle. Lire le
 credential privé via `--credential-file` ou le formulaire nominatif de
-confiance. Le compte initial reçoit une appartenance locale avec
-`read_metadata`. La liste des ressources reste vide tant qu’aucune
-ressource n’est explicitement autorisée. La recette datée couvre le
+confiance. Par défaut, le compte initial est l’administrateur du tenant :
+une appartenance locale avec `read_metadata`, `read_content`,
+`read_memberships`, `manage_memberships`, `manage_grants`,
+`read_configuration`, `launch_session` et `send_session_message`.
+`human identity` propose un contexte personnel et un contexte
+d’administration sur cette appartenance. Pour enregistrer une liste plus
+étroite, fournir l’ensemble exact, séparé par des virgules, avec
+`--initial-operator-capabilities` (par exemple `read-metadata`) ; le
+rapport et `closure/initial-operator/receipt.json` affichent la liste
+enregistrée. L’initialisation est attribuée à l’installateur déclaré
+`trusted_control` de cette installation et de l’UID local effectif, jamais
+à un credential ; aucun parcours d’authentification ne produit cet acteur.
+La création en ligne d’autres comptes et credentials depuis le dashboard
+n’est pas encore disponible. La liste des ressources reste vide tant
+qu’aucune ressource n’est explicitement autorisée ; le parcours de session
+exige en outre une cible de lancement autorisée. La recette datée couvre le
 démarrage SQLite en loopback, la connexion et la réouverture de la même
 source sur macOS ARM64. [Validation](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
 

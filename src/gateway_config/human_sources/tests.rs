@@ -248,10 +248,10 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
         .tempdir()?;
     let output = temporary.path().canonicalize()?.join("native");
     let operator = || {
-        Some(InitialOwnedOperator {
-            name: "Local Operator",
-            organization: "fixture",
-        })
+        Some(InitialOwnedOperator::administrator(
+            "Local Operator",
+            "fixture",
+        ))
     };
     let ready = initialize_native_owned_sqlite(&output, "tenant-a", operator())?;
     let files = ready
@@ -276,10 +276,24 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
         anyhow::bail!("expected a local membership");
     };
     assert_eq!(membership.tenant_id, "tenant-a");
-    assert_eq!(
-        membership.capabilities,
-        std::collections::BTreeSet::from([HumanCapabilityV1::ReadMetadata])
+    // The default initial operator is the tenant administrator, recorded exactly.
+    let administrator = std::collections::BTreeSet::from(
+        agentsandbox::operations::DEFAULT_INITIAL_OPERATOR_CAPABILITIES,
     );
+    assert_eq!(membership.capabilities, administrator);
+    assert_eq!(
+        receipt["capabilities"],
+        serde_json::to_value(administrator.iter().collect::<Vec<_>>())?
+    );
+    // Every bootstrap mutation is attributed to the declared installer of this
+    // installation, never to a LegacyControl credential.
+    let installer = agentsandbox::identity::PrincipalRefV1::trusted_control(
+        serde_json::from_value(receipt["installation_id"].clone())?,
+        agentsandbox::identity::TrustedControlComponentV1::Installer,
+    );
+    for mutation in &request.mutations {
+        assert_eq!(mutation.actor, installer);
+    }
     let receipts = receipt["receipts"].as_array().context("missing receipts")?;
     assert_eq!(receipts.len(), 3);
     for (recorded, mutation) in receipts.iter().zip(&request.mutations) {
@@ -342,12 +356,25 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
         let identity: HumanIdentityV1 =
             serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await?)?;
         assert_eq!(identity.principal, membership.principal);
-        assert_eq!(identity.contexts.len(), 1);
-        assert_eq!(identity.contexts[0].tenant_id, "tenant-a");
-        assert_eq!(
-            identity.contexts[0].capabilities,
-            [HumanCapabilityV1::ReadMetadata]
-        );
+        assert_eq!(identity.contexts.len(), 2);
+        for context in &identity.contexts {
+            assert_eq!(context.tenant_id, "tenant-a");
+            let expected: Vec<_> = administrator
+                .iter()
+                .copied()
+                .filter(|capability| {
+                    context.mode == agentsandbox::identity::ContextModeV1::Administration
+                        || !matches!(
+                            capability,
+                            HumanCapabilityV1::ReadMemberships
+                                | HumanCapabilityV1::ManageMemberships
+                                | HumanCapabilityV1::ManageGrants
+                                | HumanCapabilityV1::ReadConfiguration
+                        )
+                })
+                .collect();
+            assert_eq!(context.capabilities, expected, "{:?}", context.mode);
+        }
         let refused = router
             .oneshot(get(&tenants[0].technical()?.runner_token)?)
             .await?;

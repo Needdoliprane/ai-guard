@@ -13,11 +13,21 @@ pub(crate) struct InitializeNativeArgs {
     output_dir: PathBuf,
     #[arg(long)]
     tenant_id: String,
-    /// Explicit nominative operator for the initial tenant's metadata reads.
+    /// Explicit nominative operator provisioned as the initial tenant's
+    /// administrator, attributed to the declared installer of this installation.
     #[arg(long, requires = "initial_operator_organization")]
     initial_operator_name: Option<String>,
     #[arg(long, requires = "initial_operator_name")]
     initial_operator_organization: Option<String>,
+    /// Exact capabilities of the initial operator's membership, comma separated.
+    /// Without it, the default tenant administrator list applies.
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        requires = "initial_operator_name"
+    )]
+    initial_operator_capabilities: Vec<agentsandbox::identity_cli::Capability>,
 }
 
 pub(super) fn run(args: InitializeNativeArgs) -> Result<()> {
@@ -25,10 +35,24 @@ pub(super) fn run(args: InitializeNativeArgs) -> Result<()> {
         args.initial_operator_name.as_deref(),
         args.initial_operator_organization.as_deref(),
     ) {
-        (Some(name), Some(organization)) => Some(InitialOwnedOperator { name, organization }),
+        (Some(name), Some(organization)) => {
+            let mut operator = InitialOwnedOperator::administrator(name, organization);
+            if !args.initial_operator_capabilities.is_empty() {
+                operator.capabilities = args
+                    .initial_operator_capabilities
+                    .iter()
+                    .copied()
+                    .map(Into::into)
+                    .collect();
+            }
+            Some(operator)
+        }
         (None, None) => None,
         _ => bail!("initial operator name and organization must be specified together"),
     };
+    let capabilities: Option<Vec<_>> = initial_operator
+        .as_ref()
+        .map(|operator| operator.capabilities.iter().copied().collect());
     let installation = crate::gateway_config::human_sources::initialize_native_owned_sqlite(
         &args.output_dir,
         &args.tenant_id,
@@ -47,6 +71,7 @@ pub(super) fn run(args: InitializeNativeArgs) -> Result<()> {
         report["initial_operator"] = json!({
             "credential_file": operator.credential_file,
             "receipt_file": operator.receipt_file,
+            "capabilities": capabilities,
         });
     }
     println!("{}", serde_json::to_string(&report)?);
@@ -167,10 +192,10 @@ mod tests {
         let installation = crate::gateway_config::human_sources::initialize_native_owned_sqlite(
             &root.path().join("installation"),
             TENANT,
-            Some(InitialOwnedOperator {
-                name: "Initial operator",
-                organization: ORGANIZATION,
-            }),
+            Some(InitialOwnedOperator::administrator(
+                "Initial operator",
+                ORGANIZATION,
+            )),
         )?;
         Ok((root, installation))
     }
@@ -279,9 +304,13 @@ mod tests {
                     && receipt.audit_hash == audit_hash
             );
         }
-        for (provision, capability) in [
-            (first, HumanCapabilityV1::ReadMetadata),
-            (&added, HumanCapabilityV1::ReadContent),
+        // The reader enrollment leaves the initial administrator unchanged.
+        for (provision, capabilities) in [
+            (
+                first,
+                BTreeSet::from(agentsandbox::operations::DEFAULT_INITIAL_OPERATOR_CAPABILITIES),
+            ),
+            (&added, BTreeSet::from([HumanCapabilityV1::ReadContent])),
         ] {
             let IdentityChangeV1::Membership { membership, .. } = &provision.mutations[2].change
             else {
@@ -298,7 +327,7 @@ mod tests {
                     && stored.active
                     && stored.tenant_id == TENANT
                     && stored.organization_scope == ORGANIZATION
-                    && stored.capabilities == BTreeSet::from([capability])
+                    && stored.capabilities == capabilities
             );
         }
         Ok(())
