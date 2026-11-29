@@ -19,7 +19,7 @@ use crate::{
     human_authority::{
         broker_identity::{
             BrokerEnrollmentRequestV1, BrokerIdentityBackupV1, BrokerIdentityMaintenance,
-            BrokerSelectionV1,
+            BrokerRevocationRequestV1, BrokerRevocationScopeV1, BrokerSelectionV1,
         },
         startup::HumanOwnedStartupBundle,
     },
@@ -61,22 +61,45 @@ pub(crate) struct FixtureLaunches {
     pub(crate) a_other_broker: SessionLaunchReceiptV1,
     /// Tenant B, current version 2 target designating broker B.
     pub(crate) b_open: SessionLaunchReceiptV1,
+    /// Tenant A, launched by a second operator who then lost launch_session.
+    pub(crate) a_initiator_revoked: SessionLaunchReceiptV1,
+    /// Tenant A, launched on revision 1, then deactivated at revision 2.
+    pub(crate) a_deactivated: SessionLaunchReceiptV1,
+    /// Tenant A, launched with a deadline of a few seconds.
+    pub(crate) a_expiring: SessionLaunchReceiptV1,
+    /// Tenant A, a Podman template designating broker A, granted for Docker.
+    pub(crate) a_wrong_runtime: SessionLaunchReceiptV1,
+}
+
+/// Deadline of the expiring launch, after its commit.
+pub(crate) const EXPIRING_LAUNCH_SECONDS: i64 = 3;
+
+/// Maintenance applied after the first enrollment session, in a new one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowUp {
+    None,
+    /// Revoke broker B's grant (its binding stays, no longer granted).
+    RevokeGrantB,
+    /// Enroll broker A again with a replaced active grant: new incarnation.
+    ReplaceIncarnationA,
 }
 
 pub(crate) struct NativeBrokerFixture {
     _files: tempfile::TempDir,
-    pub(crate) root: PathBuf,
+    root: PathBuf,
     pub(crate) state: GatewayState,
     pub(crate) broker_a: EnrolledBroker,
     pub(crate) broker_b: EnrolledBroker,
+    /// Broker A's bearer of the replacing incarnation, after that follow-up.
+    pub(crate) broker_a_replaced: Option<EnrolledBroker>,
     pub(crate) launches: FixtureLaunches,
 }
 
-fn operator(issuer: &str, tenant: &str) -> anyhow::Result<PrincipalRefV1> {
+fn operator(issuer: &str, subject: &str) -> anyhow::Result<PrincipalRefV1> {
     Ok(serde_json::from_value(json!({
         "kind": "human_oidc",
         "issuer": issuer,
-        "subject": format!("{tenant}-operator"),
+        "subject": subject,
     }))?)
 }
 
@@ -139,6 +162,16 @@ impl Catalogue<'_> {
         revision: u64,
         execution: Option<SessionExecutionTargetV1>,
     ) -> anyhow::Result<()> {
+        self.provision_as(target_id, revision, execution, true)
+    }
+
+    fn provision_as(
+        &self,
+        target_id: Uuid,
+        revision: u64,
+        execution: Option<SessionExecutionTargetV1>,
+        active: bool,
+    ) -> anyhow::Result<()> {
         let (token, store) = self.source()?;
         let epoch = self.bundle.owner.try_write_epoch()?;
         store.provision_session_launch_target_scoped(
@@ -154,7 +187,7 @@ impl Catalogue<'_> {
                     revision,
                     tenant_id: self.tenant.into(),
                     organization_scope: format!("org-{}", &self.tenant[self.tenant.len() - 1..]),
-                    active: true,
+                    active,
                     launchers: vec![self.principal.clone()],
                     execution,
                 },
@@ -164,6 +197,49 @@ impl Catalogue<'_> {
     }
 
     fn launch(&self, target_id: Uuid, revision: u64) -> anyhow::Result<SessionLaunchReceiptV1> {
+        self.launch_within(target_id, revision, chrono::Duration::hours(4))
+    }
+
+    /// Withdraw launch_session from this operator's membership, through the
+    /// trusted offline control, as an operator changing the membership would.
+    fn withdraw_launch_session(&self) -> anyhow::Result<()> {
+        use crate::identity::{IdentityChangeV1, IdentityMutationV1, LegacyControlRoleV1};
+        let (token, store) = self.source()?;
+        let membership = {
+            let epoch = self.bundle.owner.try_read_epoch()?;
+            let access = HumanSourceAccess::read(&epoch, &token)?;
+            store
+                .identity_memberships_scoped(&access, &self.principal)?
+                .into_iter()
+                .next()
+                .context("fixture operator membership absent")?
+        };
+        let mut changed = membership.clone();
+        changed.revision = membership.revision + 1;
+        changed.capabilities = [HumanCapabilityV1::ReadMetadata].into_iter().collect();
+        let mutation = IdentityMutationV1 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            actor: PrincipalRefV1::LegacyControl {
+                credential_id: "fixture-offline-control".into(),
+                role: LegacyControlRoleV1::Runner,
+            },
+            change: IdentityChangeV1::Membership {
+                expected_revision: membership.revision,
+                membership: changed,
+            },
+        };
+        let epoch = self.bundle.owner.try_write_epoch()?;
+        store.mutate_identity_scoped(&epoch, &token, &mutation)?;
+        Ok(())
+    }
+
+    fn launch_within(
+        &self,
+        target_id: Uuid,
+        revision: u64,
+        ttl: chrono::Duration,
+    ) -> anyhow::Result<SessionLaunchReceiptV1> {
         let (token, store) = self.source()?;
         let current = || -> anyhow::Result<_> {
             let epoch = self.bundle.owner.try_read_epoch()?;
@@ -189,8 +265,8 @@ impl Catalogue<'_> {
             .map_err(|failure| anyhow::anyhow!("fixture operator ceiling refused: {failure:?}"))?;
             Ok((scope, generation))
         };
-        let expires_at = (chrono::Utc::now() + chrono::Duration::hours(4))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let expires_at =
+            (chrono::Utc::now() + ttl).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let (scope, generation) = current()?;
         let epoch = self.bundle.owner.try_write_epoch()?;
         let (preparation, _) = store.modern_session_launch_prepare(
@@ -247,12 +323,17 @@ fn catalogue(
     let a = Catalogue {
         bundle: &bundle,
         tenant: TENANT_A,
-        principal: operator(issuer, TENANT_A)?,
+        principal: operator(issuer, &format!("{TENANT_A}-operator"))?,
+    };
+    let a_second = Catalogue {
+        bundle: &bundle,
+        tenant: TENANT_A,
+        principal: operator(issuer, &format!("{TENANT_A}-operator-2"))?,
     };
     let b = Catalogue {
         bundle: &bundle,
         tenant: TENANT_B,
-        principal: operator(issuer, TENANT_B)?,
+        principal: operator(issuer, &format!("{TENANT_B}-operator"))?,
     };
     let mut targets = BTreeMap::new();
     for role in ["open", "reprovisioned", "catalogue", "other"] {
@@ -282,12 +363,38 @@ fn catalogue(
     let target_b = Uuid::new_v4();
     b.provision(target_b, 1, Some(execution(broker_b, "local-b")))?;
     let b_open = b.launch(target_b, 1)?;
+    // The second operator launches its own target, then loses the right.
+    let second_target = Uuid::new_v4();
+    a_second.provision(second_target, 1, Some(execution(broker_a, "local-a")))?;
+    let a_initiator_revoked = a_second.launch(second_target, 1)?;
+    a_second.withdraw_launch_session()?;
+    let deactivated = Uuid::new_v4();
+    a.provision(deactivated, 1, Some(execution(broker_a, "local-a")))?;
+    let a_deactivated = a.launch(deactivated, 1)?;
+    a.provision_as(deactivated, 2, Some(execution(broker_a, "local-a")), false)?;
+    let wrong_runtime = Uuid::new_v4();
+    let mut podman = execution(broker_a, "local-a");
+    podman.template.runtime_kind = RuntimeKindV1::Podman;
+    a.provision(wrong_runtime, 1, Some(podman))?;
+    let a_wrong_runtime = a.launch(wrong_runtime, 1)?;
+    // Last, so that its few seconds start as late as possible.
+    let expiring = Uuid::new_v4();
+    a.provision(expiring, 1, Some(execution(broker_a, "local-a")))?;
+    let a_expiring = a.launch_within(
+        expiring,
+        1,
+        chrono::Duration::seconds(EXPIRING_LAUNCH_SECONDS),
+    )?;
     Ok(FixtureLaunches {
         a_open,
         a_reprovisioned,
         a_catalogue_only,
         a_other_broker,
         b_open,
+        a_initiator_revoked,
+        a_deactivated,
+        a_expiring,
+        a_wrong_runtime,
     })
 }
 
@@ -372,6 +479,10 @@ fn enrolled(plan_dir: &Path, broker_id: Uuid) -> anyhow::Result<EnrolledBroker> 
 
 impl NativeBrokerFixture {
     pub(crate) fn new() -> anyhow::Result<Self> {
+        Self::with(FollowUp::None)
+    }
+
+    pub(crate) fn with(follow_up: FollowUp) -> anyhow::Result<Self> {
         let files = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(std::env::temp_dir().canonicalize()?)?;
@@ -383,10 +494,10 @@ impl NativeBrokerFixture {
             .as_str()
             .context("fixture issuer absent")?
             .to_owned();
-        let identity = |tenant: &str| {
+        let identity = |subject: String| {
             json!({
-                "principal": {"kind": "human_oidc", "issuer": issuer, "subject": format!("{tenant}-operator")},
-                "display_name": format!("Fixture operator {tenant}"),
+                "principal": {"kind": "human_oidc", "issuer": issuer, "subject": subject},
+                "display_name": format!("Fixture {subject}"),
                 "capabilities": ["launch_session"],
             })
         };
@@ -397,8 +508,13 @@ impl NativeBrokerFixture {
             "capacity_plan": config["authentication_audit"]["capacity_plan"],
             "ca_bundle_pem": include_str!("../../tests/diagnose_support/fixtures/public-test-root.pem"),
             "tenants": [
-                {"tenant_id": TENANT_A, "organization_id": "org-a", "identities": [identity(TENANT_A)]},
-                {"tenant_id": TENANT_B, "organization_id": "org-b", "identities": [identity(TENANT_B)]},
+                {"tenant_id": TENANT_A, "organization_id": "org-a", "identities": [
+                    identity(format!("{TENANT_A}-operator")),
+                    identity(format!("{TENANT_A}-operator-2")),
+                ]},
+                {"tenant_id": TENANT_B, "organization_id": "org-b", "identities": [
+                    identity(format!("{TENANT_B}-operator")),
+                ]},
             ],
         });
         crate::setup::prepare_owned_gateway_fixture(&root, manifest)?;
@@ -431,25 +547,77 @@ impl NativeBrokerFixture {
         }
         let broker_a = enrolled(&plans.join("a"), broker_a_id)?;
         let broker_b = enrolled(&plans.join("b"), broker_b_id)?;
+        // A follow-up is its own maintenance session: its backup is taken
+        // once the previous session is closed, as an operator would.
+        let broker_a_replaced = if follow_up == FollowUp::None {
+            None
+        } else {
+            let later = files.path().join("backups-follow-up");
+            private_directory(&later)?;
+            let tenant = match follow_up {
+                FollowUp::RevokeGrantB => TENANT_B,
+                _ => TENANT_A,
+            };
+            let backup = backup(&root, tenant, &later)?;
+            let (bundle, technical) = crate::setup::open_owned_maintenance_fixture(&root)?;
+            let maintenance = BrokerIdentityMaintenance::open(bundle, technical)?;
+            match follow_up {
+                FollowUp::RevokeGrantB => {
+                    maintenance.revoke(BrokerRevocationRequestV1 {
+                        tenant_id: TENANT_B.into(),
+                        broker_id: broker_b_id,
+                        scope: BrokerRevocationScopeV1::Grant,
+                        backup,
+                        plan_dir: plans.join("b-revoked"),
+                    })?;
+                    None
+                }
+                _ => {
+                    let mut request =
+                        enrollment_request(TENANT_A, broker_a_id, backup, plans.join("a-replaced"));
+                    request.replace_active_grant = true;
+                    maintenance.enroll(request)?;
+                    Some(enrolled(&plans.join("a-replaced"), broker_a_id)?)
+                }
+            }
+        };
         let state = crate::setup::open_owned_gateway_fixture(&root)?;
+        // The expiring launch is closed before any test reads it.
+        let deadline =
+            chrono::DateTime::parse_from_rfc3339(&launches.a_expiring.conversation.expires_at)?
+                .with_timezone(&chrono::Utc);
+        let remaining = deadline - chrono::Utc::now() + chrono::Duration::milliseconds(200);
+        if let Ok(remaining) = remaining.to_std() {
+            std::thread::sleep(remaining);
+        }
         Ok(Self {
             _files: files,
             root,
             state,
             broker_a,
             broker_b,
+            broker_a_replaced,
             launches,
         })
     }
 
-    /// The technical credential the native setup still writes for tenant A.
-    /// It must never authenticate an execution member.
-    pub(crate) fn technical_credential(&self) -> anyhow::Result<String> {
-        let material: Value =
-            serde_json::from_slice(&fs::read(self.root.join("secret-material.json"))?)?;
-        material["tenants"][0]["runner"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow::anyhow!("fixture technical credential absent"))
+    /// Sequence and hash of each tenant's audit chain head, read directly
+    /// from its Store file, so a test can prove that a read appended nothing.
+    pub(crate) fn audit_heads(&self) -> anyhow::Result<Vec<(i64, String)>> {
+        [TENANT_A, TENANT_B]
+            .iter()
+            .map(|tenant| {
+                let db = rusqlite::Connection::open_with_flags(
+                    self.root.join("tenants").join(tenant).join("audit.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?;
+                Ok(db.query_row(
+                    "SELECT seq,hash FROM events ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .collect()
     }
 }

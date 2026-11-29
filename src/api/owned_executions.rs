@@ -67,10 +67,21 @@ async fn serve(route: Operation, request: Request) -> Response {
     {
         return refusal(Code::Forbidden).into_response();
     }
-    match operate(route, work, body).await {
+    let json_body = json_content(&parts.headers);
+    match operate(route, work, body, json_body).await {
         Ok(response) => response,
         Err(code) => refusal(code).into_response(),
     }
+}
+
+/// Exactly one `Content-Type: application/json`, as the broker transport
+/// sends; a wired member that reads a body refuses anything else.
+fn json_content(headers: &axum::http::HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    matches!(
+        (values.next(), values.next()),
+        (Some(value), None) if value.as_bytes() == b"application/json"
+    )
 }
 
 /// Dispatch of the wired members. A member whose owner has not connected its
@@ -79,6 +90,7 @@ async fn operate(
     route: Operation,
     work: Arc<OwnedBrokerExecutionWork>,
     body: Body,
+    json_body: bool,
 ) -> OwnedExecutionChecked<Response> {
     let target = work.target();
     // The gate already buffered the bounded body; a GET admits zero bytes.
@@ -87,6 +99,9 @@ async fn operate(
         .map_err(|_| Code::InvalidRequest)?;
     match route {
         Operation::LaunchInbox => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
             let request: OwnedLaunchInboxRequestV1 =
                 serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
             let page = work

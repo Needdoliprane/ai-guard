@@ -1,6 +1,7 @@
-//! Gate refusals of the execution profile on a natively prepared owned
-//! gateway (fresh SQLite sources, no adoption). An admitted broker binding is
-//! exercised by the native session acceptance harness of the next slice.
+//! Execution profile members on a natively prepared owned gateway (fresh
+//! SQLite sources, no adoption): gate refusals, admitted owned bindings, the
+//! two wired reads and their closed refusals. A read appends nothing to any
+//! tenant's audit chain.
 use super::*;
 use crate::broker_registry::owned_execution::{
     OwnedExecutionRouteScopeV1 as Scope, OwnedExecutionTargetV1 as Target,
@@ -286,6 +287,7 @@ async fn enrolled_owned_brokers_are_admitted_and_every_unwired_member_refuses_cl
     }
     assert_ne!(fixture.broker_a.bearer, fixture.broker_b.bearer);
     let router = super::super::control_transport::router(fixture.state.clone());
+    let heads = fixture.audit_heads()?;
     for broker in [&fixture.broker_a, &fixture.broker_b] {
         for target in targets() {
             if matches!(
@@ -310,6 +312,11 @@ async fn enrolled_owned_brokers_are_admitted_and_every_unwired_member_refuses_cl
             );
         }
     }
+    assert_eq!(
+        fixture.audit_heads()?,
+        heads,
+        "an unwired member appends nothing to either tenant's audit chain"
+    );
     // The presence profile still admits the same binding for its own scope.
     let presence = axum::http::Request::get("/api/v1/owned/brokers/identity")
         .header(
@@ -412,7 +419,9 @@ async fn launch_material_reaches_only_the_designated_broker_of_the_engaged_revis
         request.session_id.as_deref(),
         Some(launches.a_open.session_id.as_str())
     );
-    // A read changes nothing: the same material is served again.
+    // A read changes nothing: the same material is served again, and no
+    // tenant's audit chain advanced.
+    let heads = fixture.audit_heads()?;
     let (status, again) = exchange(
         &router,
         "GET",
@@ -423,6 +432,7 @@ async fn launch_material_reaches_only_the_designated_broker_of_the_engaged_revis
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again, body);
+    assert_eq!(fixture.audit_heads()?, heads);
 
     for (launch, bearer, status, code, context) in [
         (
@@ -579,5 +589,170 @@ async fn the_launch_inbox_lists_only_open_launches_of_the_authenticated_broker()
         assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
         assert_execution_refusal(&body, Code::InvalidRequest, "invalid inbox request");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_launch_closes_when_its_target_grant_deadline_or_initiator_no_longer_admits_it()
+-> anyhow::Result<()> {
+    use crate::control::session_execution::OwnedLaunchInboxPageV1;
+    let fixture = super::fixture::NativeBrokerFixture::new()?;
+    let router = super::super::control_transport::router(fixture.state.clone());
+    let launches = &fixture.launches;
+    let a = &fixture.broker_a.bearer;
+    let heads = fixture.audit_heads()?;
+    for (launch, status, code, context) in [
+        (
+            &launches.a_initiator_revoked,
+            StatusCode::CONFLICT,
+            Code::LaunchClosed,
+            "the initiator lost launch_session after the launch",
+        ),
+        (
+            &launches.a_deactivated,
+            StatusCode::CONFLICT,
+            Code::LaunchClosed,
+            "the target was deactivated after the launch",
+        ),
+        (
+            &launches.a_expiring,
+            StatusCode::CONFLICT,
+            Code::LaunchClosed,
+            "the launch deadline passed",
+        ),
+        (
+            &launches.a_wrong_runtime,
+            StatusCode::FORBIDDEN,
+            Code::Forbidden,
+            "the broker grant declares no authority of the template runtime",
+        ),
+    ] {
+        let (actual, body) =
+            exchange(&router, "GET", &material_path(launch.operation_id), a, None).await;
+        assert_eq!(actual, status, "{context}: {body}");
+        assert_execution_refusal(&body, code, context);
+    }
+    // None of them is listed; the open launch still is.
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &inbox_path(),
+        a,
+        Some(json!({"version": 1, "after_seq": null, "limit": 32})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: OwnedLaunchInboxPageV1 = serde_json::from_value(body)?;
+    let listed: Vec<_> = page
+        .entries
+        .iter()
+        .map(|entry| entry.launch_operation_id)
+        .collect();
+    assert_eq!(listed, vec![launches.a_open.operation_id]);
+    // A body without its JSON media type is refused before any read.
+    let request = axum::http::Request::post(inbox_path())
+        .header(header::AUTHORIZATION, format!("Bearer {a}"))
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(
+            json!({"version": 1, "after_seq": null, "limit": 32}).to_string(),
+        ))?;
+    let response = router.clone().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), 16_384).await?;
+    assert_execution_refusal(
+        &serde_json::from_slice(&bytes)?,
+        Code::InvalidRequest,
+        "inbox body without its JSON media type",
+    );
+    assert_eq!(fixture.audit_heads()?, heads);
+    Ok(())
+}
+
+/// A refusal of the owned proof itself, before any launch data is read: the
+/// binding no longer authenticates, or its grant no longer authorizes.
+fn assert_proof_refused(status: StatusCode, body: &Value, context: &str) {
+    let code = body["error"]["code"].as_str().unwrap_or_default();
+    assert!(
+        (status == StatusCode::FORBIDDEN && code == Code::Forbidden.code())
+            || (status == StatusCode::UNAUTHORIZED && code == Code::AuthenticationRequired.code()),
+        "{context}: {status} {body}"
+    );
+    assert!(body.get("execution").is_none(), "{context}: {body}");
+}
+
+#[tokio::test]
+async fn a_revoked_grant_reads_no_launch_while_the_other_tenant_still_does() -> anyhow::Result<()> {
+    use super::fixture::{FollowUp, NativeBrokerFixture};
+    let fixture = NativeBrokerFixture::with(FollowUp::RevokeGrantB)?;
+    let router = super::super::control_transport::router(fixture.state.clone());
+    let launches = &fixture.launches;
+    let b = &fixture.broker_b.bearer;
+    let (status, body) = exchange(
+        &router,
+        "GET",
+        &material_path(launches.b_open.operation_id),
+        b,
+        None,
+    )
+    .await;
+    assert_proof_refused(status, &body, "material read with a revoked grant");
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &inbox_path(),
+        b,
+        Some(json!({"version": 1, "after_seq": null, "limit": 32})),
+    )
+    .await;
+    assert_proof_refused(status, &body, "inbox read with a revoked grant");
+    let (status, body) = exchange(
+        &router,
+        "GET",
+        &material_path(launches.a_open.operation_id),
+        &fixture.broker_a.bearer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replaced_incarnation_serves_launches_only_to_its_new_binding() -> anyhow::Result<()> {
+    use super::fixture::{FollowUp, NativeBrokerFixture};
+    let fixture = NativeBrokerFixture::with(FollowUp::ReplaceIncarnationA)?;
+    let router = super::super::control_transport::router(fixture.state.clone());
+    let launch = fixture.launches.a_open.operation_id;
+    let replaced = fixture
+        .broker_a_replaced
+        .as_ref()
+        .expect("the follow-up enrolls a replacing incarnation");
+    assert_ne!(replaced.bearer, fixture.broker_a.bearer);
+    assert_ne!(
+        replaced.enrollment["subject"]["incarnation_id"],
+        fixture.broker_a.enrollment["subject"]["incarnation_id"]
+    );
+    let (status, body) = exchange(
+        &router,
+        "GET",
+        &material_path(launch),
+        &fixture.broker_a.bearer,
+        None,
+    )
+    .await;
+    assert_proof_refused(status, &body, "material read by the replaced incarnation");
+    let (status, body) = exchange(
+        &router,
+        "GET",
+        &material_path(launch),
+        &replaced.bearer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["execution"]["broker_id"],
+        fixture.broker_a.broker_id.to_string()
+    );
     Ok(())
 }

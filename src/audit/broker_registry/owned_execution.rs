@@ -8,21 +8,29 @@
 //!
 //! Reading a launch grants nothing. The material is a hint for the broker's
 //! durable journal; the decision, the reservation and every start claim
-//! revalidate their own authority at their effect point.
+//! revalidate their own authority at their effect point. A launch is served
+//! only while its target revision is current, active and designates the
+//! authenticated broker, that broker's current grant covers the template's
+//! runtime, and the launch's nominative initiator still holds its right.
 use super::owned_supervision::{OwnedProof, classify};
 use crate::{
-    audit::{HumanSourceAccess, OwnedBrokerWindow, OwnedRetainedSourceFacts, Store},
+    audit::{
+        CheckedTransaction, HumanSourceAccess, OwnedBrokerWindow, OwnedRetainedSourceFacts, Store,
+    },
     broker_registry::{
-        BrokerIdentityV1, owned_execution::OwnedExecutionErrorCodeV1 as ExecutionCode,
+        BrokerIdentityV1, BrokerRuntimeKindV1, BrokerV1,
+        owned_execution::OwnedExecutionErrorCodeV1 as ExecutionCode,
         owned_supervision::OwnedChecked,
     },
     control::{
+        RuntimeKindV1,
         session_control::{SessionLaunchReceiptV1, SessionLaunchTargetRecordV1},
         session_execution::{
             OwnedLaunchInboxEntryV1, OwnedLaunchInboxPageV1, OwnedLaunchInboxRequestV1,
             OwnedLaunchMaterialV1, SessionExecutionTargetV1,
         },
     },
+    identity::{ContextModeV1, HumanAccountV1, HumanCapabilityV1, MembershipV1},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
@@ -85,16 +93,108 @@ impl RetainedLaunch {
     }
 }
 
-/// The execution content of the exact target revision a launch engaged, when
-/// that revision is still current and active and designates this broker. A
-/// changed revision closes the launch; a target that designates another
-/// broker, or carries no execution content, is absent for this broker.
+/// The nominative initiator recorded by the committed launch event.
+#[derive(serde::Deserialize)]
+struct LaunchInitiator {
+    principal_key: String,
+    membership_id: String,
+    organization_scope: String,
+    session_id: String,
+}
+
+/// Read back the launch's own audit event and the initiator it names.
+fn launch_initiator(db: &Connection, launch: &RetainedLaunch) -> anyhow::Result<LaunchInitiator> {
+    let stored = db.query_row(
+        "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE seq=?1",
+        [launch.event_seq],
+        crate::audit::row_event,
+    )?;
+    anyhow::ensure!(
+        stored.hash == launch.event_hash
+            && stored.event.kind == crate::audit::session_prepare::LAUNCHED_KIND
+            && stored.event.session_id.as_deref() == Some(launch.receipt.session_id.as_str()),
+        "retained session launch differs from its audit event"
+    );
+    let initiator: LaunchInitiator = serde_json::from_value(stored.event.data)?;
+    anyhow::ensure!(
+        initiator.session_id == launch.receipt.session_id,
+        "retained session launch differs from its audit event"
+    );
+    Ok(initiator)
+}
+
+/// Whether the initiator still holds the right it launched with: an active
+/// account, the same active membership in the same organization of this
+/// tenant, `launch_session` in that personal context, and a place among the
+/// current target's launchers. No token ceiling exists here, since no human
+/// request is involved; the membership itself is the authority.
+fn initiator_current(
+    tx: &CheckedTransaction<'_>,
+    tenant: &str,
+    initiator: &LaunchInitiator,
+    record: &SessionLaunchTargetRecordV1,
+) -> anyhow::Result<bool> {
+    use crate::audit::identity::json_row;
+    crate::audit::identity::require_identity_read(tx)?;
+    let account: Option<HumanAccountV1> = json_row(
+        tx,
+        "SELECT payload_json FROM identity_accounts WHERE principal_key=?1",
+        &initiator.principal_key,
+    )?;
+    let member: Option<MembershipV1> = json_row(
+        tx,
+        "SELECT payload_json FROM identity_memberships WHERE membership_id=?1",
+        &initiator.membership_id,
+    )?;
+    let (Some(account), Some(member)) = (account, member) else {
+        return Ok(false);
+    };
+    if !account.active
+        || account.principal.key()? != initiator.principal_key
+        || member.tenant_id != tenant
+        || member.organization_scope != initiator.organization_scope
+    {
+        return Ok(false);
+    }
+    let Ok(context) = crate::identity::authorize_context(
+        &account.principal,
+        &member,
+        ContextModeV1::Personal,
+        member.revision,
+    ) else {
+        return Ok(false);
+    };
+    Ok(context.has_capability(HumanCapabilityV1::LaunchSession)
+        && record.tenant_id == tenant
+        && record.organization_scope == initiator.organization_scope
+        && record.launchers.binary_search(&account.principal).is_ok())
+}
+
+/// The broker's current grant declares an authority of the template runtime.
+fn grant_covers(broker: &BrokerV1, runtime: RuntimeKindV1) -> bool {
+    let runtime = match runtime {
+        RuntimeKindV1::Docker => BrokerRuntimeKindV1::Docker,
+        RuntimeKindV1::Podman => BrokerRuntimeKindV1::Podman,
+    };
+    broker
+        .authorities
+        .iter()
+        .any(|authority| authority.runtime_kind == runtime)
+}
+
+/// The execution content of the exact target revision a launch engaged. The
+/// designation is checked first: a target without execution content, or one
+/// designating another broker, is absent for this broker whatever its state.
+/// Then a changed revision, a deactivated target, a grant no longer covering
+/// the template runtime, or an initiator who lost the right closes it.
 fn designated(
-    db: &Connection,
-    receipt: &SessionLaunchReceiptV1,
-    broker_id: &str,
+    tx: &CheckedTransaction<'_>,
+    tenant: &str,
+    launch: &RetainedLaunch,
+    broker: &BrokerV1,
 ) -> anyhow::Result<Result<SessionExecutionTargetV1, ExecutionCode>> {
-    let row: Option<(i64, bool, String)> = db
+    let receipt = &launch.receipt;
+    let row: Option<(i64, bool, String)> = tx
         .query_row(
             "SELECT revision,active,payload_json FROM session_launch_targets WHERE launch_target_id=?1",
             [receipt.launch_target_id.to_string()],
@@ -112,16 +212,20 @@ fn designated(
             && record.launch_target_id == receipt.launch_target_id,
         "session launch target projection differs from its record"
     );
-    if record.revision != receipt.target_revision {
-        return Ok(Err(ExecutionCode::LaunchClosed));
-    }
-    let Some(execution) = record.execution else {
+    let Some(execution) = record.execution.clone() else {
         return Ok(Err(ExecutionCode::NotFound));
     };
-    if execution.broker_id.to_string() != broker_id {
+    if execution.broker_id.to_string() != broker.broker_id || record.tenant_id != tenant {
         return Ok(Err(ExecutionCode::NotFound));
     }
-    if !record.active {
+    if record.revision != receipt.target_revision || !record.active {
+        return Ok(Err(ExecutionCode::LaunchClosed));
+    }
+    if !grant_covers(broker, execution.template.runtime_kind) {
+        return Ok(Err(ExecutionCode::Forbidden));
+    }
+    let initiator = launch_initiator(tx, launch)?;
+    if !initiator_current(tx, tenant, &initiator, &record)? {
         return Ok(Err(ExecutionCode::LaunchClosed));
     }
     Ok(Ok(execution))
@@ -164,7 +268,7 @@ impl Store {
             };
             launch.verify(tx, &operation).map_err(fail)?;
             let execution =
-                match designated(tx, &launch.receipt, &current.broker.broker_id).map_err(fail)? {
+                match designated(tx, &self.tenant_id, &launch, &current.broker).map_err(fail)? {
                     Ok(execution) => execution,
                     Err(code) => return Ok(Err(code)),
                 };
@@ -221,7 +325,7 @@ impl Store {
             for (operation, launch) in scanned {
                 last = Some(launch.event_seq);
                 launch.verify(tx, &operation).map_err(fail)?;
-                let designated = designated(tx, &launch.receipt, &current.broker.broker_id)
+                let designated = designated(tx, &self.tenant_id, &launch, &current.broker)
                     .map_err(fail)?
                     .is_ok();
                 if !designated || launch.expired(clock.at()).map_err(fail)? {
