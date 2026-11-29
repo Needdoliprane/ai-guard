@@ -288,6 +288,22 @@ mod native_oidc {
         })
     }
 
+    #[test]
+    fn v2_https_requires_an_explicit_ca_bundle_before_creating_any_files() -> Result<()> {
+        let temporary = parent();
+        assert!(entries(temporary.path()).is_empty());
+        let mut manifest = input()?;
+        manifest.ca_bundle_pem = None;
+        let error = storage::prepare(manifest, &temporary.path().join("installation"))
+            .expect_err("V2 HTTPS setup accepted a missing CA bundle");
+        assert_eq!(
+            error.to_string(),
+            "V2 HTTPS setup requires an explicit public CA bundle in ca_bundle_pem"
+        );
+        assert!(entries(temporary.path()).is_empty());
+        Ok(())
+    }
+
     fn startup_request(
         root: &Path,
         manifest: PrivateFile,

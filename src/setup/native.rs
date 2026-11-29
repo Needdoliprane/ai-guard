@@ -35,7 +35,6 @@ thread_local! {
 
 pub(super) fn selected(manifest: &SetupManifest) -> bool {
     manifest.version == 2
-        && manifest.ca_bundle_pem.is_some()
         && matches!(
             manifest.gateway.provider.transport,
             OidcTransportModeV1::HttpsOnly
@@ -54,6 +53,10 @@ fn redactor(material: &SecretMaterial) -> Redactor {
 
 pub(super) fn preflight(preparation: &Preparation, material: &SecretMaterial) -> Result<()> {
     let manifest = &preparation.manifest;
+    ensure!(
+        manifest.ca_bundle_pem.is_some(),
+        "V2 HTTPS setup requires an explicit public CA bundle in ca_bundle_pem"
+    );
     ensure!(
         selected(manifest) && manifest.tenants.len() < MAX_HUMAN_SOURCES,
         "invalid native OIDC source union"
