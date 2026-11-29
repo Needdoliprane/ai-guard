@@ -4,11 +4,12 @@ use crate::{
     audit::{
         HumanDiscoveryGeneration, HumanDiscoveryStale, HumanSourceAccess, HumanUsageFrameV1,
         HumanUsageStorePageV1, HumanWorkerFrameV1, HumanWorkerStorePageV1,
+        authentication::{AuthenticationAudit, AuthenticationSourceAccess},
     },
     control::QuotaPolicyV1,
     control_fs::PrivateFile,
     human_authority::{
-        HumanSourcesWriteEpoch, OwnedHumanSources, OwnedSourceToken,
+        HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedHumanSources, OwnedSourceToken,
         startup::HumanOwnedStartupBundle,
     },
     identity::*,
@@ -83,8 +84,7 @@ pub(super) struct OwnedHumanGateway {
     discovery_generations: Vec<arc_swap::ArcSwap<HumanDiscoveryGeneration>>,
     candidates: CandidateIndex,
     pub(super) registry: Arc<auth::ReviewCredentialRegistry>,
-    _authentication: Option<crate::audit::authentication::AuthenticationAudit>,
-    oidc_selected: bool,
+    authentication: Option<(Arc<AuthenticationAudit>, OwnedSourceToken)>,
     coverage: AtomicUsize,
     usages: AtomicUsize,
     drained: Notify,
@@ -228,7 +228,26 @@ impl OwnedHumanGateway {
         self.coverage.load(Ordering::Acquire) == COMPLETE && self.owner.admission_available()
     }
     pub(super) fn oidc_selected(&self) -> bool {
-        self.oidc_selected
+        self.authentication.is_some()
+    }
+
+    /// An anonymous native ticket carries no durable session. Keep the verified
+    /// Auth5 incarnation live through the registry operation and its publication check.
+    pub(super) fn with_verified_authentication<T>(
+        &self,
+        operation: impl FnOnce() -> ApiResult<T>,
+    ) -> ApiResult<T> {
+        self.check()?;
+        let (audit, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
+        let epoch = self.owner.try_read_epoch().map_err(|_| unavailable())?;
+        let access = AuthenticationSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
+        audit
+            .verify_owned(&access)
+            .map_err(|_| oidc::audit_unavailable())?;
+        let value = operation()?;
+        epoch.check().map_err(|_| unavailable())?;
+        self.check()?;
+        Ok(value)
     }
     fn begin_close(&self) {
         self.coverage.store(CLOSING, Ordering::Release);
@@ -806,14 +825,42 @@ impl GatewayState {
             oidc_selected == bundle.authentication.is_some(),
             "authentication source selection differs"
         );
+        let authentication = bundle
+            .authentication
+            .take()
+            .map(|audit| {
+                let descriptor = bundle
+                    .owner
+                    .closure()
+                    .sources
+                    .iter()
+                    .find(|source| source.kind == HumanSourceKindV1::AuthenticationLedger)
+                    .ok_or_else(|| anyhow::anyhow!("retained authentication source absent"))?;
+                Ok::<_, anyhow::Error>((
+                    Arc::new(audit),
+                    bundle.owner.source_token(descriptor.source_id)?,
+                ))
+            })
+            .transpose()?;
+        let oidc = if let Some((public, trust)) = bundle.gateway_oidc.take() {
+            let (audit, source) = authentication
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("owned OIDC requires Auth5"))?;
+            let epoch = bundle.owner.try_read_epoch()?;
+            let access = AuthenticationSourceAccess::read(&epoch, source)?;
+            let gateway = OidcGateway::new_owned(&public, &trust, audit, &access)?;
+            epoch.check()?;
+            Some(Arc::new(gateway))
+        } else {
+            None
+        };
         let owned = Arc::new(OwnedHumanGateway {
             owner: bundle.owner.clone(),
             sources,
             discovery_generations,
             candidates,
             registry,
-            _authentication: bundle.authentication.take(),
-            oidc_selected,
+            authentication,
             coverage: AtomicUsize::new(COMPLETE),
             usages: AtomicUsize::new(0),
             drained: Notify::new(),
@@ -828,7 +875,7 @@ impl GatewayState {
             jev: jev.map(Arc::new),
             redactor: Arc::new(redactor),
             human,
-            oidc: None,
+            oidc,
             io,
             io_scope: Arc::default(),
             control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
@@ -1107,7 +1154,11 @@ pub(super) async fn route_gate(
                 ))
         || request.method() == "GET"
             && !owned.oidc_selected()
-            && ["/auth/oidc/status", "/auth/oidc/cli-profile"].contains(&path);
+            && ["/auth/oidc/status", "/auth/oidc/cli-profile"].contains(&path)
+        || state.oidc.is_some()
+            && request.uri().query().is_none()
+            && ((request.method() == "GET" && path == "/auth/oidc/cli-profile")
+                || (request.method() == "POST" && path == "/auth/oidc/native-intent"));
     if allowed {
         next.run(request).await
     } else {

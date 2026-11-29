@@ -291,8 +291,39 @@ impl OidcGateway {
         audit: Arc<AuthenticationAudit>,
         ca_bundle_pem: Option<String>,
     ) -> anyhow::Result<Self> {
+        let provider = Self::configured_provider(&config, ca_bundle_pem.as_deref())?;
+        audit.verify()?;
+        let plan = if audit.format_version()? == 4 {
+            Some(audit.capacity_plan()?.ok_or_else(|| {
+                anyhow::anyhow!("V4 authentication audit requires its durable capacity plan")
+            })?)
+        } else {
+            None
+        };
+        Self::from_verified_plan(config, provider, audit, ca_bundle_pem, plan)
+    }
+
+    pub(super) fn new_owned(
+        public: &crate::human_authority::ResolvedHumanOidcPublicV1,
+        trust: &crate::control_fs::PrivateFile,
+        audit: &Arc<AuthenticationAudit>,
+        access: &crate::audit::authentication::AuthenticationSourceAccess<'_>,
+    ) -> anyhow::Result<Self> {
+        let plan = audit
+            .capacity_plan_owned(access)?
+            .filter(|plan| plan == public.capacity_plan())
+            .ok_or_else(|| anyhow::anyhow!("owned OIDC authentication capacity differs"))?;
+        let (config, ca) = public.gateway_with_trust(trust)?;
+        let provider = Self::configured_provider(&config, Some(&ca))?;
+        Self::from_verified_plan(config, provider, audit.clone(), Some(ca), Some(plan))
+    }
+
+    fn configured_provider(
+        config: &OidcGatewayConfigV1,
+        ca_bundle_pem: Option<&str>,
+    ) -> anyhow::Result<OidcProvider> {
         config.validate()?;
-        let provider = match &ca_bundle_pem {
+        Ok(match ca_bundle_pem {
             Some(pem) => {
                 anyhow::ensure!(
                     !pem.is_empty()
@@ -304,20 +335,22 @@ impl OidcGateway {
                 OidcProvider::new_with_ca(config.provider.clone(), pem.as_bytes())?
             }
             None => OidcProvider::new(config.provider.clone())?,
-        };
-        audit.verify()?;
-        let partitioned_capacity = audit.format_version()? == 4;
-        let tenant_limits = if partitioned_capacity {
-            let plan = audit.capacity_plan()?.ok_or_else(|| {
-                anyhow::anyhow!("V4 authentication audit requires its durable capacity plan")
-            })?;
-            Some(RegistryTenantLimits::new(
-                plan.tenants.into_iter().map(|tenant| tenant.tenant_id),
-            )?)
-        } else {
-            // The common gateway builder accepts V3 only with one tenant.
-            None
-        };
+        })
+    }
+
+    fn from_verified_plan(
+        config: OidcGatewayConfigV1,
+        provider: OidcProvider,
+        audit: Arc<AuthenticationAudit>,
+        ca_bundle_pem: Option<String>,
+        plan: Option<crate::audit::authentication::AuthenticationCapacityPlanV1>,
+    ) -> anyhow::Result<Self> {
+        let partitioned_capacity = plan.is_some();
+        let tenant_limits = plan
+            .map(|plan| {
+                RegistryTenantLimits::new(plan.tenants.into_iter().map(|tenant| tenant.tenant_id))
+            })
+            .transpose()?;
         Ok(Self {
             config,
             provider: Arc::new(provider),
@@ -436,7 +469,26 @@ fn status_sync(State(state): State<GatewayState>, headers: HeaderMap) -> ApiResu
     }
     Ok(response)
 }
-async fn cli_profile(State(state): State<GatewayState>) -> Json<Value> {
+async fn cli_profile(State(state): State<GatewayState>) -> ApiResult<Json<Value>> {
+    if state.owned_human.is_some() && state.oidc.is_some() {
+        return state
+            .blocking_identity(|state| {
+                let owned = state
+                    .owned_human
+                    .as_ref()
+                    .ok_or_else(human_sources::unavailable)?;
+                owned.with_verified_authentication(|| {
+                    let mut profile = cli_profile_json(&state);
+                    profile.0["native_admission_available"] = Value::Bool(false);
+                    Ok(profile)
+                })
+            })
+            .await;
+    }
+    Ok(cli_profile_json(&state))
+}
+
+fn cli_profile_json(state: &GatewayState) -> Json<Value> {
     let Some(oidc) = &state.oidc else {
         return Json(json!({"version":1,"enabled":false}));
     };
@@ -477,7 +529,7 @@ fn not_configured() -> (StatusCode, Json<Value>) {
         "contact_operator",
     )
 }
-fn audit_unavailable() -> (StatusCode, Json<Value>) {
+pub(super) fn audit_unavailable() -> (StatusCode, Json<Value>) {
     human::failure(
         StatusCode::SERVICE_UNAVAILABLE,
         "audit_unavailable",

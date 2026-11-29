@@ -278,10 +278,11 @@ pub(super) async fn configuration(
             entry(
                 A::Identity,
                 "oidc",
-                if oidc.is_some() {
-                    "enabled"
-                } else {
-                    "disabled"
+                match (&state.owned_human, oidc) {
+                    (Some(_), Some(_)) => "native_intent_only",
+                    (Some(owned), None) if owned.oidc_selected() => "selected_unavailable",
+                    (_, Some(_)) => "enabled",
+                    (_, None) => "disabled",
                 },
                 P::Configured,
             ),

@@ -2,6 +2,8 @@ use super::*;
 use serde_json::json;
 
 #[cfg(unix)]
+mod native_oidc;
+#[cfg(unix)]
 mod source16_egress;
 
 #[cfg(unix)]

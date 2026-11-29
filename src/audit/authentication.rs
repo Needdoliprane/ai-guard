@@ -932,8 +932,6 @@ impl AuthenticationAudit {
         self.inner
             .read_projection_access(Some(access), |r| Ok(r.fingerprint_seen(fingerprint)))
     }
-    // Owned authentication ledger read; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn verify_owned(
         &self,
         access: &AuthenticationSourceAccess<'_>,
@@ -941,8 +939,6 @@ impl AuthenticationAudit {
         self.inner
             .read_projection_access(Some(access), |r| Ok(r.verified.clone()))
     }
-    // Owned authentication ledger read; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn capacity_plan_owned(
         &self,
         access: &AuthenticationSourceAccess<'_>,

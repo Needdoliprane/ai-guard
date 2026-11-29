@@ -153,20 +153,27 @@ pub(crate) struct ResolvedOwnedSources {
     pub(crate) source16_egress_limits: BTreeMap<uuid::Uuid, Source16EgressLimitsV1>,
     options: BTreeMap<uuid::Uuid, HumanOwnedSourceOptions>,
     credentials: PrivateFile,
+    gateway_oidc: Option<ResolvedHumanOidcPublicV1>,
 }
 
 impl ResolvedOwnedSources {
     pub(crate) fn open_gateway(
-        self,
+        mut self,
         require_compose_binding: bool,
     ) -> Result<PreparedOwnedSources> {
         if require_compose_binding {
             agentsandbox::operations::native_compose::verify_expected_local_source(&self.manifest)?;
         }
+        let gateway_oidc = self.gateway_oidc.take();
         let (request, credentials, limits) =
             self.into_startup_parts().map_err(owned_startup_refused)?;
-        let bundle = HumanOwnedStartupBundle::open_native_sqlite_with_limits(request, &limits)
+        let mut bundle = HumanOwnedStartupBundle::open_native_sqlite_with_limits(request, &limits)
             .map_err(owned_startup_refused)?;
+        if let Some(public) = gateway_oidc {
+            bundle = bundle
+                .with_gateway_oidc(public)
+                .map_err(owned_startup_refused)?;
+        }
         Ok(PreparedOwnedSources {
             bundle,
             credentials,
@@ -541,6 +548,7 @@ pub(crate) fn resolve_owned_sources(
             options,
             credentials,
             token_files,
+            gateway_oidc: public.oidc().cloned(),
         })
     })();
     result.map_err(owned_startup_refused)

@@ -179,6 +179,7 @@ pub struct HumanOwnedStartupBundle {
     pub(crate) owner: OwnedHumanSources,
     pub(crate) stores: BTreeMap<Uuid, Store>,
     pub(crate) authentication: Option<AuthenticationAudit>,
+    pub(crate) gateway_oidc: Option<(ResolvedHumanOidcPublicV1, PrivateFile)>,
     pub(crate) transferred: bool,
 }
 
@@ -190,6 +191,36 @@ enum Opening {
 }
 
 impl HumanOwnedStartupBundle {
+    /// Attach the provider resolved from the same private files as this closure.
+    /// Maintenance and offline consumers can retain Auth5 without serving OIDC.
+    pub fn with_gateway_oidc(mut self, public: ResolvedHumanOidcPublicV1) -> Result<Self> {
+        let configuration = &self.owner.closure().configuration;
+        let selected = configuration
+            .oidc
+            .as_ref()
+            .ok_or(HumanAuthorityFailure::ConfigurationMismatch)?;
+        ensure!(
+            self.authentication.is_some()
+                && selected.mapping_revision == public.mapping_revision()
+                && selected.public_config_digest == public_oidc_digest_v1(&public)?,
+            HumanAuthorityFailure::ConfigurationMismatch
+        );
+        let trust_binding = configuration
+            .files
+            .iter()
+            .find(|file| file.kind == HumanConfigurationFileKindV1::OidcTrustBundle)
+            .ok_or(HumanAuthorityFailure::ConfigurationMismatch)?;
+        let trust = self
+            .owner
+            .owner
+            .configuration_files
+            .iter()
+            .find(|held| held.binding == trust_binding.storage_binding)
+            .ok_or(HumanAuthorityFailure::ConfigurationMismatch)?;
+        self.gateway_oidc = Some((public, trust.file.clone()));
+        Ok(self)
+    }
+
     pub fn open(request: HumanOwnedStartupRequest) -> Result<Self> {
         OwnedStartupPreparation::acquire(request, false)?.open(|| Ok(()))
     }
@@ -568,6 +599,7 @@ impl HumanOwnedStartupBundle {
             owner,
             stores,
             authentication,
+            gateway_oidc: None,
             transferred: false,
         })
     }

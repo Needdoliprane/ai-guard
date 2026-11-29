@@ -65,6 +65,21 @@ impl ResolvedHumanOidcPublicV1 {
     pub fn mapping_revision(&self) -> u64 {
         self.mapping_revision
     }
+
+    pub(crate) fn gateway_with_trust(
+        &self,
+        trust: &PrivateFile,
+    ) -> Result<(OidcGatewayConfigV1, String)> {
+        trust.revalidate()?;
+        ensure!(
+            trust.digest() == self.trust_bundle_sha256,
+            "owned OIDC trust bundle differs"
+        );
+        Ok((
+            self.gateway.clone(),
+            std::str::from_utf8(trust.bytes())?.to_owned(),
+        ))
+    }
 }
 
 /// The V1 fingerprint's tenant inputs, before resolving the audit and retention defaults.

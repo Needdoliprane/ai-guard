@@ -1369,6 +1369,10 @@ fn reap_native_at(oidc: &OidcGateway, registry: &mut Registry, now: Instant) -> 
     Ok(())
 }
 
+fn native_login_expired(entry: &NativeIntent) -> bool {
+    entry.created.elapsed() >= Duration::from_secs(300)
+}
+
 pub(super) fn reap(oidc: &OidcGateway, registry: &mut Registry) -> ApiResult<()> {
     let expired: Vec<_> = registry
         .exchanging
@@ -1401,7 +1405,7 @@ pub(super) fn reap(oidc: &OidcGateway, registry: &mut Registry) -> ApiResult<()>
                     .saturating_duration_since(entry.created)
                     >= Duration::from_secs(15)
             }
-            None => entry.created.elapsed() >= Duration::from_secs(300),
+            None => native_login_expired(entry),
         })
         .map(|(id, _)| *id)
         .collect();
@@ -1883,11 +1887,21 @@ pub(super) async fn native_intent(
         return Err(invalid_request());
     }
     state
-        .blocking_identity(move |state| native_intent_sync(state, oidc, bearer, body))
+        .blocking_identity(move |state| {
+            if let Some(owned) = &state.owned_human {
+                if matches!(&body.action, NativeAction::Refresh { .. }) {
+                    return Err(human_sources::unavailable());
+                }
+                return owned.with_verified_authentication(|| {
+                    native_intent_sync(&state, oidc, bearer, body)
+                });
+            }
+            native_intent_sync(&state, oidc, bearer, body)
+        })
         .await
 }
 fn native_intent_sync(
-    state: GatewayState,
+    state: &GatewayState,
     oidc: Arc<OidcGateway>,
     bearer: Option<String>,
     body: NativeRequest,
@@ -1897,7 +1911,15 @@ fn native_intent_sync(
             let intent_id = Uuid::new_v4();
             let session_id = Uuid::new_v4();
             let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
-            reap(&oidc, &mut registry)?;
+            if state.owned_human.is_some() {
+                // This profile admits only unverified login tickets. Session
+                // expiry and refresh require their own durable Auth5 writers.
+                registry
+                    .native
+                    .retain(|_, entry| entry.previous.is_some() || !native_login_expired(entry));
+            } else {
+                reap(&oidc, &mut registry)?;
+            }
             reserve_anonymous(&oidc, &mut registry)?;
             registry.native.insert(
                 intent_id,
@@ -1921,7 +1943,7 @@ fn native_intent_sync(
             generation,
         } => {
             let raw = bearer.ok_or_else(credential_invalid)?;
-            human::reject_control_collision(&state, &raw, None)?;
+            human::reject_control_collision(state, &raw, None)?;
             if state.credential_index.lookup(&raw).is_some() {
                 return Err(credential_invalid());
             }
@@ -1987,6 +2009,9 @@ fn native_intent_sync(
             let mut registry = oidc.registry.lock().map_err(|_| audit_unavailable())?;
             let entry = registry.native.get(&intent_id).ok_or_else(conflict)?;
             if let Some(binding) = &entry.previous {
+                if state.owned_human.is_some() {
+                    return Err(human_sources::unavailable());
+                }
                 let raw = bearer.ok_or_else(credential_invalid)?;
                 if Fingerprint::access_token(&raw) != binding.access_fingerprint
                     || oidc
@@ -1996,7 +2021,7 @@ fn native_intent_sync(
                 {
                     return Err(credential_invalid());
                 }
-            } else if entry.created.elapsed() >= Duration::from_secs(300) {
+            } else if native_login_expired(entry) {
                 return Err(conflict());
             }
             if let Some(binding) = entry
@@ -2066,7 +2091,7 @@ pub(super) async fn admit(
             let entry = registry.native.get(&body.intent_id).ok_or_else(conflict)?;
             if entry.action != Action::SessionAdmission
                 || entry.previous.is_some()
-                || entry.created.elapsed() >= Duration::from_secs(300)
+                || native_login_expired(entry)
             {
                 return Err(conflict());
             }

@@ -239,8 +239,6 @@ impl Snapshot {
 
 /// No Legacy variant and no deserialization of an access capability.
 pub(crate) enum AuthenticationSourceAccess<'e> {
-    // Scoped source-access capability; production wiring pending.
-    #[allow(dead_code)]
     Read {
         epoch: &'e HumanSourcesReadEpoch,
         source: &'e OwnedSourceToken,
@@ -253,8 +251,6 @@ pub(crate) enum AuthenticationSourceAccess<'e> {
     },
 }
 impl<'e> AuthenticationSourceAccess<'e> {
-    // Scoped source-access capability; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn read(
         epoch: &'e HumanSourcesReadEpoch,
         source: &'e OwnedSourceToken,

@@ -60,6 +60,7 @@ pub(super) fn print_json(value: &serde_json::Value) -> Result<()> {
 struct Profile {
     version: u32,
     enabled: bool,
+    native_admission_available: Option<bool>,
     provider: Option<OidcConfigV1>,
     ca_bundle_pem: Option<String>,
 }
@@ -386,13 +387,19 @@ pub async fn execute(args: SsoArgs) -> Result<()> {
     ensure!(profile.version == 1, "OIDC CLI profile is invalid");
     if !profile.enabled {
         ensure!(
-            profile.provider.is_none() && profile.ca_bundle_pem.is_none(),
+            profile.provider.is_none()
+                && profile.ca_bundle_pem.is_none()
+                && profile.native_admission_available.is_none(),
             "OIDC CLI profile is invalid"
         );
         anyhow::bail!(
             "OIDC is disabled; ask the operator to configure ai-guard SSO, or use the separate local human credential commands"
         );
     }
+    ensure!(
+        profile.native_admission_available != Some(false),
+        "The gateway supports OIDC profile discovery and login intent preparation. Native session admission is unavailable. Use a provisioned local human credential or contact the operator."
+    );
     let config = profile
         .provider
         .ok_or_else(|| anyhow::anyhow!("OIDC CLI profile is invalid"))?;
@@ -411,8 +418,8 @@ pub async fn execute(args: SsoArgs) -> Result<()> {
     } else {
         OidcProvider::new(config)?
     };
-    // A durable ACK precedes all provider discovery, browser navigation and
-    // exchange. It records this client's intent, not gateway-observed PKCE.
+    // The anonymous correlation ticket precedes provider discovery and browser
+    // navigation. The gateway records a durable admission only after verification.
     let intent = control
         .native_intent(
             None,
