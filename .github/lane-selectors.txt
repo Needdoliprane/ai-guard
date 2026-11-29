@@ -32,6 +32,7 @@ lib audit::control::supervision::owned_claim_tests::native_store15_operator_sett
 lib audit::control::supervision::owned_claim_tests::native_store15_operator_settles_a_replaced_incarnations_reserved_worker
 lib audit::control::supervision::owned_claim_tests::native_store15_operator_settlement_is_refused_once_a_start_exists
 lib audit::control::supervision::owned_claim_tests::native_store15_revoke_report_names_held_then_settled_reservations
+lib audit::control::supervision::owned_claim_tests::native_store15_replay_refuses_stale_revocation_after_regrant
 # Capability parity, default initial operator set (12) and broker_identity maintenance.
 capability_names_parity every_list_of_capability_names_matches_the_rust_enum
 lib human_authority::maintenance::broker_identity::admitted_authority_tests::the_owned_profile_admits_one_authority_of_each_kind_and_nothing_more
