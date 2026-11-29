@@ -34,6 +34,8 @@ mod v2_tests;
 const MAX_INPUT: u64 = 262_144;
 const MAX_RECOVERY: u64 = 1_048_576;
 const MAX_EVENTS: u64 = 100_000;
+/// Identifies a native OIDC setup directory independently of its publication state.
+pub const NATIVE_OIDC_SETUP_MARKER: &str = "native-oidc-setup";
 const DEMO_ISSUER: &str = "http://keycloak.ai-guard.test:18080/realms/ai-guard-demo";
 const DEMO_ORIGIN: &str = "http://127.0.0.1:4000";
 

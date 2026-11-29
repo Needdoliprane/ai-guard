@@ -389,6 +389,8 @@ pub enum LayoutKind {
     PreparedInstallation,
     /// A retained, unpublished preparation.
     SetupStagingDirectory,
+    /// The final directory reserved by native OIDC setup.
+    NativeOidcInstallation,
     /// Both families in one directory.
     Mixed,
     /// A registry given alone with `--tenants-file`.
@@ -403,6 +405,8 @@ pub enum PreparationState {
     CompletionMarkerAbsent,
     Incomplete,
     NoIntent,
+    /// The native closure is visible. Its durability and contents are unverified.
+    PublicationVisible,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
