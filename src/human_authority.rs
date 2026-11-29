@@ -1114,6 +1114,9 @@ fn check_open_deadline(deadline: Instant) -> Result<(), HumanAuthorityFailure> {
 mod tests;
 
 #[cfg(test)]
+mod mysql_token_tests;
+
+#[cfg(test)]
 impl HumanSourcesWriteEpoch {
     /// Observe the real lease boundary for deterministic final-check tests.
     /// This cannot extend the lease, change its owner or create authority.
