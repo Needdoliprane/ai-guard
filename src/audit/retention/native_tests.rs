@@ -15,15 +15,23 @@ use super::{
     store::{OwnedEpochs, RetentionPlanV1, TEST_POINT, TRAILING_CAP, TestPoint},
 };
 use crate::{
-    audit::{Store, audit_head, review_authority::ReviewAuthorityFailure},
-    human_authority::native_fixture::{MAX_EVENTS, NativeFixture, NativeOpened},
+    audit::{
+        Store, audit_head, content_check_probe, control, review_authority::ReviewAuthorityFailure,
+        validate_schema,
+    },
+    human_authority::native_fixture::{
+        MAX_EVENTS, NativeFixture, NativeOpened, thread_cpu_seconds,
+    },
     model::Event,
 };
 use chrono::{Duration, Utc};
 use std::{
     collections::BTreeSet,
+    io::Write as _,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 
 fn policy() -> AuditRetentionPolicyV1 {
@@ -1061,7 +1069,6 @@ fn offline_commands_recover(fixture: &NativeFixture, homes: &Path) -> Vec<(&'sta
 }
 
 #[test]
-#[ignore = "KNOWN_FAILURE pending store-scale: owned checked transactions exceeded the 2 s epoch at tens of MiB (lane-check run 46272081874); run with --ignored"]
 fn offline_commands_complete_on_a_native_store_holding_64_mib_of_events() {
     let fixture = NativeFixture::new_owned_local();
     let homes = archive_home();
@@ -1073,7 +1080,6 @@ fn offline_commands_complete_on_a_native_store_holding_64_mib_of_events() {
 }
 
 #[test]
-#[ignore = "KNOWN_FAILURE pending store-scale: owned checked transactions exceeded the 2 s epoch at tens of MiB (lane-check run 46272081874); run with --ignored"]
 fn a_native_store_at_its_ordinary_byte_cap_recovers_through_the_offline_commands() {
     let fixture = NativeFixture::new_owned_local();
     let homes = archive_home();
@@ -1097,6 +1103,198 @@ fn a_native_store_at_its_ordinary_byte_cap_recovers_through_the_offline_commands
     offline_commands_recover(&fixture, homes.path());
     let reopened = fixture.open();
     reopened.seed_events("A", vec![bulky(filled + 1)]);
+}
+
+fn checks_since(before: [u64; 3]) -> [u64; 3] {
+    let now = content_check_probe::counts();
+    [now[0] - before[0], now[1] - before[1], now[2] - before[2]]
+}
+
+fn publish_retention_scale_report(report: &str) {
+    println!("retention-scale {report}");
+    let Some(directory) = std::env::var_os("RUNNER_TEMP") else {
+        return;
+    };
+    let receipt = Path::new(&directory).join("lane-check-receipt.txt");
+    if receipt.is_file()
+        && let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&receipt)
+    {
+        let _ = writeln!(file, "  report: retention-scale {report}");
+    }
+}
+
+#[test]
+fn partial_reclaim_stays_bounded_without_full_store_recheck_on_a_large_native_store() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    // Seed ~88 MiB so reclaiming a 1,000-event segment (~31 MiB) leaves >50 MiB
+    // of live events in the Store.
+    let (filled, refused) = fill(&opened, Some(88 * 1024 * 1024));
+    assert!(!refused && filled >= 2_816, "{filled}");
+
+    let partial = AuditRetentionPolicyV1 {
+        version: 1,
+        min_age_seconds: 86_400,
+        keep_recent_events: 1,
+        max_segment_events: 1_000,
+        classes: vec![ReclaimClassV1::Ordinary, ReclaimClassV1::HumanRead],
+    };
+    let planned = owned(&opened, "A", |store, epochs| {
+        store.audit_retention_plan_scoped(epochs, &partial, later(), None, &BTreeSet::new())
+    })
+    .unwrap();
+    assert_eq!(planned.plan.archived_events, 1_000);
+    assert!(planned.plan.reclaimed_events > 900);
+    assert!(
+        planned.usage_after_reclaim.stored_bytes > 50 * 1024 * 1024,
+        "partial reclaim must leave >50 MiB live events: {}",
+        planned.usage_after_reclaim.stored_bytes
+    );
+
+    let archive = homes.path().join("partial-segment-1");
+    let epoch_mark: Arc<Mutex<Option<(Instant, f64, [u64; 3])>>> = Arc::new(Mutex::new(None));
+    let mark = Arc::clone(&epoch_mark);
+    act_at(TestPoint::BetweenEpochs, move |_, _| {
+        *mark.lock().unwrap() = Some((
+            Instant::now(),
+            thread_cpu_seconds(),
+            content_check_probe::counts(),
+        ));
+        Ok(())
+    });
+
+    let apply_checks_before = content_check_probe::counts();
+    let receipt = owned(&opened, "A", |store, epochs| {
+        store.apply_audit_retention_scoped(
+            epochs,
+            &RetentionApplyRequest {
+                policy: &partial,
+                now: later(),
+                through_seq: planned.plan.last_seq,
+                expect_plan_sha256: &planned.plan_sha256,
+                archive_dir: &archive,
+                kept_positions: &BTreeSet::new(),
+            },
+        )
+    })
+    .unwrap();
+    let apply_checks = checks_since(apply_checks_before);
+    let (epoch_started, epoch_cpu_before, epoch_checks_before) = epoch_mark
+        .lock()
+        .unwrap()
+        .take()
+        .expect("BetweenEpochs hook must run before the apply WriteEpoch");
+    let write_epoch_wall = epoch_started.elapsed().as_secs_f64();
+    let write_epoch_cpu = thread_cpu_seconds() - epoch_cpu_before;
+    let write_epoch_checks = checks_since(epoch_checks_before);
+
+    publish_retention_scale_report(&format!(
+        "partial_reclaim reclaimed={} remaining_mib={} write_epoch={write_epoch_wall:.3}s/{write_epoch_cpu:.3}s checks={write_epoch_checks:?} apply_checks={apply_checks:?}",
+        receipt.reclaimed_events,
+        receipt.usage_after.stored_bytes / (1024 * 1024)
+    ));
+
+    assert!(
+        receipt.usage_after.stored_bytes > 50 * 1024 * 1024,
+        "remaining live bytes: {}",
+        receipt.usage_after.stored_bytes
+    );
+    assert_eq!(
+        write_epoch_checks,
+        [0, 0, 0],
+        "apply WriteEpoch must not run full-Store content checks"
+    );
+    assert_eq!(
+        apply_checks,
+        [0, 0, 0],
+        "apply_audit_retention_scoped must not run full-Store content checks on a validated Store"
+    );
+    assert!(
+        write_epoch_cpu < 1.0,
+        "apply WriteEpoch CPU {write_epoch_cpu:.3}s exceeded 1.0s margin"
+    );
+
+    // Full archive verification against the live Store.
+    let verified = verify(&opened, "A", std::slice::from_ref(&archive));
+    assert_eq!(verified.verdict, "verified", "{verified:?}");
+    assert_eq!(verified.segments_verified, 1);
+
+    // Independent full Store::validate_metadata + Store::check_integrity + control::validate.
+    {
+        let store = opened.store("A");
+        let db = store.db.lock().unwrap();
+        let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)
+            .unwrap();
+        validate_schema(&tx, false).unwrap();
+        Store::validate_metadata(&tx, store.tenant_id()).unwrap();
+        let integrity = Store::check_integrity(&tx).unwrap();
+        assert!(integrity.valid, "{integrity:?}");
+        assert_eq!(integrity.event_count, receipt.retention_event_seq as u64);
+        assert_eq!(integrity.head_hash, receipt.retention_event_hash);
+        control::validate(&tx).unwrap();
+    }
+
+    // Full reopen (preflight + writer full check) passes 100% and admits new events.
+    drop(opened);
+    let reopened = fixture.open();
+    assert_eq!(segments(&reopened, "A"), 1);
+    let post_reopen_head = head(&reopened, "A");
+    assert_eq!(
+        post_reopen_head.0,
+        receipt.retention_event_seq + 1,
+        "reopen adds one startup incarnation after the retention record"
+    );
+    reopened.seed_events("A", vec![bulky(filled + 1)]);
+}
+
+#[test]
+fn an_external_tamper_between_archive_and_reclaim_is_caught_before_reclaiming() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    seed(&opened, "A", 0, 20);
+    let planned = plan(&opened, "A").unwrap();
+    let path = fixture.source("A").storage_binding.path();
+    let target_seq = planned.plan.last_seq;
+    // Tamper with a stored payload from another SQLite connection after the
+    // archive is written and before the apply WriteEpoch starts. Same byte
+    // length and same head (seq, hash), so only ValidatedSnapshot's
+    // data_version check triggers a full pre-reclaim check in begin_checked_scoped.
+    act_at(TestPoint::BetweenEpochs, move |_, _| {
+        let other = rusqlite::Connection::open(&path)?;
+        let changed = other.execute(
+            "UPDATE events SET payload=replace(payload,'xxxx','yyyy') WHERE seq=?1",
+            [target_seq],
+        )?;
+        anyhow::ensure!(changed == 1, "expected target event to be altered");
+        Ok(())
+    });
+
+    let checks_before = content_check_probe::counts();
+    let archive = homes.path().join("tampered-segment-1");
+    let error = apply(&opened, "A", &planned, &archive).unwrap_err();
+    let checks = checks_since(checks_before);
+    // Quota matches (same length), chain check refuses before control replay.
+    assert_eq!(checks, [1, 1, 0]);
+    assert!(
+        format!("{error:#}").contains("orphan_archive")
+            || format!("{error:#}").contains(&archive.display().to_string()),
+        "{error:#}"
+    );
+    assert!(!opened.store("A").healthy());
+    // Nothing was reclaimed or recorded in audit_retention_segments.
+    let db = rusqlite::Connection::open_with_flags(
+        fixture.source("A").storage_binding.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let recorded: i64 = db
+        .query_row("SELECT COUNT(*) FROM audit_retention_segments", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(recorded, 0);
 }
 
 /// The head of a tenant Store read from its file, without opening any owner.

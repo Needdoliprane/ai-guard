@@ -22,8 +22,8 @@ use crate::{
     api::AuthenticatedAuditViewer,
     audit::review_authority::ReviewAuthorityFailure,
     audit::{
-        HumanSourceAccess, Integrity, Store, StoreOperationClass, audit_head, capacity, control,
-        fresh_tenant, validate_schema,
+        CheckedTransaction, HumanSourceAccess, Integrity, Store, StoreOperationClass, audit_head,
+        capacity, control, fresh_tenant, validate_schema,
     },
     broker_registry::{format_time, parse_time},
     model::{Event, event_kind_in_namespace},
@@ -1235,9 +1235,18 @@ impl Store {
 
     /// Reclaim the prepared segment's leaf events and record it, inside the
     /// caller's checked write transaction.
+    ///
+    /// Taking `&CheckedTransaction` guarantees that `begin_checked*` and
+    /// `ValidatedSnapshot` have already verified the whole Store at the start
+    /// of this `IMMEDIATE` transaction. Verification before `COMMIT` is
+    /// therefore inductive over what reclaim changed (cached deletions with
+    /// `RETURNING` byte/class accounting, SQLite `ON DELETE RESTRICT` foreign
+    /// keys, catalog and ledger replay, and the new segment's retained digest
+    /// and boundary), keeping the 2-second owned `WriteEpoch` independent of
+    /// live Store size.
     fn reclaim_segment(
         &self,
-        tx: &rusqlite::Transaction<'_>,
+        tx: &CheckedTransaction<'_>,
         segment: &Segment,
     ) -> anyhow::Result<RetentionReceiptV1> {
         let Segment {
@@ -1250,30 +1259,157 @@ impl Store {
             snapshot_sha256,
         } = segment;
         let plan = &planned.plan;
-        for seq in reclaim {
-            let floors = tx.execute("DELETE FROM audit_time_floors WHERE event_seq=?1", [seq])?;
-            let removed = match tx.execute("DELETE FROM events WHERE seq=?1", [seq]) {
-                Ok(removed) => removed,
-                Err(error) if is_constraint(&error) => {
-                    return Err(RetentionFailure::new(
-                        code::RECLAIM_REFERENCED_EVENT,
-                        "a projection references an event selected for reclaim",
-                    )
-                    .with("seq", *seq)
-                    .into());
-                }
-                Err(error) => return Err(error.into()),
-            };
-            anyhow::ensure!(
-                floors == 1 && removed == 1,
-                "reclaim did not remove exactly one planned event"
-            );
+        let foreign_keys: i64 = tx.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+        anyhow::ensure!(
+            foreign_keys == 1,
+            "SQLite foreign keys must be enabled for audit retention"
+        );
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        anyhow::ensure!(
+            ledger::format_admits(version),
+            RetentionFailure::new(
+                code::FORMAT_UNSUPPORTED,
+                "audit retention requires a format 13, 14 or 15 store",
+            )
+            .with("user_version", version)
+        );
+        let (quota_rows_before, quota_before_raw): (i64, i64) = tx.query_row(
+            "SELECT count(*), COALESCE(SUM(bytes), 0) FROM quota WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(
+            quota_rows_before == 1 && quota_before_raw >= 0,
+            "audit byte quota is inconsistent"
+        );
+        let quota_before = u64::try_from(quota_before_raw)?;
+        let (current_head_seq, current_head_hash) = audit_head(tx)?;
+        let (old_base, _) = ledger::base(tx)?;
+        let old_segment_count = ledger::segment_count(tx)?;
+        let expected_first = old_base
+            .checked_add(1)
+            .context("audit retention sequence overflow")?;
+        let expected_index = old_segment_count
+            .checked_add(1)
+            .context("audit retention segment index overflow")?;
+        let expected_archived = plan
+            .last_seq
+            .checked_sub(plan.first_seq)
+            .and_then(|span| span.checked_add(1));
+        let kept_positions: BTreeSet<i64> = plan.kept_positions.iter().copied().collect();
+        anyhow::ensure!(
+            current_head_seq == plan.head_seq
+                && current_head_hash == plan.head_hash
+                && plan.first_seq == expected_first
+                && plan.segment_index == expected_index
+                && plan.last_seq >= plan.first_seq
+                && plan.last_seq <= plan.head_seq
+                && expected_archived == Some(plan.archived_events)
+                && plan.reclaimed_events >= 1
+                && plan.reclaimed_events < plan.archived_events
+                && i64::try_from(reclaim.len()).ok() == Some(plan.reclaimed_events)
+                && reclaim.windows(2).all(|pair| pair[0] < pair[1])
+                && reclaim.iter().all(|seq| {
+                    *seq >= plan.first_seq && *seq < plan.last_seq && !kept_positions.contains(seq)
+                }),
+            RetentionFailure::new(
+                code::AUDIT_CHAIN_INVALID,
+                "the prepared reclaim set violates segment boundaries"
+            )
+        );
+
+        let allowed_classes: BTreeSet<ReclaimClassV1> = plan.classes.iter().copied().collect();
+        let mut deleted_bytes = 0_u64;
+        let mut deleted_by_class: BTreeMap<ReclaimClassV1, ClassUsageV1> = BTreeMap::new();
+        {
+            let mut delete_floor =
+                tx.prepare_cached("DELETE FROM audit_time_floors WHERE event_seq=?1")?;
+            let mut delete_event = tx.prepare_cached(
+                "DELETE FROM events WHERE seq=?1 RETURNING kind, octet_length(payload)",
+            )?;
+            for &seq in reclaim {
+                let floors = delete_floor.execute([seq])?;
+                let deleted: Option<(String, i64)> =
+                    (|| -> rusqlite::Result<Option<(String, i64)>> {
+                        let mut rows = delete_event.query([seq])?;
+                        let first = match rows.next()? {
+                            Some(row) => Some((row.get(0)?, row.get(1)?)),
+                            None => None,
+                        };
+                        if first.is_some() && rows.next()?.is_some() {
+                            return Err(rusqlite::Error::QueryReturnedMoreThanOneRow);
+                        }
+                        Ok(first)
+                    })()
+                    .map_err(|error| {
+                        if is_constraint(&error) {
+                            RetentionFailure::new(
+                                code::RECLAIM_REFERENCED_EVENT,
+                                "a projection references an event selected for reclaim",
+                            )
+                            .with("seq", seq)
+                            .into()
+                        } else {
+                            anyhow::Error::from(error)
+                        }
+                    })?;
+                let Some((kind, payload_len)) = deleted else {
+                    anyhow::bail!("reclaim did not remove exactly one planned event");
+                };
+                anyhow::ensure!(
+                    floors == 1,
+                    "reclaim did not remove exactly one planned event"
+                );
+                let class = match super::classify::classify(&kind) {
+                    super::classify::EventClass::Reclaimable(class)
+                        if allowed_classes.contains(&class) =>
+                    {
+                        class
+                    }
+                    _ => {
+                        return Err(RetentionFailure::new(
+                            code::AUDIT_CHAIN_INVALID,
+                            "reclaim attempted to remove an event outside the planned classes",
+                        )
+                        .with("seq", seq)
+                        .into());
+                    }
+                };
+                let row_bytes = u64::try_from(payload_len)
+                    .context("reclaimed event payload length is negative")?;
+                deleted_bytes = deleted_bytes
+                    .checked_add(row_bytes)
+                    .context("reclaimed payload byte count overflow")?;
+                let usage = deleted_by_class.entry(class).or_default();
+                usage.events = usage
+                    .events
+                    .checked_add(1)
+                    .context("reclaimed event count overflow")?;
+                usage.bytes = usage
+                    .bytes
+                    .checked_add(row_bytes)
+                    .context("reclaimed class byte count overflow")?;
+            }
         }
+        anyhow::ensure!(
+            deleted_bytes == plan.reclaimed_bytes && deleted_by_class == plan.reclaimed_by_class,
+            RetentionFailure::new(
+                code::AUDIT_CHAIN_INVALID,
+                "reclaimed payload accounting differs from the planned segment"
+            )
+        );
+        let expected_after_delete = quota_before
+            .checked_sub(deleted_bytes)
+            .context("reclaimed bytes exceed audit byte quota")?;
         let updated = tx.execute(
             "UPDATE quota SET bytes=bytes-?1 WHERE id=1",
-            [i64::try_from(plan.reclaimed_bytes)?],
+            [i64::try_from(deleted_bytes)?],
         )?;
         anyhow::ensure!(updated == 1, "audit byte quota was not updated");
+        anyhow::ensure!(
+            quota_bytes(tx)? == expected_after_delete,
+            "audit byte quota diverged after reclaim"
+        );
         let event_seq = plan.head_seq + 1;
         let previous_retention: (i64, String) = match previous {
             Some(row) => (
@@ -1352,6 +1488,8 @@ impl Store {
             event.data == data,
             "the retention record must not contain masked values"
         );
+        let applied_payload_bytes =
+            u64::try_from(payload.len()).context("retention event payload too large")?;
         let stored = self.append_with_capacity_class(
             tx,
             event,
@@ -1359,19 +1497,13 @@ impl Store {
             capacity::Class::RetentionMaintenance,
         )?;
         anyhow::ensure!(
-            stored.seq == event_seq,
+            stored.seq == event_seq && stored.prev_hash == plan.head_hash,
             "the retention record did not follow the planned head"
         );
-        validate_schema(tx, false)?;
-        Store::validate_metadata(tx, &self.tenant_id)?;
-        anyhow::ensure!(
-            Store::check_integrity(tx)?.valid,
-            RetentionFailure::new(
-                code::AUDIT_CHAIN_INVALID,
-                "the reclaimed store does not verify; nothing was changed"
-            )
-        );
-        control::validate(tx)?;
+        let expected_quota_after = expected_after_delete
+            .checked_add(applied_payload_bytes)
+            .context("audit byte quota overflow after retention record")?;
+        self.verify_reclaimed_segment(tx, version, plan, &stored, expected_quota_after)?;
         let after = AuditUsageV1 {
             stored_events: ledger::stored_events(tx, stored.seq)?,
             stored_bytes: quota_bytes(tx)?,
@@ -1390,6 +1522,106 @@ impl Store {
             usage_before: planned.usage_before.clone(),
             usage_after: after,
         })
+    }
+
+    /// Inductive post-reclaim verification inside the checked write
+    /// transaction: checks only the catalog, tenant binding, exact quota
+    /// arithmetic, segment ledger tiling and replay, the new segment's
+    /// retained rows/digest/boundary, and the appended retention record.
+    fn verify_reclaimed_segment(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        version: i64,
+        plan: &RetentionPlanV1,
+        stored: &crate::model::StoredEvent,
+        expected_quota_after: u64,
+    ) -> anyhow::Result<()> {
+        let invalid = || {
+            RetentionFailure::new(
+                code::AUDIT_CHAIN_INVALID,
+                "the reclaimed store does not verify; nothing was changed",
+            )
+        };
+        validate_schema(tx, false)?;
+        Store::validate_tenant_binding(tx, &self.tenant_id)?;
+        let (quota_rows, quota_after_raw): (i64, i64) = tx.query_row(
+            "SELECT count(*), COALESCE(SUM(bytes), 0) FROM quota WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(
+            quota_rows == 1
+                && quota_after_raw >= 0
+                && u64::try_from(quota_after_raw).ok() == Some(expected_quota_after),
+            "audit byte quota is inconsistent"
+        );
+        ledger::validate(tx, version)?;
+        let segments = ledger::segments(tx)?;
+        anyhow::ensure!(
+            super::chain::valid_segments(
+                &segments
+                    .iter()
+                    .map(ledger::SegmentRow::bound)
+                    .collect::<Vec<_>>(),
+            ) && segments.last().is_some_and(|last| {
+                last.index == plan.segment_index
+                    && last.event_seq == stored.seq
+                    && last.first_seq == plan.first_seq
+                    && last.last_seq == plan.last_seq
+                    && last.last_hash == plan.last_hash
+                    && last.floor_at_last == plan.floor_at_last
+                    && last.retained_sha256 == plan.retained_sha256
+            }),
+            invalid()
+        );
+        let expected_retained = plan
+            .archived_events
+            .checked_sub(plan.reclaimed_events)
+            .context("invalid retained event count")?;
+        let mut retained_count = 0_i64;
+        let mut retained_digest = RetainedDigest::new();
+        let mut boundary_seen = false;
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT seq, hash FROM events WHERE seq BETWEEN ?1 AND ?2 ORDER BY seq",
+            )?;
+            let mut rows = stmt.query(params![plan.first_seq, plan.last_seq])?;
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(0)?;
+                let hash: String = row.get(1)?;
+                if seq == plan.last_seq {
+                    anyhow::ensure!(hash == plan.last_hash, invalid());
+                    boundary_seen = true;
+                }
+                retained_digest.add(seq, &hash);
+                retained_count += 1;
+            }
+        }
+        let boundary_floor: Option<String> = tx
+            .query_row(
+                "SELECT max_received_at FROM audit_time_floors WHERE event_seq=?1",
+                [plan.last_seq],
+                |row| row.get(0),
+            )
+            .optional()?;
+        anyhow::ensure!(
+            boundary_seen
+                && retained_count == expected_retained
+                && retained_digest.finish() == plan.retained_sha256
+                && boundary_floor.as_deref() == Some(plan.floor_at_last.as_str()),
+            invalid()
+        );
+        let head_after = audit_head(tx)?;
+        let head_floor_present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_time_floors WHERE event_seq=?1)",
+            [stored.seq],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            head_after == (stored.seq, stored.hash.clone()) && head_floor_present,
+            invalid()
+        );
+        Ok(())
     }
 
     /// Write a verifiable export of a contiguous live range into a new directory.
