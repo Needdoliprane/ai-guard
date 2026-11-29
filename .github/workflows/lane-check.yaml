@@ -7,7 +7,8 @@ name: Lane check
 #
 # .github/lane-selectors.txt format, one case per line, comments start with '#':
 #   <target> <exact selector>
-# where <target> is `lib` for the library tests or the name of a tests/*.rs target.
+# where <target> is `lib` for the library tests, `bin:<name>` for the unit tests of a
+# binary target, or the name of a tests/*.rs target.
 # The file belongs to the lane branch and is dropped at integration.
 
 on:
@@ -86,16 +87,20 @@ jobs:
           targets=() ; selectors=()
           while read -r target selector rest; do
             [[ -z "${target:-}" || "$target" == \#* ]] && continue
-            if [[ -z "${selector:-}" || -n "${rest:-}" || ! "$target" =~ ^[A-Za-z0-9_]+$ ]]; then
+            if [[ -z "${selector:-}" || -n "${rest:-}" || ! "$target" =~ ^(bin:)?[A-Za-z0-9_-]+$ ]]; then
               printf 'selectors=INVALID line=%q\n' "$target $selector $rest" >> "$receipt"
               exit 1
             fi
             targets+=("$target"); selectors+=("$selector")
           done < "$list"
-          (( ${#selectors[@]} > 0 && ${#selectors[@]} <= 40 )) || { echo 'selectors=INVALID count' >> "$receipt"; exit 1; }
+          (( ${#selectors[@]} > 0 && ${#selectors[@]} <= 100 )) || { echo 'selectors=INVALID count' >> "$receipt"; exit 1; }
           build_args=()
           for target in $(printf '%s\n' "${targets[@]}" | sort -u); do
-            if [[ "$target" == lib ]]; then build_args+=(--lib); else build_args+=(--test "$target"); fi
+            case "$target" in
+              lib) build_args+=(--lib) ;;
+              bin:*) build_args+=(--bin "${target#bin:}") ;;
+              *) build_args+=(--test "$target") ;;
+            esac
           done
           build_rc=0
           cargo test --locked --offline --no-run --message-format=json "${build_args[@]}" \
@@ -110,6 +115,7 @@ jobs:
           executable_for() {
             local target=$1 kind=test name=$1
             if [[ "$target" == lib ]]; then kind=lib; name=agentsandbox; fi
+            if [[ "$target" == bin:* ]]; then kind=bin; name=${target#bin:}; fi
             jq -ers --arg kind "$kind" --arg name "$name" \
               '[.[] | select(.reason == "compiler-artifact" and .target.name == $name
                 and .target.kind == [$kind] and .profile.test == true and .executable != null)
