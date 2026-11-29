@@ -10,8 +10,14 @@ use crate::audit::{
     supervision_admission::{self as admission_codec, Binding, receipt_for},
     supervision_genesis,
 };
+use crate::broker_registry::owned_reservation::{
+    OwnedReservationAttributionV1, OwnedSupervisedReservationRequestV1,
+};
 use crate::control::session_control::LegacyNamedImportObservationRequestV1;
 use std::collections::BTreeSet;
+
+#[path = "supervision/owned_admission.rs"]
+pub(in crate::audit) mod owned_admission;
 
 pub(in crate::audit) const SCHEMA: [(&str, &str, &str); 6] = [
     (
@@ -84,6 +90,8 @@ const QUERIES: [(&str, &str); 5] = [
 )]
 pub(crate) enum Input {
     Admission(Box<SupervisedAdmissionV1>),
+    /// Owned reservation authenticated by the broker subject (record v3).
+    OwnedAdmission(Box<OwnedSupervisedReservationRequestV1>),
     Bind(Box<BindLegacyIntentV1>),
     Arm(Box<ArmV1>),
     LegacyNamedArm(Box<LegacyNamedArmV1>),
@@ -129,10 +137,14 @@ pub(crate) struct Record {
     pub(in crate::audit) version: u32,
     pub(in crate::audit) input: Input,
     pub(in crate::audit) worker_record: Option<ControlRecord>,
+    /// Present only on an owned reservation (record v3). Absent from every
+    /// historical record, whose bytes are therefore unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::audit) attribution: Option<OwnedReservationAttributionV1>,
 }
 pub(super) fn worker_snapshot(stored: &StoredEvent) -> anyhow::Result<Option<WorkerV1>> {
-    let record: Record = serde_json::from_value(stored.event.data.clone())?;
-    invalid(record.version == 2 && stored.event.kind == record.input.kind())?;
+    let record = admission_codec::record_from(&stored.event.data)?;
+    invalid(record.version_matches() && stored.event.kind == record.input.kind())?;
     Ok(record.worker_record.and_then(|record| record.worker))
 }
 #[derive(Clone)]
@@ -146,6 +158,7 @@ impl Input {
     pub(crate) fn operation_id(&self) -> &str {
         match self {
             Self::Admission(r) => &r.admission.operation_id,
+            Self::OwnedAdmission(r) => r.operation_id(),
             Self::Bind(r) => &r.operation_id,
             Self::Arm(r) => &r.operation_id,
             Self::LegacyNamedArm(r) | Self::LegacyNamedImportVerificationArm(r) => {
@@ -164,7 +177,8 @@ impl Input {
     }
     pub(crate) fn action(&self) -> &'static str {
         match self {
-            Self::Admission(_) => admission_codec::ACTION,
+            // The worker snapshot index names this action for both rails.
+            Self::Admission(_) | Self::OwnedAdmission(_) => admission_codec::ACTION,
             Self::Bind(_) => "bind_intent",
             Self::Arm(_) | Self::LegacyNamedImportVerificationArm(_) => "arm",
             // The existing snapshot index includes this state transition.
@@ -195,6 +209,7 @@ impl Input {
     pub(crate) fn hash(&self) -> anyhow::Result<String> {
         match self {
             Self::Admission(r) => r.input_hash(),
+            Self::OwnedAdmission(r) => Ok(r.input_hash()?),
             Self::Bind(r) => r.input_hash(),
             Self::Arm(r) => r.input_hash(),
             Self::LegacyNamedArm(r) => r.input_hash(),
@@ -212,7 +227,7 @@ impl Input {
     }
     pub(in crate::audit) fn worker_id<'a>(&'a self, record: &'a Record) -> Option<&'a str> {
         match self {
-            Self::Admission(_) => record
+            Self::Admission(_) | Self::OwnedAdmission(_) => record
                 .worker_record
                 .as_ref()
                 .and_then(|r| r.worker.as_ref())
@@ -270,8 +285,8 @@ pub(in crate::audit) fn load_record(
                     | LEGACY_NAMED_IMPORT_OBSERVATION_KIND
                     | "control.supervision.transition"
             ))?;
-            let record: Record = serde_json::from_value(stored.event.data.clone())?;
-            invalid(record.version == 2 && record.input.kind() == stored.event.kind)?;
+            let record = admission_codec::record_from(&stored.event.data)?;
+            invalid(record.version_matches() && record.input.kind() == stored.event.kind)?;
             Ok((stored, record))
         })
         .transpose()
@@ -395,6 +410,8 @@ fn terminal_parent(worker: &WorkerV1) -> bool {
 /// Replay overlay state is derived from events; SQL projections are compared only afterwards.
 pub(super) struct Replay {
     namespace: String,
+    /// Exact `user_version` of the replayed source.
+    format: i64,
     genesis_seq: Option<i64>,
     genesis_hash: Option<String>,
     bound_projections: bool,
@@ -470,7 +487,7 @@ impl Replay {
         )?;
         for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
             let event: Event = serde_json::from_str(&row?)?;
-            let record: Record = serde_json::from_value(event.data)?;
+            let record = admission_codec::record_from(&event.data)?;
             match record.input {
                 Input::Export(r) => {
                     state.exports.insert(r.operation_id.clone(), *r);
@@ -512,8 +529,12 @@ impl Replay {
         } else {
             (None, None)
         };
+        // The attribution names the physical format, also on a source whose
+        // projections are replayed as an inherited format.
+        let format = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         Ok(Self {
             namespace,
+            format,
             genesis_seq,
             genesis_hash,
             bound_projections,
@@ -940,6 +961,25 @@ impl Replay {
                     )?;
                 }
             }
+            Input::OwnedAdmission(_) => {
+                let (request, legacy, attribution) = record.owned_admission()?;
+                // Only an owned source carries the profile; its namespace is
+                // the one this replay validates.
+                invalid(
+                    matches!(self.format, 14 | 15)
+                        && i64::from(attribution.source_format) == self.format
+                        && attribution.control_namespace_uuid == self.namespace,
+                )?;
+                owned_admission::replay_attribution(db, stored, attribution)?;
+                if let Some(worker) = &legacy.worker {
+                    self.binding(
+                        worker,
+                        &request.admission.intent_hash,
+                        record.input.clone(),
+                        stored.seq,
+                    )?;
+                }
+            }
             Input::WorkerClaim(request) => {
                 let parent = self.parent(workers, &request.worker_id)?;
                 let entry = self.checked_manual_arm(&request.arm_receipt)?;
@@ -1255,7 +1295,10 @@ impl Store {
             self.write_control_projection(
                 tx,
                 legacy,
-                matches!(&record.input, Input::Admission(_)),
+                matches!(
+                    &record.input,
+                    Input::Admission(_) | Input::OwnedAdmission(_)
+                ),
                 &stored,
                 mutation_row,
             )?;
@@ -1321,7 +1364,9 @@ impl Store {
         };
         require_v3(&tx, access)?;
         let namespace = namespace(&tx)?;
-        if let Input::Admission(request) = &input {
+        // The named-confirmation fence belongs to the unscoped formats 10 to
+        // 13 only; a scoped source never carries that capability.
+        if let (Input::Admission(request), None) = (&input, access) {
             super::legacy_session_prepare::protect_manual(
                 &tx,
                 &request.admission.operation_id,
@@ -1559,6 +1604,18 @@ impl Store {
                     worker.attempt.attempt_id == request.attempt_id
                         && worker.revision == request.expected_revision,
                 )?;
+                // An owned reservation closes at the first claim once its
+                // broker, binding or session grant is no longer current.
+                if let Some((_, record)) = owned_admission::worker_attribution(tx, &worker)? {
+                    let (_, _, attribution) = record.owned_admission()?;
+                    owned_admission::require_current(
+                        tx,
+                        &self.tenant_id,
+                        attribution,
+                        crate::audit::workload::capture_control_time(tx)?.at(),
+                    )
+                    .map_err(owned_admission::closed_as_conflict)?;
+                }
                 let mutation = WorkerMutationV1 {
                     version: 1,
                     operation_id: request.operation_id.clone(),
@@ -1720,6 +1777,9 @@ pub(super) fn can_create(db: &Connection, worker: &WorkerV1) -> anyhow::Result<(
     conflict(state.bindings.contains_key(&worker.worker_id) && state.import_verified(worker))
 }
 
+#[cfg(all(test, unix))]
+#[path = "supervision/owned_claim_tests.rs"]
+mod owned_claim_tests;
 #[cfg(test)]
 #[path = "supervision/scoped_tests.rs"]
 mod scoped_tests;

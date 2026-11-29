@@ -22,6 +22,7 @@ guide couvre :
   `agentsandbox human-sources broker-identity`) ;
 - le modèle de confiance de la remise d'enrôlement ;
 - les sept routes fermées de supervision owned sur le transport de contrôle ;
+- la réservation supervisée owned (`broker_reservation_owned_v1`, G05/E3) ;
 - la page humaine des brokers owned sur `GET /api/v1/human/owned/brokers` et
   son candidat dashboard intégré en source (qualification HTTP et visuelle
   encore `NOT_RUN` sur cette composition) ;
@@ -393,6 +394,62 @@ après un commit possible est `owned_response_withheld`. Les opérations de
 présence partagent les quatre permis de présence du tenant, et la voie de
 lecture Store du gateway avec les lectures humaines ; leur latence sous la
 recette à trois workers n'est pas mesurée (`NOT_RUN`).
+
+## Réservation supervisée owned (côté contrôle)
+
+Décisions du mainteneur du 29 novembre 2026 (G05/E3 en mode owned). La
+réservation est un membre de l'ensemble fermé des opérations d'exécution
+owned `broker_execution_owned_v1`, sur
+`POST /api/v1/owned/brokers/supervised-reservations` (requête ≤ 68 Kio,
+réponse ≤ 512 Kio). Le gate de cet ensemble authentifie le bearer du broker
+comme pour la présence et prend un permis de la capacité d'exécution du
+tenant, jamais un permis de présence. Tant que le handler de l'ensemble
+n'appelle pas ce corps Store, la route répond
+`503 owned_execution_operation_not_available`.
+
+La requête porte le sujet attendu par le broker (installation, clôture,
+tenant, namespace, source, format, broker, incarnation, credential, révision
+de grant) et le `SupervisedAdmissionV1` exact. Son reçu de décision est la
+décision initiale durable du lancement ; la réservation n'appelle aucun
+évaluateur externe. Un broker ne peut pas revendiquer une approbation
+humaine. Dans une transaction contrôlée de la source, qui authentifie de
+nouveau le même bearer et reconstruit le sujet engagé :
+
+1. un autre sujet (incarnation, tenant, grant) est refusé, tête et quota
+   inchangés ;
+2. une opération existante n'est rejouée que pour le même hash de requête et
+   rend le **même reçu** (séquence et empreinte) ; un autre contenu sous la
+   même opération est un conflit ;
+3. une opération neuve exige l'autorité d'exécution vivante (`lease.active`),
+   un grant courant dont l'autorité est exactement celle du lancement avec
+   son runtime (Docker ou Podman), un grant nominatif de Session actif et un
+   initiateur qui reste un compte actif détenant `LaunchSession` ;
+4. le reçu de décision durable est vérifié, la politique déterministe et le
+   quota du tenant sont appliqués, puis la réservation et son attribution
+   sont inscrites dans un seul événement.
+
+L'événement est un enregistrement de supervision de version 3. Il lie
+tenant, namespace, source, broker et incarnation à l'opération, au worker, à
+la tentative, à l'autorité runtime et au reçu de décision, avec les
+révisions vérifiées du binding, du grant et du grant de Session et le hash
+de la requête. Un refus de politique ou de quota est un reçu durable
+attribué, sans worker. Un lecteur antérieur à la version 3 refuse
+l'enregistrement.
+
+Le premier claim de démarrage d'une réservation owned revalide
+l'attribution : un grant révoqué ou expiré, un binding révoqué, un grant de
+Session clos ou un initiateur sans `LaunchSession` la ferme comme un
+conflit. Ces contrôles et la recherche d'une exécution par le
+`start_operation_id` de son claim sont vérifiés au niveau Store seulement ;
+leurs routes appartiennent à l'ensemble d'exécution et restent `NOT_RUN` en
+HTTP.
+
+Pas encore disponible : le producteur de la décision initiale
+(`security.decision`), la liaison au matériel du lancement et à son gabarit,
+la vérification que la session OIDC d'un initiateur reste admise (lot
+identité), les sources Store16 et l'activation native de l'autorité
+d'exécution sur un Store neuf (G11, mécanisme F). La qualification sur
+moteur réel est `NOT_RUN`.
 
 ## Page humaine des brokers owned
 

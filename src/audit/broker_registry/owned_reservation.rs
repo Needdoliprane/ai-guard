@@ -1,0 +1,261 @@
+//! Owned supervised reservation Store entry (`broker_reservation_owned_v1`).
+//!
+//! Decision of 29 November 2026 (G05/E3 in owned mode): one Store operation,
+//! under the epoch of the retained source, revalidates the broker subject and
+//! its grant, applies the execution decision and commits quota and
+//! attribution atomically. It runs in one checked `Business` transaction of
+//! the shared owned body: the discovery generation is compared before and
+//! after the work, the same bearer is authenticated again and must still be
+//! the gate's broker proof, and the engaged identity is rebuilt from the
+//! Store's own retained source before any replay or mutation.
+//!
+//! Inside that transaction, in this order, every refusal before any write:
+//! 1. the requested subject equals the engaged subject (tenant, namespace,
+//!    source, format, installation, closure, broker, incarnation, credential,
+//!    grant revision);
+//! 2. an existing operation is replayed only for the same request hash and
+//!    returns its original receipt (sequence and hash); other content under
+//!    the same operation is a conflict;
+//! 3. a new operation requires the live execution authority (`lease.active`),
+//!    a current grant whose authority is exactly the launch authority with
+//!    the launch runtime kind (Docker or Podman), an active nominative
+//!    Session grant and its initiator's current `LaunchSession` membership;
+//! 4. the existing admission body verifies the durable `security.decision`
+//!    receipt and re-evaluates the deterministic policy, then applies the
+//!    tenant quota; the reservation event (record v3) carries the
+//!    attribution. No external evaluator is called here: the paid decision
+//!    is the separate durable initial decision (decision D5).
+//!
+//! A durable policy or quota refusal is a receipt too, attributed without a
+//! worker. Nothing here starts a runtime, arms an execution or opens a channel.
+//! For an OIDC initiator the admitted OIDC session and its launch ceiling are
+//! not checked yet (identity lot); such a reservation is `NOT_RUN`.
+use super::*;
+use crate::{
+    audit::{
+        broker_registry::owned_supervision::{
+            OwnedBrokerWindow, OwnedProof, OwnedRetainedSourceFacts, classify, owned_check,
+        },
+        control::supervision::{self, Input, Record, owned_admission},
+        supervision_admission as admission_codec,
+    },
+    broker_registry::{
+        owned_reservation::{
+            OWNED_RESERVATION_PROFILE_V1, OWNED_RESERVATION_VERSION_V1,
+            OwnedReservationAttributionV1, OwnedReservationRefusalV1 as Refusal,
+            OwnedReservationSubjectV1, OwnedSupervisedReservationRequestV1,
+            OwnedSupervisedReservationResultV1,
+        },
+        owned_supervision::{OwnedChecked, OwnedSupervisionErrorCodeV2 as Code},
+    },
+    control::{ControlFailure, QuotaPolicyV1},
+    policy,
+};
+
+/// Result of one reservation job: the shared owned proof codes outside, the
+/// closed reservation refusals inside.
+pub(crate) type OwnedReservationOutcome =
+    OwnedChecked<Result<OwnedSupervisedReservationResultV1, Refusal>>;
+
+/// A refusal of the shared admission body as a closed reservation refusal,
+/// or an owned code when it is not one.
+fn admission_refusal(store: &Store, error: &anyhow::Error) -> OwnedChecked<Refusal> {
+    match error.downcast_ref::<ControlFailure>() {
+        Some(ControlFailure::InvalidRequest | ControlFailure::NotFound) => {
+            Ok(Refusal::InvalidRequest)
+        }
+        Some(ControlFailure::Conflict) => Ok(Refusal::StateConflict),
+        Some(ControlFailure::MigrationRequired) => Ok(Refusal::FormatNotAdmitted),
+        Some(ControlFailure::SupervisionInactive) => Ok(Refusal::SupervisionInactive),
+        None => Err(classify(store, error)),
+    }
+}
+
+fn published(
+    stored: &StoredEvent,
+    record: &Record,
+    replayed: bool,
+) -> OwnedChecked<OwnedSupervisedReservationResultV1> {
+    let admission = admission_codec::result(stored, record, replayed)
+        .map_err(|_| Code::ResponseUnpublishable)?;
+    let (_, _, attribution) = record
+        .owned_admission()
+        .map_err(|_| Code::ResponseUnpublishable)?;
+    Ok(OwnedSupervisedReservationResultV1 {
+        version: OWNED_RESERVATION_VERSION_V1,
+        profile: OWNED_RESERVATION_PROFILE_V1.into(),
+        admission,
+        attribution: attribution.clone(),
+    })
+}
+
+impl Store {
+    /// The owned reservation job. `screen` is the caller's dictionary (the
+    /// gateway secrets and the presented bearer): an input it would mask is
+    /// refused before the transaction, so no secret reaches the event.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn owned_supervised_reservation(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        request: &OwnedSupervisedReservationRequestV1,
+        screen: &crate::redaction::Redactor,
+        policy: &policy::Policy,
+        quota: &QuotaPolicyV1,
+    ) -> OwnedReservationOutcome {
+        let input_hash = request.input_hash()?;
+        quota.validate().map_err(|_| Code::InvalidRequest)?;
+        let input = Input::OwnedAdmission(Box::new(request.clone()));
+        let screened = admission_codec::validate_input(&input, &self.redactor)
+            .map_err(|_| Code::InvalidRequest)?;
+        owned_check(screened == input_hash, Code::InvalidRequest)?;
+        let value = serde_json::to_value(&input).map_err(|_| Code::InvalidRequest)?;
+        owned_check(screen.value(&value) == value, Code::InvalidRequest)?;
+        let proof = OwnedProof::Windowed(window, identity);
+        self.owned_business(access, &proof, true, |tx, clock| {
+            let current = self.owned_current(tx, clock, facts, identity)?;
+            let subject = OwnedReservationSubjectV1::from_engaged(&current.identity.subject);
+            if subject != request.subject {
+                return Ok(Err(Refusal::IdentityMismatch));
+            }
+            // Another rail's record under this operation identity is a conflict.
+            let existing = match supervision::load_record(tx, request.operation_id()) {
+                Ok(existing) => existing,
+                Err(error)
+                    if error.downcast_ref::<ControlFailure>()
+                        == Some(&ControlFailure::Conflict) =>
+                {
+                    return Ok(Err(Refusal::OperationConflict));
+                }
+                Err(error) => return Err(classify(self, &error)),
+            };
+            if let Some((stored, record)) = existing {
+                let Input::OwnedAdmission(saved) = &record.input else {
+                    return Ok(Err(Refusal::OperationConflict));
+                };
+                if saved.input_hash()? != input_hash {
+                    return Ok(Err(Refusal::OperationConflict));
+                }
+                let value = published(&stored, &record, true)?;
+                owned_check(
+                    value.attribution.subject() == subject,
+                    Code::ResponseUnpublishable,
+                )?;
+                self.owned_public(&value)?;
+                return Ok(Ok(value));
+            }
+            if !tx.lease.active {
+                return Ok(Err(Refusal::SupervisionInactive));
+            }
+            let launch = &request.admission.admission.launch;
+            let runtime = BrokerRuntimeKindV1::for_launch(launch.runtime_kind);
+            let Some(authority) = current.broker.authorities.iter().find(|authority| {
+                authority.authority_id == launch.authority_id && authority.runtime_kind == runtime
+            }) else {
+                return Ok(Err(Refusal::Forbidden));
+            };
+            let fail = |error: anyhow::Error| classify(self, &error);
+            let Some(session) =
+                owned_admission::current_session_grant(tx, &self.tenant_id, &launch.session_id)
+                    .map_err(fail)?
+            else {
+                return Ok(Err(Refusal::LaunchClosed));
+            };
+            // Broker-driven effect: the initiator is revalidated first.
+            if let Err(error) = owned_admission::require_initiator(tx, &self.tenant_id, &session) {
+                return match error.downcast_ref::<BrokerRegistryFailureV1>() {
+                    Some(BrokerRegistryFailureV1::PermissionDenied) => {
+                        Ok(Err(Refusal::LaunchClosed))
+                    }
+                    _ => Err(fail(error)),
+                };
+            }
+            // Deterministic re-evaluation only: the receipt below is the
+            // durable initial decision, and the paid evaluation happened there.
+            let decision_request = &request.admission.admission.decision_request;
+            let deterministic = policy::evaluate(policy, decision_request);
+            let worker_record = match self.build_admission_record(
+                tx,
+                &request.admission.admission,
+                policy,
+                deterministic,
+                Value::Null,
+                quota,
+            ) {
+                Ok(record) => record,
+                Err(error) => return admission_refusal(self, &error).map(Err),
+            };
+            let worker = worker_record.worker.as_ref();
+            let engaged = &current.identity.subject;
+            let receipt = &request.admission.admission.receipt;
+            let attribution = OwnedReservationAttributionV1 {
+                version: OWNED_RESERVATION_VERSION_V1,
+                profile: OWNED_RESERVATION_PROFILE_V1.into(),
+                installation_id: engaged.installation_id.clone(),
+                closure_id: engaged.closure_id.clone(),
+                tenant_id: engaged.tenant_id.clone(),
+                control_namespace_uuid: engaged.control_namespace_uuid.clone(),
+                source_id: engaged.source_id.clone(),
+                source_format: engaged.source_format,
+                broker_id: engaged.broker_id.clone(),
+                incarnation_id: engaged.incarnation_id.clone(),
+                credential_id: engaged.credential_id.clone(),
+                binding_revision: engaged.binding_revision,
+                grant_revision: engaged.grant_revision,
+                authority_id: authority.authority_id.clone(),
+                runtime_kind: authority.runtime_kind,
+                operation_id: request.operation_id().to_owned(),
+                session_id: launch.session_id.clone(),
+                decision_receipt_seq: receipt.audit_seq,
+                decision_receipt_hash: receipt.audit_hash.clone(),
+                session_grant_revision: session.revision,
+                worker_id: worker.map(|worker| worker.worker_id.clone()),
+                attempt_id: worker.map(|worker| worker.attempt.attempt_id.clone()),
+                request_hash: input_hash.clone(),
+                verified_at: current.evaluated_at.clone(),
+            };
+            attribution
+                .validate()
+                .map_err(|_| Code::ResponseUnpublishable)?;
+            let record = Record::owned(request.clone(), worker_record, attribution);
+            let stored = self.persist_supervision_record(tx, &record).map_err(fail)?;
+            self.validate_supervision_write(tx).map_err(fail)?;
+            let value = published(&stored, &record, false)?;
+            self.owned_public(&value)?;
+            Ok(Ok(value))
+        })
+    }
+
+    /// Reopen an owned execution by the `start_operation_id` of its consumed
+    /// claim and return the exact reservation result retained for it, under
+    /// the caller's scoped access. Reading it authorizes nothing.
+    // The owned E3 opening is the production consumer; its route is pending.
+    #[allow(dead_code)]
+    pub(crate) fn owned_reservation_by_start_operation(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        start_operation_id: &str,
+    ) -> OwnedChecked<Option<OwnedSupervisedReservationResultV1>> {
+        self.owned_business(access, &OwnedProof::Offline, false, |tx, _| {
+            self.owned_source(tx, facts)?;
+            let fail = |error: anyhow::Error| classify(self, &error);
+            let Some(execution) =
+                owned_admission::execution_by_start_operation(tx, start_operation_id)
+                    .map_err(fail)?
+            else {
+                return Ok(None);
+            };
+            let (stored, record) = &execution.reservation;
+            let value = published(stored, record, true)?;
+            self.owned_public(&value)?;
+            Ok(Some(value))
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "owned_reservation_tests.rs"]
+mod tests;

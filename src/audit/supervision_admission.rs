@@ -2,6 +2,9 @@
 pub(crate) use super::control::supervision::{Input, Record};
 use super::worker_admission::{self, ControlRecord};
 use crate::{
+    broker_registry::owned_reservation::{
+        OwnedReservationAttributionV1, OwnedSupervisedReservationRequestV1,
+    },
     control::{
         AdmissionResultV1, ControlFailure, MutationReceiptV1, QuotaPolicyV1, SupervisedAdmissionV1,
         conflict, invalid,
@@ -43,13 +46,98 @@ pub(crate) fn require_replay(record: &Record, input: &Input, input_hash: &str) -
     conflict(record.input.hash()? == input_hash && record.input.action() == input.action())
 }
 
+/// Record version of every historical supervision input.
+pub(crate) const RECORD_VERSION: u32 = 2;
+/// Record version of an owned reservation, the only input that carries a
+/// durable attribution. A reader that predates it refuses the record: the
+/// version, the input variant and the `attribution` field are all unknown to
+/// it, so the source fails its open-time replay instead of being reinterpreted.
+pub(crate) const OWNED_RECORD_VERSION: u32 = 3;
+
 impl Record {
     pub(crate) fn new(input: Input, worker_record: Option<ControlRecord>) -> Self {
         Self {
-            version: 2,
+            version: RECORD_VERSION,
             input,
             worker_record,
+            attribution: None,
         }
+    }
+
+    /// The owned reservation record: its exact request, the worker mutation
+    /// and the attribution written in the same event.
+    pub(crate) fn owned(
+        request: OwnedSupervisedReservationRequestV1,
+        worker_record: ControlRecord,
+        attribution: OwnedReservationAttributionV1,
+    ) -> Self {
+        Self {
+            version: OWNED_RECORD_VERSION,
+            input: Input::OwnedAdmission(Box::new(request)),
+            worker_record: Some(worker_record),
+            attribution: Some(attribution),
+        }
+    }
+
+    /// Exactly one closed pairing: version 3 with an attribution for an owned
+    /// reservation, version 2 without one for every other input.
+    pub(crate) fn version_matches(&self) -> bool {
+        match (&self.input, &self.attribution) {
+            (Input::OwnedAdmission(_), Some(_)) => self.version == OWNED_RECORD_VERSION,
+            (Input::OwnedAdmission(_), None) | (_, Some(_)) => false,
+            (_, None) => self.version == RECORD_VERSION,
+        }
+    }
+
+    /// The supervised admission of a runner or owned reservation, checked
+    /// against its inner worker mutation.
+    pub(crate) fn supervised_admission(&self) -> Result<(&SupervisedAdmissionV1, &ControlRecord)> {
+        match &self.input {
+            Input::Admission(_) => self.admission(),
+            Input::OwnedAdmission(_) => {
+                let (request, legacy, _) = self.owned_admission()?;
+                Ok((&request.admission, legacy))
+            }
+            _ => Err(ControlFailure::InvalidRequest.into()),
+        }
+    }
+
+    /// The owned request, its worker mutation and its attribution, with the
+    /// attribution bound to the request hash, operation, session, authority
+    /// and to the reserved worker and attempt (none for a durable refusal).
+    pub(crate) fn owned_admission(
+        &self,
+    ) -> Result<(
+        &OwnedSupervisedReservationRequestV1,
+        &ControlRecord,
+        &OwnedReservationAttributionV1,
+    )> {
+        let (Input::OwnedAdmission(request), Some(attribution)) = (&self.input, &self.attribution)
+        else {
+            return Err(ControlFailure::InvalidRequest.into());
+        };
+        invalid(self.version == OWNED_RECORD_VERSION)?;
+        let legacy = self.check_admission(&request.admission)?;
+        attribution.validate()?;
+        let launch = &request.admission.admission.launch;
+        let worker = legacy.worker.as_ref();
+        invalid(
+            attribution.request_hash == request.input_hash()?
+                && attribution.runtime_kind
+                    == crate::broker_registry::BrokerRuntimeKindV1::for_launch(launch.runtime_kind)
+                && attribution.decision_receipt_seq
+                    == request.admission.admission.receipt.audit_seq
+                && attribution.decision_receipt_hash
+                    == request.admission.admission.receipt.audit_hash
+                && attribution.operation_id == request.operation_id()
+                && attribution.subject() == request.subject
+                && attribution.session_id == launch.session_id
+                && attribution.authority_id == launch.authority_id
+                && attribution.worker_id.as_deref() == worker.map(|w| w.worker_id.as_str())
+                && attribution.attempt_id.as_deref()
+                    == worker.map(|w| w.attempt.attempt_id.as_str()),
+        )?;
+        Ok((request, legacy, attribution))
     }
 
     /// Check the inner worker mutation against the outer supervised request.
@@ -58,6 +146,10 @@ impl Record {
         let Input::Admission(request) = &self.input else {
             return Err(ControlFailure::InvalidRequest.into());
         };
+        Ok((request, self.check_admission(request)?))
+    }
+
+    fn check_admission(&self, request: &SupervisedAdmissionV1) -> Result<&ControlRecord> {
         let legacy = self
             .worker_record
             .as_ref()
@@ -75,7 +167,7 @@ impl Record {
                         == serde_json::to_value(&request.admission.receipt)?,
             )?;
         }
-        Ok((request, legacy))
+        Ok(legacy)
     }
 }
 
@@ -98,11 +190,19 @@ pub(crate) fn require_prepared(
     invalid(prepared.data == expected)
 }
 
+/// Strict decoding of a supervision record from its event data. The optional
+/// attribution is absent from every other record; an explicit `null` is
+/// refused rather than read as absent.
+pub(crate) fn record_from(data: &serde_json::Value) -> Result<Record> {
+    invalid(data.get("attribution") != Some(&serde_json::Value::Null))?;
+    Ok(serde_json::from_value(data.clone())?)
+}
+
 /// Decode and verify the existing envelope. The caller checks the supervision boundary.
 pub(crate) fn decode(stored: &StoredEvent) -> Result<Record> {
-    let record: Record = serde_json::from_value(stored.event.data.clone())?;
+    let record = record_from(&stored.event.data)?;
     invalid(
-        record.version == 2
+        record.version_matches()
             && stored.event.kind == record.input.kind()
             && stored.event.source == "gateway"
             && stored.event.provenance == "observed",
@@ -133,11 +233,7 @@ pub(crate) fn result(
     record: &Record,
     replayed: bool,
 ) -> Result<AdmissionResultV1> {
-    invalid(matches!(&record.input, Input::Admission(_)))?;
-    let legacy = record
-        .worker_record
-        .as_ref()
-        .ok_or(ControlFailure::InvalidRequest)?;
+    let (_, legacy) = record.supervised_admission()?;
     let mut result = worker_admission::admission_result(stored, legacy);
     result.receipt = receipt_for(stored, record)?;
     result.replayed = replayed;

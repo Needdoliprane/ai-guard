@@ -21,6 +21,7 @@ covers:
   `resume`, `status` (subcommands of `agentsandbox human-sources broker-identity`);
 - the trust model of the enrollment handoff;
 - the seven closed owned supervision routes on the control transport;
+- the owned supervised reservation (`broker_reservation_owned_v1`, G05/E3);
 - the owned human broker page on `GET /api/v1/human/owned/brokers` and its
   source-integrated dashboard candidate (HTTP and visual qualification remain
   `NOT_RUN` on this composition);
@@ -372,6 +373,58 @@ redaction screen, never altered; a refusal after a possible commit is
 `owned_response_withheld`. The presence operations share the tenant's four
 presence permits, and the gateway's Store read lane with the human reads;
 their latency under the three-worker recipe is not measured (`NOT_RUN`).
+
+## Owned supervised reservation (control side)
+
+Maintainer decisions of 29 November 2026 (G05/E3 in owned mode). The
+reservation is a member of the closed owned execution set
+`broker_execution_owned_v1`, at
+`POST /api/v1/owned/brokers/supervised-reservations` (request ≤ 68 KiB,
+response ≤ 512 KiB). The set's gate authenticates the broker bearer like
+the presence routes and takes a permit of the tenant's execution capacity,
+never a presence permit. Until the set's handler calls this Store body, the
+route answers `503 owned_execution_operation_not_available`.
+
+The request carries the subject the broker expects (installation, closure,
+tenant, namespace, source, format, broker, incarnation, credential, grant
+revision) and the exact `SupervisedAdmissionV1`. Its decision receipt is the
+durable initial decision of the launch; the reservation calls no external
+evaluator. A broker cannot claim human approval. In one checked transaction
+of the source, which authenticates the same bearer again and rebuilds the
+engaged subject:
+
+1. another subject (incarnation, tenant, grant) is refused with head and
+   quota unchanged;
+2. an existing operation is replayed only for the same request hash and
+   returns the **same receipt** (sequence and hash); other content under the
+   same operation is a conflict;
+3. a new operation requires the live execution authority (`lease.active`),
+   a current grant whose authority is exactly the launch authority with the
+   launch runtime (Docker or Podman), an active nominative Session grant and
+   an initiator who is still an active account holding `LaunchSession`;
+4. the durable decision receipt is verified, the deterministic policy and
+   the tenant quota are applied, and the reservation and its attribution are
+   recorded in one event.
+
+The event is a supervision record of version 3. It links tenant, namespace,
+source, broker and incarnation to the operation, worker, attempt, runtime
+authority and decision receipt, with the verified binding, grant and
+Session-grant revisions and the request hash. A policy or quota refusal is a
+durable attributed receipt without a worker. A reader that predates
+version 3 refuses the record.
+
+The first start claim of an owned reservation revalidates the attribution:
+a revoked or expired grant, a revoked binding, an ended Session grant or an
+initiator without `LaunchSession` closes it as a conflict. These checks and
+the lookup of an execution by the `start_operation_id` of its claim are
+verified at the Store level only; their routes belong to the execution set
+and remain `NOT_RUN` over HTTP.
+
+Not available yet: the initial-decision producer (`security.decision`), the
+binding to the launch material and its template, the check that an OIDC
+initiator's session is still admitted (identity lot), Store16 sources, and
+the native activation of the execution authority on a new Store (G11,
+mechanism F). Qualification on a real engine is `NOT_RUN`.
 
 ## Owned human broker page
 
