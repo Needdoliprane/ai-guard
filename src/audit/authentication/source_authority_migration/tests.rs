@@ -73,7 +73,6 @@ fn private_configuration(
 ) -> (HumanAuthorityConfigurationV1, PrivateConfigurationFiles) {
     let kinds = [
         HumanConfigurationFileKindV1::ControlConfiguration,
-        HumanConfigurationFileKindV1::TechnicalCredentials,
         HumanConfigurationFileKindV1::OidcConfiguration,
         HumanConfigurationFileKindV1::OidcTrustBundle,
     ];
