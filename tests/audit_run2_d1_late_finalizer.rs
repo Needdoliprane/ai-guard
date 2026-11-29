@@ -54,7 +54,6 @@ enum Fallback {
     Canary,
     Terminal,
     Created,
-    Unknown,
 }
 impl Fallback {
     fn name(self) -> &'static str {
@@ -62,7 +61,6 @@ impl Fallback {
             Self::Canary => "canary",
             Self::Terminal => "terminal",
             Self::Created => "created",
-            Self::Unknown => "unknown",
         }
     }
     fn finalizes(self) -> bool {
@@ -326,10 +324,6 @@ async fn late_managed_inspect_failure_finalizes_same_native_terminal_once() {
 #[tokio::test]
 async fn late_managed_inspect_failure_with_created_fallback_keeps_quota_and_instance() {
     scenario(Fallback::Created).await;
-}
-#[tokio::test]
-async fn late_managed_inspect_failure_with_unknown_fallback_keeps_quota_and_instance() {
-    scenario(Fallback::Unknown).await;
 }
 
 async fn scenario(fallback: Fallback) {

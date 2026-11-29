@@ -1,5 +1,9 @@
 # Suivi des audits indépendants
 
+## 29 novembre — run-2 D1 : cas de repli `unknown` retiré, NOT_APPLICABLE pour la V1
+
+Le cas `late_managed_inspect_failure_with_unknown_fallback_keeps_quota_and_instance` de `tests/audit_run2_d1_late_finalizer.rs`, régression du constat run-2 D1 (`control-monitor-prestart-failure-unmonitored-start:src/runner/control_monitor.rs:run`), exerce le finaliseur historique du runner ; le triage des suites complètes l’a classé LEGACY_ONLY. Il est retiré comme NOT_APPLICABLE pour la V1 selon la [décision du 29 novembre](DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright), avec la variante de repli qu’il était seul à construire. Les trois autres cas du fichier sont conservés. L’équivalent sur le finaliseur terminal natif est demandé au lot native-session. Ce retrait ne clôt pas D1 : verdict, sévérité et fingerprint restent ceux du rapport primaire, et aucune preuve n’est transférée au chemin natif.
+
 ## 16 novembre — NV-07, durcissement borné des listeners
 
 Fingerprint `http:pre-request-admission:unbounded-raw-connections` : fiche primaire privée relue, verdict `needs_validation` préservé. Le [candidat courant](evidence/2026-11-16/http-listener-bounds/README.md) introduit capacité détenue avec le vrai IO et première échéance absolue, puis 11 cas logiciels ciblés passent. Les conditions de déploiement, autres principals, limites process/charge et streams HTTP/2 suivants ne sont pas qualifiés. Aucun flood ni baseline adverse exécuté ; aucune vulnérabilité formelle ni fermeture globale inventée.
