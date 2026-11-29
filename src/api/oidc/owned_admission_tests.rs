@@ -674,14 +674,15 @@ async fn personal_context(public: &Router, token: &str) -> anyhow::Result<Value>
     Ok(contexts[0].clone())
 }
 
-fn availability(context: &Value, operation: &str) -> Value {
-    context["operations"]
+/// The `(permission, availability)` the identity view reports for one operation.
+fn operation_access(context: &Value, operation: &str) -> (Value, Value) {
+    let entry = context["operations"]
         .as_array()
         .unwrap()
         .iter()
         .find(|entry| entry["operation"] == operation)
-        .unwrap()["availability"]
-        .clone()
+        .unwrap();
+    (entry["permission"].clone(), entry["availability"].clone())
 }
 
 #[tokio::test]
@@ -722,13 +723,20 @@ async fn owned_oidc_human_launches_only_with_launch_session_ceiling_acl_and_own_
     let launcher_context = personal_context(&public, &launcher).await?;
     assert_eq!(launcher_context["tenant_id"], "tenant-a");
     for operation in ["session_launch_prepare", "session_launch"] {
-        assert_eq!(availability(&launcher_context, operation), "available");
+        assert_eq!(
+            operation_access(&launcher_context, operation),
+            (json!("granted"), json!("available"))
+        );
     }
     let reader_context = personal_context(&public, &launcher_as_reader).await?;
     let member_context = personal_context(&public, &member).await?;
     for context in [&reader_context, &member_context] {
         assert_eq!(context["tenant_id"], "tenant-a");
-        assert_ne!(availability(context, "session_launch"), "available");
+        // The route serves OIDC proofs; this context does not carry the right.
+        assert_eq!(
+            operation_access(context, "session_launch"),
+            (json!("not_granted"), json!("available"))
+        );
     }
     let other_context = personal_context(&public, &other_tenant).await?;
     assert_eq!(other_context["tenant_id"], "tenant-b");
