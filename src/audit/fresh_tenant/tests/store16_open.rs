@@ -65,7 +65,10 @@ fn the_catalog_admits_a_native_store16_and_the_legacy_opener_still_refuses_it() 
         16,
     )?;
     let db = open_file(&forged, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    assert!(validate_schema(&db, false).is_err());
+    let refused = validate_schema(&db, false)
+        .err()
+        .context("a forged Store16 catalog was admitted")?;
+    assert_eq!(refused.to_string(), "audit schema object is missing");
     Ok(())
 }
 
@@ -116,7 +119,13 @@ fn control_validation_replays_a_native_store16_and_refuses_an_unproven_projectio
         16,
     )?;
     let db = open_file(&forged, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    assert!(control::validate(&db).is_err());
+    let refused = control::validate(&db)
+        .err()
+        .context("a forged Store16 history was admitted")?;
+    assert_eq!(
+        refused.to_string(),
+        "native tenant genesis differs from the initial control prefix"
+    );
     Ok(())
 }
 
@@ -143,6 +152,10 @@ fn the_owned_format_check_admits_only_a_native_store16() -> anyhow::Result<()> {
     let refused = review_authority::require_owned_format(&db, 16)
         .err()
         .context("a forged Store16 was admitted")?;
+    assert_eq!(
+        refused.to_string(),
+        "native tenant genesis differs from the initial control prefix"
+    );
     assert_ne!(
         refused.downcast_ref(),
         Some(&review_authority::ReviewAuthorityFailure::Mismatch)
@@ -447,7 +460,7 @@ fn a_native_store16_serves_the_human_summary() -> anyhow::Result<()> {
     for create in PROFILES {
         Operator::provision(create)?.read_twice(|store, access, scope| {
             let frame = crate::audit::human_summary::HumanSummaryFrameV1::new(&context, &version)?;
-            store.modern_human_summary(
+            let summary = store.modern_human_summary(
                 access,
                 scope,
                 &frame,
@@ -455,6 +468,15 @@ fn a_native_store16_serves_the_human_summary() -> anyhow::Result<()> {
                 &QuotaPolicyV1::default(),
                 &Redactor::new(vec![]),
             )?;
+            // Both registries are served, not merely granted or unavailable.
+            assert!(matches!(
+                summary.sections.workers,
+                crate::identity::SummarySectionV1::Ready { .. }
+            ));
+            assert!(matches!(
+                summary.sections.brokers,
+                crate::identity::SummarySectionV1::Ready { .. }
+            ));
             Ok(())
         })?;
     }

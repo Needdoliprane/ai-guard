@@ -341,9 +341,7 @@ async fn human_worker_feature_is_advertised_only_after_the_explicit10_migration(
 }
 
 #[tokio::test]
-async fn schema11_and12_protocols_match_active_and_inactive_schema_constraints_and_reject16() {
-    // The name predates the native Store16 (G05 store16-open, 29 November
-    // 2026): the future-format negative below now uses 17.
+async fn schema11_and12_protocols_match_active_and_inactive_schema_constraints_and_reject17() {
     // A delivered schema that rejects the real v11/v12 responses must fail
     // here even when those DTOs satisfy the Rust contract. No schema validator
     // dependency or fabricated Store/HTTP response replaces the real route.

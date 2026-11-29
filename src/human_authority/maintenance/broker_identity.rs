@@ -2071,10 +2071,14 @@ mod admitted_authority_tests {
             control_namespace_uuid: Uuid::new_v4(),
         };
         for format in [14, 15, 16] {
-            assert!(plan(format).validate().is_ok(), "format {format}");
+            assert_eq!(plan(format).validate(), Ok(()), "format {format}");
         }
         for format in [13, 17] {
-            assert!(plan(format).validate().is_err(), "format {format}");
+            assert_eq!(
+                plan(format).validate(),
+                Err(BrokerIdentityFailureV1::PlanConflict),
+                "format {format}"
+            );
         }
     }
 }

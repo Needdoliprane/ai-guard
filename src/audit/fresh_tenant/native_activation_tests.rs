@@ -247,10 +247,13 @@ fn a_native_store16_with_an_outstanding_worker_is_refused_activation() -> anyhow
         "a refused activation writes nothing"
     );
     let diagnostics = bundle.activate_native_execution()?;
-    assert_eq!(diagnostics.len(), 1);
-    assert!(
-        diagnostics[0].contains("an earlier execution may be outstanding"),
-        "{diagnostics:?}"
+    assert_eq!(
+        diagnostics,
+        [
+            "native execution authority of tenant A: not activated: an earlier execution may be \
+          outstanding; reconcile it (observation, cleanup, terminal, settlement), then restart \
+          the gateway"
+        ]
     );
     assert!(!lease_active(&bundle, source));
     {
