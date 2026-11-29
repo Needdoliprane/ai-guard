@@ -544,9 +544,9 @@ fn an_accepted_batch_is_durable_attributed_masked_listed_and_replayed_exactly() 
     let mut divergent = event(worker, 2, "tool.requested", "altered after acknowledgement");
     divergent.event.timestamp = request.events[1].event.timestamp.clone();
     let fresh_event = event(worker, 3, "message.declared", "never stored");
-    let conflict = batch(worker, vec![divergent, fresh_event.clone()]);
+    let divergent_batch = batch(worker, vec![divergent, fresh_event.clone()]);
     assert_eq!(
-        owned.post(owned.a, BROKER_A, &worker.worker_id, &conflict),
+        owned.post(owned.a, BROKER_A, &worker.worker_id, &divergent_batch),
         Err(Code::OperationConflict)
     );
     assert_eq!(snapshot(a), current);
