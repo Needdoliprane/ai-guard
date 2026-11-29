@@ -841,7 +841,6 @@ impl<'a, 'db> ReviewStoreMaintenanceWriter<'a, 'db> {
 
 struct Native16Startup {
     limits: Source16EgressLimitsV1,
-    _guard: InitializationGuard,
     first_only: bool,
 }
 
@@ -1597,7 +1596,7 @@ impl Store {
         )?;
         validate_tenant_id(tenant_id)?;
         anyhow::ensure!(max_events <= i64::MAX as u64, "invalid audit capacity");
-        let (backing, guard) = StoreStorage::open_for_native16_preflight(path)?;
+        let (backing, _guard) = StoreStorage::open_for_native16_preflight(path)?;
         let mut state = probe_review(&backing, tenant_id, &authority, Some(limits), |tx, _| {
             prepared_review_state(tx)
         })?;
@@ -1607,12 +1606,14 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.busy_timeout(std::time::Duration::ZERO)?;
+        const NATIVE16_SYNCHRONOUS_EXTRA: i64 = 3;
         db.execute_batch(
-            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON;",
         )?;
         require(authority.bound_descriptor_format(&backing, &db, tenant_id)? == 16)?;
         let journal: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-        require(journal == "delete")?;
+        let synchronous: i64 = db.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        require(journal == "delete" && synchronous == NATIVE16_SYNCHRONOUS_EXTRA)?;
         state.validated_data_version = db.pragma_query_value(None, "data_version", |r| r.get(0))?;
         let store =
             Store::from_prepared_connection(backing, db, tenant_id, redactor, max_events, state);
@@ -1621,11 +1622,7 @@ impl Store {
             store,
             source: source.clone(),
             require_native,
-            native16: Some(Native16Startup {
-                limits,
-                _guard: guard,
-                first_only,
-            }),
+            native16: Some(Native16Startup { limits, first_only }),
         })
     }
 

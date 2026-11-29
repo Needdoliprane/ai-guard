@@ -28,7 +28,7 @@ fn response(observation: EgressPolicyInspectionV1) -> ApiResult<Response> {
 
 async fn inspect(
     State(state): State<GatewayState>,
-    operator: NominativePolicyOperator,
+    operator: NominativePolicyOperator<false>,
     body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Response> {
     let body = body.map_err(body_rejection)?;

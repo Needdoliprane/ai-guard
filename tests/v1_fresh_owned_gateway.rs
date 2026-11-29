@@ -634,6 +634,25 @@ async fn verify_reopened_audit(
         tenant.get("runner_token_file").is_none() && tenant.get("viewer_token_file").is_none(),
         "owned tenants.json must not declare legacy runner/viewer token files"
     );
+    let before_head: i64 = readonly(database)?.query_row(
+        "SELECT seq FROM events ORDER BY seq DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let report: serde_json::Value = serde_json::from_slice(
+        &run(
+            cli()
+                .args([
+                    "verify-audit",
+                    "--gateway",
+                    &gateway.origin,
+                    "--credential-file",
+                ])
+                .arg(&installation.initial_operator.credential_file),
+            "verify the reopened Store15 audit with nominative operator credential",
+        )
+        .await?,
+    )?;
     let (head, hash, stored, capability, segments): (i64, String, i64, bool, i64) =
         readonly(database)?.query_row(
             "SELECT seq,hash,(SELECT COUNT(*) FROM events),
@@ -651,22 +670,9 @@ async fn verify_reopened_audit(
                 ))
             },
         )?;
-    let report: serde_json::Value = serde_json::from_slice(
-        &run(
-            cli()
-                .args([
-                    "verify-audit",
-                    "--gateway",
-                    &gateway.origin,
-                    "--credential-file",
-                ])
-                .arg(&installation.initial_operator.credential_file),
-            "verify the reopened Store15 audit with nominative operator credential",
-        )
-        .await?,
-    )?;
     ensure!(
-        report["valid"] == true
+        head == before_head + 2
+            && report["valid"] == true
             && report["tenant_id"] == TENANT
             && report["event_count"] == head
             && report["head_hash"] == hash
@@ -674,6 +680,32 @@ async fn verify_reopened_audit(
             && report["retention"]["capability"] == capability
             && report["retention"]["segments"] == segments,
         "the nominative integrity report differs from the reopened tenant audit"
+    );
+    let receipt = &report["read_receipt"];
+    let audit_event_id = receipt["audit_event_id"]
+        .as_str()
+        .context("missing integrity read_receipt.audit_event_id")?;
+    let request_id = receipt["request_id"]
+        .as_str()
+        .context("missing integrity read_receipt.request_id")?;
+    let received_at = receipt["received_at"]
+        .as_str()
+        .context("missing integrity read_receipt.received_at")?;
+    let (audit_seq, audit_received_at, audit_payload): (i64, String, String) = readonly(database)?
+        .query_row(
+            "SELECT seq,received_at,payload FROM events WHERE kind='control.identity.access' AND id=?1",
+            [audit_event_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    let audit_event: serde_json::Value = serde_json::from_str(&audit_payload)?;
+    ensure!(
+        audit_seq == head
+            && audit_received_at == received_at
+            && audit_event["data"]["action"] == "integrity"
+            && audit_event["data"]["mode"] == "administration"
+            && audit_event["data"]["request_id"] == request_id
+            && audit_event["data"]["result_count"] == 1,
+        "integrity read_receipt was not durably recorded in the audit chain"
     );
     // Removed --viewer-token-file flag must fail closed explicitly.
     let refused_cli = cli()

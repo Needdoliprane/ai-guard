@@ -1092,21 +1092,26 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             let answer = client
                 .get_json_with_context("api/v1/human/admin/integrity", &selected.id)
                 .await?;
-            let (tenant, ledger) = OwnedAuditIntegrity::deserialize(&answer)
-                .context("the gateway reported an invalid owned audit")?
-                .checked_retention()?;
+            let report = OwnedAuditIntegrity::deserialize(&answer)
+                .context("the gateway reported an invalid owned audit")?;
+            let (tenant, ledger) = report.checked_retention()?;
             anyhow::ensure!(
                 i64::try_from(ledger.segment_list.len())? == ledger.segments,
                 "the gateway ledger does not list every segment"
             );
-            println!("{}", serde_json::to_string_pretty(&answer)?);
-            if answer.get("valid").and_then(serde_json::Value::as_bool) != Some(true) {
+            let rendered = serde_json::to_string_pretty(&report)?;
+            anyhow::ensure!(
+                !rendered.contains(&token),
+                "audit integrity report unexpectedly exposed credential material"
+            );
+            println!("{rendered}");
+            if !report.is_valid() {
                 bail!("audit chain verification failed");
             }
             if ledger.segments > 0 || !archive_dir.is_empty() {
-                let report = verify_archive_chain(&tenant, &ledger, &archive_dir);
-                println!("{}", serde_json::to_string_pretty(&report)?);
-                if report.verdict != "verified" {
+                let archive_report = verify_archive_chain(tenant, ledger, &archive_dir);
+                println!("{}", serde_json::to_string_pretty(&archive_report)?);
+                if archive_report.verdict != "verified" {
                     bail!("audit retention archive verification failed");
                 }
             }

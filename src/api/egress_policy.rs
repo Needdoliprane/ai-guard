@@ -72,12 +72,12 @@ pub(super) fn body_rejection(err: BytesRejection) -> (StatusCode, Json<Value>) {
     }
 }
 
-pub(super) struct NominativePolicyOperator {
+pub(super) struct NominativePolicyOperator<const MUTATE: bool> {
     pub(super) proof: VerifiedHuman,
     pub(super) headers: HeaderMap,
 }
 
-impl FromRequestParts<GatewayState> for NominativePolicyOperator {
+impl<const MUTATE: bool> FromRequestParts<GatewayState> for NominativePolicyOperator<MUTATE> {
     type Rejection = (StatusCode, Json<Value>);
     async fn from_request_parts(
         parts: &mut Parts,
@@ -92,17 +92,11 @@ impl FromRequestParts<GatewayState> for NominativePolicyOperator {
         {
             return Err(failure(E::Unavailable));
         }
-        let mut content_types = parts.headers.get_all(header::CONTENT_TYPE).iter();
-        if content_types.next() != Some(&HeaderValue::from_static("application/json"))
-            || content_types.next().is_some()
-        {
-            return Err(failure(E::InvalidRequest));
-        }
+        // Authenticate BEFORE Content-Type, Content-Length, and body buffering
+        // so unauthenticated callers always receive 401.
         let proof = VerifiedHuman::from_request_parts(parts, state)
             .await
             .map_err(map_human_error)?;
-        // Memory-only context, mode, format, and declared-size checks precede
-        // request body extraction so rejected callers never poll body streams.
         let (context, tenant) =
             human::registered_context(state, &proof, &parts.headers).map_err(map_human_error)?;
         if context.binding.mode != crate::identity::ContextModeV1::Administration {
@@ -111,6 +105,50 @@ impl FromRequestParts<GatewayState> for NominativePolicyOperator {
         let source = resolve_owned_source(owned, &proof, &tenant.tenant_id).map_err(failure)?;
         if owned.sources[source].descriptor().required_format < 15 {
             return Err(failure(E::MigrationRequired));
+        }
+        // Enforce live durable capability (ApproveEgress for mutations;
+        // ApproveEgress | ReadTenantMetadata for inspection) BEFORE Content-Type,
+        // Content-Length (413), and request body buffering.
+        let usage = owned.admit().map_err(|_| failure(E::Unavailable))?;
+        let state_for_check = state.clone();
+        let headers_for_check = parts.headers.clone();
+        let checked: Result<VerifiedHuman, E> = store_io::run_retaining(
+            state.io.clone(),
+            Some(tenant.io.clone()),
+            store_io::Lane::Read,
+            false,
+            usage,
+            move || {
+                Ok((|| -> Result<VerifiedHuman, E> {
+                    human::reauthenticate(&state_for_check, &proof)
+                        .map_err(map_human_error_kind)?;
+                    let (_, _, scope) =
+                        human::selected_context(&state_for_check, &proof, &headers_for_check)
+                            .map_err(map_human_error_kind)?;
+                    let permitted = scope.mode() == crate::identity::ContextModeV1::Administration
+                        && if MUTATE {
+                            scope.has_capability(crate::identity::HumanCapabilityV1::ApproveEgress)
+                        } else {
+                            scope.has_capability(crate::identity::HumanCapabilityV1::ApproveEgress)
+                                || scope.has_capability(
+                                    crate::identity::HumanCapabilityV1::ReadTenantMetadata,
+                                )
+                        };
+                    if !permitted {
+                        return Err(E::Forbidden);
+                    }
+                    Ok(proof)
+                })())
+            },
+        )
+        .await
+        .map_err(map_human_error)?;
+        let proof = checked.map_err(failure)?;
+        let mut content_types = parts.headers.get_all(header::CONTENT_TYPE).iter();
+        if content_types.next() != Some(&HeaderValue::from_static("application/json"))
+            || content_types.next().is_some()
+        {
+            return Err(failure(E::InvalidRequest));
         }
         for value in parts.headers.get_all(header::CONTENT_LENGTH) {
             let length = value
@@ -147,15 +185,13 @@ pub(super) fn resolve_owned_source(
                 Err(E::Unavailable)
             }
         }
-        HumanProofSource::Oidc(_) => owned
-            .source_index_for_tenant(tenant_id)
-            .ok_or(E::Unavailable),
+        HumanProofSource::Oidc(_) => Err(E::Unavailable),
     }
 }
 
-pub(super) async fn run_policy_operation<T, F>(
+pub(super) async fn run_policy_operation<const MUTATE: bool, T, F>(
     state: &GatewayState,
-    operator: NominativePolicyOperator,
+    operator: NominativePolicyOperator<MUTATE>,
     lane: store_io::Lane,
     operation: F,
 ) -> ApiResult<T>
@@ -231,7 +267,7 @@ fn response(receipt: EgressPolicyReceiptV1) -> ApiResult<Response> {
 
 async fn replace(
     State(state): State<GatewayState>,
-    operator: NominativePolicyOperator,
+    operator: NominativePolicyOperator<true>,
     body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Response> {
     let body = body.map_err(body_rejection)?;
@@ -250,7 +286,7 @@ async fn replace(
 
 async fn revoke(
     State(state): State<GatewayState>,
-    operator: NominativePolicyOperator,
+    operator: NominativePolicyOperator<true>,
     body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Response> {
     let body = body.map_err(body_rejection)?;

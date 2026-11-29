@@ -64,13 +64,7 @@ pub(super) async fn integrity(
             (Some(owned), HumanProofSource::Local(source)) => {
                 owned.audit_integrity(*source, store, &scope, &proof.redactor)?
             }
-            (Some(owned), _) => {
-                let source = owned
-                    .source_index_for_tenant(&tenant.tenant_id)
-                    .ok_or_else(super::super::human_sources::unavailable)?;
-                owned.audit_integrity(source, store, &scope, &proof.redactor)?
-            }
-            (None, _) => return Err(super::super::human_sources::unavailable()),
+            _ => return Err(super::super::human_sources::unavailable()),
         };
         publish_check(
             &state,

@@ -326,11 +326,6 @@ impl OwnedHumanGateway {
             .local_source(digest)
             .map_err(|_| unavailable())
     }
-    pub(super) fn source_index_for_tenant(&self, tenant_id: &str) -> Option<usize> {
-        self.sources
-            .iter()
-            .position(|source| source.descriptor().tenant_id.as_deref() == Some(tenant_id))
-    }
 
     /// Read the expected generation while holding the owner's read or write
     /// epoch. The checked Store still compares it to the durable projection.

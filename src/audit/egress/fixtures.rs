@@ -2572,6 +2572,7 @@ fn provision_fixture_operator(
         revision: 1,
         active: true,
         capabilities: [
+            HumanCapabilityV1::ReadMetadata,
             HumanCapabilityV1::ReadContent,
             HumanCapabilityV1::ReadTenantMetadata,
             HumanCapabilityV1::ApproveEgress,
@@ -2613,6 +2614,18 @@ impl Store {
         // Test-only causal setup on the actual live legacy A Store, before
         // owned migration/startup deliberately reopen an inactive lease.
         setup(&base.stores[0]);
+        for (index, store) in base.stores.iter().enumerate() {
+            if !store.human_rights_installed().unwrap() {
+                store
+                    .migrate_human_rights_v2(
+                        &base
+                            .root
+                            .path()
+                            .join(format!("before-rights-{index}.sqlite")),
+                    )
+                    .unwrap();
+            }
+        }
         let anchors = base.migrate_all();
         if format == 15 {
             migrate15(&base, &EgressStoreLimitsV1::default());

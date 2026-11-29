@@ -744,29 +744,19 @@ fn native_store16_and_auth5_refuse_before_either_source_is_opened_for_writing() 
         vec![store, auth.descriptor().clone()],
         Some(oidc),
     )?;
-    let mut bad_request = union.request()?;
-    if let Some(HumanOwnedSourceOptions::AuthenticationLedger { capacity_plan, .. }) =
-        bad_request.sources.get_mut(&auth.descriptor().source_id)
-    {
-        capacity_plan.unscoped.max_records += 1;
-    }
-    assert!(
-        HumanOwnedStartupBundle::open_native_sqlite_with_limits(
-            bad_request,
-            &BTreeMap::from([(source_id, limits)]),
-        )
-        .is_err()
+    let Err(refusal) = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+        union.request()?,
+        &BTreeMap::from([(source_id, limits)]),
+    ) else {
+        anyhow::bail!("SQLite16 startup returned an authentication writer");
+    };
+    assert_eq!(
+        refusal.downcast_ref(),
+        Some(&NativeStore16StartupRefusal::AuthenticationPreflightUnavailable)
     );
     for (i, path) in paths.iter().enumerate() {
         assert_eq!(fs::read(path)?, before[i]);
     }
-    let bundle = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
-        union.request()?,
-        &BTreeMap::from([(source_id, limits)]),
-    )?;
-    assert_eq!(bundle.stores.len(), 1);
-    assert!(bundle.authentication.is_some());
-    drop(bundle);
     Ok(())
 }
 

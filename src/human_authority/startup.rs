@@ -155,6 +155,7 @@ fn check_setup_publication(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeStore16StartupRefusal {
     AttributedReplayRequired,
+    AuthenticationPreflightUnavailable,
 }
 
 impl std::fmt::Display for NativeStore16StartupRefusal {
@@ -162,6 +163,9 @@ impl std::fmt::Display for NativeStore16StartupRefusal {
         f.write_str(match self {
             Self::AttributedReplayRequired => {
                 "Native SQLite16 startup requires attributed replay of E2 activity."
+            }
+            Self::AuthenticationPreflightUnavailable => {
+                "Native SQLite16 startup with Auth5 requires a read-only authentication preflight."
             }
         })
     }
@@ -287,6 +291,15 @@ impl HumanOwnedStartupBundle {
                 "configured source options differ from the SQLite16 profile"
             );
         }
+        let has_auth = request
+            .configuration
+            .sources
+            .iter()
+            .any(|source| source.kind == HumanSourceKindV1::AuthenticationLedger);
+        ensure!(
+            !has_auth,
+            NativeStore16StartupRefusal::AuthenticationPreflightUnavailable
+        );
         OwnedStartupPreparation::acquire_with_limits(request, true, limits)?.open(|| Ok(()))
     }
 }
@@ -458,6 +471,15 @@ impl OwnedStartupPreparation {
                     "native SQLite16 preflight requires the existing SQLite initialization lock"
                 );
             }
+        }
+        if !limits.is_empty()
+            && request
+                .configuration
+                .sources
+                .iter()
+                .any(|source| source.kind == HumanSourceKindV1::AuthenticationLedger)
+        {
+            return Err(NativeStore16StartupRefusal::AuthenticationPreflightUnavailable.into());
         }
         let published = check_setup_publication(&request, setup_stage)?;
         let owner = OwnedHumanSources::acquire(request.manifest, request.configuration)?;

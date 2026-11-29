@@ -301,6 +301,24 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     validate_projections(db, version, None, false)
 }
 
+pub(super) fn validate_checked(
+    tx: &Transaction<'_>,
+    source_access: Option<&HumanSourceAccess<'_>>,
+) -> anyhow::Result<()> {
+    if let Some(access) = source_access
+        && access.source().descriptor().required_format == 16
+    {
+        let (seq, hash): (i64, String) = tx.query_row(
+            "SELECT genesis_seq,genesis_hash FROM egress_flow_meta WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let genesis = AuthorityReceiptV1 { seq, hash };
+        return verify_native16_projection_rows(tx, &genesis);
+    }
+    validate(tx)
+}
+
 /// The constructor replays the inherited ledger before the first flow event.
 pub(super) fn validate_fresh_inherited_prefix(
     tx: &Transaction<'_>,

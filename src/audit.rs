@@ -685,6 +685,19 @@ fn validate_native16_catalog(db: &Connection) -> anyhow::Result<()> {
     validate_schema_for(db, CatalogAdmission::Native16).map(|_| ())
 }
 
+fn validate_checked_schema(
+    db: &Connection,
+    source_access: Option<&HumanSourceAccess<'_>>,
+) -> anyhow::Result<()> {
+    if let Some(access) = source_access
+        && access.source().descriptor().required_format == 16
+    {
+        return validate_native16_catalog(db);
+    }
+    validate_schema(db, false)?;
+    Ok(())
+}
+
 fn validate_schema_for(
     db: &Connection,
     admission: CatalogAdmission,
@@ -1454,10 +1467,10 @@ impl Store {
         review_access::validate_context(self, &tx, access, class)?;
         self.backing.verify(&tx)?;
         let before_snapshot: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
-        validate_schema(&tx, false)?;
+        validate_checked_schema(&tx, access)?;
         Self::validate_metadata(&tx, &self.tenant_id)?;
         anyhow::ensure!(Self::check_integrity(&tx)?.valid, "audit integrity failure");
-        control::validate(&tx)?;
+        control::validate_checked(&tx, access)?;
         lease.verify(&self.backing, &tx)?;
         let head = audit_head(&tx)?;
         anyhow::ensure!(
@@ -1716,11 +1729,11 @@ impl Store {
         let verification = (|| -> anyhow::Result<()> {
             // Schema checks also cover DDL/PRAGMA issued on this connection,
             // which need not advance either SQLite data_version or total_changes.
-            validate_schema(&tx, false)?;
+            validate_checked_schema(&tx, source_access)?;
             if changed {
                 Self::validate_metadata(&tx, &self.tenant_id)?;
                 anyhow::ensure!(Self::check_integrity(&tx)?.valid, "audit integrity failure");
-                control::validate(&tx)?;
+                control::validate_checked(&tx, source_access)?;
             }
             // integrity() can already have validated an external commit. The
             // independent capacity anchor still has to advance in that case.

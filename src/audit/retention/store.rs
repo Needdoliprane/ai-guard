@@ -184,12 +184,23 @@ pub(crate) struct OwnedAuditIntegrity {
     integrity: Integrity,
     stored_events: i64,
     retention: RetentionLedgerV1,
+    read_receipt: crate::identity::HumanReadReceiptV1,
 }
 
 impl OwnedAuditIntegrity {
-    pub(crate) fn checked_retention(self) -> anyhow::Result<(String, RetentionLedgerV1)> {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.integrity.valid
+    }
+
+    pub(crate) fn checked_retention(&self) -> anyhow::Result<(&str, &RetentionLedgerV1)> {
         crate::tenancy::validate_tenant_id(&self.tenant_id)?;
         crate::control::hash(&self.integrity.head_hash).context("invalid owned audit head hash")?;
+        anyhow::ensure!(
+            uuid::Uuid::parse_str(&self.read_receipt.request_id).is_ok()
+                && !self.read_receipt.audit_event_id.is_empty()
+                && !self.read_receipt.received_at.is_empty(),
+            "owned audit integrity report has an invalid read receipt"
+        );
         let reclaimed = u64::try_from(self.retention.reclaimed_events)?;
         let stored = u64::try_from(self.stored_events)?;
         anyhow::ensure!(
@@ -205,7 +216,7 @@ impl OwnedAuditIntegrity {
                 "the empty owned retention ledger reports an archived prefix"
             );
         }
-        Ok((self.tenant_id, self.retention))
+        Ok((&self.tenant_id, &self.retention))
     }
 }
 
@@ -1555,8 +1566,16 @@ impl Store {
             {
                 return Err(IdentityFailureV1::PermissionDenied.into());
             }
-            // The checked transaction verifies the source, retained prefix and any
-            // changes since its last validated chain before exposing this head.
+            // Record the mandatory durable human read audit before observing the
+            // head so event_count, head_hash and stored_events remain coherent.
+            let read_receipt = self.record_human_read_checked(
+                tx,
+                current.principal(),
+                Some(&current),
+                "integrity",
+                1,
+                transient,
+            )?;
             let (head, head_hash) = audit_head(tx)?;
             let report = OwnedAuditIntegrity {
                 tenant_id: self.tenant_id().to_owned(),
@@ -1568,6 +1587,7 @@ impl Store {
                 },
                 stored_events: ledger::stored_events(tx, head)?,
                 retention: ledger_of(tx)?,
+                read_receipt,
             };
             let redactor = self.redactor.union(transient);
             let value = serde_json::to_value(&report)?;

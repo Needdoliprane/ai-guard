@@ -756,8 +756,12 @@ async fn revoked_operator_membership_cannot_mutate_egress_policy() {
         .0,
         403
     );
-    // Fresh admin context still lacks ApproveEgress -> 403 for replace, 200 for inspect (ReadTenantMetadata).
+    assert_eq!(policy_snapshot(&state), before);
+    // Fresh admin context still lacks ApproveEgress -> 403 for replace (even with
+    // bad Content-Type or oversized Content-Length, strictly before body polling!),
+    // 200 for inspect (ReadTenantMetadata).
     let (fresh_admin, _) = resolve_contexts(&state, &operator, "A").await;
+    let before = policy_snapshot(&state);
     let (status, body) = policy_call(
         &state,
         "POST",
@@ -772,6 +776,48 @@ async fn revoked_operator_membership_cannot_mutate_egress_policy() {
         serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
         "egress_policy_forbidden"
     );
+    // Unauthenticated with bad Content-Type & oversized Content-Length gets 401
+    // (never 400/413), and admin without ApproveEgress with bad Content-Type &
+    // oversized Content-Length gets 403 (never 400/413), both with zero body polls.
+    for (token, ctx, expected_status, expected_code) in [
+        (None, None, 401_u16, "egress_policy_unauthenticated"),
+        (
+            Some(operator.as_str()),
+            Some(fresh_admin.as_str()),
+            403_u16,
+            "egress_policy_forbidden",
+        ),
+    ] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let observed = polls.clone();
+        let stream = axum::body::Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            std::task::Poll::Ready(Some(Err::<axum::body::Bytes, _>(std::io::Error::other(
+                "rejected request must not poll body",
+            ))))
+        }));
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri(REPLACE)
+            .header("content-type", "text/plain")
+            .header("content-length", "65537");
+        if let Some(tok) = token {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
+        if let Some(ctx_id) = ctx {
+            req = req.header("x-aiguard-context", ctx_id);
+        }
+        let resp = gateway_router(state.clone())
+            .oneshot(req.body(stream).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), expected_status);
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        let err_body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(err_body["error"]["code"], expected_code);
+    }
     assert_eq!(policy_snapshot(&state), before);
     let (status, _) = policy_call(
         &state,
@@ -888,7 +934,7 @@ async fn native_store16_owned_gateway_serves_nominative_integrity_and_egress_pol
         .unwrap();
     assert_eq!(resp.status().as_u16(), 403);
 
-    // Admin context reads Store16 integrity.
+    // Admin context reads Store16 integrity and records a durable read audit.
     let resp = gateway_router(state.clone())
         .oneshot(
             axum::http::Request::get(INTEGRITY)
@@ -908,6 +954,30 @@ async fn native_store16_owned_gateway_serves_nominative_integrity_and_egress_pol
     .unwrap();
     assert_eq!(integrity["tenant_id"], "A");
     assert_eq!(integrity["valid"], true);
+    let receipt = &integrity["read_receipt"];
+    let audit_event_id = receipt["audit_event_id"].as_str().unwrap();
+    let request_id = receipt["request_id"].as_str().unwrap();
+    let received_at = receipt["received_at"].as_str().unwrap();
+    let store16_db = rusqlite::Connection::open_with_flags(
+        root.join("events.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (seq, db_received_at, payload): (i64, String, String) = store16_db
+        .query_row(
+            "SELECT seq,received_at,payload FROM events WHERE kind='control.identity.access' AND id=?1",
+            [audit_event_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let audit: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(integrity["event_count"], seq);
+    assert_eq!(db_received_at, received_at);
+    assert_eq!(audit["data"]["action"], "integrity");
+    assert_eq!(audit["data"]["mode"], "administration");
+    assert_eq!(audit["data"]["request_id"], request_id);
+    assert_eq!(audit["data"]["result_count"], 1);
+    drop(store16_db);
 
     // Legacy viewer integrity routes are closed.
     for closed in ["/api/integrity", "/api/v1/integrity"] {
