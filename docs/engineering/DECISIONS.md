@@ -89,6 +89,23 @@ ces identités. Le format SQLite 14, produit seulement par conversion,
 sort du produit ; MySQL owned 14 et 15 reste. Le broker n'emploie que
 le gardien Full3.
 
+Pour la session native, le mainteneur crée une capacité distincte
+`StopSession`, au même titre que `LaunchSession` et
+`SendSessionMessage`. Elle est accordée par défaut à l'initiateur de la
+session, peut être attribuée par un administrateur du tenant, est
+appliquée côté Rust et auditée. Il conserve aussi un arrêt local
+d'urgence par IPC, réservé à l'utilisateur OS du broker. Cet arrêt
+inscrit `CancelRequested` au journal du broker avec l'attribution
+`trusted_control_local` (declared) et est rapproché de l'audit central
+au retour du gateway. Il ne permet que l'arrêt : jamais de démarrage,
+d'export ni d'approbation. La coordination retient en outre un ensemble
+fermé `OwnedBrokerExecutionOperationV1` (profil
+`broker_execution_owned_v1`) pour les opérations owned d'exécution. Il
+comprend la réservation, la décision initiale dérivée par le gateway à
+partir du matériel de lancement, les transitions, arms, claims,
+helpers, l'export, les événements et l'activité fournisseur. La cible
+de lancement V2 est un enregistrement de catalogue sans DDL.
+
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.

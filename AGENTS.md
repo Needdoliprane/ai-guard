@@ -166,6 +166,8 @@ Le mainteneur a autorisé le 15 novembre 2026 deux parcours obligatoires : **cr�
 
 Le contrôle authentifié établit tenant, identité, droits LaunchSession/SendSessionMessage distincts et ACL ; aucune élévation depuis lecture, administration ou ApproveLaunch. Préparation retenue puis lancement de l’intention exacte, audit durable avant effet, binding au vrai worker/tentative/canal, idempotence et incertitude de livraison restent obligatoires. Utiliser les protocoles conversation officiels, sans injection TTY ni repli réseau/legacy ; préserver le réseau None et l’egress Rust approuvé. Aucun credential runner dans le front ou le worker, aucun jeton SSO humain dans le worker ; le navigateur garde seulement son bearer humain en mémoire selon le contrat SSO.
 
+L'arrêt d'une session exige la capacité distincte `StopSession`, accordée par défaut à l'initiateur et attribuable par un administrateur du tenant (décision du 29 novembre 2026). Seule exception à l'identité nominative : l'utilisateur OS du broker peut déclencher un arrêt local d'urgence par IPC quand le gateway est indisponible. Cet arrêt est inscrit au journal du broker avec l'attribution `trusted_control_local` (`declared`), puis rapproché de l'audit central au retour du gateway. Cette voie ne permet ni démarrage, ni export, ni approbation.
+
 Ce lot cohérent est délégué sur **une branche et un worktree**, avec code et guides EN/FR ; le coordinateur garde les tests, la revue de composition, l'intégration, le push et la fermeture. Une interface désactivée ou un mock permanent ne constitue pas la livraison des deux parcours.
 
 ## Trois approches Jev et décision locale
