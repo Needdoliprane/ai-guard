@@ -59,16 +59,6 @@ impl AuthenticationCreationV2 {
     }
 }
 
-/// Discriminate an already published historical V2 without opening its ledger.
-pub(super) fn verify_published_v2_creation(
-    directory: &Directory,
-    preparation: &Preparation,
-) -> Result<()> {
-    let creation: AuthenticationCreationV2 = read(directory, "authentication-creation.json")?
-        .context("published V2 authentication creation binding missing")?;
-    creation.verify(directory, preparation)
-}
-
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct AuthenticationOriginV2 {
