@@ -1,5 +1,26 @@
 # Validation courante
 
+## 29 novembre 2026 — prévol Store16 composé avec l’installation HTTPS
+
+**PASS 10/10** sur macOS ARM64 au commit `3d6437264836757df94adb99370c81f5ab503b82`,
+arbre `898e52ae4cb569b350b955627c8927a379043457`. Cargo a construit hors
+ligne les harnais de la bibliothèque et du binaire avec `mysql-storage`.
+Chaque sélecteur a été listé puis exécuté individuellement avec `--exact`.
+
+| Harnais | Ce que les tests vérifient |
+|---|---|
+| Bibliothèque · 7/7 | Empreinte de configuration par tenant avec et sans OIDC, refus d’un Store16 sans plafond avant lecture du WAL ou ouverture, refus de l’union Store16/Auth5 avant écriture, premier reçu privé borné et relu à froid, bornes des projections de supervision, installation HTTPS neuve de deux Store15 et d’un Auth5, refus HTTPS sans AC avant création. |
+| Binaire · 3/3 | Plafonds résolus par UUID de la source, refus de paramètres E2 manquants, surnuméraires ou mélangés, liaison des plafonds aux deux lectures privées et à l’empreinte du manifeste. |
+
+Le prévol rejette le profil Store16 avant l’ouverture d’un writer public.
+L’accès au premier reçu utilise le parcours privé. Le raccord d’un IdP réel,
+l’ouverture du profil sur moteur et la qualification opérationnelle
+de l’écriture Store16 gardent leurs preuves propres.
+
+Reçu du build `7a5ba80a9b7f92e606f6d70106b23bea5dd20d496527b9f3a7f642aa5a747ef8`.
+Reçu des dix cas `358f6edf937e0ca96f2f21b262f2620decb3bfaa63a9d106d3efdf6dedabc135`.
+Manifeste privé `caa3eb781d02aef1215ce1500de629e861d261441abac6a74afbf482d422c9de`.
+
 ## 29 novembre 2026 — installation HTTPS neuve et diagnostic CLI
 
 **PASS 7/7** sur le gel `7963cb65a45c9218e453845c52cd771719414fba`,
