@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { lstatSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { HumanApiClient, HumanApiError, HumanRecentUnavailable } from "../src/human-api.ts";
+import { HumanApiClient, HumanApiError } from "../src/human-api.ts";
 import { HumanContractError, humanRecentEventsUrl, parseHumanRecentEventPage } from "../src/human-model.ts";
 import { identity } from "./human-fixtures.mjs";
 import { adminContext, contextId, eventNotFound, eventOf, eventsPage, recentPage, sessionId } from "./supervision-fixtures.mjs";
@@ -89,19 +89,10 @@ test("la page récente est fermée : clé en trop, ordre absent ou position de d
   }
 });
 
-test("un 404 sans filtre signale la route absente ; avec filtre il reste ambigu tant que la route n’a pas répondu", async () => {
-  let mode = "absent";
-  const { api, invalidated } = await ready(() => mode === "absent" ? Response.json(eventNotFound(), { status: 404 }) : Response.json(recentPage(events(1))));
-  // A gateway that predates the route answers the ordinary not-found contract of the event detail.
-  await assert.rejects(api.recentEvents({ view: "metadata", limit: 100 }), (error) => error instanceof HumanRecentUnavailable && error.ambiguous === false);
-  await assert.rejects(api.recentEvents({ view: "metadata", limit: 25, resource: session }), (error) => error instanceof HumanRecentUnavailable && error.ambiguous === true,
-    "un 404 filtré n’est pas présenté comme un refus de ressource avant que la route ait répondu");
-  mode = "present"; await api.recentEvents({ view: "metadata", limit: 100 });
-  mode = "absent";
-  await assert.rejects(api.recentEvents({ view: "metadata", limit: 25, resource: session }), (error) => error instanceof HumanApiError && error.code === "not_found",
-    "une fois la route établie, le même 404 est le refus de cette ressource");
-  await assert.rejects(api.recentEvents({ view: "metadata", limit: 100 }), HumanRecentUnavailable, "sans filtre la route ne répond jamais 404 lorsqu’elle existe");
-  assert.deepEqual(invalidated, [], "aucun de ces 404 ne ferme le contexte");
+test("un 404 de lecture récente reste un refus de ressource sans fermer le contexte", async () => {
+  const { api, invalidated } = await ready(() => Response.json(eventNotFound(), { status: 404 }));
+  await assert.rejects(api.recentEvents({ view: "metadata", limit: 25, resource: session }), (error) => error instanceof HumanApiError && error.status === 404 && error.code === "not_found");
+  assert.deepEqual(invalidated, [], "un 404 ne ferme pas le contexte");
   api.close();
 });
 
@@ -112,7 +103,7 @@ const wire = (name) => {
   assert.ok(metadata.isFile() && !metadata.isSymbolicLink(), `${name} was captured by its Rust parent`); assert.equal(metadata.mode & 0o777, 0o600);
   return JSON.parse(readFileSync(path, "utf8"));
 };
-test("the real newest-first pages decode, and the real absent-route answer equals a real resource refusal", { skip: !directory }, async () => {
+test("the real newest-first pages decode, and a real resource refusal stays 404 not_found", { skip: !directory }, async () => {
   const first = parseHumanRecentEventPage(wire("recent-first.json"), true);
   const older = parseHumanRecentEventPage(wire("recent-older.json"), false);
   assert.equal(first.items.length, 100); assert.equal(first.has_more, true); assert.ok(older.items.length > 0);
@@ -120,11 +111,9 @@ test("the real newest-first pages decode, and the real absent-route answer equal
   assert.ok(older.items.every((item) => !firstIds.has(item.metadata.id)));
   const received = first.items.map((item) => Date.parse(item.metadata.received_at));
   assert.deepEqual(received, [...received].sort((left, right) => right - left), "real pages are newest first");
-  const absent = wire("recent-absent.json"); const refused = wire("recent-filtered-not-found.json");
-  assert.deepEqual(absent.error.code, "not_found"); assert.deepEqual(Object.keys(absent.error).sort(), Object.keys(refused.error).sort());
-  assert.equal(absent.error.code, refused.error.code); assert.equal(absent.error.retry_action, refused.error.retry_action);
-  assert.deepEqual(absent, eventNotFound(), "the test double of the older gateway is the real body");
-  const { api } = await ready(() => Response.json(absent, { status: 404 }));
-  await assert.rejects(api.recentEvents({ view: "metadata", limit: 100 }), HumanRecentUnavailable);
+  const refused = wire("recent-filtered-not-found.json");
+  assert.equal(refused.error.code, "not_found");
+  const { api } = await ready(() => Response.json(refused, { status: 404 }));
+  await assert.rejects(api.recentEvents({ view: "metadata", limit: 25, resource: session }), (error) => error instanceof HumanApiError && error.status === 404 && error.code === "not_found");
   api.close();
 });

@@ -88,10 +88,15 @@ test("une réponse Workers suspendue ne survit pas au retrait du contexte", asyn
   } finally { client.close(); }
 });
 
-test("le budget durable Workers arrête les retries et une révocation purge le contexte", async () => {
+test("le budget durable Workers arrête les retries, 403 ferme dès les en-têtes et la relecture d’identité purge le contexte", async () => {
   let phase = "budget"; let calls = 0; let invalidations = 0;
   const client = new HumanApiClient("fixture-private-worker-human", { onAuthentication() {}, onContextInvalidated() { invalidations++; } }, async (path) => {
-    calls++; if (path.endsWith("/identity")) return Response.json(workerIdentity());
+    calls++;
+    if (path.endsWith("/identity")) {
+      const value = workerIdentity();
+      if (phase === "revoked") value.contexts = [];
+      return Response.json(value);
+    }
     return phase === "budget" ? errorResponse(429, "audit_read_budget_exhausted", "contact_operator") : errorResponse(403, "context_revoked", "select_context");
   });
   try {
@@ -99,7 +104,10 @@ test("le budget durable Workers arrête les retries et une révocation purge le 
     await assert.rejects(client.workers(), (error) => error.code === "audit_read_budget_exhausted");
     const stopped = calls; await assert.rejects(client.workers(), (error) => error.code === "audit_read_budget_exhausted"); assert.equal(calls, stopped);
     phase = "revoked"; client.allowReadAfterOperatorAction();
-    await assert.rejects(client.workers(), (error) => error.code === "context_revoked");
-    assert.equal(client.context, null); assert.equal(invalidations, 1); assert.equal(client.readBudgetStopped, true);
+    await assert.rejects(client.workers(), (error) => error.status === 403 && error.code === "permission_denied");
+    assert.equal(client.readBudgetStopped, true);
+    client.allowReadAfterOperatorAction();
+    await client.identity();
+    assert.equal(client.context, null); assert.equal(invalidations, 1);
   } finally { client.close(); }
 });

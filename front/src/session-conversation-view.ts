@@ -1,7 +1,7 @@
 import { button, el } from "./dom.ts";
 import { HumanApiError, HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { HumanContractError } from "./human-model.ts";
-import { formatDate } from "./model.ts";
+import { formatDate } from "./format.ts";
 import { isNonNilCanonicalUuid, messageDestination, type SessionConversationViewV1, type SessionMessageDestination } from "./session-message-model.ts";
 import type { MessageDestinationRefusal } from "./session-message-flow.ts";
 import { SessionMessageView, type SessionMessageHost } from "./session-message-view.ts";

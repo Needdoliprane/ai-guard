@@ -41,7 +41,7 @@ test("owned: Supervision lit les brokers disponibles et distingue workers indisp
     assert.deepEqual(calls.sort(), ["/api/v1/human/identity", "/api/v1/human/owned/brokers?limit=100", "/api/v1/human/resources?limit=100"].sort());
     assert.equal(store.state.brokers.phase, "ready"); assert.equal(store.state.brokers.value.profile, "human_broker_registry_owned_v1");
     assert.equal(store.state.workers.phase, "unavailable"); assert.equal(store.state.workers.value, null);
-    assert.equal(store.state.workers.loadedAt, null); assert.equal(store.state.access.composed, false);
+    assert.equal(store.state.workers.loadedAt, null);
     const workers = accessLines(context).find((line) => line.key === "workers");
     assert.equal(workers.state, "unavailable"); assert.match(workers.detail, /^Opération workers_read accordée .*profil de sources adopté/);
     const summary = (phase) => ({ phase, loaded: 0, hasMore: false, stale: false, capped: false });
@@ -59,19 +59,19 @@ test("owned: un contexte workers seul permet de comprendre son profil sans émet
   finally { store.close(); }
 });
 
-test("owned: une panne conserve une page datée périmée,403 retire données et lecture ressource en vol", async () => {
+test("owned: une panne conserve une page datée périmée, 403 retire données et lecture ressource en vol", async () => {
   let mode = "ok"; let store; const entered = deferred(); const held = deferred(); let doubts = 0;
   const client = new HumanApiClient("private-human-bearer-123456789", { onAuthentication: () => store?.close(), onContextInvalidated: () => store?.close() },
     async (path) => {
       if (path.endsWith("/identity")) return Response.json(frame());
       if (path.startsWith("/api/v1/human/owned/brokers?")) {
         if (mode === "down") return errorResponse(503, "audit_unavailable");
-        if (mode === "refused") { await entered.promise; return errorResponse(403, "permission_denied"); }
+        if (mode === "refused") return errorResponse(403, "permission_denied");
         return Response.json(ownedBrokerPage(undefined, { context_id: contextId }));
       }
       if (path.startsWith("/api/v1/human/resources?")) {
-        if (mode === "refused") { entered.resolve(); await held.promise; }
-        return Response.json(resourcesPage([sessionResource(1)]));
+        if (path.includes("cursor=")) { entered.resolve(); await held.promise; return Response.json(resourcesPage([sessionResource(2)])); }
+        return Response.json(resourcesPage([sessionResource(1)], { has_more: true, next_cursor: "res-next" }));
       }
       throw new Error(`unexpected ${path}`);
     });
@@ -81,12 +81,14 @@ test("owned: une panne conserve une page datée périmée,403 retire données et
     const value = store.state.brokers.value; const date = store.state.brokers.loadedAt;
     mode = "down"; await store.refresh(); assert.equal(store.state.brokers.value, value);
     assert.equal(store.state.brokers.stale, true); assert.equal(store.state.brokers.loadedAt, date);
-    mode = "refused"; const refreshing = store.refresh(); await entered.promise;
+    mode = "refused";
+    const loadingMore = store.loadMoreResources(); await entered.promise;
+    const refreshing = store.refresh();
     // Wait for the broker refusal's synchronous state publication, without resolving the held resource.
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(store.state.brokers.phase, "forbidden"); assert.equal(store.state.brokers.value, null);
     assert.equal(store.state.resources.value, null); assert.equal(store.state.resources.busy, false); assert.equal(doubts, 1);
-    held.resolve(); await refreshing;
+    held.resolve(); await Promise.all([loadingMore, refreshing]);
     assert.equal(store.state.resources.value, null, "La réponse ancienne ne repeuple aucune source retirée");
     assert.equal(store.state.session, null);
   } finally { held.resolve(); store?.close(); client.close(); }
@@ -128,7 +130,6 @@ test("owned: workers et brokers gardent leurs fenêtres, reçus et fraîcheurs i
     store = new SupervisionStore(client, context, { ...clock(), now: () => now }, () => {});
     await store.open();
     expectCalls("/api/v1/human/identity", workersRoute, brokersRoute, resourcesRoute);
-    assert.equal(store.state.access.composed, false);
     assert.deepEqual(store.state.workers.value.receipts, [first.read_receipt]);
     assert.equal(store.state.brokers.value.receipt.audit_event_id, hexId("b", 1));
 
@@ -175,7 +176,7 @@ test("owned: le refus et le retrait du droit workers ne laissent aucune ancienne
       if (path === resourcesRoute) return Response.json(resourcesPage([sessionResource(1)]));
       if (path.startsWith("/api/v1/human/events/recent?")) {
         if (holdDetail) { detailStarted.resolve(options.signal); await detailHeld.promise; }
-        return Response.json(recentPage([], { stream_mode: "snapshot_only", live_cursor: null }));
+        return Response.json(recentPage([]));
       }
       throw new Error(`unexpected ${path}`);
     });

@@ -7,18 +7,18 @@ import type { LedgerRow } from "./summary-model.ts";
 
 /** Presentation gating only, computed from the operation catalogue of the context. Rust authorizes every read; a missing flag means no request is sent. */
 export interface SupervisionAccess {
-  workers: boolean; workersUnavailable?: boolean; brokers: boolean; composed: boolean; resources: boolean; journal: boolean; content: boolean; export: boolean; any: boolean;
+  workers: boolean; workersUnavailable?: boolean; brokers: boolean; resources: boolean; journal: boolean; content: boolean; export: boolean; any: boolean;
 }
 /** The availability of every operation, source profile included, is carried by the catalogue itself. */
 export function supervisionAccess(context: HumanContext | null): SupervisionAccess {
   const workersUnavailable = grantedUnavailable(context, "workers_read") === "profile_unavailable";
-  const workers = can(context, "workers_read"); const brokers = can(context, "brokers_read"); const composed = can(context, "federation_read");
+  const workers = can(context, "workers_read"); const brokers = can(context, "brokers_read");
   const resources = can(context, "resources_read"); const journal = can(context, "events_read_metadata");
   const content = can(context, "events_read_content"); const exporting = can(context, "events_export");
-  return { workers, ...(workersUnavailable ? { workersUnavailable: true } : {}), brokers, composed, resources, journal, content, export: exporting,
-    any: workers || workersUnavailable || brokers || composed || resources || journal || content || exporting };
+  return { workers, ...(workersUnavailable ? { workersUnavailable: true } : {}), brokers, resources, journal, content, export: exporting,
+    any: workers || workersUnavailable || brokers || resources || journal || content || exporting };
 }
-export type LandingDestination = "overview" | "resources" | "federation" | "workers" | "brokers" | "supervision";
+export type LandingDestination = "overview" | "resources" | "workers" | "brokers" | "supervision";
 export type LedgerDestination = "memberships" | "supervision" | "brokers" | "resources" | "journal" | "usage";
 /**
  * The detailed view behind a row of the summary ledger, from the operation catalogue of the context only: offered when
@@ -38,14 +38,13 @@ export function ledgerDestination(context: HumanContext | null, row: LedgerRow):
 }
 /**
  * Where "Ouvrir …" lands for a newly selected context, from its operation catalogue only: the summary when it is
- * served, then the existing landings in their historical order, then the summary destination that explains why it is
+ * served, then the existing landings in order, then the summary destination that explains why it is
  * not served. null: the context offers nothing to consult in this build.
  */
 export function landingDestination(context: HumanContext | null): LandingDestination | null {
   const overview = destinationState(context, "summary_read");
   if (overview === "view") return "overview";
   if (can(context, "resources_read")) return "resources";
-  if (can(context, "federation_read")) return "federation";
   if (can(context, "workers_read")) return "workers";
   if (can(context, "brokers_read")) return "brokers";
   if (supervisionAccess(context).any) return "supervision";

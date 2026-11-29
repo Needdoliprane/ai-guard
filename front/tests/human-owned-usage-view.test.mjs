@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { adminUrls } from "../src/admin-model.ts";
 import { UsageView } from "../src/admin-views.ts";
 import { HumanApiClient } from "../src/human-api.ts";
-import { formatDate } from "../src/model.ts";
+import { formatDate } from "../src/format.ts";
 import { quotaBody, usagePage } from "./admin-fixtures.mjs";
 import { catalogue, context, errorResponse, identity, secondUuid, uuid } from "./human-fixtures.mjs";
 import { ownedReadProfiles } from "./owned-brokers-fixture.mjs";
@@ -35,7 +35,7 @@ const stamp = (number) => {
 const initialQuota = quotaBody(adminId, stamp(1));
 const initialUsage = usagePage(adminId, stamp(2));
 
-async function mount(t, replies, { owned = true, usageAccess = () => served, offeredId = () => adminId } = {}) {
+async function mount(t, replies, { usageAccess = () => served, offeredId = () => adminId } = {}) {
   const globals = { Node: Element, document: { createElement: (tag) => new Element(tag), createTextNode: (text) => new Element("#text", text) } };
   for (const [name, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name);
@@ -53,10 +53,9 @@ async function mount(t, replies, { owned = true, usageAccess = () => served, off
   }, async (path, { signal, headers }) => {
     if (path === "/api/v1/human/identity") {
       identityReads++;
-      const operations = catalogue({ quota_read: served, usage_read: usageAccess(),
-        ...(owned ? { federation_read: ["not_granted", null, "profile_unavailable"] } : {}) });
+      const operations = catalogue({ quota_read: served, usage_read: usageAccess() });
       return Response.json({ ...identity(), contexts: [{ ...context(offeredId(), "administration"), operations }],
-        ...(owned ? { read_profiles: { ...ownedReadProfiles(), worker_registry: "human_worker_registry_owned_v1" } } : {}) });
+        read_profiles: { ...ownedReadProfiles(), worker_registry: "human_worker_registry_owned_v1" } });
     }
     assert.equal(headers["X-AiGuard-Context"], api.context?.id);
     calls.push({ path, signal });
@@ -64,7 +63,7 @@ async function mount(t, replies, { owned = true, usageAccess = () => served, off
   });
   t.after(() => { view?.close(); api.close(); });
   const openView = (id) => {
-    view = new UsageView({ context: api.selectContext(id), owned: api.readProfiles !== undefined,
+    view = new UsageView({ context: api.selectContext(id),
       quota: (signal) => api.quota(signal), usage: (cursor, signal) => api.usage(cursor, signal),
       budgetStopped: () => api.readBudgetStopped, onReadStateChange: () => {}, onAccessDoubt: () => { doubts++; } });
     return view;
@@ -346,21 +345,4 @@ test("Allocations suivantes attend l’actualisation et rend le focus au repère
   assert.deepEqual(paths(calls).slice(-2), [quotaPath, nextPath]);
   assertStamp(panels(view)[1], nextUsage);
   assert.equal(document.activeElement?.dataset.focusKey, "ov-usage-refresh");
-});
-
-test("Legacy conserve ses deux lectures parallèles", async (t) => {
-  const held = Promise.withResolvers();
-  const { view, calls } = await mount(t, { [quotaPath]: () => held.promise, [usagePath]: () => Response.json(initialUsage) }, { owned: false });
-  const pending = view.refresh();
-  try { assert.deepEqual(paths(calls), [quotaPath, usagePath]); }
-  finally { held.resolve(Response.json(initialQuota)); }
-  await pending;
-  assert.equal(view.element.dataset.state, "ready");
-  assertStamp(view.element.children.find((child) => child.className === "ov-status"), initialUsage);
-});
-
-test("Legacy conserve le motif structuré d’un refus sur le quota", async (t) => {
-  const { api } = await mount(t, { [quotaPath]: () => errorResponse(403, "context_revoked", "select_context") }, { owned: false });
-  await assert.rejects(api.quota(), { status: 403, code: "context_revoked" });
-  assert.equal(api.context, null);
 });

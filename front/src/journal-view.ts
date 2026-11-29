@@ -3,7 +3,7 @@
 // Rows are kept across publications (see dom-sync): a live batch inserts its rows above those already displayed.
 import { button, el, icon } from "./dom.ts";
 import { announce, place, replaceIfChanged, setText, signatureOf, syncRows } from "./dom-sync.ts";
-import { formatDate } from "./model.ts";
+import { formatDate } from "./format.ts";
 import { journalEgressEventPresentation, journalPolicyEventLabel } from "./journal-policy-event.ts";
 import { JOURNAL_MAX_EVENTS, JournalStore, journalAnnouncement } from "./journal-store.ts";
 import { FILTER_ANNOUNCE_MS, SEARCH_MAX_LENGTH, defaultEventFilter, filterEvents, resourceKindLabel, shownOfLoaded } from "./supervision-model.ts";
@@ -24,8 +24,6 @@ export interface JournalHost {
   onReviewAccess: () => void;
   /** Updates the host's existing read command while this view owns a page read. */
   onReadStateChange: () => void;
-  /** A positive page establishes the profile; false withdraws it after access loss. */
-  onProfileMode: (mode: "snapshot_only" | null, confirmed: boolean) => void;
   /** Opens the unified view filtered on the workers that declare this session, when the context grants the worker registry. */
   openWorkers: ((sessionId: string) => void) | null;
 }
@@ -45,8 +43,7 @@ function select<T extends string>(options: [T, string][], value: T, change: (val
   return node;
 }
 const liveLabel: Record<JournalState["live"], [string, string]> = { off: ["Direct arrêté", "amber"], connecting: ["Connexion au direct…", "neutral"], live: ["Direct connecté", "teal"],
-  retrying: ["Direct déconnecté · reconnexion", "amber"], suspended: ["Direct suspendu · onglet masqué", "neutral"], refused: ["Direct refusé", "amber"],
-  unavailable: ["Direct indisponible pour ce profil", "neutral"] };
+  retrying: ["Direct déconnecté · reconnexion", "amber"], suspended: ["Direct suspendu · onglet masqué", "neutral"], refused: ["Direct refusé", "amber"] };
 const decisionLabel = { allow: "Autorisé", deny: "Refusé", review: "À examiner" } as const;
 
 export class JournalView {
@@ -107,12 +104,6 @@ export class JournalView {
   #changed() {
     if (this.#closed) return;
     this.#render();
-    const state = this.#store.state;
-    if (!state.closed && (state.streamMode === "snapshot_only" || state.phase === "ready" && state.receipt !== null)) {
-      this.#host.onProfileMode(state.streamMode, true);
-    } else if (state.closed || state.phase === "forbidden") {
-      this.#host.onProfileMode(null, false);
-    }
     this.#host.onReadStateChange();
   }
 
@@ -217,39 +208,37 @@ export class JournalView {
   }
   #renderStatus() {
     const state = this.#store.state; const [live, tone] = liveLabel[state.live];
-    const snapshot = state.streamMode === "snapshot_only";
     const positive = state.phase === "ready" && state.receipt !== null;
-    setText(this.#reload, snapshot ? "Actualiser le Journal" : "Relire depuis les plus récents");
-    setText(this.#directHelp, snapshot ?
-      "Historique de métadonnées à l’heure de lecture. Actualiser relit les plus récents ; le retour dans l’onglet conserve une revalidation ponctuelle, sans flux ni actualisation périodique." :
-      positive ? "Le direct part exactement après la page lue : il ne rejoue pas l’historique. Chaque page et chaque lot en direct laissent un reçu durable de lecture." :
-        "Le mode de suivi est indiqué après une lecture réussie. Une lecture en échec ne signifie pas une absence d’activité.");
-    setText(this.#coverageHelp, snapshot ? "Métadonnées uniquement pour ce profil. Le contenu et l’export sont indisponibles, même si les droits correspondants sont accordés." :
-      positive ? "Pour le contenu ou l’export d’une ressource précise, utilisez l’onglet Événements depuis Ressources." :
-        "La lecture précisera le profil disponible pour ce contexte. Les permissions restent vérifiées par le contrôle.");
-    setText(this.#caption, snapshot || !positive ? "Les plus récents en tête · historique à l’heure de lecture" :
-      "Les plus récents en tête · les nouveaux événements s’ajoutent en haut de la liste");
-    const read = state.phase === "loading" ? "Lecture en cours…" : state.phase === "forbidden" ? "Lecture refusée" : state.phase === "unavailable" ? "Lecture récente indisponible" :
+    setText(this.#reload, "Relire depuis les plus récents");
+    setText(this.#directHelp, positive ?
+      "Le direct part exactement après la page lue : il ne rejoue pas l’historique. Chaque page et chaque lot en direct laissent un reçu durable de lecture." :
+      "Le mode de suivi est indiqué après une lecture réussie. Une lecture en échec ne signifie pas une absence d’activité.");
+    setText(this.#coverageHelp, positive ?
+      "Pour le détail d’une ressource précise, utilisez l’onglet Événements depuis Ressources." :
+      "Les permissions restent vérifiées par le contrôle.");
+    setText(this.#caption, positive ?
+      "Les plus récents en tête · les nouveaux événements s’ajoutent en haut de la liste" :
+      "Les plus récents en tête · historique à l’heure de lecture");
+    const read = state.phase === "loading" ? "Lecture en cours…" : state.phase === "forbidden" ? "Lecture refusée" :
       state.phase === "refused" ? "Ressource non accordée" : state.phase === "error" ? state.error?.kind === "unreachable" ? "Contrôle injoignable" : "Données indisponibles" :
       state.phase === "idle" ? "Lecture requise" : state.stale ? "Données périmées · dernière lecture conservée" : state.busy ? "Lecture en cours…" :
       state.olderError ? "Page plus ancienne indisponible" : "Lecture réussie";
     const detail = state.live === "live" ? `${state.received} événement(s) reçu(s) depuis la dernière lecture` :
-      state.live === "refused" || state.live === "off" || state.live === "unavailable" ? state.liveMessage :
+      state.live === "refused" || state.live === "off" ? state.liveMessage :
       state.live === "retrying" ? `${state.liveMessage ? `${state.liveMessage} ` : ""}Les événements manquants seront repris à la reconnexion, sans doublon.` :
       state.live === "suspended" ? "Le retour sur l’onglet relit depuis les plus récents." : "";
     const readError = this.#readError(state);
     replaceIfChanged(this.#sourcesBox,
       el("span", "sv-source", el("strong", "", "Journal"), badge(read, readError || state.stale || state.phase === "forbidden" ? "amber" : "neutral"),
-        el("span", "muted", state.loadedAt === null ? snapshot ? "Aucune lecture réussie conservée" : "Aucune lecture réussie" :
-          `${snapshot ? "Dernière page lue le" : "Lu le"} ${formatDate(new Date(state.loadedAt).toISOString(), true)}`),
-        snapshot && state.receipt ? el("span", "muted", `Lecture auditée le ${formatDate(state.receipt.received_at, true)} · reçu ${state.receipt.audit_event_id}`) : null),
+        el("span", "muted", state.loadedAt === null ? "Aucune lecture réussie" :
+          `Lu le ${formatDate(new Date(state.loadedAt).toISOString(), true)}`)),
       el("span", "sv-source", el("strong", "", "Direct"), badge(live, tone), el("span", "muted", detail)));
     // An error line is created when its message appears or changes, never again while it lasts: it is an alert.
     const error = state.phase === "forbidden" ?
       el("div", "control-error sv-error", el("p", "", "Consultation refusée par le contrôle. Les événements affichés ont été retirés. Relisez vos accès puis sélectionnez un contexte actuellement autorisé."),
         action("Relire mes accès", "jr-access", () => this.#host.onReviewAccess())) :
       readError ? el("div", "control-error sv-error", icon("alert"), el("p", "", readError),
-        state.phase === "unavailable" || this.#host.reads.readBudgetStopped ? null :
+        this.#host.reads.readBudgetStopped ? null :
           action(state.olderError?.retry === "from_newest" ? "Reprendre depuis les plus récents" : "Réessayer", "jr-retry", () => { void this.#readAgain(true); })) : null;
     error?.setAttribute("role", "alert");
     if (!state.busy) this.#retrying = false;
@@ -305,7 +294,6 @@ export class JournalView {
   }
   #renderList() {
     const state = this.#store.state; const resource = state.resource; const limited = !!resource;
-    const snapshot = state.streamMode === "snapshot_only";
     const olderNeedsReload = state.olderError?.retry === "from_newest";
     const canLoadOlder = state.hasOlder && !olderNeedsReload;
     replaceIfChanged(this.#limit, resource ? el("p", "", "Limité côté serveur à ", el("strong", "", `${resourceKindLabel[resource.kind]} `), el("span", "mono sv-id", resource.resource_id), ".") :
@@ -320,13 +308,11 @@ export class JournalView {
     // An event never changes: a row keeps its node, and a live batch only inserts the rows it brings.
     syncRows(this.#rows, state.phase === "ready" ? shown.map((item) => ({ key: item.metadata.id, signature: `${signatureOf(item)}\n${limited}`, build: () => this.#row(item, limited) })) : []);
     const empty = (title: string, description: string) => el("div", "empty-state sv-empty", el("h3", "", title), el("p", "", description));
-    const notice = state.phase === "unavailable" ? empty("Lecture récente indisponible sur ce contrôle", "Le gateway ne sert pas encore cette lecture. Mettez à jour gateway et dashboard ensemble. D’ici là, l’onglet Événements lit une ressource choisie, du plus ancien au plus récent.") :
-      state.phase === "forbidden" ? empty("Journal retiré", "La lecture a été refusée par le contrôle.") :
+    const notice = state.phase === "forbidden" ? empty("Journal retiré", "La lecture a été refusée par le contrôle.") :
       state.phase === "refused" ? empty("Ressource non accordée", "Aucune ressource autorisée de ce contexte ne correspond à cette limite. Retirez la limite pour revenir à toute la sélection.") :
       state.phase === "error" ? empty("Événements inconnus", "La lecture a échoué. Une erreur n’est pas une absence d’activité.") :
       state.phase !== "ready" ? empty("Lecture des événements…", "La lecture doit réussir avant de conclure.") :
-      !state.items.length ? empty("Aucun événement autorisé à cette lecture", snapshot ?
-        "Aucune trace reçue pour cette sélection à cette lecture. Actualisez explicitement pour relire l’historique." :
+      !state.items.length ? empty("Aucun événement autorisé à cette lecture",
         "Aucune trace reçue pour cette sélection autorisée. Les événements à venir apparaîtront ici tant que le direct est connecté.") :
       !filtered.length ? empty("Aucun événement chargé ne correspond", canLoadOlder ? "Des événements plus anciens existent au contrôle : élargissez les filtres ou chargez-en davantage." : "Modifiez la recherche ou les filtres.") : null;
     replaceIfChanged(this.#empty, notice);

@@ -3,7 +3,7 @@
 // refused section as zero, and keeps the last summary dated and marked stale when a later read fails.
 import { el } from "./dom.ts";
 import "./overview.css";
-import { formatDate } from "./model.ts";
+import { formatDate } from "./format.ts";
 import type { HumanContext } from "./human-model.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import {
@@ -54,7 +54,6 @@ const attentionLabel: Record<AttentionKind, string> = {
 };
 const unavailableText: Record<SummaryUnavailable, string> = {
   profile_unavailable: "Indisponible pour le profil de sources adopté : rien n’est lu ni déduit.",
-  migration_required: "Indisponible : la base attend une migration explicite de l’opérateur. L’état reste inconnu.",
   capacity_exceeded: "Indisponible : le registre dépasse le budget de lecture de cette synthèse. Ouvrez la vue exacte.",
 };
 const coverageText = { complete_registry: "Registre complet du contrôle", authorized_selection: "Sélection autorisée de ce contexte",

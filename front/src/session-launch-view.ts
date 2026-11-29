@@ -3,7 +3,7 @@
 // Rust resolves the target, authorizes every step and commits the mandatory audit before any effect. Every value shown
 // comes from a control receipt; an unknown broker-side fact stays unknown, and an accepted launch is never a running worker.
 import { button, el } from "./dom.ts";
-import { formatDate } from "./model.ts";
+import { formatDate } from "./format.ts";
 import { HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import type { HumanContext } from "./human-model.ts";
 import { SESSION_PREPARE_TTL_MS, TARGET_PROBLEM_TEXT, preparationExpired, sessionLaunchOffers, targetReferenceProblem,

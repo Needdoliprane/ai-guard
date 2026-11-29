@@ -15,7 +15,7 @@ test("le catalogue statique couvre exactement les opérations du contrat, dans l
   assert.deepEqual(classes, {
     resources_read: "read_metadata", events_read_metadata: "read_metadata", events_read_content: "read_content", events_export: "export",
     events_stream: "read_metadata", summary_read: "read_metadata", brokers_read: "admin_read", workers_read: "admin_read",
-    federation_read: "admin_read", quota_read: "admin_read", usage_read: "admin_read", memberships_read: "admin_read",
+    quota_read: "admin_read", usage_read: "admin_read", memberships_read: "admin_read",
     configuration_read: "admin_read", memberships_manage: "mutation", grants_manage: "mutation", launch_approve: "mutation",
     session_launch_prepare: "mutation", session_launch: "mutation", session_message_send: "mutation", session_messages_read: "read_content",
     session_attribution_read: "read_metadata", egress_policies_read: "read_metadata", egress_attempts_read: "read_metadata",
@@ -30,14 +30,14 @@ test("le catalogue statique couvre exactement les opérations du contrat, dans l
 
 test("seule une opération accordée et servie ouvre une lecture ; les quatre états restent distincts", () => {
   const offer = admin(catalogue({ brokers_read: tenantScope, workers_read: ["granted", "tenant", "profile_unavailable"],
-    federation_read: ["granted", "tenant", "migration_required"], quota_read: tenantScope }));
+    configuration_read: ["granted", "tenant", "not_in_this_build"], quota_read: ["granted", "tenant", "profile_unavailable"] }));
   assert.equal(can(offer, "brokers_read"), true);
-  for (const operation of ["workers_read", "federation_read", "quota_read", "resources_read"]) assert.equal(can(offer, operation), false, operation);
+  for (const operation of ["workers_read", "configuration_read", "quota_read", "resources_read"]) assert.equal(can(offer, operation), false, operation);
   assert.equal(can(null, "brokers_read"), false); assert.equal(access(null, "brokers_read"), null);
   assert.deepEqual(access(offer, "brokers_read"), { operation: "brokers_read", permission: "granted", scope: "tenant", availability: "available" });
   assert.equal(grantedUnavailable(offer, "workers_read"), "profile_unavailable");
-  assert.equal(grantedUnavailable(offer, "federation_read"), "migration_required");
-  assert.equal(grantedUnavailable(offer, "quota_read"), "migration_required", "the fixture stores carry no human rights marker by default");
+  assert.equal(grantedUnavailable(offer, "configuration_read"), "not_in_this_build");
+  assert.equal(grantedUnavailable(offer, "quota_read"), "profile_unavailable");
   assert.equal(grantedUnavailable(offer, "brokers_read"), null); assert.equal(grantedUnavailable(offer, "resources_read"), null);
   assert.equal(accessState(access(offer, "brokers_read")), "granted");
   assert.equal(accessState(access(offer, "workers_read")), "unavailable");
@@ -52,11 +52,10 @@ test("chaque permission et chaque disponibilité a son texte, sans jamais prése
   assert.equal(permissionText.not_granted, "Non accordé à ce contexte : aucune requête n’est émise.");
   assert.match(permissionText.requires_administration, /ouvrez le contexte d’administration de la même appartenance\.$/);
   assert.match(permissionText.requires_personal, /ouvrez le contexte personnel de la même appartenance\.$/);
-  assert.match(availabilityText.migration_required, /^La base du tenant attend la migration explicite des droits humains par l’opérateur/);
   assert.match(availabilityText.profile_unavailable, /^Le profil de sources adopté par le contrôle ne fournit pas cette lecture/);
   assert.match(availabilityText.profile_unavailable, /rien n’est déduit/);
   assert.match(availabilityText.not_in_this_build, /^Ce build ne sert encore aucune route pour cette opération/);
-  for (const availability of ["migration_required", "profile_unavailable", "not_in_this_build"]) {
+  for (const availability of ["profile_unavailable", "not_in_this_build"]) {
     const text = availabilityText[availability];
     assert.match(text, /aucune requête n’est émise|aucune route historique n’est appelée|rien n’est lu/, `${availability} says that nothing is read`);
     assert.doesNotMatch(text, /\b(?:aucun(?:e)? (?:worker|broker|ressource|événement)s?|zéro|est vide|sont vides)\b/, `${availability} never reads as an empty result`);
@@ -65,12 +64,12 @@ test("chaque permission et chaque disponibilité a son texte, sans jamais prése
 });
 
 test("l’explication nomme l’opération, sa portée ou son motif, et ce qui est lu", () => {
-  const offer = personal(catalogue({ resources_read: own, events_read_content: ["granted", "own_and_shared", "migration_required"],
+  const offer = personal(catalogue({ resources_read: own, events_read_content: ["granted", "own_and_shared", "profile_unavailable"],
     workers_read: ["requires_administration"] }));
   assert.equal(accessExplanation(offer, "resources_read"),
     "Accordé par l’opération resources_read (portée : vos ressources et celles partagées avec vous) : ressources listées avec leurs propres permissions de métadonnées, de contenu et d’export.");
   assert.equal(accessExplanation(offer, "events_read_content"),
-    `Opération events_read_content accordée (portée : vos ressources et celles partagées avec vous), mais indisponible. ${availabilityText.migration_required}`);
+    `Opération events_read_content accordée (portée : vos ressources et celles partagées avec vous), mais indisponible. ${availabilityText.profile_unavailable}`);
   assert.equal(accessExplanation(offer, "workers_read"), `Opération workers_read non offerte par ce contexte. ${permissionText.requires_administration}`);
   assert.equal(accessExplanation(offer, "brokers_read"), "Opération brokers_read non accordée à ce contexte : aucune requête n’est émise.");
   assert.equal(accessExplanation(null, "brokers_read"), "Aucun contexte sélectionné : aucune requête n’est émise.");

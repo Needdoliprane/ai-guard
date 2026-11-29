@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { HumanApiClient, HumanApiError, HumanSuperseded, HUMAN_EXPORT_LIMITS } from "../src/human-api.ts";
 import { HumanContractError } from "../src/human-model.ts";
 import { identity, page, resource, event, errorResponse, uuid } from "./human-fixtures.mjs";
-import { brokerIdentity, brokerPage, catalogue } from "./human-fixtures.mjs";
+import { brokerIdentity, catalogue } from "./human-fixtures.mjs";
+import { ownedBrokerPage } from "./owned-brokers-fixture.mjs";
 import { eventOf } from "./supervision-fixtures.mjs";
 
 for (const recovery of [
@@ -52,7 +53,7 @@ test("une reprise broker annulée pendant fetch ne réarme pas le budget durable
     calls++; if (identityRoute(path)) return Response.json(brokerIdentity());
     if (phase === "exhausted") return errorResponse(429, "audit_read_budget_exhausted", "contact_operator");
     if (phase === "held") { entered(); await new Promise((resolve) => { release = resolve; }); }
-    return Response.json(brokerPage());
+    return Response.json(ownedBrokerPage());
   });
   try {
     await client.identity(); client.selectContext("context-brokers");
@@ -68,13 +69,15 @@ test("une reprise broker annulée pendant fetch ne réarme pas le budget durable
 test("le client broker seul ne lit que l’identité et le registre humain GET", async () => {
   const requests = [];
   const { client } = make(async (path, options) => {
-    requests.push({ path, options }); return Response.json(identityRoute(path) ? brokerIdentity() : brokerPage());
+    requests.push({ path, options }); return Response.json(identityRoute(path) ? brokerIdentity() : ownedBrokerPage());
   });
   try {
     await client.identity(); client.selectContext("context-brokers");
     assert.equal(typeof client.brokers, "function", "Le registre dispose de sa propre lecture");
-    assert.equal((await client.brokers()).source, "tenant_broker_registry");
-    assert.deepEqual(requests.map(({ path }) => path), ["/api/v1/human/identity", "/api/v1/human/brokers?limit=25"]);
+    const page = await client.brokers();
+    assert.equal(page.source, "tenant_broker_registry");
+    assert.equal(page.profile, "human_broker_registry_owned_v1");
+    assert.deepEqual(requests.map(({ path }) => path), ["/api/v1/human/identity", "/api/v1/human/owned/brokers?limit=25"]);
     assert.equal(requests[1].options.method, "GET"); assert.equal(requests[1].options.headers["X-AiGuard-Context"], "context-brokers");
     assert.equal(requests[1].options.credentials, "omit");
   } finally { client.close(); }
@@ -86,7 +89,7 @@ test("le registre refuse contexte/version divergents et réponse retardée aprè
   const { client, notifications } = make(async (path) => {
     if (identityRoute(path)) return Response.json(brokerIdentity());
     if (!mismatch) { entered(); await new Promise((resolve) => { release = resolve; }); }
-    return Response.json(brokerPage([], mismatch ? { authorization_version: "b".repeat(64) } : {}));
+    return Response.json(ownedBrokerPage([], mismatch ? { authorization_version: "b".repeat(64) } : {}));
   });
   try {
     await client.identity(); client.selectContext("context-brokers");
@@ -102,7 +105,7 @@ test("le budget durable bloque toutes les lectures et survit aux changements de 
   let exhausted = true; let reads = 0;
   const { client } = make(async (path) => {
     reads++; if (identityRoute(path)) return Response.json(brokerIdentity());
-    return exhausted ? errorResponse(429, "audit_read_budget_exhausted", "contact_operator") : Response.json(brokerPage());
+    return exhausted ? errorResponse(429, "audit_read_budget_exhausted", "contact_operator") : Response.json(ownedBrokerPage());
   });
   try {
     await client.identity(); client.selectContext("context-brokers");
@@ -320,16 +323,6 @@ test("le401 tardif d’un client fermé ne ferme pas une nouvelle session", asyn
     assert.deepEqual(old.notifications, []); assert.deepEqual(fresh.notifications, []);
     assert.equal((await fresh.client.resources()).context_id, "context-b");
   } finally { old.client.close(); fresh.client.close(); }
-});
-
-test("migration_required conserve son action opérateur et le credential", async () => {
-  const { client, notifications } = make(async (path) => identityRoute(path) ? Response.json(identity()) :
-    errorResponse(503, "migration_required", "contact_operator"));
-  try {
-    await client.identity(); client.selectContext("context-a");
-    await assert.rejects(client.resources(), (error) => error.code === "migration_required" && error.retryAction === "contact_operator");
-    assert.equal(client.context.id, "context-a"); assert.deepEqual(notifications, []);
-  } finally { client.close(); }
 });
 
 test("les refus de capacité conservent leur code et leur action sans relance ni retrait du contexte", async () => {

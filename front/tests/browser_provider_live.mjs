@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { closeBrowserResources, installBrowserGuard } from "./browser_live.mjs";
+import { closeBrowserResources, installBrowserGuard } from "./browser_guard.mjs";
 import { saveBrowserFailure } from "./browser_failure.mjs";
 
 const require = createRequire(import.meta.url);

@@ -1,20 +1,18 @@
 // Asynchronous state of the unified supervision view. No DOM and no CSS: importable by the Node tests.
 // One store lives for one selected context. It owns every read it started and forgets them all on close.
-import { HumanApiError, HumanRecentUnavailable, HumanSuperseded } from "./human-api.ts";
-import { OWNED_WORKER_PROFILE, HumanContractError } from "./human-model.ts";
+import { HumanApiError, HumanSuperseded } from "./human-api.ts";
+import { HumanContractError } from "./human-model.ts";
 import { supervisionAccess } from "./supervision-model.ts";
-import type { HumanBroker, HumanBrokerPage, HumanContext, HumanEvent, HumanEventPage, HumanReadProfiles, HumanRecentEventPage, HumanFederationSelection, HumanFederationWorkerPage, HumanPage, HumanResource, HumanSelection, HumanWorker, HumanWorkerPage, ReadReceipt } from "./human-model.ts";
+import type { HumanBroker, HumanBrokerPage, HumanContext, HumanEvent, HumanReadProfiles, HumanRecentEventPage, HumanPage, HumanResource, HumanSelection, HumanWorker, HumanWorkerPage, ReadReceipt } from "./human-model.ts";
 import type { SourcePhase, SourceSummary, SupervisionAccess } from "./supervision-model.ts";
 
 /** The reads of HumanApiClient this view may use. Nothing else of the client is reachable from here. */
 export interface SupervisionReads {
   readonly readBudgetStopped: boolean;
   readonly readProfiles?: HumanReadProfiles;
-  federationWorkers(selection: HumanFederationSelection, signal?: AbortSignal): Promise<HumanFederationWorkerPage>;
   workers(cursor: string | null, signal?: AbortSignal, limit?: number): Promise<HumanWorkerPage>;
   brokers(cursor: string | null, signal?: AbortSignal, limit?: number): Promise<HumanBrokerPage>;
   resources(cursor: string | null, signal?: AbortSignal, limit?: number): Promise<HumanPage<HumanResource>>;
-  events(selection: HumanSelection, signal?: AbortSignal): Promise<HumanEventPage>;
   recentEvents(selection: HumanSelection, signal?: AbortSignal): Promise<HumanRecentEventPage>;
 }
 export interface SupervisionClock {
@@ -35,12 +33,11 @@ export interface SourceError { kind: "unreachable" | "operator" | "capacity" | "
 export interface Source<T> { phase: SourcePhase; value: T | null; loadedAt: number | null; stale: boolean; busy: boolean; error: SourceError | null }
 /** `oldestReadAt`: read time of the oldest page still in the window. Its freshness is that of this page. */
 export interface WorkerWindow { items: HumanWorker[]; pages: number; hasMore: boolean; capped: boolean; evaluatedAt: string; receipts: ReadReceipt[]; oldestReadAt: number }
-/** A composed traversal keeps the broker snapshot of its last page. A separate broker read has its own snapshot. */
+/** Each owned broker read keeps its own evaluated snapshot and durable receipt. */
 export interface BrokerWindow { items: HumanBroker[]; hasMore: boolean; evaluatedAt: string; receipt: ReadReceipt; profile?: HumanBrokerPage["profile"] }
 export interface ResourceWindow { items: HumanResource[]; pages: number; hasMore: boolean; capped: boolean; receipt: ReadReceipt; oldestReadAt: number }
 export interface SessionEvents { items: HumanEvent[]; has_more: boolean; read_receipt: ReadReceipt }
-/** `order` is "oldest_first" only when the control does not serve the newest-first read. */
-export interface SessionRead { sessionId: string; phase: "loading" | "ready" | "refused" | "error" | "not_granted"; page: SessionEvents | null; order: "newest_first" | "oldest_first"; message: string }
+export interface SessionRead { sessionId: string; phase: "loading" | "ready" | "refused" | "error" | "not_granted"; page: SessionEvents | null; order: "newest_first"; message: string }
 export interface SupervisionState {
   access: SupervisionAccess;
   workers: Source<WorkerWindow>; brokers: Source<BrokerWindow>; resources: Source<ResourceWindow>;
@@ -59,7 +56,7 @@ export function sessionAnnouncement(read: SessionRead | null): string | null {
   if (!read || read.phase === "loading") return null;
   if (read.phase !== "ready" || !read.page) return read.message;
   if (!read.page.items.length) return "Aucun événement autorisé pour cette session à cette lecture.";
-  return `${read.page.items.length} événement(s) reçus pour cette session, ${read.order === "newest_first" ? "du plus récent au plus ancien" : "du plus ancien au plus récent"}${
+  return `${read.page.items.length} événement(s) reçus pour cette session, du plus récent au plus ancien${
     read.page.has_more ? " ; d’autres existent" : ""}.`;
 }
 const source = <T>(granted: boolean): Source<T> => ({ phase: granted ? "idle" : "not_granted", value: null, loadedAt: null, stale: false, busy: false, error: null });
@@ -107,7 +104,7 @@ export class SupervisionStore {
   constructor(reads: SupervisionReads, context: HumanContext, clock: SupervisionClock, onChange: () => void, onAccessDoubt: () => void = () => {}) {
     this.#reads = reads; this.#clock = clock; this.#onChange = onChange; this.#onAccessDoubt = onAccessDoubt;
     const access = supervisionAccess(context);
-    this.#separateOwnedRegistries = access.workers && access.brokers && reads.readProfiles?.worker_registry === OWNED_WORKER_PROFILE;
+    this.#separateOwnedRegistries = access.workers && access.brokers;
     this.#state = { access, workers: workerSource(access), brokers: source(access.brokers), resources: source(access.resources),
       session: null, cadence: CADENCES[0], autoPaused: access.workers || access.brokers ? "" : "not_granted", closed: false };
   }
@@ -130,30 +127,20 @@ export class SupervisionStore {
     for (const item of sources) { item.phase = "forbidden"; item.value = null; item.loadedAt = null; item.stale = false; item.error = null; }
   }
   /**
-   * Composed and owned reads publish a 403 without reading the body. The host reads the identity once to
-   * distinguish a revoked or expired context from a refused registry. Withdraw the context's data meanwhile.
+   * Owned registry reads publish a 403 without reading the body. Fence every concurrent source, withdraw displayed
+   * data and let the host read the identity once to distinguish a revoked context from a refused registry.
    */
   #refuseFleet(sources: Source<unknown>[]) {
     this.#forbid(sources); this.#workerCursor = null; this.clearSessionEvents(false);
-    if (!this.#state.access.composed && !this.#reads.readProfiles) return;
-    const owned = !!this.#reads.readProfiles;
-    if (owned) {
-      // The owned refusal is reported from headers alone. Fence every concurrent source until the host
-      // revalidates the context; a delayed resource answer must not restore data withdrawn meanwhile.
-      this.#generation++; this.#abort.abort(); this.#abort = new AbortController(); this.#cancelTimer();
-      for (const item of sources) item.busy = false;
-    }
+    this.#generation++; this.#abort.abort(); this.#abort = new AbortController(); this.#cancelTimer();
+    for (const item of sources) item.busy = false;
     const resources = this.#state.resources;
     if (resources.phase !== "not_granted" && resources.phase !== "forbidden") {
       resources.value = null; resources.loadedAt = null; resources.stale = false; this.#resourceCursor = null;
-      // A resource read still in flight keeps its own outcome: the control answers it for this same context.
-      if (resources.busy && !owned) resources.phase = "loading";
-      else {
-        resources.phase = "error"; resources.busy = false;
-        resources.error = { kind: "withdrawn", message: "Ressources retirées : le contrôle a refusé la lecture des registres sans motif lisible. Vos accès sont relus ; réessayez si elles ne reviennent pas." };
-      }
+      resources.phase = "error"; resources.busy = false;
+      resources.error = { kind: "withdrawn", message: "Ressources retirées : le contrôle a refusé la lecture des registres sans motif lisible. Vos accès sont relus ; réessayez si elles ne reviennent pas." };
     }
-    if (owned) { this.#arm(); this.#publish(); }
+    this.#arm(); this.#publish();
     this.#onAccessDoubt();
   }
   /** Returns true when the failure belongs to a superseded read or closed the store. */
@@ -166,13 +153,6 @@ export class SupervisionStore {
     return false;
   }
 
-  async #workerFleetPage(cursor: string | null, signal: AbortSignal): Promise<{ workers: HumanWorkerPage; brokers: HumanBrokerPage | null }> {
-    if (this.#state.access.composed) {
-      const page = await this.#reads.federationWorkers({ workerLimit: SUPERVISION_PAGE, brokerLimit: SUPERVISION_PAGE, workerCursor: cursor }, signal);
-      return { workers: page.workers, brokers: page.brokers };
-    }
-    return { workers: await this.#reads.workers(cursor, signal, SUPERVISION_PAGE), brokers: null };
-  }
   #brokerWindow(page: HumanBrokerPage | null): BrokerWindow | null {
     return page && { items: page.items, hasMore: page.has_more, evaluatedAt: page.evaluated_at, receipt: page.read_receipt,
       ...(page.profile ? { profile: page.profile } : {}) };
@@ -183,16 +163,15 @@ export class SupervisionStore {
   }
   /** Reads `pages` worker pages from the start. The result is published only as a whole. */
   async #readFleet(pages: number, signal: AbortSignal): Promise<Fleet> {
-    if (!this.#state.access.workers && !this.#state.access.composed) return this.#readBrokers(signal);
-    let cursor: string | null = null; let brokers: BrokerWindow | null = null; let workers: WorkerWindow | null = null;
+    if (!this.#state.access.workers) return this.#readBrokers(signal);
+    let cursor: string | null = null; let workers: WorkerWindow | null = null;
     for (let index = 0; index < pages; index++) {
-      const page = await this.#workerFleetPage(cursor, signal);
-      brokers = this.#brokerWindow(page.brokers);
-      workers = this.#append(workers, page.workers);
-      cursor = page.workers.next_cursor;
+      const page = await this.#reads.workers(cursor, signal, SUPERVISION_PAGE);
+      workers = this.#append(workers, page);
+      cursor = page.next_cursor;
       if (!cursor) break;
     }
-    return { workers, brokers, cursor };
+    return { workers, brokers: null, cursor };
   }
   #append(loaded: WorkerWindow | null, page: HumanWorkerPage): WorkerWindow {
     const rows = new Map((loaded?.items ?? []).map((item) => [item.worker_id, item]));
@@ -218,7 +197,7 @@ export class SupervisionStore {
     this.#begin(sources); this.#publish();
     if (!this.#separateOwnedRegistries) return this.#loadFleetRead(sources, generation, this.#readFleet(pages, signal));
 
-    // Each registry keeps its own freshness and receipts. The owned reads share a Store that refuses contention.
+    // Each registry keeps its own freshness and receipts. Owned reads share a Store that refuses contention.
     await this.#loadFleetRead([this.#state.workers], generation, this.#readFleet(pages, signal));
     if (generation === this.#generation) await this.#loadFleetRead([this.#state.brokers], generation, this.#readBrokers(signal));
   }
@@ -282,14 +261,13 @@ export class SupervisionStore {
     const fleetPages = Math.max(1, this.#state.workers.value?.pages ?? 1);
     const resourcePages = Math.max(1, this.#state.resources.value?.pages ?? 1);
     if (automatic) await this.#loadFleet(fleetPages);
-    else if ((this.#reads.readBudgetStopped || this.#separateOwnedRegistries) && this.#fleetReadable()) {
-      // After an operator intervention the client grants one attempt. The fleet takes it; the resources are
-      // read only once that attempt reopened the budget, instead of failing locally beside it.
-      // Separate owned reads also run in order to avoid competing for the same Store.
+    else if (this.#fleetReadable()) {
+      // Owned reads share one Store and run sequentially to avoid contention; after an operator intervention
+      // the fleet takes the single reopened attempt and resources follow only if the budget reopened.
       const generation = this.#generation;
       await this.#loadFleet(fleetPages);
       if (generation === this.#generation && !this.#reads.readBudgetStopped) await this.#loadResources(resourcePages);
-    } else await Promise.all([this.#loadFleet(fleetPages), this.#loadResources(resourcePages)]);
+    } else await this.#loadResources(resourcePages);
     this.#arm();
   }
   /** An action of the person in a visible tab ends a suspension, even when the host never called `resume`. */
@@ -341,25 +319,23 @@ export class SupervisionStore {
     const target = this.#state.workers; const loaded = target.value;
     const fleetSources = this.#fleetSources();
     if (this.#state.closed || !loaded || !loaded.hasMore || loaded.capped || !this.#workerCursor || fleetSources.some((item) => item.busy)) return;
-    const generation = this.#generation; const sources = this.#separateOwnedRegistries ? [target] : fleetSources;
-    for (const item of sources) item.busy = true;
+    const generation = this.#generation;
+    target.busy = true;
     this.#publish();
     try {
-      const page = await this.#workerFleetPage(this.#workerCursor, this.#abort.signal);
+      const page = await this.#reads.workers(this.#workerCursor, this.#abort.signal, SUPERVISION_PAGE);
       if (generation !== this.#generation || this.#state.closed) return;
       const now = this.#clock.now();
       // The rows already loaded keep the read time of their own page: see WorkerWindow.oldestReadAt.
-      target.value = this.#append(loaded, page.workers); target.loadedAt = now; target.error = null;
-      const brokers = this.#brokerWindow(page.brokers);
-      if (brokers && this.#state.brokers.phase !== "not_granted") { this.#state.brokers.value = brokers; this.#state.brokers.loadedAt = now; this.#state.brokers.error = null; }
-      this.#workerCursor = page.workers.next_cursor;
+      target.value = this.#append(loaded, page); target.loadedAt = now; target.error = null;
+      this.#workerCursor = page.next_cursor;
     } catch (error) {
       if (this.#settled(error, generation)) return;
       if (error instanceof HumanApiError && error.status === 403) this.#refuseFleet(fleetSources);
       // The loaded window is unchanged and exactly as fresh as before: only the failure is reported.
-      else { const failure = sourceError(error); for (const item of sources) item.error = failure; }
+      else target.error = sourceError(error);
     } finally {
-      if (generation === this.#generation) { for (const item of sources) item.busy = false; this.#arm(); this.#publish(); }
+      if (generation === this.#generation) { target.busy = false; this.#arm(); this.#publish(); }
     }
   }
   async loadMoreResources(): Promise<void> {
@@ -398,18 +374,11 @@ export class SupervisionStore {
     try {
       const selection: HumanSelection = { view: "metadata", limit: SESSION_EVENTS_LIMIT, resource: { kind: "session", resource_id: sessionId } };
       const signal = AbortSignal.any([this.#abort.signal, this.#detailAbort.signal]);
-      let page: SessionEvents; let order: SessionRead["order"] = "newest_first";
-      try { page = await this.#reads.recentEvents(selection, signal); }
-      catch (error) {
-        // An older control: the forward read stays the authority, including for the refusal of this resource.
-        if (!(error instanceof HumanRecentUnavailable) || !current()) throw error;
-        order = "oldest_first"; page = await this.#reads.events(selection, signal);
-      }
+      const page = await this.#reads.recentEvents(selection, signal);
       if (!current()) return;
-      this.#state.session = { sessionId, phase: "ready", page, order, message: "" };
+      this.#state.session = { sessionId, phase: "ready", page, order: "newest_first", message: "" };
     } catch (error) {
       if (request !== this.#detailRequest || this.#settled(error, generation)) return;
-      if (error instanceof HumanRecentUnavailable) return;
       const refused = error instanceof HumanApiError && (error.code === "not_found" || error.status === 403);
       this.#state.session = { sessionId, phase: refused ? "refused" : "error", page: null, order: "newest_first",
         message: error instanceof HumanApiError && error.code === "not_found" ?

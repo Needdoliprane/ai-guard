@@ -8,14 +8,6 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const suites = [
   {
-    target: "federation_workers_api",
-    oracle: "federation-wire",
-    selectors: [
-      "federation_projects_workers_and_historical_brokers_in_authenticated_tenant",
-      "federation_keeps_real_legacy_workers_with_explicit_registry_migration_limit",
-    ],
-  },
-  {
     target: "human_workers_api",
     oracle: "human-workers-wire",
     selectors: [

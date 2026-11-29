@@ -16,14 +16,14 @@ function make(fetcher) {
 
 test("owned: les profils d’identité fermés ne donnent aucune permission", () => {
   assert.deepEqual(parseHumanIdentity(identity()).read_profiles, ownedReadProfiles());
+  const { read_profiles: _missing, ...withoutProfiles } = identity();
+  assert.throws(() => parseHumanIdentity(withoutProfiles), HumanContractError, "Une identité sans profils possédés est rejetée");
   for (const profiles of [null, {}, { broker_registry: "legacy" }, { ...ownedReadProfiles(), extra: true },
     { ...ownedReadProfiles(), worker_registry: "available" }])
     assert.throws(() => parseHumanIdentity({ ...identity(), read_profiles: profiles }), HumanContractError);
-  assert.equal(Object.hasOwn(parseHumanIdentity(brokerIdentity()), "read_profiles"), false);
   // Both announcements come from the same server fact: a context still serving the worker registry contradicts them.
-  for (const operation of ["workers_read", "federation_read"])
-    assert.throws(() => parseHumanIdentity({ ...identity(), contexts: [{ ...brokerContext(true),
-      operations: ownedCatalogue(brokerOperations(true)).map((entry) => entry.operation === operation ? { ...entry, availability: "available" } : entry) }] }), HumanContractError, operation);
+  assert.throws(() => parseHumanIdentity({ ...identity(), contexts: [{ ...brokerContext(true),
+    operations: ownedCatalogue(brokerOperations(true)).map((entry) => entry.operation === "workers_read" ? { ...entry, availability: "available" } : entry) }] }), HumanContractError, "workers_read");
 });
 
 test("owned: la route et le parser sont choisis par l’identité avant la lecture", async () => {
@@ -34,9 +34,8 @@ test("owned: la route et le parser sont choisis par l’identité avant la lectu
     await client.identity(); client.selectContext("context-brokers");
     assert.equal((await client.brokers()).profile, "human_broker_registry_owned_v1");
     assert.deepEqual(calls, ["/api/v1/human/identity", "/api/v1/human/owned/brokers?limit=25"]);
-    for (const read of [() => client.workers(), () => client.federationWorkers()])
-      await assert.rejects(read(), (e) => e.code === "read_profile_unavailable");
-    assert.equal(calls.length, 2, "Aucune route legacy worker/fédération n’est tentée");
+    await assert.rejects(client.workers(), (e) => e.code === "read_profile_unavailable");
+    assert.equal(calls.length, 2, "Aucune route worker indisponible n’est tentée");
   } finally { client.close(); }
 });
 

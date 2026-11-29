@@ -15,7 +15,7 @@ const membership = (capabilities, extra = {}) => ({ membership_id: "00000000-000
 
 test("les éditeurs ne sont offerts que lorsque le catalogue accorde et sert leur opération", () => {
   assert.deepEqual(delegationOffers(admin([])), { memberships: true, grants: true });
-  for (const availability of ["not_in_this_build", "migration_required", "profile_unavailable"])
+  for (const availability of ["not_in_this_build", "profile_unavailable"])
     assert.deepEqual(delegationOffers(admin(["manage_memberships", "manage_grants", "read_memberships"],
       catalogue({ memberships_manage: ["granted", "tenant", availability], grants_manage: ["granted", "tenant", availability] }))), { memberships: false, grants: false }, availability);
   // Every capability of the delegation, but the catalogue offers nothing: no editor.

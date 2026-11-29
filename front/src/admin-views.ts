@@ -2,7 +2,7 @@
 // Each view reads the offered Rust routes with the selected context, shows their provenance and read time, keeps the last
 // successful page dated and marked stale after a failure, and withdraws everything on a refusal or on close.
 import { el } from "./dom.ts";
-import { formatDate } from "./model.ts";
+import { formatDate } from "./format.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { accessExplanation, can } from "./access-model.ts";
 import type { HumanContext, Principal, ReadReceipt } from "./human-model.ts";
@@ -175,7 +175,6 @@ export class MembershipsView extends AdminView<MembershipRead> {
 }
 
 export interface UsageHost extends AdminHost {
-  owned: boolean;
   quota: (signal: AbortSignal) => Promise<HumanQuota>;
   usage: (cursor: string | null, signal: AbortSignal) => Promise<UsagePage>;
 }
@@ -192,11 +191,6 @@ export class UsageView extends AdminView<QuotaUsageRead> {
     const cursor = this.#cursor;
     const readQuota = () => this.#usageHost.quota(signal);
     const readUsage = () => this.#usageHost.usage(cursor, signal);
-    if (!this.#usageHost.owned) {
-      const [quota, usage] = await Promise.all([readQuota(), this.#canUsage ? readUsage() : null]);
-      return { quota: { value: quota, error: null }, usage: { value: usage, error: null } };
-    }
-
     // Owned reads share a Store that refuses concurrent access. Keep each successful reading and its receipt.
     const quota = await this.#readPart(readQuota, this.value?.quota.value ?? null, signal);
     if (!this.#canUsage) {
@@ -229,12 +223,12 @@ export class UsageView extends AdminView<QuotaUsageRead> {
     }
   }
   protected readStamp({ quota, usage }: QuotaUsageRead) {
-    return this.#usageHost.owned && this.#canUsage ? null : usage.value ?? quota.value;
+    return this.#canUsage ? null : usage.value ?? quota.value;
   }
   protected partial({ quota, usage }: QuotaUsageRead) { return quota.error !== null || usage.error !== null; }
   #panel<T extends ReadStamp>(title: string, { value, error }: ReadPart<T>) {
     const panel = el("section", "panel ov-panel", el("h2", "", title));
-    if (this.#usageHost.owned && this.#canUsage) {
+    if (this.#canUsage) {
       panel.dataset.state = error ? (value ? "stale" : "error") : "ready";
       if (value) panel.append(provenance(value));
       if (error) panel.append(el("p", value ? "control-warning" : "control-error",
@@ -268,7 +262,6 @@ export class UsageView extends AdminView<QuotaUsageRead> {
     table.append(el("caption", "", "Allocations terminales observées · méthode 1 · billable=false"),
       el("thead", "", el("tr", "", th("Worker"), th("Fin observée"), th("Durée allouée"), th("milliCPU·s"), th("Mémoire (Gio·s)"), th("Autorité · runtime"))));
     const body = el("tbody");
-    const owned = this.#usageHost.owned;
     const zeroMemory = gibibytes("0");
     for (const item of usage.items) {
       const tr = el("tr"); tr.dataset.attemptId = item.attempt_id;
@@ -283,8 +276,8 @@ export class UsageView extends AdminView<QuotaUsageRead> {
       }
       const cpu = perSecond(item.cpu_millicore_nanoseconds);
       const memory = gibibytes(perSecond(item.memory_byte_nanoseconds).replace(/\D/g, "") || "0");
-      const cpuAllocation = owned && cpu === "0" && item.cpu_millicore_nanoseconds !== "0" ? "< 1" : cpu;
-      const memoryAllocation = owned && memory === zeroMemory && item.memory_byte_nanoseconds !== "0" ? "< 0,1 Gio" : memory;
+      const cpuAllocation = cpu === "0" && item.cpu_millicore_nanoseconds !== "0" ? "< 1" : cpu;
+      const memoryAllocation = memory === zeroMemory && item.memory_byte_nanoseconds !== "0" ? "< 0,1 Gio" : memory;
       tr.append(el("td", "mono", item.worker_id), el("td", "", el("time", "mono", formatDate(item.finished_at, true))),
         duration, el("td", "mono", cpuAllocation), el("td", "mono", memoryAllocation),
         el("td", "", el("span", "mono", item.source.authority_id), el("span", "muted", ` · ${item.source.runtime_kind}`)));
@@ -299,7 +292,7 @@ export class UsageView extends AdminView<QuotaUsageRead> {
       button.disabled = this.reading;
       button.addEventListener("click", () => {
         if (this.reading) return;
-        const returnFocus = owned && document.activeElement === button;
+        const returnFocus = document.activeElement === button;
         this.#cursor = usage.next_cursor;
         void this.read();
         if (returnFocus) this.focusRefresh();

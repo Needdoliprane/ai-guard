@@ -19,8 +19,7 @@ const summary = (contextId = summaryContextId, extra = {}) => ({ version: 1, con
 
 test("la destination de synthèse suit l’accord et la disponibilité de summary_read, jamais les capacités", () => {
   assert.equal(destinationState(admin(catalogue({ summary_read: ["granted", "tenant", "available"] })), "summary_read"), "view");
-  for (const availability of ["migration_required", "profile_unavailable"])
-    assert.equal(destinationState(admin(catalogue({ summary_read: ["granted", "tenant", availability] })), "summary_read"), "explanation", availability);
+  assert.equal(destinationState(admin(catalogue({ summary_read: ["granted", "tenant", "profile_unavailable"] })), "summary_read"), "explanation");
   assert.equal(destinationState(admin(catalogue({ summary_read: ["granted", "tenant", "not_in_this_build"] })), "summary_read"), null,
     "a build without the route offers no destination at all");
   assert.equal(destinationState(admin(catalogue()), "summary_read"), null);
@@ -31,12 +30,12 @@ test("la destination de synthèse suit l’accord et la disponibilité de summar
 });
 
 test("l’ouverture d’un contexte atterrit sur la synthèse servie, sinon sur l’atterrissage existant", () => {
-  const served = ["granted", "tenant", "available"]; const fenced = ["granted", "tenant", "migration_required"];
+  const served = ["granted", "tenant", "available"]; const fenced = ["granted", "tenant", "profile_unavailable"];
   assert.equal(landingDestination(admin(catalogue({ summary_read: served, resources_read: organization, brokers_read: tenantScope }))), "overview");
   assert.equal(landingDestination(personal(catalogue({ summary_read: ["granted", "own_and_shared", "available"], resources_read: own }))), "overview");
   // A summary that is not served now never takes the place of a view that reads.
-  assert.equal(landingDestination(personal(catalogue({ summary_read: ["granted", "own_and_shared", "migration_required"], resources_read: own }))), "resources");
-  assert.equal(landingDestination(admin(catalogue({ summary_read: fenced, workers_read: tenantScope, brokers_read: tenantScope, federation_read: tenantScope }))), "federation");
+  assert.equal(landingDestination(personal(catalogue({ summary_read: ["granted", "own_and_shared", "profile_unavailable"], resources_read: own }))), "resources");
+  assert.equal(landingDestination(admin(catalogue({ summary_read: fenced, workers_read: tenantScope, brokers_read: tenantScope }))), "workers");
   assert.equal(landingDestination(admin(catalogue({ summary_read: fenced, workers_read: tenantScope }))), "workers");
   assert.equal(landingDestination(admin(catalogue({ summary_read: fenced, brokers_read: tenantScope }))), "brokers");
   // The worker registry is granted but unavailable for the source profile: the unified view still explains it.
@@ -83,13 +82,13 @@ test("un refus de la synthèse reste un 403 lisible par la vue, qui retire ses v
 });
 
 test("un catalogue d’opérations changé sous le même contexte invalide la sélection", async () => {
-  let availability = "migration_required";
+  let availability = "profile_unavailable";
   const { api, notifications } = client((path) => path.endsWith("/identity") ? Response.json(offered(availability)) : Response.json(summary()));
   try {
     await api.identity(); api.selectContext(summaryContextId);
     await api.identity();
     assert.equal(api.context?.id, summaryContextId, "the same catalogue keeps the selected context");
-    // The operator installed the marker: same capabilities, same authorization version, another offer.
+    // Same capabilities, same authorization version, another offer.
     availability = "available"; await api.identity();
     assert.equal(api.context, null);
     assert.deepEqual(notifications, [["context", "context_revoked"]]);
@@ -111,7 +110,7 @@ test("chaque ligne de la synthèse ne mène qu’à une vue que le catalogue ser
   assert.equal(ledgerDestination(narrow, "workers"), "supervision");
   // Granted but not served now: the destination would only explain itself, so the summary offers no command.
   const fenced = admin(catalogue({ summary_read: served, memberships_read: ["granted", "tenant", "profile_unavailable"],
-    quota_read: ["granted", "tenant", "migration_required"], usage_read: ["granted", "tenant", "migration_required"] }));
+    quota_read: ["granted", "tenant", "profile_unavailable"], usage_read: ["granted", "tenant", "profile_unavailable"] }));
   assert.equal(ledgerDestination(fenced, "memberships"), null);
   assert.equal(ledgerDestination(fenced, "usage"), null);
   assert.equal(ledgerDestination(fenced, "quota"), null);

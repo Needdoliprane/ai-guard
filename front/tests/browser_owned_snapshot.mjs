@@ -353,7 +353,6 @@ async function refresh(status) {
 }
 
 async function openEgressAccount(account, allowed) {
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(account.bearer);
   await button("Ouvrir mon espace").click();
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
@@ -567,7 +566,6 @@ async function screenshot(width, theme, mask = [], focus) {
 }
 
 async function runOwnedSnapshot() {
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(bearer); await button("Ouvrir mon espace").click();
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
   const initialResources = await readByAction("/api/v1/human/resources", 200, () => button("Ouvrir personnel · B").click());
@@ -650,7 +648,6 @@ async function runOwnedSnapshot() {
 }
 
 async function runOwnedWorkers() {
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(bearer);
   const identity = await readByAction("/api/v1/human/identity", 200, () => button("Ouvrir mon espace").click());
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
@@ -687,7 +684,6 @@ async function runOwnedWorkers() {
 }
 
 async function runOwnedUsage() {
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(bearer);
   const identity = await readByAction("/api/v1/human/identity", 200, () => button("Ouvrir mon espace").click());
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
@@ -896,7 +892,6 @@ async function loseFirstMembershipResponse(route) {
 
 async function runOwnedMembership() {
   const identityPath = "/api/v1/human/identity";
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(bearer);
   const identity = await readByAction(identityPath, 200, () => button("Ouvrir mon espace").click());
   const admin = membershipAdministrator(identity);
@@ -980,7 +975,6 @@ async function runOwnedMembership() {
 
 async function runOwnedGrantRecovery() {
   const identityPath = "/api/v1/human/identity";
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(bearer);
   const identity = await readByAction(identityPath, 200, () => button("Ouvrir mon espace").click());
   const admin = grantAdministrator(identity);

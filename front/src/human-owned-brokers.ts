@@ -1,8 +1,8 @@
-// The owned human registry is a distinct, closed wire profile. This adapter validates it in full before
-// sharing the existing broker presentation model; it never retries another route or infers runtime facts.
-import { HumanContractError, object, pageLimit, parseHumanBrokerPage } from "./human-model.ts";
+// Closed validator for the native owned broker registry wire profile (`human_broker_registry_owned_v1`).
+// Validates every field, instant and checkpoint before exposing rows; never infers runtime facts.
+import { HumanContractError, authorizationVersion, brokerAuthorityId, brokerRevision, brokerUuid, object, opaque, pageLimit } from "./human-model.ts";
 import type { HumanBroker, HumanBrokerPage, HumanOwnedBrokerCheckpoint } from "./human-model.ts";
-import { formatDate } from "./model.ts";
+import { formatDate } from "./format.ts";
 
 export const OWNED_BROKER_PROFILE = "human_broker_registry_owned_v1" as const;
 export const OWNED_BROKER_PAGE_BYTES = 256 * 1024;
@@ -26,7 +26,7 @@ function instant(value: unknown): { seconds: bigint; nanoseconds: bigint } | nul
   const milliseconds = Date.parse(`${year}-${month}-${day}T${hour}:${minute}:${leap ? "59" : second}${zone.toUpperCase()}`);
   // Match the server's timestamp() > 0 rule (fractional positive values in the first second are rejected).
   if (!Number.isFinite(milliseconds) || milliseconds < 1000) return null;
-  // Chrono retains a leap second as second59 with nanoseconds >=1e9. Compare the pair lexicographically:
+  // Chrono retains a leap second as second 59 with nanoseconds >= 1e9. Compare the pair lexicographically:
   // adding one second to a scalar instant would collapse this distinct value into the following second.
   return { seconds: BigInt(milliseconds) / 1000n, nanoseconds: BigInt(fraction.slice(0, 9).padEnd(9, "0")) + (leap ? 1000000000n : 0n) };
 }
@@ -56,41 +56,63 @@ function checkpoint(value: unknown): HumanOwnedBrokerCheckpoint {
 }
 export function parseHumanOwnedBrokerPage(value: unknown): HumanBrokerPage {
   closed(value, ["profile", "version", "context_id", "authorization_version", "source", "consistency", "evaluated_at", "runtime_inventory", "count_scope", "items", "has_more", "next_cursor", "read_receipt"]);
-  requireContract(value.profile === OWNED_BROKER_PROFILE && value.count_scope === "page" && Array.isArray(value.items) && value.items.length <= 100 &&
-    (value.next_cursor === null || typeof value.next_cursor === "string" && cursorPattern.test(value.next_cursor)));
-  requireContract(time(value.evaluated_at) && object(value.read_receipt) && time(value.read_receipt.received_at));
+  requireContract(value.profile === OWNED_BROKER_PROFILE && value.version === 1 && opaque(value.context_id) &&
+    authorizationVersion(value.authorization_version) && value.source === "tenant_broker_registry" && value.consistency === "live_keyset" &&
+    time(value.evaluated_at) && value.runtime_inventory === "unknown" && value.count_scope === "page" &&
+    Array.isArray(value.items) && value.items.length <= 100 && typeof value.has_more === "boolean" &&
+    (value.next_cursor === null || typeof value.next_cursor === "string" && cursorPattern.test(value.next_cursor)) &&
+    value.has_more === (value.next_cursor !== null));
+  closed(value.read_receipt, ["request_id", "audit_event_id", "received_at"]);
+  requireContract(brokerUuid(value.read_receipt.request_id) && brokerUuid(value.read_receipt.audit_event_id) && time(value.read_receipt.received_at));
   // The wire limit applies before normalization, including every nested summary and receipt.
   requireContract(new TextEncoder().encode(JSON.stringify(value)).byteLength <= OWNED_BROKER_PAGE_BYTES);
-  const summaries: NonNullable<HumanBroker["owned"]>[] = [];
-  const items = value.items.map((item) => {
+  const items = value.items.map((item): HumanBroker => {
     closed(item, ["broker_id", "incarnation_id", "state", "clock_uncertain", "grant", "heartbeat", "checkpoint"]);
     closed(item.grant, ["revision", "revoked", "granted_at", "not_after", "revoked_at", "lease_seconds", "authorities"]);
     closed(item.heartbeat, ["revision", "last", "current_incarnation"]);
     const grant = item.grant; const heartbeat = item.heartbeat; const checked = checkpoint(item.checkpoint);
-    requireContract(typeof grant.revoked === "boolean" && grant.revoked === (grant.revoked_at !== null) &&
+    requireContract(brokerUuid(item.broker_id) && brokerUuid(item.incarnation_id) &&
+      ["unseen", "current", "stale", "expired", "revoked", "clock_uncertain"].includes(String(item.state)) &&
+      brokerRevision(grant.revision, true) && typeof grant.revoked === "boolean" && grant.revoked === (grant.revoked_at !== null) &&
       time(grant.granted_at) && time(grant.not_after) && (grant.revoked_at === null || time(grant.revoked_at)) &&
       typeof grant.lease_seconds === "number" && Number.isInteger(grant.lease_seconds) && grant.lease_seconds >= 1 && grant.lease_seconds <= 300 &&
-      typeof heartbeat.current_incarnation === "boolean" && typeof item.clock_uncertain === "boolean" &&
+      Array.isArray(grant.authorities) && grant.authorities.length >= 1 && grant.authorities.length <= 16 &&
+      brokerRevision(heartbeat.revision) && typeof heartbeat.current_incarnation === "boolean" && typeof item.clock_uncertain === "boolean" &&
       item.clock_uncertain === (item.state === "clock_uncertain" || checked.freshness === "clock_uncertain"));
-    if (heartbeat.last === null) requireContract(heartbeat.revision === "0" && heartbeat.current_incarnation === false);
-    else {
-      requireContract(object(heartbeat.last) && time(heartbeat.last.received_at) && time(heartbeat.last.lease_expires_at) &&
-        ordered(heartbeat.last.received_at, heartbeat.last.lease_expires_at) && heartbeat.revision !== "0" &&
-        heartbeat.current_incarnation === (heartbeat.last.incarnation_id === item.incarnation_id));
+    const authorities = grant.authorities.map((authority): HumanBroker["authorities"][number] => {
+      closed(authority, ["authority_id", "runtime_kind", "authority_id_redacted"]);
+      requireContract(typeof authority.authority_id_redacted === "boolean" && ["docker", "podman", "kubernetes"].includes(String(authority.runtime_kind)) &&
+        (authority.authority_id_redacted === true ? authority.authority_id === null : authority.authority_id_redacted === false && brokerAuthorityId(authority.authority_id)));
+      return { authority_id: authority.authority_id as string | null,
+        runtime_kind: authority.runtime_kind as HumanBroker["authorities"][number]["runtime_kind"],
+        authority_id_redacted: authority.authority_id_redacted };
+    });
+    let last: HumanBroker["last_heartbeat"] = null;
+    if (heartbeat.last === null) {
+      requireContract(heartbeat.revision === "0" && heartbeat.current_incarnation === false);
+    } else {
+      closed(heartbeat.last, ["incarnation_id", "sequence", "received_at", "lease_expires_at", "heartbeat_provenance", "reception_provenance"]);
+      const h = heartbeat.last;
+      requireContract(brokerUuid(h.incarnation_id) && brokerRevision(h.sequence, true) && time(h.received_at) && time(h.lease_expires_at) &&
+        ordered(h.received_at, h.lease_expires_at) && h.heartbeat_provenance === "declared" && h.reception_provenance === "observed" &&
+        heartbeat.revision !== "0" && heartbeat.current_incarnation === (h.incarnation_id === item.incarnation_id));
+      last = { incarnation_id: h.incarnation_id, sequence: h.sequence, received_at: h.received_at, lease_expires_at: h.lease_expires_at,
+        heartbeat_provenance: "declared", reception_provenance: "observed" };
     }
-    summaries.push({ clock_uncertain: item.clock_uncertain, lease_seconds: grant.lease_seconds, checkpoint: checked });
-    return { broker_id: item.broker_id, incarnation_id: item.incarnation_id, state: item.state, grant_revision: grant.revision,
-      heartbeat_revision: heartbeat.revision, authorities: grant.authorities, granted_at: grant.granted_at, not_after: grant.not_after,
-      revoked_at: grant.revoked_at, last_heartbeat: heartbeat.last };
+    return {
+      broker_id: item.broker_id, incarnation_id: item.incarnation_id, grant_revision: grant.revision, heartbeat_revision: heartbeat.revision,
+      state: item.state as HumanBroker["state"], authorities, granted_at: grant.granted_at, not_after: grant.not_after,
+      revoked_at: grant.revoked_at as string | null, last_heartbeat: last,
+      owned: { clock_uncertain: item.clock_uncertain, lease_seconds: grant.lease_seconds, checkpoint: checked },
+    };
   });
-  // Reuse the closed validator of the common fields. Owned cursors are fixed hex, including all-digit values;
-  // the legacy `opaque` helper has a different contract, so only this local validation frame uses null.
-  const base = parseHumanBrokerPage({ version: value.version, context_id: value.context_id, authorization_version: value.authorization_version,
-    source: value.source, consistency: value.consistency, evaluated_at: value.evaluated_at, runtime_inventory: value.runtime_inventory,
-    items, has_more: false, next_cursor: null, read_receipt: value.read_receipt }, time);
-  requireContract(typeof value.has_more === "boolean" && value.has_more === (value.next_cursor !== null));
-  return { ...base, profile: OWNED_BROKER_PROFILE, count_scope: "page", has_more: value.has_more, next_cursor: value.next_cursor as string | null,
-    items: base.items.map((item, index) => ({ ...item, owned: summaries[index]! })) };
+  requireContract(new Set(items.map((item) => item.broker_id)).size === items.length);
+  return {
+    version: 1, context_id: value.context_id, authorization_version: value.authorization_version,
+    source: "tenant_broker_registry", consistency: "live_keyset", evaluated_at: value.evaluated_at, runtime_inventory: "unknown",
+    profile: OWNED_BROKER_PROFILE, count_scope: "page", items, has_more: value.has_more, next_cursor: value.next_cursor as string | null,
+    read_receipt: { request_id: value.read_receipt.request_id, audit_event_id: value.read_receipt.audit_event_id, received_at: value.read_receipt.received_at },
+  };
 }
 export function humanOwnedBrokersUrl(cursor: string | null = null, limit?: number): string {
   const query = new URLSearchParams({ limit: pageLimit(limit) });
@@ -103,7 +125,7 @@ export function formatBrokerDate(value: string, detailed = true): string {
 }
 
 const freshnessLabel = { current: "Checkpoint courant", stale: "Checkpoint périmé", historical: "Checkpoint historique", clock_uncertain: "Horloge incertaine du checkpoint" } as const;
-/** Heartbeat and checkpoint are independent declarations. A missing summary is never invented for legacy. */
+/** Heartbeat and checkpoint are independent declarations. */
 export function checkpointLabel(item: HumanBroker): string {
   const value = item.owned?.checkpoint;
   return !value ? "Checkpoint non fourni par ce profil" : value.status === "received" ? freshnessLabel[value.freshness] :

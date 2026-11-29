@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { lstatSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { parseHumanEventPage, parseHumanFederationWorkerPage, parseResourcePage } from "../src/human-model.ts";
+import { parseHumanEventPage, parseHumanWorkerPage, parseResourcePage } from "../src/human-model.ts";
+import { parseHumanOwnedBrokerPage } from "../src/human-owned-brokers.ts";
 import { defaultFleetFilter, filterWorkers, joinFleet, sessionResource, sortWorkers, workerActivity, workerFlags } from "../src/supervision-model.ts";
 
 const directory = process.env.AIGUARD_SUPERVISION_WIRE_DIR;
@@ -19,17 +20,18 @@ const read = (name) => {
   return JSON.parse(readFileSync(path, "utf8"));
 };
 
-test("the real composed pages decode, join and filter without loss or invention", { skip: !directory }, () => {
-  const first = parseHumanFederationWorkerPage(read("federation-first.json"));
-  const next = parseHumanFederationWorkerPage(read("federation-next.json"));
-  assert.ok(first.workers.items.length >= 1 && first.workers.items.length <= 100);
-  assert.equal(first.workers.has_more, true); assert.equal(next.workers.has_more, false);
-  assert.equal(first.brokers.items.length, 3);
-  const workers = [...first.workers.items, ...next.workers.items];
+test("the real worker and owned broker pages decode, join and filter without loss or invention", { skip: !directory }, () => {
+  const first = parseHumanWorkerPage(read("workers-first.json"));
+  const next = parseHumanWorkerPage(read("workers-next.json"));
+  const brokers = parseHumanOwnedBrokerPage(read("brokers.json"));
+  assert.ok(first.items.length >= 1 && first.items.length <= 100);
+  assert.equal(first.has_more, true); assert.equal(next.has_more, false);
+  assert.equal(brokers.items.length, 3);
+  const workers = [...first.items, ...next.items];
   assert.equal(new Set(workers.map((item) => item.worker_id)).size, workers.length, "no row repeats across the two real pages");
   assert.equal(workers.length, 120);
-  const groups = joinFleet(first.brokers.items, workers);
-  assert.deepEqual(groups.filter((group) => group.kind === "broker").map((group) => group.key), first.brokers.items.map((item) => item.broker_id));
+  const groups = joinFleet(brokers.items, workers);
+  assert.deepEqual(groups.filter((group) => group.kind === "broker").map((group) => group.key), brokers.items.map((item) => item.broker_id));
   assert.ok(groups.some((group) => group.kind === "unregistered" && group.workers.length > 0), "the unregistered authority keeps its workers");
   assert.equal(groups.some((group) => group.kind === "unlisted_broker"), false, "every referenced broker is on the real broker page");
   assert.equal(new Set(groups.flatMap((group) => group.workers.map((item) => item.worker_id))).size, workers.length, "the join loses no real row");
@@ -48,10 +50,11 @@ test("the real composed pages decode, join and filter without loss or invention"
 });
 
 test("a real empty registry decodes as a successful empty read with unknown runtime inventory", { skip: !directory }, () => {
-  const empty = parseHumanFederationWorkerPage(read("federation-empty.json"));
-  assert.deepEqual([empty.workers.items.length, empty.brokers.items.length], [0, 0]);
-  assert.equal(empty.workers.has_more, false); assert.equal(empty.runtime_inventory, "unknown");
-  assert.deepEqual(joinFleet(empty.brokers.items, empty.workers.items), []);
+  const workers = parseHumanWorkerPage(read("workers-empty.json"));
+  const brokers = parseHumanOwnedBrokerPage(read("brokers-empty.json"));
+  assert.deepEqual([workers.items.length, brokers.items.length], [0, 0]);
+  assert.equal(workers.has_more, false); assert.equal(workers.runtime_inventory, "unknown");
+  assert.deepEqual(joinFleet(brokers.items, workers.items), []);
 });
 
 test("real resources and session events decode and link by exact session identifier", { skip: !directory }, () => {
@@ -65,7 +68,7 @@ test("real resources and session events decode and link by exact session identif
   assert.ok(sessionResource(resources.items, session.resource_id), "the real event resource is one of the real granted sessions");
   // The fleet pages and this resource page come from one data set; the two files above from another.
   const fleetResources = parseResourcePage(read("resources-fleet.json"));
-  const workers = [...parseHumanFederationWorkerPage(read("federation-first.json")).workers.items, ...parseHumanFederationWorkerPage(read("federation-next.json")).workers.items];
+  const workers = [...parseHumanWorkerPage(read("workers-first.json")).items, ...parseHumanWorkerPage(read("workers-next.json")).items];
   const linked = workers.filter((item) => sessionResource(fleetResources.items, item.session_id));
   assert.equal(linked.length, fleetResources.items.filter((item) => item.resource.kind === "session").length, "each real granted session is declared by exactly one real worker");
   assert.equal(workers.filter((item) => sessionResource(resources.items, item.session_id)).length, 0, "identifiers of another data set never link");

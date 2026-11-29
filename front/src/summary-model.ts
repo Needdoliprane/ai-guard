@@ -9,7 +9,7 @@ export type SummaryWindow = "24h" | "7d" | "30d" | "all";
 export type LedgerRow = "memberships" | "workers" | "brokers" | "resources" | "decisions" | "quota" | "usage";
 export const SUMMARY_WINDOWS: readonly SummaryWindow[] = ["24h", "7d", "30d", "all"];
 export type SummaryCoverage = "complete_registry" | "authorized_selection" | "verified_journal";
-export type SummaryUnavailable = "profile_unavailable" | "migration_required" | "capacity_exceeded";
+export type SummaryUnavailable = "profile_unavailable" | "capacity_exceeded";
 export type SummarySection<T> = { status: "ready"; coverage: SummaryCoverage; data: T } |
   { status: "not_granted" } | { status: "unavailable"; code: SummaryUnavailable };
 export type Counts = Readonly<Record<string, string>>;
@@ -89,7 +89,7 @@ function section<T>(value: unknown, data: (value: unknown) => T): SummarySection
   if (value.status === "not_granted") { closed(value, ["status"]); return { status: "not_granted" }; }
   if (value.status === "unavailable") {
     closed(value, ["status", "code"]);
-    require(oneOf(["profile_unavailable", "migration_required", "capacity_exceeded"] as const, value.code));
+    require(oneOf(["profile_unavailable", "capacity_exceeded"] as const, value.code));
     return { status: "unavailable", code: value.code };
   }
   closed(value, ["status", "coverage", "data"]);

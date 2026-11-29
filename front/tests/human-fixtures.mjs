@@ -1,16 +1,15 @@
 export const uuid = "00000000-0000-4000-8000-000000000001";
 export const secondUuid = "00000000-0000-4000-8000-000000000002";
 export const principal = { kind: "human_local", installation_id: uuid, account_id: uuid };
-/** Closed wire order of the operation catalogue served with every human context. */
+/** Closed native wire order of the operation catalogue served with every human context. */
 export const OPERATION_ORDER = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream",
-  "summary_read", "brokers_read", "workers_read", "federation_read", "quota_read", "usage_read", "memberships_read",
+  "summary_read", "brokers_read", "workers_read", "quota_read", "usage_read", "memberships_read",
   "configuration_read", "memberships_manage", "grants_manage", "launch_approve", "session_launch_prepare", "session_launch",
   "session_message_send", "session_messages_read", "session_attribution_read", "egress_policies_read", "egress_attempts_read", "egress_grants_read", "egress_coverage_read", "egress_summary_read", "egress_grant_approve", "egress_grant_revoke"];
-/** Operations served by the build these fixtures describe; every other one is not_in_this_build unless a fixture says otherwise. */
-const SERVED = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream", "brokers_read", "workers_read", "federation_read"];
-/** Served, but recorded under the human rights marker: the fixture stores do not carry it unless a test states "available". */
-const MARKER_FENCED = ["summary_read", "quota_read", "usage_read", "memberships_read", "configuration_read"];
-const defaultAvailability = (operation) => SERVED.includes(operation) ? "available" : MARKER_FENCED.includes(operation) ? "migration_required" : "not_in_this_build";
+/** Operations served by the native build these fixtures describe; every other one is not_in_this_build unless a fixture says otherwise. */
+const SERVED = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream",
+  "summary_read", "brokers_read", "workers_read", "quota_read", "usage_read", "memberships_read", "configuration_read"];
+const defaultAvailability = (operation) => SERVED.includes(operation) ? "available" : "not_in_this_build";
 /**
  * Explicit catalogue of one fixture context: `entries` maps an operation to [permission, scope, availability].
  * An unlisted operation is not_granted. Nothing here is derived from a capability list: each fixture states its offer.
@@ -25,6 +24,11 @@ export function catalogue(entries = {}) {
 export const own = ["granted", "own_and_shared"];
 export const organization = ["granted", "organization"];
 export const tenantScope = ["granted", "tenant"];
+/** Native owned read profiles emitted with every human identity. */
+export const nativeReadProfiles = () => ({
+  broker_registry: "human_broker_registry_owned_v1",
+  worker_registry: "human_worker_registry_owned_v1",
+});
 /** read_metadata, read_content and export: the resources the person owns or that are shared, with content and export. */
 export const readerOperations = (mode = "personal") => catalogue({ resources_read: own, events_read_metadata: own, events_read_content: own,
   events_export: own, events_stream: own, ...(mode === "personal" ? { summary_read: own } : {}) });
@@ -34,7 +38,8 @@ export const context = (id = "context-a", mode = "personal") => ({ id, tenant_id
   operations: readerOperations(mode) });
 export const identity = () => ({ version: 1, principal, display_name: "Alice locale",
   authentication: { method: "local_credential", credential_id: uuid, expires_at: null },
-  contexts: [context(), context("context-admin", "administration"), context("context-b")], contexts_complete: true });
+  contexts: [context(), context("context-admin", "administration"), context("context-b")], contexts_complete: true,
+  read_profiles: nativeReadProfiles() });
 export const resource = (id = "session-a", permissions = { metadata: true, content: true, export: true }) => ({
   resource: { kind: "session", resource_id: id }, owner: principal, revision: "1", permissions,
 });
@@ -59,7 +64,8 @@ export const broker = (extra = {}) => ({ broker_id: uuid, incarnation_id: second
     lease_expires_at: "2099-01-01T00:00:00Z", heartbeat_provenance: "declared", reception_provenance: "observed" }, ...extra });
 export const brokerPage = (items = [broker()], extra = {}) => ({ version: 1, context_id: "context-brokers",
   authorization_version: "a".repeat(64), source: "tenant_broker_registry", consistency: "live_keyset",
-  evaluated_at: "2026-11-01T12:00:02Z", runtime_inventory: "unknown", items, has_more: false, next_cursor: null,
+  evaluated_at: "2026-11-01T12:00:02Z", runtime_inventory: "unknown", profile: "human_broker_registry_owned_v1", count_scope: "page",
+  items, has_more: false, next_cursor: null,
   read_receipt: { request_id: uuid, audit_event_id: secondUuid, received_at: "2026-11-01T12:00:02Z" }, ...extra });
 
 export const workerOperations = () => catalogue({ workers_read: tenantScope, quota_read: tenantScope, usage_read: tenantScope, summary_read: tenantScope });
@@ -78,17 +84,6 @@ export const workerPage = (items = [worker()], extra = {}) => ({ version: 1, con
   source: "tenant_worker_broker_registry", consistency: "snapshot_per_page", evaluated_at: "2026-11-01T12:00:02Z",
   runtime_inventory: "unknown", registry_status: "available", items, has_more: false, next_cursor: null,
   read_receipt: { request_id: uuid, audit_event_id: secondUuid, received_at: "2026-11-01T12:00:02Z" }, ...extra });
-
-export const federationOperations = () => catalogue({ brokers_read: tenantScope, workers_read: tenantScope, federation_read: tenantScope,
-  quota_read: tenantScope, usage_read: tenantScope, summary_read: tenantScope });
-export const federationContext = () => ({ ...context("context-federation", "administration"),
-  capabilities: ["read_worker_registry", "read_broker_registry"], operations: federationOperations() });
-export const federationIdentity = () => ({ ...identity(), contexts: [federationContext()] });
-export const federationPage = (extra = {}) => ({ version: 1, source: "tenant_federation_registry", consistency: "independent_snapshots",
-  coverage: "partial", runtime_inventory: "unknown",
-  workers: workerPage(undefined, { context_id: "context-federation" }),
-  brokers: brokerPage(undefined, { context_id: "context-federation", evaluated_at: "2026-11-01T12:00:03Z",
-    read_receipt: { request_id: secondUuid, audit_event_id: uuid, received_at: "2026-11-01T12:00:03Z" } }), ...extra });
 
 // A full requested page, with registry states and old-incarnation evidence kept distinct.
 export const denseBrokerItems = () => {

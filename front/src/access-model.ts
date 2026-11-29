@@ -29,8 +29,6 @@ export const OPERATION_FACTS: Readonly<Record<HumanOperation, OperationFacts>> =
     description: "baux, autorités déclarées et réceptions observées" },
   workers_read: { class: "admin_read", resourceAcl: false, label: "Registre des workers du tenant",
     description: "états du contrôle, dernière observation runtime et associations d’autorité" },
-  federation_read: { class: "admin_read", resourceAcl: false, label: "Composition workers et brokers",
-    description: "workers et brokers enregistrés, lus en deux snapshots indépendants" },
   quota_read: { class: "admin_read", resourceAcl: false, label: "Quotas du tenant",
     description: "quotas d’allocation du tenant" },
   usage_read: { class: "admin_read", resourceAcl: false, label: "Usage du tenant",
@@ -85,7 +83,6 @@ export const permissionText: Readonly<Record<OperationPermission, string>> = {
 /** Why a granted operation is or is not served. An unavailable read is never an empty one. */
 export const availabilityText: Readonly<Record<OperationAvailability, string>> = {
   available: "Servi par ce build ; chaque requête est autorisée de nouveau par le contrôle et peut encore être refusée.",
-  migration_required: "La base du tenant attend la migration explicite des droits humains par l’opérateur : aucune requête n’est émise et l’état reste inconnu.",
   profile_unavailable: "Le profil de sources adopté par le contrôle ne fournit pas cette lecture : aucune route historique n’est appelée, rien n’est déduit et l’activité reste inconnue.",
   not_in_this_build: "Ce build ne sert encore aucune route pour cette opération : rien n’est lu, et rien n’est présenté comme vide.",
 };

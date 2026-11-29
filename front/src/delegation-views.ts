@@ -3,7 +3,7 @@
 // Each editor is a modal detail: a step to edit, a step that lists the exact change, then one request whose
 // operation identifier survives retries until the control answers for good.
 import { button, el } from "./dom.ts";
-import { formatDate } from "./model.ts";
+import { formatDate } from "./format.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import type { Capability, HumanContext, Principal, ResourceRef } from "./human-model.ts";
 import { SHARE_PERMISSIONS, type GrantChange, type GrantChangeReceipt, type HumanGrant, type Membership, type MembershipChange,

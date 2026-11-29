@@ -4,7 +4,7 @@
 // that did not change is not rebuilt.
 import { button, el, icon } from "./dom.ts";
 import { announce, place, replaceIfChanged, setText, signatureOf, syncRows, syncSections } from "./dom-sync.ts";
-import { formatDate } from "./model.ts";
+import { formatDate } from "./format.ts";
 import { CADENCES, SupervisionStore, sessionAnnouncement, summarize } from "./supervision-store.ts";
 import { checkpointFacts, checkpointLabel, formatBrokerDate } from "./human-owned-brokers.ts";
 import { accessStateLabel } from "./access-model.ts";
@@ -659,9 +659,9 @@ export class SupervisionView {
     else if (read.phase !== "ready" || !read.page) status.append(el("p", read.phase === "error" ? "control-error" : "sv-refusal", read.message));
     else if (!read.page.items.length) status.append(el("p", "muted", "Aucun événement autorisé pour cette session à cette lecture."));
     else status.append(
-      el("p", "muted", `${read.page.items.length} événement(s) reçus, ${read.order === "newest_first" ? "du plus récent au plus ancien" : "du plus ancien au plus récent (ce contrôle ne sert pas la lecture récente)"}${
-        read.page.has_more ? read.order === "newest_first" ? " · d’autres, plus anciens, existent" : " · d’autres, plus récents, existent" : " · toute la sélection à cette lecture"} · reçu ${read.page.read_receipt.audit_event_id}`),
-      ...(this.#host.openJournal && read.order === "newest_first" ? [action("Ouvrir cette session dans le Journal", "sv-session-journal", () => this.#host.openJournal?.({ kind: "session", resource_id: sessionId }))] : []),
+      el("p", "muted", `${read.page.items.length} événement(s) reçus, du plus récent au plus ancien${
+        read.page.has_more ? " · d’autres, plus anciens, existent" : " · toute la sélection à cette lecture"} · reçu ${read.page.read_receipt.audit_event_id}`),
+      ...(this.#host.openJournal ? [action("Ouvrir cette session dans le Journal", "sv-session-journal", () => this.#host.openJournal?.({ kind: "session", resource_id: sessionId }))] : []),
       el("ol", "sv-events", ...read.page.items.map((item: HumanEvent) => el("li", "", el("p", "", el("strong", "", item.metadata.kind), ` · ${formatDate(item.metadata.timestamp, true)}`),
         el("p", "muted", `Source ${item.metadata.source} · provenance ${item.metadata.provenance} · couverture ${item.metadata.coverage} · ${item.metadata.decision ? `décision ${item.metadata.decision}` : "décision non fournie"}`)))));
     region.append(status);

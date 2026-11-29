@@ -24,7 +24,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { saveBrowserFailure } from "./browser_failure.mjs";
-import { closeBrowserResources, installBrowserGuard } from "./browser_live.mjs";
+import { closeBrowserResources, installBrowserGuard } from "./browser_guard.mjs";
 
 const scenario = process.env.AI_GUARD_SUPERVISION_SCENARIO || "fleet";
 const guardedRecovery = ["partial", "keyboard", "revoked", "resource-recovery", "correlation-recovery", "resource-stream-recovery", "resource-stream-late-denial",
@@ -198,7 +198,6 @@ const settle = () => page.evaluate(() => new Promise((resolve) => requestAnimati
 const bodyText = () => page.locator("body").innerText();
 const login = async (account) => {
   await page.goto(ready.dashboard);
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(accounts[account]); await button("Ouvrir mon espace").click();
   await heading("Choisir un contexte.").waitFor();
 };

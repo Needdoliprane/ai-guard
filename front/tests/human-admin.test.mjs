@@ -52,7 +52,7 @@ for (const read of reads) {
   });
 
   test(`admin ${read.name} : une lecture que le catalogue n’annonce pas servie n’est jamais émise`, async () => {
-    for (const [availability, code] of [["migration_required", "migration_required"], ["profile_unavailable", "read_profile_unavailable"]]) {
+    for (const [availability, code] of [["not_in_this_build", "not_in_this_build"], ["profile_unavailable", "read_profile_unavailable"]]) {
       const { api, requests } = client(() => Response.json(read.body(adminId)), () => offered(adminOffer({ [read.operation]: ["granted", "tenant", availability] })));
       try {
         await api.identity(); api.selectContext(adminId); const before = requests.length;
@@ -96,13 +96,13 @@ test("les trois destinations d’administration suivent leurs opérations : lect
     // The older owned catalogue serves memberships and configuration while quota and usage are unavailable.
     assert.equal(state(ownedCatalogue(adminOffer()), destination), destination === "usage" ? "explanation" : "view",
       `${destination}: owned profile`);
-    assert.equal(state(catalogue({ memberships_read: ["granted", "tenant", "migration_required"], quota_read: ["granted", "tenant", "migration_required"],
-      usage_read: ["granted", "tenant", "migration_required"], configuration_read: ["granted", "tenant", "migration_required"] }), destination), "explanation", `${destination}: marker missing`);
+    assert.equal(state(catalogue({ memberships_read: ["granted", "tenant", "profile_unavailable"], quota_read: ["granted", "tenant", "profile_unavailable"],
+      usage_read: ["granted", "tenant", "profile_unavailable"], configuration_read: ["granted", "tenant", "profile_unavailable"] }), destination), "explanation", `${destination}: profile unavailable`);
     assert.equal(state(catalogue(Object.fromEntries(ADMIN_DESTINATIONS[destination].map((operation) => [operation, ["granted", "tenant", "not_in_this_build"]]))), destination), null,
       `${destination}: no route in this build, no destination`);
   }
   // Quotas et usage can open with quota alone. The usage page still requires its own offered and served operation.
-  assert.equal(state(adminOffer({ usage_read: ["granted", "tenant", "migration_required"] }), "usage"), "view");
+  assert.equal(state(adminOffer({ usage_read: ["granted", "tenant", "profile_unavailable"] }), "usage"), "view");
   assert.equal(state(catalogue({ quota_read: served }), "usage"), "view");
   assert.equal(state(catalogue({ usage_read: served }), "usage"), "explanation");
   assert.equal(combinedDestinationState(admin(adminOffer()), []), null);
@@ -113,10 +113,10 @@ test("les trois destinations d’administration suivent leurs opérations : lect
 });
 
 test("le profil possédé est refusé localement pour les registres, d’après le catalogue de chaque contexte", async () => {
-  const { api, requests } = client(() => Response.json({}), () => offered(ownedCatalogue(adminOffer({ workers_read: tenantScope, federation_read: tenantScope }))));
+  const { api, requests } = client(() => Response.json({}), () => ({ ...offered(ownedCatalogue(adminOffer({ workers_read: tenantScope }))), read_profiles: ownedReadProfiles() }));
   try {
     await api.identity(); api.selectContext(adminId); const before = requests.length;
-    for (const read of [() => api.workers(), () => api.federationWorkers(), () => api.quota(), () => api.usage(null)])
+    for (const read of [() => api.workers(), () => api.quota(), () => api.usage(null)])
       await assert.rejects(read(), (error) => error.code === "read_profile_unavailable");
     assert.equal(requests.length, before, "no historical route is tried");
   } finally { api.close(); }

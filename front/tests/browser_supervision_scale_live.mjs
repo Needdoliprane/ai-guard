@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { saveBrowserFailure } from "./browser_failure.mjs";
-import { installBrowserGuard } from "./browser_live.mjs";
+import { installBrowserGuard } from "./browser_guard.mjs";
 
 const mode = "synthetic_registry_scale";
 const identityPath = "/api/v1/human/identity";
@@ -110,7 +110,6 @@ async function run(page, config, result) {
   async function login(account, name, foreign) {
     delete result.identityHttp;
     const submit = async () => {
-      await page.getByLabel("Type d’accès").selectOption("human");
       await page.getByLabel("Credential personnel local").fill(account.token);
       await button("Ouvrir mon espace").click();
     };

@@ -1,5 +1,5 @@
 import { button, el, icon } from "./dom.ts";
-import { formatDate } from "./model.ts";
+import { formatDate } from "./format.ts";
 import { HumanApiClient, HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { HumanContractError, hasCanonicalEventId } from "./human-model.ts";
 import { ADMIN_DESTINATIONS, accessExplanation, adminDestinationState, can, destinationState, unservedEventReads } from "./access-model.ts";
@@ -25,7 +25,7 @@ import "./human.css";
 import type { SupervisionPreferences } from "./supervision-view.ts";
 import type { JournalPreferences } from "./journal-view.ts";
 import type { HumanOperation, Principal, ResourceRef } from "./human-model.ts";
-import type { HumanBroker, HumanBrokerPage, HumanWorker, HumanWorkerPage, HumanWorkerAssociation, HumanWorkerTimeStatus, HumanFederationWorkerPage, HumanContext, HumanEvent, HumanEventPage, HumanIdentity, HumanPage, HumanResource, HumanView } from "./human-model.ts";
+import type { HumanBroker, HumanBrokerPage, HumanWorker, HumanWorkerPage, HumanWorkerAssociation, HumanWorkerTimeStatus, HumanContext, HumanEvent, HumanEventPage, HumanIdentity, HumanPage, HumanResource, HumanView } from "./human-model.ts";
 import { checkpointFacts, checkpointLabel, formatBrokerDate } from "./human-owned-brokers.ts";
 
 interface ReadState<T> {
@@ -33,8 +33,6 @@ interface ReadState<T> {
   cursor: string | null; history: (string | null)[];
 }
 interface HumanChrome { brand: () => HTMLElement; themeButton: () => HTMLButtonElement }
-type FederationLeg = "workers" | "brokers";
-interface PagePosition { cursor: string | null; history: (string | null)[] }
 const readState = <T>(): ReadState<T> => ({ value: null, loading: false, error: "", loadedAt: null, stale: false, cursor: null, history: [] });
 const modeName = (context: HumanContext) => context.mode === "administration" ? "Administration" : "Personnel";
 const kindName: Record<HumanResource["resource"]["kind"], string> = { session: "Session", sandbox: "Sandbox", agent: "Agent", project: "Projet" };
@@ -44,7 +42,7 @@ function workerTimeLabel(value: string | null, status: HumanWorkerTimeStatus) {
   if (status === "unknown") return "Inconnu · date hors format ou non interprétable";
   return value && Number.isFinite(Date.parse(value)) ? formatDate(value, true) : value ?? "Inconnu";
 }
-type DashboardMode = "contexts" | "overview" | AdminDestination | "supervision" | "journal" | "sessions" | "resources" | "events" | "brokers" | "workers" | "federation";
+type DashboardMode = "contexts" | "overview" | AdminDestination | "supervision" | "journal" | "sessions" | "resources" | "events" | "brokers" | "workers";
 const ADMIN_MODES = Object.keys(ADMIN_DESTINATIONS) as AdminDestination[];
 const isAdminMode = (mode: DashboardMode): mode is AdminDestination => (ADMIN_MODES as readonly string[]).includes(mode);
 interface ViewPreferences { supervision: SupervisionPreferences; journal: JournalPreferences; overview: OverviewPreferences }
@@ -56,7 +54,6 @@ const RESUME_PENDING = "Reprise confirmée. Le contrôle propose encore le conte
 const RESUME_INTERRUPTED = "Reprise interrompue : l’onglet a été masqué avant que la vue se rouvre, et rien ne se rouvre dans un onglet masqué. Vos accès sont relus à votre retour sur l’onglet ; si le contrôle propose alors un contexte de mêmes droits, la reprise vous sera proposée de nouveau et attendra votre confirmation.";
 const IDENTITY_REVALIDATION_FAILED = "Revalidation des accès impossible. ";
 const DELEGATED_ACCESS_CHANGED = `Vos accès actuels ne permettent plus de reprendre ce changement. ${DELEGATED_OUTCOME_UNKNOWN}`;
-const RESOURCE_STREAM_HIDDEN = "Flux suspendu · onglet masqué";
 function badge(label: string, tone = "neutral") { return el("span", `badge badge-${tone}`, label); }
 function action(label: string, key: string, call: () => void, disabled = false) {
   const node = button(label, "button button-secondary", call); node.dataset.focusKey = key; node.disabled = disabled; return node;
@@ -91,13 +88,6 @@ export class HumanDashboard {
   #workerGeneration = 0;
   #workerForbidden = false;
   #workerLastLaunch = 0;
-  #federation = readState<HumanFederationWorkerPage>();
-  #federationPositions: Record<FederationLeg, PagePosition> = { workers: { cursor: null, history: [] }, brokers: { cursor: null, history: [] } };
-  #federationAbort = new AbortController();
-  #federationGeneration = 0;
-  #federationForbidden = false;
-  #federationRefusal = "";
-  #federationLastLaunch = 0;
   #selection: { item: HumanResource; view: HumanView } | null = null;
   #supervision: SupervisionView | null = null;
   /** Typed filters of the unified view. They hold no server data and never outlive the selected context. */
@@ -123,8 +113,6 @@ export class HumanDashboard {
   /** After a receipt: the attribution of the context the change was made in, the view to read again and the receipt to show. */
   #changeFollowUp: { key: string; destination: DashboardMode; notice: string } | null = null;
   #delegatedChange: DelegatedChangeRecovery;
-  /** Restrictive coverage observed on a real page, scoped to this exact context. */
-  #journalProfile: { contextId: string; authorizationVersion: string; streamMode: "snapshot_only" | null } | null = null;
   /** Set only after a context expiry or a session rotation; dropped by any other context change. */
   #resume: HumanResumeIntent | null = null;
   #resumeOffer: HumanContext | null = null;
@@ -148,11 +136,9 @@ export class HumanDashboard {
   #invalidation = 0;
   #scope = new AbortController();
   #selectionAbort = new AbortController();
-  #streamAbort = new AbortController();
   #exportAbort = new AbortController();
   #detailAbort = new AbortController();
-  #streamStatus = "Flux arrêté";
-  #streamError = "";
+  #streamStatus = "Aucun contexte sélectionné";
   #message = "";
   #identityError = "";
   #identityLoading = false;
@@ -174,21 +160,12 @@ export class HumanDashboard {
   #refreshTimer: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
   #mounted = false;
-  // Navigation cancels individual streams too, but only suspension requires a fresh identity before resuming.
-  #resourceStreamNeedsAccess = false;
   #visibilityGeneration = 0;
   #visibility = () => {
     if (this.#closed) return;
     if (document.visibilityState !== "visible") {
       this.#visibilityGeneration++;
-      this.#streamAbort.abort(); this.#supervision?.suspend(); this.#journal?.suspend(); this.#sessionConversation?.suspend();
-      if (!this.#api.readBudgetStopped && this.#usesResourceStream()) {
-        this.#resourceStreamNeedsAccess = true;
-        this.#invalidation++;
-        this.#resources.stale = true; this.#events.stale = true;
-        this.#streamStatus = RESOURCE_STREAM_HIDDEN;
-        this.#render();
-      }
+      this.#supervision?.suspend(); this.#journal?.suspend(); this.#sessionConversation?.suspend();
       if (this.#resumeConfirmed) {
         this.#resumeConfirmed = false; this.#resumeInterrupted = true;
         clearTimeout(this.#resumeTimer); this.#resumeTimer = undefined;
@@ -198,12 +175,11 @@ export class HumanDashboard {
     }
     // No read while the budget is stopped: the unified views still leave their suspension and name that reason.
     if (this.#api.readBudgetStopped) { this.#resumeViews(); return; }
-    if (this.#mode === "brokers" && this.#brokerForbidden || this.#mode === "workers" && this.#workerForbidden || this.#mode === "federation" && this.#federationForbidden) return;
+    if (this.#mode === "brokers" && this.#brokerForbidden || this.#mode === "workers" && this.#workerForbidden) return;
     void this.#revalidateVisibleContext();
   };
   async #revalidateVisibleContext(operatorRetry = false) {
     if (this.#closed || document.visibilityState !== "visible") return;
-    if (!this.#api.readBudgetStopped && this.#resourceStreamAwaitingAccess()) this.#streamStatus = "Flux suspendu · accès à relire";
     const generation = this.#generation;
     const visibility = this.#visibilityGeneration;
     const success = await this.#loadIdentity(operatorRetry);
@@ -218,8 +194,6 @@ export class HumanDashboard {
     // state (unreachable, refused, context lost) with its retry, instead of a suspension that is over.
     this.#resumeViews();
     if (!success) return;
-    this.#resourceStreamNeedsAccess = false;
-    if (this.#usesResourceStream()) this.#startStream();
     if (this.#mode === "sessions") void this.#sessionConversation?.refresh();
     this.#refreshActive(true);
   }
@@ -277,8 +251,8 @@ export class HumanDashboard {
         if (!readingIdentity && !this.#api.readBudgetStopped && this.#delegatedChange.phase !== "sending") void this.#loadIdentity();
       },
       onReadBudgetExhausted: () => {
-        this.#streamAbort.abort(); this.#exportAbort.abort(); clearTimeout(this.#refreshTimer); this.#refreshTimer = undefined;
-        this.#resources.stale = true; this.#events.stale = true; this.#brokers.stale = true; this.#workers.stale = true; this.#federation.stale = true;
+        this.#exportAbort.abort(); clearTimeout(this.#refreshTimer); this.#refreshTimer = undefined;
+        this.#resources.stale = true; this.#events.stale = true; this.#brokers.stale = true; this.#workers.stale = true;
         this.#streamStatus = "Lecture automatique suspendue"; this.#supervision?.budgetStopped(); this.#sessionConversation?.suspend(); this.#render();
       },
     });
@@ -402,10 +376,9 @@ export class HumanDashboard {
     this.#generation++; this.#selectionGeneration++; this.#invalidation++;
     this.#scope.abort(); this.#scope = new AbortController();
     this.#selectionAbort.abort(); this.#selectionAbort = new AbortController();
-    this.#streamAbort.abort(); this.#exportAbort.abort(); this.#detailAbort.abort();
-    this.#resourceStreamNeedsAccess = false;
+    this.#exportAbort.abort(); this.#detailAbort.abort();
     clearTimeout(this.#refreshTimer); this.#refreshTimer = undefined;
-    this.#context = null; this.#journalProfile = null; this.#selection = null; this.#resources = readState(); this.#events = readState();
+    this.#context = null; this.#selection = null; this.#resources = readState(); this.#events = readState();
     this.#closeSupervision(); this.#supervisionPreferences = defaultSupervisionPreferences();
     this.#closeJournal(); this.#journalPreferences = defaultJournalPreferences();
     this.#closeOverview(); this.#overviewPreferences = defaultOverviewPreferences(); this.#closeAdmin();
@@ -415,11 +388,10 @@ export class HumanDashboard {
     this.#resumeConfirmed = false; this.#resumeInterrupted = false; clearTimeout(this.#offerTimer);
     this.#purgeBrokers(); this.#brokerForbidden = false; this.#brokerLastLaunch = 0;
     this.#purgeWorkers(); this.#workerForbidden = false; this.#workerLastLaunch = 0;
-    this.#purgeFederation(); this.#federationForbidden = false; this.#federationRefusal = ""; this.#federationLastLaunch = 0;
     if (this.#identity) this.#identity = { ...this.#identity, contexts: [] };
     this.#identityLoading = false;
     this.#exporting = false; this.#exportMessage = ""; this.#exportPages = 0; this.#exportBytes = 0;
-    this.#streamStatus = "Flux arrêté"; this.#streamError = "";
+    this.#streamStatus = "Aucun contexte sélectionné";
     this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
     if (this.#downloadUrl) URL.revokeObjectURL(this.#downloadUrl); this.#downloadUrl = null;
   }
@@ -430,10 +402,9 @@ export class HumanDashboard {
   /** The content view also needs the per-resource content permission returned with the resource. */
   #canContent() { return can(this.#context, "events_read_content"); }
   #canExport() { return can(this.#context, "events_export"); }
-  /** Granted by the context but not served by its source profile, from the Rust catalogue. The retired snapshot_only
-   *  page marker, which no current gateway emits, only ever restricted further. */
-  #contentUnserved() { return this.#snapshotOnly() || unservedEventReads(this.#context).content; }
-  #exportUnserved() { return this.#snapshotOnly() || unservedEventReads(this.#context).export; }
+  /** Granted by the context but not served by its source profile, from the Rust catalogue. */
+  #contentUnserved() { return unservedEventReads(this.#context).content; }
+  #exportUnserved() { return unservedEventReads(this.#context).export; }
   #canBrokers() { return can(this.#context, "brokers_read"); }
   #purgeBrokers() {
     this.#brokerGeneration++; this.#brokerAbort.abort(); this.#brokerAbort = new AbortController(); this.#brokers = readState();
@@ -444,7 +415,6 @@ export class HumanDashboard {
     this.#workerGeneration++; this.#workerAbort.abort(); this.#workerAbort = new AbortController(); this.#workers = readState();
     if (this.#mode === "workers") { this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null; }
   }
-  #canFederation() { return can(this.#context, "federation_read"); }
   #canSupervise() { return supervisionAccess(this.#context).any; }
   #closeSupervision() { this.#supervision?.close(); this.#supervision = null; }
   #openSupervision() {
@@ -472,21 +442,9 @@ export class HumanDashboard {
     if (confirmed && !this.#closed && generation === this.#generation && this.#context && view && view === this.#supervision) void view.reread();
   }
   #canJournal() { return supervisionAccess(this.#context).journal; }
-  #currentJournalProfile() {
-    return this.#journalProfile?.contextId === this.#context?.id &&
-      this.#journalProfile?.authorizationVersion === this.#context?.authorization_version ? this.#journalProfile : null;
-  }
-  #snapshotOnly() { return this.#currentJournalProfile()?.streamMode === "snapshot_only"; }
-  #journalStatus() {
-    return this.#snapshotOnly() ? "Journal · historique · direct indisponible pour ce profil" :
-      this.#currentJournalProfile() ? "Journal · récent d’abord, puis direct" : "Journal · lecture de l’historique";
-  }
+  #journalStatus() { return "Journal · récent d’abord, puis direct"; }
   #journalDescription() {
-    return this.#snapshotOnly() ?
-      "Historique des métadonnées autorisées, à l’heure de lecture. Direct, contenu et export indisponibles pour ce profil. Actualiser effectue une nouvelle lecture." :
-      this.#currentJournalProfile() ?
-        "Tous les événements que ce contexte peut lire, les plus récents d’abord, puis en direct. L’onglet Événements reste la lecture d’une ressource choisie, avec son contenu et son export selon vos droits." :
-        "Les événements les plus récents que ce contexte peut lire. Le mode de suivi et la portée disponibles seront indiqués après une lecture réussie.";
+    return "Tous les événements que ce contexte peut lire, les plus récents d’abord, puis en direct. L’onglet Événements reste la lecture d’une ressource choisie, avec son contenu et son export selon vos droits.";
   }
   #closeJournal() { const previous = this.#journal; this.#journal = null; previous?.close(); }
   /** "view": the summary is read; "explanation": granted but not served now, the destination says why; null: no destination. */
@@ -580,7 +538,7 @@ export class HumanDashboard {
       // The delegated change is offered only when the catalogue grants and serves memberships_manage.
       new MembershipsView({ ...host, read: (cursor, signal) => this.#api.memberships(cursor, signal),
         change: delegationOffers(context).memberships && this.#delegatedChange.phase === null ? (membership) => this.#editMembership(membership) : null }) :
-      mode === "usage" ? new UsageView({ ...host, owned: this.#api.readProfiles !== undefined,
+      mode === "usage" ? new UsageView({ ...host,
         quota: (signal) => this.#api.quota(signal), usage: (cursor, signal) => this.#api.usage(cursor, signal) }) :
         new ConfigurationView({ ...host, read: (signal) => this.#api.configuration(signal) });
     this.#admin = { mode, view }; view.start();
@@ -706,35 +664,17 @@ export class HumanDashboard {
   #openJournal() {
     const context = this.#context; if (!context) return;
     this.#closeJournal();
-    const generation = this.#generation;
     const journal: JournalView = new JournalView({ reads: this.#api, context, preferences: this.#journalPreferences, onReviewAccess: () => this.#openView("contexts"),
       onReadStateChange: () => this.#updateRefreshState(),
-      onProfileMode: (mode, confirmed) => {
-        const current = this.#context;
-        if (this.#closed || this.#journal !== journal || generation !== this.#generation ||
-          !current || current.id !== context.id || current.authorization_version !== context.authorization_version) return;
-        this.#journalProfile = confirmed ? { contextId: context.id, authorizationVersion: context.authorization_version, streamMode: mode } : null;
-        if (this.#mode === "journal") {
-          this.#streamStatus = this.#journalStatus();
-          if (this.#streamLabel) this.#streamLabel.textContent = this.#streamStatus;
-          const description = this.#page?.querySelector(".page-description");
-          if (description) description.textContent = this.#journalDescription();
-        }
-      },
       openWorkers: this.#canWorkers() ? (sessionId) => {
         // Only the worker filter is replaced: the refresh period and the other choices of the person stay.
         this.#supervisionPreferences = { ...this.#supervisionPreferences, fleet: { ...defaultFleetFilter(), text: sessionId }, rendered: RENDER_STEP }; this.#openView("supervision");
       } : null });
     this.#journal = journal; journal.start();
   }
-  #purgeFederation() {
-    this.#federationGeneration++; this.#federationAbort.abort(); this.#federationAbort = new AbortController(); this.#federation = readState();
-    this.#federationPositions = { workers: { cursor: null, history: [] }, brokers: { cursor: null, history: [] } };
-    if (this.#mode === "federation") { this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null; }
-  }
   #stopViewReads() {
     this.#generation++; this.#selectionGeneration++; this.#scope.abort(); this.#scope = new AbortController();
-    this.#selectionAbort.abort(); this.#selectionAbort = new AbortController(); this.#streamAbort.abort();
+    this.#selectionAbort.abort(); this.#selectionAbort = new AbortController();
     this.#exportAbort.abort(); this.#detailAbort.abort(); this.#detailGeneration++;
     this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
     clearTimeout(this.#refreshTimer); this.#refreshTimer = undefined;
@@ -757,31 +697,31 @@ export class HumanDashboard {
     if (mode === "overview" && this.#overviewState()) {
       if (this.#mode !== mode || this.#overviewState() === "view" && !this.#overview) {
         this.#stopViewReads(); this.#resources = readState(); this.#events = readState(); this.#selection = null;
-        this.#purgeBrokers(); this.#purgeWorkers(); this.#purgeFederation(); this.#mode = mode; this.#openOverview();
+        this.#purgeBrokers(); this.#purgeWorkers(); this.#mode = mode; this.#openOverview();
       } else void this.#overview?.refresh();
       this.#streamStatus = this.#overview ? "Synthèse · instantanés ponctuels" : "Synthèse indisponible pour ce contexte";
     } else if (isAdminMode(mode) && this.#adminState(mode)) {
       if (this.#mode !== mode || this.#adminState(mode) === "view" && !this.#admin) {
         this.#stopViewReads(); this.#resources = readState(); this.#events = readState(); this.#selection = null;
-        this.#purgeBrokers(); this.#purgeWorkers(); this.#purgeFederation(); this.#mode = mode; this.#openAdmin(mode);
+        this.#purgeBrokers(); this.#purgeWorkers(); this.#mode = mode; this.#openAdmin(mode);
       } else void this.#admin?.view.refresh();
       this.#streamStatus = this.#admin ? "Administration · lectures ponctuelles" : "Lecture indisponible pour ce contexte";
     } else if (mode === "journal" && this.#canJournal()) {
       if (this.#mode !== mode || !this.#journal) {
         this.#stopViewReads(); this.#resources = readState(); this.#events = readState(); this.#selection = null;
-        this.#purgeBrokers(); this.#purgeWorkers(); this.#purgeFederation(); this.#mode = mode; this.#openJournal();
+        this.#purgeBrokers(); this.#purgeWorkers(); this.#mode = mode; this.#openJournal();
       } else void this.#journal.reload();
       this.#streamStatus = this.#journalStatus();
     } else if (mode === "supervision" && this.#canSupervise()) {
       if (this.#mode !== mode || !this.#supervision) {
         this.#stopViewReads(); this.#resources = readState(); this.#events = readState(); this.#selection = null;
-        this.#purgeBrokers(); this.#purgeWorkers(); this.#purgeFederation(); this.#mode = mode; this.#openSupervision();
+        this.#purgeBrokers(); this.#purgeWorkers(); this.#mode = mode; this.#openSupervision();
       } else void this.#supervision.refresh();
       this.#streamStatus = "Supervision · lectures ponctuelles";
     } else if (mode === "sessions" && this.#canSessions()) {
       if (this.#mode !== mode || !this.#sessionsPage) {
         this.#stopViewReads(); this.#resources = readState(); this.#events = readState(); this.#selection = null;
-        this.#purgeBrokers(); this.#purgeWorkers(); this.#purgeFederation(); this.#mode = mode; this.#openSessions();
+        this.#purgeBrokers(); this.#purgeWorkers(); this.#mode = mode; this.#openSessions();
       } else void this.#sessionLaunch?.refresh();
       if (conversationSessionId) void this.#sessionConversation?.selectSession(conversationSessionId);
       else void this.#sessionConversation?.refresh();
@@ -791,45 +731,37 @@ export class HumanDashboard {
       this.#api.clearContext(); this.#purgeContext(keepChange); this.#mode = mode;
       if (keepChange) this.#message = DELEGATED_OUTCOME_UNKNOWN;
       if (!this.#api.readBudgetStopped) void this.#loadIdentity();
-    } else if (mode === "federation" && this.#canFederation()) {
-      if (this.#mode !== mode) {
-        this.#stopViewReads(); this.#resources = readState(); this.#events = readState(); this.#selection = null;
-        this.#purgeBrokers(); this.#purgeWorkers(); this.#purgeFederation(); this.#mode = mode;
-      }
-      this.#streamStatus = "Fédération · snapshots indépendants"; this.#refreshActive(false);
     } else if (mode === "workers" && this.#canWorkers()) {
       if (this.#mode !== mode) {
         this.#stopViewReads(); this.#resources = readState(); this.#events = readState(); this.#selection = null;
-        this.#purgeBrokers(); this.#purgeWorkers(); this.#purgeFederation(); this.#mode = mode;
+        this.#purgeBrokers(); this.#purgeWorkers(); this.#mode = mode;
       }
       this.#streamStatus = "Registre · lectures ponctuelles"; this.#refreshActive(false);
     } else if (mode === "brokers" && this.#canBrokers()) {
       if (this.#mode !== mode) {
         this.#stopViewReads(); this.#resources = readState(); this.#events = readState(); this.#selection = null;
-        this.#purgeBrokers(); this.#purgeWorkers(); this.#purgeFederation(); this.#mode = mode;
+        this.#purgeBrokers(); this.#purgeWorkers(); this.#mode = mode;
       }
       this.#streamStatus = "Registre · sans flux temps réel"; this.#refreshActive(false);
     } else if (mode === "resources" && this.#canResources()) {
-      this.#stopViewReads(); this.#purgeBrokers(); this.#purgeWorkers(); this.#purgeFederation(); this.#mode = mode; this.#resources = readState();
+      this.#stopViewReads(); this.#purgeBrokers(); this.#purgeWorkers(); this.#mode = mode; this.#resources = readState();
       this.#events = readState(); this.#selection = null;
-      this.#startStream(); this.#refreshActive(false);
+      this.#streamStatus = "Ressources · lectures ponctuelles"; this.#refreshActive(false);
     } else if (mode === "events" && this.#selection && this.#canEvents()) {
-      this.#mode = mode; this.#startStream(); this.#refreshActive(false);
+      this.#mode = mode; this.#streamStatus = "Événements · lectures ponctuelles"; this.#refreshActive(false);
     }
     this.#render(); this.#focusHeading();
   }
   #focusHeading() { this.#page?.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true }); }
   #refreshActive(automatic: boolean) {
-    if (this.#closed || this.#api.readBudgetStopped || automatic &&
-      (document.visibilityState !== "visible" || this.#resourceStreamAwaitingAccess())) return;
+    if (this.#closed || this.#api.readBudgetStopped || automatic && document.visibilityState !== "visible") return;
     // The unified view runs its own bounded cycle; only an explicit action reads from here.
     if (this.#mode === "supervision") { if (!automatic) void this.#supervision?.refresh(); return; }
     if (this.#mode === "journal") { if (!automatic) void this.#journal?.reload(); return; }
     if (this.#mode === "overview") { if (!automatic) void this.#overview?.refresh(); return; }
     if (this.#mode === "sessions") { if (!automatic) { void this.#sessionLaunch?.refresh(); void this.#sessionConversation?.refresh(); } return; }
     if (isAdminMode(this.#mode)) { if (!automatic) void this.#admin?.view.refresh(); return; }
-    if (this.#mode === "federation" && this.#canFederation() && !this.#federationForbidden) void this.#loadFederation(undefined, automatic);
-    else if (this.#mode === "workers" && this.#canWorkers() && !this.#workerForbidden) void this.#loadWorkers(undefined, undefined, automatic);
+    if (this.#mode === "workers" && this.#canWorkers() && !this.#workerForbidden) void this.#loadWorkers(undefined, undefined, automatic);
     else if (this.#mode === "brokers" && this.#canBrokers() && !this.#brokerForbidden) void this.#loadBrokers(undefined, undefined, automatic);
     else if (this.#mode === "resources" && this.#canResources()) void this.#loadResources();
     else if (this.#mode === "events" && this.#selection && this.#canEvents()) void this.#loadEvents();
@@ -870,10 +802,10 @@ export class HumanDashboard {
     this.#notice.hidden = !this.#message;
     if (this.#notice.textContent !== this.#message) this.#notice.textContent = this.#message;
     const changeSending = this.#delegatedChange.phase === "sending";
-    const destinations: DashboardMode[] = ["contexts", ...(this.#overviewState() ? ["overview" as const] : []), ...ADMIN_MODES.filter((mode) => this.#adminState(mode)), ...(this.#canSupervise() ? ["supervision" as const] : []), ...(this.#canJournal() ? ["journal" as const] : []), ...(this.#canSessions() ? ["sessions" as const] : []), "resources", "events", ...(this.#canBrokers() ? ["brokers" as const] : []), ...(this.#canWorkers() ? ["workers" as const] : []), ...(this.#canFederation() ? ["federation" as const] : [])];
+    const destinations: DashboardMode[] = ["contexts", ...(this.#overviewState() ? ["overview" as const] : []), ...ADMIN_MODES.filter((mode) => this.#adminState(mode)), ...(this.#canSupervise() ? ["supervision" as const] : []), ...(this.#canJournal() ? ["journal" as const] : []), ...(this.#canSessions() ? ["sessions" as const] : []), "resources", "events", ...(this.#canBrokers() ? ["brokers" as const] : []), ...(this.#canWorkers() ? ["workers" as const] : [])];
     const nav = destinations.map((mode) => {
       const label = { contexts: "Contextes", overview: this.#context?.mode === "administration" ? "Vue 360°" : "Mon espace",
-        memberships: "Utilisateurs", usage: "Quotas et usage", configuration: "Configuration", supervision: "Supervision", journal: "Journal", sessions: "Sessions", resources: "Ressources", events: "Événements", brokers: "Brokers", workers: "Workers", federation: "Fédération" }[mode];
+        memberships: "Utilisateurs", usage: "Quotas et usage", configuration: "Configuration", supervision: "Supervision", journal: "Journal", sessions: "Sessions", resources: "Ressources", events: "Événements", brokers: "Brokers", workers: "Workers" }[mode];
       const node = action(label, `human-nav-${mode}`, () => this.#openView(mode),
         changeSending || mode === "resources" && !this.#canResources() || mode === "events" && (!this.#selection || !this.#canEvents()));
       node.className = "button human-tab"; if (mode === this.#mode) node.setAttribute("aria-current", "page"); return node;
@@ -889,16 +821,15 @@ export class HumanDashboard {
     const refresh = action("Actualiser", "human-refresh", () => {
       if (this.#refreshReading()) return;
       if (this.#mode === "contexts") void this.#loadIdentity();
-      else if (this.#resourceStreamAwaitingAccess()) this.#visibility();
       else this.#refreshActive(false);
-    }, this.#api.readBudgetStopped || (this.#mode === "brokers" && (this.#brokers.loading || this.#brokerForbidden) || this.#mode === "workers" && (this.#workers.loading || this.#workerForbidden) || this.#mode === "federation" && (this.#federation.loading || this.#federationForbidden)));
+    }, this.#api.readBudgetStopped || (this.#mode === "brokers" && (this.#brokers.loading || this.#brokerForbidden) || this.#mode === "workers" && (this.#workers.loading || this.#workerForbidden)));
     refresh.setAttribute("aria-disabled", String(this.#refreshReading()));
     this.#navigation.replaceChildren(row, refresh);
     row.scrollLeft = scrolled;
     if (this.#navigation.dataset.mode !== this.#mode) row.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
     this.#navigation.dataset.mode = this.#mode; this.#markNavigation();
     const heading = el("h1", "", { contexts: "Choisir un contexte.", overview: this.#context?.mode === "administration" ? "Vue 360° du tenant." : "Mon espace.",
-      memberships: "Utilisateurs de l’organisation.", usage: "Quotas et usage du tenant.", configuration: "Configuration effective.", supervision: this.#context?.mode === "administration" ? "Supervision du tenant." : "Supervision de mon espace.", journal: "Journal des événements autorisés.", sessions: "Créer une session et envoyer une consigne.", resources: "Ressources autorisées.", events: "Événements autorisés.", brokers: "Brokers enregistrés du tenant.", workers: "Workers enregistrés du tenant.", federation: "Workers et brokers du tenant." }[this.#mode]);
+      memberships: "Utilisateurs de l’organisation.", usage: "Quotas et usage du tenant.", configuration: "Configuration effective.", supervision: this.#context?.mode === "administration" ? "Supervision du tenant." : "Supervision de mon espace.", journal: "Journal des événements autorisés.", sessions: "Créer une session et envoyer une consigne.", resources: "Ressources autorisées.", events: "Événements autorisés.", brokers: "Brokers enregistrés du tenant.", workers: "Workers enregistrés du tenant." }[this.#mode]);
     heading.tabIndex = -1;
     const sections = [el("div", "page-heading", el("p", "eyebrow", this.#identity?.authentication.method === "oidc_access_token" ?
       "COMPTE OIDC / CONSULTATION NOMINATIVE" : "COMPTE LOCAL / CONSULTATION NOMINATIVE"), heading,
@@ -911,7 +842,7 @@ export class HumanDashboard {
         "Synthèse de vos ressources et de celles partagées avec vous, en un seul instantané du contrôle. Une section non accordée ou indisponible le dit ; le navigateur ne compte rien lui-même.") :
         this.#mode === "supervision" ? (this.#context?.mode === "administration" ?
         "Brokers, workers et ressources que ce contexte d’administration peut lire, réunis sur une page. Chaque valeur vient d’une lecture autorisée par le contrôle ; ce qui n’a pas été lu reste inconnu." :
-        "Les ressources que vous possédez ou qui vous sont partagées, et ce que ce contexte personnel ne permet pas de lire. Chaque valeur vient d’une lecture autorisée par le contrôle.") : this.#mode === "federation" ? "Vue d’administration offerte par l’opération federation_read de ce contexte. Workers et brokers enregistrés restent visibles dans deux pages indépendantes du même tenant." : this.#mode === "workers" ? "Workers de tout le tenant · opération workers_read de ce contexte. États du contrôle et observations runtime restent distincts." : this.#mode === "brokers" ? "Infrastructure de tout le tenant · opération brokers_read de ce contexte. Les permissions et l’évaluation du registre proviennent du contrôle." :
+        "Les ressources que vous possédez ou qui vous sont partagées, et ce que ce contexte personnel ne permet pas de lire. Chaque valeur vient d’une lecture autorisée par le contrôle.") : this.#mode === "workers" ? "Workers de tout le tenant · opération workers_read de ce contexte. États du contrôle et observations runtime restent distincts." : this.#mode === "brokers" ? "Infrastructure de tout le tenant · opération brokers_read de ce contexte. Les permissions et l’évaluation du registre proviennent du contrôle." :
         this.#mode === "sessions" ? "Préparation retenue puis lancement de l’intention exacte (session_launch_prepare, session_launch), et envoi d’une courte consigne à une session existante (session_message_send, droit distinct). Le contrôle résout la cible et autorise chaque étape ; un lancement accepté n’est pas un worker en cours d’exécution, et une consigne enregistrée, transmise ou acquittée n’est pas une consigne exécutée." :
         "Les permissions sont vérifiées par le serveur. Une ressource visible ne donne aucun droit implicite sur son contenu ou son export.")),
       this.#renderDelegatedRecovery() ?? "",
@@ -920,14 +851,14 @@ export class HumanDashboard {
           if (this.#delegatedChange.phase === "sending") return;
           this.#api.allowReadAfterOperatorAction();
           void this.#refreshAfterOperatorAction();
-        }, changeSending || this.#identityLoading || this.#brokers.loading || this.#workers.loading || this.#federation.loading || this.#resources.loading || this.#events.loading))] : []),
+        }, changeSending || this.#identityLoading || this.#brokers.loading || this.#workers.loading || this.#resources.loading || this.#events.loading))] : []),
       this.#context ? el("div", "info-strip human-context-summary", icon("shield"), el("div", "",
         el("strong", "", `${modeName(this.#context)} · ${this.#context.tenant_id}`),
         el("p", "", `Organisation : ${this.#context.organization_scope}`),
         el("p", "", `Contexte valable jusqu’au ${formatDate(this.#context.expires_at, true)}. Source : identité authentifiée du contrôle.`))) : "",
       this.#mode === "supervision" || this.#mode === "journal" || this.#mode === "sessions" ? "" : this.#mode === "overview" ? (this.#overview ? "" : this.#renderUnavailable("Synthèse indisponible pour ce contexte", ["summary_read"], "human-overview-access")) :
         isAdminMode(this.#mode) ? (this.#admin ? "" : this.#renderUnavailable({ memberships: "Utilisateurs indisponibles pour ce contexte", usage: "Quotas et usage indisponibles pour ce contexte",
-          configuration: "Configuration indisponible pour ce contexte" }[this.#mode], ADMIN_DESTINATIONS[this.#mode], `human-${this.#mode}-access`)) : this.#mode === "contexts" ? this.#renderContexts() : this.#mode === "resources" ? this.#renderResources() : this.#mode === "brokers" ? this.#renderBrokers() : this.#mode === "workers" ? this.#renderWorkers() : this.#mode === "federation" ? this.#renderFederation() : this.#renderEvents()];
+          configuration: "Configuration indisponible pour ce contexte" }[this.#mode], ADMIN_DESTINATIONS[this.#mode], `human-${this.#mode}-access`)) : this.#mode === "contexts" ? this.#renderContexts() : this.#mode === "resources" ? this.#renderResources() : this.#mode === "brokers" ? this.#renderBrokers() : this.#mode === "workers" ? this.#renderWorkers() : this.#renderEvents()];
     const live = this.#mode === "supervision" ? this.#supervision?.element : this.#mode === "journal" ? this.#journal?.element :
       this.#mode === "overview" ? this.#overview?.element : this.#mode === "sessions" ? this.#sessionsPage ?? undefined : isAdminMode(this.#mode) ? this.#admin?.view.element : undefined;
     if (live && live.parentElement === this.#page) {
@@ -957,22 +888,15 @@ export class HumanDashboard {
     if (this.#mode === "overview") { if (this.#overview) await this.#overview.refresh(); else await this.#loadIdentity(true); this.#render(); return; }
     if (this.#mode === "sessions") { await this.#sessionLaunch?.refresh(); await this.#sessionConversation?.refresh(); this.#render(); return; }
     if (isAdminMode(this.#mode)) { if (this.#admin) await this.#admin.view.refresh(); else await this.#loadIdentity(true); this.#render(); return; }
-    if (this.#mode === "federation" && this.#canFederation() && !this.#federationForbidden) {
-      await this.#loadFederation(undefined, false, true); return;
-    }
     if (this.#mode === "workers" && this.#canWorkers() && !this.#workerForbidden) {
       await this.#loadWorkers(undefined, undefined, false, true); return;
     }
     if (this.#mode === "brokers" && this.#canBrokers() && !this.#brokerForbidden) {
       await this.#loadBrokers(undefined, undefined, false, true); return;
     }
-    if (this.#resourceStreamAwaitingAccess()) { await this.#revalidateVisibleContext(true); return; }
-    const generation = this.#generation; const mode = this.#mode;
+    const mode = this.#mode;
     const success = mode === "resources" && this.#canResources() ? await this.#loadResources(undefined, undefined, true) :
       mode === "events" && this.#selection && this.#canEvents() ? await this.#loadEvents(undefined, undefined, true) : null;
-    if (success && !this.#closed && generation === this.#generation && mode === this.#mode && !this.#api.readBudgetStopped && this.#canResources()) {
-      this.#startStream(); return;
-    }
     if (success !== null || this.#closed) return;
     // A refused destination must regain a current offered context before another page read.
     this.#api.clearContext(); this.#purgeContext(this.#delegatedChange.phase === "unknown");
@@ -1010,7 +934,7 @@ export class HumanDashboard {
           this.#api.clearContext(); this.#purgeContext(); this.#mode = "contexts";
           this.#identityError = failure(error); this.#message = "Revalidation des accès refusée. Les données du contexte ont été retirées ; relisez vos accès.";
         } else {
-          this.#identityError = failure(error); this.#resources.stale = true; this.#events.stale = true; this.#brokers.stale = true; this.#workers.stale = true; this.#federation.stale = true;
+          this.#identityError = failure(error); this.#resources.stale = true; this.#events.stale = true; this.#brokers.stale = true; this.#workers.stale = true;
           this.#message = this.#context ? IDENTITY_REVALIDATION_FAILED + this.#identityError : this.#message;
         }
       }
@@ -1143,45 +1067,6 @@ export class HumanDashboard {
     if (label) { node.setAttribute("role", "group"); node.setAttribute("aria-label", label); }
     return node;
   }
-  async #loadFederation(position?: { leg: FederationLeg; cursor: string | null; history: (string | null)[] }, automatic = false, operatorRetry = false) {
-    if (!this.#canFederation() || this.#mode !== "federation" || this.#closed || this.#federation.loading || this.#federationForbidden ||
-      this.#api.readBudgetStopped && !operatorRetry || automatic && (document.visibilityState !== "visible" || Date.now() - this.#federationLastLaunch < 30000)) return;
-    const state = this.#federation; const generation = this.#generation; const request = this.#federationGeneration;
-    const positions = { ...this.#federationPositions, ...(position ? { [position.leg]: { cursor: position.cursor, history: [...position.history] } } : {}) };
-    this.#federationLastLaunch = Date.now(); state.loading = true; this.#render();
-    try {
-      const page = await this.#api.federationWorkers({ workerCursor: positions.workers.cursor, brokerCursor: positions.brokers.cursor }, this.#federationAbort.signal);
-      if (this.#closed || generation !== this.#generation || request !== this.#federationGeneration || this.#mode !== "federation" || !this.#canFederation()) return;
-      this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
-      // Publish both checked legs together. Neither a failed read nor a late callback moves one position alone.
-      this.#federationPositions = positions;
-      state.value = page; state.loadedAt = new Date().toISOString(); state.error = ""; state.stale = false;
-    } catch (error) {
-      if (this.#closed || generation !== this.#generation || request !== this.#federationGeneration || error instanceof HumanSuperseded) return;
-      if (error instanceof HumanApiError && error.status === 403) {
-        this.#purgeFederation(); this.#purgeWorkers(); this.#purgeBrokers();
-        this.#federationForbidden = true; this.#federationRefusal = failure(error); this.#federation.error = this.#federationRefusal; this.#federation.stale = true;
-      } else { state.error = failure(error); state.stale = true; }
-    } finally {
-      state.loading = false;
-      if (!this.#closed && generation === this.#generation && this.#mode === "federation") this.#render();
-    }
-  }
-  #renderFederation() {
-    const state = this.#federation;
-    const workers: ReadState<HumanWorkerPage> = { ...state, ...this.#federationPositions.workers, value: state.value?.workers ?? null };
-    const brokers: ReadState<HumanBrokerPage> = { ...state, ...this.#federationPositions.brokers, value: state.value?.brokers ?? null };
-    const description = el("div", "info-strip human-federation-coverage", icon("shield"), el("div", "",
-      badge("Couverture partielle", "amber"), el("p", "", "Source tenant_federation_registry · independent_snapshots · inventaire runtime inconnu."),
-      el("p", "", "Les deux registres sont évalués séparément. Chaque pagination relit les deux pages avec leurs positions et reçus propres. Aucun total du tenant ni snapshot global n’est déduit."),
-      el("p", "", "Les brokers enregistrés restent affichés sans worker associé sur la page courante. Un heartbeat non reçu, un bail périmé ou révoqué ne prouve ni absence d’activité, ni arrêt d’un worker, ni libération de quota.")));
-    return el("div", "human-federation", description,
-      this.#federationForbidden ? el("div", "control-error", el("p", "", this.#federationRefusal), action("Relire mes accès", "human-federation-access", () => this.#openView("contexts"))) :
-        state.error ? this.#error(state.error, () => { void this.#loadFederation(); }) : null,
-      this.#federationForbidden ? empty("Fédération interdite", "Les deux pages, détails et positions de lecture ont été retirés. Relisez vos accès puis sélectionnez un contexte actuellement autorisé.") :
-        el("div", "human-federation-registries", this.#renderWorkers(workers, true), this.#renderBrokers(brokers, true)),
-      el("p", "human-broker-footnote muted", "Chaque reçu durable décrit une lecture enregistrée ; il ne prouve ni livraison ni exécution. Une erreur refuse toute la nouvelle composition. Après une erreur de connexion, la dernière lecture autorisée reste datée et périmée jusqu’à une reprise réussie."));
-  }
   async #loadBrokers(cursor = this.#brokers.cursor, history = this.#brokers.history, automatic = false, operatorRetry = false) {
     if (!this.#canBrokers() || this.#mode !== "brokers" || this.#closed || this.#brokers.loading || this.#brokerForbidden ||
       this.#api.readBudgetStopped && !operatorRetry || automatic && (document.visibilityState !== "visible" || Date.now() - this.#brokerLastLaunch < 30000)) return;
@@ -1242,7 +1127,8 @@ export class HumanDashboard {
       broker ? el("p", "muted", `${brokerStateName[broker.state]} · incarnation courante ${broker.current_incarnation_id}`) : null,
       broker ? el("p", "muted", `Runtime ${value.runtime_kind} · correspondance ${value.runtime_matches ? "oui" : "non"} · dans le grant courant ${value.in_current_grant ? "oui" : "non"}`) : null);
   }
-  #renderWorkers(state = this.#workers, federation = false) {
+  #renderWorkers() {
+    const state = this.#workers;
     const table = el("table", "human-broker-table");
     table.append(el("caption", "", "Métadonnées du registre durable · cette page n’est ni un total du tenant ni un inventaire runtime complet."),
       el("thead", "", el("tr", "", ...["Worker / session déclarée", "État du contrôle", "Dernière observation runtime", "Associations historiques", "Réservation", "Détail"].map((title) => el("th", "", title)))));
@@ -1262,19 +1148,18 @@ export class HumanDashboard {
     return el("section", "panel human-broker-panel", el("div", "panel-heading", el("div", "", el("h2", "", "Registre des workers"),
       el("p", "", "Source : contrôle du tenant authentifié. Une référence de session déclarée n’attribue aucun propriétaire humain."))),
       this.#status(state), state.value ? el("p", "human-broker-evaluation muted", `Évaluation serveur : ${formatDate(state.value.evaluated_at, true)} · source tenant_worker_broker_registry · snapshot par page, pages successives vivantes.`) : null,
-      federation ? null : this.#workerForbidden ? el("div", "control-error", el("p", "", state.error), action("Relire mes accès", "human-worker-access", () => this.#openView("contexts"))) :
+      this.#workerForbidden ? el("div", "control-error", el("p", "", state.error), action("Relire mes accès", "human-worker-access", () => this.#openView("contexts"))) :
         state.error ? this.#error(state.error, () => { void this.#loadWorkers(); }) : null,
       !state.value ? empty(state.loading ? "Chargement des workers…" : "Workers inconnus", "La lecture doit réussir avant de conclure sur l’activité.") :
         !state.value.items.length ? empty("Aucun worker sur cette page", "Le registre n’a retourné aucune ligne pour cette lecture autorisée. L’inventaire runtime reste inconnu.") : scroll,
-      this.#pagination(state, (cursor, history) => { if (federation) void this.#loadFederation({ leg: "workers", cursor, history }); else void this.#loadWorkers(cursor, history); }, federation ? "human-federation-workers" : "human", federation ? "Pages des workers" : undefined),
+      this.#pagination(state, (cursor, history) => { void this.#loadWorkers(cursor, history); }),
       el("p", "human-broker-footnote muted", "Une date connue est une valeur interprétable fournie, sans preuve de chronologie cohérente ou de fin réelle. Aucune durée n’est calculée depuis ces dates. Une date inconnue reste distincte d’une valeur non fournie."),
       el("p", "human-broker-footnote muted", "Une association historique d’autorité peut être postérieure au fait worker ; elle ne prouve pas le broker physique ayant exécuté ou inspecté la session. Le bail du broker ne prouve aucun état du worker."),
       el("p", "human-broker-footnote muted", "Actualisation au plus toutes les 30 secondes lorsque cette vue est visible. Aucun flux worker implicite ni délai garanti de notification. La vue personnelle reste un écart obligatoire tant que sa chaîne d’attribution authentifiée manque."));
   }
   #showWorker(item: HumanWorker) {
-    const federation = this.#mode === "federation";
-    const page = federation ? this.#federation.value?.workers : this.#workers.value;
-    if (federation ? !this.#canFederation() || this.#federationForbidden : !this.#canWorkers() || this.#mode !== "workers" || this.#workerForbidden) return;
+    const page = this.#workers.value;
+    if (!this.#canWorkers() || this.#mode !== "workers" || this.#workerForbidden) return;
     if (!page?.items.some((row) => row.worker_id === item.worker_id)) return;
     this.#dialog?.close(); this.#dialog?.remove();
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -1301,18 +1186,16 @@ export class HumanDashboard {
       el("span", "mono", brokerAuthorityLabel(authority)),
       el("span", "muted", ` · ${authority.runtime_kind}`))));
   }
-  #renderBrokers(state = this.#brokers, federation = false) {
+  #renderBrokers() {
+    const state = this.#brokers;
     const table = el("table", "human-broker-table");
     const caption = el("caption", "", "Registre central du tenant · métadonnées enregistrées");
     const profiles = this.#api.readProfiles;
-    const owned = state.value?.profile === "human_broker_registry_owned_v1" || !federation && profiles?.broker_registry === "human_broker_registry_owned_v1";
-    const headers = ["Broker / incarnation", "État du bail", "Autorités déclarées", "Dernière réception observée", "Expiration", ...(owned ? ["Checkpoint déclaré"] : []), ...(federation ? ["Associations de la page workers"] : []), "Détails"].map((label) => {
+    const headers = ["Broker / incarnation", "État du bail", "Autorités déclarées", "Dernière réception observée", "Expiration", "Checkpoint déclaré", "Détails"].map((label) => {
       const cell = el("th", "", label); cell.scope = "col"; return cell;
     });
     table.append(caption, el("thead", "", el("tr", "", ...headers)), el("tbody", "", ...(state.value?.items ?? []).map((item, index) => {
       const heartbeat = item.last_heartbeat;
-      const associated = federation ? this.#federation.value?.workers.items.filter((worker) =>
-        worker.launch_broker.broker?.broker_id === item.broker_id || worker.observation_broker.broker?.broker_id === item.broker_id) ?? [] : [];
       return el("tr", "", el("td", "", el("p", "mono control-id", item.broker_id), el("p", "muted", "Incarnation courante"), el("p", "mono control-id", item.incarnation_id)),
         el("td", "", badge(brokerStateName[item.state], item.state === "current" ? "neutral" : "amber"),
           item.state === "stale" ? el("p", "muted", "Broker déconnecté possible · état runtime inconnu") : null,
@@ -1322,33 +1205,29 @@ export class HumanDashboard {
           heartbeat.incarnation_id !== item.incarnation_id ? badge("Heartbeat d’une ancienne incarnation", "amber") : null) : el("p", "muted", "Aucun heartbeat reçu dans le registre")),
         el("td", "", el("p", "muted", `Autorisation : ${formatBrokerDate(item.not_after, true)}`),
           heartbeat ? el("p", "muted", `Bail déclaré : ${formatBrokerDate(heartbeat.lease_expires_at, true)}`) : null),
-        owned ? el("td", "", el("p", "", checkpointLabel(item)), item.owned?.checkpoint.status === "received" ?
+        el("td", "", el("p", "", checkpointLabel(item)), item.owned?.checkpoint.status === "received" ?
           el("p", "muted", `Réception observée : ${formatBrokerDate(item.owned.checkpoint.received_at, true)} · couverture déclarée partielle`) :
-          el("p", "muted", "L’activité reste inconnue")) : null,
-        federation ? el("td", "", associated.length ? el("div", "human-federation-links", el("p", "muted", "Références historiques, sans preuve d’exécution par ce broker"),
-          ...associated.map((worker) => action(`Ouvrir le worker ${worker.worker_id}`, `federation-broker-${item.broker_id}-worker-${worker.worker_id}`, () => this.#showWorker(worker)))) :
-          el("p", "muted", "Aucune association dans la page workers · autres pages inconnues")) : null,
+          el("p", "muted", "L’activité reste inconnue")),
         el("td", "", action("Détails du broker", `broker-detail-${index}`, () => this.#showBroker(item))));
     })));
     const scroll = el("div", "human-broker-scroll", table); scroll.tabIndex = 0; scroll.setAttribute("role", "region"); scroll.setAttribute("aria-label", "Tableau des brokers enregistrés, défilement horizontal");
     return el("section", "panel human-broker-panel", el("div", "panel-heading", el("div", "", el("h2", "", "Registre des brokers"),
       el("p", "", "Source : registre central du tenant. Inventaire runtime inconnu ; aucun worker ni état de fonctionnement n’est déduit du bail."),
       el("p", "", "Lecture live paginée : les lignes peuvent changer entre deux pages. Le flux des ressources ne couvre pas ce registre."))),
-      owned ? el("div", "info-strip", badge("Couverture partielle", "amber"), el("p", "", `Profil human_broker_registry_owned_v1 annoncé par le contrôle. Heartbeats et checkpoints ont des fraîcheurs indépendantes. ${profiles?.worker_registry === "unavailable" ? "Registre des workers indisponible. " : ""}La fédération est indisponible. L’activité et l’inventaire runtime restent inconnus dans ce registre.`),
-        this.#brokerForbidden ? null : action("Relire mes accès", "human-owned-profile-access", () => this.#openView("contexts"))) : null,
-      this.#status(state, formatBrokerDate), state.value ? el("p", "human-broker-evaluation muted", `Évaluation serveur : ${formatBrokerDate(state.value.evaluated_at, true)} · source tenant_broker_registry · cohérence live_keyset${owned ? " · count_scope page : aucun total du tenant" : ""}.`) : null,
-      federation ? null : this.#brokerForbidden ? el("div", "control-error", el("p", "", state.error), action("Relire mes accès", "human-broker-access", () => this.#openView("contexts"))) :
+      el("div", "info-strip", badge("Couverture partielle", "amber"), el("p", "", `Profil human_broker_registry_owned_v1 annoncé par le contrôle. Heartbeats et checkpoints ont des fraîcheurs indépendantes. ${profiles?.worker_registry === "unavailable" ? "Registre des workers indisponible. " : ""}L’activité et l’inventaire runtime restent inconnus dans ce registre.`),
+        this.#brokerForbidden ? null : action("Relire mes accès", "human-owned-profile-access", () => this.#openView("contexts"))),
+      this.#status(state, formatBrokerDate), state.value ? el("p", "human-broker-evaluation muted", `Évaluation serveur : ${formatBrokerDate(state.value.evaluated_at, true)} · source tenant_broker_registry · cohérence live_keyset · count_scope page : aucun total du tenant.`) : null,
+      this.#brokerForbidden ? el("div", "control-error", el("p", "", state.error), action("Relire mes accès", "human-broker-access", () => this.#openView("contexts"))) :
         state.error ? this.#error(state.error, () => { void this.#loadBrokers(); }) : null,
       !state.value ? empty(state.loading ? "Chargement du registre…" : "Registre indisponible", this.#brokerForbidden ? "L’accès a été refusé. Les données, détails et positions de lecture ont été retirés." :
         "Une lecture réussie est nécessaire pour connaître les brokers enregistrés. L’inventaire runtime reste inconnu.") :
         !state.value.items.length ? empty(state.history.length ? "Fin de cette traversée live" : "Aucun broker enregistré à cette lecture", "Cette page décrit le registre à l’heure d’évaluation. L’inventaire runtime reste inconnu.") : scroll,
-      !federation && this.#brokerForbidden ? null : this.#pagination(state, (cursor, history) => { if (federation) void this.#loadFederation({ leg: "brokers", cursor, history }); else void this.#loadBrokers(cursor, history); }, federation ? "human-federation-brokers" : "human", federation ? "Pages des brokers" : undefined),
+      this.#brokerForbidden ? null : this.#pagination(state, (cursor, history) => { void this.#loadBrokers(cursor, history); }),
       el("p", "human-broker-footnote muted", "Actualisation automatique au plus toutes les 30 secondes lorsque cette vue est visible. Ce rythme ne garantit aucun délai de réponse, notification ou retrait des droits."));
   }
   #showBroker(item: HumanBroker) {
-    const federation = this.#mode === "federation";
-    const page = federation ? this.#federation.value?.brokers : this.#brokers.value;
-    if (federation ? !this.#canFederation() || this.#federationForbidden : this.#mode !== "brokers" || !this.#canBrokers() || this.#brokerForbidden) return;
+    const page = this.#brokers.value;
+    if (this.#mode !== "brokers" || !this.#canBrokers() || this.#brokerForbidden) return;
     if (!page?.items.some((row) => row.broker_id === item.broker_id)) return;
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.#dialog?.close(); this.#dialog?.remove();
@@ -1384,7 +1263,7 @@ export class HumanDashboard {
   }
   async #loadResources(cursor = this.#resources.cursor, history = this.#resources.history, operatorRetry = false) {
     if (!this.#canResources() || this.#mode !== "resources" || this.#closed || this.#resources.loading ||
-      this.#resourceStreamAwaitingAccess() || this.#api.readBudgetStopped && !operatorRetry) return;
+      this.#api.readBudgetStopped && !operatorRetry) return;
     const state = this.#resources; const generation = this.#generation; const invalidation = this.#invalidation;
     state.loading = true; this.#render();
     try {
@@ -1425,7 +1304,6 @@ export class HumanDashboard {
         this.#contentUnserved() ? "Contenu indisponible pour ce profil. Les droits accordés à vos ressources restent distincts de cette limite." :
           "Export indisponible pour ce profil. Les droits accordés à vos ressources restent distincts de cette limite.") : null,
       this.#status(state), state.error ? this.#error(state.error, () => { void this.#loadResources(); }) : "",
-      this.#streamError ? this.#error(this.#streamError, () => this.#startStream()) : "",
       !state.value ? empty(state.loading ? "Chargement des ressources…" : "Ressources inconnues", "La lecture doit réussir avant de conclure sur ce contexte.") :
         !state.value.items.length ? empty("Aucune ressource sur cette page", "Aucune ressource explicitement autorisée dans cette sélection. Une ancienne trace seule n’accorde aucun accès.") :
           el("div", "human-resource-list", ...state.value.items.map((item, index) => el("article", "human-resource-row",
@@ -1434,7 +1312,7 @@ export class HumanDashboard {
                 `Propriétaire OIDC : ${item.owner.subject} · ${item.owner.issuer}`), el("p", "mono", `Révision ${item.revision}`)),
             el("div", "human-resource-actions",
               action("Métadonnées", `resource-metadata-${index}`, () => this.#select(item, "metadata"), !this.#canEvents() || !item.permissions.metadata),
-              action("Contenu", `resource-content-${index}`, () => this.#select(item, "content"), this.#snapshotOnly() || !this.#canContent() || !item.permissions.metadata || !item.permissions.content),
+              action("Contenu", `resource-content-${index}`, () => this.#select(item, "content"), !this.#canContent() || !item.permissions.metadata || !item.permissions.content),
               this.#canReadConversation(item) ? action("Consulter le canal", `resource-conversation-${index}`, () => {
                 if (this.#mode === "resources" && this.#resources.value?.items.includes(item) && this.#canReadConversation(item))
                   this.#openView("sessions", item.resource.resource_id);
@@ -1447,25 +1325,26 @@ export class HumanDashboard {
   }
   #select(item: HumanResource, view: HumanView) {
     if (!this.#canResources() || !this.#canEvents() || this.#mode !== "resources" || !item.permissions.metadata ||
-      view === "content" && (!this.#canContent() || !item.permissions.content || this.#snapshotOnly())) return;
+      view === "content" && (!this.#canContent() || !item.permissions.content)) return;
     this.#selectionGeneration++; this.#selectionAbort.abort(); this.#selectionAbort = new AbortController();
-    this.#streamAbort.abort(); this.#exportAbort.abort(); this.#detailAbort.abort(); this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
+    this.#exportAbort.abort(); this.#detailAbort.abort(); this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
     if (this.#downloadUrl) URL.revokeObjectURL(this.#downloadUrl); this.#downloadUrl = null;
     this.#events = readState(); this.#exporting = false; this.#exportMessage = "";
     this.#selection = { item, view }; this.#mode = "events"; this.#message = "";
-    this.#render(); this.#startStream(); void this.#loadEvents();
+    this.#streamStatus = "Événements · lectures ponctuelles";
+    this.#render(); void this.#loadEvents();
   }
   #denySelection(message: string) {
     this.#selectionGeneration++; this.#selectionAbort.abort(); this.#selectionAbort = new AbortController();
-    this.#streamAbort.abort(); this.#exportAbort.abort(); this.#detailAbort.abort(); this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
+    this.#exportAbort.abort(); this.#detailAbort.abort(); this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
     if (this.#downloadUrl) URL.revokeObjectURL(this.#downloadUrl); this.#downloadUrl = null;
     this.#selection = null; this.#events = readState(); this.#exporting = false; this.#exportMessage = "";
-    this.#message = message; this.#mode = this.#canResources() ? "resources" : "contexts"; this.#render(); this.#startStream();
+    this.#message = message; this.#mode = this.#canResources() ? "resources" : "contexts"; this.#render();
   }
   async #loadEvents(cursor = this.#events.cursor, history = this.#events.history, operatorRetry = false) {
     const selection = this.#selection;
     if (!selection || this.#mode !== "events" || !this.#canEvents() || this.#closed || this.#events.loading ||
-      this.#resourceStreamAwaitingAccess() || this.#api.readBudgetStopped && !operatorRetry) return;
+      this.#api.readBudgetStopped && !operatorRetry) return;
     const state = this.#events; const generation = this.#generation; const selected = this.#selectionGeneration; const invalidation = this.#invalidation;
     state.loading = true; this.#render();
     try {
@@ -1487,7 +1366,7 @@ export class HumanDashboard {
     return el("section", "panel human-event-panel", el("div", "panel-heading", el("div", "", el("h2", "", `${kindName[selection.item.resource.kind]} · ${selection.view === "metadata" ? "Métadonnées" : "Contenu autorisé"}`),
       el("p", "mono control-id", selection.item.resource.resource_id),
       el("p", "", "Portée : cette ressource, dans le contexte sélectionné. Les événements proviennent du journal autorisé ; aucune chaîne complète ni observation runtime n’est déduite."))),
-      this.#status(state), this.#streamError ? this.#error(this.#streamError, () => this.#startStream()) : "",
+      this.#status(state),
       state.error ? this.#error(state.error, () => { void this.#loadEvents(); }) : "",
       state.error && selection.view === "content" ? el("div", "", el("p", "muted", "Le contenu n’a pas été lu. Vous pouvez demander les métadonnées depuis Ressources."),
         action("Revenir aux ressources", "human-content-resources", () => this.#openView("resources"))) : null,
@@ -1504,47 +1383,6 @@ export class HumanDashboard {
             action("Détails", `human-event-${index}`, () => { void this.#showEvent(item); }, !this.#canShowEvent(selection, item))))),
       this.#pagination(state, (next, previous) => { void this.#loadEvents(next, previous); }), this.#renderExport());
   }
-  #usesResourceStream() {
-    // The owned profile (it declares its read profiles) streams only from a sealed position, which the Journal's first
-    // page provides. These views start from the oldest event, so they read on demand there instead of replaying the
-    // whole authorized history batch after batch, each batch with its own durable receipt.
-    return can(this.#context, "events_stream") && !this.#snapshotOnly() && this.#identity?.read_profiles === undefined &&
-      (this.#mode === "resources" || this.#mode === "events");
-  }
-  #resourceStreamAwaitingAccess() { return this.#resourceStreamNeedsAccess && this.#usesResourceStream(); }
-  #startStream() {
-    this.#streamAbort.abort(); this.#streamError = "";
-    if (this.#snapshotOnly()) { this.#streamStatus = "Direct indisponible pour ce profil"; return; }
-    if (!this.#usesResourceStream() || this.#closed || this.#api.readBudgetStopped) return;
-    const hidden = document.visibilityState !== "visible";
-    if (hidden || this.#resourceStreamAwaitingAccess()) {
-      this.#resourceStreamNeedsAccess = true;
-      const status = hidden ? RESOURCE_STREAM_HIDDEN : "Flux suspendu · accès à relire";
-      if (this.#streamStatus !== status) { this.#streamStatus = status; this.#render(); }
-      return;
-    }
-    this.#streamAbort = new AbortController();
-    const generation = this.#generation; const selected = this.#selectionGeneration;
-    const mode = this.#mode;
-    const signal = this.#streamAbort.signal;
-    const selection = this.#selection ? { view: this.#selection.view, resource: this.#selection.item.resource } : { view: "metadata" as const };
-    void this.#api.listen(selection, signal, () => {
-      if (signal.aborted || this.#closed || generation !== this.#generation || selected !== this.#selectionGeneration || mode !== this.#mode || this.#api.readBudgetStopped) return;
-      this.#invalidation++; this.#resources.stale = true; this.#events.stale = true; this.#render(); this.#schedule();
-    }, (status) => {
-      if (signal.aborted || this.#closed || generation !== this.#generation || selected !== this.#selectionGeneration || mode !== this.#mode || this.#api.readBudgetStopped) return;
-      this.#streamStatus = ({ connecting: "Connexion au flux autorisé", live: "Flux autorisé connecté", retrying: "Flux déconnecté · reconnexion", closed: "Flux arrêté" })[status];
-      if (status === "retrying") { this.#resources.stale = true; this.#events.stale = true; }
-      this.#render();
-    }).catch((error: unknown) => {
-      if (signal.aborted || this.#closed || generation !== this.#generation || selected !== this.#selectionGeneration || error instanceof HumanSuperseded) return;
-      this.#streamStatus = "Flux déconnecté · lectures ponctuelles seulement";
-      if (this.#selection && error instanceof HumanApiError && ["permission_denied", "not_found"].includes(error.code)) {
-        this.#denySelection(error.message); this.#refreshActive(true); return;
-      }
-      this.#streamError = failure(error); this.#resources.stale = true; this.#events.stale = true; this.#render();
-    });
-  }
   #schedule() {
     if (this.#refreshTimer !== undefined || this.#closed || this.#api.readBudgetStopped || !this.#canResources() || !["resources", "events"].includes(this.#mode)) return;
     const generation = this.#generation; const mode = this.#mode;
@@ -1554,11 +1392,8 @@ export class HumanDashboard {
     }, 1000);
   }
   #canShowEvent(selection: { item: HumanResource; view: HumanView }, item: HumanEvent) {
-    const snapshot = this.#snapshotOnly();
-    const requiresCanonicalId = snapshot || this.#identity?.read_profiles?.broker_registry === "human_broker_registry_owned_v1";
     return this.#mode === "events" && this.#canEvents() && selection.item.permissions.metadata &&
-      !this.#api.readBudgetStopped && !this.#resourceStreamAwaitingAccess() &&
-      (!snapshot || selection.view === "metadata") && (!requiresCanonicalId || hasCanonicalEventId(item));
+      !this.#api.readBudgetStopped && hasCanonicalEventId(item);
   }
   async #showEvent(item: HumanEvent) {
     const selection = this.#selection;
@@ -1603,14 +1438,13 @@ export class HumanDashboard {
     return el("section", "human-export", el("h3", "", "Exporter cette sélection"),
       el("p", "muted", "JSON · ressource et projection affichées ci-dessus. Limites de cet onglet : 25 pages, 4 Mio, 60 secondes. Le fichier est proposé seulement à la fin de la sélection autorisée, avec ses reçus de lecture."),
       action(`Exporter ${this.#selection?.view === "content" ? "le contenu" : "les métadonnées"}`, "human-export", () => { void this.#export(); },
-        !covered || !offered || !permitted || this.#exporting || this.#resourceStreamAwaitingAccess()),
+        !covered || !offered || !permitted || this.#exporting),
       this.#exporting ? action("Annuler l’export", "human-export-cancel", () => this.#exportAbort.abort()) : null,
       !covered ? el("p", "muted", "Export indisponible pour ce profil, même lorsque le droit d’export est accordé.") : null,
       !offered && covered ? el("p", "muted", "Ce contexte n’offre pas l’opération events_export : aucun export n’est émis.") : null,
       !permitted ? el("p", "muted", "Le contrôle n’accorde pas le droit d’export pour cette ressource.") : null, status);
   }
   async #export() {
-    if (this.#snapshotOnly() || this.#resourceStreamAwaitingAccess()) return;
     const selection = this.#selection; if (!selection || this.#mode !== "events" || !this.#canEvents() || !this.#canExport() || !selection.item.permissions.export || this.#exporting || this.#api.readBudgetStopped) return;
     this.#exportAbort.abort(); this.#exportAbort = new AbortController(); const signal = this.#exportAbort.signal;
     const generation = this.#generation; const selected = this.#selectionGeneration;

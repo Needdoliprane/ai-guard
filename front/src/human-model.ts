@@ -5,9 +5,9 @@ export const CAPABILITIES = ["read_metadata", "read_content", "export", "read_te
   "read_broker_registry", "read_worker_registry", "approve_launch", "read_memberships", "read_configuration", "launch_session",
   "send_session_message", "approve_egress"] as const;
 export type Capability = typeof CAPABILITIES[number];
-/** Closed operation catalogue of a context, in the exact order the Rust control serves it (src/identity/operations.rs). */
+/** Closed native operation catalogue of a context, in the exact order the Rust control serves it (src/identity/operations.rs). */
 export const OPERATIONS = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream",
-  "summary_read", "brokers_read", "workers_read", "federation_read", "quota_read", "usage_read", "memberships_read",
+  "summary_read", "brokers_read", "workers_read", "quota_read", "usage_read", "memberships_read",
   "configuration_read", "memberships_manage", "grants_manage", "launch_approve", "session_launch_prepare", "session_launch",
   "session_message_send", "session_messages_read", "session_attribution_read", "egress_policies_read", "egress_attempts_read",
   "egress_grants_read", "egress_coverage_read", "egress_summary_read", "egress_grant_approve", "egress_grant_revoke"] as const;
@@ -16,11 +16,11 @@ export const OPERATION_PERMISSIONS = ["granted", "not_granted", "requires_admini
 export type OperationPermission = typeof OPERATION_PERMISSIONS[number];
 export const OPERATION_SCOPES = ["own_and_shared", "organization", "tenant"] as const;
 export type OperationScope = typeof OPERATION_SCOPES[number];
-export const OPERATION_AVAILABILITIES = ["available", "migration_required", "profile_unavailable", "not_in_this_build"] as const;
+export const OPERATION_AVAILABILITIES = ["available", "profile_unavailable", "not_in_this_build"] as const;
 export type OperationAvailability = typeof OPERATION_AVAILABILITIES[number];
 /**
  * What the control offers for one operation in one context. Permission (from the membership) and availability
- * (from this build, the source profile and the tenant store) stay two facts; a scope exists only for a grant.
+ * (from this build and the owned source profile) stay two facts; a scope exists only for a grant.
  * The entry describes the offer and authorizes nothing: every route revalidates the request.
  */
 export type HumanOperationAccess =
@@ -38,14 +38,14 @@ export interface HumanIdentity {
   version: 1; principal: Principal; display_name: string;
   authentication: { method: "local_credential" | "oidc_access_token"; credential_id: string; expires_at: string | null };
   contexts: HumanContext[]; contexts_complete: boolean;
-  /** A server wire profile, independent of the permissions of each context. Omitted by legacy controls. */
-  read_profiles?: HumanReadProfiles;
+  /** Required owned source wire profiles, independent of the permissions of each context. */
+  read_profiles: HumanReadProfiles;
 }
 export const OWNED_WORKER_PROFILE = "human_worker_registry_owned_v1";
 export interface HumanReadProfiles {
   broker_registry: "human_broker_registry_owned_v1";
   worker_registry: "unavailable" | typeof OWNED_WORKER_PROFILE;
-  federation_registry: "unavailable";
+  federation_registry?: "unavailable";
 }
 export interface ResourceRef { kind: ResourceKind; resource_id: string }
 export interface HumanResource {
@@ -76,7 +76,6 @@ export interface HumanBroker {
   granted_at: string; not_after: string; revoked_at: string | null;
   last_heartbeat: { incarnation_id: string; sequence: string; received_at: string; lease_expires_at: string;
     heartbeat_provenance: "declared"; reception_provenance: "observed" } | null;
-  /** Present only after validating the distinct owned wire profile. Never inferred from legacy metadata. */
   owned?: { clock_uncertain: boolean; lease_seconds: number; checkpoint: HumanOwnedBrokerCheckpoint };
 }
 export type HumanOwnedBrokerCheckpoint = {
@@ -90,7 +89,7 @@ export interface HumanBrokerPage {
   version: 1; context_id: string; authorization_version: string; source: "tenant_broker_registry";
   consistency: "live_keyset"; evaluated_at: string; runtime_inventory: "unknown"; items: HumanBroker[];
   has_more: boolean; next_cursor: string | null; read_receipt: ReadReceipt;
-  profile?: "human_broker_registry_owned_v1"; count_scope?: "page";
+  profile: "human_broker_registry_owned_v1"; count_scope: "page";
 }
 
 export class HumanContractError extends Error {
@@ -114,7 +113,7 @@ function timestamp(value: unknown): value is string {
 function revision(value: unknown): value is string {
   return typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) <= 18446744073709551615n;
 }
-function authorizationVersion(value: unknown): value is string { return typeof value === "string" && /^[0-9a-f]{64}$/.test(value); }
+export function authorizationVersion(value: unknown): value is string { return typeof value === "string" && /^[0-9a-f]{64}$/.test(value); }
 function principal(value: unknown): Principal {
   requireContract(object(value));
   if (value.kind === "human_local") {
@@ -132,26 +131,39 @@ function principal(value: unknown): Principal {
 function utf8Text(value: unknown, max: number): value is string {
   return typeof value === "string" && value.trim().length > 0 && new TextEncoder().encode(value).length <= max && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
 }
+function validateOperationEntry(entry: unknown, expected: string, mode: HumanContext["mode"]) {
+  requireContract(object(entry));
+  const granted = entry.permission === "granted";
+  closed(entry, granted ? ["operation", "permission", "scope", "availability"] : ["operation", "permission", "availability"]);
+  requireContract(entry.operation === expected &&
+    (OPERATION_PERMISSIONS as readonly unknown[]).includes(entry.permission) &&
+    (OPERATION_AVAILABILITIES as readonly unknown[]).includes(entry.availability) &&
+    (!granted || (OPERATION_SCOPES as readonly unknown[]).includes(entry.scope)) &&
+    (entry.permission !== "requires_administration" || mode === "personal") &&
+    (entry.permission !== "requires_personal" || mode === "administration"));
+  return { granted, permission: entry.permission as OperationPermission, scope: entry.scope as OperationScope | undefined,
+    availability: entry.availability as OperationAvailability };
+}
+const RETIRED_FEDERATION_INDEX = 8;
 /**
- * One entry per operation, in the closed wire order: a missing, extra, duplicated or reordered entry is a contract
- * break, never a partial catalogue. The scope exists exactly for a grant. A right held elsewhere names the other
- * mode, so it can only appear in the opposite one.
+ * One entry per native operation, in the closed wire order: a missing, extra, duplicated or reordered entry is a
+ * contract break, never a partial catalogue. A Rust build that still emits the retired unavailable `federation_read`
+ * slot at index 8 is validated strictly as `profile_unavailable` and omitted from the native list.
  */
 function operations(value: unknown, mode: HumanContext["mode"]): HumanOperationAccess[] {
-  requireContract(Array.isArray(value) && value.length === OPERATIONS.length);
-  return value.map((entry, index): HumanOperationAccess => {
-    requireContract(object(entry));
-    const granted = entry.permission === "granted";
-    closed(entry, granted ? ["operation", "permission", "scope", "availability"] : ["operation", "permission", "availability"]);
-    requireContract(entry.operation === OPERATIONS[index] &&
-      (OPERATION_PERMISSIONS as readonly unknown[]).includes(entry.permission) &&
-      (OPERATION_AVAILABILITIES as readonly unknown[]).includes(entry.availability) &&
-      (!granted || (OPERATION_SCOPES as readonly unknown[]).includes(entry.scope)) &&
-      (entry.permission !== "requires_administration" || mode === "personal") &&
-      (entry.permission !== "requires_personal" || mode === "administration"));
-    const operation = entry.operation as HumanOperation; const availability = entry.availability as OperationAvailability;
-    return granted ? { operation, permission: "granted", scope: entry.scope as OperationScope, availability } :
-      { operation, permission: entry.permission as Exclude<OperationPermission, "granted">, availability };
+  requireContract(Array.isArray(value));
+  let entries = value;
+  if (value.length === OPERATIONS.length + 1) {
+    const retired = validateOperationEntry(value[RETIRED_FEDERATION_INDEX], "federation_read", mode);
+    requireContract(retired.availability === "profile_unavailable");
+    entries = [...value.slice(0, RETIRED_FEDERATION_INDEX), ...value.slice(RETIRED_FEDERATION_INDEX + 1)];
+  }
+  requireContract(entries.length === OPERATIONS.length);
+  return entries.map((entry, index): HumanOperationAccess => {
+    const operation = OPERATIONS[index]!;
+    const checked = validateOperationEntry(entry, operation, mode);
+    return checked.granted ? { operation, permission: "granted", scope: checked.scope!, availability: checked.availability } :
+      { operation, permission: checked.permission as Exclude<OperationPermission, "granted">, availability: checked.availability };
   });
 }
 function resource(value: unknown): ResourceRef {
@@ -162,16 +174,15 @@ export function parseHumanIdentity(value: unknown): HumanIdentity {
   requireContract(object(value) && value.version === 1 && boundedText(value.display_name, 256) && object(value.authentication) &&
     ["local_credential", "oidc_access_token"].includes(String(value.authentication.method)) && uuid(value.authentication.credential_id) &&
     (value.authentication.expires_at === null || timestamp(value.authentication.expires_at)) && Array.isArray(value.contexts) && value.contexts.length <= 1000 &&
-    typeof value.contexts_complete === "boolean");
-  let profiles: HumanReadProfiles | undefined;
-  if (Object.hasOwn(value, "read_profiles")) {
-    const wire = value.read_profiles;
-    closed(wire, ["broker_registry", "worker_registry", "federation_registry"]);
-    const { broker_registry, worker_registry, federation_registry } = wire;
-    requireContract(broker_registry === "human_broker_registry_owned_v1" &&
-      (worker_registry === "unavailable" || worker_registry === OWNED_WORKER_PROFILE) && federation_registry === "unavailable");
-    profiles = { broker_registry, worker_registry, federation_registry };
-  }
+    typeof value.contexts_complete === "boolean" && Object.hasOwn(value, "read_profiles"));
+  const wire = value.read_profiles;
+  const hasRetiredFederation = object(wire) && Object.hasOwn(wire, "federation_registry");
+  closed(wire, hasRetiredFederation ? ["broker_registry", "worker_registry", "federation_registry"] : ["broker_registry", "worker_registry"]);
+  const { broker_registry, worker_registry, federation_registry } = wire;
+  requireContract(broker_registry === "human_broker_registry_owned_v1" &&
+    (worker_registry === "unavailable" || worker_registry === OWNED_WORKER_PROFILE) &&
+    (!hasRetiredFederation || federation_registry === "unavailable"));
+  const profiles: HumanReadProfiles = { broker_registry, worker_registry, ...(hasRetiredFederation ? { federation_registry: "unavailable" as const } : {}) };
   const seen = new Set<string>();
   const contexts = value.contexts.map((item): HumanContext => {
     requireContract(object(item) && opaque(item.id) && !seen.has(item.id) && boundedText(item.tenant_id, 128) &&
@@ -186,20 +197,16 @@ export function parseHumanIdentity(value: unknown): HumanIdentity {
       authorization_version: item.authorization_version, expires_at: item.expires_at, capabilities: item.capabilities as Capability[],
       operations: operations(item.operations, mode) };
   });
-  // These availability facts agree in every context, independently of its permissions.
-  if (profiles) {
-    const workerAvailability = profiles.worker_registry === OWNED_WORKER_PROFILE ? "available" : "profile_unavailable";
-    requireContract(contexts.every((context) => context.operations.every((entry) =>
-      (entry.operation !== "workers_read" || entry.availability === workerAvailability) &&
-      (entry.operation !== "federation_read" || entry.availability === "profile_unavailable"))));
-  }
+  // Worker registry availability agrees with the declared owned profile in every context.
+  const workerAvailability = profiles.worker_registry === OWNED_WORKER_PROFILE ? "available" : "profile_unavailable";
+  requireContract(contexts.every((context) => context.operations.every((entry) =>
+    entry.operation !== "workers_read" || entry.availability === workerAvailability)));
   const authenticatedPrincipal = principal(value.principal);
   requireContract((value.authentication.method === "local_credential" && authenticatedPrincipal.kind === "human_local") ||
     (value.authentication.method === "oidc_access_token" && authenticatedPrincipal.kind === "human_oidc" && timestamp(value.authentication.expires_at)));
   return { version: 1, principal: authenticatedPrincipal, display_name: value.display_name,
     authentication: { method: value.authentication.method as HumanIdentity["authentication"]["method"], credential_id: value.authentication.credential_id, expires_at: value.authentication.expires_at as string | null },
-    contexts, contexts_complete: value.contexts_complete,
-    ...(profiles ? { read_profiles: profiles } : {}) };
+    contexts, contexts_complete: value.contexts_complete, read_profiles: profiles };
 }
 function page<T>(value: unknown, parse: (item: unknown) => T, streaming = false): HumanPage<T> {
   requireContract(object(value) && value.version === 1 && opaque(value.context_id) && authorizationVersion(value.authorization_version) &&
@@ -286,30 +293,24 @@ export function humanUrl(endpoint: "resources" | "events" | "export" | "stream",
   return `/api/v1/human/${endpoint}?${query}`;
 }
 
-/** Newest-first read. The explicit owned metadata profile has no live cursor. */
+/** Newest-first read. The first page carries the sealed `live_cursor` that opens the live stream without replay. */
 export interface HumanRecentEventPage {
   version: 1; context_id: string; authorization_version: string; view: HumanView; order: "newest_first"; coverage: "authorized_selection";
   items: HumanEvent[]; has_more: boolean; next_cursor: string | null; live_cursor: string | null; read_receipt: ReadReceipt;
-  /** Current owned metadata coverage, never a permission or a generic server capability. */
-  stream_mode?: "snapshot_only";
 }
 export function parseHumanRecentEventPage(value: unknown, first: boolean): HumanRecentEventPage {
-  const snapshot = object(value) && Object.hasOwn(value, "stream_mode");
-  closed(value, ["version", "context_id", "authorization_version", "view", "order", "coverage", "items", "has_more", "next_cursor", "live_cursor", "read_receipt", ...(snapshot ? ["stream_mode"] : [])]);
-  requireContract(!snapshot || value.stream_mode === "snapshot_only");
+  closed(value, ["version", "context_id", "authorization_version", "view", "order", "coverage", "items", "has_more", "next_cursor", "live_cursor", "read_receipt"]);
   requireContract(value.version === 1 && opaque(value.context_id) && authorizationVersion(value.authorization_version) &&
     ["metadata", "content"].includes(String(value.view)) && value.order === "newest_first" && value.coverage === "authorized_selection" &&
     Array.isArray(value.items) && value.items.length <= HUMAN_MAX_PAGE_LIMIT && typeof value.has_more === "boolean" &&
     (value.next_cursor === null || opaque(value.next_cursor)) && value.has_more === (value.next_cursor !== null) &&
-    (snapshot ? value.view === "metadata" && value.live_cursor === null :
-      first ? opaque(value.live_cursor) && value.live_cursor !== value.next_cursor : value.live_cursor === null));
+    (first ? opaque(value.live_cursor) && value.live_cursor !== value.next_cursor : value.live_cursor === null));
   closed(value.read_receipt, ["request_id", "audit_event_id", "received_at"]);
   requireContract(uuid(value.read_receipt.request_id) && uuid(value.read_receipt.audit_event_id) && timestamp(value.read_receipt.received_at));
   const view = value.view as HumanView;
   const items = value.items.map((item) => parseHumanEvent(item, view));
   requireContract(new Set(items.map((item) => item.metadata.id)).size === items.length);
   return { version: 1, context_id: value.context_id, authorization_version: value.authorization_version, view, order: "newest_first", coverage: "authorized_selection",
-    ...(snapshot ? { stream_mode: "snapshot_only" as const } : {}),
     items, has_more: value.has_more, next_cursor: value.next_cursor as string | null, live_cursor: value.live_cursor as string | null,
     read_receipt: { request_id: value.read_receipt.request_id, audit_event_id: value.read_receipt.audit_event_id, received_at: value.read_receipt.received_at } };
 }
@@ -320,60 +321,15 @@ export function humanRecentEventsUrl(selection: HumanSelection): string {
 function closed(value: unknown, fields: string[]): asserts value is Record<string, unknown> {
   requireContract(object(value) && Object.keys(value).length === fields.length && fields.every((field) => Object.hasOwn(value, field)));
 }
-function brokerUuid(value: unknown): value is string {
+export function brokerUuid(value: unknown): value is string {
   return uuid(value) && value === value.toLowerCase() && value !== "00000000-0000-0000-0000-000000000000";
 }
-function brokerRevision(value: unknown, positive = false): value is string {
+export function brokerRevision(value: unknown, positive = false): value is string {
   return typeof value === "string" && /^(0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n && (!positive || value !== "0");
 }
-function brokerAuthorityId(value: unknown): value is string {
+export function brokerAuthorityId(value: unknown): value is string {
   // BrokerAuthorityV1 allows non-empty whitespace IDs; do not apply profile/principal trimming rules here.
   return typeof value === "string" && value.length > 0 && new TextEncoder().encode(value).length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
-}
-/** Registry metadata has its own closed projection; resource ACL coverage does not apply. */
-export function parseHumanBrokerPage(value: unknown, validateRegistryTime: (value: unknown) => value is string = timestamp): HumanBrokerPage {
-  closed(value, ["version", "context_id", "authorization_version", "source", "consistency", "evaluated_at", "runtime_inventory", "items", "has_more", "next_cursor", "read_receipt"]);
-  requireContract(value.version === 1 && opaque(value.context_id) && authorizationVersion(value.authorization_version) &&
-    value.source === "tenant_broker_registry" && value.consistency === "live_keyset" && validateRegistryTime(value.evaluated_at) &&
-    value.runtime_inventory === "unknown" && Array.isArray(value.items) && value.items.length <= 100 &&
-    typeof value.has_more === "boolean" && (value.next_cursor === null || opaque(value.next_cursor)) && value.has_more === (value.next_cursor !== null));
-  closed(value.read_receipt, ["request_id", "audit_event_id", "received_at"]);
-  requireContract(brokerUuid(value.read_receipt.request_id) && brokerUuid(value.read_receipt.audit_event_id) && validateRegistryTime(value.read_receipt.received_at));
-  const items = value.items.map((item): HumanBroker => {
-    closed(item, ["broker_id", "incarnation_id", "grant_revision", "heartbeat_revision", "state", "authorities", "granted_at", "not_after", "revoked_at", "last_heartbeat"]);
-    requireContract(brokerUuid(item.broker_id) && brokerUuid(item.incarnation_id) && brokerRevision(item.grant_revision, true) &&
-      brokerRevision(item.heartbeat_revision) && ["unseen", "current", "stale", "expired", "revoked", "clock_uncertain"].includes(String(item.state)) &&
-      validateRegistryTime(item.granted_at) && validateRegistryTime(item.not_after) && (item.revoked_at === null || validateRegistryTime(item.revoked_at)) &&
-      Array.isArray(item.authorities) && item.authorities.length >= 1 && item.authorities.length <= 16);
-    const authorities = item.authorities.map((authority): HumanBroker["authorities"][number] => {
-      closed(authority, ["authority_id", "runtime_kind", "authority_id_redacted"]);
-      requireContract(typeof authority.authority_id_redacted === "boolean" && ["docker", "podman", "kubernetes"].includes(String(authority.runtime_kind)) &&
-        (authority.authority_id_redacted === true ? authority.authority_id === null : authority.authority_id_redacted === false && brokerAuthorityId(authority.authority_id)));
-      return { authority_id: authority.authority_id as string | null, runtime_kind: authority.runtime_kind as HumanBroker["authorities"][number]["runtime_kind"], authority_id_redacted: authority.authority_id_redacted };
-    });
-    let heartbeat: HumanBroker["last_heartbeat"] = null;
-    if (item.last_heartbeat !== null) {
-      closed(item.last_heartbeat, ["incarnation_id", "sequence", "received_at", "lease_expires_at", "heartbeat_provenance", "reception_provenance"]);
-      const h = item.last_heartbeat;
-      requireContract(brokerUuid(h.incarnation_id) && brokerRevision(h.sequence, true) && validateRegistryTime(h.received_at) && validateRegistryTime(h.lease_expires_at) &&
-        h.heartbeat_provenance === "declared" && h.reception_provenance === "observed");
-      heartbeat = { incarnation_id: h.incarnation_id, sequence: h.sequence, received_at: h.received_at, lease_expires_at: h.lease_expires_at,
-        heartbeat_provenance: "declared", reception_provenance: "observed" };
-    }
-    return { broker_id: item.broker_id, incarnation_id: item.incarnation_id, grant_revision: item.grant_revision,
-      heartbeat_revision: item.heartbeat_revision, state: item.state as HumanBroker["state"], authorities,
-      granted_at: item.granted_at, not_after: item.not_after, revoked_at: item.revoked_at as string | null, last_heartbeat: heartbeat };
-  });
-  requireContract(new Set(items.map((item) => item.broker_id)).size === items.length);
-  return { version: 1, context_id: value.context_id, authorization_version: value.authorization_version, source: "tenant_broker_registry",
-    consistency: "live_keyset", evaluated_at: value.evaluated_at, runtime_inventory: "unknown", items,
-    has_more: value.has_more, next_cursor: value.next_cursor as string | null,
-    read_receipt: { request_id: value.read_receipt.request_id, audit_event_id: value.read_receipt.audit_event_id, received_at: value.read_receipt.received_at } };
-}
-export function humanBrokersUrl(cursor: string | null = null, limit?: number): string {
-  const query = new URLSearchParams({ limit: pageLimit(limit) });
-  if (cursor !== null) { requireContract(opaque(cursor)); query.set("cursor", cursor); }
-  return `/api/v1/human/brokers?${query}`;
 }
 
 export interface HumanWorkerAssociation {
@@ -403,8 +359,7 @@ export interface HumanWorkerPage {
 function workerUuid(value: unknown): value is string {
   return uuid(value) && value === value.toLowerCase();
 }
-/** Rust emits UTC with nanoseconds. Validate the calendar without Date.parse,
- * which cannot represent every RFC3339 value accepted by the historical Store. */
+/** Rust emits UTC with nanoseconds. Validate the calendar without Date.parse. */
 function canonicalWorkerTime(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const match = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)\.\d{9}Z$/.exec(value);
@@ -490,24 +445,3 @@ export function humanWorkersUrl(cursor: string | null = null, limit?: number): s
 }
 
 export const HUMAN_REGISTRY_PAGE_BYTES = 256 * 1024;
-export const HUMAN_FEDERATION_PAGE_BYTES = 2 * HUMAN_REGISTRY_PAGE_BYTES + 4096;
-export interface HumanFederationWorkerPage {
-  version: 1; source: "tenant_federation_registry"; consistency: "independent_snapshots";
-  coverage: "partial"; runtime_inventory: "unknown"; workers: HumanWorkerPage; brokers: HumanBrokerPage;
-}
-export interface HumanFederationSelection { workerCursor?: string | null; brokerCursor?: string | null; workerLimit?: number; brokerLimit?: number }
-export function parseHumanFederationWorkerPage(value: unknown): HumanFederationWorkerPage {
-  closed(value, ["version", "source", "consistency", "coverage", "runtime_inventory", "workers", "brokers"]);
-  requireContract(value.version === 1 && value.source === "tenant_federation_registry" && value.consistency === "independent_snapshots" &&
-    value.coverage === "partial" && value.runtime_inventory === "unknown");
-  // Both projections must decode before any part of the composition can be published.
-  const workers = parseHumanWorkerPage(value.workers); const brokers = parseHumanBrokerPage(value.brokers);
-  for (const page of [workers, brokers]) requireContract(new TextEncoder().encode(JSON.stringify(page)).byteLength <= HUMAN_REGISTRY_PAGE_BYTES);
-  return { version: 1, source: "tenant_federation_registry", consistency: "independent_snapshots", coverage: "partial", runtime_inventory: "unknown", workers, brokers };
-}
-export function humanFederationWorkersUrl(selection: HumanFederationSelection = {}): string {
-  const query = new URLSearchParams({ worker_limit: pageLimit(selection.workerLimit), broker_limit: pageLimit(selection.brokerLimit) });
-  if (selection.workerCursor != null) { requireContract(opaque(selection.workerCursor)); query.set("worker_cursor", selection.workerCursor); }
-  if (selection.brokerCursor != null) { requireContract(opaque(selection.brokerCursor)); query.set("broker_cursor", selection.brokerCursor); }
-  return `/api/v1/human/federation/workers?${query}`;
-}

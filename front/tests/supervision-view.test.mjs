@@ -3,7 +3,7 @@ import { register } from "node:module";
 import { test } from "node:test";
 import { HumanApiError } from "../src/human-api.ts";
 import { OWNED_WORKER_PROFILE } from "../src/human-model.ts";
-import { formatDate } from "../src/model.ts";
+import { formatDate } from "../src/format.ts";
 import { catalogue, tenantScope } from "./human-fixtures.mjs";
 import { installNodes } from "./session-dom-fixture.mjs";
 import { adminContext, broker, brokerId, brokersPage, fleetWorker, registered, workersPage } from "./supervision-fixtures.mjs";

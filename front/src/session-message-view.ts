@@ -5,7 +5,7 @@
 // the destination comes from a current conversation read. queued, transmitted, acknowledged and unknown are
 // shown distinctly, and none is presented as the instruction being executed.
 import { button, el } from "./dom.ts";
-import { formatDate } from "./model.ts";
+import { formatDate } from "./format.ts";
 import { HumanSuperseded, type HumanApiClient } from "./human-api.ts";
 import { HumanContractError, type HumanContext } from "./human-model.ts";
 import { CONTENT_PROBLEM_TEXT, MESSAGE_NOT_EXECUTED, MESSAGE_STATUS_BADGE, MESSAGE_STATUS_TEXT, MESSAGE_UNKNOWN_WARNING,

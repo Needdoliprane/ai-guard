@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { saveBrowserFailure } from "./browser_failure.mjs";
-import { installBrowserGuard } from "./browser_live.mjs";
+import { installBrowserGuard } from "./browser_guard.mjs";
 
 const scenario = process.env.AI_GUARD_ADMIN360_SCENARIO || "all";
 const phases = ["profiles", "keyboard", "states", "broker", "rights", "revoked"];
@@ -107,7 +107,6 @@ const isReply = (answer, path) => answer.request().method() === "GET" && new URL
 /** Signs in, waits for the contexts, and returns the identity the control served. */
 const login = async (account) => {
   await page.goto(ready.dashboard);
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(accounts[account]);
   const [answer] = await Promise.all([page.waitForResponse((reply) => isReply(reply, "/api/v1/human/identity")), button("Ouvrir mon espace").click()]);
   assert.equal(answer.status(), 200, `${account}: identity read`);
@@ -128,7 +127,6 @@ const LEDGER_LINKS = { memberships: ["Ouvrir les utilisateurs", "Utilisateurs"],
   quota: ["Ouvrir quotas et usage", "Quotas et usage"], usage: ["Ouvrir quotas et usage", "Quotas et usage"] };
 const NO_DETAIL = "Aucune vue détaillée offerte";
 const UNAVAILABLE = ["Indisponible pour le profil de sources adopté : rien n’est lu ni déduit.",
-  "Indisponible : la base attend une migration explicite de l’opérateur. L’état reste inconnu.",
   "Indisponible : le registre dépasse le budget de lecture de cette synthèse. Ouvrez la vue exacte."];
 const summaryReady = async () => {
   await page.locator('.ov[data-state="ready"]').waitFor({ timeout: WAIT });

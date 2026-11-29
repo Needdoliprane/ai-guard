@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHumanIdentity, parseResourcePage, parseHumanEventPage, humanUrl } from "../src/human-model.ts";
 import * as humanModel from "../src/human-model.ts";
-import { broker, brokerPage, brokerIdentity, catalogue, event, own, tenantScope, OPERATION_ORDER } from "./human-fixtures.mjs";
+import { brokerIdentity, catalogue, event, nativeReadProfiles, own, tenantScope, OPERATION_ORDER } from "./human-fixtures.mjs";
 
 const uuid = "00000000-0000-4000-8000-000000000001";
 const principal = { kind: "human_local", installation_id: uuid, account_id: uuid };
+const read_profiles = nativeReadProfiles();
 const context = { id: "signed-context-a", tenant_id: "tenant-a", organization_scope: "organization-a", mode: "personal",
   capabilities: ["read_metadata"], membership_revision: "1", authorization_version: "a".repeat(64), expires_at: "2099-01-01T00:00:00Z",
   operations: catalogue({ resources_read: own, events_read_metadata: own, events_stream: own, summary_read: own }) };
@@ -14,7 +15,7 @@ const envelope = { version: 1, context_id: context.id, authorization_version: co
   read_receipt: { request_id: uuid, audit_event_id: uuid, received_at: "2026-11-01T12:00:00Z" } };
 
 test("l’identité conserve une version d’autorisation opaque et la révision propre d’appartenance", () => {
-  const identity = { version: 1, principal, display_name: "Alice", authentication: { method: "local_credential", credential_id: uuid, expires_at: null }, contexts: [context], contexts_complete: true };
+  const identity = { version: 1, principal, display_name: "Alice", authentication: { method: "local_credential", credential_id: uuid, expires_at: null }, contexts: [context], contexts_complete: true, read_profiles };
   assert.equal(parseHumanIdentity(identity).contexts[0].authorization_version, "a".repeat(64));
   for (const bad of [1, "01", "18446744073709551616", "g".repeat(64)])
     assert.throws(() => parseHumanIdentity({ ...identity, contexts: [{ ...context, authorization_version: bad }] }), /Contrat/);
@@ -28,7 +29,7 @@ test("un contexte garde chaque capacité que le contrôle peut accorder et refus
     "read_broker_registry", "read_worker_registry", "approve_launch", "read_memberships", "read_configuration",
     "launch_session", "send_session_message", "approve_egress"];
   const identity = { version: 1, principal, display_name: "Alice", authentication: { method: "local_credential", credential_id: uuid, expires_at: null },
-    contexts: [{ ...context, mode: "administration", capabilities: all }], contexts_complete: true };
+    contexts: [{ ...context, mode: "administration", capabilities: all }], contexts_complete: true, read_profiles };
   assert.deepEqual(parseHumanIdentity(identity).contexts[0].capabilities, all);
   for (const bad of [[...all, "read_everything"], ["admin"], ["read_metadata", "read_metadata"]])
     assert.throws(() => parseHumanIdentity({ ...identity, contexts: [{ ...context, capabilities: bad }] }), /Contrat/);
@@ -36,7 +37,7 @@ test("un contexte garde chaque capacité que le contrôle peut accorder et refus
 
 test("le catalogue d’opérations d’un contexte est conservé entrée par entrée, sans portée hors accord", () => {
   const identity = { version: 1, principal, display_name: "Alice", authentication: { method: "local_credential", credential_id: uuid, expires_at: null },
-    contexts: [context], contexts_complete: true };
+    contexts: [context], contexts_complete: true, read_profiles };
   const parsed = parseHumanIdentity(identity).contexts[0].operations;
   assert.deepEqual(parsed, context.operations);
   assert.deepEqual(parsed.map((entry) => entry.operation), OPERATION_ORDER);
@@ -47,17 +48,24 @@ test("le catalogue d’opérations d’un contexte est conservé entrée par ent
   assert.equal(parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: personal }] }).contexts[0].operations[6].permission, "requires_administration");
   const administration = catalogue({ brokers_read: tenantScope, session_launch: ["requires_personal"] });
   const admin = parseHumanIdentity({ ...identity, contexts: [{ ...context, mode: "administration", operations: administration }] }).contexts[0].operations;
-  assert.deepEqual(admin[17], { operation: "session_launch", permission: "requires_personal", availability: "not_in_this_build" });
-  for (const availability of ["migration_required", "profile_unavailable", "not_in_this_build"])
-    assert.equal(parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: catalogue({ workers_read: ["not_granted", null, availability] }) }] })
-      .contexts[0].operations[7].availability, availability);
+  assert.deepEqual(admin.find((entry) => entry.operation === "session_launch"), { operation: "session_launch", permission: "requires_personal", availability: "not_in_this_build" });
+  for (const availability of ["profile_unavailable", "not_in_this_build"]) {
+    assert.equal(parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: catalogue({ quota_read: ["not_granted", null, availability] }) }] })
+      .contexts[0].operations.find((entry) => entry.operation === "quota_read").availability, availability);
+  }
+  assert.throws(() => parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: catalogue({ quota_read: ["not_granted", null, "migration_required"] }) }] }), /Contrat/);
+  // Transitional wire guard: a retired unavailable federation_read slot at index 8 is stripped; an available one is rejected.
+  const retired = [...context.operations.slice(0, 8), { operation: "federation_read", permission: "not_granted", availability: "profile_unavailable" }, ...context.operations.slice(8)];
+  assert.deepEqual(parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: retired }] }).contexts[0].operations, context.operations);
+  const availableRetired = [...context.operations.slice(0, 8), { operation: "federation_read", permission: "granted", scope: "tenant", availability: "available" }, ...context.operations.slice(8)];
+  assert.throws(() => parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: availableRetired }] }), /Contrat/);
 });
 
 test("un catalogue d’opérations absent, incomplet, réordonné ou ouvert est une rupture de contrat", () => {
   const { operations: _removed, ...withoutOperations } = context;
   const identity = (operations, mode = "personal") => ({ version: 1, principal, display_name: "Alice",
     authentication: { method: "local_credential", credential_id: uuid, expires_at: null },
-    contexts: [{ ...withoutOperations, mode, ...(operations === undefined ? {} : { operations }) }], contexts_complete: true });
+    contexts: [{ ...withoutOperations, mode, ...(operations === undefined ? {} : { operations }) }], contexts_complete: true, read_profiles });
   const valid = () => structuredClone(context.operations);
   const edited = (change) => { const list = valid(); change(list); return list; };
   const bad = [
@@ -126,7 +134,7 @@ test("un propriétaire OIDC invalide ou une identité de contrôle ne deviennent
 
 test("un propriétaire OIDC ne permet pas de se connecter avec une identité ou une méthode SSO non intégrée", () => {
   const identity = { version: 1, principal, display_name: "Alice locale",
-    authentication: { method: "local_credential", credential_id: uuid, expires_at: null }, contexts: [context], contexts_complete: true };
+    authentication: { method: "local_credential", credential_id: uuid, expires_at: null }, contexts: [context], contexts_complete: true, read_profiles };
   assert.deepEqual(parseHumanIdentity(identity).principal, principal);
   const oidc = { kind: "human_oidc", issuer: "https://identity.example.test/realms/a", subject: "user-1" };
   assert.throws(() => parseHumanIdentity({ ...identity, principal: oidc }), /Contrat/);
@@ -181,40 +189,4 @@ test("la capacité broker reste explicite et ne donne aucune autre capacité", (
   assert.deepEqual(parseHumanIdentity(brokerIdentity()).contexts[0].capabilities, ["read_broker_registry"]);
   const supplied = brokerIdentity(); supplied.contexts[0].capabilities.push("invented_capability");
   assert.throws(() => parseHumanIdentity(supplied), /Contrat/);
-});
-
-test("le registre broker valide une projection fermée sans perte de précision", () => {
-  assert.equal(typeof humanModel.parseHumanBrokerPage, "function", "Le registre a son parseur distinct");
-  const parsed = humanModel.parseHumanBrokerPage(brokerPage());
-  assert.deepEqual(parsed, brokerPage());
-  assert.equal(parsed.items[0].grant_revision, "9223372036854775807");
-  assert.equal(humanModel.parseHumanBrokerPage(brokerPage([])).items.length, 0);
-  assert.equal(humanModel.parseHumanBrokerPage(brokerPage([broker({ last_heartbeat: null, state: "unseen" })])).items[0].last_heartbeat, null);
-  const masked = broker({ authorities: [{ authority_id: null, authority_id_redacted: true, runtime_kind: "kubernetes" }] });
-  assert.deepEqual(humanModel.parseHumanBrokerPage(brokerPage([masked])).items[0], masked);
-  const mutations = [
-    (p) => { p.credential_id = uuid; }, (p) => { p.coverage = "authorized_selection"; },
-    (p) => { delete p.source; }, (p) => { p.runtime_inventory = "complete"; },
-    (p) => { p.consistency = "snapshot"; }, (p) => { p.items[0].grant = {}; },
-    (p) => { p.items[0].digest = "canary"; }, (p) => { p.items[0].broker_id = "00000000-0000-0000-0000-000000000000"; },
-    (p) => { p.items[0].incarnation_id = p.items[0].incarnation_id.toUpperCase().replace("00000000", "ABCDEFAB"); },
-    (p) => { p.items[0].grant_revision = "9223372036854775808"; }, (p) => { p.items[0].heartbeat_revision = 2; },
-    (p) => { p.items[0].grant_revision = "0"; }, (p) => { p.items[0].last_heartbeat.sequence = "0"; },
-    (p) => { p.items[0].last_heartbeat.sequence = "01"; }, (p) => { p.items[0].state = "healthy"; },
-    (p) => { p.items[0].authorities[0].authority_id_redacted = true; },
-    (p) => { p.items[0].authorities[0].authority_id = null; },
-    (p) => { p.items[0].authorities[0].credential_ref = "canary"; },
-    (p) => { p.items[0].authorities[0].authority_id = "é".repeat(129); },
-    (p) => { p.items[0].last_heartbeat.heartbeat_provenance = "observed"; },
-    (p) => { p.read_receipt.secret = "canary"; }, (p) => { delete p.read_receipt.audit_event_id; },
-    (p) => { p.has_more = true; }, (p) => { p.evaluated_at = "yesterday"; },
-  ];
-  for (const mutate of mutations) { const p = brokerPage(); mutate(p); assert.throws(() => humanModel.parseHumanBrokerPage(p), /Contrat/); }
-});
-
-test("l’URL broker n’accepte que sa pagination sans sélection de tenant ou de vue", () => {
-  assert.equal(typeof humanModel.humanBrokersUrl, "function");
-  assert.equal(humanModel.humanBrokersUrl(), "/api/v1/human/brokers?limit=25");
-  assert.equal(humanModel.humanBrokersUrl("cursor-broker"), "/api/v1/human/brokers?limit=25&cursor=cursor-broker");
-  assert.throws(() => humanModel.humanBrokersUrl("123"), /Contrat/);
 });

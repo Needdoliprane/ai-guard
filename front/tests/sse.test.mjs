@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createSseParser, consumeAuditStream } from "../src/sse.ts";
+import { createSseParser } from "../src/sse.ts";
 
 test("reconstitue un événement coupé au milieu des champs et de CRLF", () => {
   const messages = [];
@@ -35,41 +35,6 @@ test("ignore les commentaires, les événements incomplets et les identifiants N
       { id: "7", data: "trois", retry: 1500 },
     ],
   );
-});
-
-test("le flux UTF-8 saute les répétitions et les messages invalides sans perdre le curseur", async () => {
-  const received = [];
-  const event = (seq, id = `evt-${seq}`) => ({
-    seq,
-    id,
-    timestamp: "2026-10-29T12:00:00Z",
-    kind: "command.completed",
-    data: { texte: "écriture" },
-  });
-  const text = [
-    `id: 4\nevent: audit\ndata: ${JSON.stringify(event(4))}\n\n`,
-    `id: 5\nevent: audit\ndata: ${JSON.stringify(event(5))}\n\n`,
-    "id: 6\nevent: audit\ndata: {invalide}\n\n",
-    'id: 7\nevent: audit\ndata: {"seq":7,"kind":"x"}\n\n',
-    `id: 8\nevent: audit\ndata: ${JSON.stringify(event(8))}\n\n`,
-    `id: 9\nevent: autre\ndata: ${JSON.stringify(event(9))}\n\n`,
-  ].join("");
-  const bytes = new TextEncoder().encode(text);
-  const stream = new ReadableStream({
-    start(controller) {
-      for (const byte of bytes) controller.enqueue(new Uint8Array([byte]));
-      controller.close();
-    },
-  });
-  const cursor = await consumeAuditStream(stream, 4, (item) =>
-    received.push(item),
-  );
-  assert.equal(cursor, 8);
-  assert.deepEqual(
-    received.map((item) => item.seq),
-    [5, 8],
-  );
-  assert.equal(received[0].data.texte, "écriture");
 });
 
 test("refuse un message dont la taille dépasse la limite pour borner la mémoire", () => {

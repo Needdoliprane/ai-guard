@@ -9,6 +9,7 @@ const identity = {
   display_name: "Fixture user",
   authentication: { method: "local_credential", credential_id: uuid, expires_at: null },
   contexts: [],
+  read_profiles: { broker_registry: "human_broker_registry_owned_v1", worker_registry: "human_worker_registry_owned_v1" },
 };
 
 test("context coverage preserves an explicit incomplete or complete identity result", () => {

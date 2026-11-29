@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { closeBrowserResources, installBrowserGuard } from "./browser_live.mjs";
+import { closeBrowserResources, installBrowserGuard } from "./browser_guard.mjs";
 import { saveBrowserFailure } from "./browser_failure.mjs";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
