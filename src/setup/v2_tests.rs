@@ -820,6 +820,97 @@ mod native_oidc {
     }
 
     #[test]
+    fn historical_v2_https_resume_preserves_the_intent_at_staged_and_final_paths() -> Result<()> {
+        use std::io::Write;
+
+        let temporary = parent();
+        let output = temporary.path().join("installation");
+        storage::FAIL_AFTER_INTENT.with(|flag| flag.set(true));
+        let interruption = storage::prepare(super::manifest(), &output).unwrap_err();
+        assert!(
+            interruption.chain().any(
+                |cause| cause.to_string() == "injected failure after real durable setup intent"
+            )
+        );
+        let stage = fs::read_dir(temporary.path())?
+            .next()
+            .transpose()?
+            .context("missing historical setup stage")?
+            .path();
+        let directory = Directory::open_existing(&stage)?;
+        let mut intent: Preparation = storage::read(&directory, "preparation.json")?
+            .context("missing durable V2 setup intent")?;
+        assert_eq!(intent.version, 2);
+        assert_eq!(intent.stage_path, stage);
+        assert!(intent.native_owned.is_none() && intent.authentication_namespace_id.is_some());
+
+        // Reconstruct the public HTTPS fields of the historical V2 fixture.
+        // Its operation IDs, credentials and all physical bindings stay as generated.
+        let https = input()?;
+        let common = &mut intent.manifest.common;
+        common.gateway = https.gateway;
+        common.authentication_policy = https.authentication_policy;
+        assert!(common.ca_bundle_pem.is_none());
+        for identity in common.tenants.iter_mut().flat_map(|t| &mut t.identities) {
+            let PrincipalRefV1::HumanOidc { issuer, .. } = &mut identity.principal else {
+                anyhow::bail!("fixture requires an OIDC principal");
+            };
+            issuer.clone_from(&common.gateway.provider.issuer);
+        }
+        intent.manifest.validate()?;
+        intent.input_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&intent.manifest)?));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(stage.join("preparation.json"))?;
+        file.write_all(&storage::bytes(&intent)?)?;
+        file.sync_all()?;
+        drop(file);
+        directory.sync()?;
+        drop(directory);
+
+        let names = entries(&stage);
+        assert_eq!(
+            names,
+            BTreeSet::from(
+                ["preparation.json", "secret-material.json"].map(std::ffi::OsString::from)
+            )
+        );
+        let capture = |path: &Path| {
+            names
+                .iter()
+                .map(|name| fingerprint(&path.join(name))?.context("missing retained file"))
+                .collect::<Result<Vec<_>>>()
+        };
+        let before = capture(&stage)?;
+        let verify_refusal = |path: &Path| -> Result<()> {
+            let siblings = entries(temporary.path());
+            let refusal = storage::resume(path).expect_err("historical HTTPS setup resumed");
+            assert_eq!(
+                refusal.to_string(),
+                "historical V2 HTTPS setup requires a new destination. Preserve this directory and run setup prepare"
+            );
+            assert_eq!(entries(temporary.path()), siblings);
+            assert_eq!(entries(path), names);
+            assert!(
+                storage::NativeIdentity::directory(&Directory::open_existing(path)?)?
+                    == intent.directory
+            );
+            assert!(capture(path)? == before, "retained setup file changed");
+            Ok(())
+        };
+        verify_refusal(&stage)?;
+        assert!(!output.try_exists()?);
+
+        // Move the same pre-SQLite fixture to its final name to exercise that
+        // recovery location independently of any completed database.
+        fs::rename(&stage, &output)?;
+        verify_refusal(&output)?;
+        assert!(!stage.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn https_setup_confirms_a_visible_rename_without_reopening_sources() -> Result<()> {
         let temporary = parent();
         let root = temporary.path().join("installation");

@@ -20,6 +20,11 @@ memberships. Supply the provider's public CA chain in the certificate-only
 `ca_bundle_pem` field. The native HTTPS profile creates one SQLite Store15
 per tenant and a separate Auth5 ledger for the same installation.
 
+`setup prepare` rejects a version 2 HTTPS manifest without `ca_bundle_pem`
+before creating the destination directory. If `setup resume` reports a
+historical version 2 HTTPS preparation, preserve its directory and run
+`setup prepare` with `--output-dir` pointing to a new destination.
+
 Run preparation as the trusted control UID with a new destination below
 an existing private directory. Use the same absolute paths and control UID
 during every gateway startup, including inside a container.

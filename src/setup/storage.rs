@@ -390,12 +390,10 @@ pub(super) fn resume(path: &Path) -> Result<PathBuf> {
         intent.persistent_revalidate()?;
         return native::confirm_published(&stage, &preparation, &material);
     }
-    if native::selected(&preparation.manifest) && stage.path() == preparation.final_path {
-        // A historical publication can rebuild completion.json from its bound
-        // database. Its original creation receipt distinguishes it from a
-        // partial native destination with damaged format and staging fields.
-        installation::verify_published_v2_creation(&stage, &preparation)?;
-    }
+    ensure!(
+        !native::selected(&preparation.manifest),
+        "historical V2 HTTPS setup requires a new destination. Preserve this directory and run setup prepare"
+    );
     secret_file.persistent_sync()?;
     publish_staged(&parent, &stage, &intent, &preparation, &material, MAX_EVENTS).context(
         "setup recovery remains unresolved; preserve the exact retained files and retry after resolving the reported error",

@@ -22,6 +22,11 @@ fournisseur dans le champ `ca_bundle_pem`, au format PEM contenant
 uniquement des certificats. Le profil natif HTTPS crée un Store15 SQLite
 par tenant et un audit Auth5 distinct pour la même installation.
 
+En HTTPS, `setup prepare` refuse un manifeste de version 2 sans `ca_bundle_pem`
+avant de créer le répertoire de destination. Si `setup resume` signale une
+ancienne préparation HTTPS de version 2, conservez son répertoire et lancez
+`setup prepare` en indiquant une nouvelle destination avec `--output-dir`.
+
 Exécutez la préparation avec l’UID de contrôle de confiance et une
 destination neuve sous un répertoire privé existant. Conservez les
 mêmes chemins absolus et le même UID à chaque démarrage du gateway,
