@@ -94,6 +94,9 @@ pub(super) struct OwnedHumanGateway {
     usages: AtomicUsize,
     drained: Notify,
     human: Arc<human::HumanAccessState>,
+    /// Test-only: signalled when a logout starts its bounded epoch wait.
+    #[cfg(test)]
+    pub(super) write_epoch_waiting: Notify,
 }
 
 /// Retains the actual bundle from construction until accepted work drains.
@@ -207,15 +210,32 @@ pub(super) async fn viewer_integrity(
     Ok(Json(report))
 }
 
-/// Synchronous, post-verification initial admission. The common write epoch
-/// pins the complete owner through Store reads and Auth5 transitions.
-pub(super) struct OwnedInitialAdmission<'a> {
+/// Why no exclusive authentication epoch could be issued.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum WriteEpochUnavailable {
+    /// The gate stayed held by other epochs (past the bounded wait, if any).
+    Busy,
+    /// No epoch can be issued: the owner check failed or no Auth5 source.
+    Unavailable,
+}
+impl From<crate::human_authority::HumanAuthorityFailure> for WriteEpochUnavailable {
+    fn from(failure: crate::human_authority::HumanAuthorityFailure) -> Self {
+        match failure {
+            crate::human_authority::HumanAuthorityFailure::GateBusy => Self::Busy,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// One synchronous authentication mutation on a retained owner. Store reads
+/// and Auth5 transitions use the same write epoch.
+pub(super) struct OwnedAuthenticationWrite<'a> {
     gateway: &'a OwnedHumanGateway,
     pub(super) epoch: HumanSourcesWriteEpoch,
     pub(super) source: &'a OwnedSourceToken,
 }
 
-impl OwnedInitialAdmission<'_> {
+impl OwnedAuthenticationWrite<'_> {
     #[cfg(test)]
     pub(super) fn observe_for_test(
         &self,
@@ -236,7 +256,7 @@ impl OwnedInitialAdmission<'_> {
     }
 
     pub(super) fn credential_collision(&self, digest: &[u8; 32]) -> bool {
-        self.gateway.candidates.entries.contains_key(digest)
+        self.gateway.credential_collision(digest)
     }
 
     pub(super) fn membership_snapshot(
@@ -328,6 +348,13 @@ impl OwnedHumanGateway {
         &self,
         operation: impl FnOnce() -> ApiResult<T>,
     ) -> ApiResult<T> {
+        self.with_authentication_read(|_| operation())
+    }
+
+    pub(super) fn with_authentication_read<T>(
+        &self,
+        operation: impl FnOnce(&AuthenticationSourceAccess<'_>) -> ApiResult<T>,
+    ) -> ApiResult<T> {
         self.check()?;
         let (audit, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
         let epoch = self.owner.try_read_epoch().map_err(|_| unavailable())?;
@@ -335,7 +362,7 @@ impl OwnedHumanGateway {
         audit
             .verify_owned(&access)
             .map_err(|_| oidc::audit_unavailable())?;
-        let value = operation()?;
+        let value = operation(&access)?;
         epoch.check().map_err(|_| unavailable())?;
         self.check()?;
         Ok(value)
@@ -354,14 +381,58 @@ impl OwnedHumanGateway {
         work(audit, &access)
     }
 
-    pub(super) fn initial_oidc_admission(&self) -> ApiResult<OwnedInitialAdmission<'_>> {
+    pub(super) fn authentication_write(&self) -> ApiResult<OwnedAuthenticationWrite<'_>> {
+        self.try_authentication_write().map_err(|_| unavailable())
+    }
+    /// The non-waiting exclusive authentication write, with the real cause of
+    /// a refusal: a held gate, or no epoch at all (owner check or no source).
+    pub(super) fn try_authentication_write(
+        &self,
+    ) -> Result<OwnedAuthenticationWrite<'_>, WriteEpochUnavailable> {
+        self.check()
+            .map_err(|_| WriteEpochUnavailable::Unavailable)?;
+        self.authentication
+            .as_ref()
+            .ok_or(WriteEpochUnavailable::Unavailable)?;
+        let epoch = self
+            .owner
+            .try_write_epoch()
+            .map_err(WriteEpochUnavailable::from)?;
+        self.authentication_write_with(epoch)
+            .map_err(|_| WriteEpochUnavailable::Unavailable)
+    }
+    /// Wait, bounded and fairly, for the exclusive epoch of an owned
+    /// authentication write. A logout takes it before its blocking close so
+    /// that concurrent reads, which only delay it, do not turn the close into
+    /// a debt. A refusal names its real cause.
+    pub(super) async fn authentication_write_epoch(
+        &self,
+    ) -> Result<crate::human_authority::HumanSourcesWriteEpoch, WriteEpochUnavailable> {
+        self.check()
+            .map_err(|_| WriteEpochUnavailable::Unavailable)?;
+        self.authentication
+            .as_ref()
+            .ok_or(WriteEpochUnavailable::Unavailable)?;
+        #[cfg(test)]
+        self.write_epoch_waiting.notify_one();
+        self.owner
+            .write_epoch()
+            .await
+            .map_err(WriteEpochUnavailable::from)
+    }
+    /// The owned authentication write under an exclusive epoch already held.
+    pub(super) fn authentication_write_with(
+        &self,
+        epoch: crate::human_authority::HumanSourcesWriteEpoch,
+    ) -> ApiResult<OwnedAuthenticationWrite<'_>> {
         self.check()?;
         let (_, source) = self.authentication.as_ref().ok_or_else(unavailable)?;
-        let epoch = self.owner.try_write_epoch().map_err(|_| unavailable())?;
+        // Each caller's first Auth5 operation verifies the retained prefix and
+        // incarnation in its own transaction: the admission intention write,
+        // or the logout's current-binding projection read. An admission reads
+        // only tenant membership metadata under this epoch before that write.
         AuthenticationSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
-        // Only membership metadata is read before the Auth5 intention verifies
-        // the retained prefix and incarnation in its own write transaction.
-        Ok(OwnedInitialAdmission {
+        Ok(OwnedAuthenticationWrite {
             gateway: self,
             epoch,
             source,
@@ -388,6 +459,10 @@ impl OwnedHumanGateway {
         self.owner.drain().await?;
         Ok(())
     }
+    pub(super) fn credential_collision(&self, digest: &[u8; 32]) -> bool {
+        self.candidates.entries.contains_key(digest)
+    }
+
     pub(super) fn source(&self, digest: &[u8; 32]) -> ApiResult<Option<usize>> {
         self.check()?;
         self.candidates
@@ -402,6 +477,16 @@ impl OwnedHumanGateway {
             self.candidates.entries.get(digest).map(Vec::as_slice),
             Some([Candidate::Technical])
         ))
+    }
+
+    /// Test-only: publish the next generation of one source, as a concurrent
+    /// delegated change would.
+    #[cfg(test)]
+    pub(super) fn advance_discovery_generation_for_test(&self, index: usize) {
+        let generation = &self.discovery_generations[index];
+        generation.store(std::sync::Arc::new(
+            (**generation.load()).advanced_for_test(),
+        ));
     }
 
     /// Read the expected generation while holding the owner's read or write
@@ -586,18 +671,30 @@ impl OwnedHumanGateway {
     /// claim and changes no authorization revision, so the discovery generation
     /// is unchanged. An exact replay returns the original receipt; a divergent
     /// intent under the same operation is a conflict; revocation closes it.
+    /// `still_authorized` re-proves the caller's live session and context
+    /// immediately before COMMIT.
     pub(super) fn session_launch_prepare(
         &self,
         index: usize,
         store: &Store,
         scope: &AuthorizedScopeV1,
         request: &crate::control::session_control::SessionLaunchPrepareRequestV1,
+        initiator: &crate::audit::session_prepare::LaunchInitiator,
+        still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> ApiResult<crate::control::session_control::SessionPrepareReceiptV1> {
         self.change_delegated_identity(
             index,
             human::session_prepare_failure,
             |epoch, source, expected| {
-                store.modern_session_launch_prepare(epoch, source, scope, request, expected)
+                store.modern_session_launch_prepare_guarded(
+                    epoch,
+                    source,
+                    scope,
+                    request,
+                    expected,
+                    initiator,
+                    still_authorized,
+                )
             },
         )
     }
@@ -609,18 +706,30 @@ impl OwnedHumanGateway {
     /// exactly. An exact replay returns the original receipt; a divergent intent
     /// under the same operation, a consumed preparation or a changed target is a
     /// conflict; revocation closes it.
+    /// `still_authorized` re-proves the caller's live session and context
+    /// immediately before COMMIT.
     pub(super) fn session_launch(
         &self,
         index: usize,
         store: &Store,
         scope: &AuthorizedScopeV1,
         request: &crate::control::session_control::SessionLaunchRequestV1,
+        initiator: &crate::audit::session_prepare::LaunchInitiator,
+        still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> ApiResult<crate::control::session_control::SessionLaunchReceiptV1> {
         self.change_delegated_identity(
             index,
             human::session_launch_failure,
             |epoch, source, expected| {
-                store.modern_session_launch(epoch, source, scope, request, expected)
+                store.modern_session_launch_guarded(
+                    epoch,
+                    source,
+                    scope,
+                    request,
+                    expected,
+                    initiator,
+                    still_authorized,
+                )
             },
         )
     }
@@ -632,9 +741,10 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         operation_id: &str,
+        initiator: &crate::audit::session_prepare::LaunchInitiator,
     ) -> ApiResult<crate::control::session_control::SessionPrepareReceiptV1> {
         self.read(index, store, |access| {
-            store.modern_session_preparation(access, scope, operation_id)
+            store.modern_session_preparation(access, scope, operation_id, initiator)
         })
     }
 
@@ -1097,7 +1207,15 @@ impl GatewayState {
             usages: AtomicUsize::new(0),
             drained: Notify::new(),
             human: human.clone(),
+            #[cfg(test)]
+            write_epoch_waiting: Notify::new(),
         });
+        if let Some(oidc) = &oidc {
+            // Startup reconciliation: the closes owed for the sessions a
+            // previous process left durably Active are recorded now, best
+            // effort; later owned admissions and logouts settle the rest.
+            oidc.settle_owned_startup(&owned);
+        }
         bundle.transferred = true;
         Ok(Self {
             tenants: Arc::new(tenants),
@@ -1176,7 +1294,7 @@ const OWNED_HUMAN_GET_PATHS: &[&str] = &[
 ];
 
 // Exact existing route templates, reviewed in CONTRACT_W0_R2.
-const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
+pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/egress/channel-openings", &["POST"]),
     ("/api/v1/egress/connect-permits", &["POST"]),
     ("/api/v1/egress/decisions", &["POST"]),

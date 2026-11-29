@@ -73,6 +73,10 @@ impl RegistryTenantLimits {
         Ok(VerifiedRegistryTenants { keys })
     }
 
+    /// Tenants of the verified plan.
+    pub fn count(&self) -> usize {
+        self.ids.len()
+    }
     pub fn contains(&self, key: RegistryTenantKey) -> bool {
         usize::from(key.0) < self.ids.len()
     }
@@ -82,7 +86,6 @@ impl RegistryTenantLimits {
     pub fn starts(&self) -> u8 {
         self.starts
     }
-    #[cfg(test)]
     pub fn tenant_id(&self, key: RegistryTenantKey) -> Option<&str> {
         self.ids.get(usize::from(key.0)).map(String::as_str)
     }

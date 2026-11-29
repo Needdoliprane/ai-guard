@@ -77,6 +77,25 @@ the profile and anonymous login tickets. `selected_unavailable` means
 Auth5 is selected but the gateway has no bound provider. The API documents
 ticket cancellation, expiry and audit failures. [OIDC API](../../api.md#profil-https-natif-store15auth5--native-store15auth5-https-profile)
 
+Behind this closed admission, the registered native handler admits a
+verified session for tests and future enablement only. Such a session
+reads identity and resources and prepares and launches sessions with the
+local mode's authorization; messages and conversation stay local-only.
+Logout removes access first, even when the audit is unavailable or the
+write epoch stays busy; the close is then owed and recorded by the next
+owned admission or logout. Expiry is made durable lazily: an expired
+session's bearer is refused at once, and its close is recorded by the next
+owned admission of one of its tenants, the next logout or the next startup,
+which closes every session a previous process left durably `Active`. An owed
+close is held by the tenant charged with the session: only admissions that
+include that tenant wait for it, a refused admission writes nothing, and one
+tenant's backlog never latches another. `/auth/oidc/cli-profile` only says
+whether a close is owed and whether a tenant is latched; counts, the oldest
+age and the last reason are for an administrator reading the configuration.
+While a logout waits for its epoch (250 ms at most), a concurrent read can be
+refused: retry it. [Admitted OIDC
+session](../../api.md#session-oidc-native-admise-sur-un-profil-owned--admitted-native-oidc-session-on-an-owned-profile)
+
 ## SSO reference and historical procedures
 
 The Keycloak and SSO examples below belong to the binaries, images
@@ -85,7 +104,7 @@ adoption and migration workflow. Retain existing configuration,
 audit data and backups.
 [V1 backup and restoration](../human-sources-maintenance/README.md#v1-backup-restore)
 
-**Earlier owned profile.** The gateway in the 13 November evidence retained the selected OIDC configuration and AuthLedger5 and refused every OIDC route for that selection. [13 November profile](../../engineering/evidence/2026-11-13/human-sources-operator/README.md)
+**Historical owned profile (13 November evidence).** The gateway in that evidence retained the selected OIDC configuration and AuthLedger5 and refused every OIDC route for that selection. [13 November profile](../../engineering/evidence/2026-11-13/human-sources-operator/README.md)
 
 For adoption on those earlier binaries, the [offline source workflow](../human-sources-maintenance/README.md) requires Store13/Auth4, configurationV2, its exact finite tenant capacity plan and explicit public CA bundle before13→14/4→5. It publishes the private activation used by `gateway --human-sources-activation`. Provisioning people and credentials is a separate step. For a fresh Store15/Auth5 installation, use the native preflight above.
 
@@ -496,6 +515,34 @@ New work is refused with `429 capacity_exhausted` when its concurrency or read-f
 Read admits four concurrent Store leases per tenant for profiles/pages and a known human source. Source and selected context both need admission; when they are the same Store, the segment reuses its live permit. Initial resolution/collision metadata has a separate Discovery bound of four probes per consulted tenant. The shared initial authentication pool admits sixteen tasks. Neighboring Discovery probes performed inside Control, Read or cleanup segments retain their caller's global bound; they do not enter the initial pool again. Their per-Store Discovery bound still applies. A refused metadata probe is unavailable, not proof of an absent binding. Readable collisions remain dynamically checked; an unavailable neighbor cannot authenticate a source implicitly. A resolved runner uses its existing Control lease for its own Store rather than depending on its source's Discovery capacity. These are separate work classes, not a claim that four Read permits cover all authentication I/O.
 
 The gateway reserves bounded refresh completion/cleanup capacity before mutation, including tasks that may later queue for a blocking worker. Normal completion reuses that reservation. If gateway refresh processing is cancelled, the pending/rotating generation remains refused during deferred cleanup. Cleanup checks the exact session, generation, operation and audit receipt so a delayed job cannot close a newer rotation. Runtime shutdown may prevent a queued job from running; cancellation does not guarantee a durable terminal record and has no synchronous SQLite fallback. Pending authority must remain unusable. After restart, live admissions are lost: sign in with a new token instead of reusing an old pending generation. These mechanisms do not purge or repair a full audit.
+
+### Session close capacity (tenant parts)
+
+From its first durable intention, a verified admission reserves in its
+tenant's part the close of the session it may open: two records (the
+Logout or Expiration intention and its terminal) and the exact upper bound
+of those two entries, sized from the session's own issuer, client and
+principal (a few kilobytes for ordinary identities). The admitted session
+keeps that reservation until its close starts; the close's terminal promise
+then reserves the same terminal bound instead of the general 32,768 bytes.
+Later admissions and refreshes can therefore never take the room a logout
+needs. A rejected admission releases it.
+
+Each open session holds two records and its close bound until it is closed
+durably. A session admitted on the owned profile is closed by its logout, by
+the expiry sweep of the next owned admission or logout once it has expired,
+or by the reconciliation that closes every durably active session when the
+gateway starts again. The bound never authorizes a write: each actual close
+is still charged against the part, so an under-sized bound fails closed
+instead of overspending. Size `max_records` and `max_serialized_bytes` for
+the expected concurrent open sessions in addition to their committed history.
+
+Reopening reconstructs these reservations from validated history. A native
+ledger records this accounting in its physical format (`1_000_006`); a native
+ledger created by an earlier development build is refused at open with
+`authentication ledger written by an earlier development format; recreate
+this development installation`. Recreate that development installation; no
+conversion is provided.
 
 ### Refresh terminal audit capacity
 

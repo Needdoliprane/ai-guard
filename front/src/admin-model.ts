@@ -115,7 +115,9 @@ export function parseUsagePage(value: unknown, expected: { contextId: string; au
 }
 
 export const CONFIGURATION_KEYS = [["build", "product_version"], ["topology", "source_profile"], ["identity", "local_credentials"], ["identity", "oidc"],
-  ["identity", "oidc_transport"], ["storage", "backend"], ["storage", "tls_profile"], ["storage", "store_format"], ["storage", "human_rights_marker"],
+  ["identity", "oidc_transport"], ["identity", "oidc_close_debt"], ["identity", "oidc_close_debt_count"],
+  ["identity", "oidc_close_debt_unattributed"], ["identity", "oidc_close_debt_unattributed_dropped"],
+  ["identity", "oidc_close_debt_oldest_age_seconds"], ["identity", "oidc_close_debt_last_failure"], ["storage", "backend"], ["storage", "tls_profile"], ["storage", "store_format"], ["storage", "human_rights_marker"],
   ["decision", "engine"], ["decision", "selection"], ["runtime", "declared_runtime_kinds"], ["runtime", "kubernetes_held_create"],
   ["egress", "mode"], ["providers", "availability"]] as const;
 export type ConfigurationProvenance = "configured" | "default" | "derived" | "declared" | "unknown";

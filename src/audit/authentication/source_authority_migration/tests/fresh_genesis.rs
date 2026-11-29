@@ -63,7 +63,7 @@ fn exclusive_auth5_genesis_reopens_under_the_exact_owner() {
         let db = modern_connection(&backing, true, Duration::ZERO).unwrap();
         let checked =
             format::replay_review(&db, installation, &policy, &redactor, Some(&marker)).unwrap();
-        assert_eq!(checked.version, 1_000_005);
+        assert_eq!(checked.version, 1_000_006);
         assert_eq!(
             db.pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))
                 .unwrap(),
@@ -147,4 +147,59 @@ fn exclusive_auth5_genesis_reopens_under_the_exact_owner() {
     let epoch = owner.try_read_epoch().unwrap();
     let access = AuthenticationSourceAccess::read(&epoch, &token).unwrap();
     assert_eq!(audit.verify_owned(&access).unwrap().head, incarnation);
+}
+
+/// A native Auth5 ledger written by an earlier development build (held-close
+/// accounting absent, physical 1_000_005) is refused explicitly at its anchor,
+/// before any accounting is replayed, and nothing is written.
+#[test]
+fn an_earlier_native_ledger_is_refused_with_recreate_required() {
+    let temporary = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+        .unwrap();
+    let root = Directory::open_existing(temporary.path()).unwrap();
+    let source = root.persistent_child("source", true).unwrap().unwrap();
+    let installation = Uuid::new_v4();
+    let (policy, plan) = policy_and_capacity(2);
+    let redactor = Redactor::new(vec![]);
+    let fresh = AuthenticationAudit::create_fresh_owned_source(
+        &source.path().join("authentication.sqlite"),
+        installation,
+        policy.clone(),
+        plan,
+        redactor.clone(),
+    )
+    .unwrap();
+    let path = fresh.descriptor().storage_binding.path();
+    drop(fresh);
+    {
+        let db = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            format::HELD_CLOSE_VERSION
+        );
+        // What an earlier development build wrote for the same native ledger.
+        db.pragma_update(None, "user_version", format::HUMAN_AUTHORITY_VERSION)
+            .unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let (backing, _guard) = StoreStorage::open_existing(&path).unwrap();
+    let db = modern_connection(&backing, true, Duration::ZERO).unwrap();
+    let error = format::replay_review(&db, installation, &policy, &redactor, None)
+        .err()
+        .expect("an earlier native ledger must be refused");
+    assert_eq!(
+        error.downcast_ref::<AuthenticationAuditFailureV1>(),
+        Some(&AuthenticationAuditFailureV1::RecreateRequired),
+        "{error:#}"
+    );
+    drop(db);
+    drop(backing);
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing is written");
 }

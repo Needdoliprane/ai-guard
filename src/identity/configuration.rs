@@ -63,6 +63,24 @@ pub const CONFIGURATION_KEYS: &[(ConfigurationAxisV1, &str)] = &[
     (ConfigurationAxisV1::Identity, "local_credentials"),
     (ConfigurationAxisV1::Identity, "oidc"),
     (ConfigurationAxisV1::Identity, "oidc_transport"),
+    (ConfigurationAxisV1::Identity, "oidc_close_debt"),
+    (ConfigurationAxisV1::Identity, "oidc_close_debt_count"),
+    (
+        ConfigurationAxisV1::Identity,
+        "oidc_close_debt_unattributed",
+    ),
+    (
+        ConfigurationAxisV1::Identity,
+        "oidc_close_debt_unattributed_dropped",
+    ),
+    (
+        ConfigurationAxisV1::Identity,
+        "oidc_close_debt_oldest_age_seconds",
+    ),
+    (
+        ConfigurationAxisV1::Identity,
+        "oidc_close_debt_last_failure",
+    ),
     (ConfigurationAxisV1::Storage, "backend"),
     (ConfigurationAxisV1::Storage, "tls_profile"),
     (ConfigurationAxisV1::Storage, "store_format"),

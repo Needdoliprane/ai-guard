@@ -1980,9 +1980,19 @@ impl Store {
         tx: CheckedTransaction<'_>,
         clock: &workload::AuthorizedControlTimeV1,
     ) -> anyhow::Result<()> {
+        self.commit_authorized_guarded(tx, clock, &|| Ok::<(), anyhow::Error>(()))
+    }
+    /// The caller's check runs after every Store validation and immediately
+    /// before COMMIT. Its refusal rolls the transaction back without latching.
+    fn commit_authorized_guarded(
+        &self,
+        tx: CheckedTransaction<'_>,
+        clock: &workload::AuthorizedControlTimeV1,
+        still_authorized: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         review_access::validate_context(self, tx.connection, tx.source_access, tx.operation_class)?;
         workload::validate_fresh_control_time(&tx, clock)?;
-        self.commit_checked(tx)
+        self.commit_checked_guarded(tx, |_| still_authorized())
     }
     fn append_authorized_in_transaction(
         &self,

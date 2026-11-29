@@ -451,7 +451,7 @@ mod native_oidc {
                 assert_eq!(source.authority_marker_receipt.seq, 3);
                 (
                     5,
-                    1_000_005,
+                    1_000_006,
                     "sequence",
                     "SELECT s.snapshot_json,e.hash FROM authentication_source_authority s JOIN authentication_entries e ON e.seq=?1 WHERE s.singleton=1",
                 )

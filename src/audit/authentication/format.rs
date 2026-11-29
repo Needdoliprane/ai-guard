@@ -10,6 +10,18 @@ pub(super) const VERIFIED_INITIAL_VERSION: i64 = 1_000_002;
 pub(super) const VERSION: i64 = 1_000_003;
 pub(super) const TENANT_CAPACITY_VERSION: i64 = 1_000_004;
 pub(super) const HUMAN_AUTHORITY_VERSION: i64 = 1_000_005;
+/// A native Auth5 ledger created with held closes from its first record: each
+/// admitted session's close is held in its tenant part (29 November 2026). Its
+/// entries are identical to those of 1_000_005 and its logical source format
+/// is still 5; the version marks a ledger whose every admission held its close
+/// from the start, which replay requires.
+pub(super) const HELD_CLOSE_VERSION: i64 = 1_000_006;
+
+/// Both physical encodings of the logical Auth5 source: a native held-close
+/// ledger, and an Auth4→Auth5 conversion (removal debt, TODO(legacy-removal)).
+pub(super) fn is_human_authority(version: i64) -> bool {
+    version == HUMAN_AUTHORITY_VERSION || version == HELD_CLOSE_VERSION
+}
 pub(super) const APPLICATION_ID: i64 = 0x4149_4741; // AIGA
 const PURPOSE: &str = "authentication_audit_v1";
 const MAX_PAYLOAD_BYTES: usize = 32_768;
@@ -419,7 +431,7 @@ fn schema_version_mode(db: &Connection, modern: bool) -> Result<i64> {
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let app: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
         ensure!(
-            version == HUMAN_AUTHORITY_VERSION && app == APPLICATION_ID,
+            is_human_authority(version) && app == APPLICATION_ID,
             AuthenticationAuditFailureV1::Format
         );
         Ok(version)
@@ -766,6 +778,15 @@ impl Replay {
         self.sessions.get(&session_id).cloned()
     }
 
+    /// The bindings of every durably Active session.
+    pub fn active_sessions(&self) -> Vec<AuthenticationSessionBindingV1> {
+        self.sessions
+            .values()
+            .filter(|current| current.state == AuthenticationSessionStateV1::Active)
+            .map(|current| current.binding.clone())
+            .collect()
+    }
+
     pub fn fingerprint_seen(&self, fingerprint: &AuthenticationTokenFingerprintV1) -> bool {
         self.fingerprints.contains(fingerprint) || self.initial_fingerprints.contains(fingerprint)
     }
@@ -786,6 +807,7 @@ impl Replay {
                     | VERSION
                     | TENANT_CAPACITY_VERSION
                     | HUMAN_AUTHORITY_VERSION
+                    | HELD_CLOSE_VERSION
             ),
             AuthenticationAuditFailureV1::Format
         );
@@ -991,7 +1013,7 @@ impl Replay {
         ensure!(
             matches!(
                 self.version,
-                VERSION | TENANT_CAPACITY_VERSION | HUMAN_AUTHORITY_VERSION
+                VERSION | TENANT_CAPACITY_VERSION | HUMAN_AUTHORITY_VERSION | HELD_CLOSE_VERSION
             ),
             AuthenticationAuditFailureV1::Format
         );
@@ -1585,7 +1607,7 @@ impl Replay {
     ) -> Result<Entry> {
         if !matches!(
             self.version,
-            TENANT_CAPACITY_VERSION | HUMAN_AUTHORITY_VERSION
+            TENANT_CAPACITY_VERSION | HUMAN_AUTHORITY_VERSION | HELD_CLOSE_VERSION
         ) {
             ensure!(candidates.is_none(), AuthenticationAuditFailureV1::Format);
             return Ok(entry);
@@ -1744,7 +1766,7 @@ impl Replay {
         ensure!(
             matches!(
                 self.version,
-                TENANT_CAPACITY_VERSION | HUMAN_AUTHORITY_VERSION
+                TENANT_CAPACITY_VERSION | HUMAN_AUTHORITY_VERSION | HELD_CLOSE_VERSION
             ),
             AuthenticationAuditFailureV1::Format
         );
@@ -2042,7 +2064,7 @@ fn replay_mode(
                 ensure!(
                     matches!(
                         replay.version,
-                        TENANT_CAPACITY_VERSION | HUMAN_AUTHORITY_VERSION
+                        TENANT_CAPACITY_VERSION | HUMAN_AUTHORITY_VERSION | HELD_CLOSE_VERSION
                     ) && replay.budget.plan.is_some()
                         && matches!(
                             entry.as_ref(),
@@ -2050,7 +2072,7 @@ fn replay_mode(
                                 | Entry::VerifiedInitial { .. }
                                 | Entry::Session { .. }
                         )
-                        || (replay.version == HUMAN_AUTHORITY_VERSION
+                        || (is_human_authority(replay.version)
                             && replay.budget.plan.is_some()
                             && matches!(
                                 entry.as_ref(),
@@ -2088,6 +2110,20 @@ fn replay_mode(
                         .insert(incarnation.operation_id),
                     AuthenticationAuditFailureV1::Integrity
                 );
+            }
+            // The anchor, third record, precedes every session entry: a native
+            // anchor belongs to the held-close encoding, a converted one to
+            // Auth4→Auth5 (removal debt). An earlier development build wrote a
+            // native anchor at the converted version; it is refused here,
+            // explicitly, before any accounting is replayed.
+            if let Entry::SourceAnchor { anchor } = &entry {
+                match (anchor.from_format, replay.version) {
+                    (None, HELD_CLOSE_VERSION) | (Some(_), HUMAN_AUTHORITY_VERSION) => {}
+                    (None, HUMAN_AUTHORITY_VERSION) => {
+                        return Err(AuthenticationAuditFailureV1::RecreateRequired.into());
+                    }
+                    _ => return Err(AuthenticationAuditFailureV1::Format.into()),
+                }
             }
             replay
                 .budget
@@ -2152,6 +2188,7 @@ fn replay_mode(
                                 | VERSION
                                 | TENANT_CAPACITY_VERSION
                                 | HUMAN_AUTHORITY_VERSION
+                                | HELD_CLOSE_VERSION
                         )
                         && projected_operation.as_deref()
                             == Some(record.operation_id.to_string().as_str())
@@ -2198,7 +2235,7 @@ fn replay_mode(
         replay.verified.records > 0
             && (matches!(
                 replay.version,
-                TENANT_CAPACITY_VERSION | HUMAN_AUTHORITY_VERSION
+                TENANT_CAPACITY_VERSION | HUMAN_AUTHORITY_VERSION | HELD_CLOSE_VERSION
             ) == replay.budget.plan.is_some()),
         AuthenticationAuditFailureV1::Integrity
     );

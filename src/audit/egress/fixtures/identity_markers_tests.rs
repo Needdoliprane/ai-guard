@@ -2010,6 +2010,7 @@ fn assert_session_prepare_contract(format: u32) {
             &access,
             &personal_scope(retained, &principal, &membership, ContextModeV1::Personal),
             &operation.to_string(),
+            &crate::audit::session_prepare::LaunchInitiator::LOCAL,
         )
     };
     let read_receipt = read(&retained, operation).unwrap();
@@ -2425,6 +2426,7 @@ fn assert_session_launch_contract(format: u32) {
             &access,
             &other_scope,
             &preparation.operation_id.to_string(),
+            &crate::audit::session_prepare::LaunchInitiator::LOCAL,
         );
         assert_eq!(
             identity_failure(&result.unwrap_err()),

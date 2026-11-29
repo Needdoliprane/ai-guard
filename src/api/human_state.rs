@@ -426,6 +426,39 @@ impl ContextRegistry {
         }
         entries.clear();
     }
+    /// Test-only: live contexts bound to this credential digest.
+    #[cfg(test)]
+    pub(super) fn live_for_credential(&self, digest: &[u8; 32]) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .filter(|context| {
+                context.binding.digest == *digest && context.active.load(Ordering::Acquire)
+            })
+            .count()
+    }
+    pub(super) fn retire_credential(
+        &self,
+        digest: &[u8; 32],
+        credential_id: &str,
+        generation: u64,
+    ) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.retain(|_, context| {
+            let binding = &context.binding;
+            let retired = binding.digest == *digest
+                && binding.credential_id == credential_id
+                && binding.credential_revision == generation;
+            if retired {
+                context.active.store(false, Ordering::Release);
+            }
+            !retired
+        });
+    }
     pub fn for_tenants<'a>(tenants: impl IntoIterator<Item = &'a str>) -> anyhow::Result<Self> {
         let mut identities = BTreeSet::new();
         for tenant in tenants {

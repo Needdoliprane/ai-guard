@@ -85,6 +85,28 @@ qu’Auth5 est sélectionné mais que le gateway ne dispose pas du fournisseur
 lié. L’API précise l’annulation, l’expiration des tickets et les erreurs
 d’audit. [API OIDC](../../api.md#profil-https-natif-store15auth5--native-store15auth5-https-profile)
 
+Derrière cette admission fermée, le handler natif enregistré n’admet une
+session vérifiée que pour les tests et une activation future. Une telle
+session lit l’identité et les ressources, prépare et lance des sessions
+avec l’autorisation du mode local ; messages et conversation restent
+réservés au credential local. La déconnexion retire d’abord l’accès,
+même sans audit disponible ou avec l’epoch d’écriture occupé ; la clôture
+est alors due et inscrite par la prochaine admission ou déconnexion owned.
+L’expiration n’est rendue durable que paresseusement : le bearer d’une
+session expirée est refusé aussitôt, et sa clôture est inscrite par la
+prochaine admission owned d’un de ses tenants, la prochaine déconnexion ou le
+prochain démarrage, qui clôt chaque session qu’un processus précédent a
+laissée durablement `Active`. Une clôture due est portée par le tenant imputé
+de la session : seules les admissions qui comprennent ce tenant l’attendent,
+une admission refusée n’écrit rien, et l’arriéré d’un tenant n’en verrouille
+jamais un autre. `/auth/oidc/cli-profile` indique seulement si une clôture
+est due et si un tenant est verrouillé ; les nombres, l’âge de la plus
+ancienne et le dernier motif sont réservés à l’administrateur qui lit la
+configuration. Pendant qu’une déconnexion attend son epoch (250 ms au plus),
+une lecture concurrente peut être refusée : la relancer.
+[Session OIDC
+admise](../../api.md#session-oidc-native-admise-sur-un-profil-owned--admitted-native-oidc-session-on-an-owned-profile)
+
 ## Référence SSO et procédures historiques
 
 Les exemples Keycloak/SSO ci-dessous correspondent aux binaires, images
@@ -93,7 +115,7 @@ procédures d’adoption ou de migration. Conserver les configurations,
 les audits et les sauvegardes existants.
 [Sauvegarde et restauration V1](../human-sources-maintenance/README.fr.md#v1-backup-restore)
 
-**Périmètre de l’ancien profil.** Le gateway de la recette du 13 novembre conservait la configuration OIDC sélectionnée et AuthLedger5 et refusait toutes les routes OIDC pour cette sélection. [Profil du 13 novembre](../../engineering/evidence/2026-11-13/human-sources-operator/README.fr.md)
+**Profil owned historique (recette du 13 novembre).** Le gateway de cette recette conservait la configuration OIDC sélectionnée et AuthLedger5 et refusait toutes les routes OIDC pour cette sélection. [Profil du 13 novembre](../../engineering/evidence/2026-11-13/human-sources-operator/README.fr.md)
 
 Pour adopter des données avec ces anciens binaires, le [parcours de sources hors ligne](../human-sources-maintenance/README.fr.md) exige Store13/Auth4, configurationV2, son plan fini exact de capacité des tenants et son bundle public d'AC explicite avant13→14/4→5. Il publie l’activation privée utilisée par `gateway --human-sources-activation`. Le provisionnement des personnes et des credentials est une étape distincte. Pour une installation Store15/Auth5 neuve, utiliser le prévol natif ci-dessus.
 
@@ -507,6 +529,37 @@ Un nouveau travail est refusé avec `429 capacity_exhausted` lorsque sa borne de
 Read admet quatre leases Store simultanés par tenant pour les profils/pages et une source humaine connue. Source et contexte sélectionné doivent tous deux obtenir leur admission ; s'il s'agit du même Store, le segment réutilise son permis vivant. Les métadonnées initiales de résolution/collision ont une borne Discovery distincte de quatre sondes par tenant consulté. Le pool partagé d'authentification initiale admet seize tâches. Les sondes Discovery voisines effectuées dans des segments Control, Read ou cleanup conservent la borne globale de leur appelant ; elles ne repassent pas par le pool initial. Leur borne Discovery par Store reste applicable. Une sonde refusée reste indisponible, sans prouver l'absence d'un binding. Les collisions lisibles restent vérifiées dynamiquement ; un voisin indisponible ne donne aucune authentification implicite de la source. Le runner résolu utilise son lease Control existant pour son propre Store sans dépendre de la capacité Discovery de sa source. Ces classes sont distinctes : quatre permis Read ne couvrent pas toutes les I/O d'authentification.
 
 Le gateway réserve avant mutation une capacité bornée de complétion/nettoyage du refresh, y compris pour les tâches qui attendront un worker bloquant. La complétion normale réutilise cette réserve. Si le traitement du refresh par le gateway est annulé, la génération pending/rotating reste refusée pendant le nettoyage différé. Celui-ci vérifie session, génération, opération et reçu d'audit exacts pour qu'une tâche retardée ne ferme pas une rotation plus récente. Un arrêt du runtime peut empêcher une tâche en queue de s'exécuter : l'annulation ne garantit pas de résultat terminal durable et ne déclenche aucun accès SQLite synchrone de secours. L'autorité pending reste inutilisable. Après redémarrage, les admissions vivantes sont perdues : reconnectez-vous avec un nouveau token sans réutiliser une ancienne génération pending. Ces mécanismes ne purgent ni ne réparent un audit plein.
+
+### Capacité de clôture des sessions (parts par tenant)
+
+Dès sa première intention durable, une admission vérifiée réserve dans la
+part de son tenant la clôture de la session qu’elle peut ouvrir : deux
+enregistrements (l’intention Logout ou Expiration et son terminal) et la
+borne exacte de ces deux entrées, calculée depuis l’émetteur, le client et le
+principal de la session (quelques kilo-octets pour une identité ordinaire).
+La session admise conserve cette réserve jusqu’au début de sa clôture ; la
+promesse terminale de la clôture réserve alors cette même borne au lieu des
+32 768 octets généraux. Les admissions et renouvellements suivants ne
+peuvent donc jamais prendre la place dont une déconnexion a besoin. Une
+admission refusée la libère.
+
+Chaque session ouverte retient deux enregistrements et sa borne de clôture
+jusqu’à sa clôture durable. Sur le profil owned, une session admise est
+close par sa déconnexion, par le balayage d’expiration de la prochaine
+admission ou déconnexion owned une fois expirée, ou par la réconciliation
+qui clôt chaque session durablement active au redémarrage du gateway. La
+borne n’autorise jamais une écriture : chaque clôture réelle reste imputée à
+la part, donc une borne sous-estimée échoue fermée au lieu de dépasser.
+Dimensionner `max_records` et `max_serialized_bytes` pour les sessions
+ouvertes simultanément attendues, en plus de leur historique engagé.
+
+La réouverture reconstruit ces réserves depuis l’historique validé. Un
+registre natif inscrit cette comptabilité dans son format physique
+(`1_000_006`) ; un registre natif créé par un build de développement
+antérieur est refusé à l’ouverture avec `authentication ledger written by an
+earlier development format; recreate this development installation`.
+Recréer cette installation de développement ; aucune conversion n’est
+fournie.
 
 ### Capacité d'audit terminal du refresh
 

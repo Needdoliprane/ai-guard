@@ -30,6 +30,12 @@ pub(super) struct HumanAccessState {
     broker_publication_pause: std::sync::Mutex<Option<BrokerPublicationPause>>,
     #[cfg(test)]
     event_publication_pause: std::sync::Mutex<Option<event_read_test_hook::Pause>>,
+    /// Test-only: runs once inside the session effect's pre-COMMIT check.
+    #[cfg(test)]
+    pub(super) before_session_commit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only: runs once before identity_sync re-checks its generations.
+    #[cfg(test)]
+    pub(super) before_identity_generation_check: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 #[cfg(test)]
 struct BrokerPublicationPause {
@@ -39,6 +45,18 @@ struct BrokerPublicationPause {
 impl HumanAccessState {
     pub(super) fn close_contexts(&self) {
         self.contexts.close();
+    }
+    /// Test-only: live contexts registered for this OIDC session.
+    #[cfg(test)]
+    pub(super) fn live_oidc_contexts(&self, proof: &oidc::OidcHumanProof) -> usize {
+        self.contexts.live_for_credential(&proof.digest)
+    }
+    pub(super) fn retire_oidc_contexts(&self, proof: &oidc::OidcHumanProof) {
+        self.contexts.retire_credential(
+            &proof.digest,
+            &proof.authentication_id,
+            u64::from(proof.generation),
+        );
     }
     pub(super) fn for_tenants<'a>(
         tenants: impl IntoIterator<Item = &'a str>,
@@ -55,6 +73,10 @@ impl HumanAccessState {
             broker_publication_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             event_publication_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_session_commit: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_identity_generation_check: std::sync::Mutex::new(None),
         }
     }
     #[cfg(test)]
@@ -96,9 +118,28 @@ pub(super) fn failure(
         Json(json!({"error":{"code":code,"message":message,"retry_action":retry}})),
     )
 }
+/// An admitted OIDC session left the registry (logout) before this operation
+/// committed. Distinct from a revoked local identity.
+#[derive(Debug)]
+pub(super) struct OidcSessionClosed;
+impl std::fmt::Display for OidcSessionClosed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the OIDC session was closed before commit")
+    }
+}
+impl std::error::Error for OidcSessionClosed {}
+
 pub(super) fn store_failure(error: anyhow::Error) -> (StatusCode, Json<Value>) {
     if let Some(response) = super::audit_capacity_failure(&error) {
         return response;
+    }
+    if error.downcast_ref::<OidcSessionClosed>().is_some() {
+        return failure(
+            StatusCode::UNAUTHORIZED,
+            "oidc_session_closed",
+            "The OIDC session was closed before this operation committed; nothing was recorded.",
+            "authenticate",
+        );
     }
     match error.downcast_ref::<IdentityFailureV1>() {
         Some(IdentityFailureV1::MigrationRequired) => failure(
@@ -492,12 +533,61 @@ impl FromRequestParts<GatewayState> for VerifiedHuman {
     type Rejection = (StatusCode, Json<Value>);
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
         let headers = parts.headers.clone();
+        let bearer = if parts
+            .extensions
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|path| owned_oidc_route(&parts.method, path.as_str()))
+        {
+            OwnedBearer::LocalOrAdmittedOidc
+        } else {
+            OwnedBearer::LocalOnly
+        };
         state
-            .blocking_identity(move |state| authenticate(&state, &headers))
+            .blocking_identity(move |state| authenticate_request(&state, &headers, bearer))
             .await
     }
 }
+/// Which bearer kinds an owned route admits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnedBearer {
+    LocalOnly,
+    LocalOrAdmittedOidc,
+}
+const IDENTITY_ROUTE: &str = "/human/identity";
+const RESOURCES_ROUTE: &str = "/human/resources";
+const SESSION_PREPARE_ROUTE: &str = "/human/owned/sessions/prepare";
+const SESSION_LAUNCH_ROUTE: &str = "/human/owned/sessions/launch";
+const SESSION_PREPARATION_ROUTE: &str = "/human/owned/sessions/preparations/{operation_id}";
+/// The closed allowlist of owned routes that admit an OIDC session proof, as
+/// (method, path under the `/api/v1` mount), registered by `routes()`. Their
+/// handlers bind the proof to its registered context and that context's own
+/// tenant source, then still require the current membership, the mapped claim
+/// ceiling and, for launches, LaunchSession and the target ACL. HEAD is not
+/// admitted. Every other owned route keeps refusing a non-local bearer.
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 5] = [
+    (axum::http::Method::GET, IDENTITY_ROUTE),
+    (axum::http::Method::GET, RESOURCES_ROUTE),
+    (axum::http::Method::GET, SESSION_PREPARATION_ROUTE),
+    (axum::http::Method::POST, SESSION_PREPARE_ROUTE),
+    (axum::http::Method::POST, SESSION_LAUNCH_ROUTE),
+];
+fn owned_oidc_route(method: &axum::http::Method, matched: &str) -> bool {
+    matched.strip_prefix(super::API_PREFIX).is_some_and(|path| {
+        OWNED_OIDC_ROUTES
+            .iter()
+            .any(|(allowed, route)| allowed == method && *route == path)
+    })
+}
+#[cfg(test)]
 fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<VerifiedHuman> {
+    authenticate_request(state, headers, OwnedBearer::LocalOnly)
+}
+
+fn authenticate_request(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    bearer: OwnedBearer,
+) -> ApiResult<VerifiedHuman> {
     if !state.valid_credentials {
         return Err(failure(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -516,7 +606,10 @@ fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<Verified
     })?;
     if let Some(owned) = &state.owned_human {
         if !crate::identity::local_credential_format(token) {
-            return Err(super::human_sources::unavailable());
+            if bearer != OwnedBearer::LocalOrAdmittedOidc {
+                return Err(super::human_sources::unavailable());
+            }
+            return authenticate_oidc(state, token);
         }
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let source = owned.source(&digest)?.ok_or_else(|| {
@@ -545,41 +638,7 @@ fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<Verified
         });
     }
     if !crate::identity::local_credential_format(token) {
-        let oidc = state.oidc.as_ref().ok_or_else(|| {
-            failure(
-                StatusCode::UNAUTHORIZED,
-                "credential_invalid",
-                "No admitted human proof matches this bearer.",
-                "authenticate",
-            )
-        })?;
-        if state.credential_index.lookup(token).is_some() {
-            return Err(failure(
-                StatusCode::UNAUTHORIZED,
-                "credential_invalid",
-                "A control credential is not a human proof.",
-                "authenticate",
-            ));
-        }
-        reject_control_collision(state, token, None)?;
-        let proof = oidc.authenticate(token)?;
-        let expiry = chrono::DateTime::from_timestamp(proof.expires_at, 0)
-            .ok_or_else(invalid_request)?
-            .to_rfc3339();
-        let proof = VerifiedHuman {
-            credential: HumanAuthenticationProof {
-                principal: proof.principal.clone(),
-                credential_id: proof.authentication_id.clone(),
-                revision: u64::from(proof.generation),
-                expires_at: Some(expiry),
-            },
-            digest: proof.digest,
-            source: HumanProofSource::Oidc(proof),
-            redactor: state.redactor.union(&Redactor::new(vec![token.to_owned()])),
-            _owned_usage: None,
-        };
-        check_legacy_human_collision(state, &proof)?;
-        return Ok(proof);
+        return authenticate_oidc(state, token);
     }
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let mut matches = Vec::new();
@@ -735,10 +794,75 @@ pub(super) fn reject_control_collision(
     }
     Ok(())
 }
+fn authenticate_oidc(state: &GatewayState, token: &str) -> ApiResult<VerifiedHuman> {
+    let owned = state.owned_human.as_ref();
+    let oidc = state.oidc.as_ref().ok_or_else(|| {
+        if owned.is_some() {
+            human_sources::unavailable()
+        } else {
+            failure(
+                StatusCode::UNAUTHORIZED,
+                "credential_invalid",
+                "No admitted human proof matches this bearer.",
+                "authenticate",
+            )
+        }
+    })?;
+    if state.credential_index.lookup(token).is_some() {
+        if owned.is_some() {
+            return Err(human_sources::unavailable());
+        }
+        return Err(failure(
+            StatusCode::UNAUTHORIZED,
+            "credential_invalid",
+            "A control credential is not a human proof.",
+            "authenticate",
+        ));
+    }
+    let usage = owned.map(|gateway| gateway.admit()).transpose()?;
+    let proof = match owned {
+        Some(gateway) => oidc.authenticate_owned(token, gateway)?,
+        None => {
+            reject_control_collision(state, token, None)?;
+            oidc.authenticate(token)?
+        }
+    };
+    let expiry = chrono::DateTime::from_timestamp(proof.expires_at, 0)
+        .ok_or_else(invalid_request)?
+        .to_rfc3339();
+    let proof = VerifiedHuman {
+        credential: HumanAuthenticationProof {
+            principal: proof.principal.clone(),
+            credential_id: proof.authentication_id.clone(),
+            revision: u64::from(proof.generation),
+            expires_at: Some(expiry),
+        },
+        digest: proof.digest,
+        source: HumanProofSource::Oidc(proof),
+        redactor: state.redactor.union(&Redactor::new(vec![token.to_owned()])),
+        _owned_usage: usage,
+    };
+    if owned.is_none() {
+        check_legacy_human_collision(state, &proof)?;
+    }
+    Ok(proof)
+}
+
 fn reauthenticate(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> {
     if let Some(owned) = &state.owned_human {
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
+        let source = match &proof.source {
+            HumanProofSource::Local(source) => *source,
+            HumanProofSource::Oidc(session) => {
+                let result = state
+                    .oidc
+                    .as_ref()
+                    .ok_or_else(human_sources::unavailable)?
+                    .reauthenticate_owned(session, owned);
+                if result.is_err() {
+                    state.human.retire_oidc_contexts(session);
+                }
+                return result;
+            }
         };
         let verified = owned
             .authenticate(
@@ -894,6 +1018,60 @@ fn registered_context(
     context.ensure_valid().map_err(state_failure)?;
     Ok((context, tenant))
 }
+/// The opaque context was already matched to this proof by the registry.
+fn owned_context_source(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    tenant: &TenantState,
+) -> ApiResult<usize> {
+    let source = state
+        .tenants
+        .iter()
+        .position(|configured| configured.tenant_id == tenant.tenant_id)
+        .ok_or_else(human_sources::unavailable)?;
+    if matches!(proof.source, HumanProofSource::Local(local) if local!=source) {
+        return Err(human_sources::unavailable());
+    }
+    Ok(source)
+}
+
+/// Re-prove, immediately before a session effect commits, that the caller's
+/// registered context is still live and, for an OIDC proof, that its exact
+/// admitted session is still registered. A logout landing after the handler's
+/// checks therefore rolls the effect back instead of committing it.
+fn session_still_authorized(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    context: &RegisteredContext,
+) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if let Some(hook) = state
+        .human
+        .before_session_commit
+        .lock()
+        .ok()
+        .and_then(|mut hook| hook.take())
+    {
+        hook();
+    }
+    context
+        .ensure_valid()
+        .map_err(|_| IdentityFailureV1::ContextRevoked)?;
+    // Linearization point: the registry is re-checked immediately before
+    // COMMIT. A logout that removes the session after this check, while the
+    // COMMIT itself runs, does not undo this one committed operation; it closes
+    // every later one.
+    if let HumanProofSource::Oidc(session) = &proof.source
+        && !state
+            .oidc
+            .as_ref()
+            .is_some_and(|oidc| oidc.owned_session_admitted(session))
+    {
+        return Err(OidcSessionClosed.into());
+    }
+    Ok(())
+}
+
 fn selected_context(
     state: &GatewayState,
     proof: &VerifiedHuman,
@@ -902,12 +1080,7 @@ fn selected_context(
     let (context, tenant) = registered_context(state, proof, headers)?;
     let binding = &context.binding;
     let mut scope = if let Some(owned) = &state.owned_human {
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
-        if tenant.tenant_id != state.tenants[source].tenant_id {
-            return Err(super::human_sources::unavailable());
-        }
+        let source = owned_context_source(state, proof, &tenant)?;
         owned.authorize(
             source,
             tenant.store.sqlite_api()?,
@@ -1140,6 +1313,39 @@ async fn session_prepare_body(
     Ok(request)
 }
 
+/// The launch initiator of a proof: an admitted OIDC session names itself by
+/// its authentication id and generation, and a preparation made from it never
+/// outlives the earlier of its context expiry and its session deadline. A
+/// local proof names no session and keeps the caller's deadline.
+fn launch_initiator(
+    proof: &VerifiedHuman,
+    context: Option<&RegisteredContext>,
+) -> ApiResult<crate::audit::session_prepare::LaunchInitiator> {
+    let HumanProofSource::Oidc(session) = &proof.source else {
+        return Ok(crate::audit::session_prepare::LaunchInitiator::LOCAL);
+    };
+    let authentication_id = uuid::Uuid::parse_str(&session.authentication_id)
+        .map_err(|_| invalid_session_prepare_request())?;
+    let deadline = chrono::DateTime::from_timestamp(session.expires_at, 0)
+        .ok_or_else(invalid_session_prepare_request)?;
+    let not_after = match context {
+        Some(context) => {
+            let context = chrono::DateTime::parse_from_rfc3339(&context.expires_at)
+                .map_err(|_| invalid_session_prepare_request())?
+                .with_timezone(&chrono::Utc);
+            Some(deadline.min(context))
+        }
+        None => None,
+    };
+    Ok(crate::audit::session_prepare::LaunchInitiator {
+        oidc_session: Some(crate::control::session_control::OidcInitiatorSessionV1 {
+            authentication_id,
+            generation: session.generation,
+        }),
+        not_after,
+    })
+}
+
 /// `POST /api/v1/human/owned/sessions/prepare`: retain one nominative launch
 /// preparation on the caller's own owned source. The personal launch context is
 /// revalidated inside the transaction; the mandatory audit receipt and the
@@ -1160,16 +1366,20 @@ pub(super) async fn session_launch_prepare(
     let prepare = session_prepare_body(Request::from_parts(parts, body)).await?;
     let selected = headers.clone();
     run_human(&state, &proof, Some(&headers), move |state, proof| {
-        let (_, tenant, scope) = selected_context(&state, &proof, &selected)?;
+        let (context, tenant, scope) = selected_context(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human
             .as_ref()
             .ok_or_else(super::human_sources::unavailable)?;
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
-        let receipt = owned.session_launch_prepare(source, store, &scope, &prepare)?;
+        // A local proof keeps its own source; an admitted OIDC proof uses the
+        // registered context's tenant, already matched to this proof.
+        let source = owned_context_source(&state, &proof, &tenant)?;
+        let initiator = launch_initiator(&proof, Some(context.as_ref()))?;
+        let receipt =
+            owned.session_launch_prepare(source, store, &scope, &prepare, &initiator, &|| {
+                session_still_authorized(&state, &proof, &context)
+            })?;
         Ok(Json(receipt))
     })
     .await
@@ -1219,16 +1429,19 @@ pub(super) async fn session_launch(
     let launch = session_launch_body(Request::from_parts(parts, body)).await?;
     let selected = headers.clone();
     run_human(&state, &proof, Some(&headers), move |state, proof| {
-        let (_, tenant, scope) = selected_context(&state, &proof, &selected)?;
+        let (context, tenant, scope) = selected_context(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human
             .as_ref()
             .ok_or_else(super::human_sources::unavailable)?;
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
-        let receipt = owned.session_launch(source, store, &scope, &launch)?;
+        // A local proof keeps its own source; an admitted OIDC proof uses the
+        // registered context's tenant, already matched to this proof.
+        let source = owned_context_source(&state, &proof, &tenant)?;
+        let initiator = launch_initiator(&proof, None)?;
+        let receipt = owned.session_launch(source, store, &scope, &launch, &initiator, &|| {
+            session_still_authorized(&state, &proof, &context)
+        })?;
         Ok(Json(receipt))
     })
     .await
@@ -1255,10 +1468,12 @@ pub(super) async fn session_preparation(
             .owned_human
             .as_ref()
             .ok_or_else(super::human_sources::unavailable)?;
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
-        let receipt = owned.session_preparation(source, store, &scope, &operation_id)?;
+        // A local proof keeps its own source; an admitted OIDC proof uses the
+        // registered context's tenant, already matched to this proof.
+        let source = owned_context_source(&state, &proof, &tenant)?;
+        let initiator = launch_initiator(&proof, None)?;
+        let receipt =
+            owned.session_preparation(source, store, &scope, &operation_id, &initiator)?;
         Ok(Json(receipt))
     })
     .await
@@ -1482,7 +1697,7 @@ async fn legacy_session_confirm(
 
 pub(super) fn routes() -> Router<GatewayState> {
     Router::new()
-        .route("/human/identity", get(identity))
+        .route(IDENTITY_ROUTE, get(identity))
         .route(
             "/human/legacy/sessions/prepare",
             post(legacy_session_prepare),
@@ -1492,21 +1707,18 @@ pub(super) fn routes() -> Router<GatewayState> {
             post(legacy_session_confirm),
         )
         .route(
-            "/human/owned/sessions/prepare",
+            SESSION_PREPARE_ROUTE,
             post(session_launch_prepare).layer(axum::extract::DefaultBodyLimit::max(
                 SESSION_PREPARE_BODY_MAX_BYTES,
             )),
         )
         .route(
-            "/human/owned/sessions/launch",
+            SESSION_LAUNCH_ROUTE,
             post(session_launch).layer(axum::extract::DefaultBodyLimit::max(
                 SESSION_LAUNCH_BODY_MAX_BYTES,
             )),
         )
-        .route(
-            "/human/owned/sessions/preparations/{operation_id}",
-            get(session_preparation),
-        )
+        .route(SESSION_PREPARATION_ROUTE, get(session_preparation))
         .route(
             "/human/owned/sessions/messages",
             post(session_message_send).layer(axum::extract::DefaultBodyLimit::max(
@@ -1554,7 +1766,7 @@ pub(super) fn routes() -> Router<GatewayState> {
         )
         .route("/human/owned/admin/grants", post(admin::change_owned_grant))
         .route("/human/admin/configuration", get(admin::configuration))
-        .route("/human/resources", get(resources))
+        .route(RESOURCES_ROUTE, get(resources))
         .route("/human/events", get(events))
         .route("/human/events/recent", get(recent::recent))
         .route("/human/events/{id}", get(event))
@@ -1599,14 +1811,34 @@ fn identity_sync(
     if let HumanProofSource::Oidc(oidc) = &proof.source {
         remaining = remaining.min(oidc.deadline.saturating_duration_since(Instant::now()));
     }
+    let oidc_tenants = match (&state.owned_human, &proof.source) {
+        (Some(_), HumanProofSource::Oidc(session)) => Some(
+            state
+                .oidc
+                .as_ref()
+                .ok_or_else(human_sources::unavailable)?
+                .owned_identity_candidates(session)?,
+        ),
+        _ => None,
+    };
+    let mut oidc_generations = Vec::new();
     for (index, tenant) in state.tenants.iter().enumerate() {
         if state.owned_human.is_some()
-            && !matches!(proof.source,HumanProofSource::Local(source) if source==index)
+            && (matches!(proof.source,HumanProofSource::Local(source) if source!=index)
+                || oidc_tenants
+                    .as_ref()
+                    .is_some_and(|tenants| !tenants.contains(&tenant.tenant_id)))
         {
             contexts_complete = false;
             continue;
         }
         let snapshot = if let Some(owned) = &state.owned_human {
+            if oidc_tenants.is_some() {
+                let generation = owned
+                    .discovery_generation(index)
+                    .ok_or_else(human_sources::unavailable)?;
+                oidc_generations.push((index, generation));
+            }
             // Preserve typed API status/code/retry action from the real own
             // source, especially cumulative audit-budget refusals.
             state
@@ -1733,12 +1965,27 @@ fn identity_sync(
                     .copied()
                     .filter(|cap| mode == ContextModeV1::Administration || !cap.is_administration())
                     .collect();
-                let operations = context_operations(
+                let mut operations = context_operations(
                     mode,
                     &capabilities.iter().copied().collect(),
                     &member.capabilities,
                     facts,
                 );
+                if oidc_tenants.is_some() {
+                    // Only the routes admitted by owned_oidc_route serve an
+                    // OIDC proof; every other operation stays unavailable.
+                    for entry in &mut operations {
+                        if !matches!(
+                            entry.operation,
+                            HumanOperationV1::ResourcesRead
+                                | HumanOperationV1::SessionLaunchPrepare
+                                | HumanOperationV1::SessionLaunch
+                        ) && entry.availability == OperationAvailabilityV1::Available
+                        {
+                            entry.availability = OperationAvailabilityV1::ProfileUnavailable;
+                        }
+                    }
+                }
                 contexts.push(HumanContextV1 {
                     id: context.id.clone(),
                     tenant_id: tenant.tenant_id.clone(),
@@ -1753,7 +2000,21 @@ fn identity_sync(
             }
         }
     }
-    reauthenticate(&state, &proof)?;
+    if oidc_tenants.is_some()
+        && !capacity_exhausted
+        && display_name.is_some()
+        && contexts.is_empty()
+    {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "membership_required",
+            "The verified account has no approved membership and mapped capability.",
+            "contact_operator",
+        ));
+    }
+    if oidc_tenants.is_none() {
+        reauthenticate(&state, &proof)?;
+    }
     let identity = HumanIdentityV1 {
         version: 1,
         principal: proof.credential.principal.clone(),
@@ -1780,11 +2041,15 @@ fn identity_sync(
         },
         contexts_complete,
         contexts,
-        read_profiles: state.owned_human.as_ref().map(|_| HumanReadProfilesV1 {
-            broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
-            worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
-            federation_registry: HumanUnavailableReadProfileV1::Unavailable,
-        }),
+        read_profiles: state
+            .owned_human
+            .as_ref()
+            .filter(|_| oidc_tenants.is_none())
+            .map(|_| HumanReadProfilesV1 {
+                broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
+                worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
+                federation_registry: HumanUnavailableReadProfileV1::Unavailable,
+            }),
     };
     if capacity_exhausted && identity.contexts.is_empty() {
         return Err(state_failure(StateFailure::Capacity));
@@ -1803,6 +2068,31 @@ fn identity_sync(
             "The authorized identity projection exceeds its byte bound.",
             "contact_operator",
         ));
+    }
+    if let Some(owned) = &state.owned_human
+        && oidc_tenants.is_some()
+    {
+        reauthenticate(&state, &proof)?;
+        #[cfg(test)]
+        if let Some(hook) = state
+            .human
+            .before_identity_generation_check
+            .lock()
+            .ok()
+            .and_then(|mut hook| hook.take())
+        {
+            hook();
+        }
+        if oidc_generations
+            .iter()
+            .any(|(index, observed)| owned.discovery_generation(*index) != Some(*observed))
+        {
+            // The contexts just registered no longer describe the source.
+            if let HumanProofSource::Oidc(session) = &proof.source {
+                state.human.retire_oidc_contexts(session);
+            }
+            return Err(context_failure("context_revoked"));
+        }
     }
     Ok(Json(
         serde_json::from_value(value).map_err(|_| invalid_request())?,
@@ -1834,9 +2124,7 @@ fn resources_sync(
         .start(&key, query.cursor.as_deref())
         .map_err(state_failure)?;
     let page = if let Some(owned) = &state.owned_human {
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::human_sources::unavailable());
-        };
+        let source = owned_context_source(&state, &proof, &tenant)?;
         owned.resources(
             source,
             tenant.store.sqlite_api()?,
@@ -1852,13 +2140,21 @@ fn resources_sync(
             .human_resources(&scope, &cursor.after_resource, key.limit, &proof.redactor)
             .map_err(store_failure)?
     };
-    reauthenticate(&state, &proof)?;
+    let owned_oidc =
+        state.owned_human.is_some() && matches!(proof.source, HumanProofSource::Oidc(_));
+    if !owned_oidc {
+        reauthenticate(&state, &proof)?;
+    }
     cursor.after_resource = page.after_resource.clone();
     if state.owned_human.is_some() {
         selected_context(&state, &proof, &headers)?;
     }
     let page = envelope(&context, page, None, false);
-    finish_page(&context, &key, cursor, page)
+    let response = finish_page(&context, &key, cursor, page)?;
+    if owned_oidc {
+        reauthenticate(&state, &proof)?;
+    }
+    Ok(response)
 }
 async fn events(
     proof: VerifiedHuman,

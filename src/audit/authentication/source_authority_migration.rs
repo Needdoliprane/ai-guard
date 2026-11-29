@@ -31,7 +31,7 @@ fn replay(
             &audit.redactor,
             floor,
         ),
-        format::HUMAN_AUTHORITY_VERSION => format::replay_review(
+        v if format::is_human_authority(v) => format::replay_review(
             db,
             audit.installation_id,
             &audit.policy,
@@ -165,7 +165,7 @@ fn open_review_prepared(
             format::TENANT_CAPACITY_VERSION => {
                 format::replay(&probe_tx, installation, &policy, &redactor, None)?
             }
-            format::HUMAN_AUTHORITY_VERSION => {
+            v if format::is_human_authority(v) => {
                 format::replay_review(&probe_tx, installation, &policy, &redactor, None)?
             }
             _ => return Err(AuthenticationAuditFailureV1::Format.into()),
@@ -180,7 +180,7 @@ fn open_review_prepared(
     check(&backing, &db)?;
     let recheck_tx = Transaction::new_unchecked(&db, TransactionBehavior::Deferred)?;
     check(&backing, &recheck_tx)?;
-    let checked = if preflight.version == format::HUMAN_AUTHORITY_VERSION {
+    let checked = if format::is_human_authority(preflight.version) {
         format::replay_review(
             &recheck_tx,
             installation,

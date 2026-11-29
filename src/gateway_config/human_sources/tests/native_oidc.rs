@@ -43,7 +43,7 @@ fn auth5_head(root: &Path) -> Result<(i64, String)> {
     )?;
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-        1_000_005
+        1_000_006
     );
     Ok(db.query_row(
         "SELECT seq,hash FROM authentication_entries ORDER BY seq DESC LIMIT 1",

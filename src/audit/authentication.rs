@@ -281,6 +281,9 @@ pub enum AuthenticationAuditFailureV1 {
     PhaseOrder,
     Capacity,
     SubjectCapacity,
+    /// A native ledger written by an earlier development build, whose
+    /// accounting this build does not replay: recreate the installation.
+    RecreateRequired,
 }
 impl std::fmt::Display for AuthenticationAuditFailureV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -294,6 +297,9 @@ impl std::fmt::Display for AuthenticationAuditFailureV1 {
             Self::SubjectCapacity => {
                 "verified subject authentication budget exhausted; operator recovery required"
             }
+            Self::RecreateRequired => {
+                "authentication ledger written by an earlier development format; recreate this development installation"
+            }
         })
     }
 }
@@ -304,6 +310,13 @@ pub struct AuthenticationAudit {
 }
 
 impl AuthenticationAudit {
+    /// Test-only: make every later append fail as a full ledger would.
+    #[cfg(test)]
+    pub(crate) fn set_test_append_fault(&self, failing: bool) {
+        self.inner
+            .append_fault
+            .store(failing, std::sync::atomic::Ordering::Release);
+    }
     /// Pure setup preflight using the same canonical payloads and budget checks
     /// as actual V4 initialization. This grants no identity or authority.
     pub(crate) fn validate_new_v4(
@@ -899,8 +912,36 @@ impl AuthenticationAudit {
             )?
             .receipt)
     }
-    // Owned authentication ledger read; production wiring pending.
-    #[allow(dead_code)]
+    /// The tenant part charged with an admitted session, read from the owned
+    /// ledger: the capacity owner its owed close is keyed by.
+    pub(crate) fn session_tenant_owned(
+        &self,
+        access: &AuthenticationSourceAccess<'_>,
+        session_id: Uuid,
+    ) -> anyhow::Result<Option<String>> {
+        self.inner.read_projection_access(Some(access), |r| {
+            Ok(r.budget.session_tenant(session_id).map(str::to_owned))
+        })
+    }
+    /// Every durably Active session of the owned ledger, with its capacity
+    /// owner tenant, for the startup reconciliation of the owned profile.
+    pub(crate) fn active_sessions_owned(
+        &self,
+        access: &AuthenticationSourceAccess<'_>,
+    ) -> anyhow::Result<Vec<(AuthenticationSessionBindingV1, Option<String>)>> {
+        self.inner.read_projection_access(Some(access), |r| {
+            Ok(r.active_sessions()
+                .into_iter()
+                .map(|binding| {
+                    let tenant = r
+                        .budget
+                        .session_tenant(binding.session_id)
+                        .map(str::to_owned);
+                    (binding, tenant)
+                })
+                .collect())
+        })
+    }
     pub(crate) fn session_current_owned(
         &self,
         access: &AuthenticationSourceAccess<'_>,
@@ -946,7 +987,7 @@ impl AuthenticationAudit {
     ) -> anyhow::Result<u32> {
         self.inner.read_projection_access(Some(access), |r| {
             anyhow::ensure!(
-                r.version == format::HUMAN_AUTHORITY_VERSION,
+                format::is_human_authority(r.version),
                 AuthenticationAuditFailureV1::Format
             );
             Ok(5)

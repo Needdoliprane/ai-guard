@@ -45,12 +45,18 @@ const MAX_A_ROTATIONS: u32 = 7;
 fn capacity_plan() -> AuthenticationCapacityPlanV1 {
     AuthenticationCapacityPlanV1 {
         version: 1,
-        // G remains17: genesis + plan + A8 + B4 + unscoped3.
+        // G remains17: genesis + plan + A8 + B4 + unscoped3. Each admitted
+        // session holds its close: two records and its sized close entries.
+        // Records are the limit under test (A 8, B 4); each byte part stays
+        // well above its worst case so that bytes never are: one outstanding
+        // 32,768-byte terminal promise, the session's held close (two sized
+        // entries of a few kilobytes for these identities) and the part's own
+        // entries.
         unscoped: AuthenticationCapacityV1 {
             max_records: 3,
             max_serialized_bytes: 36_000,
         },
-        tenants: [("tenant-a", 8, 56_000), ("tenant-b", 4, 36_000)]
+        tenants: [("tenant-a", 8, 160_000), ("tenant-b", 4, 120_000)]
             .map(
                 |(tenant_id, max_records, max_serialized_bytes)| AuthenticationTenantCapacityV1 {
                     tenant_id: tenant_id.into(),
@@ -139,7 +145,9 @@ impl Fixture {
             });
         let policy = AuthenticationAuditPolicyV1 {
             max_records: RECORD_LIMIT,
-            max_serialized_bytes: 131_072,
+            // 512 KiB covers the three parts above (316,000 bytes) plus the
+            // genesis and plan records, as the plan's install requires.
+            max_serialized_bytes: 524_288,
             approved_clients: ["web-public", "cli-public"]
                 .map(|client_id| ApprovedAuthenticationClientV1 {
                     issuer: issuer.issuer.clone(),
@@ -520,8 +528,8 @@ async fn tenant_a_rotations_preserve_first_admission_capacity_for_tenant_b() {
         "NV02_SETUP: A must exhaust its own finite part"
     );
     assert_eq!(
-        rotations, 3,
-        "NV02_SETUP: A owns eight records, including admission"
+        rotations, 2,
+        "NV02_SETUP: A owns eight records, including admission and its held close"
     );
     assert!(before_b.records <= RECORD_LIMIT);
     assert!(

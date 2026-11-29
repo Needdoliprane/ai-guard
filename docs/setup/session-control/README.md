@@ -15,6 +15,8 @@ To return to an existing session, open **Ressources** and choose **Consulter le 
 
 If your context grants sending and has no Resources view, open **Sessions** and enter the exact identifier of a session you own. The gateway still checks the context, tenant and session ownership.
 
+With an admitted OIDC session, a preparation belongs to that session: the gateway records its authentication identifier and generation with the preparation. Only that session can reread it, replay it or launch it; after a logout, a new session of the same person is refused (`permission_denied`) and prepares again. The retained expiry is the earliest of the requested one, the personal context's expiry and the session's own deadline; the receipt shows the retained value. The launched session's grant can outlive the human session, but no broker effect happens without the current OIDC session. The broker refuses OIDC initiators until the control can check that session.
+
 The current implementation covers the durable control-plane operations and the dashboard views. The broker composition exercises a controlled stdio child and a real owned Store in tests. The bridge from supervised production admission and the end-to-end runtime and provider paths remain open. [Session contract](../../engineering/SESSION_CONTROL.md) · [Qualification gates](../../engineering/PRODUCTION_READINESS.md)
 
 ## Provision a native session target

@@ -53,7 +53,7 @@ fn checked_head(
              JOIN authentication_entries h ON h.seq=(SELECT MAX(seq) FROM authentication_entries)
              WHERE r.singleton=1",
             "sequence",
-            1_000_005,
+            1_000_006,
         ),
     };
     let db = Connection::open_with_flags(

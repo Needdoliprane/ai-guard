@@ -15,6 +15,8 @@ Pour retrouver une session existante, ouvrez **Ressources** et choisissez **Cons
 
 Si votre contexte autorise l’envoi et ne propose pas la vue Ressources, ouvrez **Sessions** et saisissez l’identifiant exact d’une session dont vous êtes propriétaire. Le gateway vérifie le contexte, le tenant et la propriété de la session.
 
+Avec une session OIDC admise, une préparation appartient à cette session : le gateway inscrit avec elle son identifiant d’authentification et sa génération. Seule cette session peut la relire, la rejouer ou la lancer ; après une déconnexion, une nouvelle session de la même personne est refusée (`permission_denied`) et prépare de nouveau. L’expiration retenue est la plus proche de celle demandée, de l’expiration du contexte personnel et de l’échéance propre de la session ; le reçu indique la valeur retenue. Le grant de la session lancée peut survivre à la session humaine, mais aucun effet broker n’a lieu sans la session OIDC courante. Le broker refuse les initiateurs OIDC tant que le contrôle ne peut pas vérifier cette session.
+
 L’implémentation actuelle couvre les opérations durables du plan de contrôle et les vues du dashboard. Les tests du composeur du broker utilisent un enfant stdio contrôlé et un vrai Store owned. Le raccord à l’admission supervisée de production et les parcours complets avec runtimes et fournisseurs restent ouverts. [Contrat de session](../../engineering/SESSION_CONTROL.fr.md) · [Gates de qualification](../../engineering/PRODUCTION_READINESS.md)
 
 ## Provisionner une cible de session native
