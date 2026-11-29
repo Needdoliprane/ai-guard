@@ -27,7 +27,8 @@ const BROKER_AUTHORITIES: &str = "ai_guard_broker_registry_authorities";
 const BROKER_INCARNATIONS: &str = "ai_guard_broker_registry_incarnations";
 const BROKER_OPERATIONS: &str = "ai_guard_broker_registry_operations";
 
-pub(super) fn ddl() -> Option<impl Iterator<Item = &'static str>> {
+/// A covariant collection: the caller chains it with statements of a shorter lifetime.
+pub(super) fn ddl() -> Option<Vec<&'static str>> {
     let identity = table_ddl(
         include_str!("../../../../schema/mysql/identity-v1.sql"),
         [
@@ -61,7 +62,7 @@ pub(super) fn ddl() -> Option<impl Iterator<Item = &'static str>> {
             BROKER_OPERATIONS,
         ],
     )?;
-    Some(identity.into_iter().chain(workload).chain(broker))
+    Some(identity.into_iter().chain(workload).chain(broker).collect())
 }
 
 pub(super) const COLUMNS: [ExpectedColumn; 75] = [
