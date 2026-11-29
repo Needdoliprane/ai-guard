@@ -1,9 +1,14 @@
 //! Exact grants of the execution account of a MySQL owned source.
 //!
-//! The account writes rows only. Seeing the triggers and events of its schema
-//! requires the TRIGGER and EVENT privileges on that schema, and seeing its
-//! routines requires the global SHOW_ROUTINE privilege. The preparation
-//! account keeps every other DDL privilege.
+//! The account reads, inserts and updates rows only. Seeing the triggers and
+//! events of its schema requires the TRIGGER and EVENT privileges on that
+//! schema, and seeing its routines requires the global SHOW_ROUTINE
+//! privilege. The preparation account keeps every other DDL privilege.
+//!
+//! DELETE is refused: the Store never deletes a row, and the history is
+//! append-only. Without DELETE, a leaked execution credential cannot remove
+//! the tail of the chain, which a replay of the remaining prefix alone would
+//! not reveal.
 
 use super::{decode_row, driver_error};
 use anyhow::{Context, Result, ensure};
@@ -11,7 +16,6 @@ use mysql_async::{Row, prelude::Queryable};
 use std::fmt;
 
 const REQUIRED_SCHEMA: [&str; 5] = ["SELECT", "INSERT", "UPDATE", "TRIGGER", "EVENT"];
-const PERMITTED_SCHEMA: [&str; 6] = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRIGGER", "EVENT"];
 const PERMITTED_GLOBAL: [&str; 2] = ["USAGE", "SHOW_ROUTINE"];
 const MAX_GRANT_ROWS: usize = 16;
 const MAX_GRANT_BYTES: usize = 8_192;
@@ -24,7 +28,7 @@ pub struct MysqlOwnedRuntimeGrantsRefused;
 impl fmt::Display for MysqlOwnedRuntimeGrantsRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(
-            "MySQL owned execution account requires exactly SELECT, INSERT, UPDATE, TRIGGER and EVENT (DELETE optional) on its schema and SHOW_ROUTINE globally, without roles or DDL",
+            "MySQL owned execution account requires exactly SELECT, INSERT, UPDATE, TRIGGER and EVENT on its schema and SHOW_ROUTINE globally, without DELETE, roles or DDL",
         )
     }
 }
@@ -129,7 +133,7 @@ fn runtime_grants_match<'a>(grants: impl IntoIterator<Item = &'a str>, database:
         } else if object == schema {
             if !list
                 .iter()
-                .all(|privilege| PERMITTED_SCHEMA.contains(privilege))
+                .all(|privilege| REQUIRED_SCHEMA.contains(privilege))
                 || !REQUIRED_SCHEMA
                     .iter()
                     .all(|required| list.contains(required))
@@ -153,16 +157,17 @@ mod tests {
     const USAGE: &str = "GRANT USAGE ON *.* TO `run14`@`%`";
     const ROUTINES: &str = "GRANT SHOW_ROUTINE ON *.* TO `run14`@`%`";
     const SCHEMA: &str =
-        "GRANT SELECT, INSERT, UPDATE, DELETE, EVENT, TRIGGER ON `qa\\_g06\\_14`.* TO `run14`@`%`";
+        "GRANT SELECT, INSERT, UPDATE, EVENT, TRIGGER ON `qa\\_g06\\_14`.* TO `run14`@`%`";
 
     #[test]
     fn the_execution_account_holds_exactly_the_observable_dml_profile() {
         assert_eq!(literal_schema("qa_g06_14"), "`qa\\_g06\\_14`.*");
         assert!(runtime_grants_match([USAGE, ROUTINES, SCHEMA], "qa_g06_14"));
-        let without_delete =
-            "GRANT SELECT, INSERT, UPDATE, EVENT, TRIGGER ON `qa\\_g06\\_14`.* TO `run14`@`%`";
-        assert!(runtime_grants_match(
-            [USAGE, ROUTINES, without_delete],
+        // The Store never deletes; DELETE would let a leaked credential cut
+        // the tail of the chain.
+        let with_delete = "GRANT SELECT, INSERT, UPDATE, DELETE, EVENT, TRIGGER ON `qa\\_g06\\_14`.* TO `run14`@`%`";
+        assert!(!runtime_grants_match(
+            [USAGE, ROUTINES, with_delete],
             "qa_g06_14"
         ));
     }

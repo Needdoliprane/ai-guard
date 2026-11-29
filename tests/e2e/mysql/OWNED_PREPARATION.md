@@ -313,7 +313,9 @@ une opération de l’opérateur lors d’un changement de stockage.
   n’est pas une incarnation, est refusée. Le témoin déplace enfin la séquence
   de la projection de binding vers un autre événement existant, et History
   refuse cette séquence divergente. Pour ces fixtures, le compte opérateur
-  de recette reçoit aussi `DELETE` sur son seul schéma jetable. Les
+  de recette reçoit aussi `DELETE` sur son seul schéma jetable. Ce droit est
+  propre à la recette : il n’appartient jamais au compte d’exécution, que le
+  Store refuse s’il détient `DELETE`. Les
   incarnations réelles et leur vérification History après réouverture sont
   exercées par la recette `tests/mysql_owned_runtime.rs`.
   Sur une extension du journal qui constate un refus de réservation, History
