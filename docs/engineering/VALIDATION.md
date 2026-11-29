@@ -146,6 +146,16 @@ les métadonnées et son ZIP. Les quatre pièces sont revérifiées sous le
 manifeste `f32546b10d277208f77fab8dfbba84a770e7922ae1c585983e97965f6329fc1a`.
 Le parcours d’archive Podman rootless x86-64 reste ouvert au prévol.
 
+Sur le [run 46251034853](https://github.com/Needdoliprane/ai-guard/actions/runs/46251034853),
+le conducteur `cd5f17ab` retrouve le même paquet, le même CLI et le
+même harnais. Podman 3.4.4 stock sur Ubuntu 22.04 x86-64 rend RC 0
+au premier `info`, sous un utilisateur non-root. Le contrôle qui doit
+confirmer le mode rootless et le stockage privé s’arrête en RC 1 à
+`podman_rootless_assertions`. Le reçu n’identifie pas le champ en cause.
+Le service, la construction du worker et l’export restent non exécutés.
+Manifeste privé de quatre pièces
+`2ab1f8ffed909c924cd2eb933973c94c06574e4e9c50aafe7d78a6b1cc7ac66e`.
+
 ## 29 novembre 2026 — ACK STOP et observation du gardien Full3
 
 Sur la composition `a05036cf` (arbre `58f9c4ac`), la compilation
