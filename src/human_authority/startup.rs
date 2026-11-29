@@ -115,14 +115,14 @@ enum Opening {
 
 impl HumanOwnedStartupBundle {
     pub fn open(request: HumanOwnedStartupRequest) -> Result<Self> {
-        OwnedStartupPreparation::acquire(request, false, &BTreeMap::new())?.open(|| Ok(()))
+        OwnedStartupPreparation::acquire(request, false)?.open(|| Ok(()))
     }
 
     /// Open an owned union whose tenant SQLite Stores were initialized natively.
     /// All Store origins are checked under the Owner before opening any database
     /// read-write. Existing authentication sources use their usual validation.
     pub fn open_native_sqlite(request: HumanOwnedStartupRequest) -> Result<Self> {
-        OwnedStartupPreparation::acquire(request, true, &BTreeMap::new())?.open(|| Ok(()))
+        OwnedStartupPreparation::acquire(request, true)?.open(|| Ok(()))
     }
 
     /// Use the private tenant limits resolved for this exact source union.
@@ -167,7 +167,7 @@ impl HumanOwnedStartupBundle {
                 "configured source options differ from the SQLite16 profile"
             );
         }
-        let preflight = OwnedStartupPreparation::acquire(request, true, limits)?;
+        let preflight = OwnedStartupPreparation::acquire_with_limits(request, true, limits)?;
         let has_auth = preflight
             .owner
             .closure()
@@ -197,7 +197,7 @@ impl OwnedStartupPreparation {
         request: HumanOwnedStartupRequest,
         source_id: Uuid,
     ) -> Result<(Self, OwnedSourceToken)> {
-        let preparation = Self::acquire(request, true, &BTreeMap::new())?;
+        let preparation = Self::acquire(request, true)?;
         let source = preparation.owner.source_token(source_id)?;
         ensure!(
             source.descriptor().kind == HumanSourceKindV1::TenantStore,
@@ -215,7 +215,11 @@ impl OwnedStartupPreparation {
         Ok(epoch)
     }
 
-    fn acquire(
+    fn acquire(request: HumanOwnedStartupRequest, require_native: bool) -> Result<Self> {
+        Self::acquire_with_limits(request, require_native, &BTreeMap::new())
+    }
+
+    fn acquire_with_limits(
         request: HumanOwnedStartupRequest,
         require_native: bool,
         limits: &BTreeMap<Uuid, Source16EgressLimitsV1>,
