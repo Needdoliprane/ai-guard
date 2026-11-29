@@ -158,6 +158,19 @@ d'ouverture croît donc avec la taille de la base. La détection d'une copie
 plus ancienne restaurée ou d'une troncature cohérente reste hors périmètre
 de la V1 et figure comme limite publiée.
 
+Décision du mainteneur, le même jour, sur le règlement d'un worker owned
+bloqué : un worker dont le démarrage n'a jamais été réclamé, et dont
+le broker a été révoqué alors qu'un objet runtime peut exister, garde
+sinon son quota et empêche l'activation du tenant. Un opérateur nominatif
+peut le régler après avoir constaté l'absence ou le retrait de l'objet
+runtime. Le règlement libère le quota par une transition auditée, avec sa
+preuve, sa provenance et l'identité de l'opérateur. Il exige une
+**capacité dédiée** de règlement d'exécution, distincte de la gestion des
+grants et de `StopSession`. Elle est accordée par défaut à l'opérateur
+initial, comme les autres capacités d'administration, et attribuable par
+un administrateur du tenant. Un worker `Reserved`, sans objet runtime,
+est réglé dans la transaction même de révocation de son broker.
+
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.
