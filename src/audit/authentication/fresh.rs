@@ -135,7 +135,7 @@ impl NativeGenesis {
         authority::exact(marker.head == self.snapshot.anchor_receipt)?;
         db.execute_batch(authority::SCHEMA.1)?;
         self.snapshot.write(db, &self.received, redactor)?;
-        db.pragma_update(None, "user_version", format::HUMAN_AUTHORITY_VERSION)?;
+        db.pragma_update(None, "user_version", format::HELD_CLOSE_VERSION)?;
         Ok(())
     }
 }
@@ -184,7 +184,8 @@ impl AuthenticationAudit {
     }
 
     /// Create a fresh Auth5 source in an existing private directory. The
-    /// logical marker is 5 and the SQLite AIGA user_version is 1_000_005.
+    /// logical marker is 5 and the SQLite AIGA user_version is 1_000_006
+    /// (held-close accounting).
     /// Any existing main or companion is refused before SQLite opens it.
     /// An interrupted creation preserves the destination for inspection.
     pub fn create_fresh_owned_source(

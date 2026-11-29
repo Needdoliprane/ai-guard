@@ -532,15 +532,25 @@ La session admise conserve cette réserve jusqu’au début de sa clôture ; la
 promesse terminale de la clôture réserve alors cette même borne au lieu des
 32 768 octets généraux. Les admissions et renouvellements suivants ne
 peuvent donc jamais prendre la place dont une déconnexion a besoin. Une
-admission refusée la libère. Le coût d’une session sur sa durée de vie ne
-change pas ; seule la concurrence de pointe change : chaque session ouverte
-retient deux enregistrements et sa borne de clôture. La borne n’autorise
-jamais une écriture : chaque clôture réelle reste imputée à la part, donc une
-borne sous-estimée échoue fermée au lieu de dépasser. La réouverture
-reconstruit ces réserves depuis l’historique validé, sans changement de
-format. Dimensionner `max_records` et `max_serialized_bytes`
-pour les sessions ouvertes simultanément attendues, en plus de leur
-historique engagé.
+admission refusée la libère.
+
+Chaque session ouverte retient deux enregistrements et sa borne de clôture
+jusqu’à sa clôture durable. Sur le profil owned, une session admise est
+close par sa déconnexion, par le balayage d’expiration de la prochaine
+admission ou déconnexion owned une fois expirée, ou par la réconciliation
+qui clôt chaque session durablement active au redémarrage du gateway. La
+borne n’autorise jamais une écriture : chaque clôture réelle reste imputée à
+la part, donc une borne sous-estimée échoue fermée au lieu de dépasser.
+Dimensionner `max_records` et `max_serialized_bytes` pour les sessions
+ouvertes simultanément attendues, en plus de leur historique engagé.
+
+La réouverture reconstruit ces réserves depuis l’historique validé. Un
+registre natif inscrit cette comptabilité dans son format physique
+(`1_000_006`) ; un registre natif créé par un build de développement
+antérieur est refusé à l’ouverture avec `authentication ledger written by an
+earlier development format; recreate this development installation`.
+Recréer cette installation de développement ; aucune conversion n’est
+fournie.
 
 ### Capacité d'audit terminal du refresh
 

@@ -281,6 +281,9 @@ pub enum AuthenticationAuditFailureV1 {
     PhaseOrder,
     Capacity,
     SubjectCapacity,
+    /// A native ledger written by an earlier development build, whose
+    /// accounting this build does not replay: recreate the installation.
+    RecreateRequired,
 }
 impl std::fmt::Display for AuthenticationAuditFailureV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -293,6 +296,9 @@ impl std::fmt::Display for AuthenticationAuditFailureV1 {
             Self::Capacity => "authentication audit capacity exhausted",
             Self::SubjectCapacity => {
                 "verified subject authentication budget exhausted; operator recovery required"
+            }
+            Self::RecreateRequired => {
+                "authentication ledger written by an earlier development format; recreate this development installation"
             }
         })
     }
@@ -951,7 +957,7 @@ impl AuthenticationAudit {
     ) -> anyhow::Result<u32> {
         self.inner.read_projection_access(Some(access), |r| {
             anyhow::ensure!(
-                r.version == format::HUMAN_AUTHORITY_VERSION,
+                format::is_human_authority(r.version),
                 AuthenticationAuditFailureV1::Format
             );
             Ok(5)

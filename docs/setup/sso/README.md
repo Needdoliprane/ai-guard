@@ -518,14 +518,23 @@ principal (a few kilobytes for ordinary identities). The admitted session
 keeps that reservation until its close starts; the close's terminal promise
 then reserves the same terminal bound instead of the general 32,768 bytes.
 Later admissions and refreshes can therefore never take the room a logout
-needs. A rejected admission releases it. The lifetime cost of a session is
-unchanged; only peak concurrency is: each open session holds two records and
-its close bound. The bound never authorizes a write: each actual close is
-still charged against the part, so an under-sized bound fails closed instead
-of overspending. Reopening reconstructs these reservations from validated
-history, without a format change. Size `max_records` and
-`max_serialized_bytes` for the expected concurrent open sessions in
-addition to their committed history.
+needs. A rejected admission releases it.
+
+Each open session holds two records and its close bound until it is closed
+durably. A session admitted on the owned profile is closed by its logout, by
+the expiry sweep of the next owned admission or logout once it has expired,
+or by the reconciliation that closes every durably active session when the
+gateway starts again. The bound never authorizes a write: each actual close
+is still charged against the part, so an under-sized bound fails closed
+instead of overspending. Size `max_records` and `max_serialized_bytes` for
+the expected concurrent open sessions in addition to their committed history.
+
+Reopening reconstructs these reservations from validated history. A native
+ledger records this accounting in its physical format (`1_000_006`); a native
+ledger created by an earlier development build is refused at open with
+`authentication ledger written by an earlier development format; recreate
+this development installation`. Recreate that development installation; no
+conversion is provided.
 
 ### Refresh terminal audit capacity
 
