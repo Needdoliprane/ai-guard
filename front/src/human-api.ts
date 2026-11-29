@@ -200,6 +200,13 @@ export class HumanApiClient {
       this.#reject(new HumanApiError(403, "context_revoked", "Les autorisations ont changé. Les données du contexte ont été retirées.", "select_context"));
     return page;
   }
+  #validateEventPage<T extends HumanEventPage>(page: T, snapshot: Snapshot, selection: HumanSelection): T {
+    this.#validatePage(page, snapshot);
+    const ref = selection.resource;
+    if (page.view !== selection.view || ref && page.items.some((item) =>
+      item.metadata.resource.kind !== ref.kind || item.metadata.resource.resource_id !== ref.resource_id)) throw new HumanContractError();
+    return page;
+  }
   #finishRead<T>(value: T, snapshot: Snapshot, signal?: AbortSignal): T {
     this.#assert(snapshot);
     if (signal?.aborted) throw new HumanSuperseded();
@@ -434,10 +441,7 @@ export class HumanApiClient {
   async events(selection: HumanSelection, signal?: AbortSignal): Promise<HumanEventPage> {
     const snapshot = this.#snapshot(true);
     const body = await this.#json(await this.#request(humanUrl("events", selection), snapshot, signal), snapshot);
-    const page = this.#validatePage(parseHumanEventPage(body.value), snapshot);
-    const ref = selection.resource;
-    if (page.view !== selection.view || ref && page.items.some((item) =>
-      item.metadata.resource.kind !== ref.kind || item.metadata.resource.resource_id !== ref.resource_id)) throw new HumanContractError();
+    const page = this.#validateEventPage(parseHumanEventPage(body.value), snapshot, selection);
     return this.#finishRead(page, snapshot, signal);
   }
   /** Newest authorized events first. The first page carries the position from which `listen` continues without replay. */
@@ -451,10 +455,7 @@ export class HumanApiClient {
       throw error;
     }
     const body = await this.#json(response, snapshot);
-    const page = this.#validatePage(parseHumanRecentEventPage(body.value, selection.cursor == null), snapshot);
-    const ref = selection.resource;
-    if (page.view !== selection.view || ref && page.items.some((item) =>
-      item.metadata.resource.kind !== ref.kind || item.metadata.resource.resource_id !== ref.resource_id)) throw new HumanContractError();
+    const page = this.#validateEventPage(parseHumanRecentEventPage(body.value, selection.cursor == null), snapshot, selection);
     this.#finishRead(page, snapshot, signal);
     this.#recentServed = true;
     return page;
@@ -518,8 +519,8 @@ export class HumanApiClient {
             this.#reject(this.#parseError(value, ["authentication_required", "credential_invalid", "credential_expired", "identity_revoked"].includes(String(code)) ? 401 : 403));
           }
           if (message.event !== "human_audit") return;
-          const page = this.#validatePage(parseHumanEventPage(this.#parseText(message.data), false, "stream"), snapshot);
-          if (page.view !== selection.view || !opaque(message.id)) throw new HumanContractError();
+          const page = this.#validateEventPage(parseHumanEventPage(this.#parseText(message.data), false, "stream"), snapshot, selection);
+          if (!opaque(message.id)) throw new HumanContractError();
           cursor = message.id; onPage(page, message.id); attempt = 0;
         }, 256 * 1024);
         try {
