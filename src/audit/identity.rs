@@ -206,7 +206,8 @@ pub(super) fn require_human_access(db: &Connection) -> anyhow::Result<()> {
 /// the Connection-only legacy guards never acquire that authority.
 pub(super) fn identity_read_format(tx: &CheckedTransaction<'_>) -> anyhow::Result<bool> {
     tx.require_business_access()?;
-    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    // A native Store16 is read through its inherited Store15 catalog.
+    let version = super::fresh_tenant::inherited_format(tx)?;
     Ok([4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&version)
         || (matches!(version, 14 | 15) && tx.source_access.is_some()))
 }
@@ -221,7 +222,7 @@ pub(super) fn require_identity_read(tx: &CheckedTransaction<'_>) -> anyhow::Resu
 
 pub(super) fn require_human_read(tx: &CheckedTransaction<'_>) -> anyhow::Result<()> {
     tx.require_business_access()?;
-    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = super::fresh_tenant::inherited_format(tx)?;
     if [5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&version)
         || (matches!(version, 14 | 15) && tx.source_access.is_some())
     {

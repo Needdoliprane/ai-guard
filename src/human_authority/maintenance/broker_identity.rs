@@ -444,7 +444,7 @@ impl PlanSourceV1 {
                 && !self.control_namespace_uuid.is_nil()
                 && self.closure_revision > 0
                 && self.closure_revision <= i64::MAX as u64
-                && matches!(self.source_format, 14 | 15)
+                && matches!(self.source_format, 14..=16)
                 && crate::tenancy::validate_tenant_id(&self.tenant_id).is_ok(),
             BrokerIdentityFailureV1::PlanConflict,
         )
@@ -2055,5 +2055,26 @@ mod admitted_authority_tests {
             "",
             BrokerRuntimeKindV1::Kubernetes
         )]));
+    }
+
+    /// G05 store16-open: an offline maintenance plan pins the owned source
+    /// format, a native Store16 included; any other format is a conflict.
+    #[test]
+    fn the_plan_pins_each_owned_source_format_and_refuses_others() {
+        let plan = |source_format| PlanSourceV1 {
+            installation_id: Uuid::new_v4(),
+            closure_id: Uuid::new_v4(),
+            closure_revision: 1,
+            source_id: Uuid::new_v4(),
+            tenant_id: "tenant-a".into(),
+            source_format,
+            control_namespace_uuid: Uuid::new_v4(),
+        };
+        for format in [14, 15, 16] {
+            assert!(plan(format).validate().is_ok(), "format {format}");
+        }
+        for format in [13, 17] {
+            assert!(plan(format).validate().is_err(), "format {format}");
+        }
     }
 }

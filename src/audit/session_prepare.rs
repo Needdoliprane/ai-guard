@@ -138,7 +138,8 @@ fn genesis(db: &Connection) -> anyhow::Result<Option<StoredEvent>> {
 
 /// Whether this owned source carries the validated preparation capability.
 pub(crate) fn installed(db: &Connection) -> anyhow::Result<bool> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    // A native Store16 carries the Store15 capability (G05 store16-open).
+    let version = super::fresh_tenant::inherited_format(db)?;
     Ok(format_admits(version) && genesis(db)?.is_some())
 }
 

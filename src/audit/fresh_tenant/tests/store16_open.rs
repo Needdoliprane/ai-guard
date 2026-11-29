@@ -261,3 +261,203 @@ fn a_native_store16_serves_scoped_owned_supervision_across_a_reopen() -> anyhow:
     }
     Ok(())
 }
+
+/// A local operator with the metadata and both registry reads, provisioned on
+/// a fresh native source under its scoped identity authority.
+struct Operator {
+    native: Native,
+    source: Uuid,
+    principal: crate::identity::PrincipalRefV1,
+    membership_id: String,
+    digest: [u8; 32],
+}
+
+impl Operator {
+    fn provision(create: fn(&[&str]) -> anyhow::Result<Native>) -> anyhow::Result<Self> {
+        use crate::identity::{
+            HumanCapabilityV1, IdentityChangeV1, LegacyControlRoleV1, PrincipalRefV1,
+        };
+        use crate::identity_cli::{LocalProvisionInput, prepare_local_provision};
+        use sha2::{Digest, Sha256};
+        let native = create(&[TENANT])?;
+        let source = native.descriptor.source_id;
+        let namespace = native.descriptor.durable_namespace_id.to_string();
+        let actor = PrincipalRefV1::LegacyControl {
+            credential_id: format!("store16-open-fixture:namespace:{namespace}"),
+            role: LegacyControlRoleV1::Runner,
+        };
+        let secret = "a".repeat(64);
+        let provision = prepare_local_provision(LocalProvisionInput {
+            namespace: &namespace,
+            tenant_id: TENANT,
+            name: "Fixture Operator",
+            organization: "fixture",
+            capabilities: [
+                HumanCapabilityV1::ReadMetadata,
+                HumanCapabilityV1::ReadBrokerRegistry,
+                HumanCapabilityV1::ReadWorkerRegistry,
+            ]
+            .into(),
+            secret: &secret,
+            actor: &actor,
+        })?;
+        let IdentityChangeV1::Membership { membership, .. } = &provision.mutations[2].change else {
+            anyhow::bail!("the provision's third operation is not its membership");
+        };
+        let (principal, membership_id) = (
+            membership.principal.clone(),
+            membership.membership_id.clone(),
+        );
+        let bundle = native.open()?;
+        let token = bundle.owner.source_token(source)?;
+        let epoch = bundle.owner.try_write_epoch()?;
+        bundle.stores[&source].provision_initial_local_human_scoped(&epoch, &token, &provision)?;
+        drop(epoch);
+        drop(token);
+        drop(bundle);
+        Ok(Self {
+            native,
+            source,
+            principal,
+            membership_id,
+            digest: Sha256::digest(secret.as_bytes()).into(),
+        })
+    }
+
+    /// One scoped read of the operator's Administration context, on two
+    /// successive owned startups of the same file.
+    fn read_twice(
+        &self,
+        read: impl Fn(
+            &Store,
+            &HumanSourceAccess<'_>,
+            &crate::identity::AuthorizedScopeV1,
+        ) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        for _ in 0..2 {
+            let bundle = self.native.open()?;
+            let token = bundle.owner.source_token(self.source)?;
+            let epoch = bundle.owner.try_read_epoch()?;
+            let access = HumanSourceAccess::read(&epoch, &token)?;
+            let store = &bundle.stores[&self.source];
+            let scope = store.modern_authorize_human_context(
+                &access,
+                &self.principal,
+                &self.membership_id,
+                1,
+                crate::identity::ContextModeV1::Administration,
+            )?;
+            read(store, &access, &scope)?;
+        }
+        Ok(())
+    }
+}
+
+/// (3) A native Store16 authenticates its local operator and serves its
+/// profile: the identity read gates follow its inherited Store15 catalog.
+#[test]
+fn a_native_store16_authenticates_and_profiles_its_local_operator() -> anyhow::Result<()> {
+    for create in PROFILES {
+        let operator = Operator::provision(create)?;
+        operator.read_twice(|store, access, _| {
+            let credential = store
+                .modern_authenticate_local_digest(access, &operator.digest)?
+                .context("the local operator was not authenticated")?;
+            assert_eq!(credential.principal, operator.principal);
+            let profile =
+                store.modern_human_profile(access, &operator.principal, &Redactor::new(vec![]))?;
+            assert!(profile.account.is_some());
+            assert_eq!(profile.memberships.len(), 1);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn frame_anchors() -> (String, String) {
+    ("a".repeat(64), "b".repeat(64))
+}
+
+/// (3) The owned human broker registry page of a native Store16.
+#[test]
+fn a_native_store16_serves_the_owned_human_broker_registry() -> anyhow::Result<()> {
+    let (context, version) = frame_anchors();
+    for create in PROFILES {
+        Operator::provision(create)?.read_twice(|store, access, scope| {
+            let frame = crate::audit::human_brokers::HumanBrokerFrameV1::new(&context, &version)?;
+            store.owned_human_brokers(access, scope, &frame, None, 10, &Redactor::new(vec![]))?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// (3) The human worker registry page of a native Store16.
+#[test]
+fn a_native_store16_serves_the_human_worker_registry() -> anyhow::Result<()> {
+    let (context, version) = frame_anchors();
+    for create in PROFILES {
+        Operator::provision(create)?.read_twice(|store, access, scope| {
+            let frame = crate::audit::human_workers::HumanWorkerFrameV1::new(&context, &version)?;
+            store.modern_human_workers(access, scope, &frame, None, 10, &Redactor::new(vec![]))?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// (3) The human usage page of a native Store16.
+#[test]
+fn a_native_store16_serves_the_human_usage_page() -> anyhow::Result<()> {
+    let (context, version) = frame_anchors();
+    for create in PROFILES {
+        Operator::provision(create)?.read_twice(|store, access, scope| {
+            let frame = crate::audit::human_usage::HumanUsageFrameV1::new(&context, &version)?;
+            store.modern_human_usage(access, scope, &frame, None, 10, &Redactor::new(vec![]))?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// (3) The human summary of a native Store16, registries included.
+#[test]
+fn a_native_store16_serves_the_human_summary() -> anyhow::Result<()> {
+    let (context, version) = frame_anchors();
+    for create in PROFILES {
+        Operator::provision(create)?.read_twice(|store, access, scope| {
+            let frame = crate::audit::human_summary::HumanSummaryFrameV1::new(&context, &version)?;
+            store.modern_human_summary(
+                access,
+                scope,
+                &frame,
+                crate::identity::SummaryWindowV1::All,
+                &QuotaPolicyV1::default(),
+                &Redactor::new(vec![]),
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// (3) A native Store16 carries the session preparation capability of its
+/// inherited Store15 catalog, again after a reopen.
+#[test]
+fn a_native_store16_carries_the_session_preparation_capability() -> anyhow::Result<()> {
+    for create in PROFILES {
+        let native = create(&[TENANT])?;
+        let source = native.descriptor.source_id;
+        for _ in 0..2 {
+            let bundle = native.open()?;
+            let token = bundle.owner.source_token(source)?;
+            let epoch = bundle.owner.try_read_epoch()?;
+            let access = HumanSourceAccess::read(&epoch, &token)?;
+            assert!(
+                bundle.stores[&source]
+                    .with_modern_read(&access, |tx| crate::audit::session_prepare::installed(tx))?
+            );
+        }
+    }
+    Ok(())
+}

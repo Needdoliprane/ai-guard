@@ -1,4 +1,4 @@
-//! Owned (formats 14/15) human broker registry projection: a closed,
+//! Owned (formats 14/15, native 16) human broker registry projection: a closed,
 //! whitelisted Administration view read under the caller's retained source
 //! access with the modern checked read protocol. Its shape differs from the
 //! legacy registry page, so it is served on its own path and names its own
@@ -372,7 +372,8 @@ impl Store {
         limit: usize,
         transient: &Redactor,
     ) -> anyhow::Result<OwnedHumanBrokerStorePageV1> {
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        // A native Store16 serves this projection through its Store15 catalog.
+        let version = crate::audit::fresh_tenant::inherited_format(tx)?;
         if !matches!(version, 14 | 15) || tx.source_access.is_none() {
             return Err(IdentityFailureV1::MigrationRequired.into());
         }

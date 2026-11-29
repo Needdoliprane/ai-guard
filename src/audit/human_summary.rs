@@ -105,7 +105,8 @@ impl Store {
     ) -> anyhow::Result<HumanSummaryV1> {
         identity::require_human_read(tx)?;
         let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        // A native Store16 serves its registries through its Store15 catalog.
+        let version = super::fresh_tenant::inherited_format(tx)?;
         let administration = current.mode() == ContextModeV1::Administration;
         let has = |capability| current.has_capability(capability);
         let metadata = has(HumanCapabilityV1::ReadMetadata)

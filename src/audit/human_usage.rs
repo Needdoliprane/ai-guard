@@ -62,7 +62,8 @@ impl Store {
         {
             return Err(IdentityFailureV1::PermissionDenied.into());
         }
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        // A native Store16 serves this projection through its Store15 catalog.
+        let version = super::fresh_tenant::inherited_format(tx)?;
         let admitted = match tx.source_access {
             Some(_) => matches!(version, 14 | 15),
             None => (6..=13).contains(&version),
