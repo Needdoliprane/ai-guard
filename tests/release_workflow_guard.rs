@@ -461,9 +461,23 @@ fn no_tag_can_exist_before_the_metadata_job_succeeds() {
 fn release_checks_and_packages_notices_without_missing_text_exceptions() {
     let release = workflow("release.yaml");
     let metadata = run_blocks(&job(&release, "metadata")).join("\n");
-    assert!(metadata.contains("--example third_party_notices -- check --for-release --allowed"));
+    assert!(metadata.contains(
+        "--example third_party_notices -- check --for-release --project-notice NOTICE --allowed"
+    ));
     let build = run_blocks(&job(&release, "build")).join("\n");
     assert!(build.contains("--example third_party_notices -- notices --for-release --allowed"));
+
+    let transfer = workflow("g12-transfer.yaml");
+    for (workflow, final_job) in [(&release, "draft"), (&transfer, "transfer")] {
+        let metadata = run_blocks(&job(workflow, "metadata")).join("\n");
+        let build = run_blocks(&job(workflow, "build")).join("\n");
+        let final_checks = run_blocks(&job(workflow, final_job)).join("\n");
+        assert!(metadata.contains("install -m 0644 LICENSE NOTICE"));
+        assert!(build.contains("install -m 0644 LICENSE NOTICE"));
+        assert!(build.contains("install -m 0644 ../LICENSE ../NOTICE"));
+        assert!(final_checks.contains("\"$name/NOTICE\" | shasum -a 256"));
+        assert!(final_checks.contains("!= \"$NOTICE_SHA256\""));
+    }
 }
 
 #[test]
