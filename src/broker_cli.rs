@@ -115,6 +115,28 @@ enum BrokerCommand {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
         limit: u32,
     },
+    /// Owned execution profile only: execute one committed launch designated
+    /// to this broker. The launch material served by the control plane is the
+    /// only authority; repeating the command returns the same journal result.
+    ExecuteLaunch {
+        #[command(flatten)]
+        connection: ConnectionArgs,
+        #[arg(long)]
+        launch_operation_id: Uuid,
+    },
+    /// Print the opaque identity of the source that an owned execution profile
+    /// maps to a native launch target, for the target provisioning file.
+    /// Reads the private registry and the source only; contacts nothing.
+    SourceIdentity {
+        /// Absolute path to the private broker registry.
+        #[arg(long)]
+        broker_config: PathBuf,
+        /// Owned execution profile of that registry.
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        launch_target_id: Uuid,
+    },
     /// List this profile's journal without hiding incomplete or corrupt data.
     List {
         #[command(flatten)]
@@ -395,6 +417,41 @@ pub async fn execute(args: BrokerArgs) -> Result<()> {
             profile,
             destination,
         } => BrokerClientSelection::publish(&destination, &broker_config, &profile),
+        BrokerCommand::ExecuteLaunch {
+            connection,
+            launch_operation_id,
+        } => {
+            ensure!(
+                !launch_operation_id.is_nil(),
+                "launch operation identity must not be nil"
+            );
+            send(
+                connection,
+                BrokerCommandV1::ExecuteLaunch {
+                    launch_operation_id,
+                },
+            )
+            .await
+        }
+        BrokerCommand::SourceIdentity {
+            broker_config,
+            profile,
+            launch_target_id,
+        } => {
+            let config = absolute_path(&broker_config)?;
+            let identity =
+                service::native_launch_source_identity(&config, &profile, launch_target_id)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "version": 1,
+                    "broker_profile_id": profile,
+                    "launch_target_id": launch_target_id,
+                    "source_identity_hash": identity,
+                })
+            );
+            Ok(())
+        }
         BrokerCommand::Service {
             command:
                 ServiceCommand::Plan {

@@ -201,7 +201,27 @@ A native owned installation runs its sessions without any runner or viewer key. 
 
 The local client of this profile uses IPC envelope version 2, which carries no credential field; the private listener only accepts the broker's own OS user. Version 2 admits `execute_launch` with a `launch_operation_id`, and the read-only `status`, `result` and `list`. Submission, approval, cancellation, resume, export and recovery are refused on this profile until their native slices land. `execute_launch` reads the launch material that the control plane serves only to the designated broker. It checks the broker, profile, control namespace, deadline and the values this profile supplies (image, policy profile, runtime, network `none`, timeout and capture). It then reserves one journal operation per launch, derived from the installation, the profile and the launch. Repeating the command after a lost reply returns the same journal result without a second read, preparation or start.
 
-**Current state:** the profile, the IPC entry and the reservation exist with offline tests. A broker CLI for this envelope, the inbox polling and the operator command that prints a source identity for target provisioning are still open. The owned decision and reservation members are not wired. An accepted owned job therefore stops before its decision, with no runtime effect, and recovery of owned jobs after a restart is a later slice. Linux, Full3 and runtime execution are `NOT_RUN`.
+Before provisioning a native target, read the opaque identity of its mapped source. The command reads the private registry and the source directory only:
+
+```sh
+agentsandbox broker source-identity \
+  --broker-config /absolute/private/ai-guard/broker-registry.json \
+  --profile <owned-profile-id> \
+  --launch-target-id <native-launch-target-uuid>
+```
+
+Copy its `source_identity_hash` into the target's `execution` section ([session control guide](../session-control/README.md#provision-a-native-session-target)). Then, with the broker running, execute one committed launch through the same registry. The client sends envelope version 2 and reads no key file:
+
+```sh
+agentsandbox broker execute-launch \
+  --broker-config /absolute/private/ai-guard/broker-registry.json \
+  --profile <owned-profile-id> \
+  --launch-operation-id <launch-operation-uuid>
+```
+
+`broker status`, `broker result` and `broker list` with the same `--broker-config` and `--profile` read this profile's journal.
+
+**Current state:** the profile, the IPC entry, the reservation and these two commands exist with offline tests. Inbox polling is still open. The owned decision and reservation members are not wired. An accepted owned job therefore stops before its decision, with no runtime effect, and recovery of owned jobs after a restart is a later slice. Linux, Full3 and runtime execution are `NOT_RUN`.
 
 The start-profile choice is used only for a **new acceptance**. An already Accepted operation, including one awaiting Review, keeps its accepted launch binding on exact Submit replay, approval and resume. Changing the registry selection cannot upgrade or downgrade it. Other frozen profile settings, the approved executable and its identity must still match; a mismatch is a refusal, not a new fingerprint. Registry wire2, launch-profile version1 and persistent bindings/Accepted version2 are different versioned formats. Do not infer that old binaries can read new jobs or roll back while jobs remain active.
 

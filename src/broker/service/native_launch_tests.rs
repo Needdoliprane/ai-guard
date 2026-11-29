@@ -92,13 +92,14 @@ impl crate::runner::broker::OwnedExecutionTransport for FixtureGateway {
             assert_eq!(method, reqwest::Method::GET, "only the material is read");
             assert!(body.is_none());
             self.calls.lock().unwrap().push(path.to_owned());
-            Ok(match self.responses.get(path) {
+            let answer = match self.responses.get(path) {
                 Some(bytes) => (200, bytes.clone()),
                 None => (
                     Remote::NotFound.status(),
-                    serde_json::to_vec(&Remote::NotFound.body())?,
+                    serde_json::to_vec(&Remote::NotFound.body()).expect("closed error body"),
                 ),
-            })
+            };
+            Ok::<_, anyhow::Error>(answer)
         })
     }
 }
@@ -111,6 +112,7 @@ fn material_path(launch: Uuid) -> String {
 
 struct Fixture {
     _directory: tempfile::TempDir,
+    config: std::path::PathBuf,
     service: Arc<Service>,
     gateway: Arc<FixtureGateway>,
 }
@@ -133,7 +135,7 @@ impl Fixture {
         let gateway = Arc::new(FixtureGateway {
             responses: materials
                 .iter()
-                .map(|material| {
+                .map(|material| -> Result<(String, Vec<u8>)> {
                     Ok((
                         material_path(material.launch_operation_id),
                         serde_json::to_vec(material)?,
@@ -180,6 +182,7 @@ impl Fixture {
         });
         Ok(Self {
             _directory: directory,
+            config: file.path().to_owned(),
             service,
             gateway,
         })
@@ -540,4 +543,77 @@ async fn a_launch_for_another_broker_or_an_unmapped_target_reserves_nothing() {
         );
     }
     assert_eq!(fixture.calls(), 4);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_owned_client_reaches_the_launch_over_the_private_listener_without_a_key() {
+    let launch_id = Uuid::new_v4();
+    let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
+    // The registry client of an owned profile opens without any key file.
+    assert!(
+        crate::broker::service::BrokerClient::open_from_config(&fixture.config, PROFILE.into())
+            .is_ok()
+    );
+    let serving = Arc::clone(&fixture.service);
+    let peer = owned_ipc_peer::OwnedIpcPeer::start(move |stream| {
+        let serving = Arc::clone(&serving);
+        async move {
+            Box::pin(serving.connection(stream)).await;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    let reply = crate::broker::service::request_owned(&peer.root, PROFILE, launch(launch_id))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply,
+        BrokerReplyV1::Rejected {
+            replayed: false,
+            ..
+        }
+    ));
+    // The historical keyed envelope is refused for this profile.
+    let keyed =
+        crate::broker::service::request(&peer.root, PROFILE, "runner-key", launch(launch_id))
+            .await
+            .unwrap();
+    assert!(matches!(
+        keyed,
+        BrokerReplyV1::Error {
+            code: BrokerErrorCodeV1::Unauthorized
+        }
+    ));
+    let replay = crate::broker::service::request_owned(&peer.root, PROFILE, launch(launch_id))
+        .await
+        .unwrap();
+    assert!(matches!(
+        replay,
+        BrokerReplyV1::Rejected { replayed: true, .. }
+    ));
+    assert_eq!(fixture.calls(), 1);
+    peer.finish().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_source_identity_names_only_a_mapped_target_of_an_owned_profile() {
+    let fixture = Fixture::new(Vec::new()).unwrap();
+    let identity = |target| {
+        crate::broker::service::native_launch_source_identity(&fixture.config, PROFILE, target)
+    };
+    let first = identity(id(TARGET)).unwrap();
+    assert_eq!(first.len(), 64);
+    assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(identity(id(TARGET)).unwrap(), first, "a reopen keeps it");
+    assert!(identity(id(UNMAPPED_TARGET)).is_err());
+    assert!(
+        crate::broker::service::native_launch_source_identity(
+            &fixture.config,
+            "unknown",
+            id(TARGET)
+        )
+        .is_err()
+    );
+    assert_eq!(fixture.calls(), 0, "nothing is read from the control plane");
 }

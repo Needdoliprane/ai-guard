@@ -17,7 +17,7 @@ mod retirement_startup;
 mod server;
 mod targets;
 mod unit_plan;
-pub use client::{BrokerClient, encode_submit, request};
+pub use client::{BrokerClient, encode_submit, request, request_owned};
 pub use client_selection::BrokerClientSelection;
 pub use preclaim::{AbandonBeforeClaimV1, PreclaimStateV1};
 pub(crate) use profile::with_legacy_target_source;
@@ -76,6 +76,27 @@ use std::{
     sync::Arc,
 };
 use uuid::Uuid;
+
+/// Opaque identity of the source directory that an owned execution profile
+/// maps to one native launch target, as the target provisioning records it.
+/// It reads the private registry and opens the authorized source only; no
+/// broker, gateway or runtime is contacted and nothing is written.
+pub fn native_launch_source_identity(
+    config: &Path,
+    profile_id: &str,
+    launch_target_id: Uuid,
+) -> Result<String> {
+    let registry = profile::Registry::load(config)?;
+    let profile = registry.profile(profile_id)?;
+    ensure!(
+        profile.owned_execution,
+        "broker profile is not an owned execution profile"
+    );
+    let source = registry
+        .native_launch_source(profile_id, launch_target_id)
+        .ok_or_else(|| anyhow!("native launch target is not mapped by this broker profile"))?;
+    AuthorizedSource::open(source, &profile.source_roots)?.identity_hash()
+}
 
 /// Created only after the same presented credential has been confirmed against
 /// the current gateway. No serde or public constructor from caller strings.

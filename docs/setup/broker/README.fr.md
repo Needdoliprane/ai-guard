@@ -204,7 +204,27 @@ Une installation native owned exécute ses sessions sans clé runner ni viewer. 
 
 Le client local de ce profil utilise l'enveloppe IPC version 2, qui ne porte aucun champ credential ; l'écoute privée n'accepte que l'utilisateur système du broker. La version 2 admet `execute_launch` avec un `launch_operation_id`, ainsi que les lectures `status`, `result` et `list`. Soumission, approbation, annulation, reprise, export et récupération sont refusés sur ce profil jusqu'à leurs tranches natives. `execute_launch` lit le matériau de lancement que le plan de contrôle sert au seul broker désigné. Il vérifie le broker, le profil, le namespace de contrôle, l'échéance et les valeurs fournies par ce profil (image, profil de politique, runtime, réseau `none`, durée et capture). Il réserve ensuite une seule opération de journal par lancement, dérivée de l'installation, du profil et du lancement. Répéter la commande après une réponse perdue rend le même résultat du journal, sans seconde lecture, préparation ni démarrage.
 
-**État actuel :** le profil, l'entrée IPC et la réservation existent avec des tests hors ligne. Il manque encore un client CLI pour cette enveloppe, le relevé de l'inbox et la commande opérateur qui affiche l'identité d'une source pour provisionner une cible. Les membres owned de décision et de réservation ne sont pas raccordés. Un job owned accepté s'arrête donc avant sa décision, sans effet runtime, et la reprise des jobs owned après redémarrage relève d'une tranche suivante. Linux, Full3 et l'exécution runtime sont `NOT_RUN`.
+Avant de provisionner une cible native, lire l'identité opaque de la source qui lui est associée. La commande lit seulement le registre privé et le répertoire source :
+
+```sh
+agentsandbox broker source-identity \
+  --broker-config /absolute/private/ai-guard/broker-registry.json \
+  --profile <owned-profile-id> \
+  --launch-target-id <native-launch-target-uuid>
+```
+
+Recopier son `source_identity_hash` dans la section `execution` de la cible ([guide du contrôle de session](../session-control/README.fr.md#provisionner-une-cible-de-session-native)). Ensuite, broker démarré, exécuter un lancement validé avec le même registre. Le client envoie l'enveloppe version 2 et ne lit aucun fichier de clé :
+
+```sh
+agentsandbox broker execute-launch \
+  --broker-config /absolute/private/ai-guard/broker-registry.json \
+  --profile <owned-profile-id> \
+  --launch-operation-id <launch-operation-uuid>
+```
+
+`broker status`, `broker result` et `broker list` avec les mêmes `--broker-config` et `--profile` lisent le journal de ce profil.
+
+**État actuel :** le profil, l'entrée IPC, la réservation et ces deux commandes existent avec des tests hors ligne. Le relevé de l'inbox reste à faire. Les membres owned de décision et de réservation ne sont pas raccordés. Un job owned accepté s'arrête donc avant sa décision, sans effet runtime, et la reprise des jobs owned après redémarrage relève d'une tranche suivante. Linux, Full3 et l'exécution runtime sont `NOT_RUN`.
 
 Le choix du profil de démarrage ne sert qu'à une **nouvelle acceptation**. Une opération déjà Accepted, y compris en attente de Review, conserve son binding de lancement accepté lors du replay exact de Submit, de l'approbation et de resume. Changer la sélection du registre ne peut ni l'upgrader ni la downgrader. Les autres paramètres de profil figés, l'exécutable approuvé et son identité doivent toujours correspondre ; une divergence est un refus, pas un nouveau fingerprint. Registre wire2, profil de lancement version1 et bindings/Accepted persistants version2 sont des formats versionnés distincts. Ne pas en déduire qu'un ancien binaire lit les nouveaux jobs ou qu'un rollback est possible pendant que des jobs restent actifs.
 

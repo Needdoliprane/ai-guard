@@ -20,7 +20,8 @@ use std::{
 pub struct BrokerClient {
     root: PathBuf,
     profile: String,
-    credential: PrivateFile,
+    /// Absent for an owned execution profile, whose envelope carries none.
+    credential: Option<PrivateFile>,
     registry_source: Option<(PrivateFile, Directory)>,
     selection_source: Option<PrivateFile>,
 }
@@ -32,7 +33,7 @@ impl BrokerClient {
         Ok(Self {
             root,
             profile,
-            credential,
+            credential: Some(credential),
             registry_source: None,
             selection_source: None,
         })
@@ -48,12 +49,24 @@ impl BrokerClient {
         profile: String,
         selection_source: Option<PrivateFile>,
     ) -> Result<Self> {
-        let token_file = registry
-            .profile(&profile)?
-            .runner_token_file
-            .clone()
-            .ok_or_else(|| anyhow!("an owned execution profile has no runner key to present"))?;
-        let mut client = Self::open(registry.data.root.clone(), profile, &token_file)?;
+        let selected = registry.profile(&profile)?;
+        let mut client = if selected.owned_execution {
+            // The local OS user is the only caller the private listener
+            // accepts; the control plane sees the broker's own binding.
+            Self {
+                root: registry.data.root.clone(),
+                profile,
+                credential: None,
+                registry_source: None,
+                selection_source: None,
+            }
+        } else {
+            let token_file = selected
+                .runner_token_file
+                .clone()
+                .ok_or_else(|| anyhow!("broker profile has no runner key to present"))?;
+            Self::open(registry.data.root.clone(), profile, &token_file)?
+        };
         client.registry_source = Some((registry.source, registry.source_directory));
         client.selection_source = selection_source;
         Ok(client)
@@ -71,10 +84,12 @@ impl BrokerClient {
                 .and_then(|()| directory.revalidate())
                 .map_err(|_| anyhow!("private broker configuration changed"))?;
         }
-        self.credential
-            .revalidate()
+        let Some(file) = &self.credential else {
+            return request_owned(&self.root, &self.profile, command).await;
+        };
+        file.revalidate()
             .map_err(|_| anyhow!("broker credential file changed"))?;
-        let credential = std::str::from_utf8(self.credential.bytes())
+        let credential = std::str::from_utf8(file.bytes())
             .map_err(|_| anyhow!("invalid broker credential file"))?
             .trim();
         request(&self.root, &self.profile, credential, command).await
@@ -87,9 +102,39 @@ pub fn encode_submit(submit: &SubmitV1) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| anyhow!("invalid broker submission"))
 }
 
+/// One request of an owned execution profile: envelope version 2, without
+/// any credential. The broker refuses it for a profile that is not owned.
+pub async fn request_owned(
+    root: &Path,
+    profile_id: &str,
+    command: BrokerCommandV1,
+) -> Result<BrokerReplyV1> {
+    exchange(root, profile_id, OWNED_ENVELOPE_VERSION, "", command).await
+}
+
 pub async fn request(
     root: &Path,
     profile_id: &str,
+    credential: &str,
+    command: BrokerCommandV1,
+) -> Result<BrokerReplyV1> {
+    ensure!(
+        !credential.is_empty()
+            && credential.len() <= 4096
+            && credential.is_ascii()
+            && !credential.chars().any(char::is_whitespace)
+            && !credential.chars().any(char::is_control),
+        "invalid broker credential"
+    );
+    exchange(root, profile_id, 1, credential, command).await
+}
+
+const OWNED_ENVELOPE_VERSION: u32 = 2;
+
+async fn exchange(
+    root: &Path,
+    profile_id: &str,
+    version: u32,
     credential: &str,
     command: BrokerCommandV1,
 ) -> Result<BrokerReplyV1> {
@@ -130,14 +175,6 @@ pub async fn request(
         );
     }
     ensure!(
-        !credential.is_empty()
-            && credential.len() <= 4096
-            && credential.is_ascii()
-            && !credential.chars().any(char::is_whitespace)
-            && !credential.chars().any(char::is_control),
-        "invalid broker credential"
-    );
-    ensure!(
         !profile_id.is_empty()
             && profile_id.len() <= 80
             && profile_id
@@ -164,7 +201,7 @@ pub async fn request(
         .await
         .map_err(|_| anyhow!("broker is unavailable; request was not sent"))?;
     let envelope = EnvelopeV1 {
-        version: 1,
+        version,
         profile_id: profile_id.into(),
         credential: credential.into(),
         request: command,
