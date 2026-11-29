@@ -1,0 +1,278 @@
+//! Native execution content of an owned launch target and the exact launch
+//! material an owned broker reads (coordination decision D2 of 29 November
+//! 2026). Pure data and validation: nothing here authenticates, opens a
+//! Store, resolves a provider or prepares a workspace.
+//!
+//! A version 2 catalogue record carries one [`SessionExecutionTargetV1`]: the
+//! designated broker, its private profile name, the opaque identity of the
+//! authorized source and a closed [`SessionLaunchTemplateV1`]. The template is
+//! the operator-provisioned launch without the two values only the broker can
+//! know at preparation: the session assigned by the launch and the digest of
+//! the real filtered copy. Changing any templated value requires a new target
+//! revision, which closes the launches made on the previous one.
+//!
+//! The first native slice admits only the subset the gateway can derive by
+//! itself: generic provider, network `none`, batch preset without engine logs,
+//! no credential, no provider resolution and no egress. Every other
+//! combination is refused until its own slice qualifies it.
+use super::{
+    LaunchSpecV1, NetworkV1, RestartPolicyV1, RuntimeKindV1, SecurityPresetV1, bounded,
+    content_hash, hash, invalid, uuid,
+};
+use crate::model::{CommandSpec, DecisionRequest};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const MATERIAL_DOMAIN: &str = "ai-guard:owned-launch-material:v1";
+const TEMPLATE_DOMAIN: &str = "ai-guard:session-launch-template:v1";
+const POLICY_REQUEST_DOMAIN: &[u8] = b"ai-guard:owned-initial-policy-request:v1";
+pub const MAX_LAUNCH_INBOX_PAGE: u32 = 32;
+const MAX_COMMAND_ARGS: usize = 128;
+const MAX_COMMAND_ARG_BYTES: usize = 4096;
+/// Placeholder used only to run the shared launch validator on a template.
+const TEMPLATE_PROBE_SESSION: Uuid = Uuid::from_u128(1);
+
+/// Operator-provisioned launch of one target revision, without its session
+/// and workspace digest. Field order is part of the template commitment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionLaunchTemplateV1 {
+    pub version: u32,
+    pub command: CommandSpec,
+    pub profile: String,
+    pub runtime_kind: RuntimeKindV1,
+    pub authority_id: String,
+    pub image_ref: String,
+    pub image_id: String,
+    pub network: NetworkV1,
+    pub cpu_millis: u32,
+    pub memory_bytes: u64,
+    pub pids_limit: u32,
+    pub timeout_seconds: u32,
+    pub security_preset: SecurityPresetV1,
+    pub restart_policy: RestartPolicyV1,
+    pub workspace_import_policy_version: u32,
+    pub provider: String,
+    pub capture_output: bool,
+}
+
+impl SessionLaunchTemplateV1 {
+    /// The exact launch for one session and one prepared workspace digest.
+    pub fn launch_spec(
+        &self,
+        session_id: Uuid,
+        workspace_manifest_digest: &str,
+    ) -> anyhow::Result<LaunchSpecV1> {
+        invalid(!session_id.is_nil())?;
+        hash(workspace_manifest_digest)?;
+        let spec = LaunchSpecV1 {
+            version: 1,
+            session_id: session_id.to_string(),
+            command: self.command.clone(),
+            profile: self.profile.clone(),
+            runtime_kind: self.runtime_kind,
+            authority_id: self.authority_id.clone(),
+            image_ref: self.image_ref.clone(),
+            image_id: self.image_id.clone(),
+            network: self.network,
+            cpu_millis: self.cpu_millis,
+            memory_bytes: self.memory_bytes,
+            pids_limit: self.pids_limit,
+            timeout_seconds: self.timeout_seconds,
+            security_preset: self.security_preset,
+            restart_policy: self.restart_policy,
+            workspace_manifest_digest: workspace_manifest_digest.into(),
+            workspace_import_policy_version: self.workspace_import_policy_version,
+            provider: self.provider.clone(),
+            capture_output: self.capture_output,
+            credential_binding_id: None,
+            credential_names: Vec::new(),
+            provider_resolution: None,
+            egress: None,
+        };
+        spec.validate()?;
+        spec.validate_supervised()?;
+        Ok(spec)
+    }
+
+    /// Closed first-slice subset, then the shared launch validator.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        invalid(
+            self.version == 1
+                && self.provider == "generic"
+                && self.network == NetworkV1::None
+                && self.security_preset.requires_no_engine_logs()
+                && !self.security_preset.is_interactive()
+                && ["strict", "review"].contains(&self.profile.as_str())
+                && !self.command.argv.is_empty()
+                && self.command.argv.len() <= MAX_COMMAND_ARGS
+                && self
+                    .command
+                    .argv
+                    .iter()
+                    .all(|arg| arg.len() <= MAX_COMMAND_ARG_BYTES && !arg.contains('\0')),
+        )?;
+        bounded(&self.command.cwd, MAX_COMMAND_ARG_BYTES)?;
+        self.launch_spec(TEMPLATE_PROBE_SESSION, &"0".repeat(64))
+            .map(|_| ())
+    }
+
+    /// Whether a prepared launch is exactly this template for its own session
+    /// and digest, compared by the canonical launch commitment.
+    pub fn admits(&self, spec: &LaunchSpecV1) -> anyhow::Result<bool> {
+        let session = Uuid::parse_str(&spec.session_id)?;
+        Ok(self
+            .launch_spec(session, &spec.workspace_manifest_digest)?
+            .spec_hash()?
+            == spec.spec_hash()?)
+    }
+
+    pub fn template_hash(&self) -> anyhow::Result<String> {
+        self.validate()?;
+        content_hash(TEMPLATE_DOMAIN, self)
+    }
+}
+
+/// Execution content of a version 2 catalogue target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionExecutionTargetV1 {
+    pub version: u32,
+    /// The only owned broker that may read or execute launches of this target.
+    pub broker_id: Uuid,
+    /// The broker's private profile that maps this target to its source.
+    pub broker_profile_id: String,
+    /// Opaque identity of the authorized source, never a host path.
+    pub source_identity_hash: String,
+    pub template: SessionLaunchTemplateV1,
+}
+
+impl SessionExecutionTargetV1 {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        invalid(self.version == 1 && !self.broker_id.is_nil())?;
+        bounded(&self.broker_profile_id, 128)?;
+        invalid(
+            !self.broker_profile_id.is_empty()
+                && self
+                    .broker_profile_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        )?;
+        hash(&self.source_identity_hash)?;
+        self.template.validate()
+    }
+}
+
+/// Exact launch material for its designated broker: the committed launch,
+/// the target revision it engaged and that revision's execution content. No
+/// principal key, membership or human credential reaches the broker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedLaunchMaterialV1 {
+    pub version: u32,
+    pub launch_operation_id: Uuid,
+    pub launch_id: String,
+    pub session_id: Uuid,
+    pub launch_target_id: Uuid,
+    pub target_revision: u64,
+    pub control_namespace_uuid: Uuid,
+    pub launch_audit_seq: i64,
+    pub launch_audit_hash: String,
+    /// RFC3339 deadline inherited from the consumed preparation.
+    pub expires_at: String,
+    pub execution: SessionExecutionTargetV1,
+}
+
+impl OwnedLaunchMaterialV1 {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        invalid(
+            self.version == 1
+                && !self.launch_operation_id.is_nil()
+                && !self.session_id.is_nil()
+                && !self.launch_target_id.is_nil()
+                && !self.control_namespace_uuid.is_nil()
+                && (1..=i64::MAX as u64).contains(&self.target_revision)
+                && self.launch_audit_seq > 0,
+        )?;
+        uuid(&self.launch_id)?;
+        hash(&self.launch_audit_hash)?;
+        bounded(&self.expires_at, 40)?;
+        chrono::DateTime::parse_from_rfc3339(&self.expires_at)?;
+        self.execution.validate()
+    }
+
+    /// The policy input derived by the gateway from this exact material; the
+    /// broker never supplies its own request for the initial decision.
+    pub fn decision_request(&self) -> anyhow::Result<DecisionRequest> {
+        self.validate()?;
+        let template = &self.execution.template;
+        Ok(DecisionRequest {
+            request_id: crate::model::bound_event_id(
+                POLICY_REQUEST_DOMAIN,
+                self.launch_operation_id,
+            ),
+            profile: template.profile.clone(),
+            command: template.command.clone(),
+            project_id: None,
+            sandbox_id: None,
+            agent_id: None,
+            session_id: Some(self.session_id.to_string()),
+            correlation_id: Some(self.launch_operation_id.to_string()),
+            trace_id: None,
+            human_approved: false,
+            approval_hash: None,
+            execution_mode: None,
+            provider_resolution: None,
+        })
+    }
+
+    /// Commitment the broker journals and every later member compares.
+    pub fn material_hash(&self) -> anyhow::Result<String> {
+        self.validate()?;
+        content_hash(MATERIAL_DOMAIN, self)
+    }
+}
+
+/// Bounded read of the launches designated to the authenticated broker,
+/// ordered by their launch audit sequence. A page is a discovery hint: the
+/// material read and each later member revalidate their own authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedLaunchInboxRequestV1 {
+    pub version: u32,
+    pub after_seq: Option<i64>,
+    pub limit: u32,
+}
+
+impl OwnedLaunchInboxRequestV1 {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        invalid(
+            self.version == 1
+                && (1..=MAX_LAUNCH_INBOX_PAGE).contains(&self.limit)
+                && self.after_seq.is_none_or(|seq| seq > 0),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedLaunchInboxEntryV1 {
+    pub launch_operation_id: Uuid,
+    pub session_id: Uuid,
+    pub launch_target_id: Uuid,
+    pub target_revision: u64,
+    pub launch_audit_seq: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedLaunchInboxPageV1 {
+    pub version: u32,
+    pub entries: Vec<OwnedLaunchInboxEntryV1>,
+    /// Cursor for the next page; absent when this page reached the head.
+    pub next_after_seq: Option<i64>,
+}
+
+#[cfg(test)]
+#[path = "session_execution_tests.rs"]
+mod tests;

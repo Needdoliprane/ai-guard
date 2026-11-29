@@ -20,6 +20,7 @@ mod kubernetes_admission_tests;
 pub mod kubernetes_session;
 pub(crate) mod review_binding;
 pub mod session_control;
+pub mod session_execution;
 pub mod session_message;
 mod supervision;
 pub use supervision::{

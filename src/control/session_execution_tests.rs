@@ -1,0 +1,224 @@
+use super::*;
+
+const AUTHORITY: &str = "5e6f7081-92a3-4b4c-8d5e-6f708192a3b4";
+const BROKER: &str = "6f708192-a3b4-4c5d-9e6f-708192a3b4c5";
+const LAUNCH: &str = "708192a3-b4c5-4d6e-8f70-8192a3b4c5d6";
+const SESSION: &str = "8192a3b4-c5d6-4e7f-9081-92a3b4c5d6e7";
+const TARGET: &str = "92a3b4c5-d6e7-4f80-8192-a3b4c5d6e7f8";
+const NAMESPACE: &str = "a3b4c5d6-e7f8-4091-92a3-b4c5d6e7f809";
+
+fn id(text: &str) -> Uuid {
+    Uuid::parse_str(text).unwrap()
+}
+
+fn template() -> SessionLaunchTemplateV1 {
+    SessionLaunchTemplateV1 {
+        version: 1,
+        command: CommandSpec {
+            argv: vec!["/bin/true".into()],
+            cwd: "/workspace".into(),
+        },
+        profile: "strict".into(),
+        runtime_kind: RuntimeKindV1::Docker,
+        authority_id: AUTHORITY.into(),
+        image_ref: "ai-guard/worker:test".into(),
+        image_id: format!("sha256:{}", "a".repeat(64)),
+        network: NetworkV1::None,
+        cpu_millis: 2000,
+        memory_bytes: 1_073_741_824,
+        pids_limit: 256,
+        timeout_seconds: 60,
+        security_preset: SecurityPresetV1::FixedSandboxV2,
+        restart_policy: RestartPolicyV1::No,
+        workspace_import_policy_version: 1,
+        provider: "generic".into(),
+        capture_output: false,
+    }
+}
+
+fn execution() -> SessionExecutionTargetV1 {
+    SessionExecutionTargetV1 {
+        version: 1,
+        broker_id: id(BROKER),
+        broker_profile_id: "local-a".into(),
+        source_identity_hash: "b".repeat(64),
+        template: template(),
+    }
+}
+
+fn material() -> OwnedLaunchMaterialV1 {
+    OwnedLaunchMaterialV1 {
+        version: 1,
+        launch_operation_id: id(LAUNCH),
+        launch_id: crate::model::bound_event_id(b"fixture-launch", id(LAUNCH)),
+        session_id: id(SESSION),
+        launch_target_id: id(TARGET),
+        target_revision: 3,
+        control_namespace_uuid: id(NAMESPACE),
+        launch_audit_seq: 42,
+        launch_audit_hash: "c".repeat(64),
+        expires_at: "2026-11-30T12:00:00.000Z".into(),
+        execution: execution(),
+    }
+}
+
+#[test]
+fn a_template_produces_exactly_one_launch_per_session_and_workspace_digest() {
+    let template = template();
+    template.validate().unwrap();
+    let digest = "d".repeat(64);
+    let spec = template.launch_spec(id(SESSION), &digest).unwrap();
+    assert_eq!(spec.session_id, SESSION);
+    assert_eq!(spec.workspace_manifest_digest, digest);
+    assert!(spec.credential_binding_id.is_none());
+    assert!(spec.provider_resolution.is_none());
+    assert!(spec.egress.is_none());
+    assert!(template.admits(&spec).unwrap());
+    // The broker fills only the session and the digest; every templated value
+    // stays committed.
+    let other_digest = template.launch_spec(id(LAUNCH), &"e".repeat(64)).unwrap();
+    assert!(template.admits(&other_digest).unwrap());
+    let mut changed = spec.clone();
+    changed.command.argv.push("--more".into());
+    assert!(!template.admits(&changed).unwrap());
+    let mut changed = spec.clone();
+    changed.image_id = format!("sha256:{}", "f".repeat(64));
+    assert!(!template.admits(&changed).unwrap());
+    let mut changed = spec.clone();
+    changed.timeout_seconds = 61;
+    assert!(!template.admits(&changed).unwrap());
+    let mut changed = spec;
+    changed.egress = Some(crate::control::EgressLaunchV1::broker_proxy(3128).unwrap());
+    assert!(!template.admits(&changed).unwrap());
+    assert!(template.launch_spec(Uuid::nil(), &digest).is_err());
+    assert!(template.launch_spec(id(SESSION), "not-a-digest").is_err());
+    assert_eq!(
+        template.template_hash().unwrap(),
+        template.clone().template_hash().unwrap()
+    );
+}
+
+#[test]
+fn the_first_native_slice_admits_only_the_derivable_batch_subset() {
+    let mut cases: Vec<(&str, SessionLaunchTemplateV1)> = Vec::new();
+    let mut case = |name, change: fn(&mut SessionLaunchTemplateV1)| {
+        let mut template = template();
+        change(&mut template);
+        cases.push((name, template));
+    };
+    case("provider", |t| t.provider = "codex".into());
+    case("network", |t| t.network = NetworkV1::Bridge);
+    case("interactive", |t| {
+        t.security_preset = SecurityPresetV1::FixedSandboxInteractiveV3
+    });
+    case("engine logs", |t| {
+        t.security_preset = SecurityPresetV1::FixedSandboxV1
+    });
+    case("observe profile", |t| t.profile = "observe".into());
+    case("empty argv", |t| t.command.argv.clear());
+    case("nul argument", |t| t.command.argv = vec!["a\0b".into()]);
+    case("version", |t| t.version = 2);
+    case("authority", |t| t.authority_id = "local-docker".into());
+    case("limits", |t| t.cpu_millis = 4000);
+    case("timeout", |t| t.timeout_seconds = 0);
+    case("image", |t| t.image_id = "latest".into());
+    for (name, template) in cases {
+        assert!(template.validate().is_err(), "{name}");
+    }
+}
+
+#[test]
+fn execution_targets_name_one_broker_profile_and_an_opaque_source() {
+    execution().validate().unwrap();
+    let mut target = execution();
+    target.broker_id = Uuid::nil();
+    assert!(target.validate().is_err());
+    let long = "p".repeat(129);
+    for profile in ["", "../other", "a/b", "é", long.as_str()] {
+        let mut target = execution();
+        target.broker_profile_id = profile.into();
+        assert!(target.validate().is_err(), "{profile:?}");
+    }
+    let mut target = execution();
+    target.source_identity_hash = "/home/user/project".into();
+    assert!(target.validate().is_err());
+    let mut value = serde_json::to_value(execution()).unwrap();
+    value["path"] = "/home/user/project".into();
+    assert!(serde_json::from_value::<SessionExecutionTargetV1>(value).is_err());
+}
+
+#[test]
+fn the_initial_decision_request_is_derived_from_the_material_only() {
+    let material = material();
+    material.validate().unwrap();
+    let request = material.decision_request().unwrap();
+    assert_eq!(request.session_id.as_deref(), Some(SESSION));
+    assert_eq!(request.correlation_id.as_deref(), Some(LAUNCH));
+    assert_eq!(request.profile, "strict");
+    assert_eq!(request.command, template().command);
+    assert!(!request.human_approved);
+    assert!(request.approval_hash.is_none());
+    assert!(request.provider_resolution.is_none());
+    assert_eq!(
+        request.request_id,
+        material.decision_request().unwrap().request_id,
+        "a replay derives the same request identity"
+    );
+    let mut other = material.clone();
+    other.launch_operation_id = id(TARGET);
+    assert_ne!(
+        other.decision_request().unwrap().request_id,
+        request.request_id
+    );
+    assert_eq!(
+        material.material_hash().unwrap(),
+        material.clone().material_hash().unwrap()
+    );
+    assert_ne!(
+        material.material_hash().unwrap(),
+        other.material_hash().unwrap()
+    );
+}
+
+#[test]
+fn invalid_material_never_derives_a_request() {
+    let mut cases: Vec<OwnedLaunchMaterialV1> = Vec::new();
+    for change in [
+        (|m: &mut OwnedLaunchMaterialV1| m.launch_id = "not-a-uuid".into())
+            as fn(&mut OwnedLaunchMaterialV1),
+        |m| m.expires_at = "tomorrow".into(),
+        |m| m.target_revision = 0,
+        |m| m.launch_audit_seq = 0,
+        |m| m.session_id = Uuid::nil(),
+        |m| m.launch_audit_hash = "short".into(),
+        |m| m.execution.template.provider = "claude".into(),
+    ] {
+        let mut material = material();
+        change(&mut material);
+        cases.push(material);
+    }
+    for material in cases {
+        assert!(material.decision_request().is_err());
+        assert!(material.material_hash().is_err());
+    }
+}
+
+#[test]
+fn inbox_pages_are_bounded_and_cursor_by_audit_sequence() {
+    let request = |after_seq, limit| OwnedLaunchInboxRequestV1 {
+        version: 1,
+        after_seq,
+        limit,
+    };
+    request(None, 1).validate().unwrap();
+    request(Some(7), MAX_LAUNCH_INBOX_PAGE).validate().unwrap();
+    assert!(request(None, 0).validate().is_err());
+    assert!(request(None, MAX_LAUNCH_INBOX_PAGE + 1).validate().is_err());
+    assert!(request(Some(0), 1).validate().is_err());
+    assert!(
+        serde_json::from_value::<OwnedLaunchInboxRequestV1>(
+            serde_json::json!({"version":1,"after_seq":null,"limit":1,"tenant_id":"other"})
+        )
+        .is_err()
+    );
+}
