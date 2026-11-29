@@ -56,6 +56,7 @@ pub(crate) use client::{
 };
 pub(crate) use diagnostics::EnforcerStageFailure;
 pub(crate) use execution::ExecutionEnforcerV1;
+pub(crate) use recovery::RestoreLiveness;
 pub use recovery::{
     EnforcerStopClient, EnforcerStopClientV3, EnforcerStopStatusV2, EnforcerStopStatusV3,
     StopPhaseV1, StopSlotV1, run_internal_recovery_enforcer,

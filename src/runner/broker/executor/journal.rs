@@ -570,7 +570,7 @@ impl<'a> Execution<'a> {
             .iter()
             .find(|op| operation_key(op) == key)
             .cloned();
-        let fresh = existing.is_none();
+        let newly_recorded = existing.is_none();
         let input = if let Some(existing) = existing {
             ensure!(
                 same(&without_response(&existing), &pending)?,
@@ -637,10 +637,13 @@ impl<'a> Execution<'a> {
         } else {
             completed?
         };
-        // Only this execution's own fresh EmitOnce claim may survive a lost
-        // writer reply: it still holds the in-memory start permission. Every
-        // other unknown publication, and any replayed claim, fails closed.
-        let uncertain = if fresh && emits_once(&completed) {
+        // Only this execution's own fresh EmitOnce claim (either newly recorded
+        // or retried from an unacknowledged pending claim under a live enforcer
+        // readiness check) may survive a lost writer reply. Every stored ACK,
+        // AlreadyConsumed replay, and unchecked pending replay stays closed.
+        let fresh_claim_emission = emits_once(&completed) && (newly_recorded || ready.is_some());
+        let fresh = newly_recorded || fresh_claim_emission;
+        let uncertain = if fresh_claim_emission {
             PublicationMode::ConfirmExactHead
         } else if create_issued {
             PublicationMode::CreateIssuedAck
@@ -714,9 +717,16 @@ impl<'a> Execution<'a> {
 
     pub(super) async fn reconcile_pending(&self) -> Result<()> {
         let (_, draft) = self.load().await?;
-        for operation in draft.operations.into_iter().filter(|op| !acknowledged(op)) {
-            // Even a freshly returned EmitOnce here is data only. No runtime
-            // callback receives permission from replaying this list.
+        for operation in draft.operations.into_iter().filter(|op| {
+            !acknowledged(op)
+                && !matches!(
+                    op,
+                    Operation::WorkerClaim { .. } | Operation::HelperClaim { .. }
+                )
+        }) {
+            // Unacknowledged WorkerClaim/HelperClaim stay pending for
+            // arm_and_claim, which re-verifies live enforcer readiness and acts
+            // on a fresh EmitOnce instead of discarding it without starting.
             self.rpc(operation).await?;
         }
         Ok(())

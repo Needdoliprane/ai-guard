@@ -236,6 +236,135 @@ mod tests {
     }
 
     #[test]
+    fn acknowledged_terminal_requires_confirmed_claim_and_exited_observation() {
+        use crate::control::{
+            ClaimDispositionV1, HelperClaimResultV1, HelperObservationV1, RuntimeObservationV1,
+            RuntimeStatusV1,
+        };
+
+        let helper = post_worker_helper_arm(HelperPurposeV1::Import);
+        let receipt = claim_scope_receipt(&helper);
+        let ArmSubjectV1::Helper { helper_id, .. } = &helper.subject else {
+            panic!("helper fixture subject missing");
+        };
+        let claim_req = HelperStartClaimV1 {
+            version: 1,
+            operation_id: Uuid::from_u128(60).to_string(),
+            helper_id: helper_id.clone(),
+            emitter_id: Uuid::from_u128(61).to_string(),
+            arm_receipt: receipt.clone(),
+            clock_check: helper.clock.clone(),
+        };
+        let claim_ack = HelperClaimResultV1 {
+            receipt: MutationReceiptV1 {
+                operation_id: claim_req.operation_id.clone(),
+                worker_id: Some(helper.worker_id.clone()),
+                revision: None,
+                input_hash: claim_req.input_hash().unwrap(),
+                audit_seq: 10,
+                audit_hash: "a".repeat(64),
+            },
+            disposition: ClaimDispositionV1::EmitOnce,
+        };
+        let exited = RuntimeObservationV1 {
+            inspection: helper.inspection.clone(),
+            observed_at: "2026-10-30T12:00:02Z".into(),
+            status: RuntimeStatusV1::Exited,
+            running: Some(false),
+            started_at: Some("2026-10-30T12:00:00Z".into()),
+            finished_at: Some("2026-10-30T12:00:02Z".into()),
+            exit_code: Some(0),
+            oom_killed: Some(false),
+            restart_count: Some(0),
+        };
+        let obs_req = HelperObservationV1 {
+            version: 1,
+            operation_id: Uuid::from_u128(62).to_string(),
+            helper_id: helper_id.clone(),
+            arm_receipt: receipt.clone(),
+            observation: exited.clone(),
+            verification: None,
+        };
+        let obs_ack = MutationReceiptV1 {
+            operation_id: obs_req.operation_id.clone(),
+            worker_id: Some(helper.worker_id.clone()),
+            revision: None,
+            input_hash: obs_req.input_hash().unwrap(),
+            audit_seq: 11,
+            audit_hash: "b".repeat(64),
+        };
+
+        // Unacknowledged observation must be rejected.
+        let unacked = claim_scope_outbox(vec![
+            SupervisionOperationV1::HelperClaim {
+                request: claim_req.clone(),
+                response: Some(claim_ack.clone()),
+            },
+            SupervisionOperationV1::HelperObservation {
+                request: obs_req.clone(),
+                response: None,
+            },
+        ]);
+        assert_eq!(
+            ensure_acknowledged_terminal(&unacked, &helper, &receipt),
+            Err(JournalError::Conflict)
+        );
+
+        // Running (non-exited) observation must be rejected.
+        let mut running_obs = obs_req.clone();
+        running_obs.observation.status = RuntimeStatusV1::Running;
+        running_obs.observation.running = Some(true);
+        running_obs.observation.finished_at = None;
+        running_obs.observation.exit_code = None;
+        let running = claim_scope_outbox(vec![
+            SupervisionOperationV1::HelperClaim {
+                request: claim_req.clone(),
+                response: Some(claim_ack.clone()),
+            },
+            SupervisionOperationV1::HelperObservation {
+                request: running_obs,
+                response: Some(obs_ack.clone()),
+            },
+        ]);
+        assert_eq!(
+            ensure_acknowledged_terminal(&running, &helper, &receipt),
+            Err(JournalError::Conflict)
+        );
+
+        // Unclaimed (pending claim) helper must be rejected.
+        let unclaimed = claim_scope_outbox(vec![
+            SupervisionOperationV1::HelperClaim {
+                request: claim_req.clone(),
+                response: None,
+            },
+            SupervisionOperationV1::HelperObservation {
+                request: obs_req.clone(),
+                response: Some(obs_ack.clone()),
+            },
+        ]);
+        assert_eq!(
+            ensure_acknowledged_terminal(&unclaimed, &helper, &receipt),
+            Err(JournalError::Conflict)
+        );
+
+        // Gateway-acknowledged claim + Exited observation must succeed.
+        let confirmed = claim_scope_outbox(vec![
+            SupervisionOperationV1::HelperClaim {
+                request: claim_req,
+                response: Some(claim_ack),
+            },
+            SupervisionOperationV1::HelperObservation {
+                request: obs_req,
+                response: Some(obs_ack),
+            },
+        ]);
+        assert_eq!(
+            ensure_acknowledged_terminal(&confirmed, &helper, &receipt),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn pending_retirement_codec_uses_frozen_fields_and_explicit_ack() {
         let pending = pending_data();
         let value = serde_json::to_value(&pending).unwrap();
@@ -458,7 +587,7 @@ use super::{
     outbox::{BrokerCheckpointV4, OutboxEventV1},
     retirement::{
         RetiredReceiptV1, RetiredTombstoneV1, RetirementAuditAckV1, RetirementEvidenceV1,
-        RetirementIdentityV1,
+        RetirementIdentityV1, RetirementReasonV1,
     },
 };
 use std::collections::HashSet;
@@ -857,14 +986,21 @@ impl BrokerCheckpointV5 {
             )?;
             let (_, receipt) = acknowledged_arm(&self.outbox, &identity.arm().operation_id)?;
             require(equal(receipt, identity.arm_receipt())?)?;
-            ensure_unclaimed(&self.outbox, identity.arm())?;
-            let signal = self
-                .outbox
-                .events()
-                .iter()
-                .find(|event| event.event_id() == *identity.retirement_id())
-                .ok_or(JournalError::Conflict)?;
-            require(signal.audit_seq().is_some() && is_abandon_signal(signal, identity))?;
+            match identity.reason() {
+                RetirementReasonV1::UnusedPrepareRevoked => {
+                    ensure_unclaimed(&self.outbox, identity.arm())?;
+                    let signal = self
+                        .outbox
+                        .events()
+                        .iter()
+                        .find(|event| event.event_id() == *identity.retirement_id())
+                        .ok_or(JournalError::Conflict)?;
+                    require(signal.audit_seq().is_some() && is_abandon_signal(signal, identity))?;
+                }
+                RetirementReasonV1::ObservedTerminal => {
+                    ensure_acknowledged_terminal(&self.outbox, identity.arm(), receipt)?;
+                }
+            }
             let intention = self
                 .outbox
                 .events()
@@ -1053,6 +1189,125 @@ pub(crate) fn ensure_unclaimed(
         }
     }
     Ok(())
+}
+
+fn is_exited_observation(
+    observation: &crate::control::RuntimeObservationV1,
+    arm: &crate::control::ArmV1,
+) -> bool {
+    matches!(
+        observation.status,
+        crate::control::RuntimeStatusV1::Exited | crate::control::RuntimeStatusV1::Dead
+    ) && observation.running == Some(false)
+        && observation.started_at.is_some()
+        && observation.finished_at.is_some()
+        && observation.exit_code.is_some()
+        && observation.inspection == arm.inspection
+}
+
+/// True ONLY when this verified checkpoint proves BOTH a gateway-acknowledged
+/// claim AND a gateway-acknowledged terminal observation (`Exited`, `running=false`,
+/// `started_at`, `finished_at`, `exit_code`, matching `inspection`, and for a
+/// Worker Arm `WorkerStateV1::Terminal && !quota_held`). Unverified, running,
+/// `InDoubt`, or pending-response observations strictly return `false`.
+pub(crate) fn is_arm_acknowledged_terminal(
+    supervision: &crate::broker::checkpoint::SupervisionCheckpointV1,
+    worker: Option<&crate::control::WorkerV1>,
+    arm: &crate::control::ArmV1,
+    arm_receipt: &crate::control::ArmReceiptV1,
+) -> JournalResult<bool> {
+    let operations = supervision.operations();
+    match &arm.subject {
+        crate::control::ArmSubjectV1::Worker => {
+            let Some(worker) = worker else {
+                return Ok(false);
+            };
+            if worker.worker_id != arm.worker_id
+                || worker.attempt.attempt_id != arm.attempt_id
+                || worker.state != crate::control::WorkerStateV1::Terminal
+                || worker.quota_held
+            {
+                return Ok(false);
+            }
+            let claimed = operations.iter().any(|operation| {
+                matches!(
+                    operation,
+                    SupervisionOperationV1::WorkerClaim {
+                        request,
+                        response: Some(_),
+                    } if request.worker_id == arm.worker_id
+                        && request.attempt_id == arm.attempt_id
+                        && request.arm_receipt.arm_id == arm.operation_id
+                )
+            });
+            if !claimed {
+                return Ok(false);
+            }
+            let observed = operations.iter().any(|operation| match operation {
+                SupervisionOperationV1::WorkerMutation {
+                    request,
+                    response: Some(result),
+                } if request.worker_id == arm.worker_id
+                    && request.attempt_id == arm.attempt_id
+                    && result.worker.state == crate::control::WorkerStateV1::Terminal
+                    && !result.worker.quota_held
+                    && result.receipt.audit_seq > 0 =>
+                {
+                    matches!(
+                        &request.transition,
+                        crate::control::WorkerTransitionV1::Observe { observation }
+                            if is_exited_observation(observation, arm)
+                    )
+                }
+                _ => false,
+            });
+            Ok(observed)
+        }
+        crate::control::ArmSubjectV1::Helper { helper_id, .. } => {
+            let claimed = operations.iter().any(|operation| {
+                matches!(
+                    operation,
+                    SupervisionOperationV1::HelperClaim {
+                        request,
+                        response: Some(_),
+                    } if request.helper_id == *helper_id
+                        && request.arm_receipt.arm_id == arm.operation_id
+                )
+            });
+            if !claimed {
+                return Ok(false);
+            }
+            for operation in operations {
+                if let SupervisionOperationV1::HelperObservation {
+                    request,
+                    response: Some(receipt),
+                } = operation
+                    && request.helper_id == *helper_id
+                    && receipt.audit_seq > 0
+                    && is_exited_observation(&request.observation, arm)
+                    && equal(&request.arm_receipt, arm_receipt)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+pub(crate) fn ensure_acknowledged_terminal(
+    outbox: &BrokerCheckpointV4,
+    arm: &crate::control::ArmV1,
+    arm_receipt: &crate::control::ArmReceiptV1,
+) -> JournalResult<()> {
+    let broker = outbox.lifecycle().broker();
+    let confirmed = is_arm_acknowledged_terminal(
+        broker.supervision(),
+        broker.runner().broker_context().worker,
+        arm,
+        arm_receipt,
+    )?;
+    require(confirmed)
 }
 fn is_abandon_signal(event: &OutboxEventV1, identity: &RetirementIdentityV1) -> bool {
     let value = event.event();

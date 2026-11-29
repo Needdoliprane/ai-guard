@@ -36,7 +36,7 @@ use crate::{
         },
         retirement_checkpoint::{
             BrokerCheckpointV5, FinalRetirementV1, Full3RegistrationBindingV1, PendingRetirementV1,
-            RetirementEntryV1, acknowledged_arm, ensure_unclaimed,
+            RetirementEntryV1, acknowledged_arm, ensure_acknowledged_terminal, ensure_unclaimed,
         },
     },
     model::Event,
@@ -161,7 +161,12 @@ impl Journal {
             canonical(arm)? == canonical(registration.arm())?
                 && canonical(receipt)? == canonical(registration.receipt())?,
         )?;
-        ensure_unclaimed(current.outbox(), arm)?;
+        match unused.reason() {
+            RetirementReasonV1::UnusedPrepareRevoked => ensure_unclaimed(current.outbox(), arm)?,
+            RetirementReasonV1::ObservedTerminal => {
+                ensure_acknowledged_terminal(current.outbox(), arm, receipt)?
+            }
+        }
         let identity = RetirementIdentityV1::new(
             job.scope().clone(),
             operation,
@@ -172,7 +177,7 @@ impl Journal {
             unused.epoch(),
             unused.generation(),
             unused.retirement_id(),
-            RetirementReasonV1::UnusedPrepareRevoked,
+            unused.reason(),
         )?;
         let evidence = RetirementEvidenceV1::new(
             identity.digest()?,

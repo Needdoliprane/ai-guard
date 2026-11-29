@@ -14,7 +14,7 @@ use crate::{
         enforcer::{
             CancelGeneration, EnforcerClient, EnforcerError, EnforcerFullClientV3,
             EnforcerStopClient, ExecutionEnforcerV1, FreshEnforcerOwner, RegistrationV1,
-            deliver_named_import_stop_from_legacy_root,
+            RestoreLiveness, deliver_named_import_stop_from_legacy_root,
         },
         journal::{
             AcceptedJobV1, CancelStopProjectionV1, ControlSecrets, FsExclusions, Journal,
@@ -4041,9 +4041,7 @@ impl Service {
         let jobs = self.profile_jobs(&profile.id)?;
         let mut restored = 0_usize;
         let mut partial = report.incomplete();
-        let mut tasks = JoinSet::new();
-        // Bound independent restores. A corrupt or unavailable job must not
-        // serialize every later job behind its engine or credential source.
+        let mut entries = Vec::with_capacity(report.jobs().len());
         for (index, recovered) in report.jobs().iter().enumerate() {
             let job = match jobs.job(recovered.operation_id()) {
                 Ok(job) => job,
@@ -4059,46 +4057,80 @@ impl Service {
                 partial = true;
                 continue;
             }
-            let proof = Arc::clone(report);
-            if self
-                .filesystem(move || Ok(proof.revalidate()?))
-                .await
-                .is_err()
-            {
-                self.fenced.store(true, Ordering::SeqCst);
-                partial = true;
+            let has_terminal_for_pass = recovered.stops().iter().any(|target| {
+                use crate::broker::retirement_checkpoint::RetirementEntryV1;
+                if !target.observed_terminal()
+                    || matches!(target.retirement(), Some(RetirementEntryV1::Final(_)))
+                {
+                    return false;
+                }
+                let pending = matches!(target.retirement(), Some(RetirementEntryV1::Pending(_)));
+                !((pass == RestorePass::RequiredOnly && pending)
+                    || (pass == RestorePass::PendingOnly && !pending))
+            });
+            entries.push((index, job, has_terminal_for_pass));
+        }
+        // Stage 1: restore all live/unobserved targets across EVERY job first
+        // and await completion so unretired terminal Arms cannot consume
+        // bounded recovery slots ahead of live running workers.
+        let mut fenced = false;
+        for liveness in [
+            RestoreLiveness::LiveOnly,
+            RestoreLiveness::ObservedTerminalOnly,
+        ] {
+            if fenced {
                 break;
             }
-            if tasks.len() >= 16 {
-                match tasks.join_next().await {
-                    Some(Ok((count, failed))) => {
+            let mut tasks = JoinSet::new();
+            // Bound independent restores. A corrupt or unavailable job must not
+            // serialize every later job behind its engine or credential source.
+            for &(index, ref job, has_terminal_for_pass) in &entries {
+                if liveness == RestoreLiveness::ObservedTerminalOnly && !has_terminal_for_pass {
+                    continue;
+                }
+                let proof = Arc::clone(report);
+                if self
+                    .filesystem(move || Ok(proof.revalidate()?))
+                    .await
+                    .is_err()
+                {
+                    self.fenced.store(true, Ordering::SeqCst);
+                    partial = true;
+                    fenced = true;
+                    break;
+                }
+                if tasks.len() >= 16 {
+                    match tasks.join_next().await {
+                        Some(Ok((count, failed))) => {
+                            restored += count;
+                            partial |= failed;
+                        }
+                        _ => partial = true,
+                    }
+                }
+                let full = self
+                    .enforcer
+                    .as_ref()
+                    .map(|_| self.full_enforcer().cloned())
+                    .transpose()?;
+                tasks.spawn(restore_recovered_job_pass_liveness(
+                    full,
+                    self.stop_enforcer.clone(),
+                    Arc::clone(report),
+                    index,
+                    Arc::clone(job),
+                    pass,
+                    liveness,
+                ));
+            }
+            while let Some(result) = tasks.join_next().await {
+                match result {
+                    Ok((count, failed)) => {
                         restored += count;
                         partial |= failed;
                     }
-                    _ => partial = true,
+                    Err(_) => partial = true,
                 }
-            }
-            let full = self
-                .enforcer
-                .as_ref()
-                .map(|_| self.full_enforcer().cloned())
-                .transpose()?;
-            tasks.spawn(restore_recovered_job_pass(
-                full,
-                self.stop_enforcer.clone(),
-                Arc::clone(report),
-                index,
-                job,
-                pass,
-            ));
-        }
-        while let Some(result) = tasks.join_next().await {
-            match result {
-                Ok((count, failed)) => {
-                    restored += count;
-                    partial |= failed;
-                }
-                Err(_) => partial = true,
             }
         }
         let proof = Arc::clone(report);
@@ -4857,24 +4889,26 @@ async fn restore_recovered_job(
     index: usize,
     job: Arc<Job>,
 ) -> (usize, bool) {
-    restore_recovered_job_pass(
+    restore_recovered_job_pass_liveness(
         enforcer,
         stop_enforcer,
         report,
         index,
         job,
         RestorePass::All,
+        RestoreLiveness::All,
     )
     .await
 }
 
-async fn restore_recovered_job_pass(
+async fn restore_recovered_job_pass_liveness(
     enforcer: Option<ExecutionEnforcerV1>,
     stop_enforcer: Option<EnforcerStopClient>,
     report: Arc<StopRecoveryReportV1>,
     index: usize,
     job: Arc<Job>,
     pass: RestorePass,
+    liveness: RestoreLiveness,
 ) -> (usize, bool) {
     let Some(recovered) = report.jobs().get(index) else {
         job.result(Some(BrokerErrorCodeV1::NeedsReconciliation));
@@ -4887,7 +4921,7 @@ async fn restore_recovered_job_pass(
         // The client owns retention and control confirmations for the whole
         // job independently of this waiter; the count is not a runtime effect.
         let (restored, partial) = stop
-            .restore_report_job_pass(
+            .restore_report_job_pass_liveness(
                 Arc::clone(&report),
                 index,
                 job.cancel.current(),
@@ -4896,6 +4930,7 @@ async fn restore_recovered_job_pass(
                     RestorePass::RequiredOnly => Some(false),
                     RestorePass::PendingOnly => Some(true),
                 },
+                liveness,
             )
             .await;
         if partial || !recovered.managed_workspace() {
@@ -4910,13 +4945,24 @@ async fn restore_recovered_job_pass(
     let origin = hex::encode(Sha256::digest(report.scope().gateway_origin().as_bytes()));
     let mut slots = Vec::new();
     let mut partial = false;
-    for target in recovered.stops() {
+    let ordered_stops = recovered
+        .stops()
+        .iter()
+        .filter(|target| !target.observed_terminal())
+        .chain(
+            recovered
+                .stops()
+                .iter()
+                .filter(|target| target.observed_terminal()),
+        );
+    for target in ordered_stops {
         let pending = matches!(
             target.retirement(),
             Some(crate::broker::retirement_checkpoint::RetirementEntryV1::Pending(_))
         );
         if (pass == RestorePass::RequiredOnly && pending)
             || (pass == RestorePass::PendingOnly && !pending)
+            || !liveness.matches(target.observed_terminal())
         {
             continue;
         }
@@ -4974,12 +5020,16 @@ fn needs_autonomous_reconciliation(job: &AcceptedJobV1) -> bool {
     if job.requires_legacy_named_execution() {
         return false;
     }
-    if job
-        .broker_checkpoint_v5()
-        .is_some_and(|checkpoint| !checkpoint.retirements().is_empty())
-    {
-        // Abandonment inhibits continuation. A durable Pending/Final is never
-        // converted into an automatic new claim, terminal or quota release.
+    if job.broker_checkpoint_v5().is_some_and(|checkpoint| {
+        checkpoint.retirements().iter().any(|entry| {
+            *entry.request().identity().reason()
+                == crate::broker::retirement::RetirementReasonV1::UnusedPrepareRevoked
+        })
+    }) {
+        // Pre-claim abandonment inhibits continuation. A durable Pending/Final
+        // abandonment is never converted into an automatic new claim, terminal or
+        // quota release; normal ObservedTerminal slot retirements do not block
+        // subsequent phases (such as final scan, export, or cleanup).
         return false;
     }
     let context = job.checkpoint().broker_context();

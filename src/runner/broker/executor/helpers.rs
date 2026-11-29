@@ -20,6 +20,32 @@ enum HelperPreparationPhase {
     Ready(Box<PreparedHelper>),
 }
 
+enum ArmClaimState {
+    None,
+    Pending(Operation),
+    Acknowledged,
+}
+
+fn arm_claim_state(operations: &[Operation], arm_id: &str) -> Result<ArmClaimState> {
+    let mut matched = None;
+    for op in operations {
+        let is_match = match op {
+            Operation::WorkerClaim { request: claim, .. } => claim.arm_receipt.arm_id == arm_id,
+            Operation::HelperClaim { request: claim, .. } => claim.arm_receipt.arm_id == arm_id,
+            _ => false,
+        };
+        if is_match {
+            ensure!(matched.is_none(), "multiple start claims exist for one Arm");
+            matched = Some(op);
+        }
+    }
+    Ok(match matched {
+        None => ArmClaimState::None,
+        Some(op) if super::journal::acknowledged(op) => ArmClaimState::Acknowledged,
+        Some(op) => ArmClaimState::Pending(op.clone()),
+    })
+}
+
 #[cold]
 fn report_import_verification_failure(error: &anyhow::Error) {
     let diagnostic = diagnostics::failure_report(LocalFailurePhaseV1::ImportVerification, error);
@@ -79,6 +105,32 @@ impl Execution<'_> {
             .executor
             .enforcer
             .restore_with_binding(
+                registration,
+                self.context.cancel_generation().clone(),
+                binding,
+            )
+            .await?)
+    }
+
+    async fn reattach_pending_claim_slot(
+        &self,
+        full: &crate::broker::enforcer::EnforcerFullClientV3,
+        registration: RegistrationV1,
+    ) -> Result<EnforcedSlot> {
+        self.generation_current()?;
+        let (job, _) = self.load().await?;
+        let arm = Uuid::parse_str(registration.arm_id())?;
+        let binding = job
+            .broker_checkpoint_v5()
+            .and_then(|checkpoint| {
+                checkpoint
+                    .bindings()
+                    .iter()
+                    .find(|binding| binding.arm_id() == arm)
+            })
+            .context("loaded Arm has no confirmed Full3 assignment")?;
+        Ok(full
+            .reattach_pending_claim_slot(
                 registration,
                 self.context.cancel_generation().clone(),
                 binding,
@@ -326,6 +378,7 @@ impl Execution<'_> {
         let (_confirmed_arm_head, current) = committed
             .into_parts(self.operation, self.context.scope())
             .context(diagnostics::BrokerStep::ArmExchange)?;
+        let existing_claim = arm_claim_state(&current.operations, &request.operation_id)?;
         if let Some(full) = self.executor.enforcer.full3()
             && fresh_original
         {
@@ -362,11 +415,13 @@ impl Execution<'_> {
                     .map_err(anyhow::Error::from),
                 diagnostics::RegistrationStage::BindProspective,
             )
-        } else if self.executor.enforcer.full3().is_some() {
-            (
-                self.restore_assigned_slot(registration).await,
-                diagnostics::RegistrationStage::RestoreAssigned,
-            )
+        } else if let Some(full) = self.executor.enforcer.full3() {
+            let result = if matches!(existing_claim, ArmClaimState::Pending(_)) {
+                self.reattach_pending_claim_slot(full, registration).await
+            } else {
+                self.restore_assigned_slot(registration).await
+            };
+            (result, diagnostics::RegistrationStage::RestoreAssigned)
         } else {
             (
                 self.executor
@@ -438,15 +493,7 @@ impl Execution<'_> {
             }
         }
         // Later mutations still reload and use the writer's strict CAS.
-        if current.operations.iter().any(|op| match op {
-            Operation::WorkerClaim { request: claim, .. } => {
-                claim.arm_receipt.arm_id == request.operation_id
-            }
-            Operation::HelperClaim { request: claim, .. } => {
-                claim.arm_receipt.arm_id == request.operation_id
-            }
-            _ => false,
-        }) {
+        if matches!(existing_claim, ArmClaimState::Acknowledged) {
             return Ok(PrearmedStartDirective::ObserveOnly);
         }
         self.generation_current()
@@ -455,89 +502,140 @@ impl Execution<'_> {
         // the enforcer's consumed guard immediately before the engine spawn.
         slot.check_ready_for_claim_diagnosed(self.generation)
             .context(diagnostics::BrokerStep::ReadinessBeforeClaim)?;
-        if let Some(full) = self.executor.enforcer.full3() {
-            let step = diagnostics::BrokerStep::PreclaimChoice;
-            let arm_id = Uuid::parse_str(&request.operation_id).context(step)?;
-            self.context
-                .preclaim()
-                .mark_original_unclaimed(arm_id, full.epoch(), self.generation)
-                .context(step)?;
-            match self
-                .context
-                .preclaim()
-                .choose_claim(arm_id, full.epoch(), self.generation)
-            {
-                Ok(reservation) => reservation.consume().context(step)?,
-                Err(crate::broker::service::protocol::BrokerErrorCodeV1::Conflict) => {
-                    let signal = self
-                        .context
+        let (claim, operation_id, emitter_id) = match existing_claim {
+            ArmClaimState::Acknowledged => return Ok(PrearmedStartDirective::ObserveOnly),
+            ArmClaimState::Pending(pending_claim) => {
+                if let Some(full) = self.executor.enforcer.full3() {
+                    let step = diagnostics::BrokerStep::PreclaimChoice;
+                    let arm_id = Uuid::parse_str(&request.operation_id).context(step)?;
+                    self.context
                         .preclaim()
-                        .signal_for_arm(arm_id, full.epoch(), self.generation)
-                        .context(step)?
-                        .context("preclaim reservation is unavailable")
+                        .verify_claim_reserved(arm_id, full.epoch(), self.generation)
                         .context(step)?;
-                    return self
-                        .retire_unused_before_claim(slot, &request, signal)
-                        .await
-                        .map_err(|error| {
-                            if diagnostics::classify(self.phase(), &error).is_some() {
-                                error
-                            } else {
-                                error.context(step)
-                            }
-                        });
                 }
-                Err(error) => return Err(anyhow::Error::new(error).context(step)),
+                let (operation_id, emitter_id) = match (&pending_claim, helper) {
+                    (
+                        Operation::HelperClaim {
+                            request: claim,
+                            response: None,
+                        },
+                        Some((policy, _)),
+                    ) => {
+                        ensure!(
+                            claim.helper_id == policy.helper_id
+                                && same(&claim.arm_receipt, &response.receipt)?,
+                            "pending helper claim does not match this Arm"
+                        );
+                        (claim.operation_id.clone(), claim.emitter_id.clone())
+                    }
+                    (
+                        Operation::WorkerClaim {
+                            request: claim,
+                            response: None,
+                        },
+                        None,
+                    ) => {
+                        ensure!(
+                            claim.worker_id == request.worker_id
+                                && claim.attempt_id == request.attempt_id
+                                && same(&claim.arm_receipt, &response.receipt)?,
+                            "pending worker claim does not match this Arm"
+                        );
+                        (claim.operation_id.clone(), claim.emitter_id.clone())
+                    }
+                    _ => return Err(anyhow!("pending claim subject does not match this Arm")),
+                };
+                slot.verify_pending_claim_reservation(&request, self.generation)
+                    .context(diagnostics::BrokerStep::NativeClaimConsume)?;
+                (pending_claim, operation_id, emitter_id)
             }
-        }
-        let operation_id = Uuid::new_v4().to_string();
-        let emitter_id = Uuid::new_v4().to_string();
-        let check = self
-            .executor
-            .clock
-            .sample()
-            .context(diagnostics::BrokerStep::ClockBeforeClaim)?;
-        let claim = if let Some((policy, _)) = helper {
-            Operation::HelperClaim {
-                request: HelperStartClaimV1 {
-                    version: 1,
-                    operation_id: operation_id.clone(),
-                    helper_id: policy.helper_id.clone(),
-                    emitter_id: emitter_id.clone(),
-                    arm_receipt: response.receipt.clone(),
-                    clock_check: check,
-                },
-                response: None,
-            }
-        } else {
-            Operation::WorkerClaim {
-                request: ArmedStartClaimV1 {
-                    version: 1,
-                    operation_id: operation_id.clone(),
-                    worker_id: request.worker_id.clone(),
-                    attempt_id: request.attempt_id.clone(),
-                    expected_revision: current.worker()?.revision,
-                    emitter_id: emitter_id.clone(),
-                    arm_receipt: response.receipt.clone(),
-                    clock_check: check,
-                },
-                response: None,
+            ArmClaimState::None => {
+                if let Some(full) = self.executor.enforcer.full3() {
+                    let step = diagnostics::BrokerStep::PreclaimChoice;
+                    let arm_id = Uuid::parse_str(&request.operation_id).context(step)?;
+                    self.context
+                        .preclaim()
+                        .mark_original_unclaimed(arm_id, full.epoch(), self.generation)
+                        .context(step)?;
+                    match self.context.preclaim().choose_claim(
+                        arm_id,
+                        full.epoch(),
+                        self.generation,
+                    ) {
+                        Ok(reservation) => reservation.consume().context(step)?,
+                        Err(crate::broker::service::protocol::BrokerErrorCodeV1::Conflict) => {
+                            let signal = self
+                                .context
+                                .preclaim()
+                                .signal_for_arm(arm_id, full.epoch(), self.generation)
+                                .context(step)?
+                                .context("preclaim reservation is unavailable")
+                                .context(step)?;
+                            return self
+                                .retire_unused_before_claim(slot, &request, signal)
+                                .await
+                                .map_err(|error| {
+                                    if diagnostics::classify(self.phase(), &error).is_some() {
+                                        error
+                                    } else {
+                                        error.context(step)
+                                    }
+                                });
+                        }
+                        Err(error) => return Err(anyhow::Error::new(error).context(step)),
+                    }
+                }
+                let operation_id = Uuid::new_v4().to_string();
+                let emitter_id = Uuid::new_v4().to_string();
+                let check = self
+                    .executor
+                    .clock
+                    .sample()
+                    .context(diagnostics::BrokerStep::ClockBeforeClaim)?;
+                let claim = if let Some((policy, _)) = helper {
+                    Operation::HelperClaim {
+                        request: HelperStartClaimV1 {
+                            version: 1,
+                            operation_id: operation_id.clone(),
+                            helper_id: policy.helper_id.clone(),
+                            emitter_id: emitter_id.clone(),
+                            arm_receipt: response.receipt.clone(),
+                            clock_check: check,
+                        },
+                        response: None,
+                    }
+                } else {
+                    Operation::WorkerClaim {
+                        request: ArmedStartClaimV1 {
+                            version: 1,
+                            operation_id: operation_id.clone(),
+                            worker_id: request.worker_id.clone(),
+                            attempt_id: request.attempt_id.clone(),
+                            expected_revision: current.worker()?.revision,
+                            emitter_id: emitter_id.clone(),
+                            arm_receipt: response.receipt.clone(),
+                            clock_check: check,
+                        },
+                        response: None,
+                    }
+                };
+                let reservation = slot
+                    .reserve_claim(self.generation)
+                    .context(diagnostics::BrokerStep::NativeClaimReserve)?;
+                let claim_arm_id = match &claim {
+                    Operation::WorkerClaim { request, .. } => &request.arm_receipt.arm_id,
+                    Operation::HelperClaim { request, .. } => &request.arm_receipt.arm_id,
+                    _ => return Err(anyhow!("invalid preclaim operation")),
+                };
+                ensure!(
+                    claim_arm_id == &request.operation_id,
+                    "claim selected a different Arm"
+                );
+                slot.consume_claim_reservation(reservation, &request, self.generation)
+                    .context(diagnostics::BrokerStep::NativeClaimConsume)?;
+                (claim, operation_id, emitter_id)
             }
         };
-        let reservation = slot
-            .reserve_claim(self.generation)
-            .context(diagnostics::BrokerStep::NativeClaimReserve)?;
-        let claim_arm_id = match &claim {
-            Operation::WorkerClaim { request, .. } => &request.arm_receipt.arm_id,
-            Operation::HelperClaim { request, .. } => &request.arm_receipt.arm_id,
-            _ => return Err(anyhow!("invalid preclaim operation")),
-        };
-        ensure!(
-            claim_arm_id == &request.operation_id,
-            "claim selected a different Arm"
-        );
-        slot.consume_claim_reservation(reservation, &request, self.generation)
-            .context(diagnostics::BrokerStep::NativeClaimConsume)?;
         let (acknowledged, fresh) = self
             .rpc_checked(claim, Some(&slot))
             .await
@@ -679,6 +777,8 @@ impl Execution<'_> {
             let policy = preparation.policy().clone();
             let (_, draft) = self.load().await?;
             if let Some(completion) = completed_helper(&draft, &policy)? {
+                self.retire_observed_terminal_arm(&completion.arm.arm_id)
+                    .await?;
                 self.finish_helper_cleanup(runtime, &preparation, &completion.arm)
                     .await?;
                 return Ok(HelperPreparationPhase::Completed(Box::new(completion)));
@@ -706,6 +806,7 @@ impl Execution<'_> {
                 let Operation::HelperObservation {response: Some(terminal_receipt), request} = ack else {
                     return Err(anyhow!("helper terminal acknowledgement is missing"));
                 };
+                self.retire_observed_terminal_arm(&receipt.arm_id).await?;
                 self.finish_helper_cleanup(runtime, &preparation, &receipt).await?;
                 ensure!(request.observation.exit_code == Some(0), "historical helper failed");
                 ensure!(purpose == HelperPurposeV1::Import,
@@ -921,6 +1022,7 @@ impl Execution<'_> {
             else {
                 return Err(anyhow!("helper terminal acknowledgement is missing"));
             };
+            self.retire_observed_terminal_arm(&arm.arm_id).await?;
             let removed = runtime
                 .cleanup_terminal(retained.handle(), retained.terminal())
                 .await

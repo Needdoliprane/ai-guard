@@ -495,6 +495,7 @@ impl<'a> Execution<'a> {
                         self.stage(LocalFailurePhaseV1::Worker);
                         Box::pin(self.post_worker_result()).await?;
                     }
+                    Box::pin(self.retire_observed_terminal_worker()).await?;
                 }
                 None | Some(WorkerStateV1::Cancelled) => {}
                 Some(_) => return Err(anyhow!("cancelled worker requires reconciliation")),
@@ -867,6 +868,7 @@ impl<'a> Execution<'a> {
             self.post_worker_result()
                 .await
                 .context(diagnostics::BrokerStep::ResultAudit)?;
+            boxed_execution_phase(|| self.retire_observed_terminal_worker()).await?;
             if let Some(relays) = &self.executor.relays {
                 let (current, _) = self.load().await?;
                 relays
@@ -1139,6 +1141,7 @@ impl<'a> Execution<'a> {
             self.post_worker_result()
                 .await
                 .context(diagnostics::BrokerStep::ResultAudit)?;
+            boxed_execution_phase(|| self.retire_observed_terminal_worker()).await?;
             if !held_egress && let Some(relays) = &self.executor.relays {
                 let (current, _) = self.load().await?;
                 relays
@@ -1321,8 +1324,9 @@ impl<'a> Execution<'a> {
         self.post_worker_result()
             .await
             .context(diagnostics::BrokerStep::ResultAudit)?;
-        // Enforcer registrations remain held. Cleanup is an independent fact;
-        // no disarm or capacity release is inferred from this central terminal.
+        // Full3 retires its confirmed terminal slot explicitly via ObservedTerminal;
+        // container cleanup remains an independent fact verified below.
+        boxed_execution_phase(|| self.retire_observed_terminal_worker()).await?;
         let relay_joined = if held_egress {
             egress_joined
         } else if let Some(relays) = &self.executor.relays {

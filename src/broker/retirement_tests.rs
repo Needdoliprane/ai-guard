@@ -345,9 +345,33 @@ fn identity_rejects_cross_bound_arm_receipt_intent_and_namespace() {
         *bad.pointer_mut(pointer).unwrap() = json!("a".repeat(64));
         rejects::<RetirementIdentityV1>(bad);
     }
-    let mut unknown_reason = fixture;
+    let mut unknown_reason = fixture.clone();
     unknown_reason["reason"] = json!("normal_completion");
     rejects::<RetirementIdentityV1>(unknown_reason);
+    for invalid_reason in ["terminal", "ObservedTerminal", "observed-terminal"] {
+        let mut bad = fixture.clone();
+        bad["reason"] = json!(invalid_reason);
+        rejects::<RetirementIdentityV1>(bad);
+    }
+    let mut terminal = fixture;
+    terminal["reason"] = json!("observed_terminal");
+    let terminal_identity: RetirementIdentityV1 = serde_json::from_value(terminal.clone()).unwrap();
+    assert_eq!(
+        terminal_identity.reason(),
+        &RetirementReasonV1::ObservedTerminal
+    );
+    assert_ne!(
+        terminal_identity.digest().unwrap(),
+        valid.digest().unwrap(),
+        "ObservedTerminal and UnusedPrepareRevoked must produce distinct identity commitments"
+    );
+    check_domain(
+        &terminal_identity,
+        &terminal_identity.canonical_bytes().unwrap(),
+        terminal_identity.digest().unwrap().as_str(),
+        b"ai-guard:broker-retirement-identity:v1\0",
+    );
+    rejects_unknown_and_version::<RetirementIdentityV1>(terminal);
 }
 
 #[test]

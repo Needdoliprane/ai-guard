@@ -81,13 +81,15 @@ fn accepted(job: &AcceptedJobV1, cancel_requested: bool) -> Option<JobResultOutc
     {
         return Some(State::Terminal { result });
     }
-    if job
-        .broker_checkpoint_v5()
-        .is_some_and(|checkpoint| !checkpoint.retirements().is_empty())
-    {
+    if job.broker_checkpoint_v5().is_some_and(|checkpoint| {
+        checkpoint.retirements().iter().any(|entry| {
+            *entry.request().identity().reason()
+                == crate::broker::retirement::RetirementReasonV1::UnusedPrepareRevoked
+        })
+    }) {
         // An explicit pre-claim abandonment has its own settlement protocol.
         // While that work is active the batch result remains pending. A
-        // retained retirement by itself confirms neither exit nor cancellation.
+        // retained abandonment retirement confirms neither exit nor cancellation.
         return None;
     }
     if cancel_requested {

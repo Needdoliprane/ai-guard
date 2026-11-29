@@ -2,8 +2,10 @@
 //! after confirming the durable Pending and its exact intention audit ACK.
 //! This is deliberately neither a durable record nor a deserializable token.
 use super::super::{
-    enforcer::retirement::UnusedPrepareRevoked,
-    retirement::{RetirementAuditAckV1, RetirementEvidenceV1, RetirementIdentityV1},
+    enforcer::retirement::{ObservedTerminalWitness, UnusedPrepareRevoked},
+    retirement::{
+        RetirementAuditAckV1, RetirementEvidenceV1, RetirementIdentityV1, RetirementReasonV1,
+    },
 };
 pub(crate) use super::retirement_owners::RetirementContinuation;
 use super::retirement_owners::{Owner, OwnerKey, OwnerPhase, OwnerRecovery, Work};
@@ -115,6 +117,34 @@ impl AuthorizedRetirement {
             .map_err(|_| JournalError::Corrupt)
     }
 
+    pub(crate) fn into_observed_terminal_parts(
+        self,
+    ) -> JournalResult<(
+        RetirementIdentityV1,
+        RetirementEvidenceV1,
+        RetirementAuditAckV1,
+    )> {
+        if *self.identity.reason() != RetirementReasonV1::ObservedTerminal {
+            return Err(JournalError::Conflict);
+        }
+        let Self {
+            _unused,
+            origin: _origin,
+            identity,
+            evidence,
+            audit_ack,
+        } = self;
+        let original = _unused
+            .into_inner()
+            .map_err(|_| JournalError::Corrupt)?
+            .ok_or(JournalError::Conflict)?;
+        if original.reason() != RetirementReasonV1::ObservedTerminal {
+            return Err(JournalError::Conflict);
+        }
+        drop(original);
+        Ok((identity, evidence, audit_ack))
+    }
+
     #[cfg(test)]
     pub(crate) fn into_parts(
         self,
@@ -163,6 +193,29 @@ struct BeginUnusedRetirementData {
 }
 impl BeginUnusedRetirement {
     pub(crate) fn new(
+        operation_id: Uuid,
+        expected: RevisionRefV1,
+        unused: UnusedPrepareRevoked,
+    ) -> JournalResult<Self> {
+        if unused.reason() != RetirementReasonV1::UnusedPrepareRevoked {
+            return Err(JournalError::Conflict);
+        }
+        Self::from_proof(operation_id, expected, unused)
+    }
+
+    pub(crate) fn new_observed_terminal(
+        operation_id: Uuid,
+        expected: RevisionRefV1,
+        witness: ObservedTerminalWitness,
+    ) -> JournalResult<Self> {
+        let proof = witness.into_proof();
+        if proof.reason() != RetirementReasonV1::ObservedTerminal {
+            return Err(JournalError::Conflict);
+        }
+        Self::from_proof(operation_id, expected, proof)
+    }
+
+    fn from_proof(
         operation_id: Uuid,
         expected: RevisionRefV1,
         unused: UnusedPrepareRevoked,
@@ -404,6 +457,7 @@ impl RetainedInput for BeginUnusedRetirement {
                 input.unused.generation(),
                 input.unused.actor_nonce(),
                 input.unused.revocation_nonce(),
+                input.unused.reason(),
                 input.intention_id,
                 input.final_id,
             ))?,

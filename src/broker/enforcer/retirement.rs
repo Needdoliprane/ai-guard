@@ -353,7 +353,21 @@ pub(super) enum FullCommand {
         #[serde(deserialize_with = "crate::broker::retirement::strict_uuid")]
         retirement_id: Uuid,
     },
+    AuthorizeTerminalRetirement {
+        arm_id: String,
+        registration_hash: RetirementDigestV1,
+        generation: u64,
+        #[serde(deserialize_with = "crate::broker::retirement::strict_uuid")]
+        actor_nonce: Uuid,
+        #[serde(deserialize_with = "crate::broker::retirement::strict_uuid")]
+        retirement_id: Uuid,
+    },
     RetireUnused {
+        identity: Box<RetirementIdentityV1>,
+        evidence: RetirementEvidenceV1,
+        audit_ack: RetirementAuditAckV1,
+    },
+    RetireTerminal {
         identity: Box<RetirementIdentityV1>,
         evidence: RetirementEvidenceV1,
         audit_ack: RetirementAuditAckV1,
@@ -801,10 +815,20 @@ impl FullState {
                     {
                         return Err(EnforcerError::Conflict);
                     }
-                    state.gate.close(
-                        *identity.retirement_id(),
-                        *evidence.prepare_revocation_nonce(),
-                    )?;
+                    match identity.reason() {
+                        crate::broker::retirement::RetirementReasonV1::UnusedPrepareRevoked => {
+                            state.gate.close(
+                                *identity.retirement_id(),
+                                *evidence.prepare_revocation_nonce(),
+                            )?;
+                        }
+                        crate::broker::retirement::RetirementReasonV1::ObservedTerminal => {
+                            state.gate.close_terminal(
+                                *identity.retirement_id(),
+                                *evidence.prepare_revocation_nonce(),
+                            )?;
+                        }
+                    }
                     closed.insert(actor.key.arm_id);
                 }
                 let (sender, receiver) = watch::channel(None);
@@ -1032,11 +1056,57 @@ impl FullState {
                     )?,
                 })
             }
+            FullCommand::AuthorizeTerminalRetirement {
+                arm_id,
+                registration_hash,
+                generation,
+                actor_nonce,
+                retirement_id,
+            } => {
+                self.complete().await?;
+                Ok(FullReply::Revoked {
+                    revocation_nonce: self.authorize_terminal_retirement(
+                        &arm_id,
+                        registration_hash.as_str(),
+                        generation,
+                        actor_nonce,
+                        retirement_id,
+                    )?,
+                })
+            }
             FullCommand::RetireUnused {
                 identity,
                 evidence,
                 audit_ack,
             } => {
+                if *identity.reason()
+                    != crate::broker::retirement::RetirementReasonV1::UnusedPrepareRevoked
+                {
+                    return Err(EnforcerError::Conflict);
+                }
+                let expected = identity.clone();
+                let (receipt, head) = self.retire(*identity, evidence, audit_ack).await?;
+                let accepted = self
+                    .ledger_io(false, move |ledger| ledger.query(&expected))
+                    .await?
+                    .map(|entry| entry.accepted().clone())
+                    .ok_or(EnforcerError::Conflict)?;
+                Ok(FullReply::Retirement {
+                    receipt: Some(Box::new(receipt)),
+                    head,
+                    accepted: Some(Box::new(accepted)),
+                })
+            }
+            FullCommand::RetireTerminal {
+                identity,
+                evidence,
+                audit_ack,
+            } => {
+                if *identity.reason()
+                    != crate::broker::retirement::RetirementReasonV1::ObservedTerminal
+                {
+                    return Err(EnforcerError::Conflict);
+                }
                 let expected = identity.clone();
                 let (receipt, head) = self.retire(*identity, evidence, audit_ack).await?;
                 let accepted = self
@@ -1288,6 +1358,30 @@ impl FullState {
             return Err(EnforcerError::Conflict);
         }
         state.gate.revoke(retirement_id)
+    }
+
+    pub(super) fn authorize_terminal_retirement(
+        &self,
+        arm_id: &str,
+        digest: &str,
+        generation: u64,
+        actor_nonce: Uuid,
+        retirement_id: Uuid,
+    ) -> EnforcerResult<Uuid> {
+        let actor = self.actor(arm_id, digest)?;
+        if actor.key.nonce != actor_nonce {
+            return Err(EnforcerError::Unauthorized);
+        }
+        let mut state = actor.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
+        if self.closed.load(Ordering::SeqCst) || self.owners.failed() {
+            return Err(EnforcerError::Unhealthy);
+        }
+        if state.status.generation != generation {
+            return Err(EnforcerError::Conflict);
+        }
+        let nonce = state.gate.authorize_terminal_retirement(retirement_id)?;
+        state.status.prepared_once = true;
+        Ok(nonce)
     }
 
     pub(super) fn prepare(
@@ -1608,11 +1702,32 @@ impl SlotLatch {
             .map(|_| ())
             .map_err(|_| EnforcerError::Conflict)
     }
+    pub(super) fn mark_terminal_retired(&self) -> EnforcerResult<()> {
+        loop {
+            let current = self.0.load(Ordering::SeqCst);
+            if current == 2 {
+                return Err(EnforcerError::Conflict);
+            }
+            if current == 3 {
+                return Ok(());
+            }
+            if self
+                .0
+                .compare_exchange(current, 3, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
     pub(super) fn revoked(&self) -> bool {
         self.0.load(Ordering::SeqCst) == 2
     }
     pub(super) fn claim_reserved(&self) -> bool {
         self.0.load(Ordering::SeqCst) == 1
+    }
+    pub(super) fn terminal_retired(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == 3
     }
 }
 
@@ -1627,6 +1742,7 @@ pub(super) struct OriginalGate {
     prepared: bool,
     stop_reserved: bool,
     revoked: Option<(Uuid, Uuid)>,
+    terminal_retirement: Option<(Uuid, Uuid)>,
     closing: bool,
 }
 impl OriginalGate {
@@ -1636,11 +1752,16 @@ impl OriginalGate {
             prepared: !original,
             stop_reserved: false,
             revoked: None,
+            terminal_retirement: None,
             closing: false,
         }
     }
     pub(super) fn prepare(&mut self) -> EnforcerResult<()> {
-        if self.closing || self.revoked.is_some() || self.stop_reserved {
+        if self.closing
+            || self.revoked.is_some()
+            || self.terminal_retirement.is_some()
+            || self.stop_reserved
+        {
             return Err(EnforcerError::Conflict);
         }
         if self.prepared {
@@ -1667,7 +1788,11 @@ impl OriginalGate {
         if self.prepared {
             return Err(EnforcerError::AlreadyPrepared);
         }
-        if self.stop_reserved || self.closing || retirement_id.is_nil() {
+        if self.stop_reserved
+            || self.closing
+            || self.terminal_retirement.is_some()
+            || retirement_id.is_nil()
+        {
             return Err(EnforcerError::Conflict);
         }
         if let Some((old, nonce)) = self.revoked {
@@ -1681,12 +1806,47 @@ impl OriginalGate {
         self.revoked = Some((retirement_id, nonce));
         Ok(nonce)
     }
+    pub(super) fn authorize_terminal_retirement(
+        &mut self,
+        retirement_id: Uuid,
+    ) -> EnforcerResult<Uuid> {
+        if self.closing || self.revoked.is_some() || retirement_id.is_nil() {
+            return Err(EnforcerError::Conflict);
+        }
+        if let Some((old, nonce)) = self.terminal_retirement {
+            return if old == retirement_id {
+                Ok(nonce)
+            } else {
+                Err(EnforcerError::Conflict)
+            };
+        }
+        self.prepared = true;
+        let nonce = Uuid::new_v4();
+        self.terminal_retirement = Some((retirement_id, nonce));
+        Ok(nonce)
+    }
     pub(super) fn close(&mut self, retirement_id: Uuid, nonce: Uuid) -> EnforcerResult<()> {
         if self.closing
             || !self.original
             || self.prepared
             || self.stop_reserved
+            || self.terminal_retirement.is_some()
             || self.revoked != Some((retirement_id, nonce))
+        {
+            return Err(EnforcerError::Conflict);
+        }
+        self.closing = true;
+        Ok(())
+    }
+    pub(super) fn close_terminal(
+        &mut self,
+        retirement_id: Uuid,
+        nonce: Uuid,
+    ) -> EnforcerResult<()> {
+        if self.closing
+            || !self.prepared
+            || self.revoked.is_some()
+            || self.terminal_retirement != Some((retirement_id, nonce))
         {
             return Err(EnforcerError::Conflict);
         }
@@ -1700,7 +1860,9 @@ impl OriginalGate {
 
 /// Kept by the writer until the audited Pending has authorized its consumption.
 /// There is no constructor from stored records or public status.
-pub(crate) use super::client::{UnusedPrepareRevoked, VerifiedRetirementReceipt};
+pub(crate) use super::client::{
+    ObservedTerminalWitness, UnusedPrepareRevoked, VerifiedRetirementReceipt,
+};
 
 /// Non-Clone/non-Serde permission, created only after the retained handle's
 /// join returned successfully. The record itself cannot recreate this type.
