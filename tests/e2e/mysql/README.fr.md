@@ -430,8 +430,8 @@ Sur un tel tenant, ces routes sont fermées, en échec fermé :
 
 | Famille de routes | Comportement |
 |---|---|
-| Routes runner et viewer | Fermées : le tenant n’a aucun credential runner/viewer, aucun bearer technique ne l’atteint (`401`). |
-| Routes humaines de ce tenant | Fermées jusqu’aux lectures humaines MySQL : aucun credential humain local de ce tenant n’est découvert (`401`). |
+| Routes runner et viewer | Fermées : le tenant n’a aucun credential runner/viewer. Un bearer qui n’est pas un credential humain local reçoit `503 identity_unavailable`, comme dans toute union owned, de même qu’un credential humain local inconnu sur ces routes. |
+| Routes humaines de ce tenant | Fermées jusqu’aux lectures humaines MySQL : aucun credential humain local de ce tenant n’est découvert. Un credential humain local inconnu reçoit `401 credential_invalid`, et une requête sans bearer `401 authentication_required`. |
 | OIDC owned | Démarrage refusé avec `owned_mysql_oidc_unavailable` quand l’union contient un tenant MySQL owned. |
 | Commandes de maintenance owned (`human-sources` fresh, binding Review, activation, identité broker) | Refusées avant tout effet avec `owned_mysql_maintenance_unavailable`. |
 | Politiques workload, rétention du relais et autres politiques propres à SQLite | Refusées à la validation du registre, comme avant. |

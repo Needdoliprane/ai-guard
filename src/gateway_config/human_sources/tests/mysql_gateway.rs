@@ -359,15 +359,33 @@ impl Installation {
     }
 }
 
-async fn status(state: &GatewayState, path: &str, bearer: Option<&str>) -> Result<StatusCode> {
+/// The status and the bounded error code of one request. Error bodies carry
+/// codes only, never a credential.
+async fn status(
+    state: &GatewayState,
+    path: &str,
+    bearer: Option<&str>,
+) -> Result<(StatusCode, String)> {
     let mut request = Request::builder().uri(path);
     if let Some(bearer) = bearer {
         request = request.header("authorization", format!("Bearer {bearer}"));
     }
-    Ok(gateway_router(state.clone())
+    let response = gateway_router(state.clone())
         .oneshot(request.body(Body::empty())?)
-        .await?
-        .status())
+        .await?;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 4_096)
+        .await
+        .map_err(|_| anyhow::anyhow!("response body unavailable"))?;
+    let code = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|value| {
+            ["code", "error", "status"]
+                .iter()
+                .find_map(|field| value.get(field).map(|code| code.to_string()))
+        })
+        .unwrap_or_default();
+    Ok((status, code))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -498,20 +516,30 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
             installation.open().is_err(),
             "a second gateway must not open a held union"
         );
+        // No runner/viewer credential exists for this tenant: a bearer in
+        // another format is refused as in any owned union, and an unknown
+        // local human credential is not one of this union's.
+        let technical_bearer = "q".repeat(48);
+        let human_bearer = format!("aigh1_{}", "0".repeat(64));
         let health = status(&state, "/healthz", None).await?;
-        let bearer = "q".repeat(48);
-        let technical = status(&state, "/api/v1/events", Some(&bearer)).await?;
-        let human = status(&state, "/api/v1/human/identity", Some(&bearer)).await?;
-        let anonymous = status(&state, "/api/v1/events", None).await?;
-        ensure!(
-            technical == StatusCode::UNAUTHORIZED
-                && human == StatusCode::UNAUTHORIZED
-                && anonymous == StatusCode::UNAUTHORIZED,
-            "closed routes: technical {technical}, human {human}, anonymous {anonymous}"
-        );
+        let technical = status(&state, "/api/v1/events", Some(&technical_bearer)).await?;
+        let technical_human = status(&state, "/api/v1/events", Some(&human_bearer)).await?;
+        let human = status(&state, "/api/v1/human/identity", Some(&human_bearer)).await?;
+        let anonymous = status(&state, "/api/v1/human/identity", None).await?;
         step(&format!(
-            "gateway started: incarnation seq 6, lock held, rival refused; /healthz {health}, technical {technical}, human {human}, anonymous {anonymous}"
+            "gateway started: incarnation seq 6, lock held, rival refused; /healthz {health:?}; events with a technical-format bearer {technical:?}, with an unknown local credential {technical_human:?}; identity with an unknown local credential {human:?}, anonymous {anonymous:?}"
         ));
+        ensure!(
+            technical.0 == StatusCode::SERVICE_UNAVAILABLE
+                && technical.1.contains("identity_unavailable")
+                && human.0 == StatusCode::UNAUTHORIZED
+                && human.1.contains("credential_invalid")
+                && anonymous.0 == StatusCode::UNAUTHORIZED
+                && anonymous.1.contains("authentication_required")
+                && technical_human.0 == StatusCode::SERVICE_UNAVAILABLE
+                && technical_human.1.contains("identity_unavailable"),
+            "closed routes must refuse every bearer of this tenant"
+        );
         drop(state);
         wait_released(&mut admin_conn, &lock).await?;
 

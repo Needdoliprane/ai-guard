@@ -417,8 +417,8 @@ On such a tenant, these routes are closed, fail-closed:
 
 | Route family | Behaviour |
 |---|---|
-| Runner and viewer routes | Closed: the tenant has no runner/viewer credential, so no technical bearer reaches it (`401`). |
-| Human routes of this tenant | Closed until MySQL human reads land: no local human credential of this tenant is discovered (`401`). |
+| Runner and viewer routes | Closed: the tenant has no runner/viewer credential. A bearer that is not a local human credential gets `503 identity_unavailable`, as in any owned union, and so does an unknown local human credential on these routes. |
+| Human routes of this tenant | Closed until MySQL human reads land: no local human credential of this tenant is discovered. An unknown local human credential gets `401 credential_invalid`, and a request without a bearer gets `401 authentication_required`. |
 | Owned OIDC | Startup refused with `owned_mysql_oidc_unavailable` when the union holds an owned MySQL tenant. |
 | Owned maintenance commands (`human-sources` fresh, review binding, activation, broker identity) | Refused before any effect with `owned_mysql_maintenance_unavailable`. |
 | Workload, relay retention and other SQLite-only policies | Refused at registry validation, as before. |
