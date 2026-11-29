@@ -763,11 +763,14 @@ ce cas est donc NOT_APPLICABLE. Ces
 comportements ont des tests logiciels exécutés sous Linux par le lane check,
 sans cluster. Les tests du pilote owned conduisent aussi une tentative face à
 un pair loopback qui tient lieu de serveur d'API : un CREATE de Pod, une levée
-de gate, un attachement dont le flux porte le Hello d'amorçage, son écho Ready
-et une trame de démarrage jusqu'au vrai superviseur du worker, puis le
-terminal du même Pod et un règlement. Un second attachement du Pod est refusé
-avant toute requête. Les réponses du pair sont des fixtures déclarées : elles
-ne qualifient ni serveur d'API, ni kubelet, ni image de worker. Un `runner` partagé
+de gate et un attachement dont le flux porte le Hello d'amorçage et son écho
+Ready, puis le terminal du même Pod et un règlement. Le test émet lui-même le
+handoff et la trame de démarrage ; aucun lanceur du produit ne les envoie
+encore. Derrière l'attachement tourne le superviseur de worker du protocole
+v3, avec `/bin/cat` comme fournisseur, sans conteneur ni image de worker. Un
+second attachement du Pod est refusé avant toute requête. Les réponses du pair
+sont des fixtures déclarées : elles ne qualifient ni serveur d'API, ni
+kubelet, ni image de worker. Un `runner` partagé
 n'est pas une identité broker ou cloud de remplacement. L'exécution en
 production reste indisponible. Aucune commande ci-dessous ne crée de Pod, ne
 lève de gate, n'attache de flux ou n'exécute de client IA.

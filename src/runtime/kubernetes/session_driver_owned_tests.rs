@@ -326,15 +326,43 @@ async fn next_event(
         .ok_or_else(|| anyhow::anyhow!("the channel ended before the event"))
 }
 
-/// Length-prefixed JSON envelope at the start of `bytes`, and its length.
-fn envelope(bytes: &[u8]) -> anyhow::Result<(Value, usize)> {
+/// One length-prefixed JSON envelope of the bootstrap v2 preamble.
+fn envelope(bytes: &[u8]) -> anyhow::Result<(Value, &[u8])> {
     anyhow::ensure!(bytes.len() >= 4, "no envelope header");
     let declared = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
     anyhow::ensure!(bytes.len() >= 4 + declared, "truncated envelope");
     Ok((
         serde_json::from_slice(&bytes[4..4 + declared])?,
-        4 + declared,
+        &bytes[4 + declared..],
     ))
+}
+
+/// One direction of an attach stream, decoded by its framing: the single
+/// bootstrap envelope, then every protocol v3 frame to the end (length,
+/// channel byte, payload), with the `kind` of each CONTROL frame. Nothing
+/// may be left over, so no second preamble envelope can hide in the stream.
+fn decode_stream(bytes: &[u8]) -> anyhow::Result<(Value, Vec<u8>, Vec<String>)> {
+    let (preamble, mut rest) = envelope(bytes)?;
+    let (mut channels, mut controls) = (Vec::new(), Vec::new());
+    while !rest.is_empty() {
+        anyhow::ensure!(rest.len() >= 5, "truncated v3 frame");
+        let length = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        anyhow::ensure!(
+            length >= 1 && rest.len() >= 4 + length,
+            "truncated v3 frame"
+        );
+        let (channel, payload) = (rest[4], &rest[5..4 + length]);
+        if channel == 0 {
+            let control: Value = serde_json::from_slice(payload)?;
+            let kind = control["kind"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("a control frame without kind"))?;
+            controls.push(kind.to_owned());
+        }
+        channels.push(channel);
+        rest = &rest[4 + length..];
+    }
+    Ok((preamble, channels, controls))
 }
 
 /// One attempt after its gate release: one Attach claimed once on the owned
@@ -512,20 +540,42 @@ async fn owned_driver_attaches_once_carries_one_start_frame_then_settles_the_sam
     assert_eq!(report.cause(), None);
     prepared.peer.finish_scripts().await;
 
-    // Exactly one Hello carrying the binding opened stdin, and the worker's
-    // first envelope is its Ready echo.
+    // Decoded by kind: stdin carries exactly one Hello with the binding, then
+    // the handoff, its archive, one start frame and the stdin close; the
+    // worker answers one Ready echo of that Hello, then imported, started
+    // and exited.
     let seen = seen.lock().unwrap().clone();
-    let (hello, hello_len) = envelope(&seen.stdin)?;
+    let (hello, stdin_channels, stdin_controls) = decode_stream(&seen.stdin)?;
     assert_eq!(hello["kind"], "hello");
     assert_eq!(hello["binding"], serde_json::to_value(&prepared.binding)?);
-    let rest = &seen.stdin[hello_len..];
+    assert_eq!(stdin_controls, ["handoff", "start", "stdin_close"]);
     assert!(
-        !rest.windows(7).any(|window| window == b"\"hello\""),
-        "a single Hello"
+        stdin_channels
+            .iter()
+            .all(|channel| [0, 5].contains(channel)),
+        "only control and archive frames: {stdin_channels:?}"
     );
-    let (ready, _) = envelope(&worker_out.lock().unwrap())?;
+    let worker_bytes = worker_out.lock().unwrap().clone();
+    let (ready, _, worker_controls) = decode_stream(&worker_bytes)?;
     assert_eq!(ready["kind"], "ready");
     assert_eq!(ready["exchange_id"], hello["exchange_id"]);
+    assert_eq!(worker_controls, ["imported", "started", "exited"]);
+    // The provider credential went to the worker only: never back from it,
+    // never into the tenant Store or its audit on this owned path.
+    let canary = SECRET_CANARY.as_bytes();
+    let contains = |bytes: &[u8]| bytes.windows(canary.len()).any(|window| window == canary);
+    assert!(contains(&seen.stdin), "the handoff carried the credential");
+    assert!(!contains(&worker_bytes));
+    for suffix in ["", "-wal", "-journal"] {
+        let mut path = database.as_os_str().to_owned();
+        path.push(suffix);
+        if let Ok(bytes) = std::fs::read(&path) {
+            assert!(
+                !contains(&bytes),
+                "the credential reached the tenant Store{suffix}"
+            );
+        }
+    }
     assert_eq!((seen.stdin_closes, seen.unexpected), (1, 0));
 
     // A second attach of the same Pod: a new claim, refused by the Store

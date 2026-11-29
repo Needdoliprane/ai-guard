@@ -701,12 +701,14 @@ native origin is never activated; V1 has no such source, so that case is
 NOT_APPLICABLE. These behaviours have
 software tests run on Linux by the lane check; no cluster is involved.
 The owned driver tests also drive one attempt against a loopback peer that
-stands in for the API server: one Pod CREATE, one gate release, one attach
-whose stream carries the bootstrap Hello, its Ready echo and one start frame
-to the real worker supervisor, then the terminal of the same Pod and one
-settlement. A second attach of the Pod is refused before any request. The
-peer's answers are declared fixtures: they qualify no API server, kubelet or
-worker image.
+stands in for the API server: one Pod CREATE, one gate release and one attach
+whose stream carries the bootstrap Hello and its Ready echo, then the
+terminal of the same Pod and one settlement. The test itself emits the
+handoff and the start frame; no product launcher sends them yet. Behind the
+attach runs the protocol v3 worker supervisor with `/bin/cat` as provider,
+with no container and no worker image. A second attach of the Pod is refused
+before any request. The peer's answers are declared fixtures: they qualify no
+API server, kubelet or worker image.
 A shared `runner` is not a substitute
 broker or cloud identity. Production execution remains unavailable. None of the
 commands below creates a Pod, releases a gate, attaches a stream or executes
