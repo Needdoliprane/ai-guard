@@ -338,6 +338,8 @@ class ProviderBrowserStageTests(unittest.TestCase):
         control = {"deadline": "original_execution_deadline", "stop": "engine_acknowledged"}
         expired = {**summary, "timed_out": False, "transport_stop_reason": None, "control_deadline": control}
         observation_expired = {"deadline": "observation_window", "stop": "unconfirmed"}
+        initial_audit = {"event_count": 7, "head_hash": "b" * 64, "valid": True}
+        terminal_audit = {"event_count": 12, "head_hash": "c" * 64, "valid": True}
         for result, inspected_session, inspected_worker_id, expected in (
             (summary, session, worker_id, (True, deadline, None)),
             ({**summary, "timed_out": False, "transport_stop_reason": RAW},
@@ -385,26 +387,50 @@ class ProviderBrowserStageTests(unittest.TestCase):
                     worker["worker_id"] = inspected_worker_id
                 status = {"session_id": inspected_session, "worker": worker, "result": result, "detail": RAW}
                 driver = SimpleNamespace(run_provider=lambda *args, **kwargs: IncompleteConversation())
-                replies = [SimpleNamespace(returncode=0), SimpleNamespace(stdout=json.dumps(status).encode())]
+                replies = [
+                    SimpleNamespace(stdout=json.dumps(initial_audit).encode()),
+                    SimpleNamespace(returncode=0),
+                    SimpleNamespace(stdout=json.dumps(status).encode()),
+                ]
+                if expected is not None:
+                    # If the verifier is unavailable, the original TTY failure still wins.
+                    verification = (
+                        recipe.CaseError(RAW, status="BLOCKED") if result is None else
+                        SimpleNamespace(stdout=json.dumps({**terminal_audit, "detail": RAW}).encode())
+                    )
+                    replies.append(verification)
                 with (patch.object(recipe, "arguments", return_value=args),
-                      patch.object(recipe, "provider_preflight"), patch.object(recipe, "audit", return_value={}),
+                      patch.object(recipe, "provider_preflight"),
                       patch.object(recipe.shutil, "which", return_value="fixture-node"),
                       patch.object(recipe, "browser_command") as browser,
-                      patch.object(recipe, "run_command", side_effect=replies),
+                      patch.object(recipe, "run_command", side_effect=replies) as commands,
                       patch.object(recipe, "session_checkpoints", side_effect=[set(), {session}]),
                       patch.dict(sys.modules, {"interactive_driver": driver}), redirect_stdout(io.StringIO())):
                     exit_code = recipe.main()
                 text = (evidence / "result.json").read_text(encoding="utf8")
                 report = json.loads(text)
                 self.assertEqual((exit_code, report["status"], report["stage"]), (1, "FAIL", "interactive_conversation"))
+                self.assertEqual(report["diagnostic"],
+                                 "TTY did not prove two replies, a native exit and restored modes at stage "
+                                 "first_receipt; consult the durable session state before any retry")
                 self.assertNotIn(RAW, text)
                 self.assertTrue(browser.call_args.kwargs["preflight"])
                 browser.assert_called_once()
+                expected_commands = ["verify-audit", "-B", "worker-status"]
+                if expected is not None:
+                    expected_commands.append("verify-audit")
+                calls = commands.call_args_list
+                self.assertEqual([call.args[0][1] for call in calls], expected_commands)
                 if expected is None:
                     self.assertNotIn("tty_terminal_result", report)
+                    self.assertNotIn("tty_failure_audit", report)
                     self.assertNotIn("worker_id", report)
                     self.assertEqual(report["runtime_result"], "unknown")
                 else:
+                    self.assertEqual(calls[-1], calls[0])
+                    self.assertEqual(report["tty_failure_audit"],
+                                     {"status": "unavailable"} if result is None else
+                                     {"status": "verified", **terminal_audit})
                     self.assertEqual(report["worker_id"], worker_id)
                     self.assertEqual(report["tty_terminal_result"], {
                         "exit_code": 137, "oom_killed": False, "cleanup_removed": True,

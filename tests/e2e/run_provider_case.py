@@ -899,6 +899,11 @@ def run_case(args, evidence, report, config):
 
     if interactive and not tty.passed:
         report["stage"] = "interactive_conversation"
+        if worker_id:
+            try:
+                report["tty_failure_audit"] = {"status": "verified", **audit(binary, control, cli_env)}
+            except CaseError:
+                report["tty_failure_audit"] = {"status": "unavailable"}
         raise CaseError(
             f"TTY did not prove two replies, a native exit and restored modes at stage {tty.stage}; "
             "consult the durable session state before any retry"
