@@ -21,9 +21,10 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
+import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { saveBrowserFailure } from "./browser_failure.mjs";
-import { installBrowserGuard } from "./browser_live.mjs";
+import { closeBrowserResources, installBrowserGuard } from "./browser_live.mjs";
 
 const scenario = process.env.AI_GUARD_SUPERVISION_SCENARIO || "fleet";
 const guardedRecovery = ["partial", "keyboard", "revoked", "resource-recovery", "correlation-recovery", "resource-stream-recovery", "resource-stream-late-denial",
@@ -59,6 +60,52 @@ await mkdir(artifacts, { recursive: true, ...(privateFailure ? { mode: 0o700 } :
 // The stack prints its credentials once on stdout; this parent keeps them in memory only.
 const stack = spawn(binary, ["--front-dir", front, "--state-dir", stateDir, "--workers", String(workers), "--events", String(events)],
   { stdio: ["pipe", "pipe", "inherit"] });
+const stackClosed = new Promise((resolve) => stack.once("close", (code) => resolve({ code })));
+let stackError = false;
+stack.on("error", () => { stackError = true; });
+stack.stdin.on("error", () => { stackError = true; });
+
+async function stopStack(force = false) {
+  const running = () => stack.exitCode === null && stack.signalCode === null;
+  const kill = () => { if (running()) stack.kill("SIGKILL"); };
+  const deadline = new AbortController();
+  let escalation;
+  try {
+    if (force) kill();
+    else if (running()) {
+      if (stack.stdin.writable) stack.stdin.end('{"command":"stop"}\n');
+      escalation = setTimeout(kill, 5000);
+    }
+    return await Promise.race([stackClosed, wait(force ? 5000 : 10000, null, { signal: deadline.signal })]);
+  } finally {
+    clearTimeout(escalation);
+    deadline.abort();
+  }
+}
+
+async function closeChromium(browserContext, browserInstance) {
+  const deadline = new AbortController();
+  try {
+    const failures = await Promise.race([
+      closeBrowserResources(browserContext, browserInstance).catch(() => null),
+      wait(10000, null, { signal: deadline.signal }),
+    ]);
+    return failures?.length === 0;
+  } finally {
+    deadline.abort();
+  }
+}
+
+async function stopAfterStartupFailure(reason, browserInstance) {
+  const browserClosed = await closeChromium(undefined, browserInstance);
+  const fixtureClosed = await stopStack(true);
+  if (!browserClosed || !fixtureClosed) {
+    console.error(`browser_supervision scenario=${scenario} FAIL stage=${browserClosed ? "stack_close" : "browser_close"}`);
+    process.exit(1);
+  }
+  blocked(reason);
+}
+
 const lines = createInterface({ input: stack.stdout })[Symbol.asyncIterator]();
 const nextLine = async (milliseconds) => {
   let timer;
@@ -66,8 +113,11 @@ const nextLine = async (milliseconds) => {
   try { const { value, done } = await Promise.race([lines.next(), expired]); if (done) throw new Error("the supervision stack exited"); return JSON.parse(value); }
   finally { clearTimeout(timer); }
 };
-const ready = await nextLine(600000).catch((error) => { stack.kill(); blocked(error.message); });
-assert.equal(ready.ready, true);
+const ready = await nextLine(600000).then((value) => {
+  assert.equal(value.ready, true);
+  assert.ok(value.accounts && Array.isArray(value.ids?.tenant_a?.workers));
+  return value;
+}).catch((error) => stopAfterStartupFailure(privateFailure ? "the supervision stack did not become ready" : error.message));
 const command = async (value) => {
   stack.stdin.write(`${JSON.stringify(value)}\n`); const reply = await nextLine(30000);
   assert.equal(reply.ok, true, `stack command ${value.command}: ${reply.error ?? ""}`); return reply;
@@ -78,11 +128,11 @@ const sortedWorkersA = [...a.workers].sort();
 
 const browser = await chromium.launch({ headless: true, chromiumSandbox: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
   ...(guardedRecovery ? { args: ["--no-proxy-server", "--host-resolver-rules=EXCLUDE 127.0.0.1, MAP * ~NOTFOUND"] } : {}) })
-  .catch(() => { stack.kill("SIGKILL"); blocked("Chromium failed to launch with its sandbox"); });
-// A browser that cannot open its page is closed at once, with the stack: no process outlives this script.
+  .catch(() => stopAfterStartupFailure("Chromium failed to launch with its sandbox"));
 const opened = await (async () => { const context = await browser.newContext({ viewport: { width: 1440, height: 1050 },
   ...(guardedRecovery ? { serviceWorkers: "block" } : {}) }); return { context, page: await context.newPage() }; })()
-  .catch(async (error) => { await browser.close().catch(() => {}); stack.kill("SIGKILL"); blocked(`Chromium could not open a page (${String(error?.message ?? error).split("\n")[0]})`); });
+  .catch((error) => stopAfterStartupFailure(privateFailure ? "Chromium could not open a page" :
+    `Chromium could not open a page (${String(error?.message ?? error).split("\n")[0]})`, browser));
 const { context, page } = opened; page.setDefaultTimeout(15000);
 const errors = []; page.on("pageerror", (error) => errors.push(error.message));
 const requests = []; const contexts = [];
@@ -100,7 +150,7 @@ const streamStarts = () => requests.filter((path) => path.startsWith("/api/v1/hu
 const openStreams = async () => { for (let attempt = 0; attempt < 30 && streamStarts() > streamEnds.length; attempt++) await page.waitForTimeout(100); return streamStarts() - streamEnds.length; };
 // One browser clock for expiry checks and timers, advanced only by the expiry scenarios. The scenarios fire
 // the refresh cycle (30 s or 2 min) and the freshness tick (10 s) of the unified view instead of waiting.
-await page.addInitScript((trackResourcePoll) => {
+const installBrowserClock = () => page.addInitScript((trackResourcePoll) => {
   const NativeDate = Date; const nativeNow = Date.now; const nativeTimeout = window.setTimeout; const nativeClear = window.clearTimeout; const nativeInterval = window.setInterval; let advance = 0;
   window.Date = new Proxy(NativeDate, {
     apply: () => new NativeDate(nativeNow() + advance).toString(),
@@ -426,11 +476,13 @@ const runPartial = async () => {
 
 let recoveryStage = "browser_guard";
 let recoveryOrigin;
+let revocationGuard;
 async function prepareRecoveryGuard() {
   const dashboard = new URL(ready.dashboard);
   assert.ok(dashboard.protocol === "http:" && dashboard.hostname === "127.0.0.1" && dashboard.port && dashboard.origin === ready.dashboard);
   recoveryOrigin = dashboard.origin;
   const guard = await installBrowserGuard(context, [recoveryOrigin], secrets);
+  if (scenario === "revoked") revocationGuard = guard;
   await guard.preparePage(page);
   return guard;
 }
@@ -1364,7 +1416,7 @@ const runIsolation = async () => {
  * live stream of the Journal are the first to meet the control's refusal.
  */
 const runRevoked = async () => {
-  const guard = await prepareRecoveryGuard();
+  await prepareRecoveryGuard();
   recoveryStage = "revocation";
   const resourcesPanel = page.locator(".sv-panel", { has: heading("Ressources autorisées") });
   await login("admin_a"); await supervise("administration", "tenant-a"); await ready100();
@@ -1410,7 +1462,6 @@ const runRevoked = async () => {
   assert.equal(await page.locator(".human-shell, .sv, [data-event-id]").count(), 0);
   assert.equal(await openStreams(), 0);
   await noSecret("révocation");
-  assert.equal(guard.violations.length, 0, "le navigateur reste sur l’origine de la fixture");
 };
 
 /**
@@ -2698,8 +2749,11 @@ const runLoad = async () => {
   await logout();
 };
 
-let failure = null;
+let failure;
+let snapshot;
+const cleanupFailures = [];
 try {
+  await installBrowserClock();
   await ({ journal: runJournal, keyboard: runKeyboard, load: runLoad, fleet: runFleet, partial: runPartial, correlation: runCorrelation, rights: runRights, revoked: runRevoked,
     isolation: runIsolation, expiry: runExpiry, resume: runResume, ttl: runTtl, focus: runFocus, regions: runRegions, details: runDetails, states: runStates,
     "resource-recovery": runResourceRecovery, "correlation-recovery": runCorrelationRecovery,
@@ -2708,10 +2762,12 @@ try {
     "journal-older-recovery": runJournalOlderRecovery, "human-export": runHumanExport })[scenario]();
   assert.deepEqual(softFailures, [], "observations indépendantes du scénario");
   assert.deepEqual(errors, [], "aucune erreur JavaScript de page");
-  console.log(`browser_supervision scenario=${scenario} PASS workers=${workers} events=${events} artifacts=${artifacts}`);
 } catch (error) {
-  failure = error;
-  if (privateFailure) {
+  // The shared guard's Blocked error is private to its module. Match it only during setup.
+  const guardUnavailable = scenario === "revoked" && recoveryStage === "browser_guard" &&
+    error instanceof Error && error.constructor.name === "Blocked";
+  failure = { error, guardUnavailable };
+  if (privateFailure && !guardUnavailable && !revocationGuard?.violations.length) {
     let mayCapture = recoveryOrigin && page.url() === recoveryOrigin + "/";
     if (authenticatedFailure) {
       const dashboard = URL.parse(ready.dashboard);
@@ -2720,17 +2776,33 @@ try {
         await page.locator(".human-shell").isVisible().catch(() => false) &&
         await page.getByLabel("Credential personnel local", { exact: true }).count().catch(() => 1) === 0;
     }
-    const snapshot = mayCapture ? await saveBrowserFailure(page, { directory: artifacts, secrets }) : null;
-    console.error(`browser_supervision scenario=${scenario} FAIL stage=${guardedRecovery ? recoveryStage : "revocation"}`);
-    if (snapshot) for (const file of snapshot.files) console.error(`artifact=${join(artifacts, snapshot.directory, file)}`);
-  } else {
+    snapshot = mayCapture ? await saveBrowserFailure(page, { directory: artifacts, secrets }) : null;
+  } else if (!privateFailure) {
     if (softFailures.length) console.error(`observations indépendantes en échec avant l’arrêt :\n- ${softFailures.join("\n- ")}`);
     await page.screenshot({ path: join(artifacts, `supervision-${scenario}-failure.png`), fullPage: true }).catch(() => {});
-    console.error(`browser_supervision scenario=${scenario} FAIL artifacts=${artifacts}`);
   }
 } finally {
-  await browser.close();
-  if (stack.exitCode === null) { stack.stdin.write(`${JSON.stringify({ command: "stop" })}\n`); stack.stdin.end(); }
-  await new Promise((resolve) => { const timer = setTimeout(() => { stack.kill("SIGKILL"); resolve(); }, 5000); stack.once("exit", () => { clearTimeout(timer); resolve(); }); if (stack.exitCode !== null) { clearTimeout(timer); resolve(); } });
+  try {
+    if (!await closeChromium(context, browser)) cleanupFailures.push("browser_close");
+  } finally {
+    const closed = await stopStack();
+    if (closed?.code !== 0 || stackError) cleanupFailures.push("stack_close");
+  }
+  // The guard also covers requests observed during page or context closure.
+  if (revocationGuard?.violations.length) cleanupFailures.push("revocation_network");
 }
-if (failure) { if (!privateFailure) console.error(failure); process.exit(1); }
+if (failure?.guardUnavailable && !cleanupFailures.length)
+  blocked("Chromium network interception required by the revocation recipe is unavailable");
+if (failure || cleanupFailures.length) {
+  if (privateFailure) {
+    const stage = failure && !failure.guardUnavailable ? recoveryStage : cleanupFailures[0];
+    console.error(`browser_supervision scenario=${scenario} FAIL stage=${stage}`);
+    if (snapshot) for (const file of snapshot.files) console.error(`artifact=${join(artifacts, snapshot.directory, file)}`);
+  } else {
+    console.error(`browser_supervision scenario=${scenario} FAIL artifacts=${artifacts}`);
+    if (failure) console.error(failure.error);
+  }
+  if (cleanupFailures.length) console.error(`browser_supervision scenario=${scenario} cleanup=${cleanupFailures.join(",")}`);
+  process.exit(1);
+}
+console.log(`browser_supervision scenario=${scenario} PASS workers=${workers} events=${events} artifacts=${artifacts}`);
