@@ -14,12 +14,14 @@
 //! range, structural ones included, so `verify` checks the chain end to end
 //! from the archives and the live store.
 //!
-//! A native V1 Store (format 15, or 16 with its inherited Store15 catalog) is
-//! created with the capability and is maintained through the scoped entries of
-//! its owned source. A historical format 13 Store installs it explicitly and
-//! offline after a verified new backup; `install` refuses a native Store. No
-//! store format number changes. No tool deletes an archive: losing one makes
-//! its prefix unverifiable, which `verify` reports as `archive_missing`.
+//! A native V1 format 15 Store is created with the capability and is
+//! maintained through the scoped entries of its owned source. A native format
+//! 16 Store is created with it too but is not reachable: its owned startup is
+//! refused (no native SQLite16 writer), so its retention is NOT_RUN. A
+//! historical format 13 Store installs the capability explicitly and offline
+//! after a verified new backup; `install` refuses a native Store. No store
+//! format number changes. No tool deletes an archive: losing one makes its
+//! prefix unverifiable, which `verify` reports as `archive_missing`.
 mod archive;
 pub mod backup;
 pub(crate) mod chain;

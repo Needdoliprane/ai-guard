@@ -244,6 +244,17 @@ impl Store {
         access: &HumanSourceAccess<'_>,
         destination: &Path,
     ) -> anyhow::Result<AuditBackupManifestV1> {
+        self.create_audit_backup_observed(access, destination, || Ok(()))
+    }
+
+    /// `create_audit_backup_scoped` with a seam between the proven, digested
+    /// copy and the second read of the live head, where a test appends.
+    pub(super) fn create_audit_backup_observed(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        destination: &Path,
+        after_copy: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<AuditBackupManifestV1> {
         let (HumanSourceAccess::Read { source, .. } | HumanSourceAccess::Write { source, .. }) =
             access;
         let descriptor = source.descriptor().clone();
@@ -283,6 +294,7 @@ impl Store {
             .into());
         }
         let (database_bytes, database_sha256) = digest_file(&directory, DATABASE_FILE)?;
+        after_copy()?;
         let after = self.with_modern_read(access, |tx| heads(tx))?;
         if after != before {
             return Err(refused(

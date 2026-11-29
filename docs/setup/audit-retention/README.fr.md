@@ -160,7 +160,7 @@ agentsandbox audit-retention export --data "$STORE" --tenant-id "$TENANT" --arch
 
 ## Sauvegarde vérifiée d’une base native
 
-`agentsandbox audit-backup` copie une base native V1 d’un tenant (format 15) dans un **nouveau** répertoire privé et prouve la copie. La restauration d’une sauvegarde sort du périmètre V1 : une installation V1 part d’une base neuve, et une base locale peut être jetée puis recréée.
+`agentsandbox audit-backup` copie une base native V1 d’un tenant (format 15) dans un **nouveau** répertoire privé et prouve la copie. La remise en service d’une sauvegarde sort du périmètre V1, par la [décision du mainteneur du 29 novembre 2026](../../engineering/DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright) : la V1 livre la sauvegarde vérifiée seulement, le logiciel n’est pas distribué, et les bases locales de développement et de recette sont jetables et peuvent être recréées. Recopier `tenant.sqlite` en place n’est pas une restauration : le manifeste possédé lie chaque base de tenant à l’identité physique de son fichier, le démarrage possédé refuse donc une copie sur un autre inode, même au chemin d’origine.
 
 ```sh
 agentsandbox audit-backup create --tenant-id "$TENANT" "${OWNED[@]}" \
@@ -168,7 +168,7 @@ agentsandbox audit-backup create --tenant-id "$TENANT" "${OWNED[@]}" \
 agentsandbox audit-backup verify --tenant-id "$TENANT" --backup-dir "$BACKUPS/2026-11-29"
 ```
 
-`create` ouvre les sources possédées comme les autres commandes natives (incarnation de démarrage, `--confirm-control-stopped`), lit la tête vivante sous un epoch de lecture, copie la base avec l’API de sauvegarde SQLite dans `tenant.sqlite`, puis prouve la copie : catalogue exact, liaison au tenant, chaîne vérifiée depuis sa genèse y compris un préfixe conservé clairsemé, projections de contrôle, registre de rétention et `PRAGMA quick_check`. Elle relit la tête vivante sous l’epoch, et seulement ensuite écrit `backup-manifest.json` (`ai-guard.audit.backup.v1`) : identifiants du tenant, de l’installation et de la source, format, séquence et hash de tête, événements stockés, préfixe archivé et nombre de segments, taille et SHA-256 de la copie. Un répertoire sans manifeste n’est pas une sauvegarde ; un `create` refusé le nomme `incomplete_backup`.
+`create` ouvre les sources possédées comme les autres commandes natives (incarnation de démarrage, `--confirm-control-stopped`), lit la tête vivante sous un epoch de lecture, copie la base avec l’API de sauvegarde SQLite dans `tenant.sqlite`, puis prouve la copie : catalogue exact, liaison au tenant, chaîne vérifiée depuis sa genèse y compris un préfixe conservé clairsemé, projections de contrôle, registre de rétention et `PRAGMA quick_check`. Elle relit la tête vivante sous l’epoch, et seulement ensuite écrit `backup-manifest.json` (`ai-guard.audit.backup.v1`) : identifiants du tenant, de l’installation et de la source, format, séquence et hash de tête, événements stockés, préfixe archivé et nombre de segments, taille et SHA-256 de la copie. Un répertoire sans manifeste n’est pas une sauvegarde ; un `create` refusé le nomme `incomplete_backup`. `create` refuse une base qui n’est pas native au format 15 (`backup_requires_native_format`) ; une base au format 16 ne peut pas encore être ouverte.
 
 `verify` n’ouvre aucune source vivante et n’exige aucun arrêt. Elle vérifie le manifeste, la taille et le SHA-256 de la copie, puis la copie elle-même face aux têtes du manifeste, et que la copie reste inchangée après ces contrôles en lecture seule. Conserver au moins deux copies de chaque répertoire de sauvegarde, comme pour les archives de rétention.
 
@@ -183,7 +183,7 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 | `control_stop_attestation_required` | Une commande sur sources possédées sans `--confirm-control-stopped` | Arrêter le gateway, le dashboard et les brokers, puis la passer |
 | `owned_tenant_source_missing` | Les sources possédées n’ont aucune base de tenant pour `--tenant-id` | Vérifier le tenant et le manifeste |
 | `retention_capability_present` | `install` a déjà été exécuté | Rien |
-| `retention_requires_format` | La base n’est pas au format 13 à 15 | Migrer d’abord |
+| `retention_requires_format` | Le format de la base n’admet pas la rétention | La V1 n’a pas de migration : utiliser une base native V1 ; le format 13 n’est servi que par le chemin historique |
 | `policy_invalid` | La politique est mal formée, conserve moins de 24 heures ou liste les classes dans le désordre | Corriger la politique |
 | `nothing_to_reclaim` | Aucun événement de la plage admise n’est encore récupérable | Attendre, ou revoir la politique |
 | `range_invalid` | `--through-seq` est hors de la plage admise | Planifier à nouveau |
@@ -210,7 +210,7 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 - La capacité en événements compte les événements stockés ; la longueur de la chaîne continue de croître. Les budgets d’audit des lectures humaines et des workloads repartent à chaque borne de segment.
 - Cette version ne récupère jamais d’événement structurel ; voir plus haut.
 - Le format 16 est **bloqué** tant que le démarrage possédé et l’écrivain de service SQLite16 natifs ne sont pas livrés (lot d’ingénierie G05) ; sa rétention et sa sauvegarde ne sont pas exécutées. MySQL et le volume Compose ne sont pas encore servis ; le format 14 sort du produit. `audit-backup` ne sert que les bases natives au format 15, et aucune procédure de restauration n’est livrée en V1.
-- La sélection en lecture seule d’un worker clos pour le scellement a une entrée native, mais son refus d’un export en attente **n’est pas exercé sur une base native** tant que l’admission native des workers supervisés n’existe pas (éléments d’ingénierie F/R1).
+- La sélection en lecture seule d’un worker clos pour le scellement **n’est pas servie sur une base native** (`NOT_RUN`) : elle n’a aucun appelant natif, et son refus d’un export en attente attend l’admission native des workers supervisés (éléments d’ingénierie F/R1).
 - `reclaim_referenced_event` reste un refus défensif commun aux deux chemins. Aucun état natif ne l’atteint, car chaque projection référence des événements structurels jamais récupérés ; aucun test ne l’exerce.
 - L’ouverture des sources possédées exige encore l’enveloppe privée des credentials techniques (`--human-credentials-envelope`) que le gateway exige aujourd’hui. Ces commandes n’en utilisent aucun jeton ; l’enveloppe part avec le retrait des credentials techniques partagés (éléments d’ingénierie R19/R20).
 - Un refus d’ouverture des sources possédées est une erreur opérationnelle (code de sortie `1`) dont le message ne nomme aucune valeur privée ; conserver les sources, le manifeste et les credentials, et vérifier les mêmes éléments que pour un refus de démarrage du gateway.

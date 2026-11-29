@@ -549,3 +549,106 @@ fn a_native_backup_refuses_a_foreign_source_before_creating_anything() {
     );
     assert!(!directory.exists());
 }
+
+/// Recompute the size and SHA-256 of an altered copy in its manifest, so that
+/// only the proof of the copy itself can refuse it.
+fn reseal(directory: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    use sha2::Digest;
+    let bytes = std::fs::read(directory.join(super::backup::DATABASE_FILE)).unwrap();
+    let path = directory.join(super::backup::MANIFEST_FILE);
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["database_bytes"] = serde_json::json!(bytes.len());
+    manifest["database_sha256"] = serde_json::json!(hex::encode(sha2::Sha256::digest(&bytes)));
+    edit(&mut manifest);
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+fn alter_copy(directory: &Path, sql: &str) {
+    let db = rusqlite::Connection::open(directory.join(super::backup::DATABASE_FILE)).unwrap();
+    db.execute_batch(sql).unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn a_native_backup_proof_refuses_a_resealed_copy_whose_chain_ledger_or_format_differs() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    seed(&opened, "A", 0, 24);
+    let planned = plan(&opened, "A").unwrap();
+    apply(&opened, "A", &planned, &homes.path().join("segment-1")).unwrap();
+    seed(&opened, "A", 100, 2);
+
+    // A live event payload changed in place: the chain no longer verifies.
+    let chain = homes.path().join("backup-chain");
+    create_backup(&opened, "A", &chain).unwrap();
+    alter_copy(
+        &chain,
+        "UPDATE events SET payload=replace(payload,'padding','Padding') \
+         WHERE seq=(SELECT MAX(seq) FROM events WHERE kind='command.requested')",
+    );
+    reseal(&chain, |_| {});
+    assert_eq!(backup_code(&chain, "A"), Some("backup_invalid"));
+
+    // A retention ledger row that its applied event does not account for.
+    let ledger = homes.path().join("backup-ledger");
+    create_backup(&opened, "A", &ledger).unwrap();
+    alter_copy(
+        &ledger,
+        "UPDATE audit_retention_segments SET reclaimed_bytes=reclaimed_bytes+1",
+    );
+    reseal(&ledger, |_| {});
+    assert_eq!(backup_code(&ledger, "A"), Some("backup_invalid"));
+
+    // A copy and manifest that both claim another format.
+    let format = homes.path().join("backup-format");
+    create_backup(&opened, "A", &format).unwrap();
+    alter_copy(&format, "PRAGMA user_version=16");
+    reseal(&format, |manifest| {
+        manifest["store_format"] = serde_json::json!(16);
+    });
+    assert_eq!(
+        backup_code(&format, "A"),
+        Some("backup_requires_native_format")
+    );
+}
+
+#[test]
+fn a_native_backup_refuses_a_reserved_destination_and_a_head_that_moves() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    seed(&opened, "A", 0, 4);
+
+    // A destination inside the live SQLite namespace is refused untouched.
+    let live = opened.store("A").backing.path().to_path_buf();
+    let reserved = live.with_file_name(format!(
+        "{}-JOURNAL",
+        live.file_name().unwrap().to_str().unwrap()
+    ));
+    let refused = create_backup(&opened, "A", &reserved).unwrap_err();
+    assert_eq!(code_of(&refused), Some("backup_destination_reserved"));
+    assert!(!reserved.exists());
+
+    // An append between the proven copy and the second read of the head.
+    let directory = homes.path().join("backup-drift");
+    let drifted = opened
+        .write("A", |store, epoch, source| -> anyhow::Result<_> {
+            let access = HumanSourceAccess::write(epoch, source)?;
+            Ok(store.create_audit_backup_observed(&access, &directory, || {
+                store
+                    .seed_fixture_events_scoped(epoch, source, vec![activity(500)])
+                    .map(|_| ())
+            }))
+        })
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(code_of(&drifted), Some("backup_head_drift"));
+    assert!(directory.join(super::backup::DATABASE_FILE).exists());
+    assert!(!directory.join(super::backup::MANIFEST_FILE).exists());
+    assert_eq!(
+        backup_code(&directory, "A"),
+        Some("backup_manifest_invalid")
+    );
+}

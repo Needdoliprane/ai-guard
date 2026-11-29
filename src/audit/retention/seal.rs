@@ -18,7 +18,7 @@
 use super::failure::{RetentionFailure, code};
 use crate::{
     audit::{
-        HumanSourceAccess, Store, audit_head,
+        Store, audit_head,
         control::{
             self,
             supervision::{Input, Record},
@@ -204,11 +204,13 @@ impl Store {
     }
 
     /// The same read-only selection from an owned native source, inside the
-    /// checked snapshot of its epoch. A pending export or an incomplete
-    /// closure refuses exactly as on the historical entry.
+    /// checked snapshot of its epoch. Test-only until a native caller exists:
+    /// native sealed selection is not served (NOT_RUN), and its pending-export
+    /// case waits for native supervised worker admission (F/R1).
+    #[cfg(test)]
     pub(crate) fn select_sealed_worker_scoped(
         &self,
-        access: &HumanSourceAccess<'_>,
+        access: &crate::audit::HumanSourceAccess<'_>,
         worker_id: &str,
         broker_head: &SealBrokerHeadV1,
     ) -> anyhow::Result<SealedWorkerSelectionV1> {

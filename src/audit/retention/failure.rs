@@ -39,7 +39,8 @@ pub mod code {
     pub const CAPABILITY_PRESENT: &str = "retention_capability_present";
     pub const FORMAT_UNSUPPORTED: &str = "retention_requires_format";
     /// A native V1 store (format 15 or 16) carries the capability from its
-    /// creation; `install` never alters it and plan/apply use the owned sources.
+    /// creation and `install` never alters it. Only format 15 is reachable
+    /// through its owned sources; format 16 is not (owned startup refused).
     pub const NATIVE_STORE: &str = "retention_native_store";
     /// Opening the owned sources records a startup incarnation; the operator
     /// attests that the gateway, dashboard and brokers are stopped.

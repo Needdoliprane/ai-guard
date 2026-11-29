@@ -20,25 +20,26 @@ restent à qualifier séparément. [Recette SQLite](../../engineering/VALIDATION
 
 <a id="v1-backup-restore"></a>
 
-## Sauvegarder et restaurer la V1
+## Sauvegarder la V1
 
 Avant une maintenance hors ligne, arrêter le gateway, les autres
 consommateurs du contrôle et les redémarrages automatiques. Sauvegarder
-l’installation ou le volume arrêté dans un emplacement privé. Conserver
-les données SQLite et leurs fichiers auxiliaires nécessaires à la
-cohérence, le registre, le manifeste, l’enveloppe et les fichiers de
-credentials avec leur provenance. Pour Compose, conserver aussi la
-configuration hôte correspondante et le reçu de source. Protéger les
-originaux et les sauvegardes.
+chaque base native de tenant avec `agentsandbox audit-backup create`, qui
+écrit une copie vérifiée et son manifeste dans un nouveau répertoire privé,
+puis la contrôler avec `audit-backup verify`. Conserver aussi, en privé et
+avec leur provenance, le registre, le manifeste, l’enveloppe et les fichiers
+de credentials. Pour Compose, conserver aussi la configuration hôte
+correspondante et le reçu de source.
 
-Examiner une copie restaurée à part et comparer son intégrité et sa tête
-d’audit au dernier état vérifié indépendamment. Le manifeste V1 lie le
-Store à l’identité physique du fichier. Le remplacer par une copie peut
-donc empêcher le démarrage, même au chemin d’origine. Préserver
-l’installation et garder la copie hors ligne jusqu’au rapprochement de
-son ownership et de son historique d’audit. La remise en service après
-restauration de la V1 reste à qualifier.
-[État de la restauration](../../engineering/PRODUCTION_READINESS.md) · [Proposition de reprise](../../engineering/G06_OWNED_SQLITE_RESTORE_PROPOSAL.md)
+La remise en service d’une sauvegarde sort du périmètre V1, par la
+[décision du mainteneur du 29 novembre 2026](../../engineering/DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright) : la V1 livre la
+sauvegarde vérifiée seulement, et les bases locales de développement et de
+recette sont jetables et peuvent être recréées. Le manifeste V1 lie chaque
+Store à l’identité physique de son fichier : une copie placée au chemin
+d’origine est un autre fichier et le démarrage possédé la refuse. Recopier
+une sauvegarde en place n’est donc pas une restauration. Préserver
+l’installation d’origine.
+[Sauvegarde vérifiée](../audit-retention/README.fr.md#sauvegarde-vérifiée-dune-base-native) · [Décision](../../engineering/DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright)
 
 ## Adoption et migrations historiques
 

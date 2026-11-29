@@ -160,7 +160,7 @@ agentsandbox audit-retention export --data "$STORE" --tenant-id "$TENANT" --arch
 
 ## Verified backup of a native Store
 
-`agentsandbox audit-backup` copies a native V1 tenant Store (format 15) into a **new** private directory and proves the copy. Restoring a backup is outside V1: a V1 installation starts from a fresh Store, and a local base may be discarded and recreated.
+`agentsandbox audit-backup` copies a native V1 tenant Store (format 15) into a **new** private directory and proves the copy. Returning a backup to service is outside V1, by the [maintainer decision of 29 November 2026](../../engineering/DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright): V1 delivers the verified backup only, the software is not distributed, and local development and test bases are disposable and may be recreated. Copying `tenant.sqlite` back in place is not a restore: the owned manifest binds each tenant Store to the physical identity of its file, so the owned startup refuses a copy at another inode, even at the original path.
 
 ```sh
 agentsandbox audit-backup create --tenant-id "$TENANT" "${OWNED[@]}" \
@@ -168,7 +168,7 @@ agentsandbox audit-backup create --tenant-id "$TENANT" "${OWNED[@]}" \
 agentsandbox audit-backup verify --tenant-id "$TENANT" --backup-dir "$BACKUPS/2026-11-29"
 ```
 
-`create` opens the owned sources like the other native commands (startup incarnation, `--confirm-control-stopped`), reads the live head under a read epoch, copies the Store with the SQLite backup API into `tenant.sqlite`, then proves the copy: exact catalog, tenant binding, chain verified from its genesis including a sparse retained prefix, control projections, retention ledger and `PRAGMA quick_check`. It reads the live head again under the epoch, and only then writes `backup-manifest.json` (`ai-guard.audit.backup.v1`): tenant, installation and source identifiers, format, head sequence and hash, stored events, archived prefix and segment count, size and SHA-256 of the copy. A directory without a manifest is not a backup; a refused `create` names it as `incomplete_backup`.
+`create` opens the owned sources like the other native commands (startup incarnation, `--confirm-control-stopped`), reads the live head under a read epoch, copies the Store with the SQLite backup API into `tenant.sqlite`, then proves the copy: exact catalog, tenant binding, chain verified from its genesis including a sparse retained prefix, control projections, retention ledger and `PRAGMA quick_check`. It reads the live head again under the epoch, and only then writes `backup-manifest.json` (`ai-guard.audit.backup.v1`): tenant, installation and source identifiers, format, head sequence and hash, stored events, archived prefix and segment count, size and SHA-256 of the copy. A directory without a manifest is not a backup; a refused `create` names it as `incomplete_backup`. `create` refuses a Store that is not native format 15 (`backup_requires_native_format`); a format 16 Store cannot be opened at all yet.
 
 `verify` opens no live source and needs no stop. It checks the manifest, the size and SHA-256 of the copy, then the copy itself against the heads of the manifest, and that the copy is unchanged after these read-only checks. Keep at least two copies of each backup directory, like the retention archives.
 
@@ -183,7 +183,7 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 | `control_stop_attestation_required` | An owned-source command without `--confirm-control-stopped` | Stop the gateway, dashboard and brokers, then pass it |
 | `owned_tenant_source_missing` | The owned sources hold no tenant Store for `--tenant-id` | Check the tenant and the manifest |
 | `retention_capability_present` | `install` was already run | Nothing |
-| `retention_requires_format` | The store is not at format 13 to 15 | Migrate first |
+| `retention_requires_format` | The store format admits no retention | V1 has no migration: use a native V1 Store; format 13 is served only on the historical path |
 | `policy_invalid` | The policy is malformed, keeps less than 24 hours or lists classes out of order | Fix the policy |
 | `nothing_to_reclaim` | No event of the admitted range can be reclaimed yet | Wait, or review the policy |
 | `range_invalid` | `--through-seq` is outside the admitted range | Plan again |
@@ -210,7 +210,7 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 - Event capacity counts stored events; the chain length keeps growing. Human read and workload audit budgets restart at each segment boundary.
 - Structural events are never reclaimed by this version; see above.
 - Format 16 is **blocked** until the native SQLite16 owned startup and service writer are delivered (engineering lot G05); its retention and backup are not run. MySQL and the Compose volume are not served yet; format 14 leaves the product. `audit-backup` serves native format 15 Stores only, and no restore procedure is delivered in V1.
-- The read-only selection of a closed worker for sealing has a native entry, but its refusal of a pending export is **not exercised on a native Store** until native supervised worker admission exists (engineering items F/R1).
+- The read-only selection of a closed worker for sealing is **not served on a native Store** (`NOT_RUN`): it has no native caller, and its refusal of a pending export waits for native supervised worker admission (engineering items F/R1).
 - `reclaim_referenced_event` stays as a defensive refusal shared by both paths. No native state reaches it, because every projection references structural events that are never reclaimed; no test exercises it.
 - Opening the owned sources still requires the private technical credential envelope (`--human-credentials-envelope`) that the gateway requires today. These commands use no token from it; the envelope leaves with the removal of the shared technical credentials (engineering items R19/R20).
 - A refused opening of the owned sources is an operational error (exit status `1`) whose message names no private value; preserve the sources, manifest and credentials and check the same items as for a refused gateway start.

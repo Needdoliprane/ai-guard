@@ -19,23 +19,24 @@ remain to be qualified separately. [SQLite test record](../../engineering/VALIDA
 
 <a id="v1-backup-restore"></a>
 
-## Back up and restore V1
+## Back up V1
 
 Before offline maintenance, stop the gateway, workers' control consumers
-and automatic restarts. Make a consistent private backup of the stopped
-installation or volume. Retain the SQLite data and any companion files
-needed for consistency, the registry, manifest, envelope, and credential
-files with their provenance. For Compose, also retain the matching host
-configuration and source receipt. Keep the originals and backups private.
+and automatic restarts. Back up each native tenant Store with
+`agentsandbox audit-backup create`, which writes a verified copy and its
+manifest into a new private directory, and check it with
+`audit-backup verify`. Also retain, privately and with their provenance,
+the registry, manifest, envelope and credential files. For Compose, also
+retain the matching host configuration and source receipt.
 
-Inspect a restored copy in an isolated location and compare its integrity
-and audit head with the last independently verified record. The V1
-manifest binds the Store to its physical file identity. Replacing the file
-with a copy can therefore prevent startup, even at the original path.
-Keep the original installation intact and keep the restored copy offline
-until its ownership and audit history are reconciled. Restoring V1 to
-service is still to be qualified.
-[Restoration status](../../engineering/PRODUCTION_READINESS.md) · [Recovery design](../../engineering/G06_OWNED_SQLITE_RESTORE_PROPOSAL.md)
+Returning a backup to service is outside V1, by the
+[maintainer decision of 29 November 2026](../../engineering/DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright): V1 delivers the verified
+backup only, and local development and test bases are disposable and may be
+recreated. The V1 manifest binds each Store to the physical identity of its
+file, so a copy placed at the original path is another file and the owned
+startup refuses it: copying a backup back in place is not a restore. Keep
+the original installation intact.
+[Verified backup](../audit-retention/README.md#verified-backup-of-a-native-store) · [Decision](../../engineering/DECISIONS.md#29-novembre-2026--retrait-du-legacy-kubernetes-natif-et-copyright)
 
 ## Historical adoption and migrations
 
