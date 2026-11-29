@@ -444,3 +444,108 @@ fn native_seal_selection_refuses_an_unknown_worker_without_effect() {
     assert_eq!(code_of(&refused), Some("seal_worker_not_found"));
     assert_eq!(head(&opened, "A"), before);
 }
+
+fn create_backup(
+    opened: &NativeOpened,
+    tenant: &str,
+    directory: &Path,
+) -> anyhow::Result<super::backup::AuditBackupManifestV1> {
+    opened.read(tenant, |store, access| {
+        store.create_audit_backup_scoped(access, directory)
+    })
+}
+
+fn backup_code(directory: &Path, tenant: &str) -> Option<&'static str> {
+    let report = super::backup::verify_audit_backup(directory, tenant).unwrap();
+    report.failure.map(|failure| failure.code)
+}
+
+#[test]
+fn a_native_backup_is_written_to_a_new_directory_and_verifies_offline() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    seed(&opened, "A", 0, 24);
+    // A sparse prefix after one segment is part of what the backup proves.
+    let planned = plan(&opened, "A").unwrap();
+    apply(&opened, "A", &planned, &homes.path().join("segment-1")).unwrap();
+    let live = head(&opened, "A");
+
+    let directory = homes.path().join("backup-1");
+    let manifest = create_backup(&opened, "A", &directory).unwrap();
+    assert_eq!((manifest.head_seq, manifest.head_hash.clone()), live);
+    assert_eq!(manifest.store_format, 15);
+    assert_eq!(manifest.tenant_id, "A");
+    assert_eq!(manifest.source_id, opened.source_id("A").to_string());
+    assert_eq!(manifest.retention_segments, 1);
+    assert_eq!(manifest.archived_through_seq, planned.plan.last_seq);
+    assert_eq!(
+        head(&opened, "A"),
+        live,
+        "a backup never writes the live Store"
+    );
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&directory), 0o700);
+    let database = directory.join(super::backup::DATABASE_FILE);
+    let published = directory.join(super::backup::MANIFEST_FILE);
+    assert_eq!((mode(&database), mode(&published)), (0o600, 0o600));
+
+    let report = super::backup::verify_audit_backup(&directory, "A").unwrap();
+    assert_eq!(report.verdict, "verified", "{:?}", report.failure);
+    assert_eq!(report.manifest.as_ref(), Some(&manifest));
+    assert_eq!(backup_code(&directory, "B"), Some("backup_tenant_mismatch"));
+
+    // A destination is never reused.
+    let reused = create_backup(&opened, "A", &directory).unwrap_err();
+    assert_eq!(code_of(&reused), Some("backup_destination_not_new"));
+
+    // One changed byte of the copy refuses before the copy is opened.
+    let original = std::fs::read(&database).unwrap();
+    let mut tampered = original.clone();
+    let middle = tampered.len() / 2;
+    tampered[middle] ^= 0x01;
+    std::fs::write(&database, &tampered).unwrap();
+    assert_eq!(backup_code(&directory, "A"), Some("backup_digest_mismatch"));
+    std::fs::write(&database, &original).unwrap();
+    assert_eq!(backup_code(&directory, "A"), None);
+
+    // A manifest naming other heads than its copy is refused.
+    let bytes = std::fs::read(&published).unwrap();
+    let mut other: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    other["head_seq"] = serde_json::json!(manifest.head_seq - 1);
+    std::fs::write(&published, serde_json::to_vec(&other).unwrap()).unwrap();
+    assert_eq!(
+        backup_code(&directory, "A"),
+        Some("backup_manifest_mismatch")
+    );
+    std::fs::remove_file(&published).unwrap();
+    assert_eq!(
+        backup_code(&directory, "A"),
+        Some("backup_manifest_invalid")
+    );
+}
+
+#[test]
+fn a_native_backup_refuses_a_foreign_source_before_creating_anything() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    let directory = homes.path().join("backup-foreign");
+    let refused = {
+        let token = opened.owner().source_token(opened.source_id("B")).unwrap();
+        let epoch = opened.owner().try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &token).unwrap();
+        opened
+            .store("A")
+            .create_audit_backup_scoped(&access, &directory)
+            .unwrap_err()
+    };
+    assert!(
+        refused
+            .chain()
+            .any(|cause| cause.downcast_ref::<ReviewAuthorityFailure>()
+                == Some(&ReviewAuthorityFailure::Required)),
+        "{refused:#}"
+    );
+    assert!(!directory.exists());
+}

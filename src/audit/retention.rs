@@ -21,6 +21,7 @@
 //! store format number changes. No tool deletes an archive: losing one makes
 //! its prefix unverifiable, which `verify` reports as `archive_missing`.
 mod archive;
+pub mod backup;
 pub(crate) mod chain;
 pub(crate) mod classify;
 pub mod cli;

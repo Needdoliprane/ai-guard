@@ -19,7 +19,7 @@ use futures_util::FutureExt;
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
-    io::{Read, Write},
+    io::Read,
     net::SocketAddr,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -106,6 +106,8 @@ enum Command {
     InternalModelTlsImport,
     /// Offline audit retention: install, plan, apply, verify and export archives.
     AuditRetention(agentsandbox::audit::retention::cli::AuditRetentionArgs),
+    /// Verified backup of a native tenant Store: create, then verify offline.
+    AuditBackup(agentsandbox::audit::retention::cli::AuditBackupArgs),
     /// Sonde de santé sans secret, utilisable par le runtime.
     Healthcheck {
         #[arg(long, required = true)]
@@ -789,18 +791,14 @@ async fn run() -> Result<()> {
         Command::Setup(args) => agentsandbox::setup::execute(args)?,
         Command::Workload(args) => agentsandbox::workload_cli::run(args).await?,
         Command::Kubernetes(args) => agentsandbox::kubernetes_cli::execute(args).await?,
-        Command::AuditRetention(args) => {
-            let completed =
-                agentsandbox::audit::retention::cli::run_with(args, &audit_retention_owned::open);
-            let mut stdout = std::io::stdout().lock();
-            let written = writeln!(stdout, "{}", completed.stdout).and_then(|()| stdout.flush());
-            drop(stdout);
-            if written.is_err() {
-                std::process::exit(1);
-            }
-            if completed.exit_code != 0 {
-                std::process::exit(completed.exit_code);
-            }
+        Command::AuditRetention(args) => audit_retention_owned::print(
+            agentsandbox::audit::retention::cli::run_with(args, &audit_retention_owned::open),
+        ),
+        Command::AuditBackup(args) => {
+            audit_retention_owned::print(agentsandbox::audit::retention::cli::run_backup_with(
+                args,
+                &audit_retention_owned::open,
+            ))
         }
         Command::ModelTls(args) => {
             agentsandbox::model_tls::execute(args, shutdown_signal()?).await?

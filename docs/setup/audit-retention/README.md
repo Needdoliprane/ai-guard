@@ -158,6 +158,20 @@ While the gateway runs, `agentsandbox verify-audit --archive-dir A1 --archive-di
 agentsandbox audit-retention export --data "$STORE" --tenant-id "$TENANT" --archive-dir "$EXPORTS/2026-11"
 ```
 
+## Verified backup of a native Store
+
+`agentsandbox audit-backup` copies a native V1 tenant Store (format 15) into a **new** private directory and proves the copy. Restoring a backup is outside V1: a V1 installation starts from a fresh Store, and a local base may be discarded and recreated.
+
+```sh
+agentsandbox audit-backup create --tenant-id "$TENANT" "${OWNED[@]}" \
+  --backup-dir "$BACKUPS/2026-11-29" --confirm-control-stopped
+agentsandbox audit-backup verify --tenant-id "$TENANT" --backup-dir "$BACKUPS/2026-11-29"
+```
+
+`create` opens the owned sources like the other native commands (startup incarnation, `--confirm-control-stopped`), reads the live head under a read epoch, copies the Store with the SQLite backup API into `tenant.sqlite`, then proves the copy: exact catalog, tenant binding, chain verified from its genesis including a sparse retained prefix, control projections, retention ledger and `PRAGMA quick_check`. It reads the live head again under the epoch, and only then writes `backup-manifest.json` (`ai-guard.audit.backup.v1`): tenant, installation and source identifiers, format, head sequence and hash, stored events, archived prefix and segment count, size and SHA-256 of the copy. A directory without a manifest is not a backup; a refused `create` names it as `incomplete_backup`.
+
+`verify` opens no live source and needs no stop. It checks the manifest, the size and SHA-256 of the copy, then the copy itself against the heads of the manifest, and that the copy is unchanged after these read-only checks. Keep at least two copies of each backup directory, like the retention archives.
+
 ## Results and errors
 
 Each command prints one JSON document. Exit status `0` is success, `2` a refusal with a closed code (nothing changed in the live store), `1` an operational error.
@@ -183,6 +197,10 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 | `checkpoint_log_unavailable` | A `--checkpoint-dir` could not be read or belongs to another tenant | Nothing was changed; fix the path |
 | `snapshot_too_large` | The legacy view snapshot exceeds 8 MiB | Nothing was reclaimed |
 | `event_predates_archive` | An ordinary append declared at or before the archived horizon | The producer must send a new event |
+| `backup_destination_not_new`, `backup_destination_unavailable`, `backup_destination_reserved` | The backup directory exists, its parent is not a private directory, or it is inside the SQLite namespace | Choose a new path under a private parent (`0700`) |
+| `backup_requires_native_format` | The Store is not a native format 15 Store | Format 16 is not served yet |
+| `backup_head_drift`, `backup_write_failed`, `backup_invalid` (`create`) | The live head moved, the copy could not be written, or it did not verify | Nothing changed in the live Store; keep the incomplete directory for diagnosis, stop the control and retry into a new directory |
+| `backup_manifest_invalid`, `backup_digest_mismatch`, `backup_manifest_mismatch`, `backup_invalid`, `backup_tenant_mismatch`, `backup_unavailable` (`verify`) | The backup is incomplete, altered, of another tenant or unreadable | Use another copy of the backup |
 | `archive_missing`, `archive_manifest_mismatch`, `archive_chain_invalid`, `archive_digest_mismatch`, `retained_event_diverges`, `unaccounted_loss`, `duplicate_event_id`, `snapshot_mismatch`, `export_diverges` | `verify` refusals | Restore the archive from a copy; investigate before any further retention |
 
 ## Limits
@@ -191,5 +209,5 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 - Reclaimed human read audits are verified as chained bytes; they are not re-validated against the identity projection at their position.
 - Event capacity counts stored events; the chain length keeps growing. Human read and workload audit budgets restart at each segment boundary.
 - Structural events are never reclaimed by this version; see above.
-- Format 16, MySQL and the Compose volume are not served yet; format 14 leaves the product.
+- Format 16, MySQL and the Compose volume are not served yet; format 14 leaves the product. `audit-backup` serves native format 15 Stores only, and no restore procedure is delivered in V1.
 - A refused opening of the owned sources is an operational error (exit status `1`) whose message names no private value; preserve the sources, manifest and credentials and check the same items as for a refused gateway start.

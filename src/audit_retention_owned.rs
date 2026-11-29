@@ -5,11 +5,27 @@
 //! source. Retention records carry no secret, so no technical token feeds the
 //! redaction dictionary here, exactly as on the historical `--data` path.
 use crate::gateway_config::{load_owned_sources, load_owned_tenants};
+use agentsandbox::audit::retention::cli::Completed;
 use agentsandbox::{
     audit::retention::cli::OwnedSourceArgs, human_authority::startup::HumanOwnedStartupBundle,
     redaction::Redactor,
 };
 use anyhow::Result;
+use std::io::Write;
+
+/// Print the one JSON document of an offline audit command, then exit with
+/// its status. A failed write to standard output exits with status 1.
+pub(crate) fn print(completed: Completed) {
+    let mut stdout = std::io::stdout().lock();
+    let written = writeln!(stdout, "{}", completed.stdout).and_then(|()| stdout.flush());
+    drop(stdout);
+    if written.is_err() {
+        std::process::exit(1);
+    }
+    if completed.exit_code != 0 {
+        std::process::exit(completed.exit_code);
+    }
+}
 
 pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwnedStartupBundle> {
     let (Some(manifest), Some(envelope), Some(tenants_file), Some(revision)) = (
@@ -39,7 +55,7 @@ pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwne
 mod tests {
     use super::open;
     use crate::{Cli, Command, gateway_config::human_sources::initialize_native_owned_sqlite};
-    use agentsandbox::audit::retention::cli::{run, run_with};
+    use agentsandbox::audit::retention::cli::{run, run_backup_with, run_with};
     use clap::Parser;
     use serde_json::Value;
     use std::{
@@ -258,5 +274,101 @@ mod tests {
             &["--confirm-control-stopped"],
         )));
         assert_eq!(completed.exit_code, 1, "{}", completed.stdout);
+    }
+
+    fn backup(arguments: Vec<String>) -> (i32, Value) {
+        let args = match Cli::try_parse_from(arguments).unwrap().command {
+            Command::AuditBackup(args) => args,
+            _ => panic!("expected audit-backup"),
+        };
+        let completed = run_backup_with(args, &open);
+        (
+            completed.exit_code,
+            serde_json::from_str(&completed.stdout).unwrap(),
+        )
+    }
+
+    #[test]
+    fn owned_backup_is_created_then_verified_offline_through_the_binary_commands() {
+        let native = installation();
+        let directory = native.root.join("backup-1");
+        let directory_arg = directory.display().to_string();
+        let create = |extra: &[&str]| -> Vec<String> {
+            [
+                "agentsandbox",
+                "audit-backup",
+                "create",
+                "--tenant-id",
+                "tenant-a",
+            ]
+            .into_iter()
+            .map(String::from)
+            .chain(native.owned.iter().cloned())
+            .chain(["--backup-dir".to_owned(), directory_arg.clone()])
+            .chain(extra.iter().map(|value| (*value).to_owned()))
+            .collect()
+        };
+        let verify = |tenant: &str| -> Vec<String> {
+            [
+                "agentsandbox",
+                "audit-backup",
+                "verify",
+                "--tenant-id",
+                tenant,
+                "--backup-dir",
+                &directory_arg,
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect()
+        };
+
+        let before = native.head();
+        let (exit, refused) = backup(create(&[]));
+        assert_eq!(
+            (exit, refused["code"].as_str()),
+            (2, Some("control_stop_attestation_required")),
+            "{refused}"
+        );
+        assert!(!directory.exists());
+        assert_eq!(native.head(), before);
+
+        let (exit, created) = backup(create(&["--confirm-control-stopped"]));
+        assert_eq!(exit, 0, "{created}");
+        let manifest = &created["manifest"];
+        assert_eq!(manifest["tenant_id"], "tenant-a");
+        assert_eq!(manifest["store_format"], 15);
+        let (seq, hash) = native.head();
+        assert_eq!(manifest["head_seq"], seq);
+        assert_eq!(manifest["head_hash"], hash.as_str());
+
+        let (exit, verified) = backup(verify("tenant-a"));
+        assert_eq!(exit, 0, "{verified}");
+        assert_eq!(verified["verdict"], "verified");
+        let (exit, refused) = backup(verify("tenant-b"));
+        assert_eq!(exit, 2, "{refused}");
+        assert_eq!(refused["failure"]["code"], "backup_tenant_mismatch");
+
+        // The same destination is never reused.
+        let (exit, refused) = backup(create(&["--confirm-control-stopped"]));
+        assert_eq!(
+            (exit, refused["code"].as_str()),
+            (2, Some("backup_destination_not_new")),
+            "{refused}"
+        );
+        // Owned sources are mandatory for create.
+        assert!(
+            Cli::try_parse_from([
+                "agentsandbox",
+                "audit-backup",
+                "create",
+                "--tenant-id",
+                "tenant-a",
+                "--backup-dir",
+                &directory_arg,
+                "--confirm-control-stopped",
+            ])
+            .is_err()
+        );
     }
 }

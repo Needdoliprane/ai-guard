@@ -158,6 +158,20 @@ Pendant que le gateway tourne, `agentsandbox verify-audit --archive-dir A1 --arc
 agentsandbox audit-retention export --data "$STORE" --tenant-id "$TENANT" --archive-dir "$EXPORTS/2026-11"
 ```
 
+## Sauvegarde vérifiée d’une base native
+
+`agentsandbox audit-backup` copie une base native V1 d’un tenant (format 15) dans un **nouveau** répertoire privé et prouve la copie. La restauration d’une sauvegarde sort du périmètre V1 : une installation V1 part d’une base neuve, et une base locale peut être jetée puis recréée.
+
+```sh
+agentsandbox audit-backup create --tenant-id "$TENANT" "${OWNED[@]}" \
+  --backup-dir "$BACKUPS/2026-11-29" --confirm-control-stopped
+agentsandbox audit-backup verify --tenant-id "$TENANT" --backup-dir "$BACKUPS/2026-11-29"
+```
+
+`create` ouvre les sources possédées comme les autres commandes natives (incarnation de démarrage, `--confirm-control-stopped`), lit la tête vivante sous un epoch de lecture, copie la base avec l’API de sauvegarde SQLite dans `tenant.sqlite`, puis prouve la copie : catalogue exact, liaison au tenant, chaîne vérifiée depuis sa genèse y compris un préfixe conservé clairsemé, projections de contrôle, registre de rétention et `PRAGMA quick_check`. Elle relit la tête vivante sous l’epoch, et seulement ensuite écrit `backup-manifest.json` (`ai-guard.audit.backup.v1`) : identifiants du tenant, de l’installation et de la source, format, séquence et hash de tête, événements stockés, préfixe archivé et nombre de segments, taille et SHA-256 de la copie. Un répertoire sans manifeste n’est pas une sauvegarde ; un `create` refusé le nomme `incomplete_backup`.
+
+`verify` n’ouvre aucune source vivante et n’exige aucun arrêt. Elle vérifie le manifeste, la taille et le SHA-256 de la copie, puis la copie elle-même face aux têtes du manifeste, et que la copie reste inchangée après ces contrôles en lecture seule. Conserver au moins deux copies de chaque répertoire de sauvegarde, comme pour les archives de rétention.
+
 ## Résultats et erreurs
 
 Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, `2` un refus avec un code fermé (rien n’a changé dans la base vivante), `1` une erreur opérationnelle.
@@ -183,6 +197,10 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 | `checkpoint_log_unavailable` | Un `--checkpoint-dir` est illisible ou appartient à un autre tenant | Rien n’a changé ; corriger le chemin |
 | `snapshot_too_large` | L’instantané des vues historiques dépasse 8 Mio | Rien n’a été récupéré |
 | `event_predates_archive` | Un ajout ordinaire déclaré à l’horizon archivé ou avant | Le producteur doit envoyer un nouvel événement |
+| `backup_destination_not_new`, `backup_destination_unavailable`, `backup_destination_reserved` | Le répertoire de sauvegarde existe, son parent n’est pas un répertoire privé, ou il est dans l’espace de noms SQLite | Choisir un nouveau chemin sous un parent privé (`0700`) |
+| `backup_requires_native_format` | La base n’est pas une base native au format 15 | Le format 16 n’est pas encore servi |
+| `backup_head_drift`, `backup_write_failed`, `backup_invalid` (`create`) | La tête vivante a bougé, la copie n’a pas pu être écrite, ou elle ne se vérifie pas | Rien n’a changé dans la base vivante ; conserver le répertoire incomplet pour diagnostic, arrêter le contrôle et recommencer dans un nouveau répertoire |
+| `backup_manifest_invalid`, `backup_digest_mismatch`, `backup_manifest_mismatch`, `backup_invalid`, `backup_tenant_mismatch`, `backup_unavailable` (`verify`) | La sauvegarde est incomplète, altérée, d’un autre tenant ou illisible | Utiliser une autre copie de la sauvegarde |
 | `archive_missing`, `archive_manifest_mismatch`, `archive_chain_invalid`, `archive_digest_mismatch`, `retained_event_diverges`, `unaccounted_loss`, `duplicate_event_id`, `snapshot_mismatch`, `export_diverges` | Refus de `verify` | Restaurer l’archive depuis une copie ; enquêter avant toute nouvelle rétention |
 
 ## Limites
@@ -191,5 +209,5 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 - Les audits de lecture humaine récupérés sont vérifiés comme octets chaînés ; ils ne sont pas revalidés contre la projection d’identité à leur position.
 - La capacité en événements compte les événements stockés ; la longueur de la chaîne continue de croître. Les budgets d’audit des lectures humaines et des workloads repartent à chaque borne de segment.
 - Cette version ne récupère jamais d’événement structurel ; voir plus haut.
-- Le format 16, MySQL et le volume Compose ne sont pas encore servis ; le format 14 sort du produit.
+- Le format 16, MySQL et le volume Compose ne sont pas encore servis ; le format 14 sort du produit. `audit-backup` ne sert que les bases natives au format 15, et aucune procédure de restauration n’est livrée en V1.
 - Un refus d’ouverture des sources possédées est une erreur opérationnelle (code de sortie `1`) dont le message ne nomme aucune valeur privée ; conserver les sources, le manifeste et les credentials, et vérifier les mêmes éléments que pour un refus de démarrage du gateway.

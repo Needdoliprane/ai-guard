@@ -46,6 +46,19 @@ pub mod code {
     pub const CONTROL_STOP_REQUIRED: &str = "control_stop_attestation_required";
     /// The owned sources hold no tenant Store for the selected tenant.
     pub const OWNED_TENANT_MISSING: &str = "owned_tenant_source_missing";
+    /// R12 verified backup of a native Store (`audit-backup`).
+    pub const BACKUP_REQUIRES_FORMAT: &str = "backup_requires_native_format";
+    pub const BACKUP_DESTINATION_NOT_NEW: &str = "backup_destination_not_new";
+    pub const BACKUP_DESTINATION_UNAVAILABLE: &str = "backup_destination_unavailable";
+    pub const BACKUP_DESTINATION_RESERVED: &str = "backup_destination_reserved";
+    pub const BACKUP_WRITE_FAILED: &str = "backup_write_failed";
+    pub const BACKUP_HEAD_DRIFT: &str = "backup_head_drift";
+    pub const BACKUP_INVALID: &str = "backup_invalid";
+    pub const BACKUP_UNAVAILABLE: &str = "backup_unavailable";
+    pub const BACKUP_MANIFEST_INVALID: &str = "backup_manifest_invalid";
+    pub const BACKUP_MANIFEST_MISMATCH: &str = "backup_manifest_mismatch";
+    pub const BACKUP_DIGEST_MISMATCH: &str = "backup_digest_mismatch";
+    pub const BACKUP_TENANT_MISMATCH: &str = "backup_tenant_mismatch";
     pub const POLICY_INVALID: &str = "policy_invalid";
     pub const PLAN_MISMATCH: &str = "plan_mismatch";
     pub const NOTHING_TO_RECLAIM: &str = "nothing_to_reclaim";

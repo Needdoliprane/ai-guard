@@ -23,6 +23,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 pub const COMMAND_FORMAT: &str = "ai-guard.audit.retention-command.v1";
 pub const ERROR_FORMAT: &str = "ai-guard.audit.retention-error.v1";
+pub const BACKUP_COMMAND_FORMAT: &str = "ai-guard.audit.backup-command.v1";
 
 #[derive(Args, Debug)]
 pub struct AuditRetentionArgs {
@@ -202,6 +203,54 @@ struct ExportArgs {
     confirm_control_stopped: bool,
 }
 
+/// `agentsandbox audit-backup`: verified backup of a native tenant Store
+/// (create, then verify offline). Restoring a backup is outside V1.
+#[derive(Args, Debug)]
+pub struct AuditBackupArgs {
+    #[command(subcommand)]
+    command: BackupCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum BackupCommand {
+    /// Copy a native tenant Store into a new private directory and prove the copy.
+    Create(BackupCreateArgs),
+    /// Verify a backup offline from its manifest and copy; opens no live source.
+    Verify(BackupVerifyArgs),
+}
+
+#[derive(Args, Debug)]
+#[command(group(
+    clap::ArgGroup::new("owned_selection")
+        .required(true)
+        .args(["human_sources_manifest"])
+))]
+struct BackupCreateArgs {
+    #[arg(long)]
+    tenant_id: String,
+    /// The audit event bound the gateway uses for this store.
+    #[arg(long, default_value_t = 100_000)]
+    max_events: u64,
+    #[command(flatten)]
+    owned: OwnedSourceArgs,
+    /// New private backup directory under an existing private parent.
+    #[arg(long)]
+    backup_dir: PathBuf,
+    /// Operator attestation: gateway, dashboard and brokers are stopped; not runtime fencing.
+    #[arg(long)]
+    confirm_control_stopped: bool,
+}
+
+#[derive(Args, Debug)]
+struct BackupVerifyArgs {
+    /// Tenant the backup must belong to.
+    #[arg(long)]
+    tenant_id: String,
+    /// Backup directory written by `create`.
+    #[arg(long)]
+    backup_dir: PathBuf,
+}
+
 pub struct Completed {
     pub exit_code: i32,
     pub stdout: String,
@@ -246,6 +295,22 @@ impl OwnedTenant {
         confirm_control_stopped: bool,
         opener: OwnedOpener<'_>,
     ) -> anyhow::Result<Self> {
+        Self::open_for(
+            &args.tenant_id,
+            args.max_events,
+            &args.owned,
+            confirm_control_stopped,
+            opener,
+        )
+    }
+
+    fn open_for(
+        tenant_id: &str,
+        max_events: u64,
+        owned: &OwnedSourceArgs,
+        confirm_control_stopped: bool,
+        opener: OwnedOpener<'_>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             confirm_control_stopped,
             RetentionFailure::new(
@@ -253,11 +318,14 @@ impl OwnedTenant {
                 "opening the owned sources records a startup incarnation; stop the gateway, dashboard and brokers, then pass --confirm-control-stopped",
             )
         );
-        check_max_events(args)?;
-        let bundle = opener(&args.owned, args.max_events)?;
+        anyhow::ensure!(
+            (1..=1_000_000).contains(&max_events),
+            RetentionFailure::new(code::RANGE_INVALID, "--max-events must be 1 to 1000000")
+        );
+        let bundle = opener(owned, max_events)?;
         let mut matching = bundle.owner.closure().sources.iter().filter(|source| {
             source.kind == HumanSourceKindV1::TenantStore
-                && source.tenant_id.as_deref() == Some(args.tenant_id.as_str())
+                && source.tenant_id.as_deref() == Some(tenant_id)
         });
         let source_id = match (matching.next(), matching.next()) {
             (Some(source), None) if bundle.stores.contains_key(&source.source_id) => {
@@ -268,7 +336,7 @@ impl OwnedTenant {
                     code::OWNED_TENANT_MISSING,
                     "the owned sources hold no single tenant Store for --tenant-id",
                 )
-                .with("tenant_id", args.tenant_id.clone())
+                .with("tenant_id", tenant_id.to_owned())
                 .into());
             }
         };
@@ -458,10 +526,48 @@ pub fn run(args: AuditRetentionArgs) -> Completed {
     run_with(args, &no_owned_opener)
 }
 
+fn execute_backup(args: AuditBackupArgs, opener: OwnedOpener<'_>) -> anyhow::Result<(i32, Value)> {
+    match args.command {
+        BackupCommand::Create(args) => {
+            let manifest = OwnedTenant::open_for(
+                &args.tenant_id,
+                args.max_events,
+                &args.owned,
+                args.confirm_control_stopped,
+                opener,
+            )?
+            .read(|store, access| store.create_audit_backup_scoped(access, &args.backup_dir))?;
+            Ok((
+                0,
+                json!({
+                    "format": BACKUP_COMMAND_FORMAT,
+                    "command": "create",
+                    "backup_dir": args.backup_dir.display().to_string(),
+                    "manifest": manifest,
+                }),
+            ))
+        }
+        BackupCommand::Verify(args) => {
+            let report = super::backup::verify_audit_backup(&args.backup_dir, &args.tenant_id)?;
+            let exit = if report.verdict == "verified" { 0 } else { 2 };
+            Ok((exit, serde_json::to_value(report)?))
+        }
+    }
+}
+
+/// Run one backup command, with the same output contract as retention.
+pub fn run_backup_with(args: AuditBackupArgs, opener: OwnedOpener<'_>) -> Completed {
+    complete(execute_backup(args, opener))
+}
+
 /// Run one command; never panics on a refusal and never prints a secret.
 /// `opener` opens the owned union for a native tenant Store.
 pub fn run_with(args: AuditRetentionArgs, opener: OwnedOpener<'_>) -> Completed {
-    let (exit_code, document) = match execute(args, opener) {
+    complete(execute(args, opener))
+}
+
+fn complete(result: anyhow::Result<(i32, Value)>) -> Completed {
+    let (exit_code, document) = match result {
         Ok(done) => done,
         Err(error) => match refusal(&error) {
             Some(refused) => (
