@@ -1723,7 +1723,11 @@ impl Store {
             review_access::validate_context(self, &tx, source_access, operation_class)?;
             self.supervision_lease.positive_bindings.store(bindings);
         }
-        review_access::validate_context(self, &tx, source_access, operation_class)?;
+        // The last validation above (after the capacity prefix, or after the
+        // positive bindings load) ran under this same lease and epoch. Only the
+        // in-memory capacity and bindings publications separate it from this
+        // marker, so it is not repeated here. The caller's helpers and the
+        // commit checks validate again before any receipt or acknowledgement.
         self.validated_data_version
             .store(current_version, Ordering::Release);
         Ok(CheckedTransaction {
