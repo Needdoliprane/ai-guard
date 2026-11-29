@@ -87,6 +87,28 @@ Manifeste privé des deux résultats, 28 pièces vérifiées,
 Les fichiers G09 vérifiés arrivent dans `58f8d51b`. Le terminal
 utilise un échantillon synthétique et le règlement moteur reste ouvert.
 
+Le gel de harnais `2849c90b` (arbre `63d86204`) passe la compilation
+des relais Full3 et Handoff. La première exécution macOS s’arrête
+avant l’annonce du gardien, dont le chemin du socket varie de 112 à
+113 octets pour une limite de 103. Avec un répertoire temporaire
+plus court, le conducteur omet d’abord le compilateur du témoin Rust.
+Le prévol final vérifie le socket, `rustc` épinglé et les binaires
+archivés. Les deux sélecteurs sont ensuite atteints et échouent.
+
+Full3 franchit les contrôles de refus d’assignation et de lecture
+comparée de l’historique, selon la séquence des trois annonces et des
+journaux. Un `cancel_requested` durable lie le job et son claim.
+Le Store garde le worker `Running` et le quota. Le témoin observe un
+STOP agrégé et la réception de l’ACK client reste inconnue. Handoff
+s’arrête avant publication du relais, en `Preparing`, avec un état
+reçu `NotObserved` et sans endpoint. Ces résultats portent sur des
+fixtures logicielles. Reçu de rapprochement privé
+`1e31e0b95874f04fb02459b130cfd099a5a7a7e37490daf1d4eb0b1048de6763`.
+Le seul raccord de lecture de l’historique rejoint `7e605c1c`.
+L’oracle exige toujours `Terminal` et la libération du quota. Les
+diagnostics du scénario Full3 étranger et de Handoff restent dans
+leurs donneurs.
+
 Sur le donneur `8e127bf3`, le build passe et le sélecteur
 d’admission renvoie à nouveau 503. Le résultat `audit_unavailable`
 suit une intention Auth5 écrite et deux entrées dans le port de
