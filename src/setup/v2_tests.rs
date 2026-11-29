@@ -218,6 +218,11 @@ mod native_oidc {
     use super::*;
     use crate::{
         control_fs::{Directory, PrivateFile},
+        diagnostics::{
+            DiagnoseArgs, build_report,
+            catalogue::FindingCode,
+            report::{InputName, LayoutKind, PreparationState, ReportV1},
+        },
         human_authority::{
             HumanAuthorityClosureV1, HumanAuthorityFailure, HumanConfigurationFileKindV1,
             HumanSourceDescriptorV1, HumanSourceKindV1, HumanSourcesConfigurationV1,
@@ -232,10 +237,17 @@ mod native_oidc {
         },
         identity::IdentityReceiptV1,
     };
+    use clap::Parser;
     use rusqlite::{Connection, OpenFlags};
     use serde_json::Value;
     use sha2::{Digest, Sha256};
-    use std::{cell::Cell, collections::BTreeMap, io::ErrorKind, os::unix::fs::MetadataExt};
+    use std::{
+        cell::Cell,
+        collections::BTreeMap,
+        ffi::OsStr,
+        io::ErrorKind,
+        os::unix::fs::{MetadataExt, symlink},
+    };
 
     const ROOT_PEM: &str =
         include_str!("../../tests/diagnose_support/fixtures/public-test-root.pem");
@@ -602,8 +614,43 @@ mod native_oidc {
         Ok(())
     }
 
-    #[test]
-    fn https_setup_publishes_both_store15s_and_auth5_with_their_native_receipts() -> Result<()> {
+    #[derive(Parser)]
+    struct DiagnoseCommand {
+        #[command(flatten)]
+        options: DiagnoseArgs,
+    }
+
+    async fn native_diagnostic(
+        root: &Path,
+        preparation: Option<PreparationState>,
+        code: FindingCode,
+    ) -> Result<ReportV1> {
+        let command = DiagnoseCommand::try_parse_from([
+            OsStr::new("ai-guard-diagnose"),
+            OsStr::new("--installation-dir"),
+            root.as_os_str(),
+        ])?;
+        let report = build_report(&command.options).await?;
+        let layout = report
+            .layouts
+            .iter()
+            .find(|layout| layout.input == InputName::InstallationDir)
+            .context("missing installation layout")?;
+        assert_eq!(layout.kind, LayoutKind::NativeOidcInstallation);
+        assert_eq!(layout.preparation, preparation);
+        assert!(report.findings.iter().any(|finding| finding.code == code));
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.code != FindingCode::LayoutPreparedInstallation)
+        );
+        Ok(report)
+    }
+
+    #[tokio::test]
+    async fn https_setup_publishes_both_store15s_and_auth5_with_their_native_receipts() -> Result<()>
+    {
         let temporary = parent();
         let root = temporary.path().join("installation");
         let input = input()?;
@@ -623,6 +670,33 @@ mod native_oidc {
         let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes())?;
         assert_eq!(CONTENDED_STAGE.with(Cell::take), Some(closure.closure_id));
         let initial_owner = check_committed_setup(&root, &input, &closure)?;
+        let report = native_diagnostic(
+            &root,
+            Some(PreparationState::PublicationVisible),
+            FindingCode::LayoutNativeOidcPublicationVisible,
+        )
+        .await?;
+        assert_eq!(
+            report
+                .topology
+                .context("missing registry topology")?
+                .tenant_count,
+            2
+        );
+        let command = DiagnoseCommand::try_parse_from([
+            OsStr::new("ai-guard-diagnose"),
+            OsStr::new("--installation-dir"),
+            root.as_os_str(),
+            OsStr::new("--gateway-ca-file"),
+            manifest.path().as_os_str(),
+        ])?;
+        let report = build_report(&command.options).await?;
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == FindingCode::TrustCaReferenceIsACredentialReference)
+        );
         crate::setup::execute(SetupArgs {
             command: SetupCommand::Resume(ResumeArgs {
                 recovery_dir: root.clone(),
@@ -662,8 +736,8 @@ mod native_oidc {
         }
     }
 
-    #[test]
-    fn interrupted_https_setup_preserves_committed_sources_and_refuses_to_publish_on_retry()
+    #[tokio::test]
+    async fn interrupted_https_setup_preserves_committed_sources_and_refuses_to_publish_on_retry()
     -> Result<()> {
         let temporary = parent();
         let root = temporary.path().join("installation");
@@ -689,6 +763,7 @@ mod native_oidc {
         let staged_completion = staged.with_file_name("setup-completion.json");
         let mut files = vec![staged, staged_completion];
         for name in [
+            NATIVE_OIDC_SETUP_MARKER,
             "preparation.json",
             "secret-material.json",
             "completion.json",
@@ -730,6 +805,15 @@ mod native_oidc {
             }
             Ok(())
         };
+        assert!(root.join("completion.json").try_exists()?);
+        let report = native_diagnostic(
+            &root,
+            Some(PreparationState::Incomplete),
+            FindingCode::LayoutNativeOidcPreparationIncomplete,
+        )
+        .await?;
+        assert!(report.mode.files_read_for_content.is_empty());
+        unchanged()?;
         assert!(storage::prepare(input.clone(), &root).is_err());
         unchanged()?;
         assert!(storage::resume(&root).is_err());
@@ -771,6 +855,54 @@ mod native_oidc {
                 "unfunded Auth5 setup created artifacts"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn diagnostic_recognizes_native_setup_before_envelope_and_refuses_linked_markers()
+    -> Result<()> {
+        let temporary = parent();
+        let root = temporary.path().join("installation");
+        storage::FAIL_AFTER_INTENT.with(|hook| hook.set(true));
+        assert!(storage::prepare(input()?, &root).is_err());
+        let marker = root.join(NATIVE_OIDC_SETUP_MARKER);
+        let metadata = fs::symlink_metadata(&marker)?;
+        assert!(metadata.is_file());
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+        assert_eq!(metadata.len(), 0);
+        assert!(root.join("preparation.json").try_exists()?);
+        assert!(!root.join("technical-credentials.json").try_exists()?);
+        native_diagnostic(
+            &root,
+            Some(PreparationState::Incomplete),
+            FindingCode::LayoutNativeOidcPreparationIncomplete,
+        )
+        .await?;
+
+        let parent = crate::control_fs::Directory::open_existing(temporary.path())?;
+        let other = parent.exclusive_child("other")?;
+        other.persistent_create("manifest.json", b"")?;
+        symlink(other.path(), root.join("closure"))?;
+        native_diagnostic(
+            &root,
+            None,
+            FindingCode::LayoutNativeOidcPublicationUnavailable,
+        )
+        .await?;
+
+        // Both historical names are present. The linked native marker must
+        // still prevent the legacy complete classification.
+        let directory = crate::control_fs::Directory::open_existing(&root)?;
+        directory.persistent_create("completion.json", b"")?;
+        fs::remove_file(root.join("closure"))?;
+        fs::remove_file(&marker)?;
+        symlink("absent", marker)?;
+        native_diagnostic(
+            &root,
+            None,
+            FindingCode::LayoutNativeOidcPublicationUnavailable,
+        )
+        .await?;
         Ok(())
     }
 }

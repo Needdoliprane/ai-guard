@@ -584,28 +584,34 @@ The last nine are limits of the build. They are in the `limits` section of every
 
 ## Layouts and the commands that read them
 
-Two layouts exist. The ordinary legacy paths read the historical one; the gateway reads a prepared installation through its registry and OIDC file. Online `verify-audit` also accepts an explicit viewer file for a prepared tenant.
+The legacy commands read the historical layout. The gateway reads a prepared installation through its registry and OIDC file. Online `verify-audit` also accepts an explicit viewer file for a prepared tenant.
 
 | Layout | Created by | Recognised by | Read by |
 |---|---|---|---|
 | Historical config directory | `agentsandbox init` | `secrets` or `mounted-secrets` | `init`, `up`, `down`, `run`, `worker-status`, `worker-resume`, `worker-stop`, `export-workspace`, `verify-audit` and `providers` |
 | Prepared installation | `agentsandbox setup prepare` | `preparation.json` or `completion.json` | The gateway, through `--tenants-file` and `--oidc-config` |
+| Native HTTPS OIDC installation | `agentsandbox setup prepare` with manifest V2 and an explicit CA bundle | The private `native-oidc-setup` marker | The owned-sources gateway, with the closure manifest, technical credentials envelope, registry and OIDC configuration |
 
 A gateway started without a registry serves one tenant, named `local`. Keep a separate historical config directory for the legacy commands. For a prepared tenant, use the [local guide](../local/README.md) and `agentsandbox verify-audit --viewer-token-file FILE --gateway URL`; this online path reads the explicit viewer file, not the prepared registry. A registry given alone with `--tenants-file` is reported as `hand_written_registry`.
 
 `ai-guard-diagnose` never opens a SQLite connection. To verify signed tenant evidence offline, deliberately run `ai-guard-audit-checkpoint verify` with an independently held anchor, following the [signed-checkpoint guide](../audit-signatures/README.md). Optional database comparison opens a consistent read-only snapshot and may create SQLite sidecars and the reserved open-lock file. Those effects belong to that explicit operation, not to this diagnostic. A local hash chain, a signed checkpoint and independent anti-rollback continuity are distinct checks.
 
-`layouts[].kind` is one of `absent`, `historical_config_dir`, `prepared_installation`, `setup_staging_directory`, `mixed`, `hand_written_registry` and `unrecognized`. `preparation` is `complete`, `completion_marker_absent`, `incomplete` or `no_intent`.
+`layouts[].kind` is one of `absent`, `historical_config_dir`, `prepared_installation`, `setup_staging_directory`, `native_oidc_installation`, `mixed`, `hand_written_registry` and `unrecognized`. `preparation` is `complete`, `completion_marker_absent`, `incomplete`, `no_intent`, or `publication_visible` when observed. An unavailable native marker or closure path leaves `preparation` null.
+
+Native setup writes its marker before the intent and publishes the closure as its final step. A root `completion.json` can survive an interruption before publication. The diagnostic inspects the private closure manifest entry by metadata and leaves the setup records, credential envelope and closure files unopened. `publication_visible` records that observation. Use `setup resume` with controls stopped to confirm durability and the retained records.
 
 | Situation | Finding | Action |
 |---|---|---|
 | The directory does not exist | `layout.target_absent` | Check the path first, or pass the directory of an installation that exists elsewhere. Otherwise create an installation with `init` or `setup prepare`. |
-| The directory holds neither layout | `layout.unrecognized` | Give the directory passed to `init`, or the one created by `setup prepare`. When it holds `tenants.json` or `oidc.json` without a setup record, pass those files with `--tenants-file` and `--oidc-config`: the directory is not inspected as an installation. When its name has the form of a staging name, its registry was read to tell what the directory is, and the message says so. |
+| The directory holds no recognised layout | `layout.unrecognized` | Give the directory passed to `init`, or the one created by `setup prepare`. When it holds `tenants.json` or `oidc.json` without a setup record, pass those files with `--tenants-file` and `--oidc-config`: the directory is not inspected as an installation. When its name has the form of a staging name, its registry was read to tell what the directory is, and the message says so. |
 | A prepared installation given as `--config-dir` | `layout.prepared_passed_as_config_dir` | Pass it as `--installation-dir`. |
 | A historical directory given as `--installation-dir` | `layout.historical_passed_as_installation_dir` | Pass it as `--config-dir`. |
 | Both layouts in one directory | `layout.mixed` | Preserve the directory. Do not initialise it again; use a separate directory for the legacy commands. |
 | A published installation without its completion marker | `layout.completion_marker_absent` | Stop the controls, then run `agentsandbox setup resume --recovery-dir DIR --confirm-control-stopped`. |
 | A retained staging directory | `layout.setup_staging_directory` | Stop the controls, then run the same `setup resume` on that directory. Do not regenerate credentials. |
+| The native closure manifest is absent | `layout.native_oidc_preparation_incomplete` | Preserve the incomplete directory and prepare in a different new destination. |
+| The native closure manifest is visible | `layout.native_oidc_publication_visible` | Stop the controls and use `setup resume --recovery-dir DIR --confirm-control-stopped` to confirm the publication. |
+| The native marker or closure path could not be verified as private | `layout.native_oidc_publication_unavailable` | Preserve the directory and check ownership, permissions and links. |
 | A staging directory and its recorded final path both exist | `layout.staging_and_final_both_exist` | Preserve both and do not resume. Establish which one holds the installation first. |
 | A staging name without a preparation record | `layout.staging_without_intent` | Preserve it and prepare into a different new destination. |
 | The files record paths outside the inspected directory | `layout.references_outside_inspected_root` | The gateway reads the recorded paths. Run the tool where the installation is mounted at its recorded path. |
@@ -888,6 +894,9 @@ One code has one status, one axis and one basis. Some codes have a second messag
 |---|---|---|---|---|
 | `layout.historical_config_dir` | `info` | `layout` | `observed` | The directory has the historical layout created by `init`. |
 | `layout.prepared_installation` | `info` | `layout` | `observed` | The directory has the layout published by `setup prepare`. |
+| `layout.native_oidc_preparation_incomplete` | `error` | `layout` | `observed` | The native closure manifest is absent at the final location. |
+| `layout.native_oidc_publication_visible` | `info` | `layout` | `observed` | The native closure manifest is visible. Its contents and publication durability are unverified. |
+| `layout.native_oidc_publication_unavailable` | `unknown` | `layout` | `observed` | The native marker or closure path could not be verified as private. |
 | `layout.hand_written_registry` | `info` | `layout` | `observed` | A registry was given alone; its references are resolved as the gateway resolves them. |
 | `layout.target_absent` | `error` | `layout` | `observed` | The inspected directory does not exist. The action starts with the path: a directory given by mistake, or an installation that exists elsewhere. |
 | `layout.unrecognized` | `error` | `layout` | `observed` | The directory holds neither layout. A directory that holds `tenants.json` or `oidc.json` without a setup record has its own message, and an action that names the two file options. The message makes no statement on what was opened: the list of the files read does. When the registry of a directory with a staging name was read to tell what the directory is, the message says so. |

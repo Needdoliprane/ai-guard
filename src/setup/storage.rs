@@ -268,6 +268,9 @@ pub(super) fn prepare(manifest: impl Into<SetupManifest>, path: &Path) -> Result
         parent.exclusive_child(&stage_name(&final_path))?
     };
     let result = (|| {
+        if native {
+            save(&stage, NATIVE_OIDC_SETUP_MARKER, b"")?;
+        }
         // This is retained recovery material, never a runtime credential file.
         // It is durable before the intent binds it, and is never regenerated.
         // A crash before a complete intent is retained is diagnostic-only.
