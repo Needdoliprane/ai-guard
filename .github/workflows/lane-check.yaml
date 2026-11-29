@@ -1,0 +1,149 @@
+name: Lane check
+
+# Bounded Linux check for a development lane branch, offloaded from the shared
+# development host. It runs formatting, the two feature checks and, when the lane
+# lists them in .github/lane-selectors.txt, exact test selectors only. It never runs
+# the full suite (see lot-verify.yaml) and never publishes anything.
+#
+# .github/lane-selectors.txt format, one case per line, comments start with '#':
+#   <target> <exact selector>
+# where <target> is `lib` for the library tests or the name of a tests/*.rs target.
+# The file belongs to the lane branch and is dropped at integration.
+
+on:
+  push:
+    branches: ['claude/lane-**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lane-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      AI_GUARD_BUILD_REVISION: ${{ github.sha }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUST_MIN_STACK: '8388608'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free runner disk for the test targets
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Check formatting and both feature sets, then run the listed selectors
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          receipt="$RUNNER_TEMP/lane-check-receipt.txt"
+          scratch="$(mktemp -d "$RUNNER_TEMP/lane.XXXXXXXX")"
+          export TMPDIR="$(mktemp -d /tmp/aig.XXXXXX)"
+          printf 'source_commit=%s\nsource_tree=%s\nref=%s\n' \
+            "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" "$GITHUB_REF" > "$receipt"
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          grep -Fxq 'channel = "1.99.1"' rust-toolchain.toml
+          rustc --version > "$scratch/toolchain.log" 2>&1
+          grep -Eq '^rustc 1[.]99[.]1 ' "$scratch/toolchain.log"
+
+          step() {
+            local name=$1 rc=0 start=$SECONDS
+            shift
+            "$@" > "$scratch/$name.log" 2>&1 || rc=$?
+            printf 'step=%s rc=%s seconds=%s\n' "$name" "$rc" "$((SECONDS - start))" >> "$receipt"
+            if (( rc != 0 )); then
+              grep -E '^(error|warning: unused)' "$scratch/$name.log" | sort -u | head -n 40 \
+                | sed "s/^/  $name: /" >> "$receipt" || true
+            fi
+            return "$rc"
+          }
+
+          failed=0
+          step fetch cargo fetch --locked || exit 1
+          step fmt cargo fmt --all -- --check || failed=1
+          step check_default cargo check --locked --offline --all-targets || failed=1
+          step check_sqlite_only cargo check --locked --offline --all-targets --no-default-features || failed=1
+
+          list=.github/lane-selectors.txt
+          if [[ ! -f "$list" ]]; then
+            printf 'selectors=none\n' >> "$receipt"
+            exit "$failed"
+          fi
+          targets=() ; selectors=()
+          while read -r target selector rest; do
+            [[ -z "${target:-}" || "$target" == \#* ]] && continue
+            if [[ -z "${selector:-}" || -n "${rest:-}" || ! "$target" =~ ^[A-Za-z0-9_]+$ ]]; then
+              printf 'selectors=INVALID line=%q\n' "$target $selector $rest" >> "$receipt"
+              exit 1
+            fi
+            targets+=("$target"); selectors+=("$selector")
+          done < "$list"
+          (( ${#selectors[@]} > 0 && ${#selectors[@]} <= 40 )) || { echo 'selectors=INVALID count' >> "$receipt"; exit 1; }
+          build_args=()
+          for target in $(printf '%s\n' "${targets[@]}" | sort -u); do
+            if [[ "$target" == lib ]]; then build_args+=(--lib); else build_args+=(--test "$target"); fi
+          done
+          build_rc=0
+          cargo test --locked --offline --no-run --message-format=json "${build_args[@]}" \
+            > "$scratch/build.jsonl" 2> "$scratch/build.stderr" || build_rc=$?
+          printf 'step=selector_build rc=%s\n' "$build_rc" >> "$receipt"
+          if (( build_rc != 0 )); then
+            jq -r 'select(.reason == "compiler-message" and .message.level == "error")
+              | .message.code.code // empty' "$scratch/build.jsonl" 2>/dev/null | sort -u \
+              | sed 's/^/  selector_build: /' >> "$receipt" || true
+            exit 1
+          fi
+          executable_for() {
+            local target=$1 kind=test name=$1
+            if [[ "$target" == lib ]]; then kind=lib; name=agentsandbox; fi
+            jq -ers --arg kind "$kind" --arg name "$name" \
+              '[.[] | select(.reason == "compiler-artifact" and .target.name == $name
+                and .target.kind == [$kind] and .profile.test == true and .executable != null)
+                | .executable] | unique | if length == 1 then .[0] else empty end' "$scratch/build.jsonl"
+          }
+          passed=0
+          for i in "${!selectors[@]}"; do
+            target=${targets[i]} selector=${selectors[i]}
+            log="$scratch/case-$i.log"
+            if ! exe="$(executable_for "$target")" || [[ ! -x "$exe" ]]; then
+              printf 'case=%s target=%s status=NOT_RUN reason=executable\n' "$i" "$target" >> "$receipt"
+              failed=1; continue
+            fi
+            if ! timeout 60s "$exe" "$selector" --exact --list > "$log" 2>&1 \
+                || [[ "$(grep -Fxc -- "$selector: test" "$log" || true)" != 1 ]]; then
+              printf 'case=%s target=%s status=NOT_RUN reason=selector selector=%s\n' "$i" "$target" "$selector" >> "$receipt"
+              failed=1; continue
+            fi
+            rc=0 start=$SECONDS
+            timeout --kill-after=10s 900s "$exe" "$selector" --exact --test-threads=1 > "$log" 2>&1 || rc=$?
+            if (( rc == 0 )) && grep -Fxq "test $selector ... ok" "$log" \
+                && grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then
+              printf 'case=%s target=%s status=PASS seconds=%s selector=%s\n' "$i" "$target" "$((SECONDS - start))" "$selector" >> "$receipt"
+              passed=$((passed + 1))
+            else
+              printf 'case=%s target=%s status=FAIL rc=%s seconds=%s selector=%s\n' "$i" "$target" "$rc" "$((SECONDS - start))" "$selector" >> "$receipt"
+              grep -E 'panicked at|assertion|left:|right:|Error' "$log" | head -n 12 | cut -c1-240 \
+                | sed "s/^/  case-$i: /" >> "$receipt" || true
+              failed=1
+            fi
+          done
+          printf 'passed=%s expected=%s\n' "$passed" "${#selectors[@]}" >> "$receipt"
+          exit "$failed"
+      - name: Upload the lane receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lane-check-${{ github.sha }}
+          path: ${{ runner.temp }}/lane-check-receipt.txt
+          if-no-files-found: ignore
+          retention-days: 14
