@@ -28,6 +28,8 @@ mod fresh_owned_sqlite;
 #[cfg(unix)]
 pub mod native_compose;
 #[cfg(unix)]
+mod owned_enrollment_support;
+#[cfg(unix)]
 mod session_targets;
 mod source_snapshot;
 pub use broker_run::RunCommand;
@@ -37,6 +39,9 @@ pub use fresh_owned_sqlite::{
     FreshOwnedSqliteInstallation, InitialOwnedOperator, InitialOwnedOperatorFiles,
     initialize_fresh_owned_sqlite,
 };
+#[cfg(unix)]
+#[doc(hidden)]
+pub use owned_enrollment_support::{backup_owned_tenant_store, owned_enrollment_request};
 #[cfg(unix)]
 pub use session_targets::{MAX_SESSION_TARGET_FILE_BYTES, provision_native_session_target};
 

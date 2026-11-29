@@ -100,8 +100,8 @@ mod tests {
             session_execution::{SessionExecutionTargetV1, SessionLaunchTemplateV1},
         },
         human_authority::broker_identity::{
-            BrokerEnrollmentRequestV1, BrokerIdentityBackupV1, BrokerIdentityMaintenance,
-            BrokerRevocationRequestV1, BrokerRevocationScopeV1, BrokerSelectionV1,
+            BrokerIdentityBackupV1, BrokerIdentityMaintenance, BrokerRevocationRequestV1,
+            BrokerRevocationScopeV1,
         },
         identity::{IdentityFailureV1, PrincipalRefV1},
         model::CommandSpec,
@@ -178,19 +178,15 @@ mod tests {
             not_after: chrono::DateTime<chrono::Utc>,
         ) -> Result<()> {
             let (maintenance, backup, plans) = self.maintenance(label)?;
-            maintenance.enroll(BrokerEnrollmentRequestV1 {
-                tenant_id: TENANT.into(),
-                broker: BrokerSelectionV1::Existing(broker_id),
-                authority_id: Uuid::new_v4().to_string(),
-                runtime_kind: runtime,
-                lease_seconds: 60,
-                grant_not_after: not_after.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                credential_expires_at: None,
-                gateway_origin: "http://127.0.0.1:18787".into(),
-                replace_active_grant: false,
+            maintenance.enroll(agentsandbox::operations::owned_enrollment_request(
+                TENANT,
+                broker_id,
+                runtime,
+                not_after,
+                "http://127.0.0.1:18787",
                 backup,
-                plan_dir: plans.join("plan"),
-            })?;
+                plans.join("plan"),
+            ))?;
             Ok(())
         }
 
@@ -219,25 +215,10 @@ mod tests {
         )> {
             let backups = self.root.path().join(format!("backups-{label}"));
             private_directory(&backups)?;
-            let backup = backups.join("tenant.sqlite");
-            {
-                let from = Connection::open_with_flags(
-                    &self.database,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-                )?;
-                let mut to = Connection::open(&backup)?;
-                rusqlite::backup::Backup::new(&from, &mut to)?.run_to_completion(
-                    1024,
-                    std::time::Duration::ZERO,
-                    None,
-                )?;
-                to.pragma_update(None, "journal_mode", "DELETE")?;
-            }
-            fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))?;
-            let sha256 = Sha256::digest(fs::read(&backup)?)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
+            let backup = agentsandbox::operations::backup_owned_tenant_store(
+                &self.database,
+                &backups.join("tenant.sqlite"),
+            )?;
             let plans = self.root.path().join(format!("plans-{label}"));
             private_directory(&plans)?;
             let installation = &self.installation;
@@ -259,14 +240,7 @@ mod tests {
                 .map(|token| Sha256::digest(token.as_bytes()).into())
                 .collect();
             let maintenance = BrokerIdentityMaintenance::open(prepared.bundle, digests)?;
-            Ok((
-                maintenance,
-                BrokerIdentityBackupV1 {
-                    path: backup,
-                    sha256,
-                },
-                plans,
-            ))
+            Ok((maintenance, backup, plans))
         }
 
         /// Last event of the tenant's audit chain other than the incarnation

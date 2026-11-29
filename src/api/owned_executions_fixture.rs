@@ -19,7 +19,7 @@ use crate::{
     human_authority::{
         broker_identity::{
             BrokerEnrollmentRequestV1, BrokerIdentityBackupV1, BrokerIdentityMaintenance,
-            BrokerRevocationRequestV1, BrokerRevocationScopeV1, BrokerSelectionV1,
+            BrokerRevocationRequestV1, BrokerRevocationScopeV1,
         },
         startup::HumanOwnedStartupBundle,
     },
@@ -746,33 +746,10 @@ fn private_directory(path: &Path) -> anyhow::Result<()> {
 /// Consistent single-file copy of a stopped tenant Store, with its digest,
 /// in a private directory outside every source directory.
 fn backup(root: &Path, tenant: &str, backups: &Path) -> anyhow::Result<BrokerIdentityBackupV1> {
-    let source = root.join("tenants").join(tenant).join("audit.sqlite");
-    let target = backups.join(format!("{tenant}.sqlite"));
-    {
-        let from = rusqlite::Connection::open_with_flags(
-            &source,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        let mut to = rusqlite::Connection::open(&target)?;
-        rusqlite::backup::Backup::new(&from, &mut to)?.run_to_completion(
-            1024,
-            std::time::Duration::ZERO,
-            None,
-        )?;
-        to.pragma_update(None, "journal_mode", "DELETE")?;
-    }
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        anyhow::ensure!(
-            !backups.join(format!("{tenant}.sqlite{suffix}")).exists(),
-            "fixture backup kept a SQLite sidecar"
-        );
-    }
-    let sha256 = hex::encode(Sha256::digest(fs::read(&target)?));
-    Ok(BrokerIdentityBackupV1 {
-        path: target,
-        sha256,
-    })
+    crate::operations::backup_owned_tenant_store(
+        &root.join("tenants").join(tenant).join("audit.sqlite"),
+        &backups.join(format!("{tenant}.sqlite")),
+    )
 }
 
 fn enrollment_request(
@@ -781,23 +758,17 @@ fn enrollment_request(
     backup: BrokerIdentityBackupV1,
     plan_dir: PathBuf,
 ) -> BrokerEnrollmentRequestV1 {
-    let not_after = (chrono::Utc::now() + chrono::Duration::days(30))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    BrokerEnrollmentRequestV1 {
-        tenant_id: tenant.into(),
-        broker: BrokerSelectionV1::Existing(broker_id),
-        // An owned execution broker enrolls one canonical UUID authority,
-        // the runtime authority of every launch it prepares.
-        authority_id: Uuid::new_v4().to_string(),
-        runtime_kind: BrokerRuntimeKindV1::Docker,
-        lease_seconds: 60,
-        grant_not_after: not_after,
-        credential_expires_at: None,
-        gateway_origin: GATEWAY_ORIGIN.into(),
-        replace_active_grant: false,
+    // An owned execution broker enrolls one canonical UUID authority, the
+    // runtime authority of every launch it prepares.
+    crate::operations::owned_enrollment_request(
+        tenant,
+        broker_id,
+        BrokerRuntimeKindV1::Docker,
+        chrono::Utc::now() + chrono::Duration::days(30),
+        GATEWAY_ORIGIN,
         backup,
         plan_dir,
-    }
+    )
 }
 
 fn enrolled(plan_dir: &Path, broker_id: Uuid) -> anyhow::Result<EnrolledBroker> {

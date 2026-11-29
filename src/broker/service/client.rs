@@ -106,7 +106,7 @@ pub fn encode_submit(submit: &SubmitV1) -> Result<String> {
 
 /// One request of an owned execution profile: envelope version 2, without
 /// any credential. The broker refuses it for a profile that is not owned.
-pub async fn request_owned(
+pub(super) async fn request_owned(
     root: &Path,
     profile_id: &str,
     command: BrokerCommandV1,

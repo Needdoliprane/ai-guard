@@ -581,9 +581,10 @@ async fn the_owned_client_reaches_the_launch_over_the_private_listener_without_a
     })
     .await
     .unwrap();
-    let reply = crate::broker::service::request_owned(&peer.root, PROFILE, launch(launch_id))
-        .await
-        .unwrap();
+    let reply =
+        crate::broker::service::client::request_owned(&peer.root, PROFILE, launch(launch_id))
+            .await
+            .unwrap();
     assert!(matches!(
         reply,
         BrokerReplyV1::Rejected {
@@ -602,9 +603,10 @@ async fn the_owned_client_reaches_the_launch_over_the_private_listener_without_a
             code: BrokerErrorCodeV1::Unauthorized
         }
     ));
-    let replay = crate::broker::service::request_owned(&peer.root, PROFILE, launch(launch_id))
-        .await
-        .unwrap();
+    let replay =
+        crate::broker::service::client::request_owned(&peer.root, PROFILE, launch(launch_id))
+            .await
+            .unwrap();
     assert!(matches!(
         replay,
         BrokerReplyV1::Rejected { replayed: true, .. }

@@ -17,7 +17,7 @@ mod retirement_startup;
 mod server;
 mod targets;
 mod unit_plan;
-pub use client::{BrokerClient, encode_submit, request, request_owned};
+pub use client::{BrokerClient, encode_submit, request};
 pub use client_selection::BrokerClientSelection;
 pub use preclaim::{AbandonBeforeClaimV1, PreclaimStateV1};
 pub(crate) use profile::with_legacy_target_source;
