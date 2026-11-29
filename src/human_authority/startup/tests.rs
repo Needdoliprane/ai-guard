@@ -366,10 +366,10 @@ fn native_store16_bounds_event_bytes_before_decoding_the_source_anchor() -> Resu
         )?;
         let tx = fixture.transaction()?;
         let payload = serde_json::to_string(&"x".repeat(128 * 1024))?;
-        assert_eq!(
-            tx.execute("UPDATE events SET payload=?1 WHERE seq=1", [payload])?,
-            1
-        );
+        assert_eq!(tx.execute(
+            "UPDATE events SET payload=?1 WHERE seq=1 OR kind='control.identity.human_rights.genesis'",
+            [payload],
+        )?, 2);
         assert_eq!(tx.execute(
             "UPDATE quota SET bytes=(SELECT SUM(length(CAST(payload AS BLOB))) FROM events) WHERE id=1", [],
         )?, 1);
