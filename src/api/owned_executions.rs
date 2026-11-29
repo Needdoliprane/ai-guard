@@ -88,5 +88,8 @@ fn admitted(
 }
 
 #[cfg(test)]
+#[path = "owned_executions_fixture.rs"]
+pub(super) mod fixture;
+#[cfg(test)]
 #[path = "owned_executions_tests.rs"]
 mod tests;

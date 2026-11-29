@@ -854,6 +854,49 @@ pub(crate) fn prepare_owned_gateway_fixture(
 /// Open a newly prepared test installation with its retained, validated inputs.
 #[cfg(test)]
 pub(crate) fn open_owned_gateway_fixture(path: &Path) -> Result<crate::api::GatewayState> {
+    let (bundle, credentials, material, redactor) = open_owned_fixture_bundle(path)?;
+    let tokens = material
+        .tenants
+        .into_iter()
+        .map(|tenant| (tenant.tenant_id, tenant.runner, tenant.viewer))
+        .collect();
+    crate::api::GatewayState::for_owned_human_sources(
+        bundle,
+        credentials,
+        tokens,
+        crate::policy::Policy::default(),
+        None,
+        redactor,
+    )
+}
+
+/// Open the same prepared test installation as the offline maintenance
+/// union, with the digests of its technical credentials that a new broker
+/// bearer must not collide with. The gateway must not be open meanwhile.
+#[cfg(test)]
+pub(crate) fn open_owned_maintenance_fixture(
+    path: &Path,
+) -> Result<(HumanOwnedStartupBundle, Vec<[u8; 32]>)> {
+    use sha2::{Digest, Sha256};
+    let (bundle, _credentials, material, _redactor) = open_owned_fixture_bundle(path)?;
+    let digests = material
+        .tenants
+        .iter()
+        .flat_map(|tenant| [tenant.runner.as_bytes(), tenant.viewer.as_bytes()])
+        .map(|token| Sha256::digest(token).into())
+        .collect();
+    Ok((bundle, digests))
+}
+
+#[cfg(test)]
+fn open_owned_fixture_bundle(
+    path: &Path,
+) -> Result<(
+    HumanOwnedStartupBundle,
+    PrivateFile,
+    SecretMaterial,
+    Redactor,
+)> {
     let root = Directory::open_existing(path)?;
     let preparation: Preparation = serde_json::from_slice(
         root.read_private_file("preparation.json", MAX_RECOVERY)?
@@ -886,17 +929,5 @@ pub(crate) fn open_owned_gateway_fixture(path: &Path) -> Result<crate::api::Gate
             .context("test provider missing")?
             .clone(),
     )?;
-    let tokens = material
-        .tenants
-        .into_iter()
-        .map(|tenant| (tenant.tenant_id, tenant.runner, tenant.viewer))
-        .collect();
-    crate::api::GatewayState::for_owned_human_sources(
-        bundle,
-        credentials,
-        tokens,
-        crate::policy::Policy::default(),
-        None,
-        inputs.redactor,
-    )
+    Ok((bundle, credentials, material, inputs.redactor))
 }

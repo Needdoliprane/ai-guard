@@ -236,3 +236,88 @@ async fn the_public_router_never_serves_an_execution_member_without_the_gate() -
     assert_eq!(polls.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+async fn send_complete(
+    router: &Router,
+    method: &str,
+    path: &str,
+    bearer: &str,
+) -> (StatusCode, Value) {
+    let request = axum::http::Request::builder()
+        .method(Method::from_bytes(method.as_bytes()).unwrap())
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+    let body = if method == "GET" {
+        Body::empty()
+    } else {
+        Body::from("{}")
+    };
+    let response = tokio::time::timeout(
+        Duration::from_secs(60),
+        router.clone().oneshot(request.body(body).unwrap()),
+    )
+    .await
+    .expect("an admitted execution member must answer")
+    .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 16_384)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn enrolled_owned_brokers_are_admitted_and_every_unwired_member_refuses_closed()
+-> anyhow::Result<()> {
+    let fixture = super::fixture::NativeBrokerFixture::new()?;
+    for (broker, tenant) in [
+        (&fixture.broker_a, super::fixture::TENANT_A),
+        (&fixture.broker_b, super::fixture::TENANT_B),
+    ] {
+        assert_eq!(
+            broker.enrollment["subject"]["tenant_id"], tenant,
+            "the handoff names the enrolled tenant"
+        );
+        assert_eq!(broker.enrollment["profile"], "broker_supervision_owned_v2");
+    }
+    assert_ne!(fixture.broker_a.bearer, fixture.broker_b.bearer);
+    let router = super::super::control_transport::router(fixture.state.clone());
+    for broker in [&fixture.broker_a, &fixture.broker_b] {
+        for target in targets() {
+            let method = target.operation().method();
+            let path = target.path();
+            let (status, body) = send_complete(&router, method, &path, &broker.bearer).await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{method} {path}: {body}"
+            );
+            assert_execution_refusal(
+                &body,
+                Code::OperationNotAvailable,
+                &format!("{method} {path}"),
+            );
+        }
+    }
+    // The presence profile still admits the same binding for its own scope.
+    let presence = axum::http::Request::get("/api/v1/owned/brokers/identity")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", fixture.broker_a.bearer),
+        )
+        .body(Body::empty())?;
+    let response = router.clone().oneshot(presence).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 16_384).await?;
+    let identity: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(identity["subject"]["tenant_id"], super::fixture::TENANT_A);
+    assert_eq!(
+        identity["subject"]["broker_id"],
+        fixture.broker_a.enrollment["subject"]["broker_id"]
+    );
+    Ok(())
+}
