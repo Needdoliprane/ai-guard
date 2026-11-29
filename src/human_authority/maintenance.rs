@@ -181,8 +181,11 @@ impl HumanMaintenanceViewV1 {
         {
             return Err(HumanAuthorityFailure::InvalidManifest);
         }
-        // A maintenance view holds file sources only.
-        self.configuration.validate(true)?;
+        let has_file_tenant_source = self
+            .sources
+            .iter()
+            .any(|source| source.kind == HumanSourceKindV1::TenantStore);
+        self.configuration.validate(has_file_tenant_source)?;
         let mut ids = BTreeSet::new();
         let mut namespaces = BTreeSet::new();
         let mut physical = BTreeSet::new();
