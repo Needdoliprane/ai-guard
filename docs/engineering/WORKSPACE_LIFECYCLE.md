@@ -30,7 +30,7 @@ Le responsable revalide les références et les consommateurs juste avant chaque
 
 ## Purge locale Cargo sur macOS
 
-Le [programme Rust autonome](../../tools/cargo-cache/purge-rust-cache.rs) traite des lots explicites. Depuis la racine d’un checkout, compiler l’outil sous le répertoire Git commun. Le mode worktree déduit le dépôt du chemin physique de l’exécutable.
+Le [programme Rust autonome](../../tools/cargo-cache/purge-rust-cache.rs) traite des lots explicites. Depuis la racine d’un checkout, compiler l’outil sous le répertoire Git commun. Il déduit le dépôt du chemin physique de l’exécutable.
 
 ```sh
 git_common=$(git rev-parse --path-format=absolute --git-common-dir)
@@ -59,6 +59,8 @@ Examiner le plan en lecture seule avant de lancer l’application. `--worktree-t
 ```
 
 Relancer la commande `plan` avec les mêmes listes et relever le delta d’espace libre sur le volume partagé.
+
+Pour des caches historiques du projet sous `/private/tmp/ag-v1-*/target` ou `/private/tmp/ai-guard-v1-session-cargo.*/target`, suivre les mêmes étapes en omettant `--worktree-targets`. L’outil vérifie les configurations Cargo déclarées des worktrees enregistrés et protège les destinations physiques du cache partagé.
 
 ## Garantie de non-perte avant toute fermeture (consigne mainteneur du 25 novembre 2026)
 
