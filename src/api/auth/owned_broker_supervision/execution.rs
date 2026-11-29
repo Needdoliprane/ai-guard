@@ -106,17 +106,18 @@ impl OwnedBrokerExecutionWork {
         let owned = Arc::clone(&self.identity.owned);
         let shared = Arc::clone(&self.identity.state.io);
         let tenant = Arc::clone(&self.identity.tenant.io);
-        let outcome = store_io::run(
-            shared,
-            Some(tenant),
-            store_io::Lane::Read,
-            true,
-            move || {
-                // The Arc retains the permit and the accepted usage in this
-                // actual job even if the response future is abandoned.
-                Ok(self.identity.revalidated(mutating, target))
-            },
-        )
+        // A committing member takes the control lane, so that execution
+        // writes never starve the presence heartbeats and human reads.
+        let lane = if mutating {
+            store_io::Lane::Control
+        } else {
+            store_io::Lane::Read
+        };
+        let outcome = store_io::run(shared, Some(tenant), lane, true, move || {
+            // The Arc retains the permit and the accepted usage in this
+            // actual job even if the response future is abandoned.
+            Ok(self.identity.revalidated(mutating, target))
+        })
         .await;
         let value = match outcome {
             Ok(value) => value.map_err(ExecutionCode::from_supervision)?,
