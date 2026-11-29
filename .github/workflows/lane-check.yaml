@@ -62,8 +62,12 @@ jobs:
             "$@" > "$scratch/$name.log" 2>&1 || rc=$?
             printf 'step=%s rc=%s seconds=%s\n' "$name" "$rc" "$((SECONDS - start))" >> "$receipt"
             if (( rc != 0 )); then
-              grep -E '^(error|warning: unused)' "$scratch/$name.log" | sort -u | head -n 40 \
+              # Keep compiler errors with their locations, in order, so a lane can fix them
+              # without rerunning: `error[...]` headers, `-->` locations and the source line.
+              grep -E -A4 '^error(\[E[0-9]+\])?:' "$scratch/$name.log" \
+                | grep -E '^error|^ +--> |^ *[0-9]+ \| ' | head -n 120 | cut -c1-240 \
                 | sed "s/^/  $name: /" >> "$receipt" || true
+              grep -E '^Diff in ' "$scratch/$name.log" | head -n 20 | sed "s/^/  $name: /" >> "$receipt" || true
             fi
             return "$rc"
           }
