@@ -163,16 +163,18 @@ fn the_owned_format_check_admits_only_a_native_store16() -> anyhow::Result<()> {
 /// its physical format. The same file then reopens and replays the grants.
 #[test]
 fn a_native_store16_grants_the_registry_reads_and_reopens_with_them() -> anyhow::Result<()> {
-    use crate::identity::{HumanCapabilityV1, LegacyControlRoleV1, PrincipalRefV1};
+    use crate::identity::{HumanCapabilityV1, PrincipalRefV1, TrustedControlComponentV1};
     use crate::identity_cli::{LocalProvisionInput, prepare_local_provision};
     for create in PROFILES {
         let native = create(&[TENANT])?;
         let source = native.descriptor.source_id;
         let namespace = native.descriptor.durable_namespace_id.to_string();
-        let actor = PrincipalRefV1::LegacyControl {
-            credential_id: format!("store16-open-fixture:namespace:{namespace}"),
-            role: LegacyControlRoleV1::Runner,
-        };
+        // The declared installer of this installation, as the native
+        // initial operator records it; never a credential.
+        let actor = PrincipalRefV1::trusted_control(
+            native.descriptor.installation_id,
+            TrustedControlComponentV1::Installer,
+        );
         let secret = "a".repeat(64);
         let provision = prepare_local_provision(LocalProvisionInput {
             namespace: &namespace,
@@ -277,17 +279,19 @@ struct Operator {
 impl Operator {
     fn provision(create: fn(&[&str]) -> anyhow::Result<Native>) -> anyhow::Result<Self> {
         use crate::identity::{
-            HumanCapabilityV1, IdentityChangeV1, LegacyControlRoleV1, PrincipalRefV1,
+            HumanCapabilityV1, IdentityChangeV1, PrincipalRefV1, TrustedControlComponentV1,
         };
         use crate::identity_cli::{LocalProvisionInput, prepare_local_provision};
         use sha2::{Digest, Sha256};
         let native = create(&[TENANT])?;
         let source = native.descriptor.source_id;
         let namespace = native.descriptor.durable_namespace_id.to_string();
-        let actor = PrincipalRefV1::LegacyControl {
-            credential_id: format!("store16-open-fixture:namespace:{namespace}"),
-            role: LegacyControlRoleV1::Runner,
-        };
+        // The declared installer of this installation, as the native
+        // initial operator records it; never a credential.
+        let actor = PrincipalRefV1::trusted_control(
+            native.descriptor.installation_id,
+            TrustedControlComponentV1::Installer,
+        );
         let secret = "a".repeat(64);
         let provision = prepare_local_provision(LocalProvisionInput {
             namespace: &namespace,
