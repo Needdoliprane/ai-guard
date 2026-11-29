@@ -17,6 +17,7 @@ use crate::{
         BrokerRegistryFailureV1,
         owned_reservation::{
             OwnedReservationRefusalV1 as Refusal, OwnedSettlementEvidenceV1,
+            OwnedSettlementPresenterV1, OwnedSettlementProvenanceV1,
             OwnedSupervisedReservationResultV1,
         },
         owned_supervision::OwnedSupervisionErrorCodeV2 as Code,
@@ -698,4 +699,120 @@ fn native_store15_owned_transition_refusals_leave_the_head_unchanged() {
         Refusal::SupervisionInactive
     );
     assert_eq!(head(setup.native.bundle()), reopened);
+}
+
+/// H2: a worker reserved but never prepared under an inactive execution
+/// authority (after a restart) is settled by its broker incarnation, which
+/// replaces the authority-only `CancelReserved`; the new incarnation's native
+/// activation then succeeds.
+#[test]
+fn native_store15_reserved_worker_settles_after_restart() {
+    let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let worker = reserved.admission.worker.clone().unwrap();
+    setup.native.reopen();
+    let cancel = seed::mutation(&worker, WorkerTransitionV1::CancelReserved);
+    let before = head(setup.native.bundle());
+    assert_eq!(
+        setup
+            .transition_for_test(setup.broker.token, &cancel)
+            .unwrap()
+            .unwrap_err(),
+        Refusal::SupervisionInactive
+    );
+    assert_eq!(head(setup.native.bundle()), before);
+    let settled = setup
+        .settle_for_test(
+            setup.broker.token,
+            &settlement(&worker, OwnedSettlementEvidenceV1::Absent),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.worker.state, WorkerStateV1::Cancelled);
+    assert!(!settled.worker.quota_held);
+    setup.native.activate();
+}
+
+/// The latest supervision record of `worker_id` in tenant A.
+fn latest_record(setup: &OwnedReservationSetupForTest, worker_id: &str) -> (i64, Record) {
+    let db = setup.native.store("A").db.lock().unwrap();
+    let (seq, payload): (i64, String) = db
+        .query_row(
+            "SELECT e.seq,e.payload FROM worker_mutations m JOIN events e ON e.seq=m.event_seq
+             WHERE m.worker_id=?1 ORDER BY m.event_seq DESC LIMIT 1",
+            [worker_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let event: crate::model::Event = serde_json::from_str(&payload).unwrap();
+    (seq, admission_codec::record_from(&event.data).unwrap())
+}
+
+/// d: revoking the broker settles, in the revocation's transaction, its
+/// never-claimed reserved worker (declared by the revocation, `absent`
+/// evidence) and leaves a prepared worker held; both survive a reopen.
+#[test]
+fn native_store15_revocation_settles_reserved_workers_only() {
+    let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let authority = setup.broker.grant.authorities[0].authority_id.clone();
+    let admission = setup.native.seed_decision(&authority);
+    setup
+        .native
+        .session_grant(&admission.launch.session_id, 1, true);
+    let second = setup
+        .reserve_for_test(&owned_request(setup.request.subject.clone(), admission))
+        .admission
+        .worker
+        .unwrap();
+    let prepared = transition(&setup, &second, WorkerTransitionV1::Prepare);
+    setup.revoke_for_test(Revocation::GrantRevoked);
+
+    let worker_id = reserved
+        .admission
+        .worker
+        .as_ref()
+        .unwrap()
+        .worker_id
+        .clone();
+    let (settlement_seq, record) = latest_record(&setup, &worker_id);
+    let Input::OwnedSettlement(settled) = &record.input else {
+        panic!("the reserved worker's latest record is not its settlement");
+    };
+    let (revoke_operation, revoke_seq): (String, i64) = setup
+        .native
+        .store("A")
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT operation_id,event_seq FROM broker_registry_operations
+             WHERE broker_id=?1 ORDER BY event_seq DESC LIMIT 1",
+            [&setup.broker.grant.broker_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        settled.presenter,
+        OwnedSettlementPresenterV1::Revocation {
+            operation_id: revoke_operation,
+            event_seq: revoke_seq,
+        }
+    );
+    assert!(revoke_seq < settlement_seq);
+    assert_eq!(settled.request.evidence, OwnedSettlementEvidenceV1::Absent);
+    assert_eq!(
+        settled.request.provenance,
+        OwnedSettlementProvenanceV1::Declared
+    );
+    let check = |setup: &OwnedReservationSetupForTest| {
+        let db = setup.native.store("A").db.lock().unwrap();
+        let settled = load_worker(&db, &worker_id).unwrap().unwrap();
+        assert_eq!(settled.state, WorkerStateV1::Cancelled);
+        assert!(!settled.quota_held);
+        let held = load_worker(&db, &prepared.worker_id).unwrap().unwrap();
+        assert_eq!(held.state, WorkerStateV1::Preparing);
+        assert!(held.quota_held);
+    };
+    check(&setup);
+    setup.native.reopen();
+    check(&setup);
 }

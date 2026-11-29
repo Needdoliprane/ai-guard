@@ -470,9 +470,18 @@ Pas encore disponible : le producteur de la décision initiale
 (`security.decision`), la liaison au matériel du lancement et à son gabarit,
 les sources Store16 et les sources MySQL owned 14/15, que ce lot
 n'implémente pas. Une source SQLite 14 est refusée (`FormatNotAdmitted`) :
-SQLite 14 sort du produit. Le solde d'un worker dont l'incarnation de broker
-ne peut plus se présenter (broker révoqué, grant ultérieur), par un opérateur
-ou lors de la révocation elle-même, attend une décision. Tant que le lot identité ne sait pas revérifier
+SQLite 14 sort du produit.
+
+Un grant renouvelé est une nouvelle incarnation, qui ne reprend jamais un
+worker ; seuls une révocation ou un solde par un opérateur libèrent les
+workers de l'incarnation précédente. La révocation d'un broker solde, dans sa
+propre transaction, ses workers réservés jamais réclamés : ils n'ont aucun
+objet runtime, donc la révocation (son opération et son événement) les
+déclare `absent`. Ses workers qui peuvent détenir un objet runtime (en
+préparation, incertains, créés) restent retenus jusqu'au solde, avec preuve,
+par un opérateur nominatif ; ce solde n'est pas encore disponible.
+
+Tant que le lot identité ne sait pas revérifier
 que la session OIDC d'un initiateur reste admise, sous le plafond
 enregistré au lancement, une session dont le propriétaire est une identité
 OIDC est refusée : la réservation répond `LaunchClosed` et le premier claim

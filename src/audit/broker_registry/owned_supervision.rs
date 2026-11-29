@@ -848,7 +848,13 @@ impl Store {
         self.owned_source(&tx, &facts)?;
         require_checked_schema(&tx)?;
         let clock = capture_control_time(&tx)?;
+        let revocation = matches!(&change, Change::Revoke { .. });
         let result = self.persist_broker_change_checked(&tx, &clock, change, None)?;
+        // G05/E3 (d): a first revocation settles its broker's never-claimed
+        // reserved workers in this same transaction.
+        if revocation && !result.replayed {
+            self.settle_revoked_reservations(&tx, &access, &result, clock.at())?;
+        }
         self.commit_authorized(tx, &clock)?;
         Ok(result)
     }

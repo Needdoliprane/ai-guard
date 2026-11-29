@@ -446,9 +446,17 @@ execution set and remain `NOT_RUN` over HTTP.
 Not available yet: the initial-decision producer (`security.decision`), the
 binding to the launch material and its template, Store16 sources, and MySQL
 owned 14/15 sources, which this lot does not implement. A SQLite 14 source is
-refused (`FormatNotAdmitted`): SQLite 14 leaves the product. Settling a
-worker whose broker incarnation can no longer present (revoked broker, later
-grant), by an operator or at the revocation itself, awaits a decision.
+refused (`FormatNotAdmitted`): SQLite 14 leaves the product.
+
+A renewed grant is a new incarnation, which never takes a worker over; only
+a revocation or an operator settlement releases the earlier incarnation's
+workers. Revoking a broker settles, in the revocation's own transaction, its
+never-claimed reserved workers: they have no runtime object, so the
+revocation (its operation and event) declares them `absent`. Its workers
+that may hold a runtime object (preparing, in doubt, created) stay held until
+a nominative operator settles them with evidence; that settlement is not
+available yet.
+
 Until the identity lot can re-check that an OIDC initiator's session is
 still admitted, with the ceiling recorded at launch, a session whose owner
 is an OIDC identity is refused: the reservation answers `LaunchClosed` and

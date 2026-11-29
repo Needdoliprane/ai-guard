@@ -11,8 +11,7 @@ use crate::audit::{
     supervision_genesis,
 };
 use crate::broker_registry::owned_reservation::{
-    OwnedReservationAttributionV1, OwnedSettlementPresenterV1, OwnedSettlementV1,
-    OwnedSupervisedReservationRequestV1,
+    OwnedReservationAttributionV1, OwnedSettlementV1, OwnedSupervisedReservationRequestV1,
 };
 use crate::control::session_control::LegacyNamedImportObservationRequestV1;
 use std::collections::BTreeSet;
@@ -1001,18 +1000,17 @@ impl Replay {
                     parent.attempt.attempt_id == request.attempt_id
                         && parent.revision == request.expected_revision,
                 )?;
-                // Only the reservation's broker incarnation presents it.
+                // Only the reservation's broker, or its revocation, presents it.
                 let (_, reservation) = owned_admission::worker_attribution(db, parent)?
                     .ok_or(ControlFailure::InvalidRequest)?;
                 let (_, _, attribution) = reservation.owned_admission()?;
-                let OwnedSettlementPresenterV1::Broker {
-                    broker_id,
-                    incarnation_id,
-                } = &settlement.presenter;
-                invalid(
-                    broker_id == &attribution.broker_id
-                        && incarnation_id == &attribution.incarnation_id,
+                owned_admission::require_settlement_presenter(
+                    db,
+                    settlement,
+                    attribution,
+                    stored.seq,
                 )?;
+                owned_admission::require_presenter(settlement, parent)?;
                 let legacy = record
                     .worker_record
                     .as_ref()
@@ -1795,6 +1793,7 @@ impl Store {
                 )?;
                 owned_admission::worker_attribution(tx, &worker)?
                     .ok_or(ControlFailure::Conflict)?;
+                owned_admission::require_presenter(settlement, &worker)?;
                 worker_transition::settle_unclaimed(&mut worker, request.evidence)?;
                 Ok(Some(ControlRecord {
                     version: 1,

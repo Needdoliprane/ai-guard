@@ -17,7 +17,10 @@ use super::*;
 use crate::{
     broker_registry::{
         BrokerIdentityV1, BrokerRegistryFailureV1, BrokerRuntimeKindV1, BrokerV1,
-        owned_reservation::{OwnedReservationAttributionV1, admits_sqlite_reservation},
+        owned_reservation::{
+            OwnedReservationAttributionV1, OwnedSettlementEvidenceV1, OwnedSettlementPresenterV1,
+            OwnedSettlementProvenanceV1, OwnedSettlementV1, admits_sqlite_reservation,
+        },
         owned_supervision::OwnedSourceFormatV2,
     },
     identity::{
@@ -300,6 +303,65 @@ pub(in crate::audit) fn require_current(
     let grant = current_session_grant(db, tenant, &attribution.session_id)?
         .ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
     require_initiator(db, tenant, &grant)
+}
+
+/// What a settlement presenter may settle. The attributed broker incarnation
+/// settles any never-claimed worker its evidence admits; a revocation only a
+/// reserved worker (no CreateIssued, hence no runtime object), with `absent`
+/// evidence it declares.
+pub(in crate::audit) fn require_presenter(
+    settlement: &OwnedSettlementV1,
+    worker: &WorkerV1,
+) -> anyhow::Result<()> {
+    match &settlement.presenter {
+        OwnedSettlementPresenterV1::Broker { .. } => Ok(()),
+        OwnedSettlementPresenterV1::Revocation { .. } => {
+            invalid(
+                settlement.request.evidence == OwnedSettlementEvidenceV1::Absent
+                    && settlement.request.provenance == OwnedSettlementProvenanceV1::Declared,
+            )?;
+            conflict(
+                worker.state == WorkerStateV1::Reserved
+                    && worker.attempt.create_operation_id.is_none(),
+            )
+        }
+    }
+}
+
+/// The settlement presenter is the reservation's broker: its authenticated
+/// incarnation, or a revocation of that broker recorded before `before_seq`
+/// (its registry operation at that event, whose result is revoked).
+pub(in crate::audit) fn require_settlement_presenter(
+    db: &Connection,
+    settlement: &OwnedSettlementV1,
+    attribution: &OwnedReservationAttributionV1,
+    before_seq: i64,
+) -> anyhow::Result<()> {
+    match &settlement.presenter {
+        OwnedSettlementPresenterV1::Broker {
+            broker_id,
+            incarnation_id,
+        } => invalid(
+            broker_id == &attribution.broker_id && incarnation_id == &attribution.incarnation_id,
+        ),
+        OwnedSettlementPresenterV1::Revocation {
+            operation_id,
+            event_seq,
+        } => {
+            invalid(*event_seq < before_seq)?;
+            let row: Option<(String, String)> = db
+                .query_row(
+                    "SELECT broker_id,result_json FROM broker_registry_operations
+                     WHERE operation_id=?1 AND event_seq=?2",
+                    params![operation_id, event_seq],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let (broker_id, result) = row.ok_or(ControlFailure::InvalidRequest)?;
+            let broker: BrokerV1 = serde_json::from_str(&result)?;
+            invalid(broker_id == attribution.broker_id && broker.revoked)
+        }
+    }
 }
 
 /// The owned attribution of `worker_id`, presented by the engaged broker and

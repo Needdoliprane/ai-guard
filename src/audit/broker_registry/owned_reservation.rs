@@ -45,9 +45,10 @@ use crate::{
     broker_registry::{
         owned_reservation::{
             OWNED_RESERVATION_PROFILE_V1, OWNED_RESERVATION_VERSION_V1,
-            OwnedReservationAttributionV1, OwnedReservationRefusalV1 as Refusal,
-            OwnedReservationSubjectV1, OwnedSettlementPresenterV1, OwnedSettlementRequestV1,
-            OwnedSettlementV1, OwnedSupervisedReservationRequestV1,
+            OWNED_SETTLEMENT_VERSION_V1, OwnedReservationAttributionV1,
+            OwnedReservationRefusalV1 as Refusal, OwnedReservationSubjectV1,
+            OwnedSettlementEvidenceV1, OwnedSettlementPresenterV1, OwnedSettlementProvenanceV1,
+            OwnedSettlementRequestV1, OwnedSettlementV1, OwnedSupervisedReservationRequestV1,
             OwnedSupervisedReservationResultV1, admits_sqlite_reservation,
         },
         owned_supervision::{
@@ -466,6 +467,62 @@ impl Store {
                 Ok(result)
             },
         ))
+    }
+
+    /// G05/E3 (d): in the revocation's own transaction, settle every
+    /// never-claimed reserved worker of the revoked broker that holds quota.
+    /// A reserved worker has no runtime object, so its `absent` evidence
+    /// follows from its state; the revocation (its operation and event)
+    /// declares the settlement. A worker that may hold a runtime object
+    /// (preparing, in doubt, created) stays held: only its broker incarnation
+    /// or a nominative operator settles it, with evidence.
+    pub(in crate::audit) fn settle_revoked_reservations(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: &HumanSourceAccess<'_>,
+        revocation: &crate::broker_registry::BrokerMutationResultV1,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        let mut statement =
+            tx.prepare("SELECT snapshot_json FROM workers WHERE quota_held=1 ORDER BY worker_id")?;
+        let snapshots = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for snapshot in snapshots {
+            let worker: crate::control::WorkerV1 = serde_json::from_str(&snapshot)?;
+            if worker.state != crate::control::WorkerStateV1::Reserved
+                || worker.attempt.create_operation_id.is_some()
+                || worker.attempt.start_operation_id.is_some()
+            {
+                continue;
+            }
+            let Some((_, record)) = owned_admission::worker_attribution(tx, &worker)? else {
+                continue;
+            };
+            let (_, _, attribution) = record.owned_admission()?;
+            if attribution.broker_id != revocation.broker.broker_id {
+                continue;
+            }
+            let settlement = OwnedSettlementV1 {
+                request: OwnedSettlementRequestV1 {
+                    version: OWNED_SETTLEMENT_VERSION_V1,
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    worker_id: worker.worker_id.clone(),
+                    attempt_id: worker.attempt.attempt_id.clone(),
+                    expected_revision: worker.revision,
+                    evidence: OwnedSettlementEvidenceV1::Absent,
+                    provenance: OwnedSettlementProvenanceV1::Declared,
+                    observed_at: crate::broker_registry::format_time(at),
+                },
+                presenter: OwnedSettlementPresenterV1::Revocation {
+                    operation_id: revocation.receipt.operation_id.clone(),
+                    event_seq: revocation.receipt.audit_seq,
+                },
+            };
+            self.settle_unclaimed_in(tx, access, &settlement)?;
+        }
+        Ok(())
     }
 
     /// Reopen an owned execution by the `start_operation_id` of its consumed

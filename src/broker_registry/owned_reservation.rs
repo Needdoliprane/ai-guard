@@ -374,6 +374,13 @@ pub enum OwnedSettlementPresenterV1 {
         broker_id: String,
         incarnation_id: String,
     },
+    /// The revocation of the attributed broker, in its own transaction: its
+    /// operation and event. It settles only a reserved worker, which has no
+    /// runtime object, with `absent` evidence `declared` by the revocation.
+    Revocation {
+        operation_id: String,
+        event_seq: i64,
+    },
 }
 
 /// The durable settlement input: the request and its recorded presenter.
