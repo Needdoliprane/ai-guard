@@ -1,4 +1,4 @@
-# r9 delta re-review fixes on 24d38585 (format refusal, startup/expiry closes, byte oracle). Dropped at integration.
+# r9 delta re-check fixes on 7cb1b0a4 (debt shares, unattributed, OIDC preparation binding). Dropped at integration.
 lib audit::authentication::budget::tests::record_partitions_preserve_terminal_and_replay_across_two_handles
 lib audit::authentication::budget::tests::a_full_tenant_part_still_closes_each_admitted_session
 lib audit::authentication::budget::tests::competing_handles_cannot_overallocate_record_or_byte_partitions
@@ -67,4 +67,10 @@ lib api::oidc::gateway::admission_tests::owned_admission_tests::owned_startup_cl
 lib api::oidc::gateway::admission_tests::owned_admission_tests::an_expired_owned_session_is_closed_by_the_next_admission_of_its_tenant
 lib api::oidc::gateway::admission_tests::owned_admission_tests::an_owned_logout_past_its_bounded_wait_owes_a_write_gate_busy_close
 lib api::oidc::gateway::admission_tests::owned_admission_tests::owned_status_is_refused_and_never_reaps_an_owned_session
-lib api::oidc::gateway::admission_tests::owned_admission_tests::the_close_debt_gate_follows_the_charged_tenant_and_its_latches
+lib api::oidc::gateway::admission_tests::owned_admission_tests::the_close_debt_gate_follows_the_charged_tenant_and_its_share
+lib api::oidc::gateway::admission_tests::owned_admission_tests::an_unread_charged_tenant_never_holds_back_every_tenant
+lib api::oidc::gateway::admission_tests::owned_admission_tests::an_oidc_preparation_belongs_to_its_session_and_never_outlives_it
+lib audit::egress::fixtures::identity_markers_tests::owned_store15_session_prepare_is_durable_idempotent_and_fenced
+lib api::human_sources::journal_tests::owned_admin_reads::owned_sources_serve_the_summary_memberships_and_configuration
+human_admin_api configuration_lists_kinds_and_modes_never_addresses_or_paths
+lib audit::session_message::composition_tests::composition_delivers_two_turns_then_stop_closes_right_and_channel
