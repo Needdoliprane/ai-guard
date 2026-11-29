@@ -9159,6 +9159,31 @@ fn gateway_files_without_setup_records_name_the_file_options() {
     ]);
     assert_eq!(report["tenants"]["correspondence"], "match");
 
+    let native = scenario.path("native-local");
+    let initialized = scenario.product([
+        "human-sources",
+        "initialize-native",
+        "--output-dir",
+        arg(&native),
+        "--tenant-id",
+        "local",
+    ]);
+    assert_eq!(initialized.code, Some(0));
+    let directory_report = scenario.diagnose(["--installation-dir", arg(&native), "--json"]);
+    assert_eq!(directory_report.code, 3);
+    let directory_report = directory_report.json();
+    let action = text_of(finding(&directory_report, "layout.unrecognized"), "action");
+    assert!(
+        action.contains("--tenants-file FILE") && action.contains("--oidc-config FILE only if"),
+        "the registry can be inspected independently of OIDC: {action}"
+    );
+    let registry = native.join("tenants.json");
+    let inspected = scenario.diagnose(["--tenants-file", arg(&registry), "--json"]);
+    assert_eq!(inspected.code, 0);
+    let inspected = inspected.json();
+    assert_eq!(inspected["tenants"]["registry"][0]["id"], "local");
+    assert_eq!(inspected["mode"]["files_read_for_content"], json!(["tenant_registry"]));
+
     // The directory given together with the two options: the files are read
     // through the options. The message about the directory says nothing of
     // what was opened: the list of the files read does.
