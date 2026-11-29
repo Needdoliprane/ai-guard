@@ -106,6 +106,8 @@ partir du matériel de lancement, les transitions, arms, claims,
 helpers, l'export, les événements et l'activité fournisseur. La cible
 de lancement V2 est un enregistrement de catalogue sans DDL.
 
+Sur la restauration, le mainteneur tranche : « pas de rétro-compatibilité, on avance ; le logiciel n'est pas distribué ; tu peux faire sauter les bases pour avancer ». Aucune compatibilité n'est due entre builds de développement. Le protocole successoral de remise en service d'une copie SQLite restaurée, proposé dans `G06_OWNED_SQLITE_RESTORE_PROPOSAL.md`, n'est pas retenu pour la V1, qui livre la sauvegarde vérifiée. Les bases locales de développement et de recette sont jetables et peuvent être remises à zéro. Les secrets, configurations privées et preuves conservent leur périmètre.
+
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.
