@@ -36,7 +36,7 @@ n'atteint l'attachement.
 |---|---|---|---|
 | A. Observation du workspace | Le client Kubernetes vérifie les deux ancrages de namespace avant et après le GET d’un PVC nommé. | `kubernetes inspect-workspace` lit un PVC choisi par l’opérateur. `kubernetes session observe-workspace` utilise l’UID du PVC confirmé d’une réservation R2. | Les sélections historiques d’inspection s’appliquent à leur source documentée. |
 | B. Mécanismes purs (internes à la crate) | Rendu exact de la requête de Pod V2, projection de la réponse admise, parseur exact d'observation, enregistrements du journal. | Code de la crate seulement. | Sélection historique PASS sur sa source ; mécanismes plus larges et cluster non qualifiés par la sélection 45179db |
-| C. Cycle de vie avant effet | Chaîne de rétention du journal, confirmation HTTP vivante et réouverture, abandon avant tout effet, reprise par un successeur et rejeu du reçu. | HTTP broker R2 et commandes `kubernetes session prepare`, `status`, `abandon` pour schémas11–13. Le port broker natif Source17 reste indisponible. Le rapport de réconciliation runtime reste interne. | Raccords R2 et CLI : NOT_RUN ; les sélections historiques restent liées à leur source |
+| C. Cycle de vie avant effet | Chaîne de rétention du journal, confirmation HTTP vivante et réouverture, abandon avant tout effet, reprise par un successeur et rejeu du reçu. | HTTP broker R2 et commandes `kubernetes session prepare`, `status`, `abandon` pour schémas11–13. Le port broker owned natif est en source (section 12). Le rapport de réconciliation runtime reste interne. | Raccords R2 et CLI : NOT_RUN ; les sélections historiques restent liées à leur source |
 | D. Mécanismes d'effet (fermés) | CREATE retenu des octets exacts, PATCH de levée du gate avec opérations JSON-Patch `test`, DELETE avec précondition d'UID ; attachement S2b limité au préambule. | Une garde scellée dont la seule implémentation existe dans les tests, liée à un listener loopback possédé. Aucun chemin du produit n'atteint un effet. | Quatre contrats attach PASS sur 1e30e5e puis sur 45179db ; autres sélections liées à leur source ; effets réels et cluster NOT_RUN |
 | Mode d'attente worker S2b | `ai-guard-provider` sélectionne le mode fixe avant le parcours fournisseur. Il échange Hello/Ready, puis refuse tout octet supplémentaire. | Uniquement l'entrée du mode d'attente du binaire existant ; aucun lanceur de session. | Sept cas stdio du binaire normal PASS sur 1e30e5e puis sur 45179db ; image worker et cluster NOT_RUN |
 | E. Raccords et qualification manquants | Demandes typées R1–R11 au propriétaire du contrôle ; ce plan Docker Desktop. | — | non commencé |
@@ -114,8 +114,9 @@ qu'une réconciliation est nécessaire.
   vérifications de correspondance exacte avec la requête de Pod retenue avant
   de produire une cible typée, non duplicable. L'acceptation HTTP n'est ni un
   état `Running` observé, ni une preuve indépendante de l'identité du Namespace,
-  du cluster ou des droits RBAC. L'exécution en production et le chemin broker
-  natif Source17 restent indisponibles.
+  du cluster ou des droits RBAC. L'exécution en production reste indisponible ;
+  le port broker owned natif (section 12) existe en source, sans qualification
+  sur un cluster.
 - **Chaîne d'effets.** CREATE (retenu derrière le gate), levée du gate,
   attachement, démarrage et arrêt exigent chacun une preuve centrale distincte
   qui n'existe pas encore. « Autorisé à créer un Pod » ne signifie jamais
@@ -441,7 +442,8 @@ du contrôle.
   de l'empreinte de la requête et de l'UID du claim.
 - **R2** : les routes broker et la confirmation vivante ont désormais un
   appelant avant effet pour schémas11–13 en source (section 12, tests NOT_RUN).
-  Le port broker authentifié/transaction natif Source17 reste à implémenter.
+  Le port broker owned natif et sa revalidation en une transaction sont en
+  source (section 12) ; leur qualification sur un cluster reste ouverte.
 - **R3** : une échéance durable armée avant la levée d'un gate, indépendante
   de la CLI.
 - **R4** : les trames après le `Ready` du mode d'attente (handoff, démarrage,
@@ -728,14 +730,23 @@ par le runtime reste ouverte.
 `prepare`, `status` et `abandon` couvrent le cycle de réservation avant effet
 avec le registre existant des schémas 11 à 13. `observe-workspace` lit le PVC
 exact par GET HTTPS après confirmation du premier CREATE par le Store.
-Sur un Store SQLite natif owned (Store15 ou Store16), ces routes sont refusées
-avant le corps HTTP avec `session_lifecycle_native17_unavailable`. Le catalogue
-natif contient les tables de réservation V2 mais aucun registre d'effets, le
-grant broker owned refuse une autorité Kubernetes, les entrées de session
-n'acceptent que les schémas 11 à 13 et un Store natif n'a pas encore d'autorité
-d'exécution active. Le port de ces opérations vers l'identité broker owned,
-avec source, grant, politique et réservation revalidés dans une même
-transaction du tenant, attend une décision sur ces capacités. Un `runner` partagé
+Sur un Store SQLite natif owned, ces routes R2 restent refusées avant le corps
+HTTP avec `session_lifecycle_native17_unavailable`. Le broker owned emploie son
+propre port sur le transport de contrôle,
+`/control/api/v1/owned/brokers/kubernetes/` : `session-reservation-protocol`,
+`session-reservations` puis, par réservation, l'observation, `confirmations`,
+`effects` (réclamation et état), `effect-results`, `terminals` et
+`settlements`. Les corps de requête et de réponse, les reçus et les règles de
+rejeu sont ceux de R2. Le gateway authentifie le bearer du broker owned avant
+toute lecture du corps. Chaque opération authentifie ensuite de nouveau ce même
+bearer et revalide la source retenue, le grant, la politique du tenant et la
+réservation dans une même transaction du tenant, puis écrit son événement
+d'audit avec sa projection avant de répondre. Un Store natif neuf est créé avec
+les registres de réservation et d'effets ; un grant owned peut porter une
+autorité Kubernetes ; le gateway active l'autorité d'exécution native au
+démarrage seulement si aucune exécution antérieure n'est en suspens. L'abandon
+et la reprise par un successeur ne sont pas encore sur le port owned, et une
+source Store16 refuse toujours le démarrage owned. Un `runner` partagé
 n'est pas une identité broker ou cloud de remplacement. L'exécution en
 production reste indisponible. Aucune commande ci-dessous ne crée de Pod, ne
 lève de gate, n'attache de flux ou n'exécute de client IA.

@@ -34,7 +34,7 @@ no TCP/TLS proof. No product session path reaches the attach.
 |---|---|---|---|
 | A. Workspace observation | The Kubernetes client checks both namespace anchors before and after the GET of a named PVC. | `kubernetes inspect-workspace` reads an operator-selected PVC. `kubernetes session observe-workspace` uses the confirmed PVC UID from an R2 reservation. | Historical inspection selections apply to their recorded source. |
 | B. Pure mechanics (crate-internal) | Exact V2 Pod request renderer, admitted-response projection, exact observation parser, journal records. | Crate code only. | Historical selection PASS on its own source; wider mechanics and cluster not qualified by the 45179db targeted run |
-| C. Before-effect lifecycle | Journal retention chain, live HTTP confirmation and reopen, abandonment before any effect, successor recovery and receipt replay. | R2 broker HTTP and `kubernetes session prepare`, `status`, `abandon` for schema11–13. Native Source17 broker port remains unavailable. The separate runtime reconciliation helper remains internal. | R2 bindings and CLI: NOT_RUN; historical mechanics selections remain attached to their own source |
+| C. Before-effect lifecycle | Journal retention chain, live HTTP confirmation and reopen, abandonment before any effect, successor recovery and receipt replay. | R2 broker HTTP and `kubernetes session prepare`, `status`, `abandon` for schema11–13. The native owned broker port is in source (section 12). The separate runtime reconciliation helper remains internal. | R2 bindings and CLI: NOT_RUN; historical mechanics selections remain attached to their own source |
 | D. Effect mechanics (closed) | Held CREATE of the exact bytes, gate-release PATCH with JSON-Patch `test` operations, DELETE with a UID precondition; S2b preamble-only attach. | A sealed guard whose only implementation exists in tests and is bound to an owned loopback listener. No product path reaches an effect. | Four attach contracts PASS on 1e30e5e and again on 45179db; other selections remain source-specific; real effects and cluster NOT_RUN |
 | S2b worker waiting mode | `ai-guard-provider` dispatches the fixed mode before the provider path. It exchanges Hello/Ready, then refuses any further byte. | The existing binary's waiting-mode entry only; no session launcher. | Seven normal-binary stdio cases PASS on 1e30e5e and again on 45179db; worker image and cluster NOT_RUN |
 | E. Missing seams and qualification | Typed requests R1–R11 to the control owner; this Docker Desktop plan. | — | not started |
@@ -105,8 +105,8 @@ session. The journal is evidence; a refusal means reconciliation is needed.
   correspondence checks against the retained Pod request before a typed,
   non-duplicable target can be produced. HTTP acceptance is not an observed
   `Running` state or independent proof of Namespace identity, cluster identity
-  or RBAC. Production execution and the native Source17 broker path remain
-  unavailable.
+  or RBAC. Production execution remains unavailable; the native owned broker
+  port (section 12) exists in source and is not qualified on a cluster.
 - **Effect chain.** CREATE (held behind the gate), release, attach, start and
   stop each need a separate central proof that does not exist yet. "Allowed to
   create a Pod" never means "allowed to start it".
@@ -407,7 +407,8 @@ items below remain open. This guide makes no new control decision.
   digest and of the claim UID.
 - **R2**: broker HTTP routes and live confirmation now have a pre-effect
   caller for schema11–13 in source (section 12, tests NOT_RUN). The native
-  Source17 authenticated broker/transaction port remains to implement.
+  owned broker port and its one-transaction revalidation are in source
+  (section 12); their qualification on a cluster remains open.
 - **R3**: a durable deadline armed before a gate release, independent of the
   CLI.
 - **R4**: the frames after the waiting-mode `Ready` (handoff, start, declared
@@ -670,14 +671,22 @@ protection before runtime persistence remains open.
 `prepare`, `status` and `abandon` cover the pre-effect reservation lifecycle
 using the existing schema 11–13 ledger. `observe-workspace` reads the exact
 PVC by HTTPS GET after the Store confirms the first CREATE.
-On an owned native SQLite store (Store15 or Store16) these routes are refused
-before the HTTP body with `session_lifecycle_native17_unavailable`. The native
-catalog holds the V2 reservation tables but no effect ledger, the owned broker
-grant refuses a Kubernetes authority, the session entries accept only schemas
-11–13 and a native store has no active execution authority yet. Porting these
-operations to the owned broker identity, with source, grant, policy and
-reservation revalidated in one tenant transaction, awaits a decision on these
-capabilities. A shared `runner` is not a substitute
+On an owned native SQLite store these R2 routes stay refused before the HTTP
+body with `session_lifecycle_native17_unavailable`. The owned broker uses its
+own port on the control transport, `/control/api/v1/owned/brokers/kubernetes/`:
+`session-reservation-protocol`, `session-reservations` and, per reservation,
+the observation, `confirmations`, `effects` (claim and state),
+`effect-results`, `terminals` and `settlements`. Request and response bodies,
+receipts and replay rules are those of R2. The gateway authenticates the owned
+broker bearer before reading any body. Each operation then authenticates the
+same bearer again and revalidates the retained source, the grant, the tenant
+policy and the reservation in one tenant transaction, and writes its audit
+event with its projection before answering. A new native store is created with
+both the reservation and the effect ledgers; an owned grant may hold one
+Kubernetes authority; the gateway activates the native execution authority at
+startup only when no earlier execution is outstanding. Abandonment and
+successor recovery are not on the owned port yet, and a Store16 source still
+refuses the owned startup. A shared `runner` is not a substitute
 broker or cloud identity. Production execution remains unavailable. None of the
 commands below creates a Pod, releases a gate, attaches a stream or executes
 an AI client.
