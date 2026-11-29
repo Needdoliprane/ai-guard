@@ -899,6 +899,8 @@ async fn an_accepted_owned_job_fences_the_service_at_retirement() {
         .unwrap();
         plan["version"] = json!(1);
         plan["operation_id"] = json!(operation.to_string());
+        // The journal scope binds the profile's gateway origin.
+        plan["options"]["gateway"] = json!(profile.gateway);
         plan["options"]["profile"] = json!("strict");
         plan["options"]["network"] = json!("none");
         plan["options"]["provider"] = json!("generic");

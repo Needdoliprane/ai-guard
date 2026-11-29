@@ -309,7 +309,10 @@ async fn a_stop_without_its_audit_event_requests_nothing() -> anyhow::Result<()>
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["code"], "audit_unavailable", "{body}");
     assert_eq!(fixture.events_of_kind(TENANT_A, STOP_EVENT_KIND)?, 0);
-    // Nothing was requested: the broker sees no STOP.
+    // Nothing was requested. The refused append latches the tenant Store's
+    // audit, so the broker's StopInbox read is itself refused as
+    // audit_unavailable (wait for the operator), and no STOP exists for it
+    // to read later.
     let (status, page) = call(
         &control,
         "POST",
@@ -319,8 +322,13 @@ async fn a_stop_without_its_audit_event_requests_nothing() -> anyhow::Result<()>
         Some(json!({"version": 1, "after_seq": null, "limit": 32})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{page}");
-    assert_eq!(page["entries"], json!([]), "{page}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{page}");
+    assert_eq!(
+        page["error"]["code"], "owned_execution_audit_unavailable",
+        "{page}"
+    );
+    assert_eq!(page["error"]["retry_action"], "wait_for_operator", "{page}");
+    assert_eq!(fixture.events_of_kind(TENANT_A, STOP_EVENT_KIND)?, 0);
     Ok(())
 }
 
