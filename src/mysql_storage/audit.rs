@@ -2811,7 +2811,11 @@ mod tests {
                 false,
                 VerificationFailed,
             ),
-            (conflict().context(CommitUncertain), false, CommitUncertain),
+            (
+                conflict().context(super::CommitUncertain),
+                false,
+                CommitUncertain,
+            ),
             (
                 conflict().context(MysqlProbeError::TransportUnavailable),
                 false,
