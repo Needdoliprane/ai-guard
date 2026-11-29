@@ -89,7 +89,6 @@ pub(crate) fn fixture_template() -> SessionLaunchTemplateV1 {
         },
         profile: "strict".into(),
         runtime_kind: RuntimeKindV1::Docker,
-        authority_id: "0d1e2f30-4152-4637-8849-5a6b7c8d9e0f".into(),
         image_ref: "ai-guard/worker:fixture".into(),
         image_id: format!("sha256:{}", "a".repeat(64)),
         network: NetworkV1::None,

@@ -6,9 +6,10 @@
 //! A version 2 catalogue record carries one [`SessionExecutionTargetV1`]: the
 //! designated broker, its private profile name, the opaque identity of the
 //! authorized source and a closed [`SessionLaunchTemplateV1`]. The template is
-//! the operator-provisioned launch without the two values only the broker can
-//! know at preparation: the session assigned by the launch and the digest of
-//! the real filtered copy. Changing any templated value requires a new target
+//! the operator-provisioned launch without the three values only the broker
+//! knows at preparation: the session assigned by the launch, the runtime
+//! authority of the broker's engine binding and the digest of the real
+//! filtered copy. Changing any templated value requires a new target
 //! revision, which closes the launches made on the previous one.
 //!
 //! The first native slice admits only the subset the gateway can derive by
@@ -41,7 +42,6 @@ pub struct SessionLaunchTemplateV1 {
     pub command: CommandSpec,
     pub profile: String,
     pub runtime_kind: RuntimeKindV1,
-    pub authority_id: String,
     pub image_ref: String,
     pub image_id: String,
     pub network: NetworkV1,
@@ -57,13 +57,15 @@ pub struct SessionLaunchTemplateV1 {
 }
 
 impl SessionLaunchTemplateV1 {
-    /// The exact launch for one session and one prepared workspace digest.
+    /// The exact launch for one session, the broker's runtime authority and
+    /// one prepared workspace digest.
     pub fn launch_spec(
         &self,
         session_id: Uuid,
+        authority_id: Uuid,
         workspace_manifest_digest: &str,
     ) -> anyhow::Result<LaunchSpecV1> {
-        invalid(!session_id.is_nil())?;
+        invalid(!session_id.is_nil() && !authority_id.is_nil())?;
         hash(workspace_manifest_digest)?;
         let spec = LaunchSpecV1 {
             version: 1,
@@ -71,7 +73,7 @@ impl SessionLaunchTemplateV1 {
             command: self.command.clone(),
             profile: self.profile.clone(),
             runtime_kind: self.runtime_kind,
-            authority_id: self.authority_id.clone(),
+            authority_id: authority_id.to_string(),
             image_ref: self.image_ref.clone(),
             image_id: self.image_id.clone(),
             network: self.network,
@@ -113,16 +115,21 @@ impl SessionLaunchTemplateV1 {
                     .all(|arg| arg.len() <= MAX_COMMAND_ARG_BYTES && !arg.contains('\0')),
         )?;
         bounded(&self.command.cwd, MAX_COMMAND_ARG_BYTES)?;
-        self.launch_spec(TEMPLATE_PROBE_SESSION, &"0".repeat(64))
-            .map(|_| ())
+        self.launch_spec(
+            TEMPLATE_PROBE_SESSION,
+            TEMPLATE_PROBE_SESSION,
+            &"0".repeat(64),
+        )
+        .map(|_| ())
     }
 
-    /// Whether a prepared launch is exactly this template for its own session
-    /// and digest, compared by the canonical launch commitment.
+    /// Whether a prepared launch is exactly this template for its own session,
+    /// runtime authority and digest, compared by the canonical commitment.
     pub fn admits(&self, spec: &LaunchSpecV1) -> anyhow::Result<bool> {
         let session = Uuid::parse_str(&spec.session_id)?;
+        let authority = Uuid::parse_str(&spec.authority_id)?;
         Ok(self
-            .launch_spec(session, &spec.workspace_manifest_digest)?
+            .launch_spec(session, authority, &spec.workspace_manifest_digest)?
             .spec_hash()?
             == spec.spec_hash()?)
     }

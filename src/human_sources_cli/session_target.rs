@@ -144,7 +144,6 @@ mod tests {
                 },
                 profile: "strict".into(),
                 runtime_kind: RuntimeKindV1::Docker,
-                authority_id: Uuid::new_v4().to_string(),
                 image_ref: "ai-guard/worker:fixture".into(),
                 image_id: format!("sha256:{}", "a".repeat(64)),
                 network: NetworkV1::None,

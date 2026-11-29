@@ -20,7 +20,6 @@ fn template() -> SessionLaunchTemplateV1 {
         },
         profile: "strict".into(),
         runtime_kind: RuntimeKindV1::Docker,
-        authority_id: AUTHORITY.into(),
         image_ref: "ai-guard/worker:test".into(),
         image_id: format!("sha256:{}", "a".repeat(64)),
         network: NetworkV1::None,
@@ -67,8 +66,11 @@ fn a_template_produces_exactly_one_launch_per_session_and_workspace_digest() {
     let template = template();
     template.validate().unwrap();
     let digest = "d".repeat(64);
-    let spec = template.launch_spec(id(SESSION), &digest).unwrap();
+    let spec = template
+        .launch_spec(id(SESSION), id(AUTHORITY), &digest)
+        .unwrap();
     assert_eq!(spec.session_id, SESSION);
+    assert_eq!(spec.authority_id, AUTHORITY);
     assert_eq!(spec.workspace_manifest_digest, digest);
     assert!(spec.credential_binding_id.is_none());
     assert!(spec.provider_resolution.is_none());
@@ -76,7 +78,9 @@ fn a_template_produces_exactly_one_launch_per_session_and_workspace_digest() {
     assert!(template.admits(&spec).unwrap());
     // The broker fills only the session and the digest; every templated value
     // stays committed.
-    let other_digest = template.launch_spec(id(LAUNCH), &"e".repeat(64)).unwrap();
+    let other_digest = template
+        .launch_spec(id(LAUNCH), id(TARGET), &"e".repeat(64))
+        .unwrap();
     assert!(template.admits(&other_digest).unwrap());
     let mut changed = spec.clone();
     changed.command.argv.push("--more".into());
@@ -90,8 +94,21 @@ fn a_template_produces_exactly_one_launch_per_session_and_workspace_digest() {
     let mut changed = spec;
     changed.egress = Some(crate::control::EgressLaunchV1::broker_proxy(3128).unwrap());
     assert!(!template.admits(&changed).unwrap());
-    assert!(template.launch_spec(Uuid::nil(), &digest).is_err());
-    assert!(template.launch_spec(id(SESSION), "not-a-digest").is_err());
+    assert!(
+        template
+            .launch_spec(Uuid::nil(), id(AUTHORITY), &digest)
+            .is_err()
+    );
+    assert!(
+        template
+            .launch_spec(id(SESSION), Uuid::nil(), &digest)
+            .is_err()
+    );
+    assert!(
+        template
+            .launch_spec(id(SESSION), id(AUTHORITY), "not-a-digest")
+            .is_err()
+    );
     assert_eq!(
         template.template_hash().unwrap(),
         template.clone().template_hash().unwrap()
@@ -118,7 +135,6 @@ fn the_first_native_slice_admits_only_the_derivable_batch_subset() {
     case("empty argv", |t| t.command.argv.clear());
     case("nul argument", |t| t.command.argv = vec!["a\0b".into()]);
     case("version", |t| t.version = 2);
-    case("authority", |t| t.authority_id = "local-docker".into());
     case("limits", |t| t.cpu_millis = 4000);
     case("timeout", |t| t.timeout_seconds = 0);
     case("image", |t| t.image_id = "latest".into());
