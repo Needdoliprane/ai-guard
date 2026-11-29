@@ -89,8 +89,10 @@ impl<'e> HumanSourceAccess<'e> {
             return Err(ReviewAuthorityFailure::Required.into());
         }
         // Exact connection, physical source, marker receipt and incarnation
-        // replay. revalidate_authority never acquires a recursive epoch.
-        store.revalidate_review_source_on_connection(db, self.source())?;
+        // replay. Both check calls run the complete owner revalidation of the
+        // live epoch, separated from the comparison only by in-memory checks,
+        // so it omits its own repetition. No recursive epoch is acquired.
+        store.compare_review_source_between_epoch_checks(db, self.source())?;
         self.check(class)
     }
 }

@@ -611,6 +611,16 @@ fn physical_format(
     source: &OwnedSourceToken,
 ) -> anyhow::Result<u32> {
     source.revalidate_authority()?;
+    connection_format(store, db, source)
+}
+
+/// Descriptor, physical identity and main-connection association only. The
+/// caller supplies the complete owner revalidation that precedes this check.
+fn connection_format(
+    store: &Store,
+    db: &Connection,
+    source: &OwnedSourceToken,
+) -> anyhow::Result<u32> {
     let descriptor = source.descriptor();
     let format: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let (path, identity) = store.backing.identity_key();
@@ -785,11 +795,27 @@ impl RetainedReviewAuthority {
         if !self.source.same_owner_and_source(source) {
             return Err(ReviewAuthorityFailure::Required.into());
         }
-        physical(store, db, source)?;
+        source.revalidate_authority()?;
+        self.compare_on_connection(store, db, source)?;
+        source.revalidate_authority().map_err(Into::into)
+    }
+    /// The same physical, marker and incarnation comparison as `revalidate`,
+    /// without its two owner filesystem revalidations. Only a caller whose live
+    /// epoch validation runs that complete owner revalidation directly before
+    /// and after, separated from this call only by in-memory checks, may use it.
+    fn compare_on_connection(
+        &self,
+        store: &Store,
+        db: &Connection,
+        source: &OwnedSourceToken,
+    ) -> anyhow::Result<()> {
+        if !self.source.same_owner_and_source(source) {
+            return Err(ReviewAuthorityFailure::Required.into());
+        }
+        exact(matches!(connection_format(store, db, source)?, 14 | 15))?;
         let snapshot = replay(db)?;
         exact(snapshot == self.snapshot)?;
-        match_token(&snapshot, source)?;
-        source.revalidate_authority().map_err(Into::into)
+        match_token(&snapshot, source)
     }
 }
 fn invalidate_mismatch<T>(source: &OwnedSourceToken, result: &anyhow::Result<T>) {
@@ -822,6 +848,22 @@ impl Store {
         let result = retained.revalidate(self, db, source);
         // Only an actual compared durable/physical mismatch latches globally.
         // Busy/IO/absence of retained authority is an unavailable operation.
+        invalidate_mismatch(source, &result);
+        result
+    }
+    /// `HumanSourceAccess::validate_connection` only. Its live epoch
+    /// `validate_source` checks run the complete owner revalidation directly
+    /// before and after this call; repeating it here would only spend the epoch.
+    pub(super) fn compare_review_source_between_epoch_checks(
+        &self,
+        db: &Connection,
+        source: &OwnedSourceToken,
+    ) -> anyhow::Result<()> {
+        let retained = self
+            .review_authority
+            .as_ref()
+            .ok_or(ReviewAuthorityFailure::Required)?;
+        let result = retained.compare_on_connection(self, db, source);
         invalidate_mismatch(source, &result);
         result
     }

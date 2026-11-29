@@ -324,7 +324,13 @@ impl DurableAuthenticationAudit {
                         .is_some_and(|retained| retained.same_owner_and_source(access.source())),
                     source_authority::AuthenticationSourceFailure::Required
                 );
-                source_authority::physical(&self.backing, db, access.source())?;
+                // Both access checks run the complete owner revalidation of
+                // the live epoch; the physical comparison omits its repetition.
+                source_authority::physical_between_epoch_checks(
+                    &self.backing,
+                    db,
+                    access.source(),
+                )?;
                 access.check(write)
             }
         }

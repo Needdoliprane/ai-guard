@@ -285,6 +285,18 @@ pub(super) fn physical(
     source: &OwnedSourceToken,
 ) -> Result<()> {
     source.revalidate_authority()?;
+    physical_between_epoch_checks(backing, db, source)?;
+    source.revalidate_authority().map_err(Into::into)
+}
+/// The `physical` comparison without its two owner filesystem revalidations.
+/// Only a caller whose live epoch `validate_source` runs that complete owner
+/// revalidation directly before and after, separated from this call only by
+/// in-memory checks, may use it.
+pub(super) fn physical_between_epoch_checks(
+    backing: &crate::audit::storage::StoreStorage,
+    db: &Connection,
+    source: &OwnedSourceToken,
+) -> Result<()> {
     let d = source.descriptor();
     let (path, identity) = backing.identity_key();
     exact(
@@ -298,8 +310,7 @@ pub(super) fn physical(
                     d.storage_binding.source_inode,
                 ),
     )?;
-    crate::audit::storage::verify_connection_main(backing, db)?;
-    source.revalidate_authority().map_err(Into::into)
+    crate::audit::storage::verify_connection_main(backing, db)
 }
 pub(super) fn require_legacy(db: &Connection) -> Result<()> {
     let v: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
