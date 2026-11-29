@@ -23,6 +23,22 @@ l’écran de connexion est resté visible. Le scénario n’a atteint
 ni le Journal ni le 503 injecté. Le reçu privé atteste ce résultat
 sous `b55507fb…ec3f8fa`, dans le manifeste `ee92e718…ea95`.
 
+Sur cet hôte, le témoin du bouton observe zéro frame avec le shell
+Chromium et le délai du contrôle de stabilité de Playwright avant
+tout clic. Avec Chromium complet de la même révision et le sandbox
+actif, le même témoin observe deux frames puis une soumission native.
+Les reçus des deux témoins sont `ff821321…78e9` et `48d7e1ee…44e7`.
+
+Le scénario original passe avec Chromium complet 156.0.8078.4 sur
+macOS ARM64 en 13,937 s, RC 0. Il utilise le bundle du gel
+`d1bac22b`, l’exemple Rust `9f468e5d…2e9a` et 300 événements de
+recette. Le 503 injecté sur la page ancienne préserve les lignes et le
+flux. Le clavier relance la même position, conserve le focus pendant
+l’attente, reçoit HTTP 200 et referme le flux à la déconnexion. Le
+manifeste privé
+`47ed912ed91a47f184d11c386ad412b7612aca04f3a016ae63d421bbe577c151`
+scelle le log et le reçu. Ce passage qualifie cette recette du Journal.
+
 Les quatre sélecteurs de publication et les trois de l’exemple de
 prévol passent. Le CLI réel du gel exige un membre `NOTICE` non vide
 dans les archives synthétiques des quatre cibles. Le prévol accepte une

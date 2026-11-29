@@ -3,8 +3,9 @@
 Sur `d1bac22b`, le Journal passe cinq sélecteurs du vrai gateway
 Rust et le rejeu d’une réponse paginée et de refus dans le client
 TypeScript. Les sept tests de notices et de gardes de publication
-passent sur le même gel. La recette Chromium de pagination s’arrête
-à l’écran de connexion. La publication reste à qualifier.
+passent sur le même gel. La recette Chromium de reprise de pagination
+passe avec le navigateur complet après le blocage du shell Chromium
+à la connexion. La publication reste à qualifier.
 [Validation](VALIDATION.md#29-novembre-2026--journal-http-et-contrôle-des-notices-de-publication).
 
 Le candidat intègre l’installation OIDC HTTPS sur sources SQLite neuves.

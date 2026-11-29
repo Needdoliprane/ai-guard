@@ -387,9 +387,12 @@ AI_GUARD_SUPERVISION_STACK="$PWD/target/debug/examples/supervision_stack" \
   node front/tests/browser_supervision.mjs
 ```
 
-Préparer Playwright et Chromium selon le conducteur. Un échec après ouverture
-de la vue peut produire un HTML et une capture assainis dans le dossier de
-recette privé.
+Préparer Playwright et Chromium selon le conducteur. Sur macOS ARM64,
+le shell Chromium 1248 peut rester sans frame et bloquer le contrôle de
+stabilité du clic. La recette a passé avec Chromium complet de la même
+révision. Indiquer son chemin vérifié par `PLAYWRIGHT_CHROMIUM_EXECUTABLE`
+et conserver le sandbox. Un échec après ouverture de la vue peut produire
+un HTML et une capture assainis dans le dossier de recette privé.
 
 ## Prérequis Kubernetes explicites
 
