@@ -1,7 +1,6 @@
 use super::*;
 use crate::audit::{
-    AuditCapacityPolicyV1, Store, broker_checkpoint_migration, kubernetes_admission,
-    kubernetes_session,
+    AuditCapacityPolicyV1, Store, broker_registry, kubernetes_admission, kubernetes_session,
 };
 use crate::{model::Event, redaction::Redactor};
 use rusqlite::{OpenFlags, params};
@@ -81,9 +80,9 @@ fn fresh_catalog_replay_rejects_a_foreign_receipt_and_a_migrated_marker() -> any
             kubernetes_session::validate as Replay,
         ),
         (
-            broker_checkpoint_migration::GENESIS_KIND,
+            broker_registry::checkpoint_genesis::GENESIS_KIND,
             11,
-            broker_checkpoint_migration::validate,
+            broker_registry::checkpoint_genesis::validate,
         ),
         (
             "control.kubernetes.create.recovery.genesis",

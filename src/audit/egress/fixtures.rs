@@ -8,10 +8,7 @@ use crate::human_authority::{
     HumanSourceKindV1, HumanSourcesConfigurationV1, HumanStorageProfileV1, OwnedHumanSources,
     SourceStorageBindingV1,
     maintenance::{
-        HumanMaintenanceActiveManifestV1, HumanMaintenanceResolvedViewV1,
-        HumanMaintenanceSourceToken, HumanMaintenanceSourceV1, HumanMaintenanceViewV1,
-        HumanSourcesMaintenanceConfigurationV1, HumanSourcesMaintenanceGuard,
-        HumanSourcesMaintenancePlanV1,
+        HumanMaintenanceSourceV1, HumanMaintenanceViewV1, HumanSourcesMaintenancePlanV1,
     },
 };
 use std::{ffi::OsStr, os::unix::fs::PermissionsExt};
@@ -143,63 +140,50 @@ impl BaseFixture {
         }
     }
 
-    fn maintenance(&self) -> HumanSourcesMaintenanceGuard {
-        let target = HumanMaintenanceResolvedViewV1::new(
-            self.plan.target.sources.clone(),
-            self.plan.target.configuration.clone(),
-            self.configuration_files.clone(),
-        )
-        .unwrap();
-        HumanSourcesMaintenanceGuard::acquire(
-            self.plan_file.clone(),
-            HumanSourcesMaintenanceConfigurationV1::new(None, target, None),
-        )
-        .unwrap()
-    }
-
-    fn backup_path(&self, index: usize) -> std::path::PathBuf {
-        self.root
-            .persistent_child("backups", true)
-            .unwrap()
-            .unwrap()
-            .path()
-            .join(format!("source-{index}.sqlite"))
-    }
-
-    fn open_maintenance(
-        &self,
-        index: usize,
-        token: &HumanMaintenanceSourceToken,
-    ) -> ReviewStoreMaintenance {
-        let source = &self.plan.target.sources[index];
-        Store::open_review_maintenance_for_tenant(
-            &source.storage_binding.path(),
-            source.tenant_id.as_deref().unwrap(),
-            Redactor::new(vec![]),
-            10_000,
-            token,
-        )
-        .unwrap()
-    }
-
+    /// Test-only SQLite seed advancing legacy fixture stores from 13 to 14
+    /// without invoking removed production migration entrypoints.
     fn migrate_all(&self) -> Vec<authority::AuthorityReceiptV1> {
-        let guard = self.maintenance();
-        self.plan
-            .target
-            .sources
+        self.stores
             .iter()
-            .enumerate()
-            .map(|(index, source)| {
-                let token = guard.target_source(source.source_id).unwrap();
-                let opened = self.open_maintenance(index, &token);
-                opened
-                    .with_review_maintenance_writer(&token, |writer| {
-                        let backup = writer.prepare_backup(&token, &self.backup_path(index))?;
-                        let receipt = writer.install_format14(&token, &backup)?;
-                        writer.commit()?;
-                        Ok(receipt)
-                    })
-                    .unwrap()
+            .zip(&self.plan.target.sources)
+            .map(|(store, source)| {
+                let mut db = store.db.lock().unwrap();
+                let tx = db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .unwrap();
+                let prefix = audit_head(&tx).unwrap();
+                for (_, _, sql) in authority::SCHEMA
+                    .iter()
+                    .chain(super::super::review_binding::SCHEMA.iter())
+                {
+                    tx.execute_batch(sql).unwrap();
+                }
+                tx.pragma_update(None, "user_version", 14).unwrap();
+                let record = authority::SourceAnchorV1 {
+                    version: 1,
+                    protocol: authority::SOURCE_PROTOCOL.into(),
+                    from_format: Some(13),
+                    format: 14,
+                    migration_id: Some(self.plan.migration_id),
+                    first_receipt: None,
+                    installation_id: source.installation_id,
+                    source_id: source.source_id,
+                    kind: source.kind,
+                    tenant_id: store.tenant_id().into(),
+                    durable_namespace_id: source.durable_namespace_id,
+                    previous_seq: prefix.0,
+                    previous_hash: prefix.1,
+                };
+                let receipt = authority::append_record(
+                    store,
+                    &tx,
+                    self.plan.migration_id,
+                    authority::AuthorityRecordV1::SourceAnchor(record),
+                    None,
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                receipt
             })
             .collect()
     }
@@ -322,7 +306,10 @@ pub(super) fn require_saturation_cause(
     }
 }
 pub(super) struct Fixture {
-    base: BaseFixture,
+    _temporary: tempfile::TempDir,
+    configuration_files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
+    installation_id: Uuid,
+    native: bool,
     pub(super) owner: OwnedHumanSources,
     pub(super) sources: Vec<OwnedSourceToken>,
     pub(super) stores: Vec<Arc<Store>>,
@@ -334,30 +321,157 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) fn new(limits: EgressStoreLimitsV1) -> Self {
-        let base = BaseFixture::new(&["A", "B"]);
-        let anchors = base.migrate_all();
-        migrate15(&base, &limits);
-        let owner = base.owner(&anchors, "active15.json", 15);
-        let sources = base
-            .plan
-            .target
-            .sources
-            .iter()
-            .map(|s| owner.source_token(s.source_id).unwrap())
-            .collect::<Vec<_>>();
-        let stores = sources
-            .iter()
-            .enumerate()
-            .map(|(i, source)| {
-                let startup = base.startup(i, source);
-                let epoch = owner.try_write_epoch().unwrap();
-                startup
-                    .append_incarnation(&epoch, source, Uuid::new_v4(), 0)
+        let native = limits == EgressStoreLimitsV1::default();
+        let (temporary, installation_id, configuration_files, owner, sources, stores) = if native {
+            let temporary = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+                .unwrap();
+            let root = Directory::open_existing(temporary.path()).unwrap();
+            let installation_id = Uuid::new_v4();
+            let tenants = ["A", "B"];
+            let mut descriptors = Vec::new();
+            for (index, tenant) in tenants.iter().enumerate() {
+                let parent = root
+                    .persistent_child(&format!("source-{index}"), true)
+                    .unwrap()
                     .unwrap();
-                let store = startup.retain(&epoch, source).unwrap();
-                Arc::new(store)
-            })
-            .collect::<Vec<_>>();
+                let descriptor = Store::create_fresh_owned_tenant(
+                    &parent.path().join("tenant.sqlite"),
+                    tenant,
+                    installation_id,
+                    Redactor::new(vec![]),
+                    10_000,
+                    AuditCapacityPolicyV1::resolved(10_000),
+                )
+                .unwrap();
+                descriptors.push(descriptor);
+            }
+            let config = root
+                .persistent_child("configuration", true)
+                .unwrap()
+                .unwrap();
+            let control = config
+                .persistent_create("control.json", b"synthetic configuration")
+                .unwrap();
+            let envelope = json!({"version":1,"installation_id":installation_id,"closure_id":Uuid::from_u128(9000),"closure_revision":1,"control_config_public_digest":"ac".repeat(32),"entries":tenants.iter().enumerate().flat_map(|(i,tenant)|[json!({"tenant_id":tenant,"role":"runner","credential_id":Uuid::from_u128(100+i as u128*2),"generation":1,"token":format!("synthetic-{tenant}-runner")}),json!({"tenant_id":tenant,"role":"viewer","credential_id":Uuid::from_u128(101+i as u128*2),"generation":1,"token":format!("synthetic-{tenant}-viewer")})]).collect::<Vec<_>>()});
+            let credentials = config
+                .persistent_create("credentials.json", &serde_json::to_vec(&envelope).unwrap())
+                .unwrap();
+            let configuration = HumanAuthorityConfigurationV1 {
+                control_config_revision: 1,
+                public_config_digest: "ac".repeat(32),
+                oidc: None,
+                files: vec![
+                    HumanConfigurationFileV1 {
+                        kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                        storage_binding: binding(&config, "control.json"),
+                    },
+                    HumanConfigurationFileV1 {
+                        kind: HumanConfigurationFileKindV1::TechnicalCredentials,
+                        storage_binding: binding(&config, "credentials.json"),
+                    },
+                ],
+            };
+            let configuration_files = vec![
+                (HumanConfigurationFileKindV1::ControlConfiguration, control),
+                (
+                    HumanConfigurationFileKindV1::TechnicalCredentials,
+                    credentials,
+                ),
+            ];
+            let mut closure_sources = descriptors.clone();
+            closure_sources.sort_by_key(|source| source.source_id);
+            let mut closure = HumanAuthorityClosureV1 {
+                version: 1,
+                installation_id,
+                closure_id: Uuid::from_u128(9000),
+                closure_revision: 1,
+                closure_digest: String::new(),
+                sources: closure_sources.clone(),
+                configuration: configuration.clone(),
+                supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+                mysql_sources: Vec::new(),
+            };
+            closure.closure_digest = closure.compute_digest().unwrap();
+            let manifest = config
+                .persistent_create("active15.json", &serde_json::to_vec(&closure).unwrap())
+                .unwrap();
+            let owner = OwnedHumanSources::acquire(
+                manifest,
+                HumanSourcesConfigurationV1::new(
+                    closure_sources,
+                    configuration,
+                    configuration_files.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let sources = descriptors
+                .iter()
+                .map(|s| owner.source_token(s.source_id).unwrap())
+                .collect::<Vec<_>>();
+            let stores = sources
+                .iter()
+                .map(|source| {
+                    let d = source.descriptor();
+                    let startup = Store::open_review_startup_with_origin(
+                        &d.storage_binding.path(),
+                        d.tenant_id.as_deref().unwrap(),
+                        Redactor::new(vec![]),
+                        160,
+                        source,
+                        true,
+                    )
+                    .unwrap();
+                    let epoch = owner.try_write_epoch().unwrap();
+                    startup
+                        .append_incarnation(&epoch, source, Uuid::new_v4(), 0)
+                        .unwrap();
+                    Arc::new(startup.retain(&epoch, source).unwrap())
+                })
+                .collect::<Vec<_>>();
+            (
+                temporary,
+                installation_id,
+                configuration_files,
+                owner,
+                sources,
+                stores,
+            )
+        } else {
+            let base = BaseFixture::new(&["A", "B"]);
+            let anchors = base.migrate_all();
+            migrate15(&base, &limits);
+            let owner = base.owner(&anchors, "active15.json", 15);
+            let sources = base
+                .plan
+                .target
+                .sources
+                .iter()
+                .map(|s| owner.source_token(s.source_id).unwrap())
+                .collect::<Vec<_>>();
+            let stores = sources
+                .iter()
+                .enumerate()
+                .map(|(i, source)| {
+                    let startup = base.startup(i, source);
+                    let epoch = owner.try_write_epoch().unwrap();
+                    startup
+                        .append_incarnation(&epoch, source, Uuid::new_v4(), 0)
+                        .unwrap();
+                    Arc::new(startup.retain(&epoch, source).unwrap())
+                })
+                .collect::<Vec<_>>();
+            (
+                base._temporary,
+                base.plan.installation_id,
+                base.configuration_files,
+                owner,
+                sources,
+                stores,
+            )
+        };
         let mut command = crate::control::review_binding::tests::provision();
         command.binding.tenant_id = "A".into();
         command.policy.tenant_id = "A".into();
@@ -393,6 +507,7 @@ impl Fixture {
                 .into_iter()
                 .collect(),
         };
+        let actor = identity_actor(native, installation_id);
         for change in [
             crate::identity::IdentityChangeV1::Account {
                 expected_revision: 0,
@@ -403,7 +518,7 @@ impl Fixture {
                 membership: member,
             },
         ] {
-            mutate(&owner, &sources[0], &stores[0], change);
+            mutate(&owner, &sources[0], &stores[0], actor.clone(), change);
         }
         {
             let epoch = owner.try_write_epoch().unwrap();
@@ -411,8 +526,7 @@ impl Fixture {
                 .provision_review_binding(&epoch, &sources[0], &command)
                 .unwrap();
         }
-        let file = base
-            .configuration_files
+        let file = configuration_files
             .iter()
             .find(|(kind, _)| *kind == HumanConfigurationFileKindV1::TechnicalCredentials)
             .unwrap()
@@ -431,7 +545,10 @@ impl Fixture {
         .unwrap();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         Self {
-            base,
+            _temporary: temporary,
+            configuration_files,
+            installation_id,
+            native,
             owner,
             sources,
             stores,
@@ -549,7 +666,6 @@ impl Fixture {
         request: &EgressReplacePolicyV1,
     ) -> anyhow::Result<EgressPolicyReceiptV1> {
         let file = self
-            .base
             .configuration_files
             .iter()
             .find(|(kind, _)| *kind == HumanConfigurationFileKindV1::TechnicalCredentials)
@@ -786,12 +902,13 @@ impl Fixture {
     fn try_reopen_redactor(&self, index: usize, redactor: Redactor) -> anyhow::Result<Store> {
         let source = &self.sources[index];
         let d = source.descriptor();
-        let startup = Store::open_review_startup_for_tenant(
+        let startup = Store::open_review_startup_with_origin(
             &d.storage_binding.path(),
             d.tenant_id.as_deref().unwrap(),
             redactor,
             160,
             source,
+            self.native,
         )?;
         let epoch = self.owner.try_write_epoch()?;
         startup.retain(&epoch, source)
@@ -818,10 +935,7 @@ impl Fixture {
             Ok(FillRequest::Identity(crate::identity::IdentityMutationV1 {
                 version: 1,
                 operation_id: Uuid::new_v4().to_string(),
-                actor: crate::identity::PrincipalRefV1::LegacyControl {
-                    credential_id: "synthetic-control".into(),
-                    role: crate::identity::LegacyControlRoleV1::Runner,
-                },
+                actor: identity_actor(self.native, self.installation_id),
                 change: crate::identity::IdentityChangeV1::Account {
                     expected_revision,
                     account,
@@ -1042,6 +1156,7 @@ impl Fixture {
             &self.owner,
             &self.sources[0],
             &self.stores[0],
+            identity_actor(self.native, self.installation_id),
             crate::identity::IdentityChangeV1::ResourceGrant {
                 expected_revision: 0,
                 grant: self.session_grant(selector, true, 1),
@@ -1053,6 +1168,7 @@ impl Fixture {
             &self.owner,
             &self.sources[0],
             &self.stores[0],
+            identity_actor(self.native, self.installation_id),
             crate::identity::IdentityChangeV1::ResourceGrant {
                 expected_revision: 1,
                 grant: self.session_grant(selector, false, 2),
@@ -1099,20 +1215,32 @@ impl Fixture {
     }
 }
 
+fn identity_actor(native: bool, installation_id: Uuid) -> crate::identity::PrincipalRefV1 {
+    if native {
+        crate::identity::PrincipalRefV1::trusted_control(
+            installation_id,
+            crate::identity::TrustedControlComponentV1::Installer,
+        )
+    } else {
+        crate::identity::PrincipalRefV1::LegacyControl {
+            credential_id: "synthetic-control".into(),
+            role: crate::identity::LegacyControlRoleV1::Runner,
+        }
+    }
+}
+
 fn mutate(
     owner: &OwnedHumanSources,
     source: &OwnedSourceToken,
     store: &Store,
+    actor: crate::identity::PrincipalRefV1,
     change: crate::identity::IdentityChangeV1,
 ) {
     let epoch = owner.try_write_epoch().unwrap();
     let mutation = crate::identity::IdentityMutationV1 {
         version: 1,
         operation_id: Uuid::new_v4().to_string(),
-        actor: crate::identity::PrincipalRefV1::LegacyControl {
-            credential_id: "synthetic-control".into(),
-            role: crate::identity::LegacyControlRoleV1::Runner,
-        },
+        actor,
         change,
     };
     store
@@ -1137,1289 +1265,40 @@ fn append_history_event(
     store.commit_checked(tx)
 }
 
-pub(super) fn assert_format14_reserved_history_refused(kind: &str) {
-    let base = BaseFixture::new(&["A"]);
-    let anchors = base.migrate_all();
-    let owner = base.owner(&anchors, "active14-history.json", 14);
-    let source = owner
-        .source_token(base.plan.target.sources[0].source_id)
-        .unwrap();
-    let startup = base.startup(0, &source);
-    let store = {
-        let epoch = owner.try_write_epoch().unwrap();
-        startup
-            .append_incarnation(&epoch, &source, Uuid::new_v4(), 0)
-            .unwrap();
-        startup.retain(&epoch, &source).unwrap()
-    };
-    append_history_event(&store, &owner, &source, kind).unwrap();
-    let d = source.descriptor();
-    let error = Store::open_review_startup_for_tenant(
-        &d.storage_binding.path(),
-        "A",
-        Redactor::new(vec![]),
-        160,
-        &source,
-    )
-    .err()
-    .expect("format14 reserved history must refuse reopen");
-    assert_eq!(
-        error.downcast_ref::<EgressStoreFailure>(),
-        Some(&EgressStoreFailure::Integrity)
-    );
-    assert!(
-        !store
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name GLOB 'egress_policy_*')",
-                [],
-                |r| r.get::<_, bool>(0)
-            )
-            .unwrap()
-    );
-}
-
-struct PreparedMaintenance15 {
-    plan: HumanSourcesMaintenancePlanV1,
-    file: PrivateFile,
-}
-impl PreparedMaintenance15 {
-    fn acquire(
-        &self,
-        base: &BaseFixture,
-    ) -> Result<HumanSourcesMaintenanceGuard, crate::human_authority::HumanAuthorityFailure> {
-        self.acquire_with_configuration(base, self.plan.target.configuration.clone())
-    }
-    fn acquire_with_configuration(
-        &self,
-        base: &BaseFixture,
-        configuration: HumanAuthorityConfigurationV1,
-    ) -> Result<HumanSourcesMaintenanceGuard, crate::human_authority::HumanAuthorityFailure> {
-        let resolved = HumanMaintenanceResolvedViewV1::new(
-            self.plan.target.sources.clone(),
-            configuration,
-            base.configuration_files.clone(),
-        )?;
-        HumanSourcesMaintenanceGuard::acquire(
-            self.file.clone(),
-            HumanSourcesMaintenanceConfigurationV1::new(None, resolved, None),
-        )
-    }
-}
-fn prepare_maintenance15(base: &BaseFixture) -> anyhow::Result<PreparedMaintenance15> {
-    let mut plan = base.plan.clone();
-    plan.migration_id = Uuid::new_v4();
-    for source in &mut plan.target.sources {
-        source.required_format = 15;
-    }
-    let config = Directory::open_existing(
-        base.plan_file
-            .path()
-            .parent()
-            .context("fixture maintenance parent missing")?,
-    )?;
-    let file = config.persistent_create(
-        &format!("maintenance15-{}.json", plan.migration_id),
-        &serde_json::to_vec(&plan)?,
-    )?;
-    Ok(PreparedMaintenance15 { plan, file })
-}
+/// Test-only SQLite seed advancing legacy fixture stores from 14 to 15
+/// without invoking removed production migration entrypoints.
 fn migrate15(base: &BaseFixture, limits: &EgressStoreLimitsV1) {
-    let prepared = prepare_maintenance15(base).unwrap();
-    let guard = prepared.acquire(base).unwrap();
-    complete_migration15(base, limits, &prepared, &guard);
-}
-fn complete_migration15(
-    base: &BaseFixture,
-    limits: &EgressStoreLimitsV1,
-    prepared: &PreparedMaintenance15,
-    guard: &HumanSourcesMaintenanceGuard,
-) {
-    for (index, source) in prepared.plan.target.sources.iter().enumerate() {
-        let token = guard.target_source(source.source_id).unwrap();
-        let opened = base.open_maintenance(index, &token);
-        let parent = base
-            .root
-            .persistent_child("egress-backups", true)
-            .unwrap()
+    let migration_id = Uuid::new_v4();
+    for (store, source) in base.stores.iter().zip(&base.plan.target.sources) {
+        let mut db = store.db.lock().unwrap();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .unwrap();
-        let backup_path = parent.path().join(format!("egress-{index}.sqlite"));
-        opened
-            .with_review_maintenance_writer(&token, |writer| {
-                let backup = writer.prepare_egress_backup(&token, &backup_path)?;
-                writer.install_egress_format15(&token, &backup, limits)?;
-                writer.commit()
-            })
-            .unwrap();
-        let reopened = base.open_maintenance(index, &token);
-        reopened
-            .with_review_maintenance_writer(&token, |writer| {
-                let backup = writer.resume_egress_backup(&token, &backup_path)?;
-                writer.install_egress_format15(&token, &backup, limits)?;
-                writer.commit()
-            })
-            .unwrap();
-    }
-}
-
-pub(super) fn assert_operator_recovers_after_confirmed_genesis_before_closure_publish() {
-    use crate::human_authority::{
-        migration::operator::{
-            STOP_AFTER_STORE15_CONFIRMATION, Store15UpgradeRefusal, Store15UpgradeRequest,
-            upgrade_store15,
-        },
-        startup::{HumanOwnedSourceOptions, HumanOwnedStartupRequest},
-    };
-
-    let base = BaseFixture::new(&["A", "B"]);
-    let anchors = base.migrate_all();
-    let prior_name = "store15-operator-prior.json";
-    let owner = base.owner(&anchors, prior_name, 14);
-    let prior = owner.closure().clone();
-    drop(owner);
-    let manifest = PrivateFile::open(
-        &base.plan_file.path().parent().unwrap().join(prior_name),
-        crate::human_authority::MAX_HUMAN_MANIFEST_BYTES as u64,
-    )
-    .unwrap();
-    let operation_id = Uuid::new_v4();
-    let output = base.root.path().join("store15-operator-output");
-    let configured = [
-        ("A", "synthetic-A-runner", "synthetic-A-viewer"),
-        ("B", "synthetic-B-runner", "synthetic-B-viewer"),
-    ];
-    let run = |resume| {
-        let sources = prior
-            .sources
-            .iter()
-            .map(|source| {
-                let max_events = 10_000;
-                let capacity = AuditCapacityPolicyV1::resolved(max_events);
-                let workload = WorkloadAuditPolicyV1::resolved(max_events, &capacity);
-                (
-                    source.source_id,
-                    HumanOwnedSourceOptions::TenantStore {
-                        redactor: Redactor::new(vec![]),
-                        max_events,
-                        capacity,
-                        workload,
-                        retention: Default::default(),
-                    },
-                )
-            })
-            .collect();
-        let configuration = HumanSourcesConfigurationV1::new(
-            prior.sources.clone(),
-            prior.configuration.clone(),
-            base.configuration_files.clone(),
-        )
-        .unwrap();
-        upgrade_store15(Store15UpgradeRequest {
-            prior: HumanOwnedStartupRequest {
-                manifest: manifest.clone(),
-                configuration,
-                sources,
-            },
-            configured_credentials: &configured,
-            tenant: "A",
-            operation_id,
-            output_directory: &output,
-            resume,
-        })
-    };
-    let before = maintenance_source_state(&base);
-    let neighbor = store_source_state(&base.stores[1]);
-    STOP_AFTER_STORE15_CONFIRMATION.with(|stop| stop.set(true));
-    let error = run(false)
-        .err()
-        .expect("confirmation interruption expected");
-    assert_eq!(
-        error.downcast_ref::<Store15UpgradeRefusal>(),
-        Some(&Store15UpgradeRefusal::TransitionUnconfirmed)
-    );
-    let committed = maintenance_source_state(&base);
-    assert_eq!(before.format, 14);
-    assert_eq!(committed.format, 15);
-    assert_eq!(committed.head.0, before.head.0 + 1);
-    assert!(
-        output
-            .join("journal/egress15-confirmed-v2/record-v1.json")
-            .is_file()
-    );
-    assert!(!output.join("closure").exists());
-    assert_eq!(store_source_state(&base.stores[1]), neighbor);
-
-    let result = run(true).unwrap();
-    assert_eq!(result.genesis_sequence, committed.head.0);
-    assert_eq!(result.closure_revision, prior.closure_revision + 1);
-    assert!(output.join("closure/manifest.json").is_file());
-    assert_eq!(maintenance_source_state(&base), committed);
-    assert_eq!(store_source_state(&base.stores[1]), neighbor);
-}
-
-pub(super) fn assert_neighbor_store14_head_is_anchored_during_egress_upgrade() {
-    use crate::control_fs::publication::FAIL_AFTER_RENAME;
-    use crate::human_authority::migration::egress_journal::RetainedEgressIntent;
-
-    let base = BaseFixture::new(&["A", "B"]);
-    let anchors = base.migrate_all();
-    let manifest_name = "active14-before-egress.json";
-    let prior_owner = base.owner(&anchors, manifest_name, 14);
-    let prior = &base.plan.target;
-    let neighbor_id = prior.sources[1].source_id;
-    let expected_head = {
-        let source = prior_owner.source_token(neighbor_id).unwrap();
-        let startup = base.startup(1, &source);
-        let epoch = prior_owner.try_write_epoch().unwrap();
-        startup
-            .append_incarnation(&epoch, &source, Uuid::new_v4(), 0)
-            .unwrap()
-    };
-    assert!(expected_head.seq > anchors[1].seq);
-    let configuration = Directory::open_existing(base.plan_file.path().parent().unwrap()).unwrap();
-    let prior_file = PrivateFile::open(
-        &configuration.path().join(manifest_name),
-        crate::human_authority::MAX_HUMAN_MANIFEST_BYTES as u64,
-    )
-    .unwrap();
-    let closure = prior_owner.closure();
-    let manifest = HumanMaintenanceActiveManifestV1 {
-        storage_binding: binding(&configuration, manifest_name),
-        closure_id: closure.closure_id,
-        closure_revision: closure.closure_revision,
-        closure_digest: closure.closure_digest.clone(),
-    };
-    drop(prior_owner);
-    {
-        let guard_without_manifest = base.maintenance();
-        let token = guard_without_manifest.target_source(neighbor_id).unwrap();
-        let error = Store::observe_unchanged_review_format14(&token).unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<authority::ReviewAuthorityFailure>(),
-            Some(&authority::ReviewAuthorityFailure::Required)
-        );
-    }
-
-    let mut plan = base.plan.clone();
-    plan.migration_id = Uuid::new_v4();
-    plan.prior = Some(prior.clone());
-    plan.prior_active_manifest = Some(manifest);
-    plan.target.sources[0].required_format = 15;
-    let resolve = |view: &HumanMaintenanceViewV1| {
-        HumanMaintenanceResolvedViewV1::new(
-            view.sources.clone(),
-            view.configuration.clone(),
-            base.configuration_files.clone(),
-        )
-        .unwrap()
-    };
-    let plan_file = configuration
-        .persistent_create(
-            "maintenance-a15-b14.json",
-            &serde_json::to_vec(&plan).unwrap(),
-        )
-        .unwrap();
-    let acquire = || {
-        HumanSourcesMaintenanceGuard::acquire(
-            plan_file.clone(),
-            HumanSourcesMaintenanceConfigurationV1::new(
-                Some(resolve(prior)),
-                resolve(&plan.target),
-                Some(prior_file.clone()),
-            ),
-        )
-        .unwrap()
-    };
-    let guard = acquire();
-    let selected = guard
-        .target_source(plan.target.sources[0].source_id)
-        .unwrap();
-    let neighbor = guard.target_source(neighbor_id).unwrap();
-    let error = Store::observe_unchanged_review_format14(&selected).unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<authority::ReviewAuthorityFailure>(),
-        Some(&authority::ReviewAuthorityFailure::Required)
-    );
-    assert_eq!(
-        Store::observe_unchanged_review_format14(&neighbor).unwrap(),
-        expected_head
-    );
-
-    let journal = base
-        .root
-        .persistent_child("egress-intent", true)
-        .unwrap()
-        .unwrap();
-    let backup_parent = base
-        .root
-        .persistent_child("egress-backup", true)
-        .unwrap()
-        .unwrap();
-    let copy = backup_parent.path().join("other-copy.sqlite");
-    let limits = EgressStoreLimitsV1::default();
-    let initial = maintenance_source_state(&base);
-    assert_eq!(initial.format, 14);
-    let opened = base.open_maintenance(0, &selected);
-    let intent = opened
-        .with_review_maintenance_writer(&selected, |writer| {
-            assert!(
-                RetainedEgressIntent::resume(
-                    &selected,
-                    writer,
-                    journal.clone(),
-                    backup_parent.clone(),
-                    &limits,
-                )
-                .is_err()
-            );
-            assert!(journal.persistent_entries(1)?.is_empty());
-            FAIL_AFTER_RENAME.with(|fault| fault.set(true));
-            let interrupted = RetainedEgressIntent::prepare(
-                &selected,
-                writer,
-                journal.clone(),
-                backup_parent.clone(),
-                &limits,
-            )
-            .map(|_| ())
-            .unwrap_err();
-            assert_eq!(
-                interrupted.to_string(),
-                "egress journal publication durability unknown"
-            );
-            assert_eq!(maintenance_source_state(&base), initial);
-            assert!(
-                RetainedEgressIntent::prepare(
-                    &selected,
-                    writer,
-                    journal.clone(),
-                    backup_parent.clone(),
-                    &limits,
-                )
-                .is_err()
-            );
-            let intent = RetainedEgressIntent::resume(
-                &selected,
-                writer,
-                journal.clone(),
-                backup_parent.clone(),
-                &limits,
-            )?;
-            let backup_path = intent.backup_path()?;
-            assert_eq!(backup_path, backup_parent.path().join("source.sqlite"));
-            assert!(intent.resume_backup(writer).is_err());
-            assert!(!backup_path.exists());
-
-            let unframed = RetainedEgressIntent::prepare(
-                &selected,
-                writer,
-                base.root.exclusive_child("egress-unframed-journal")?,
-                base.root.exclusive_child("egress-unframed-backup")?,
-                &limits,
-            )?;
-            let unframed_path = unframed.backup_path()?;
-            let unframed_backup = writer.prepare_egress_backup(&selected, &unframed_path)?;
-            assert!(unframed.resume_backup(writer).is_err());
-            assert!(unframed.prepare_backup(writer).is_err());
-            unframed_backup.journal_observation(&selected)?;
-            assert_eq!(maintenance_source_state(&base), initial);
-
-            FAIL_AFTER_RENAME.with(|fault| fault.set(true));
-            let interrupted = intent.prepare_backup(writer).map(|_| ()).unwrap_err();
-            assert_eq!(
-                interrupted.to_string(),
-                "egress journal publication durability unknown"
-            );
-            assert!(intent.prepare_backup(writer).is_err());
-            let backup = intent.resume_backup(writer)?;
-            writer.prepare_egress_backup(&selected, &copy)?;
-            let pending = backup.install_format15(writer)?;
-            assert_eq!(pending.seq, initial.head.0 + 1);
-            drop(backup);
-            Ok(intent)
-        })
-        .unwrap();
-    assert_eq!(maintenance_source_state(&base), initial);
-    let uncommitted = intent
-        .confirm_committed(Redactor::new(vec![]), 10_000)
-        .unwrap_err();
-    assert_eq!(
-        uncommitted.downcast_ref::<EgressStoreFailure>(),
-        Some(&EgressStoreFailure::Integrity)
-    );
-    assert_eq!(journal.persistent_entries(3).unwrap().len(), 2);
-    let applied = opened
-        .with_review_maintenance_writer(&selected, |writer| {
-            let backup = intent.resume_backup(writer)?;
-            let receipt = backup.install_format15(writer)?;
-            writer.commit()?;
-            Ok(receipt)
-        })
-        .unwrap();
-    let committed = maintenance_source_state(&base);
-    assert_eq!(committed.format, 15);
-    assert_eq!(
-        Store::observe_unchanged_review_format14(&neighbor).unwrap(),
-        expected_head
-    );
-    drop(intent);
-    drop(opened);
-    drop(selected);
-    drop(neighbor);
-    drop(guard);
-    let guard = acquire();
-    let selected = guard
-        .target_source(plan.target.sources[0].source_id)
-        .unwrap();
-    let reopened = base.open_maintenance(0, &selected);
-    let retained = reopened
-        .with_review_maintenance_writer(&selected, |writer| {
-            let changed_limits = EgressStoreLimitsV1::new(1, 16_384, 16 * 1_048_576)?;
-            let conflict = RetainedEgressIntent::resume(
-                &selected,
-                writer,
-                journal.clone(),
-                backup_parent.clone(),
-                &changed_limits,
-            )
-            .map(|_| ())
-            .unwrap_err();
-            assert_eq!(conflict.to_string(), "egress intent differs");
-            let new_journal = base
-                .root
-                .persistent_child("egress-intent-too-late", true)?
-                .unwrap();
-            let new_backup = base
-                .root
-                .persistent_child("egress-backup-too-late", true)?
-                .unwrap();
-            let installed = RetainedEgressIntent::prepare(
-                &selected,
-                writer,
-                new_journal.clone(),
-                new_backup,
-                &limits,
-            )
-            .map(|_| ())
-            .unwrap_err();
-            assert_eq!(
-                installed.downcast_ref::<EgressStoreFailure>(),
-                Some(&EgressStoreFailure::Integrity)
-            );
-            assert!(new_journal.persistent_entries(1)?.is_empty());
-            let retained = RetainedEgressIntent::resume(
-                &selected,
-                writer,
-                journal.clone(),
-                backup_parent.clone(),
-                &limits,
-            )?;
-            retained.resume_backup(writer)?;
-            Ok(retained)
-        })
-        .unwrap();
-    drop(reopened);
-    let abandoned = journal
-        .exclusive_child(&format!("egress15-stage-{}", Uuid::new_v4()))
-        .unwrap();
-    let partial = abandoned.persistent_create("record-v1.json", b"{").unwrap();
-    FAIL_AFTER_RENAME.with(|fault| fault.set(true));
-    let interrupted = retained
-        .confirm_committed(Redactor::new(vec![]), 10_000)
-        .unwrap_err();
-    assert_eq!(
-        interrupted.to_string(),
-        "egress journal publication durability unknown"
-    );
-    assert_eq!(maintenance_source_state(&base), committed);
-    let read_record = |slot| {
-        journal
-            .persistent_child(slot, false)
-            .unwrap()
-            .unwrap()
-            .persistent_read("record-v1.json", 128 * 1024, &[])
-            .unwrap()
-            .unwrap()
-    };
-    let confirmation = read_record("egress15-confirmed-v2");
-    let intent_file = read_record("egress15-intent-v2");
-    let frame = read_record("egress15-backup-v2");
-    assert_eq!(
-        serde_json::from_slice::<Value>(confirmation.bytes()).unwrap(),
-        json!({
-            "version": 1,
-            "intent_digest": intent_file.digest(),
-            "backup_digest": frame.digest(),
-            "receipt": {"seq": applied.seq, "hash": applied.hash},
-        }),
-    );
-    drop(retained);
-    drop(selected);
-    drop(guard);
-    let guard = acquire();
-    let selected = guard
-        .target_source(plan.target.sources[0].source_id)
-        .unwrap();
-    let reopened = base.open_maintenance(0, &selected);
-    let retained = reopened
-        .with_review_maintenance_writer(&selected, |writer| {
-            RetainedEgressIntent::resume(
-                &selected,
-                writer,
-                journal.clone(),
-                backup_parent.clone(),
-                &limits,
-            )
-        })
-        .unwrap();
-    drop(reopened);
-    let confirmed = retained
-        .confirm_committed(Redactor::new(vec![]), 10_000)
-        .unwrap();
-    assert_eq!(confirmed, applied);
-    partial.persistent_revalidate().unwrap();
-    assert_eq!(partial.bytes(), b"{");
-    confirmation.persistent_revalidate().unwrap();
-    assert_eq!(maintenance_source_state(&base), committed);
-    assert_eq!(
-        Store::observe_unchanged_review_format14(&guard.target_source(neighbor_id).unwrap())
-            .unwrap(),
-        expected_head
-    );
-
-    // Both backups were produced by SQLite before the commit. Preserve the
-    // original to test an ordinary copy substitution after closing owners.
-    let move_backup = |from: &str, to: &str| {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let old = backup_parent.path().join(format!("{from}{suffix}"));
-            let new = backup_parent.path().join(format!("{to}{suffix}"));
-            assert!(!new.exists());
-            if old.exists() {
-                std::fs::rename(old, new).unwrap();
-            }
+        let prefix = audit_head(&tx).unwrap();
+        let anchor = authority::replay(&tx).unwrap();
+        let g = Genesis {
+            version: 1,
+            from_format: Some(14),
+            format: 15,
+            migration_id: Some(migration_id),
+            first_receipt: None,
+            tenant_id: store.tenant_id().into(),
+            source_id: source.source_id,
+            namespace: source.durable_namespace_id,
+            source_anchor: anchor.anchor_receipt,
+            previous_seq: prefix.0,
+            previous_hash: prefix.1,
+            limits: limits.clone(),
+        };
+        let clock = workload::capture_control_time(&tx).unwrap();
+        let prepared = genesis::prepare(store, &g, &clock).unwrap();
+        for (_, _, sql) in SCHEMA {
+            tx.execute_batch(sql).unwrap();
         }
-    };
-    move_backup("source.sqlite", "original-preserved.sqlite");
-    move_backup("other-copy.sqlite", "source.sqlite");
-    let reopened = base.open_maintenance(0, &selected);
-    reopened
-        .with_review_maintenance_writer(&selected, |writer| {
-            writer.resume_egress_backup(&selected, &retained.backup_path()?)?;
-            Ok(())
-        })
-        .unwrap();
-    drop(reopened);
-    let mismatch = retained
-        .confirm_committed(Redactor::new(vec![]), 10_000)
-        .unwrap_err();
-    assert_eq!(mismatch.to_string(), "egress backup record differs");
-    frame.persistent_revalidate().unwrap();
-    confirmation.persistent_revalidate().unwrap();
-    assert_eq!(maintenance_source_state(&base), committed);
-}
-
-pub(super) fn assert_format14_compatibility_and_migration_refusals() {
-    let base = BaseFixture::new(&["A"]);
-    let anchors = base.migrate_all();
-    {
-        let guard = base.maintenance();
-        let token = guard
-            .target_source(base.plan.target.sources[0].source_id)
-            .unwrap();
-        let opened = base.open_maintenance(0, &token);
-        {
-            let db = base.stores[0].db.lock().unwrap();
-            validate_schema(&db, false).unwrap();
-            control::validate(&db).unwrap();
-            assert_eq!(
-                db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                    .unwrap(),
-                14
-            );
-            assert!(
-                !db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name GLOB 'egress_policy_*')",
-                    [],
-                    |r| r.get::<_, bool>(0)
-                )
-                .unwrap()
-            );
-        }
-        opened
-            .with_review_maintenance_writer(&token, |writer| {
-                assert!(
-                    writer
-                        .prepare_egress_backup(&token, &base.root.path().join("wrong-token.sqlite"))
-                        .is_err()
-                );
-                Ok(())
-            })
-            .unwrap();
+        tx.pragma_update(None, "user_version", 15).unwrap();
+        genesis::append(store, &tx, prepared, &clock, limits).unwrap();
+        tx.commit().unwrap();
     }
-    assert_eq!(anchors.len(), 1);
-    migrate15(&base, &EgressStoreLimitsV1::default());
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct MaintenanceSourceState {
-    format: i64,
-    head: (i64, String),
-    schema: Vec<(String, String, String, Option<String>)>,
-    quota: i64,
-}
-fn maintenance_source_state(base: &BaseFixture) -> MaintenanceSourceState {
-    store_source_state(&base.stores[0])
-}
-fn store_source_state(store: &Store) -> MaintenanceSourceState {
-    let db = store.db.lock().unwrap();
-    MaintenanceSourceState {
-        format: db
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap(),
-        head: audit_head(&db).unwrap(),
-        schema: db
-            .prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap(),
-        quota: db
-            .query_row("SELECT bytes FROM quota WHERE id=1", [], |r| r.get(0))
-            .unwrap(),
-    }
-}
-pub(super) fn assert_format15_confirmation_only_reads_committed_receipt() {
-    let base = BaseFixture::new(&["A"]);
-    base.migrate_all();
-    let prepared = prepare_maintenance15(&base).unwrap();
-    let guard = prepared.acquire(&base).unwrap();
-    let token = guard
-        .target_source(prepared.plan.target.sources[0].source_id)
-        .unwrap();
-    let limits = EgressStoreLimitsV1::default();
-    let backup_path = base.backup_path(1);
-    let confirm = |token: &HumanMaintenanceSourceToken, limits: &EgressStoreLimitsV1| {
-        Store::confirm_egress_format15(token, Redactor::new(vec![]), 10_000, &backup_path, limits)
-    };
-    let opened = base.open_maintenance(0, &token);
-    let initial = maintenance_source_state(&base);
-    opened
-        .with_review_maintenance_writer(&token, |writer| {
-            writer.prepare_egress_backup(&token, &backup_path)?;
-            Ok(())
-        })
-        .unwrap();
-
-    let before_commit = confirm(&token, &limits).unwrap_err();
-    assert_eq!(
-        before_commit.downcast_ref::<EgressStoreFailure>(),
-        Some(&EgressStoreFailure::Integrity)
-    );
-    assert_eq!(maintenance_source_state(&base), initial);
-
-    let pending = opened
-        .with_review_maintenance_writer(&token, |writer| {
-            let backup = writer.resume_egress_backup(&token, &backup_path)?;
-            let receipt = writer.install_egress_format15(&token, &backup, &limits)?;
-            writer.commit()?;
-            Ok(receipt)
-        })
-        .unwrap();
-    // Drop all maintenance capabilities without recording an acknowledgement.
-    // The expected receipt stays only in the oracle.
-    drop(opened);
-    drop(token);
-    drop(guard);
-    let committed = maintenance_source_state(&base);
-    assert_eq!(committed.format, 15);
-    assert_eq!((pending.seq, pending.hash.clone()), committed.head);
-    assert_eq!(pending.seq, initial.head.0 + 1);
-    let reacquired = prepared.acquire(&base).unwrap();
-    let token = reacquired
-        .target_source(prepared.plan.target.sources[0].source_id)
-        .unwrap();
-    assert_eq!(confirm(&token, &limits).unwrap(), pending);
-    let different_limits = EgressStoreLimitsV1::new(1, 16_384, 16 * 1_048_576).unwrap();
-    let different = confirm(&token, &different_limits).unwrap_err();
-    assert_eq!(
-        different.downcast_ref::<EgressStoreFailure>(),
-        Some(&EgressStoreFailure::Conflict)
-    );
-    assert_eq!(maintenance_source_state(&base), committed);
-}
-
-// Cross-process loss of the E1 acknowledgement. The parent prepares the real
-// A15/B14 maintenance union, then re-executes this exact test with a phase
-// variable. The child runs the real journal publication and SQLite commit,
-// writes a test-only oracle and dies by SIGKILL: no destructor, unlock,
-// SQLite close or acknowledgement runs. Only the parent judges the recovery.
-const XPROC_TEST: &str = "audit::egress::tests::maintenance_confirmation_recovers_committed_genesis_after_child_process_kill";
-const XPROC_PHASE: &str = "AI_GUARD_EGRESS15_XPROC_PHASE";
-const XPROC_ROOT: &str = "AI_GUARD_EGRESS15_XPROC_ROOT";
-const XPROC_ORACLE: &str = "AI_GUARD_EGRESS15_XPROC_ORACLE";
-const XPROC_AFTER_COMMIT: &str = "after-sqlite-commit";
-const XPROC_AFTER_CONFIRMATION: &str = "after-confirmation-record";
-const XPROC_PLAN: &str = "maintenance-a15-b14-xproc.json";
-const XPROC_PRIOR_MANIFEST: &str = "active14-before-xproc.json";
-const XPROC_JOURNAL: &str = "egress-intent-xproc";
-const XPROC_BACKUP: &str = "egress-backup-xproc";
-const XPROC_INTENT_RECORD: &str = "egress15-intent-v2";
-const XPROC_BACKUP_RECORD: &str = "egress15-backup-v2";
-const XPROC_CONFIRMED_RECORD: &str = "egress15-confirmed-v2";
-// Harness observation bound only, widened for a host under load 70-200 (the
-// child normally ends far earlier by SIGKILL); no product deadline changes.
-const XPROC_CHILD_BOUND: std::time::Duration = std::time::Duration::from_secs(720);
-
-fn xproc_sha256(path: &std::path::Path) -> String {
-    use sha2::Digest as _;
-    hex::encode(sha2::Sha256::digest(std::fs::read(path).unwrap()))
-}
-
-fn xproc_genesis_rows(store: &Store) -> (i64, Vec<(i64, String)>, i64) {
-    let db = store.db.lock().unwrap();
-    let genesis = db
-        .query_row(
-            "SELECT count(*) FROM events WHERE kind='control.egress_policy.genesis'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let meta = db
-        .prepare("SELECT genesis_seq,genesis_hash FROM egress_policy_meta")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let operations = db
-        .query_row("SELECT count(*) FROM egress_policy_operations", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    (genesis, meta, operations)
-}
-
-fn xproc_journal_names(journal: &Directory) -> Vec<String> {
-    let entries = journal.persistent_entries(8).unwrap();
-    assert!(entries.iter().all(|entry| entry.directory));
-    let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
-    names.sort_unstable();
-    names
-}
-
-// Main SQLite files only: WAL/SHM sidecars may legitimately appear on reads,
-// and the reserved per-directory SQLite open lock is not a backup.
-fn xproc_backup_mains(parent: &Directory) -> Vec<String> {
-    let mut names: Vec<_> = std::fs::read_dir(parent.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| {
-            name != ".ai-guard-sqlite-open.lock"
-                && !["-wal", "-shm", "-journal"]
-                    .iter()
-                    .any(|s| name.ends_with(s))
-        })
-        .collect();
-    names.sort_unstable();
-    names
-}
-
-/// Reopen plan, prior manifest and configuration files by path, as a fresh
-/// process must, and take one real nonblocking maintenance guard.
-fn acquire_xproc_maintenance(
-    root: &Directory,
-) -> (HumanSourcesMaintenancePlanV1, HumanSourcesMaintenanceGuard) {
-    let configuration = root
-        .persistent_child("configuration", false)
-        .unwrap()
-        .unwrap();
-    let plan_file = PrivateFile::open(&configuration.path().join(XPROC_PLAN), 512 * 1024).unwrap();
-    let plan: HumanSourcesMaintenancePlanV1 = serde_json::from_slice(plan_file.bytes()).unwrap();
-    let prior_file = PrivateFile::open(
-        &configuration.path().join(XPROC_PRIOR_MANIFEST),
-        crate::human_authority::MAX_HUMAN_MANIFEST_BYTES as u64,
-    )
-    .unwrap();
-    let files: Vec<_> = plan
-        .target
-        .configuration
-        .files
-        .iter()
-        .map(|file| {
-            (
-                file.kind,
-                PrivateFile::open(&file.storage_binding.path(), 1_048_576).unwrap(),
-            )
-        })
-        .collect();
-    let resolve = |view: &HumanMaintenanceViewV1| {
-        HumanMaintenanceResolvedViewV1::new(
-            view.sources.clone(),
-            view.configuration.clone(),
-            files.clone(),
-        )
-        .unwrap()
-    };
-    let guard = HumanSourcesMaintenanceGuard::acquire(
-        plan_file,
-        HumanSourcesMaintenanceConfigurationV1::new(
-            Some(resolve(plan.prior.as_ref().unwrap())),
-            resolve(&plan.target),
-            Some(prior_file),
-        ),
-    )
-    .unwrap();
-    (plan, guard)
-}
-
-fn xproc_die_without_acknowledgement(
-    oracle: &std::path::Path,
-    phase: &str,
-    receipt: &authority::AuthorityReceiptV1,
-    backup_parent: &Directory,
-    journal: &Directory,
-) -> ! {
-    let confirmed = journal
-        .path()
-        .join(XPROC_CONFIRMED_RECORD)
-        .join("record-v1.json");
-    let record = json!({
-        "phase": phase,
-        "pid": std::process::id(),
-        "receipt": receipt,
-        "backup_sha256": xproc_sha256(&backup_parent.path().join("source.sqlite")),
-        "confirmed_record_sha256": confirmed.exists().then(|| xproc_sha256(&confirmed)),
-    });
-    // Test-only oracle outside every product path; it is no acknowledgement.
-    std::fs::write(oracle, serde_json::to_vec(&record).unwrap()).unwrap();
-    // SAFETY: signal to this very process. SIGKILL cannot be caught or
-    // ignored, so no destructor, flock/SQLite close or acknowledgement runs.
-    unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
-    unreachable!("SIGKILL returned to the cross-process child")
-}
-
-fn xproc_child(phase: &str) -> ! {
-    use crate::human_authority::migration::egress_journal::RetainedEgressIntent;
-    assert!(
-        matches!(phase, XPROC_AFTER_COMMIT | XPROC_AFTER_CONFIRMATION),
-        "unknown cross-process phase {phase}"
-    );
-    let root =
-        Directory::open_existing(std::path::Path::new(&std::env::var_os(XPROC_ROOT).unwrap()))
-            .unwrap();
-    let oracle = std::path::PathBuf::from(std::env::var_os(XPROC_ORACLE).unwrap());
-    let (plan, guard) = acquire_xproc_maintenance(&root);
-    let source = &plan.target.sources[0];
-    let selected = guard.target_source(source.source_id).unwrap();
-    let journal = root
-        .persistent_child(XPROC_JOURNAL, false)
-        .unwrap()
-        .unwrap();
-    let backup_parent = root.persistent_child(XPROC_BACKUP, false).unwrap().unwrap();
-    let limits = EgressStoreLimitsV1::default();
-    let opened = Store::open_review_maintenance_for_tenant(
-        &source.storage_binding.path(),
-        source.tenant_id.as_deref().unwrap(),
-        Redactor::new(vec![]),
-        10_000,
-        &selected,
-    )
-    .unwrap();
-    let (intent, receipt) = opened
-        .with_review_maintenance_writer(&selected, |writer| {
-            let intent = RetainedEgressIntent::prepare(
-                &selected,
-                writer,
-                journal.clone(),
-                backup_parent.clone(),
-                &limits,
-            )?;
-            let backup = intent.prepare_backup(writer)?;
-            let receipt = backup.install_format15(writer)?;
-            writer.commit()?;
-            drop(backup);
-            if phase == XPROC_AFTER_COMMIT {
-                // COMMIT returned; the receipt never leaves this closure.
-                xproc_die_without_acknowledgement(
-                    &oracle,
-                    phase,
-                    &receipt,
-                    &backup_parent,
-                    &journal,
-                );
-            }
-            Ok((intent, receipt))
-        })
-        .unwrap();
-    drop(opened);
-    let confirmed = intent
-        .confirm_committed(Redactor::new(vec![]), 10_000)
-        .unwrap();
-    assert_eq!(confirmed, receipt);
-    // Confirmation record published; its result is never acknowledged.
-    xproc_die_without_acknowledgement(&oracle, phase, &receipt, &backup_parent, &journal)
-}
-
-pub(super) fn assert_format15_confirmation_recovers_after_child_process_kill() {
-    if let Ok(phase) = std::env::var(XPROC_PHASE) {
-        xproc_child(&phase);
-    }
-    for phase in [XPROC_AFTER_COMMIT, XPROC_AFTER_CONFIRMATION] {
-        xproc_parent(phase);
-    }
-}
-
-fn xproc_parent(phase: &str) {
-    use crate::human_authority::migration::egress_journal::RetainedEgressIntent;
-    use std::os::unix::process::ExitStatusExt;
-
-    let base = BaseFixture::new(&["A", "B"]);
-    let anchors = base.migrate_all();
-    let prior_owner = base.owner(&anchors, XPROC_PRIOR_MANIFEST, 14);
-    let neighbor_id = base.plan.target.sources[1].source_id;
-    let expected_head = {
-        let source = prior_owner.source_token(neighbor_id).unwrap();
-        let startup = base.startup(1, &source);
-        let epoch = prior_owner.try_write_epoch().unwrap();
-        startup
-            .append_incarnation(&epoch, &source, Uuid::new_v4(), 0)
-            .unwrap()
-    };
-    assert!(expected_head.seq > anchors[1].seq);
-    let configuration = Directory::open_existing(base.plan_file.path().parent().unwrap()).unwrap();
-    let closure = prior_owner.closure();
-    let manifest = HumanMaintenanceActiveManifestV1 {
-        storage_binding: binding(&configuration, XPROC_PRIOR_MANIFEST),
-        closure_id: closure.closure_id,
-        closure_revision: closure.closure_revision,
-        closure_digest: closure.closure_digest.clone(),
-    };
-    drop(prior_owner);
-    let mut plan = base.plan.clone();
-    plan.migration_id = Uuid::new_v4();
-    plan.prior = Some(base.plan.target.clone());
-    plan.prior_active_manifest = Some(manifest);
-    plan.target.sources[0].required_format = 15;
-    drop(
-        configuration
-            .persistent_create(XPROC_PLAN, &serde_json::to_vec(&plan).unwrap())
-            .unwrap(),
-    );
-    let journal = base
-        .root
-        .persistent_child(XPROC_JOURNAL, true)
-        .unwrap()
-        .unwrap();
-    let backup_parent = base
-        .root
-        .persistent_child(XPROC_BACKUP, true)
-        .unwrap()
-        .unwrap();
-    let backup_path = backup_parent.path().join("source.sqlite");
-    let initial = maintenance_source_state(&base);
-    assert_eq!(initial.format, 14);
-    let neighbor_initial = store_source_state(&base.stores[1]);
-    assert_eq!(neighbor_initial.format, 14);
-    assert_eq!(
-        neighbor_initial.head,
-        (expected_head.seq, expected_head.hash.clone())
-    );
-    assert!(journal.persistent_entries(1).unwrap().is_empty());
-    assert!(!backup_path.exists());
-
-    // Same binary, same --exact filter; the phase variable selects the child.
-    let observation = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
-        .unwrap();
-    let oracle = observation.path().join("oracle.json");
-    let stdout_path = observation.path().join("child.stdout");
-    let stderr_path = observation.path().join("child.stderr");
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([XPROC_TEST, "--exact", "--test-threads=1", "--nocapture"])
-        .env(XPROC_PHASE, phase)
-        .env(XPROC_ROOT, base.root.path())
-        .env(XPROC_ORACLE, &oracle)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::fs::File::create(&stdout_path).unwrap())
-        .stderr(std::fs::File::create(&stderr_path).unwrap())
-        .spawn()
-        .unwrap();
-    let started = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if started.elapsed() > XPROC_CHILD_BOUND {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("cross-process child {phase} exceeded the harness observation bound");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    let child_output = || {
-        format!(
-            "child stdout:\n{}\nchild stderr:\n{}",
-            std::fs::read_to_string(&stdout_path).unwrap_or_default(),
-            std::fs::read_to_string(&stderr_path).unwrap_or_default()
-        )
-    };
-    assert_eq!(
-        status.signal(),
-        Some(libc::SIGKILL),
-        "child {phase} must die by SIGKILL after its durable step ({status}); {}",
-        child_output()
-    );
-    assert_ne!(child.id(), std::process::id());
-    let record: Value = serde_json::from_slice(&std::fs::read(oracle.as_path()).unwrap()).unwrap();
-    assert_eq!(record["phase"], phase);
-    assert_eq!(record["pid"].as_u64(), Some(u64::from(child.id())));
-    let pending: authority::AuthorityReceiptV1 =
-        serde_json::from_value(record["receipt"].clone()).unwrap();
-    let backup_digest = record["backup_sha256"].as_str().unwrap().to_owned();
-    let child_confirmation = record["confirmed_record_sha256"]
-        .as_str()
-        .map(str::to_owned);
-    assert_eq!(
-        child_confirmation.is_some(),
-        phase == XPROC_AFTER_CONFIRMATION
-    );
-
-    // Only the dead child committed: one genesis at head, B and backup intact.
-    let committed = maintenance_source_state(&base);
-    assert_eq!(committed.format, 15);
-    assert_eq!((pending.seq, pending.hash.clone()), committed.head);
-    assert_eq!(pending.seq, initial.head.0 + 1);
-    let migrated = (1, vec![(pending.seq, pending.hash.clone())], 0);
-    assert_eq!(xproc_genesis_rows(&base.stores[0]), migrated);
-    assert_eq!(store_source_state(&base.stores[1]), neighbor_initial);
-    assert_eq!(xproc_sha256(&backup_path), backup_digest);
-    assert_eq!(xproc_backup_mains(&backup_parent), vec!["source.sqlite"]);
-    let mut records = vec![XPROC_BACKUP_RECORD, XPROC_INTENT_RECORD];
-    if phase == XPROC_AFTER_CONFIRMATION {
-        records.insert(1, XPROC_CONFIRMED_RECORD);
-    }
-    assert_eq!(xproc_journal_names(&journal), records);
-    let confirmed_path = journal
-        .path()
-        .join(XPROC_CONFIRMED_RECORD)
-        .join("record-v1.json");
-    if let Some(digest) = &child_confirmation {
-        assert_eq!(&xproc_sha256(&confirmed_path), digest);
-    }
-
-    // Fresh view: the dead child's flocks are gone. A new migration and a
-    // reinstall from the retained backup are refused before any effect.
-    let (_, guard) = acquire_xproc_maintenance(&base.root);
-    let selected = guard
-        .target_source(plan.target.sources[0].source_id)
-        .unwrap();
-    let neighbor = guard.target_source(neighbor_id).unwrap();
-    assert_eq!(
-        Store::observe_unchanged_review_format14(&neighbor).unwrap(),
-        expected_head
-    );
-    let limits = EgressStoreLimitsV1::default();
-    let reopened = base.open_maintenance(0, &selected);
-    let retained = reopened
-        .with_review_maintenance_writer(&selected, |writer| {
-            let late_journal = base
-                .root
-                .persistent_child("egress-intent-xproc-late", true)?
-                .unwrap();
-            let late_backup = base
-                .root
-                .persistent_child("egress-backup-xproc-late", true)?
-                .unwrap();
-            let late = RetainedEgressIntent::prepare(
-                &selected,
-                writer,
-                late_journal.clone(),
-                late_backup,
-                &limits,
-            )
-            .map(|_| ())
-            .unwrap_err();
-            assert_eq!(
-                late.downcast_ref::<EgressStoreFailure>(),
-                Some(&EgressStoreFailure::Integrity)
-            );
-            assert!(late_journal.persistent_entries(1)?.is_empty());
-            let retained = RetainedEgressIntent::resume(
-                &selected,
-                writer,
-                journal.clone(),
-                backup_parent.clone(),
-                &limits,
-            )?;
-            let backup = retained.resume_backup(writer)?;
-            assert!(backup.install_format15(writer).is_err());
-            drop(backup);
-            Ok(retained)
-        })
-        .unwrap();
-    drop(reopened);
-    assert_eq!(maintenance_source_state(&base), committed);
-
-    // The confirmation attaches to the existing commit, idempotently.
-    for _ in 0..2 {
-        assert_eq!(
-            retained
-                .confirm_committed(Redactor::new(vec![]), 10_000)
-                .unwrap(),
-            pending
-        );
-    }
-    assert_eq!(
-        xproc_journal_names(&journal),
-        vec![
-            XPROC_BACKUP_RECORD,
-            XPROC_CONFIRMED_RECORD,
-            XPROC_INTENT_RECORD
-        ]
-    );
-    let read_record = |slot: &str| {
-        journal
-            .persistent_child(slot, false)
-            .unwrap()
-            .unwrap()
-            .persistent_read("record-v1.json", 128 * 1024, &[])
-            .unwrap()
-            .unwrap()
-    };
-    assert_eq!(
-        serde_json::from_slice::<Value>(read_record(XPROC_CONFIRMED_RECORD).bytes()).unwrap(),
-        json!({
-            "version": 1,
-            "intent_digest": read_record(XPROC_INTENT_RECORD).digest(),
-            "backup_digest": read_record(XPROC_BACKUP_RECORD).digest(),
-            "receipt": {"seq": pending.seq, "hash": pending.hash},
-        }),
-    );
-    if let Some(digest) = &child_confirmation {
-        assert_eq!(&xproc_sha256(&confirmed_path), digest);
-    }
-    let confirm = |limits: &EgressStoreLimitsV1| {
-        Store::confirm_egress_format15(
-            &selected,
-            Redactor::new(vec![]),
-            10_000,
-            &backup_path,
-            limits,
-        )
-    };
-    assert_eq!(confirm(&limits).unwrap(), pending);
-    let different_limits = EgressStoreLimitsV1::new(1, 16_384, 16 * 1_048_576).unwrap();
-    assert_eq!(
-        confirm(&different_limits)
-            .unwrap_err()
-            .downcast_ref::<EgressStoreFailure>(),
-        Some(&EgressStoreFailure::Conflict)
-    );
-
-    // No second migration, the backup is kept, the Store14 neighbor unchanged.
-    assert_eq!(maintenance_source_state(&base), committed);
-    assert_eq!(xproc_genesis_rows(&base.stores[0]), migrated);
-    assert_eq!(store_source_state(&base.stores[1]), neighbor_initial);
-    assert_eq!(
-        Store::observe_unchanged_review_format14(&neighbor).unwrap(),
-        expected_head
-    );
-    assert_eq!(xproc_sha256(&backup_path), backup_digest);
-    assert_eq!(xproc_backup_mains(&backup_parent), vec!["source.sqlite"]);
-    eprintln!(
-        "egress15 cross-process {phase}: child pid {} ended by SIGKILL; receipt seq {} recovered \
-         unchanged; Store14 neighbor head seq {} unchanged",
-        child.id(),
-        pending.seq,
-        expected_head.seq
-    );
-}
-
-pub(super) fn assert_stopped_consumer_maintenance_refusal_is_typed_and_effect_free() {
-    use crate::human_authority::HumanAuthorityFailure;
-    let base = BaseFixture::new(&["A"]);
-    let anchors = base.migrate_all();
-    let prepared = prepare_maintenance15(&base).unwrap();
-    let owner = base.owner(&anchors, "active14-exclusion.json", 14);
-    let before = maintenance_source_state(&base);
-    assert_eq!(before.format, 14);
-    let error = prepared.acquire(&base).unwrap_err();
-    assert_eq!(error, HumanAuthorityFailure::OwnerContended);
-    assert_eq!(maintenance_source_state(&base), before);
-    assert!(!base.root.path().join("egress-backups").exists());
-    assert!(
-        !base
-            .root
-            .path()
-            .join("egress-backups/egress-0.sqlite")
-            .exists()
-    );
-    // An unrelated real acquisition failure is distinguishable while that
-    // same owner remains retained; it cannot satisfy the contention oracle.
-    let mut wrong_configuration = prepared.plan.target.configuration.clone();
-    wrong_configuration.control_config_revision += 1;
-    assert_eq!(
-        prepared
-            .acquire_with_configuration(&base, wrong_configuration)
-            .unwrap_err(),
-        HumanAuthorityFailure::ConfigurationMismatch
-    );
-    assert_eq!(maintenance_source_state(&base), before);
-    {
-        let epoch = owner.try_read_epoch().unwrap();
-        epoch.check().unwrap();
-    }
-    drop(owner);
-    // Same retained plan and source, only the prior owner has been released.
-    let guard = prepared.acquire(&base).unwrap();
-    complete_migration15(&base, &EgressStoreLimitsV1::default(), &prepared, &guard);
-    let token = guard
-        .target_source(prepared.plan.target.sources[0].source_id)
-        .unwrap();
-    let reopened = base.open_maintenance(0, &token);
-    drop(reopened);
-    let after = maintenance_source_state(&base);
-    assert_eq!(after.format, 15);
-    assert_eq!(after.head.0, before.head.0 + 1);
-    assert!(
-        base.root
-            .path()
-            .join("egress-backups/egress-0.sqlite")
-            .is_file()
-    );
-    let db = base.stores[0].db.lock().unwrap();
-    validate_schema(&db, false).unwrap();
-    control::validate(&db).unwrap();
-    assert!(Store::check_integrity(&db).unwrap().valid);
-    assert_eq!(
-        u64::try_from(
-            db.query_row(
-                "SELECT count(*) FROM events WHERE kind='control.egress_policy.genesis'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap()
-        )
-        .context("fixture genesis count is negative")
-        .unwrap(),
-        1
-    );
-    assert_eq!(
-        u64::try_from(
-            db.query_row("SELECT count(*) FROM egress_policy_operations", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap()
-        )
-        .context("fixture operation count is negative")
-        .unwrap(),
-        0
-    );
 }
 
 // A0 test-only adapter: reuse the existing real E1 migrations and the W0
@@ -2637,7 +1516,13 @@ impl Store {
                 membership,
             },
         ] {
-            mutate(&bundle.owner, &source, store, change);
+            mutate(
+                &bundle.owner,
+                &source,
+                store,
+                identity_actor(false, base.plan.installation_id),
+                change,
+            );
         }
         {
             let epoch = bundle.owner.try_write_epoch().unwrap();
@@ -2744,6 +1629,3 @@ impl Store {
         Ok(())
     }
 }
-
-/// In-place identity markers on adopted owned sources (journaled maintenance).
-mod identity_markers_tests;

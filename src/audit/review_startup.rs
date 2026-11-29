@@ -147,47 +147,8 @@ impl OpeningAuthority<'_> {
         };
         verify_store_contents(db, tenant, in_place_anchor.is_some())?;
         match self {
-            Self::Maintenance(token) => {
-                let d = token.descriptor();
-                require(authority::namespace(db)? == d.durable_namespace_id)?;
-                if let Some(expected) = in_place_anchor {
-                    // In-place maintenance of an adopted source: the plan
-                    // keeps every source, format and the active closure, so
-                    // its own migration id is not the anchor's. Bind it to
-                    // the unchanged format and the retained active anchor.
-                    // Egress and 13→14 methods keep refusing this token.
-                    let snapshot = authority::replay(db)?;
-                    require(
-                        u32::try_from(format).ok() == Some(d.required_format)
-                            && snapshot.anchor.installation_id == d.installation_id
-                            && snapshot.anchor.source_id == d.source_id
-                            && snapshot.anchor.kind == d.kind
-                            && snapshot.anchor.tenant_id == tenant
-                            && snapshot.anchor.durable_namespace_id == d.durable_namespace_id
-                            && snapshot.anchor_receipt.seq == expected.seq
-                            && snapshot.anchor_receipt.hash == expected.hash,
-                    )?;
-                } else if matches!(format, 14 | 15) {
-                    let snapshot = authority::replay(db)?;
-                    require(
-                        (d.required_format == 15
-                            || snapshot.anchor.migration_id == Some(token.migration_id()))
-                            && snapshot.anchor.installation_id == d.installation_id
-                            && snapshot.anchor.source_id == d.source_id
-                            && snapshot.anchor.kind == d.kind
-                            && snapshot.anchor.tenant_id == tenant
-                            && snapshot.anchor.durable_namespace_id == d.durable_namespace_id,
-                    )?;
-                    if d.required_format == 15 {
-                        if let Some(expected) = token.prior_active_anchor(14)? {
-                            require(
-                                snapshot.anchor_receipt.seq == expected.seq
-                                    && snapshot.anchor_receipt.hash == expected.hash,
-                            )?;
-                        }
-                        egress::validate_maintenance_identity(db, token)?;
-                    }
-                }
+            Self::Maintenance(_) => {
+                return Err(offline_migration_removed_error());
             }
             Self::Startup {
                 source,
@@ -210,6 +171,9 @@ fn verified_startup_snapshot(
     require_native: bool,
 ) -> anyhow::Result<authority::AuthoritySnapshot> {
     let d = source.descriptor();
+    if require_native && d.required_format == 14 {
+        return Err(format14_removed_error());
+    }
     let snapshot = authority::replay(db)?;
     let native = fresh_tenant::native_backing_is_proven(db, backing)?;
     anyhow::ensure!(
@@ -537,305 +501,214 @@ fn open_review(
     ))
 }
 
-pub(crate) struct ReviewStoreMaintenance {
-    store: Store,
-    token: HumanMaintenanceSourceToken,
+fn offline_migration_removed_error() -> anyhow::Error {
+    anyhow::Error::new(ReviewAuthorityFailure::Required)
+        .context("offline SQLite schema migration and format 14 conversion were removed in V1; create fresh owned Store15 or Store16 instead")
 }
 
-/// The transaction cannot escape this borrowed writer. Root nests these
-/// callbacks across the entire union before explicitly requesting any backup.
+fn format14_removed_error() -> anyhow::Error {
+    anyhow::Error::new(ReviewAuthorityFailure::Required).context(
+        "SQLite format 14 was removed in V1; create fresh owned Store15 or Store16 instead",
+    )
+}
+
+#[derive(Debug)]
+pub(crate) struct LegacySessionPrepareAdoptionRefused;
+
+impl std::fmt::Display for LegacySessionPrepareAdoptionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Legacy session preparation adoption was removed in V1")
+    }
+}
+
+impl std::error::Error for LegacySessionPrepareAdoptionRefused {}
+
+/// Unconstructible fail-closed witness retained solely until
+/// `human_authority::migration` is removed in the sibling `legacy-removal` lane.
+pub(crate) struct VerifiedReviewSourceBackup<'a> {
+    unreachable: std::convert::Infallible,
+    _marker: std::marker::PhantomData<&'a HumanMaintenanceSourceToken>,
+}
+
+impl VerifiedReviewSourceBackup<'_> {
+    pub(crate) fn migration_id(&self) -> uuid::Uuid {
+        match self.unreachable {}
+    }
+
+    pub(crate) fn backup_binding(
+        &self,
+    ) -> (std::path::PathBuf, crate::control_fs::PrivateEntryIdentity) {
+        match self.unreachable {}
+    }
+
+    pub(crate) fn prefix(&self) -> &(i64, String) {
+        match self.unreachable {}
+    }
+
+    pub(crate) fn event_count(&self) -> u64 {
+        match self.unreachable {}
+    }
+}
+
+impl std::fmt::Debug for VerifiedReviewSourceBackup<'_> {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.unreachable {}
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) enum ReviewSourceMigrationState {
+    Ordinary13 {
+        prefix_seq: i64,
+        prefix_hash: String,
+    },
+    Converted14 {
+        anchor: AuthorityReceiptV1,
+    },
+}
+
+/// Unconstructible fail-closed wrapper; offline SQLite migrations are removed in V1.
+pub(crate) struct ReviewStoreMaintenance {
+    unreachable: std::convert::Infallible,
+}
+
+/// Unconstructible fail-closed writer; offline SQLite migrations are removed in V1.
 pub(crate) struct ReviewStoreMaintenanceWriter<'a, 'db> {
-    store: &'a Store,
-    token: &'a HumanMaintenanceSourceToken,
-    db: &'db Connection,
-    tx: Option<Transaction<'db>>,
-    lease: MutexGuard<'a, SupervisionLease>,
-    failed: bool,
+    unreachable: std::convert::Infallible,
+    _marker: std::marker::PhantomData<(&'a Store, &'db Connection)>,
 }
 
 impl ReviewStoreMaintenance {
     pub(crate) fn with_capacity_policy(
         self,
-        capacity: AuditCapacityPolicyV1,
+        _capacity: AuditCapacityPolicyV1,
     ) -> anyhow::Result<Self> {
-        Ok(Self {
-            store: self.store.with_capacity_policy(capacity)?,
-            token: self.token,
-        })
+        match self.unreachable {}
     }
 
     pub(crate) fn with_review_maintenance_writer<T>(
         &self,
-        token: &HumanMaintenanceSourceToken,
-        work: impl FnOnce(&mut ReviewStoreMaintenanceWriter<'_, '_>) -> anyhow::Result<T>,
+        _token: &HumanMaintenanceSourceToken,
+        _work: impl FnOnce(&mut ReviewStoreMaintenanceWriter<'_, '_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        token.check()?;
-        if !self.token.same_guard_and_source(token) {
-            return Err(ReviewAuthorityFailure::Required.into());
-        }
-        let db = self
-            .store
-            .db
-            .try_lock()
-            .map_err(|_| review_access::ReviewAccessFailure::Busy)?;
-        let lease = self
-            .store
-            .supervision_lease
-            .state
-            .try_lock()
-            .map_err(|_| review_access::ReviewAccessFailure::Busy)?;
-        let authority = OpeningAuthority::Maintenance(token);
-        authority.physical(&self.store.backing, &db, self.store.tenant_id())?;
-        db.busy_timeout(std::time::Duration::ZERO)?;
-        let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
-        authority.verify(&self.store.backing, &tx, self.store.tenant_id())?;
-        lease.verify(&self.store.backing, &tx)?;
-        let mut writer = ReviewStoreMaintenanceWriter {
-            store: &self.store,
-            token,
-            db: &db,
-            tx: Some(tx),
-            lease,
-            failed: false,
-        };
-        work(&mut writer)
+        match self.unreachable {}
     }
 }
 
-impl<'a, 'db> ReviewStoreMaintenanceWriter<'a, 'db> {
+impl ReviewStoreMaintenanceWriter<'_, '_> {
     pub(crate) fn egress_format15_installed(
         &self,
-        token: &HumanMaintenanceSourceToken,
+        _token: &HumanMaintenanceSourceToken,
     ) -> anyhow::Result<bool> {
-        self.same_token(token)?;
-        require(token.descriptor().required_format == 15)?;
-        let format: i64 = self
-            .transaction()?
-            .pragma_query_value(None, "user_version", |row| row.get(0))?;
-        Ok(format == 15)
+        match self.unreachable {}
     }
 
     pub(crate) fn egress_maintenance_prefix(
         &self,
-        token: &HumanMaintenanceSourceToken,
-        before_install: bool,
+        _token: &HumanMaintenanceSourceToken,
+        _before_install: bool,
     ) -> anyhow::Result<AuthorityReceiptV1> {
-        self.same_token(token)?;
-        egress::maintenance_prefix(self.store, self.transaction()?, token, before_install)
+        match self.unreachable {}
     }
 
     pub(crate) fn prepare_egress_backup<'t>(
         &self,
-        token: &'t HumanMaintenanceSourceToken,
-        path: &Path,
+        _token: &'t HumanMaintenanceSourceToken,
+        _path: &Path,
     ) -> anyhow::Result<egress::VerifiedEgressSourceBackup<'t>> {
-        self.same_token(token)?;
-        egress::prepare_backup(self.store, self.transaction()?, token, path)
+        match self.unreachable {}
     }
 
     pub(crate) fn resume_egress_backup<'t>(
         &self,
-        token: &'t HumanMaintenanceSourceToken,
-        path: &Path,
+        _token: &'t HumanMaintenanceSourceToken,
+        _path: &Path,
     ) -> anyhow::Result<egress::VerifiedEgressSourceBackup<'t>> {
-        self.same_token(token)?;
-        egress::resume_backup(self.store, self.transaction()?, token, path)
+        match self.unreachable {}
     }
 
-    /// Pending until explicit commit and source reopen/replay. A real backup
-    /// proof and stopped-consumer maintenance token are mandatory arguments.
     pub(crate) fn install_egress_format15(
         &mut self,
-        token: &HumanMaintenanceSourceToken,
-        backup: &egress::VerifiedEgressSourceBackup<'_>,
-        limits: &egress::EgressStoreLimitsV1,
+        _token: &HumanMaintenanceSourceToken,
+        _backup: &egress::VerifiedEgressSourceBackup<'_>,
+        _limits: &egress::EgressStoreLimitsV1,
     ) -> anyhow::Result<AuthorityReceiptV1> {
-        self.same_token(token)?;
-        let result =
-            egress::install_format15(self.store, self.transaction()?, token, backup, limits);
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        match self.unreachable {}
     }
-    /// In-place identity markers: prefix and the marker list of `token`.
+
     pub(crate) fn identity_markers_maintenance_prefix(
         &self,
-        token: &HumanMaintenanceSourceToken,
-        before_install: bool,
+        _token: &HumanMaintenanceSourceToken,
+        _before_install: bool,
     ) -> anyhow::Result<(
         AuthorityReceiptV1,
         Vec<identity_markers::InPlaceIdentityMarkerV1>,
     )> {
-        self.same_token(token)?;
-        identity_markers::maintenance_prefix(self.store, self.transaction()?, token, before_install)
+        match self.unreachable {}
     }
 
-    /// Whether this in-place maintenance already committed its markers.
     pub(crate) fn identity_markers_committed(
         &self,
-        token: &HumanMaintenanceSourceToken,
+        _token: &HumanMaintenanceSourceToken,
     ) -> anyhow::Result<bool> {
-        self.same_token(token)?;
-        identity_markers::is_committed(self.store, self.transaction()?, token)
+        match self.unreachable {}
     }
 
-    /// Refuses before any backup when no identity marker is pending.
     pub(crate) fn prepare_identity_markers_backup<'t>(
         &self,
-        token: &'t HumanMaintenanceSourceToken,
-        path: &Path,
+        _token: &'t HumanMaintenanceSourceToken,
+        _path: &Path,
     ) -> anyhow::Result<egress::VerifiedSourceBackup<'t>> {
-        self.same_token(token)?;
-        let tx = self.transaction()?;
-        identity_markers::maintenance_prefix(self.store, tx, token, true)?;
-        egress::prepare_backup_for(
-            self.store,
-            tx,
-            token,
-            path,
-            egress::SourceBackupStepV1::InPlace,
-        )
+        match self.unreachable {}
     }
 
     pub(crate) fn resume_identity_markers_backup<'t>(
         &self,
-        token: &'t HumanMaintenanceSourceToken,
-        path: &Path,
+        _token: &'t HumanMaintenanceSourceToken,
+        _path: &Path,
     ) -> anyhow::Result<egress::VerifiedSourceBackup<'t>> {
-        self.same_token(token)?;
-        let tx = self.transaction()?;
-        let (prefix, _) = identity_markers::maintenance_prefix(self.store, tx, token, false)?;
-        egress::resume_backup_for(
-            self.store,
-            tx,
-            token,
-            path,
-            egress::SourceBackupStepV1::InPlace,
-            prefix,
-        )
+        match self.unreachable {}
     }
 
-    /// Pending until explicit commit and source reopen/replay. Every listed
-    /// marker is appended in this one transaction, after the verified backup.
     pub(crate) fn install_identity_markers(
         &mut self,
-        token: &HumanMaintenanceSourceToken,
-        backup: &egress::VerifiedSourceBackup<'_>,
-        markers: &[identity_markers::InPlaceIdentityMarkerV1],
+        _token: &HumanMaintenanceSourceToken,
+        _backup: &egress::VerifiedSourceBackup<'_>,
+        _markers: &[identity_markers::InPlaceIdentityMarkerV1],
     ) -> anyhow::Result<Vec<identity_markers::IdentityMarkerReceiptV1>> {
-        self.same_token(token)?;
-        let result = identity_markers::install_in_place(
-            self.store,
-            self.transaction()?,
-            token,
-            backup,
-            markers,
-        );
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
-    }
-
-    fn transaction(&self) -> anyhow::Result<&Transaction<'db>> {
-        if self.failed {
-            return Err(ReviewAuthorityFailure::Required.into());
-        }
-        let tx = self.tx.as_ref().ok_or(ReviewAuthorityFailure::Required)?;
-        require(tx.transaction_state(Some("main"))? == rusqlite::TransactionState::Write)?;
-        OpeningAuthority::Maintenance(self.token).verify(
-            &self.store.backing,
-            tx,
-            self.store.tenant_id(),
-        )?;
-        self.lease.verify(&self.store.backing, tx)?;
-        Ok(tx)
-    }
-
-    fn same_token(&self, token: &HumanMaintenanceSourceToken) -> anyhow::Result<()> {
-        token.check()?;
-        if !self.token.same_guard_and_source(token) {
-            return Err(ReviewAuthorityFailure::Required.into());
-        }
-        Ok(())
+        match self.unreachable {}
     }
 
     pub(crate) fn inspect(&self) -> anyhow::Result<ReviewSourceMigrationState> {
-        self.store
-            .inspect_review_source_migration(self.transaction()?, self.token)
-    }
-
-    // Closed Review startup read target; production wiring pending.
-    #[allow(dead_code)]
-    pub(crate) fn durable_wall_floor(&self) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-        durable_wall_floor(self.transaction()?)
+        match self.unreachable {}
     }
 
     pub(crate) fn prepare_backup<'t>(
         &self,
-        token: &'t HumanMaintenanceSourceToken,
-        path: &Path,
+        _token: &'t HumanMaintenanceSourceToken,
+        _path: &Path,
     ) -> anyhow::Result<VerifiedReviewSourceBackup<'t>> {
-        self.same_token(token)?;
-        self.store
-            .prepare_review_source_backup(self.transaction()?, token, path)
+        match self.unreachable {}
     }
 
     pub(crate) fn resume_backup<'t>(
         &self,
-        token: &'t HumanMaintenanceSourceToken,
-        path: &Path,
+        _token: &'t HumanMaintenanceSourceToken,
+        _path: &Path,
     ) -> anyhow::Result<VerifiedReviewSourceBackup<'t>> {
-        self.same_token(token)?;
-        self.store
-            .resume_review_source_backup(self.transaction()?, token, path)
+        match self.unreachable {}
     }
 
-    /// The receipt is pending until commit() and a later source re-open/check.
     pub(crate) fn install_format14(
         &mut self,
-        token: &HumanMaintenanceSourceToken,
-        backup: &VerifiedReviewSourceBackup<'_>,
+        _token: &HumanMaintenanceSourceToken,
+        _backup: &VerifiedReviewSourceBackup<'_>,
     ) -> anyhow::Result<AuthorityReceiptV1> {
-        self.same_token(token)?;
-        let result = self.store.install_review_source_format14_in_transaction(
-            self.transaction()?,
-            token,
-            backup,
-        );
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        match self.unreachable {}
     }
 
     pub(crate) fn commit(&mut self) -> anyhow::Result<()> {
-        let tx = self.transaction()?;
-        let head = audit_head(tx)?;
-        let mut capacity = self
-            .store
-            .supervision_lease
-            .capacity
-            .try_lock()
-            .map_err(|_| review_access::ReviewAccessFailure::Busy)?;
-        let prefix = capacity.prepare(tx)?;
-        self.token.check()?;
-        self.tx
-            .take()
-            .ok_or(ReviewAuthorityFailure::Required)?
-            .commit()?;
-        // COMMIT is known. Preserve this witness before any fallible owner,
-        // physical or replay check; no later failure claims rollback.
-        self.lease.floor = head;
-        capacity.publish(prefix);
-        OpeningAuthority::Maintenance(self.token).verify(
-            &self.store.backing,
-            self.db,
-            self.store.tenant_id(),
-        )?;
-        self.lease.verify(&self.store.backing, self.db)?;
-        self.token.check().map_err(Into::into)
+        match self.unreachable {}
     }
 }
 
@@ -1208,100 +1081,41 @@ impl Store {
 
     /// Observe the proven backup and replayed genesis while the new writer is held.
     pub(crate) fn confirm_egress_format15_with<T>(
-        token: &HumanMaintenanceSourceToken,
-        redactor: Redactor,
-        max_events: u64,
-        backup_path: &Path,
-        limits: &egress::EgressStoreLimitsV1,
-        observe: impl FnOnce(
+        _token: &HumanMaintenanceSourceToken,
+        _redactor: Redactor,
+        _max_events: u64,
+        _backup_path: &Path,
+        _limits: &egress::EgressStoreLimitsV1,
+        _observe: impl FnOnce(
             &egress::VerifiedEgressSourceBackup<'_>,
             AuthorityReceiptV1,
         ) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        token.check()?;
-        let descriptor = token.descriptor();
-        let tenant = descriptor
-            .tenant_id
-            .as_deref()
-            .ok_or(ReviewAuthorityFailure::Required)?;
-        let reopened = Self::open_review_maintenance_for_tenant(
-            &descriptor.storage_binding.path(),
-            tenant,
-            redactor,
-            max_events,
-            token,
-        )?;
-        reopened.with_review_maintenance_writer(token, |writer| {
-            let backup = writer.resume_egress_backup(token, backup_path)?;
-            let receipt = egress::confirm_format15(
-                writer.store,
-                writer.transaction()?,
-                token,
-                &backup,
-                limits,
-            )?;
-            observe(&backup, receipt)
-        })
+        Err(offline_migration_removed_error())
     }
 
-    /// Observe the proven backup and the replayed committed identity markers
-    /// while a new maintenance writer is held. Appends nothing.
     pub(crate) fn confirm_identity_markers_with<T>(
-        token: &HumanMaintenanceSourceToken,
-        redactor: Redactor,
-        max_events: u64,
-        backup_path: &Path,
-        markers: &[identity_markers::InPlaceIdentityMarkerV1],
-        observe: impl FnOnce(
+        _token: &HumanMaintenanceSourceToken,
+        _redactor: Redactor,
+        _max_events: u64,
+        _backup_path: &Path,
+        _markers: &[identity_markers::InPlaceIdentityMarkerV1],
+        _observe: impl FnOnce(
             &egress::VerifiedSourceBackup<'_>,
             Vec<identity_markers::IdentityMarkerReceiptV1>,
         ) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        token.check()?;
-        let descriptor = token.descriptor();
-        let tenant = descriptor
-            .tenant_id
-            .as_deref()
-            .ok_or(ReviewAuthorityFailure::Required)?;
-        let reopened = Self::open_review_maintenance_for_tenant(
-            &descriptor.storage_binding.path(),
-            tenant,
-            redactor,
-            max_events,
-            token,
-        )?;
-        reopened.with_review_maintenance_writer(token, |writer| {
-            let backup = writer.resume_identity_markers_backup(token, backup_path)?;
-            let receipts = identity_markers::confirm_in_place(
-                writer.store,
-                writer.transaction()?,
-                token,
-                &backup,
-                markers,
-            )?;
-            observe(&backup, receipts)
-        })
+        Err(offline_migration_removed_error())
     }
 
     pub(crate) fn open_review_maintenance_for_tenant(
-        path: &Path,
-        tenant_id: &str,
-        redactor: Redactor,
-        max_events: u64,
-        token: &HumanMaintenanceSourceToken,
+        _path: &Path,
+        _tenant_id: &str,
+        _redactor: Redactor,
+        _max_events: u64,
+        _token: &HumanMaintenanceSourceToken,
     ) -> anyhow::Result<ReviewStoreMaintenance> {
-        let store = open_review(
-            path,
-            tenant_id,
-            redactor,
-            max_events,
-            OpeningAuthority::Maintenance(token),
-        )?;
-        token.check()?;
-        Ok(ReviewStoreMaintenance {
-            store,
-            token: token.clone(),
-        })
+        Err(offline_migration_removed_error())
     }
 
     pub(crate) fn validate_review_startup_profile(
@@ -1377,6 +1191,9 @@ impl Store {
         };
         authority.check()?;
         let descriptor = source.descriptor();
+        if descriptor.required_format == 14 {
+            return Err(format14_removed_error());
+        }
         Self::validate_review_startup_profile(descriptor.kind, descriptor.required_format, limits)?;
         let tenant = descriptor
             .tenant_id
@@ -1410,6 +1227,9 @@ impl Store {
         source: &OwnedSourceToken,
         require_native: bool,
     ) -> anyhow::Result<ReviewStoreStartup> {
+        if require_native && source.descriptor().required_format == 14 {
+            return Err(format14_removed_error());
+        }
         Self::open_review_startup_with_preparation(
             path,
             tenant_id,
@@ -1510,70 +1330,10 @@ impl Store {
         Ok(startup)
     }
 
-    #[cfg(test)]
-    pub(crate) fn observe_unchanged_review_format14(
-        token: &HumanMaintenanceSourceToken,
-    ) -> anyhow::Result<AuthorityReceiptV1> {
-        if token.descriptor().required_format != 14 {
-            return Err(ReviewAuthorityFailure::Required.into());
-        }
-        Self::observe_unchanged_review_store(token)
-    }
-
-    /// Observe one unchanged Store14 or Store15 in the maintenance union. The returned
-    /// head comes from the same snapshot as the verified prior-manifest anchor.
-    /// SQLite opens read-only. The storage lock and WAL sidecars still apply.
     pub(crate) fn observe_unchanged_review_store(
-        token: &HumanMaintenanceSourceToken,
+        _token: &HumanMaintenanceSourceToken,
     ) -> anyhow::Result<AuthorityReceiptV1> {
-        token.check()?;
-        let descriptor = token.descriptor();
-        if descriptor.kind != HumanSourceKindV1::TenantStore
-            || !matches!(descriptor.required_format, 14 | 15)
-        {
-            return Err(ReviewAuthorityFailure::Required.into());
-        }
-        let tenant = descriptor
-            .tenant_id
-            .as_deref()
-            .ok_or(ReviewAuthorityFailure::Required)?;
-        let expected = token
-            .prior_active_anchor(descriptor.required_format)?
-            .ok_or(ReviewAuthorityFailure::Required)?;
-        let (backing, _initialization) =
-            StoreStorage::open_existing(&descriptor.storage_binding.path())?;
-        let observer = OpeningAuthority::Maintenance(token);
-        let db = Connection::open_with_flags(
-            backing.path(),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        db.busy_timeout(std::time::Duration::ZERO)?;
-        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
-        let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)?;
-        observer.physical(&backing, &tx, tenant)?;
-        require(
-            tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?
-                == descriptor.required_format,
-        )?;
-        verify_store_contents(&tx, tenant, false)?;
-        let snapshot = authority::replay(&tx)?;
-        require(
-            authority::namespace(&tx)? == descriptor.durable_namespace_id
-                && snapshot.anchor.installation_id == descriptor.installation_id
-                && snapshot.anchor.source_id == descriptor.source_id
-                && snapshot.anchor.kind == descriptor.kind
-                && snapshot.anchor.tenant_id == tenant
-                && snapshot.anchor.durable_namespace_id == descriptor.durable_namespace_id
-                && snapshot.anchor_receipt.seq == expected.seq
-                && snapshot.anchor_receipt.hash == expected.hash,
-        )?;
-        let (seq, hash) = audit_head(&tx)?;
-        observer.physical(&backing, &tx, tenant)?;
-        tx.commit()?;
-        observer.physical(&backing, &db, tenant)?;
-        db.close().map_err(|(_, error)| error)?;
-        token.check()?;
-        Ok(AuthorityReceiptV1 { seq, hash })
+        Err(offline_migration_removed_error())
     }
 }
 

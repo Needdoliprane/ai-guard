@@ -314,7 +314,7 @@ fn reserved(snapshot: &KubernetesSessionReservationSnapshotV2) -> anyhow::Result
     )
 }
 fn origin(db: &Connection, evidence: &ControlEvidence, before: Option<i64>) -> anyhow::Result<()> {
-    let (marker, _) = migration::genesis(db, &evidence.actor.tenant_id)?;
+    let (marker, _) = genesis::genesis(db, &evidence.actor.tenant_id)?;
     let namespace: String = db.query_row(
         "SELECT namespace_uuid FROM control_meta WHERE singleton=1",
         [],

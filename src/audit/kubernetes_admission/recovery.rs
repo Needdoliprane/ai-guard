@@ -95,7 +95,7 @@ fn require_recovery_schema(db: &Connection) -> anyhow::Result<()> {
     if version != 13 {
         return Err(KubernetesCreateFailureV1::MigrationRequired.into());
     }
-    migration::validate_recovery_marker(db)
+    genesis::validate_recovery_marker(db)
 }
 
 fn current_scope(

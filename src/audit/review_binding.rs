@@ -1100,6 +1100,91 @@ fn sqlite_projection_refuses_a_different_event_sequence_for_the_same_snapshot() 
     Ok(())
 }
 
+/// Validate the owned review authority and binding histories together with
+/// their shared source, namespace, and tenant. Exact SQLite DDL and inherited
+/// catalog replays remain the parent's responsibility.
+pub(super) fn validate_review_history(db: &Connection) -> anyhow::Result<()> {
+    use super::review_authority::ReviewAuthorityFailure;
+
+    let exact = |value: bool| -> anyhow::Result<()> {
+        if value {
+            Ok(())
+        } else {
+            Err(ReviewAuthorityFailure::Mismatch.into())
+        }
+    };
+    let format = crate::audit::fresh_tenant::inherited_format(db)?;
+    exact(matches!(format, 14 | 15))?;
+    let tenant: String = db.query_row(
+        "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    crate::tenancy::validate_tenant_id(&tenant)?;
+    let authority = review_authority::replay(db)?;
+    exact(authority.anchor.tenant_id == tenant)?;
+    validate(db, &tenant, format)?;
+    validate_binding_source_history(db, &authority)
+}
+
+/// Bind each historical review binding to the incarnation that preceded it,
+/// rather than comparing an old binding to the latest owner's incarnation.
+fn validate_binding_source_history(
+    db: &Connection,
+    authority: &review_authority::AuthoritySnapshot,
+) -> anyhow::Result<()> {
+    use super::review_authority::ReviewAuthorityFailure;
+
+    let exact = |value: bool| -> anyhow::Result<()> {
+        if value {
+            Ok(())
+        } else {
+            Err(ReviewAuthorityFailure::Mismatch.into())
+        }
+    };
+    let source_id = authority.anchor.source_id.to_string();
+    let namespace = authority.anchor.durable_namespace_id.to_string();
+    let mut incarnation: Option<Value> = None;
+    let mut query = db.prepare(
+        "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind GLOB 'control.review_authority.*' OR kind GLOB 'control.review_binding.*' ORDER BY seq",
+    )?;
+    for event in query.query_map([], row_event)? {
+        let stored = event?;
+        match stored.event.kind.as_str() {
+            review_authority::ANCHOR_KIND => {
+                exact(stored.seq == authority.anchor_receipt.seq)?;
+            }
+            review_authority::INCARNATION_KIND => {
+                incarnation = Some(stored.event.data["record"].clone());
+            }
+            PROVISION_KIND | REVOKE_KIND => {
+                let current = incarnation
+                    .as_ref()
+                    .ok_or(ReviewAuthorityFailure::Mismatch)?;
+                let record = &stored.event.data;
+                let binding = &record["snapshot"]["binding"];
+                exact(
+                    stored.seq > authority.anchor_receipt.seq
+                        && record["authority_source_id"].as_str() == Some(source_id.as_str())
+                        && record["owner_incarnation"].as_str()
+                            == current["owner_incarnation"].as_str()
+                        && record["owner_incarnation"].is_string()
+                        && binding["tenant_id"].as_str()
+                            == Some(authority.anchor.tenant_id.as_str())
+                        && binding["control_namespace_uuid"].as_str() == Some(namespace.as_str())
+                        && binding["closure_id"] == current["closure_id"]
+                        && binding["closure_revision"] == current["closure_revision"]
+                        && binding["closure_digest"] == current["closure_digest"]
+                        && binding["control_config_public_digest"]
+                            == current["control_config_public_digest"],
+                )?;
+            }
+            _ => return Err(ReviewAuthorityFailure::Mismatch.into()),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "mysql-storage"))]
 pub(crate) fn review_binding_fixture(
     tenant: &str,

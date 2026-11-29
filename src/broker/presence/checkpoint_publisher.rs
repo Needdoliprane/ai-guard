@@ -4,10 +4,6 @@ use super::*;
 use crate::{audit::Store, broker_registry::*};
 use std::time::Duration;
 
-#[cfg(test)]
-#[path = "schema13_checkpoint_tests.rs"]
-mod schema13_checkpoint_tests;
-
 fn stream(p: &PreparedPresence) -> Result<&checkpoint_storage::Stream> {
     p.checkpoint_stream
         .as_ref()

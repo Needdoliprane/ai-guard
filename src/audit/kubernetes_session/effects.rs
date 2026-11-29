@@ -680,7 +680,7 @@ pub(in crate::audit) fn initialize_fresh(
 ) -> anyhow::Result<()> {
     conflict(!enabled(tx)?)?;
     crate::audit::fresh_tenant::verify_first_receipt(tx, origin.first_receipt())?;
-    let (reservation_genesis_seq, _) = migration::genesis(tx, &store.tenant_id)?;
+    let (reservation_genesis_seq, _) = genesis::genesis(tx, &store.tenant_id)?;
     for (_, _, sql) in SCHEMA {
         tx.execute_batch(sql)?;
     }
@@ -718,7 +718,7 @@ pub(in crate::audit) fn initialize_fresh(
 pub(crate) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
     require_schema(tx)?;
     conflict(!enabled(tx)?)?;
-    let (reservation_genesis_seq, _) = migration::genesis(tx, &store.tenant_id)?;
+    let (reservation_genesis_seq, _) = genesis::genesis(tx, &store.tenant_id)?;
     for (_, _, sql) in SCHEMA {
         tx.execute_batch(sql)?;
     }

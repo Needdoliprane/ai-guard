@@ -123,7 +123,7 @@ fn policy_marker(db: &Connection) -> anyhow::Result<Option<i64>> {
     Ok(db
         .query_row(
             "SELECT seq FROM events WHERE kind=?1",
-            [migration::POLICY_GENESIS_KIND],
+            [genesis::POLICY_GENESIS_KIND],
             |row| row.get(0),
         )
         .optional()?)
@@ -340,7 +340,7 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
         return Ok(());
     }
     conflict([8, 9, 10, 11, 12, 13, 14, 15].contains(&version))?;
-    migration::validate_recovery_marker(db)?;
+    genesis::validate_recovery_marker(db)?;
     let tenant: String = db.query_row(
         "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
         [],
@@ -371,18 +371,18 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
             create_genesis = Some((stored.seq, stored.hash.clone()));
             continue;
         }
-        if stored.event.kind == migration::POLICY_GENESIS_KIND {
+        if stored.event.kind == genesis::POLICY_GENESIS_KIND {
             conflict([9, 10, 11, 12, 13, 14, 15].contains(&version) && !policy_seen)?;
             let (genesis_seq, genesis_hash) = create_genesis
                 .as_ref()
                 .ok_or(KubernetesCreateFailureV1::Conflict)?;
-            migration::validate_marker(&stored, &tenant, &namespace, *genesis_seq, genesis_hash)?;
+            genesis::validate_marker(&stored, &tenant, &namespace, *genesis_seq, genesis_hash)?;
             policy_seen = true;
             continue;
         }
-        if stored.event.kind == migration::RECOVERY_GENESIS_KIND {
+        if stored.event.kind == genesis::RECOVERY_GENESIS_KIND {
             conflict(matches!(version, 13..=15) && policy_seen && !recovery_seen)?;
-            migration::recovery_event(&stored.event)?;
+            genesis::recovery_event(&stored.event)?;
             recovery_seen = true;
             continue;
         }

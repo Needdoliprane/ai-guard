@@ -1,10 +1,11 @@
-//! Source-only candidate regressions. Root admits the frozen files to offline QA.
+//! Native Store15 startup regressions and fail-closed refusal proofs for
+//! removed SQLite format 14 and offline migration entrypoints.
 use super::*;
 use crate::control_fs::{Directory, PrivateFile};
 use crate::human_authority::{
-    HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanAuthorityMarkerReceiptV1,
-    HumanConfigurationFileKindV1, HumanConfigurationFileV1, HumanSourceDescriptorV1,
-    HumanSourcesConfigurationV1, HumanStorageProfileV1, OwnedHumanSources, SourceStorageBindingV1,
+    HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanConfigurationFileKindV1,
+    HumanConfigurationFileV1, HumanSourceDescriptorV1, HumanSourcesConfigurationV1,
+    HumanStorageProfileV1, OwnedHumanSources, SourceStorageBindingV1,
     maintenance::{
         HumanMaintenanceResolvedViewV1, HumanMaintenanceSourceV1, HumanMaintenanceViewV1,
         HumanSourcesMaintenanceConfigurationV1, HumanSourcesMaintenanceGuard,
@@ -17,9 +18,9 @@ use uuid::Uuid;
 struct Fixture {
     _temporary: tempfile::TempDir,
     root: Directory,
-    stores: Vec<Store>,
-    plan: HumanSourcesMaintenancePlanV1,
-    plan_file: PrivateFile,
+    installation_id: Uuid,
+    descriptors: Vec<HumanSourceDescriptorV1>,
+    configuration: HumanAuthorityConfigurationV1,
     configuration_files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
 }
 
@@ -48,39 +49,22 @@ impl Fixture {
             .unwrap();
         let root = Directory::open_existing(temporary.path()).unwrap();
         let installation_id = Uuid::new_v4();
-        let mut stores = Vec::new();
-        let mut sources = Vec::new();
+        let mut descriptors = Vec::new();
         for (index, tenant) in tenants.iter().enumerate() {
             let parent = root
                 .persistent_child(&format!("source-{index}"), true)
                 .unwrap()
                 .unwrap();
-            let store = Store::open_for_tenant(
+            let descriptor = Store::create_fresh_owned_tenant(
                 &parent.path().join("tenant.sqlite"),
                 tenant,
+                installation_id,
                 Redactor::new(vec![]),
                 10_000,
+                AuditCapacityPolicyV1::resolved(10_000),
             )
             .unwrap();
-            for target in 3..=13 {
-                store
-                    .migrate_control_version(
-                        &root.path().join(format!("history-{index}-{target}.sqlite")),
-                        target - 1,
-                        target,
-                    )
-                    .unwrap();
-            }
-            sources.push(HumanMaintenanceSourceV1 {
-                source_id: Uuid::from_u128(index as u128 + 1),
-                kind: HumanSourceKindV1::TenantStore,
-                installation_id,
-                durable_namespace_id: authority::namespace(&store.db.lock().unwrap()).unwrap(),
-                tenant_id: Some((*tenant).into()),
-                storage_binding: binding(&parent, "tenant.sqlite"),
-                required_format: 14,
-            });
-            stores.push(store);
+            descriptors.push(descriptor);
         }
         let config = root
             .persistent_child("configuration", true)
@@ -107,28 +91,12 @@ impl Fixture {
                 },
             ],
         };
-        let plan = HumanSourcesMaintenancePlanV1 {
-            version: 1,
-            migration_id: Uuid::new_v4(),
-            installation_id,
-            prior: None,
-            target: HumanMaintenanceViewV1 {
-                sources,
-                configuration,
-            },
-            prior_active_manifest: None,
-            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
-            selected_source_id: None,
-        };
-        let plan_file = config
-            .persistent_create("maintenance.json", &serde_json::to_vec(&plan).unwrap())
-            .unwrap();
         Self {
             _temporary: temporary,
             root,
-            stores,
-            plan,
-            plan_file,
+            installation_id,
+            descriptors,
+            configuration,
             configuration_files: vec![
                 (HumanConfigurationFileKindV1::ControlConfiguration, control),
                 (
@@ -139,105 +107,29 @@ impl Fixture {
         }
     }
 
-    fn maintenance(&self) -> HumanSourcesMaintenanceGuard {
-        let target = HumanMaintenanceResolvedViewV1::new(
-            self.plan.target.sources.clone(),
-            self.plan.target.configuration.clone(),
-            self.configuration_files.clone(),
-        )
-        .unwrap();
-        HumanSourcesMaintenanceGuard::acquire(
-            self.plan_file.clone(),
-            HumanSourcesMaintenanceConfigurationV1::new(None, target, None),
-        )
-        .unwrap()
+    fn owner(&self, file_name: &str) -> OwnedHumanSources {
+        self.owner_with_descriptors(self.descriptors.clone(), file_name)
     }
 
-    fn backup_path(&self, index: usize) -> std::path::PathBuf {
-        self.root
-            .persistent_child("backups", true)
-            .unwrap()
-            .unwrap()
-            .path()
-            .join(format!("source-{index}.sqlite"))
-    }
-
-    fn open_maintenance(
+    fn owner_with_descriptors(
         &self,
-        index: usize,
-        token: &HumanMaintenanceSourceToken,
-    ) -> ReviewStoreMaintenance {
-        let source = &self.plan.target.sources[index];
-        Store::open_review_maintenance_for_tenant(
-            &source.storage_binding.path(),
-            source.tenant_id.as_deref().unwrap(),
-            Redactor::new(vec![]),
-            10_000,
-            token,
-        )
-        .unwrap()
-    }
-
-    fn migrate_all(&self) -> Vec<authority::AuthorityReceiptV1> {
-        let guard = self.maintenance();
-        self.plan
-            .target
-            .sources
-            .iter()
-            .enumerate()
-            .map(|(index, source)| {
-                let token = guard.target_source(source.source_id).unwrap();
-                let opened = self.open_maintenance(index, &token);
-                opened
-                    .with_review_maintenance_writer(&token, |writer| {
-                        let backup = writer.prepare_backup(&token, &self.backup_path(index))?;
-                        let receipt = writer.install_format14(&token, &backup)?;
-                        writer.commit()?;
-                        Ok(receipt)
-                    })
-                    .unwrap()
-            })
-            .collect()
-    }
-
-    fn owner(
-        &self,
-        receipts: &[authority::AuthorityReceiptV1],
+        mut sources: Vec<HumanSourceDescriptorV1>,
         file_name: &str,
     ) -> OwnedHumanSources {
-        let sources: Vec<_> = self
-            .plan
-            .target
-            .sources
-            .iter()
-            .zip(receipts)
-            .map(|(source, receipt)| HumanSourceDescriptorV1 {
-                source_id: source.source_id,
-                kind: source.kind,
-                installation_id: source.installation_id,
-                durable_namespace_id: source.durable_namespace_id,
-                tenant_id: source.tenant_id.clone(),
-                storage_binding: source.storage_binding.clone(),
-                required_format: 14,
-                authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
-                    seq: receipt.seq,
-                    hash: receipt.hash.clone(),
-                },
-            })
-            .collect();
+        sources.sort_by_key(|source| source.source_id);
         let mut closure = HumanAuthorityClosureV1 {
             version: 1,
-            installation_id: self.plan.installation_id,
+            installation_id: self.installation_id,
             closure_id: Uuid::new_v4(),
             closure_revision: 1,
             closure_digest: String::new(),
             sources: sources.clone(),
-            configuration: self.plan.target.configuration.clone(),
+            configuration: self.configuration.clone(),
             supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
             mysql_sources: Vec::new(),
         };
         closure.closure_digest = closure.compute_digest().unwrap();
-        let config = Directory::open_existing(self.plan_file.path().parent().unwrap()).unwrap();
+        let config = Directory::open_existing(&self.root.path().join("configuration")).unwrap();
         let manifest = config
             .persistent_create(file_name, &serde_json::to_vec(&closure).unwrap())
             .unwrap();
@@ -254,124 +146,155 @@ impl Fixture {
     }
 
     fn startup(&self, index: usize, source: &OwnedSourceToken) -> ReviewStoreStartup {
-        let descriptor = &self.plan.target.sources[index];
-        Store::open_review_startup_for_tenant(
+        let descriptor = &self.descriptors[index];
+        Store::open_review_startup_with_origin(
             &descriptor.storage_binding.path(),
             descriptor.tenant_id.as_deref().unwrap(),
             Redactor::new(vec![]),
             10_000,
             source,
+            true,
         )
         .unwrap()
     }
 }
 
-// Break: opening14 only through legacy/active paths makes a committed partial
-// migration impossible to inspect or resume under its genuine retained backup.
 #[test]
-fn maintenance_reopens_real_migration_and_resumes_the_same_committed_anchor() {
+fn native_startup_refuses_format14_preflight_and_open_without_modifying_storage() {
     let fixture = Fixture::new(&["A"]);
-    let guard = fixture.maintenance();
-    let token = guard
-        .target_source(fixture.plan.target.sources[0].source_id)
+    let mut format14_descriptors = fixture.descriptors.clone();
+    format14_descriptors[0].required_format = 14;
+    let path = format14_descriptors[0].storage_binding.path();
+    let before = std::fs::read(&path).unwrap();
+    let owner = fixture.owner_with_descriptors(format14_descriptors, "format14-active.json");
+    let source = owner
+        .source_token(fixture.descriptors[0].source_id)
         .unwrap();
-    let opened = fixture.open_maintenance(0, &token);
-    let anchor = opened
-        .with_review_maintenance_writer(&token, |writer| {
-            let backup = writer.prepare_backup(&token, &fixture.backup_path(0))?;
-            let receipt = writer.install_format14(&token, &backup)?;
-            writer.commit()?;
-            assert!(writer.inspect().is_err()); // A consumed writer cannot mutate/retry.
-            Ok(receipt)
-        })
-        .unwrap();
-    drop(opened);
-    let reopened = fixture.open_maintenance(0, &token);
-    reopened.with_review_maintenance_writer(&token, |writer| {
-        let backup = writer.resume_backup(&token, &fixture.backup_path(0))?;
-        assert_eq!(writer.install_format14(&token, &backup)?, anchor);
-        assert!(matches!(writer.inspect()?, ReviewSourceMigrationState::Converted14 { anchor: ref found } if found == &anchor));
-        writer.commit()
-    }).unwrap();
-    assert!(
-        Store::open_existing_for_tenant(
-            &fixture.plan.target.sources[0].storage_binding.path(),
-            "A",
-            Redactor::new(vec![]),
-            10_000
-        )
-        .is_err()
+
+    let preflight = Store::preflight_native_review_startup(&source, None).unwrap_err();
+    assert_eq!(
+        preflight.downcast_ref::<ReviewAuthorityFailure>(),
+        Some(&ReviewAuthorityFailure::Required)
     );
-    assert!(
-        fixture.stores[0]
-            .append(Event::new("fixture.legacy_refused"))
-            .is_err()
+    let opened = Store::open_review_startup_with_origin(
+        &path,
+        "A",
+        Redactor::new(vec![]),
+        10_000,
+        &source,
+        true,
+    )
+    .err()
+    .expect("native startup must refuse SQLite format 14");
+    assert_eq!(
+        opened.downcast_ref::<ReviewAuthorityFailure>(),
+        Some(&ReviewAuthorityFailure::Required)
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "refusing SQLite format 14 must not alter the database file"
     );
 }
 
-// Break: starting backups/DDL before the last real writer was acquired, or
-// treating a foreign token/tenant as the retained source's authority.
 #[test]
-fn maintenance_nested_writers_refuse_foreign_tokens_and_busy_union_without_effect() {
-    let fixture = Fixture::new(&["A", "B"]);
-    let guard = fixture.maintenance();
-    let a = guard
-        .target_source(fixture.plan.target.sources[0].source_id)
-        .unwrap();
-    let b = guard
-        .target_source(fixture.plan.target.sources[1].source_id)
-        .unwrap();
-    let opened_a = fixture.open_maintenance(0, &a);
-    let opened_b = fixture.open_maintenance(1, &b);
-    assert!(
-        opened_a
-            .with_review_maintenance_writer(&b, |_| Ok(()))
-            .is_err()
-    );
-    assert!(
-        Store::open_review_maintenance_for_tenant(
-            &fixture.plan.target.sources[0].storage_binding.path(),
-            "B",
-            Redactor::new(vec![]),
-            10_000,
-            &a
+fn removed_offline_migration_entrypoints_fail_closed_without_modifying_storage() {
+    let fixture = Fixture::new(&["A"]);
+    let d = &fixture.descriptors[0];
+    let path = d.storage_binding.path();
+    let before = std::fs::read(&path).unwrap();
+    let sources = vec![HumanMaintenanceSourceV1 {
+        source_id: d.source_id,
+        kind: d.kind,
+        installation_id: d.installation_id,
+        durable_namespace_id: d.durable_namespace_id,
+        tenant_id: d.tenant_id.clone(),
+        storage_binding: d.storage_binding.clone(),
+        required_format: 14,
+    }];
+    let plan = HumanSourcesMaintenancePlanV1 {
+        version: 1,
+        migration_id: Uuid::new_v4(),
+        installation_id: fixture.installation_id,
+        prior: None,
+        target: HumanMaintenanceViewV1 {
+            sources: sources.clone(),
+            configuration: fixture.configuration.clone(),
+        },
+        prior_active_manifest: None,
+        supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+        selected_source_id: None,
+    };
+    let config = Directory::open_existing(&fixture.root.path().join("configuration")).unwrap();
+    let plan_file = config
+        .persistent_create(
+            "removed-maintenance.json",
+            &serde_json::to_vec(&plan).unwrap(),
         )
-        .is_err()
-    );
-    let mut blocker =
-        Connection::open(&fixture.plan.target.sources[1].storage_binding.path()).unwrap();
-    let blocked = blocker
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    assert!(
-        opened_a
-            .with_review_maintenance_writer(&a, |_| opened_b
-                .with_review_maintenance_writer(&b, |_| Ok(())))
-            .is_err()
+    let target = HumanMaintenanceResolvedViewV1::new(
+        sources,
+        fixture.configuration.clone(),
+        fixture.configuration_files.clone(),
+    )
+    .unwrap();
+    let guard = HumanSourcesMaintenanceGuard::acquire(
+        plan_file,
+        HumanSourcesMaintenanceConfigurationV1::new(None, target, None),
+    )
+    .unwrap();
+    let token = guard.target_source(d.source_id).unwrap();
+    let backup = fixture.root.path().join("never-created.sqlite");
+
+    let open_err = Store::open_review_maintenance_for_tenant(
+        &path,
+        "A",
+        Redactor::new(vec![]),
+        10_000,
+        &token,
+    )
+    .err()
+    .expect("removed maintenance opener must fail closed");
+    assert_eq!(
+        open_err.downcast_ref::<ReviewAuthorityFailure>(),
+        Some(&ReviewAuthorityFailure::Required)
     );
-    assert!(!fixture.backup_path(0).exists());
-    assert!(!fixture.backup_path(1).exists());
-    drop(blocked);
-    opened_a
-        .with_review_maintenance_writer(&a, |wa| {
-            opened_b.with_review_maintenance_writer(&b, |wb| {
-                assert!(matches!(
-                    wa.inspect()?,
-                    ReviewSourceMigrationState::Ordinary13 { .. }
-                ));
-                assert!(matches!(
-                    wb.inspect()?,
-                    ReviewSourceMigrationState::Ordinary13 { .. }
-                ));
-                let ba = wa.prepare_backup(&a, &fixture.backup_path(0))?;
-                let bb = wb.prepare_backup(&b, &fixture.backup_path(1))?;
-                wa.install_format14(&a, &ba)?;
-                wb.install_format14(&b, &bb)?;
-                wb.commit()?;
-                wa.commit()
-            })
-        })
-        .unwrap();
+
+    let confirm_egress_err = Store::confirm_egress_format15_with(
+        &token,
+        Redactor::new(vec![]),
+        10_000,
+        &backup,
+        &egress::EgressStoreLimitsV1::default(),
+        |_, _| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        confirm_egress_err.downcast_ref::<ReviewAuthorityFailure>(),
+        Some(&ReviewAuthorityFailure::Required)
+    );
+
+    let confirm_markers_err = Store::confirm_identity_markers_with(
+        &token,
+        Redactor::new(vec![]),
+        10_000,
+        &backup,
+        &[],
+        |_, _| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        confirm_markers_err.downcast_ref::<ReviewAuthorityFailure>(),
+        Some(&ReviewAuthorityFailure::Required)
+    );
+
+    let unchanged_err = Store::observe_unchanged_review_store(&token).unwrap_err();
+    assert_eq!(
+        unchanged_err.downcast_ref::<ReviewAuthorityFailure>(),
+        Some(&ReviewAuthorityFailure::Required)
+    );
+    assert!(!backup.exists());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
 // Break: returning a usable Store on anchor/manifest alone, or retaining a
@@ -379,23 +302,22 @@ fn maintenance_nested_writers_refuse_foreign_tokens_and_busy_union_without_effec
 #[test]
 fn startup_requires_current_real_incarnation_before_retention_and_scoped_access() {
     let fixture = Fixture::new(&["A"]);
-    let receipts = fixture.migrate_all();
-    let owner = fixture.owner(&receipts, "active.json");
+    let anchor_seq = fixture.descriptors[0].authority_marker_receipt.seq;
+    let owner = fixture.owner("active.json");
     let source = owner
-        .source_token(fixture.plan.target.sources[0].source_id)
+        .source_token(fixture.descriptors[0].source_id)
         .unwrap();
     let startup = fixture.startup(0, &source);
     let epoch = owner.try_write_epoch().unwrap();
     assert_eq!(startup.current_incarnation_revision(&epoch).unwrap(), 0);
     assert!(startup.retain(&epoch, &source).is_err());
-    // A refusal is not a rollback/repair of the genuinely migrated source.
     let startup = fixture.startup(0, &source);
     let before = startup.durable_wall_floor().unwrap();
     let receipt = startup
         .append_incarnation(&epoch, &source, Uuid::new_v4(), 0)
         .unwrap();
     assert_eq!(startup.current_incarnation_revision(&epoch).unwrap(), 1);
-    assert!(receipt.seq > receipts[0].seq);
+    assert!(receipt.seq > anchor_seq);
     assert!(startup.durable_wall_floor().unwrap() >= before);
     let store = startup.retain(&epoch, &source).unwrap();
     assert!(
@@ -415,9 +337,9 @@ fn startup_requires_current_real_incarnation_before_retention_and_scoped_access(
     drop(epoch);
     drop(source);
     drop(owner);
-    let next_owner = fixture.owner(&receipts, "next-active.json");
+    let next_owner = fixture.owner("next-active.json");
     let next_source = next_owner
-        .source_token(fixture.plan.target.sources[0].source_id)
+        .source_token(fixture.descriptors[0].source_id)
         .unwrap();
     let next_epoch = next_owner.try_write_epoch().unwrap();
     assert!(
@@ -438,21 +360,20 @@ fn startup_requires_current_real_incarnation_before_retention_and_scoped_access(
 #[test]
 fn startup_refuses_foreign_source_and_tenant_without_poisoning_exact_owner() {
     let fixture = Fixture::new(&["A", "B"]);
-    let receipts = fixture.migrate_all();
-    let owner = fixture.owner(&receipts, "active.json");
+    let owner = fixture.owner("active.json");
     let a = owner
-        .source_token(fixture.plan.target.sources[0].source_id)
+        .source_token(fixture.descriptors[0].source_id)
         .unwrap();
     let b = owner
-        .source_token(fixture.plan.target.sources[1].source_id)
+        .source_token(fixture.descriptors[1].source_id)
         .unwrap();
-    let path = fixture.plan.target.sources[0].storage_binding.path();
+    let path = fixture.descriptors[0].storage_binding.path();
     assert!(
-        Store::open_review_startup_for_tenant(&path, "A", Redactor::new(vec![]), 10_000, &b)
+        Store::open_review_startup_with_origin(&path, "A", Redactor::new(vec![]), 10_000, &b, true)
             .is_err()
     );
     assert!(
-        Store::open_review_startup_for_tenant(&path, "B", Redactor::new(vec![]), 10_000, &a)
+        Store::open_review_startup_with_origin(&path, "B", Redactor::new(vec![]), 10_000, &a, true)
             .is_err()
     );
     let startup = fixture.startup(0, &a);
@@ -473,18 +394,16 @@ fn startup_refuses_foreign_source_and_tenant_without_poisoning_exact_owner() {
 #[test]
 fn startup_known_commit_floor_survives_late_epoch_expiry_without_ack() {
     let fixture = Fixture::new(&["A"]);
-    let receipts = fixture.migrate_all();
-    let owner = fixture.owner(&receipts, "active.json");
+    let anchor_seq = fixture.descriptors[0].authority_marker_receipt.seq;
+    let owner = fixture.owner("active.json");
     let source = owner
-        .source_token(fixture.plan.target.sources[0].source_id)
+        .source_token(fixture.descriptors[0].source_id)
         .unwrap();
     let startup = fixture.startup(0, &source);
     let epoch = owner.try_write_epoch().unwrap();
     let reached_known_commit = std::cell::Cell::new(false);
     let result = startup.append_incarnation_inner(&epoch, &source, Uuid::new_v4(), 0, || {
         reached_known_commit.set(true);
-        // The authority contract bounds an accepted epoch to two seconds.
-        // Wait only after the real commit and its retained floor are known.
         std::thread::sleep(std::time::Duration::from_millis(2_100));
         assert!(
             epoch.check().is_err(),
@@ -497,7 +416,7 @@ fn startup_known_commit_floor_survives_late_epoch_expiry_without_ack() {
     );
     assert!(result.is_err());
     let head = audit_head(&startup.store.db.lock().unwrap()).unwrap();
-    assert!(head.0 > receipts[0].seq);
+    assert!(head.0 > anchor_seq);
     assert_eq!(
         startup.store.supervision_lease.state.lock().unwrap().floor,
         head
@@ -505,8 +424,6 @@ fn startup_known_commit_floor_survives_late_epoch_expiry_without_ack() {
     assert!(startup.store.review_authority.is_none());
     assert!(startup.retain(&epoch, &source).is_err());
     drop(epoch);
-    // Expiry refuses an acknowledgement but does not invalidate a healthy
-    // owner or erase its committed incarnation. A fresh epoch can retain it.
     let retry_epoch = owner.try_write_epoch().unwrap();
     fixture
         .startup(0, &source)
@@ -518,14 +435,11 @@ fn startup_known_commit_floor_survives_late_epoch_expiry_without_ack() {
 // committed head but keeps only the older head witnessed at its own opening.
 #[test]
 fn startup_getters_retain_the_real_head_observed_after_another_wrapper_commits() {
-    // Revision is intentionally first: a baseline failure stops here and proves
-    // only that reached branch. A future GREEN must finish both fresh fixtures.
     for revision_getter in [true, false] {
         let fixture = Fixture::new(&["A"]);
-        let anchors = fixture.migrate_all();
-        let owner = fixture.owner(&anchors, "active.json");
+        let owner = fixture.owner("active.json");
         let source = owner
-            .source_token(fixture.plan.target.sources[0].source_id)
+            .source_token(fixture.descriptors[0].source_id)
             .unwrap();
         let writer = fixture.startup(0, &source);
         let reader = fixture.startup(0, &source);
@@ -537,7 +451,6 @@ fn startup_getters_retain_the_real_head_observed_after_another_wrapper_commits()
             .unwrap()
             .floor
             .clone();
-        assert_eq!(h0, (anchors[0].seq, anchors[0].hash.clone()));
         assert_eq!(
             reader.store.supervision_lease.state.lock().unwrap().floor,
             h0
@@ -547,8 +460,6 @@ fn startup_getters_retain_the_real_head_observed_after_another_wrapper_commits()
             .append_incarnation(&epoch, &source, Uuid::new_v4(), 0)
             .unwrap();
         assert!(receipt.seq > h0.0);
-        // Expectations come from writer1's actual committed receipt/replay,
-        // never from an injected cache, authority field or fabricated format14.
         let (expected_revision, expected_wall_floor) = {
             let db = writer.store.db.lock().unwrap();
             let snapshot = authority::replay(&db).unwrap();

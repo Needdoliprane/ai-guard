@@ -3,14 +3,12 @@ use super::*;
 use crate::control::kubernetes_admission::*;
 mod authorization;
 pub(crate) use authorization::KubernetesCreateAuthorization;
-mod migration;
-pub(super) use migration::initialize_fresh_recovery;
+mod genesis;
+pub(super) use genesis::initialize_fresh_recovery;
 mod model;
 mod mutations;
 mod recovery;
 mod replay;
-#[cfg(test)]
-mod schema12_tests;
 pub(crate) use mutations::{ConfirmedKubernetesCreateResult, FreshKubernetesCreateClaimCommit};
 pub(crate) use recovery::PreparedRecovery;
 
@@ -115,17 +113,17 @@ pub(super) fn held_usage_before(db: &Connection, before: i64) -> anyhow::Result<
 }
 
 pub(super) fn initialize_policy(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
-    migration::initialize(store, tx)
+    genesis::initialize_policy(store, tx)
 }
 
 pub(super) fn initialize_recovery(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
-    migration::initialize_recovery(store, tx)
+    genesis::initialize_recovery_legacy_fixture(store, tx)
 }
 pub(super) fn recovery_event(event: &Event) -> anyhow::Result<()> {
-    migration::recovery_event(event)
+    genesis::recovery_event(event)
 }
 pub(super) fn validate_recovery_marker(db: &Connection) -> anyhow::Result<()> {
-    migration::validate_recovery_marker(db)
+    genesis::validate_recovery_marker(db)
 }
 
 #[cfg(test)]
@@ -139,12 +137,12 @@ pub(super) fn workload_audit_identity(
     if event.kind == GENESIS_KIND || !event.kind.starts_with("control.kubernetes.create.") {
         return Ok(None);
     }
-    if event.kind == migration::POLICY_GENESIS_KIND {
-        migration::policy_event(event)?;
+    if event.kind == genesis::POLICY_GENESIS_KIND {
+        genesis::policy_event(event)?;
         return Ok(None);
     }
-    if event.kind == migration::RECOVERY_GENESIS_KIND {
-        migration::recovery_event(event)?;
+    if event.kind == genesis::RECOVERY_GENESIS_KIND {
+        genesis::recovery_event(event)?;
         return Ok(None);
     }
     let record: model::Record = serde_json::from_value(event.data.clone())?;

@@ -425,7 +425,8 @@ impl Store {
         for (_, _, sql) in SCHEMA
             .iter()
             .chain(egress::SCHEMA.iter())
-            .chain(review_format14::schema_objects())
+            .chain(review_authority::SCHEMA.iter())
+            .chain(review_binding::SCHEMA.iter())
         {
             tx.execute_batch(sql)?;
         }
@@ -464,7 +465,7 @@ impl Store {
         kubernetes_session::initialize_fresh(self, &tx, &origin)?;
         // G11 D1: the effect ledger family belongs to the native catalog.
         kubernetes_session::effects::initialize_fresh(self, &tx, &origin)?;
-        broker_checkpoint_migration::initialize_fresh(self, &tx, &origin)?;
+        broker_registry::checkpoint_genesis::initialize_fresh(self, &tx, &origin)?;
         kubernetes_admission::initialize_fresh_recovery(self, &tx, &origin)?;
         self.initialize_fresh_human_rights(&tx, &origin)?;
         let prepare = session_prepare::fresh_marker_event(&tx, &origin)?;

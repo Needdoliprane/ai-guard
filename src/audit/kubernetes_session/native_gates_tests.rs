@@ -31,7 +31,7 @@ use crate::{
     },
     redaction::Redactor,
 };
-use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use uuid::Uuid;
 
 const MAX_EVENTS: u64 = 10_000;
@@ -254,7 +254,7 @@ fn fresh_native_store15_carries_the_kubernetes_v2_capabilities_only_through_the_
         let epoch = bundle.owner.try_read_epoch()?;
         let access = HumanSourceAccess::read(&epoch, &token)?;
         bundle.stores[&source].with_modern_read(&access, |tx| {
-            let (seq, hash) = migration::genesis(tx, TENANT)?;
+            let (seq, hash) = genesis::genesis(tx, TENANT)?;
             assert!(seq > 1 && hash.len() == 64);
             super::effects::validate(tx)?;
             owned::require_owned_schema(tx)?;

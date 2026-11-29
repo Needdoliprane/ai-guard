@@ -8,10 +8,10 @@ pub(super) fn validate_basis(
     tenant: &str,
     record_seq: Option<i64>,
 ) -> anyhow::Result<(StoredEvent, Record)> {
-    migration::validate_recovery_marker(db)?;
+    genesis::validate_recovery_marker(db)?;
     let marker: i64 = db.query_row(
         "SELECT seq FROM events WHERE kind=?1",
-        [migration::RECOVERY_GENESIS_KIND],
+        [genesis::RECOVERY_GENESIS_KIND],
         |row| row.get(0),
     )?;
     permission(
