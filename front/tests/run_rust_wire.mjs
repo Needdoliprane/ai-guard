@@ -43,11 +43,16 @@ const suites = [
     ],
   },
 ];
+const modeTargets = new Map([
+  ["supervision", "supervision_stack_api"],
+  ["recent", "human_recent_events"],
+]);
 const testPattern = "^(the frontend consumes actual modern|the real newest-first|RAW |the real composed pages|a real empty registry|real resources and session events)";
-const usage = `Usage: node front/tests/run_rust_wire.mjs [all|supervision]
+const usage = `Usage: node front/tests/run_rust_wire.mjs [all|supervision|recent]
 
   all          Run all four Rust suites and eight Node checks (default).
   supervision  Run three supervision_stack_api tests and supervision-wire.test.mjs.
+  recent       Run three human_recent_events tests and the real-response check in human-recent.test.mjs.
 
 Requires Node 24, the repository Rust toolchain and an offline Cargo cache.
 The Rust test servers listen on loopback and use synthetic SQLite data.
@@ -67,7 +72,7 @@ function run(command, args, env) {
 }
 
 function runWire(mode) {
-  const selected = mode === "all" ? suites : suites.filter(({ target }) => target === "supervision_stack_api");
+  const selected = mode === "all" ? suites : suites.filter(({ target }) => target === modeTargets.get(mode));
   // Resolve the macOS /var alias before passing paths to the Rust filesystem checks.
   const captures = privateDirectory(join(realpathSync(tmpdir()), "aig-rust-wire-"));
   console.error(`Private wire captures: ${captures}`);
@@ -90,7 +95,7 @@ function runWire(mode) {
 const [mode = "all", ...extraArgs] = process.argv.slice(2);
 if (mode === "--help" && extraArgs.length === 0) {
   console.log(usage);
-} else if (extraArgs.length || (mode !== "all" && mode !== "supervision")) {
+} else if (extraArgs.length || (mode !== "all" && !modeTargets.has(mode))) {
   console.error(usage);
   process.exitCode = 2;
 } else {

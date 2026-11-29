@@ -361,11 +361,14 @@ tests Rust sélectionnés en série, puis transmet leurs réponses HTTP à Node.
 ```sh
 node front/tests/run_rust_wire.mjs
 node front/tests/run_rust_wire.mjs supervision
+node front/tests/run_rust_wire.mjs recent
 ```
 
-La première commande couvre la fédération A/B et legacy, les trois réponses
-workers legacy, les pages du dashboard et le journal récent. La seconde cible
-les trois oracles de supervision. Les routeurs Rust utilisent des bases
+Le mode par défaut couvre la fédération A/B et legacy, les trois réponses
+workers legacy, les pages du dashboard et le journal récent. `supervision`
+cible les trois oracles du dashboard. `recent` joue les trois tests du
+journal récent puis vérifie côté frontend les réponses HTTP capturées.
+Les routeurs Rust utilisent des bases
 synthétiques et des ports loopback éphémères. Les captures privées sont
 conservées au chemin annoncé par le lanceur. Le contrôle de pagination exerce
 120 entrées de registre, sans démarrer de worker.
