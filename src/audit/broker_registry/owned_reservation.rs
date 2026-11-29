@@ -220,6 +220,30 @@ fn load_worker_for_settlement(
     Ok(serde_json::from_str(&snapshot)?)
 }
 
+/// Any durable execution step of `worker_id` beyond its reservation: an
+/// execution arm, a helper claim (export or final scan included) or a
+/// Kubernetes effect step. A worker with one is never settled by a
+/// revocation.
+fn execution_started(db: &Connection, worker_id: &str) -> anyhow::Result<bool> {
+    let armed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM execution_arms WHERE worker_id=?1)
+             OR EXISTS(SELECT 1 FROM helper_claims h JOIN execution_arms a ON a.arm_id=h.arm_id
+                       WHERE a.worker_id=?1)",
+        [worker_id],
+        |row| row.get(0),
+    )?;
+    if armed || !crate::audit::kubernetes_session::effects::enabled(db)? {
+        return Ok(armed);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM kubernetes_session_effects e
+             JOIN kubernetes_session_reservations r ON r.reservation_id=e.reservation_id
+             WHERE r.worker_id=?1)",
+        [worker_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// The revocation that began the broker's current revoked span: its
 /// operation, event and time, or `None` when the broker is not revoked.
 fn revocation_of(
@@ -577,9 +601,10 @@ impl Store {
     /// transaction of the retained source under `epoch`. Run right after a
     /// revocation and as the startup catch-up before the native activation.
     /// Only a worker whose durable state proves that no start was issued is
-    /// settled: reserved, holding quota, no CreateIssued, no start claim and
-    /// no execution arm (hence no helper claim); the owned rail has no
-    /// Kubernetes step. A reserved worker has no runtime object, so its
+    /// settled: reserved (never StartIssued or InDoubt), holding quota, no
+    /// CreateIssued, no start claim or emitter, no execution arm, no helper
+    /// claim and no Kubernetes effect step; its broker's revocation must
+    /// already be durable. A reserved worker has no runtime object, so its
     /// `absent` evidence follows from its state; the revocation (the
     /// operation that began the broker's current revoked span, and its
     /// event) declares the settlement. Each request is derived from durable
@@ -674,17 +699,12 @@ impl Store {
         worker_id: &str,
     ) -> anyhow::Result<Option<OwnedSettlementV1>> {
         let worker = load_worker_for_settlement(tx, worker_id)?;
-        let armed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM execution_arms WHERE worker_id=?1)",
-            [worker_id],
-            |row| row.get(0),
-        )?;
         if worker.state != crate::control::WorkerStateV1::Reserved
             || !worker.quota_held
             || worker.attempt.create_operation_id.is_some()
             || worker.attempt.start_operation_id.is_some()
             || worker.attempt.start_emitter_id.is_some()
-            || armed
+            || execution_started(tx, worker_id)?
         {
             return Ok(None);
         }

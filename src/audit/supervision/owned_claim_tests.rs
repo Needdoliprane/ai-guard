@@ -882,9 +882,19 @@ fn native_store15_settlement_failure_never_blocks_the_revocation() {
     }
 }
 
+/// The event kind at `seq` in tenant A.
+fn kind_at(setup: &OwnedReservationSetupForTest, seq: i64) -> String {
+    let db = setup.native.store("A").db.lock().unwrap();
+    db.query_row("SELECT kind FROM events WHERE seq=?1", [seq], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
 /// G11 (a): a revoked broker with one never-started reserved worker whose
-/// settlement failed at the revocation: the next startup settles it before
-/// the native activation, whose outcome is `Activated`.
+/// settlement failed at the revocation: the next startup settles it in one
+/// event before the native activation, whose outcome is `Activated` with the
+/// event right after it.
 #[test]
 fn native_store15_startup_settles_a_revoked_reserved_worker_then_activates() {
     let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
@@ -892,40 +902,91 @@ fn native_store15_startup_settles_a_revoked_reserved_worker_then_activates() {
     FAIL_REVOKED_SETTLEMENT.with(|fail| fail.set(true));
     let outcome = setup.revoke_settling_for_test();
     FAIL_REVOKED_SETTLEMENT.with(|fail| fail.set(false));
-    assert!(outcome.settlement.is_err());
+    assert_eq!(
+        outcome.settlement,
+        Err(OwnedSettlementDiagnosticV1 {
+            code: Code::SupervisionUnavailable
+        })
+    );
     setup.native.reopen();
+    let before = head(setup.native.bundle());
     let source = setup.native.source("A").source_id();
     let outcomes = setup
         .native
         .bundle()
         .activate_native_execution_outcomes()
         .unwrap();
-    assert!(matches!(
+    let settlement_seq = before.0 + 1;
+    assert_eq!(
         outcomes[&source],
-        Ok(crate::audit::fresh_tenant::NativeActivationOutcomeV1::Activated { .. })
-    ));
+        Ok(
+            crate::audit::fresh_tenant::NativeActivationOutcomeV1::Activated {
+                seq: settlement_seq + 1
+            }
+        )
+    );
+    assert_eq!(head(setup.native.bundle()).0, settlement_seq + 1);
+    let (seq, record) = latest_record(&setup, &worker_id);
+    assert_eq!(seq, settlement_seq);
+    let Input::OwnedSettlement(recorded) = &record.input else {
+        panic!("the reserved worker's latest record is not its settlement");
+    };
+    assert_eq!(
+        recorded.presenter,
+        OwnedSettlementPresenterV1::Revocation {
+            operation_id: outcome.revocation.receipt.operation_id.clone(),
+            event_seq: outcome.revocation.receipt.audit_seq,
+        }
+    );
+    assert_eq!(
+        kind_at(&setup, settlement_seq + 1),
+        crate::audit::fresh_tenant::native_activation::ACTIVATION_KIND
+    );
     let db = setup.native.store("A").db.lock().unwrap();
     let settled = load_worker(&db, &worker_id).unwrap().unwrap();
     assert_eq!(settled.state, WorkerStateV1::Cancelled);
     assert!(!settled.quota_held);
 }
 
-/// G11 (b): a revoked broker whose worker's start was claimed (StartIssued):
-/// the startup never settles it, the activation is refused with the
-/// NotQuiescent diagnostic, and the audit head holds no settlement.
-#[test]
-fn native_store15_startup_never_settles_a_started_worker_of_a_revoked_broker() {
+/// How the worker of a revoked broker went past its reservation.
+#[derive(Clone, Copy, Debug)]
+enum Started {
+    /// Its start was claimed.
+    StartIssued,
+    /// Its runtime state became unknown before any creation.
+    InDoubt,
+}
+
+/// G11 (b): a revoked broker whose worker is `StartIssued` or `InDoubt`: the
+/// startup never settles it, the activation answers the NotQuiescent
+/// diagnostic, the audit head is unchanged and the worker keeps its quota.
+fn assert_startup_never_settles(started: Started) {
     let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
-    let intent = setup.request.admission.intent_hash.clone();
-    let (claim, worker) = armed(&setup, &reserved, &intent);
-    let claimed = setup
-        .claim_for_test(setup.broker.token, &claim)
-        .unwrap()
-        .unwrap();
-    assert_eq!(claimed.worker.state, WorkerStateV1::StartIssued);
+    let worker = match started {
+        Started::StartIssued => {
+            let intent = setup.request.admission.intent_hash.clone();
+            let (claim, _) = armed(&setup, &reserved, &intent);
+            setup
+                .claim_for_test(setup.broker.token, &claim)
+                .unwrap()
+                .unwrap()
+                .worker
+        }
+        Started::InDoubt => transition(
+            &setup,
+            reserved.admission.worker.as_ref().unwrap(),
+            WorkerTransitionV1::Unknown {
+                reason: "synthetic runtime state unknown".into(),
+            },
+        ),
+    };
+    let expected = match started {
+        Started::StartIssued => WorkerStateV1::StartIssued,
+        Started::InDoubt => WorkerStateV1::InDoubt,
+    };
+    assert_eq!(worker.state, expected, "{started:?}");
     setup.revoke_for_test(Revocation::GrantRevoked);
-    let (claim_seq, record) = latest_record(&setup, &worker.worker_id);
-    assert!(matches!(record.input, Input::WorkerClaim(_)));
+    let (last_seq, _) = latest_record(&setup, &worker.worker_id);
     setup.native.reopen();
     let before = head(setup.native.bundle());
     let diagnostics = setup.native.bundle().activate_native_execution().unwrap();
@@ -936,8 +997,54 @@ fn native_store15_startup_never_settles_a_started_worker_of_a_revoked_broker() {
              may be outstanding; reconcile it (observation, cleanup, terminal, settlement), \
              then restart the gateway"
                 .to_owned()
-        ]
+        ],
+        "{started:?}"
     );
-    assert_eq!(head(setup.native.bundle()), before);
-    assert_eq!(latest_record(&setup, &worker.worker_id).0, claim_seq);
+    assert_eq!(head(setup.native.bundle()), before, "{started:?}");
+    assert_eq!(
+        latest_record(&setup, &worker.worker_id).0,
+        last_seq,
+        "{started:?}"
+    );
+    let db = setup.native.store("A").db.lock().unwrap();
+    let held = load_worker(&db, &worker.worker_id).unwrap().unwrap();
+    assert_eq!(held.state, expected, "{started:?}");
+    assert!(held.quota_held, "{started:?}");
+}
+
+#[test]
+fn native_store15_startup_never_settles_a_started_worker_of_a_revoked_broker() {
+    assert_startup_never_settles(Started::StartIssued);
+}
+
+#[test]
+fn native_store15_startup_never_settles_an_in_doubt_worker_of_a_revoked_broker() {
+    assert_startup_never_settles(Started::InDoubt);
+}
+
+/// G11 (c): with nothing to settle the catch-up writes nothing: no event and
+/// no head change, for a current broker's reserved worker and again once a
+/// revoked broker's worker is already settled.
+#[test]
+fn native_store15_catch_up_with_nothing_to_settle_writes_nothing() {
+    let (setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let worker_id = reserved.admission.worker.clone().unwrap().worker_id;
+    let catch_up = |setup: &OwnedReservationSetupForTest| {
+        let source = setup.native.source("A");
+        let epoch = setup.native.bundle().owner.try_write_epoch().unwrap();
+        setup
+            .native
+            .store("A")
+            .owned_settle_revoked_reservations(&epoch, &source)
+    };
+    let current = head(setup.native.bundle());
+    assert_eq!(catch_up(&setup), Ok(0));
+    assert_eq!(head(setup.native.bundle()), current);
+    let outcome = setup.revoke_settling_for_test();
+    assert_eq!(outcome.settlement, Ok(1));
+    let (settlement_seq, _) = latest_record(&setup, &worker_id);
+    let settled = head(setup.native.bundle());
+    assert_eq!(settled.0, settlement_seq);
+    assert_eq!(catch_up(&setup), Ok(0));
+    assert_eq!(head(setup.native.bundle()), settled);
 }
