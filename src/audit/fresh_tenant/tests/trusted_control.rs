@@ -69,6 +69,32 @@ fn grant_change(expected_revision: u64, grant: ResourceGrantV1) -> IdentityChang
     }
 }
 
+/// Rewrite one event's payload, and its hash when given, keeping the byte quota
+/// consistent so that only the check under test can refuse the result.
+fn rewrite_event(
+    db: &Connection,
+    seq: i64,
+    payload: &str,
+    hash: Option<&str>,
+) -> anyhow::Result<()> {
+    let old: String = db.query_row("SELECT payload FROM events WHERE seq=?1", [seq], |row| {
+        row.get(0)
+    })?;
+    let delta = i64::try_from(payload.len())? - i64::try_from(old.len())?;
+    match hash {
+        Some(hash) => db.execute(
+            "UPDATE events SET payload=?1,hash=?2 WHERE seq=?3",
+            params![payload, hash, seq],
+        )?,
+        None => db.execute(
+            "UPDATE events SET payload=?1 WHERE seq=?2",
+            params![payload, seq],
+        )?,
+    };
+    db.execute("UPDATE quota SET bytes=bytes+?1 WHERE id=1", [delta])?;
+    Ok(())
+}
+
 /// The full owned open's refusal of a tampered store, as text: its error, or
 /// the first checked read of a store it opened unhealthy. Contention of the
 /// owner is not a refusal of the store and fails the caller.
@@ -239,9 +265,11 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
         record.mutation.actor = actor;
         record.input_hash = record.mutation.input_hash()?;
         event.data = serde_json::to_value(&record)?;
-        db.execute(
-            "UPDATE events SET payload=?1 WHERE seq=?2",
-            params![serde_json::to_string(&event)?, receipt.audit_seq],
+        rewrite_event(
+            &db,
+            receipt.audit_seq,
+            &serde_json::to_string(&event)?,
+            None,
         )?;
         let error = replay_identity(&db)
             .err()
@@ -256,9 +284,11 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
     record.mutation.actor = legacy_runner();
     record.input_hash = record.mutation.input_hash()?;
     forged.data = serde_json::to_value(&record)?;
-    db.execute(
-        "UPDATE events SET payload=?1 WHERE seq=?2",
-        params![serde_json::to_string(&forged)?, receipt.audit_seq],
+    rewrite_event(
+        &db,
+        receipt.audit_seq,
+        &serde_json::to_string(&forged)?,
+        None,
     )?;
     assert!(permission_denied(
         &replay_identity(&db)
@@ -302,10 +332,7 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        db.execute(
-            "UPDATE events SET payload=?1,hash=?2 WHERE seq=?3",
-            params![payload, hash, genesis_seq],
-        )?;
+        rewrite_event(&db, genesis_seq, payload, Some(hash))?;
         db.execute(
             "UPDATE control_meta SET genesis_hash=?1 WHERE singleton=1",
             [meta_hash],
@@ -357,10 +384,7 @@ fn native_identity_replay_refuses_a_legacy_or_foreign_control_record() -> anyhow
     assert!(permission_denied(&replay_identity(&db).err().context(
         "the restored origin admitted a LegacyControl record"
     )?));
-    db.execute(
-        "UPDATE events SET payload=?1 WHERE seq=?2",
-        params![original, receipt.audit_seq],
-    )?;
+    rewrite_event(&db, receipt.audit_seq, &original, None)?;
     replay_identity(&db)?;
     drop(db);
     assert!(config.open()?.stores[&descriptor.source_id].healthy());
