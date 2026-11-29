@@ -5,7 +5,7 @@ use crate::{
     human_authority::{
         HumanAuthorityClosureV1, HumanSourceDescriptorV1, HumanSourceKindV1,
         MAX_HUMAN_MANIFEST_BYTES,
-        migration::operator::{decode_closed, parse_private_token_file},
+        private_input::{decode_closed, parse_private_token_file},
         startup::observe_human_storage_binding,
     },
     tenancy::LOCAL_TENANT,

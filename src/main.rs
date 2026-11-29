@@ -407,7 +407,7 @@ fn read_token(path: &Path) -> Result<String> {
     );
     let mut token = String::new();
     file.take(1025).read_to_string(&mut token)?;
-    agentsandbox::human_authority::migration::operator::parse_private_token_file(token.as_bytes())
+    agentsandbox::human_authority::private_input::parse_private_token_file(token.as_bytes())
 }
 fn validate_bind(addr: SocketAddr, container: bool) -> Result<()> {
     anyhow::ensure!(

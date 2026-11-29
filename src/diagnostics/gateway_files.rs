@@ -156,7 +156,7 @@ pub fn read_tenant_registry_file(path: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 pub fn decode_tenant_registry(bytes: &[u8]) -> anyhow::Result<TenantRegistryFiles> {
-    let registry: TenantRegistryFiles = crate::human_authority::migration::operator::decode_closed(
+    let registry: TenantRegistryFiles = crate::human_authority::private_input::decode_closed(
         bytes,
         MAX_REGISTRY_BYTES as usize,
         256,

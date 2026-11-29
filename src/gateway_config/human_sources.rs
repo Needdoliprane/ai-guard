@@ -15,7 +15,7 @@ use agentsandbox::{
         HumanConfigurationFileV1, HumanMysqlSourceDescriptorV1, HumanOidcConfigurationV1,
         HumanSourceDescriptorV1, HumanSourceKindV1, HumanSourcesConfigurationV1,
         HumanTenantPublicPoliciesV1, ResolvedHumanControlPublicV1, canonical_control_bytes,
-        migration::operator::parse_private_token_file,
+        private_input::parse_private_token_file,
         startup::{
             HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
             NativeStore16StartupRefusal, observe_human_storage_binding,

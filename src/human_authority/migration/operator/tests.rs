@@ -1,28 +1,4 @@
 use super::*;
-use serde::Deserialize;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Closed {
-    version: u32,
-    values: Vec<String>,
-}
-
-#[test]
-fn closed_documents_reject_duplicates_and_bound_before_insertion() {
-    let valid: Closed = decode_closed(br#"{"version":1,"values":["a"]}"#, 128, 2).unwrap();
-    assert_eq!((valid.version, valid.values.len()), (1, 1));
-    for bytes in [
-        br#"{"version":1,"version":1,"values":[]}"#.as_slice(),
-        br#"{"version":1,"values":["a","b","c"]}"#,
-        br#"{"version":1,"values":[],"ignored":1}"#,
-    ] {
-        assert!(decode_closed::<Closed>(bytes, 128, 2).is_err());
-    }
-    assert!(decode_closed::<Closed>(&vec![b' '; 129], 128, 2).is_err());
-    let aliases=br#"{"source_profiles":{"abcdef00-0000-4000-8000-000000000001":{},"ABCDEF00-0000-4000-8000-000000000001":{}}}"#;
-    assert!(decode_closed::<serde_json::Value>(aliases, 1024, 515).is_err());
-}
 
 #[test]
 fn publication_reuses_identical_bytes_and_preserves_conflicting_inode() {
