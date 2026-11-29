@@ -6,6 +6,11 @@ l’oracle du refus du runner à l’amorçage. La suite Rust complète reste
 à jouer sur le candidat composé.
 [Rejeu Linux](VALIDATION.md#29-novembre-2026--rejeu-linux-ciblé-des-corrections-de-fixtures).
 
+L’archive Linux x86-64 `1c9e8e01` passe le parcours Docker rootful
+depuis le CLI installé et vérifié, avec export audité et inventaire
+des ressources rétabli. Le prévol Podman rootless reste ouvert.
+[Recette de l’archive](VALIDATION.md#29-novembre-2026--export-docker-linux-depuis-le-cli-archivé).
+
 Sur le candidat d’intégration, le profil CLI OIDC et l’intention
 éphémère utilisent l’epoch Auth5 du propriétaire courant. Le test
 du routeur après préparation SQLite neuve et réouverture passe sur
@@ -47,9 +52,10 @@ credential local ramène à la connexion.
 [Validation de la révocation](VALIDATION.md#29-novembre-2026--révocation-en-cours-de-consultation).
 
 Le harnais fournisseur conserve l’état de vérification de la chaîne
-du tenant après un échec TTY associé au worker exact. Les trois
-tests du conducteur passent hors ligne. Le TTY Claude Code réel et
-les parcours d’abonnement gardent leurs preuves propres.
+du tenant après un échec TTY associé au worker exact. Sur `ff75a314`,
+21 tests de prévol et de conduite du broker et l’auto-test du pilote
+PTY passent hors ligne. Le TTY Claude Code réel et les parcours
+d’abonnement gardent leurs preuves propres.
 [Validation du harnais TTY](VALIDATION.md#29-novembre-2026--preuve-daudit-après-un-échec-tty-fournisseur).
 
 Le candidat intègre l’installation OIDC HTTPS sur sources SQLite neuves.

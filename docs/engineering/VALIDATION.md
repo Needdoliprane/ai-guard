@@ -16,6 +16,15 @@ commande Rust au bord du harnais, hors moteur, navigateur et fournisseur.
 Le port `52aaca2e` a le même arbre. Manifeste privé
 `5b6e03efb6741d04ca06dc4464fbb8a01ceaef5e1e2bf3fa2fba11ddfc7a71b9`.
 
+Sur le candidat `ff75a314` (arbre `33147f47`), l’auto-test du pilote
+interactif passe sur macOS ARM64. Il vérifie le PTY de contrôle, deux
+reçus distincts, la sortie du processus natif, la restauration des
+réglages du terminal et ses écrans de démarrage et de fin. Les groupes
+`ProviderPreflightTests`, `ProviderBrowserStageTests` et `BrokerRecipeTests`
+passent aussi, avec 21 tests au total. Les entrées sont synthétiques et
+les parcours TTY avec fournisseur réel conservent leur propre qualification.
+Manifeste privé `78f645038c3a7fa09542105f4742e9d2e8b1189a624cf33f871bf9950c2d4801`.
+
 ## 29 novembre 2026 — observation du workspace Kubernetes depuis le CLI
 
 Le gel `bc4185ec` (arbre `7897d938`) passe
@@ -94,6 +103,19 @@ Le daemon Docker rootless sort avec RC 1 et la classe
 classe `runtime_panic`. Les deux sont des échecs de prévol, avant
 construction d’image et export. Manifeste privé, quatre pièces,
 `8f32efa357328486fa780ea4600b244e3e3091ac1687e5686368292d61dbcaeb`.
+
+## 29 novembre 2026 — export Docker Linux depuis le CLI archivé
+
+Le [run 46248917116](https://github.com/Needdoliprane/ai-guard/actions/runs/46248917116)
+termine la recette d’archive Docker rootful sur Ubuntu x86-64. Le
+conducteur `5c5f08d6` installe temporairement le CLI de l’archive
+`1c9e8e01` et vérifie son empreinte avec le reçu du transfert `45344993418`.
+Le harnais `4914c5d4` passe l’export audité vers une destination neuve.
+L’inventaire des conteneurs et volumes revient à son état initial et
+le tag de recette est retiré. Le reçu `15305054963` est archivé avec
+les métadonnées et son ZIP. Les quatre pièces sont revérifiées sous le
+manifeste `f32546b10d277208f77fab8dfbba84a770e7922ae1c585983e97965f6329fc1a`.
+Le parcours d’archive Podman rootless x86-64 reste ouvert au prévol.
 
 ## 29 novembre 2026 — ACK STOP et observation du gardien Full3
 
