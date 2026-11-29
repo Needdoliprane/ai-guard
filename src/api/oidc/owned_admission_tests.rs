@@ -883,10 +883,11 @@ fn operation_access(context: &Value, operation: &str) -> (Value, Value) {
 const OWNED_PREPARE_PATH: &str = "/api/v1/human/owned/sessions/prepare";
 const OWNED_LAUNCH_PATH: &str = "/api/v1/human/owned/sessions/launch";
 
-/// Admitted OIDC sessions on a launch fixture, with one target provisioned on
-/// tenant A's offline catalog for both A launchers and the A member.
+/// The response slot of a logout run inside a Store transaction.
 type LogoutSlot = std::sync::Arc<std::sync::Mutex<Option<Result<Value, StatusCode>>>>;
 
+/// Admitted OIDC sessions on a launch fixture, with one target provisioned on
+/// tenant A's offline catalog for both A launchers and the A member.
 struct LaunchFixture {
     _files: tempfile::TempDir,
     root: std::path::PathBuf,
@@ -1840,6 +1841,10 @@ async fn owned_startup_closes_every_session_a_previous_process_left_active() -> 
     // Expiration intention and its close on top of that.
     let (state, _oidc, public, native) = owned_routers(&root).await?;
     let plain = owned_records(&state)? - reconciled;
+    assert_eq!(
+        plain, 1,
+        "a startup appends its source incarnation, nothing else"
+    );
     assert_eq!(reconciled - left_active, plain + 2);
     assert_eq!(
         error_code(&call(&public, "/api/v1/human/identity", Some(&left), None).await?),
@@ -2333,5 +2338,94 @@ async fn an_oidc_preparation_belongs_to_its_session_and_never_outlives_it() -> a
         refused
     );
     assert_eq!(tenant_a_audit(&fixture.root)?, audited);
+    Ok(())
+}
+
+/// A logout that can be issued no epoch at all (the owner is invalid) owes its
+/// close as `source_unavailable`, not as a busy gate or an audit refusal, and
+/// access is removed all the same.
+#[tokio::test]
+async fn an_owned_logout_without_any_epoch_owes_a_source_unavailable_close() -> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 16, false)?;
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    let first = reader_token(&issuer, &client, "no-epoch");
+    let session = admit_native_session(&public, &native, &first).await?;
+    let id = Uuid::parse_str(session["authentication_id"].as_str().unwrap())?;
+    state
+        .owned_human
+        .as_ref()
+        .unwrap()
+        .owner
+        .invalidate_authority(
+            crate::human_authority::HumanAuthorityInvalidationReason::DurableAuthorityMismatch,
+        );
+    let (status, closed) = call(
+        &native,
+        "/auth/oidc/logout",
+        Some(&first),
+        Some(json!({"version":1,"authentication_id":id,"generation":1})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        closed,
+        json!({"version":1,"local_session":"closed","provider_logout":"not_attempted","audit":"unavailable"})
+    );
+    {
+        let registry = oidc.registry.lock().unwrap();
+        assert!(!registry.sessions.contains_key(&id.to_string()));
+        let status = owned_close_debt_status(&registry);
+        assert_eq!(status.count, 1);
+        assert_eq!(status.last_failure, Some("source_unavailable"));
+    }
+    assert_eq!(
+        error_code(&call(&public, "/api/v1/human/identity", Some(&first), None).await?),
+        (StatusCode::UNAUTHORIZED, json!("credential_invalid"))
+    );
+    Ok(())
+}
+
+/// A startup debt without a charged tenant (seeded directly, as a session the
+/// ledger charges to no tenant would be) holds back no admission, is reported
+/// as unattributed, and is recorded by the next startup settlement.
+#[tokio::test]
+async fn an_unattributed_startup_debt_gates_nothing_and_is_settled() -> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 16, false)?;
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    let left = reader_token(&issuer, &client, "unattributed");
+    let session = admit_native_session(&public, &native, &left).await?;
+    let id = Uuid::parse_str(session["authentication_id"].as_str().unwrap())?;
+    // As at startup: durably Active, not registered, owed without a tenant.
+    let binding = oidc
+        .registry
+        .lock()
+        .unwrap()
+        .sessions
+        .remove(&id.to_string())
+        .unwrap()
+        .binding;
+    owe_startup_closes(&oidc, vec![(binding, None)]);
+    assert_eq!(
+        owned_close_debt_status(&oidc.registry.lock().unwrap()).unattributed,
+        1
+    );
+    admit_native_session(&public, &native, &reader_token(&issuer, &client, "after")).await?;
+    assert_eq!(owned_session_state(&state, id)?, Some(SessionState::Active));
+    assert_eq!(
+        oidc.owned_close_debt_entries().unwrap()[2],
+        ("oidc_close_debt_unattributed", "1".to_owned())
+    );
+    oidc.settle_owned_startup(state.owned_human.as_ref().unwrap());
+    assert!(oidc.registry.lock().unwrap().owned_close_debt.is_empty());
+    assert_eq!(
+        owned_session_state(&state, id)?,
+        Some(SessionState::Closed {
+            reason: Reason::Interrupted
+        })
+    );
     Ok(())
 }

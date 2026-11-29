@@ -10,9 +10,11 @@ pub(super) const VERIFIED_INITIAL_VERSION: i64 = 1_000_002;
 pub(super) const VERSION: i64 = 1_000_003;
 pub(super) const TENANT_CAPACITY_VERSION: i64 = 1_000_004;
 pub(super) const HUMAN_AUTHORITY_VERSION: i64 = 1_000_005;
-/// A native Auth5 ledger whose V4 tenant parts hold each admitted session's
-/// close (held-close accounting, 29 November 2026). Its logical source format
-/// is still 5; only the physical encoding of its accounting changed.
+/// A native Auth5 ledger created with held closes from its first record: each
+/// admitted session's close is held in its tenant part (29 November 2026). Its
+/// entries are identical to those of 1_000_005 and its logical source format
+/// is still 5; the version marks a ledger whose every admission held its close
+/// from the start, which replay requires.
 pub(super) const HELD_CLOSE_VERSION: i64 = 1_000_006;
 
 /// Both physical encodings of the logical Auth5 source: a native held-close

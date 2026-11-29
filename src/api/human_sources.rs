@@ -208,8 +208,6 @@ pub(super) async fn viewer_integrity(
     Ok(Json(report))
 }
 
-/// One synchronous authentication mutation on a retained owner. Store reads
-/// and Auth5 transitions use the same write epoch.
 /// Why no exclusive authentication epoch could be issued.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum WriteEpochUnavailable {
@@ -227,6 +225,8 @@ impl From<crate::human_authority::HumanAuthorityFailure> for WriteEpochUnavailab
     }
 }
 
+/// One synchronous authentication mutation on a retained owner. Store reads
+/// and Auth5 transitions use the same write epoch.
 pub(super) struct OwnedAuthenticationWrite<'a> {
     gateway: &'a OwnedHumanGateway,
     pub(super) epoch: HumanSourcesWriteEpoch,

@@ -3604,10 +3604,13 @@ fn owned_native_logout(
                 json!({"version":1,"local_session":"unknown","provider_logout":"not_attempted","audit":"unavailable"}),
             ));
         };
-        // Three guards refuse an owned native refresh before it can mark a
-        // session: `native_intent` before its blocking task, the Refresh arm of
-        // `native_intent_sync`, and the refresh Finish arm. Access removal
-        // therefore never depends on refresh settlement.
+        // No refresh can mark an owned session. A native refresh is refused
+        // three times: in `native_intent`'s blocking closure before its
+        // authentication read, in the Refresh arm of `native_intent_sync`, and
+        // in the Finish arm for an intent with a previous binding. A web
+        // refresh requires a `WebPkce` session (`begin_refresh`), and every
+        // owned session is `NativeCli`. Access removal therefore never depends
+        // on refresh settlement.
         debug_assert!(!current.rotating && current.pending_refresh.is_none());
         let session = registry.sessions.remove(&key).ok_or_else(conflict)?;
         registry
@@ -3645,8 +3648,12 @@ fn owned_native_logout(
             &intention,
             CloseKind::Logout,
         )
-        .and_then(|settled| write.check().map(|()| settled))
         .map_err(|_| CloseDebtReason::AuditUnavailable)?;
+        // After the close, a failed epoch check is the owner's or coverage's,
+        // not Auth5's.
+        write
+            .check()
+            .map_err(|_| CloseDebtReason::SourceUnavailable)?;
         Ok(settled.then_some(write))
     });
     let audit = match attempt {
