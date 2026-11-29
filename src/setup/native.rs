@@ -29,6 +29,7 @@ type PublicationProbe = fn(&Directory, &PrivateFile, &HumanAuthorityClosureV1) -
 #[cfg(test)]
 thread_local! {
     pub(super) static FAIL_BEFORE_CLOSURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BEFORE_CLOSURE_SETUP_OWNER: std::cell::Cell<Option<PublicationProbe>> = const { std::cell::Cell::new(None) };
     pub(super) static BEFORE_CLOSURE_PUBLICATION: std::cell::Cell<Option<PublicationProbe>> = const { std::cell::Cell::new(None) };
 }
 
@@ -727,7 +728,11 @@ pub(super) fn complete(
         )?,
         sources: inputs.options(preparation, &closure.sources)?,
     };
-    let bundle = HumanOwnedStartupBundle::open_native_sqlite(request)?;
+    #[cfg(test)]
+    if let Some(probe) = BEFORE_CLOSURE_SETUP_OWNER.with(|hook| hook.take()) {
+        probe(root, &manifest, &closure)?;
+    }
+    let bundle = HumanOwnedStartupBundle::open_native_oidc_setup(request, &stage)?;
     let receipt = provision(preparation, &closure, &bundle)?;
     receipt.check(preparation, &closure)?;
     let completion = save(root, "completion.json", &bytes(&receipt)?)?;

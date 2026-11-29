@@ -586,6 +586,37 @@ mod native_oidc {
         static CONTENDED_STAGE: Cell<Option<Uuid>> = const { Cell::new(None) };
     }
 
+    fn reject_unpublished_manifest(
+        root: &Path,
+        candidate: &PrivateFile,
+        closure: &HumanAuthorityClosureV1,
+    ) -> Result<()> {
+        let parents: BTreeSet<_> = closure
+            .sources
+            .iter()
+            .map(|source| source.storage_binding.parent_path.as_path())
+            .chain(candidate.path().parent())
+            .collect();
+        let inventory = || parents.iter().map(|path| entries(path)).collect::<Vec<_>>();
+        let before = inventory();
+        let manifest = PrivateFile::open(candidate.path(), MAX_RECOVERY)?;
+        candidate.revalidate()?;
+        assert!(
+            manifest.bytes() == candidate.bytes()
+                && HumanAuthorityClosureV1::from_bytes(manifest.bytes())? == *closure
+        );
+        let request = startup_request(root, manifest, closure, &input()?)?;
+        let error = HumanOwnedStartupBundle::open_native_sqlite(request)
+            .err()
+            .context("ordinary startup accepted an unpublished manifest")?;
+        assert_eq!(
+            error.downcast_ref::<HumanAuthorityFailure>(),
+            Some(&HumanAuthorityFailure::ConfigurationMismatch)
+        );
+        assert_eq!(inventory(), before);
+        Ok(())
+    }
+
     fn check_stage_owner(
         root: &Directory,
         staged: &PrivateFile,
@@ -656,6 +687,19 @@ mod native_oidc {
         let input = input()?;
         let input_file = crate::control_fs::Directory::open_existing(temporary.path())?
             .persistent_create("input.json", &serde_json::to_vec(&input)?)?;
+        native::BEFORE_CLOSURE_SETUP_OWNER.with(|hook| {
+            assert!(
+                hook.replace(Some(|root, staged, closure| {
+                    root.require_absent_child("closure")?;
+                    let stage = root
+                        .path()
+                        .join(format!("closure-stage-{}", closure.closure_id));
+                    assert_eq!(staged.path(), stage.join("manifest.json"));
+                    reject_unpublished_manifest(root.path(), staged, closure)
+                }))
+                .is_none()
+            );
+        });
         native::BEFORE_CLOSURE_PUBLICATION.with(|hook| {
             assert!(hook.replace(Some(check_stage_owner)).is_none());
         });
@@ -668,6 +712,7 @@ mod native_oidc {
         })?;
         let manifest = PrivateFile::open(&root.join("closure/manifest.json"), MAX_RECOVERY)?;
         let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes())?;
+        assert!(native::BEFORE_CLOSURE_SETUP_OWNER.with(|hook| hook.get().is_none()));
         assert_eq!(CONTENDED_STAGE.with(Cell::take), Some(closure.closure_id));
         let initial_owner = check_committed_setup(&root, &input, &closure)?;
         let report = native_diagnostic(
@@ -703,6 +748,11 @@ mod native_oidc {
                 confirm_control_stopped: true,
             }),
         })?;
+        let unrelated = parent();
+        let copy = Directory::open_existing(unrelated.path())?
+            .exclusive_child("closure")?
+            .persistent_create("manifest.json", manifest.bytes())?;
+        reject_unpublished_manifest(&root, &copy, &closure)?;
         for source in &closure.sources {
             assert_eq!(durable_incarnation(source)?, (initial_owner, 1));
         }
