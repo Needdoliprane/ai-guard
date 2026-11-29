@@ -198,7 +198,8 @@ async fn wait_released(conn: &mut Conn, name: &str) -> Result<()> {
 /// Head sequence and the kind of its event, read by the fixture account.
 async fn head(conn: &mut Conn, database: &str) -> Result<(i64, String)> {
     conn.query_first::<(i64, String), _>(format!(
-        "SELECT seq, kind FROM `{database}`.ai_guard_audit_event ORDER BY seq DESC LIMIT 1"
+        "SELECT seq, JSON_UNQUOTE(JSON_EXTRACT(CONVERT(payload USING utf8mb4), '$.kind')) \
+         FROM `{database}`.ai_guard_audit_event ORDER BY seq DESC LIMIT 1"
     ))
     .await?
     .context("empty audit chain")
