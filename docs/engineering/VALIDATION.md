@@ -1,5 +1,50 @@
 # Validation courante
 
+## 29 novembre 2026 — prérequis de la recette Kubernetes locale
+
+Recette de `85a4a0fa` (arbre `f2b70527`) sur Docker Desktop,
+Kubernetes v1.36.1 ARM64 et Kindnet. Le pilote CSI de test est inscrit
+sur le nœud. Les cinq conteneurs sont prêts à leurs empreintes
+d'index attendues, avec zéro redémarrage. La classe `ai-guard-rwop`
+utilise `Immediate` et `Delete`. Les classes d'origine conservent
+leurs UID et leur réglage de défaut.
+
+Les namespaces de recette incluent les deux tenants et le contrôle.
+Les 88 revues d'accès par impersonation administrative donnent le
+résultat attendu. Un PVC de 32 Mio passe à `Bound` en
+`ReadWriteOncePod`. Le volume lie le même UID de claim et le
+pilote attendu. Après retrait du claim préconditionné par UID, le
+claim et le PV sont absents. Le CSI, la classe et les namespaces
+de recette restent en place. Manifeste privé, 39 pièces vérifiées,
+`0fabdfabcd3d6e39874c92ed4c7f488e793ed65a453289b1ccc8f388daf96394`.
+
+Le rendu du gel `243541be` (arbre `c9108276`) résout le doublon
+de nom de port signalé lors de la création du StatefulSet. Les deux
+sondes gardent leur port et leur chemin. Après un conflit de
+propriété en simulation server-side apply, une simulation
+serveur ciblant les deux champs est acceptée sans avertissement.
+La génération et le port persistés gardent leurs valeurs initiales.
+Manifeste de simulation, 11 pièces,
+`fe2ab51192ff3fbab39f8b6cc3741116140eaba7fefce3a3ea9596a4ee19d8fd`.
+
+Ce résultat couvre l'installation locale, les capacités déclarées
+du stockage, le provisionnement et les revues RBAC. Les étapes de
+connexion du produit sous identité broker, d'application de la
+politique réseau et de lancement restent ouvertes.
+
+## 29 novembre 2026 — validation de la référence Review dans MySQL History
+
+Le gel `203da743` (arbre `f4ccf55b`) rapproche la révision et
+l'empreinte de l'incarnation du même historique MySQL vérifié.
+La révision zéro correspond à l'absence d'incarnation. L'ancre
+elle-même et une révision impossible sont refusées. Le sélecteur
+exact `owned_review_reference_matches_the_fresh_anchor_before_the_history_tail`
+passe sur macOS ARM64 en 0,01 s après une compilation de 7 min 54 s.
+Le manifeste privé `82d12e8b2a592990b408add92118d7f0302eea7c4f837dad39c3765f6bfbdbd3`
+scelle 24 pièces. Ce test en mémoire exerce les lignes du journal.
+La publication et le rejeu sur les deux profils physiques TLS et
+mTLS restent à exécuter.
+
 ## 29 novembre 2026 — vérification de la chaîne après réouverture Store15
 
 Le gel `60df6593280569062ae0c312aba1a8f99eb0dab8` (arbre `77adee00`)
