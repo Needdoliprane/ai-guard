@@ -7,10 +7,53 @@
 The dated V1 test covers a native SQLite gateway on loopback and a
 named local identity. Start by creating a fresh private source with
 `human-sources initialize-native`. For Compose, `up --initialize-new`
-prepares a separate new project on an empty volume. Docker and Podman
-Compose remain to be qualified. Keycloak and other OIDC providers
-require separate qualification with native V1.
-[Local SQLite identity](../identity/README.md#native-sqlite-v1) · [Compose](../local/README.md#create-the-stack-configuration) · [Dated test](../../engineering/VALIDATION.md#28-novembre-2026--démarrage-sqlite-natif-et-connexion-locale-après-redémarrage)
+prepares a separate new project on an empty volume. Docker Desktop and
+rootless Podman passed this local SQLite workflow. Keycloak and other
+OIDC providers have separate qualification.
+[Local SQLite identity](../identity/README.md#native-sqlite-v1) · [Compose](../local/README.md#create-the-stack-configuration) · [Dated test](../../engineering/VALIDATION.md#29-novembre-2026--installation-et-réouverture-sqlite-sur-docker-et-podman)
+
+## Prepare native V1 with an approved HTTPS provider
+
+Use a closed version 2 setup manifest with the exact issuer, public Web
+and CLI clients, the finite authentication capacity plan, and approved
+memberships. Supply the provider's public CA chain in the certificate-only
+`ca_bundle_pem` field. The native HTTPS profile creates one SQLite Store15
+per tenant and a separate Auth5 ledger for the same installation.
+
+Run preparation as the trusted control UID with a new destination below
+an existing private directory. Use the same absolute paths and control UID
+during every gateway startup, including inside a container.
+
+```sh
+AIGUARD_BIN="/absolute/path/to/agentsandbox"
+INSTALLATION="/absolute/private/ai-guard/new-installation"
+
+"$AIGUARD_BIN" setup prepare \
+  --input /absolute/private/ai-guard/approved-manifest.json \
+  --output-dir "$INSTALLATION"
+
+"$AIGUARD_BIN" gateway \
+  --listen 127.0.0.1:8787 \
+  --tenants-file "$INSTALLATION/tenants.json" \
+  --oidc-config "$INSTALLATION/oidc.json" \
+  --human-source-mode owned_sources \
+  --human-sources-manifest "$INSTALLATION/closure/manifest.json" \
+  --human-credentials-envelope "$INSTALLATION/technical-credentials.json" \
+  --human-control-config-revision 1 \
+  --human-oidc-mapping-revision 1
+```
+
+Keep the prepared files and the published `closure` directory together.
+Before publication, an interrupted preparation remains incomplete even
+when the root contains `completion.json`. Preserve that directory for
+diagnosis and use another new destination. With the gateway stopped,
+`setup resume --recovery-dir "$INSTALLATION" --confirm-control-stopped`
+checks the retained publication.
+
+The published manifest binds the two initial numeric revisions to `1`.
+The provider mapping revision in the manifest input is a separate string.
+Provider reachability, browser trust and real Web and CLI sign-in need
+their own qualification on the selected provider.
 
 ## SSO reference and historical procedures
 

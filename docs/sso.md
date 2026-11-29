@@ -18,7 +18,15 @@ Le [quick start existant](quickstart.md) documente le parcours avec clés `runne
 
 Le fonctionnement actuel est vérifiable dans [l'authentification Rust](../src/api/auth.rs), la [configuration gateway](../src/gateway_config.rs), les [routes OIDC](../src/api/oidc.rs) et le [client Web OIDC](../front/src/oidc-session.ts). `init` avec `--config-dir` prépare les clés techniques locales ; la saisie **Jeton de lecture** utilise la clé `viewer`. Ni cette initialisation ni `providers init/status`, réservés à Codex/Claude, ne configurent le SSO ai-guard. Le gateway accepte le fichier privé distinct `--oidc-config` ; `--initialize-oidc-audit` crée exclusivement un audit d'authentification neuf et se retire à la réouverture. Les champs fermés, memberships, commandes et limites sont dans le [guide SSO](setup/sso/README.fr.md) ; la [déclinaison technique](engineering/SSO_OIDC.md) conserve les exigences et la qualification restante.
 
-Un gateway OIDC multi-tenant exige désormais un audit d’authentification V4 et le fichier privé version2 avec `authentication_audit.capacity_plan`, dont l’ensemble des tenants et le contenu correspondent exactement au plan durable. Les parts finies records/octets sont choisies côté Rust depuis les memberships vérifiés et ne donnent aucun droit ; aucun emprunt ni transfert d’une session à épuisement. La compatibilité V3/version1 reste explicite pour un seul tenant, sans garantie de partage de capacité. `setup prepare` version1 crée encore V3 : une préparation multi-tenant terminée doit suivre la [migration3→4 avant le premier démarrage](setup/sso/README.fr.md#migrer-un-audit-dauthentification-existant), consommateurs arrêtés, sauvegarde neuve et politique originale conservée. Un message « prepared » ne qualifie pas le démarrage ni le parcours SSO.
+Le profil OIDC HTTPS natif de la V1 prépare directement un Store15 SQLite
+par tenant et un audit Auth5 distinct sous le même propriétaire. Le manifeste
+Setup version 2 contient le plan fini de capacité d’authentification et une
+chaîne d’AC publique explicite. Le gateway ouvre la fermeture publiée aux
+chemins préparés. Les recettes V3 et V4 restent des références historiques.
+Les parts en enregistrements et octets viennent des appartenances vérifiées
+et restent propres au tenant. Un résultat de préparation confirme la
+publication. Le démarrage et les connexions fournisseur ont leurs preuves
+propres. [Installation HTTPS native](setup/sso/README.fr.md#préparer-la-v1-native-avec-un-fournisseur-https-approuvé)
 
 ## Essayer sans configurer toute une infrastructure
 
