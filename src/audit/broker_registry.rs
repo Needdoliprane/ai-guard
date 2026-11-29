@@ -418,7 +418,8 @@ fn require_schema(db: &Connection) -> anyhow::Result<()> {
 
 fn require_checked_schema(tx: &CheckedTransaction<'_>) -> anyhow::Result<()> {
     tx.require_business_access()?;
-    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    // A native Store16 keeps the Store15 registry (G11 C1).
+    let version = super::fresh_tenant::inherited_format(tx)?;
     if matches!(version, 14 | 15) {
         Ok(())
     } else {
@@ -1157,10 +1158,25 @@ impl Store {
         };
         require_checked_schema(&tx)?;
         let clock = super::workload::capture_control_time(&tx)?;
+        let view = self.broker_identity_view_in(&tx, &clock, identity)?;
+        let result = read(&tx, view)?;
+        self.commit_authorized(tx, &clock)?;
+        Ok(result)
+    }
+
+    /// Current broker proof's scope read inside the caller's checked
+    /// transaction. It refreshes no heartbeat and authorizes no later write.
+    pub(in crate::audit) fn broker_identity_view_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        clock: &super::workload::AuthorizedControlTimeV1,
+        identity: &BrokerIdentityV1,
+    ) -> anyhow::Result<BrokerIdentityViewV1> {
+        require_checked_schema(tx)?;
         let now = clock.at();
         permission(identity.tenant_id() == self.tenant_id)?;
-        super::workload::revalidate_broker_identity_checked(&tx, identity, now)?;
-        let broker = load_broker(&tx, identity.broker_id())?
+        super::workload::revalidate_broker_identity_checked(tx, identity, now)?;
+        let broker = load_broker(tx, identity.broker_id())?
             .ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
         broker.require_current_grant(identity, &format_time(now))?;
         let (tenant_id, binding_version): (String, i64) = tx.query_row(
@@ -1187,9 +1203,7 @@ impl Store {
             binding_revision: identity.binding_revision(),
             grant_revision: identity.grant_revision(),
         };
-        let result = read(&tx, view)?;
-        self.commit_authorized(tx, &clock)?;
-        Ok(result)
+        Ok(view)
     }
 
     /// Immutable ownership is historical provenance, never execution permission.

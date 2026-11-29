@@ -422,7 +422,23 @@ impl Store {
         let tx = self.begin_checked(&mut db)?;
         require_schema(&tx)?;
         let clock = workload::capture_control_time(&tx)?;
-        let broker = current(&tx, identity, intent, &self.tenant_id, false, clock.at())?;
+        let authorization =
+            self.authorize_reservation_in(&tx, &clock, identity, intent, policy, quota)?;
+        self.commit_authorized(tx, &clock)?;
+        Ok(authorization)
+    }
+    /// Reservation decision inside the caller's checked transaction, after
+    /// its schema gate; the caller validated the intent, quota and policy.
+    pub(super) fn authorize_reservation_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        clock: &workload::AuthorizedControlTimeV1,
+        identity: &BrokerIdentityV1,
+        intent: &KubernetesSessionReservationIntentV2,
+        policy: KubernetesSessionReservationPolicyV2,
+        quota: &crate::control::QuotaPolicyV1,
+    ) -> anyhow::Result<KubernetesSessionReservationAuthorizationV2> {
+        let broker = current(tx, identity, intent, &self.tenant_id, false, clock.at())?;
         if !tx.lease.active {
             return Err(Failure::SupervisionInactive.into());
         }
@@ -431,9 +447,8 @@ impl Store {
             policy_hash: policy.policy_hash()?,
             policy_snapshot: policy,
         };
-        let evidence = evidence(&tx, identity, &broker, intent, quota, basis, clock.at())?;
-        mutations::preflight(self, &tx, &evidence, intent, &Change::Reserve, clock.at())?;
-        self.commit_authorized(tx, &clock)?;
+        let evidence = evidence(tx, identity, &broker, intent, quota, basis, clock.at())?;
+        mutations::preflight(self, tx, &evidence, intent, &Change::Reserve, clock.at())?;
         Ok(KubernetesSessionReservationAuthorizationV2 { evidence })
     }
     pub(crate) fn authorize_kubernetes_session_reconciliation(
@@ -447,11 +462,26 @@ impl Store {
         let tx = self.begin_checked(&mut db)?;
         require_schema(&tx)?;
         let clock = workload::capture_control_time(&tx)?;
-        workload::revalidate_broker_identity(&tx, identity, clock.at())?;
+        let authorization =
+            self.authorize_reconciliation_in(&tx, &clock, identity, reservation_id, close)?;
+        self.commit_authorized(tx, &clock)?;
+        Ok(authorization)
+    }
+    /// Reconciliation decision inside the caller's checked transaction,
+    /// after its schema gate.
+    pub(super) fn authorize_reconciliation_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        clock: &workload::AuthorizedControlTimeV1,
+        identity: &BrokerIdentityV1,
+        reservation_id: &str,
+        close: Option<&KubernetesSessionReservationCloseV2>,
+    ) -> anyhow::Result<KubernetesSessionReservationAuthorizationV2> {
+        workload::revalidate_broker_identity(tx, identity, clock.at())?;
         permission(identity.tenant_id() == self.tenant_id)?;
-        let (stored, original) = replay::reservation(&tx, reservation_id, &self.tenant_id)?;
+        let (stored, original) = replay::reservation(tx, reservation_id, &self.tenant_id)?;
         let broker = current(
-            &tx,
+            tx,
             identity,
             &original.intent,
             &self.tenant_id,
@@ -481,7 +511,7 @@ impl Store {
             reservation_decision_hash: original.authorization.broker()?.decision_hash.clone(),
         };
         let evidence = evidence(
-            &tx,
+            tx,
             identity,
             &broker,
             &original.intent,
@@ -492,7 +522,7 @@ impl Store {
         if let Some(close) = close {
             mutations::preflight(
                 self,
-                &tx,
+                tx,
                 &evidence,
                 &original.intent,
                 &Change::CloseBeforeEffect {
@@ -501,7 +531,6 @@ impl Store {
                 clock.at(),
             )?;
         }
-        self.commit_authorized(tx, &clock)?;
         Ok(KubernetesSessionReservationAuthorizationV2 { evidence })
     }
     pub(crate) fn authorize_kubernetes_session_recovery(

@@ -8,7 +8,7 @@ use crate::{
 use axum::{extract::FromRequestParts, http::request::Parts};
 use serde::de::DeserializeOwned;
 
-fn invalid() -> (StatusCode, Json<Value>) {
+pub(super) fn invalid() -> (StatusCode, Json<Value>) {
     workload::response(
         StatusCode::BAD_REQUEST,
         "invalid_session_lifecycle_request",
@@ -22,7 +22,7 @@ fn forbidden() -> (StatusCode, Json<Value>) {
         "The current broker scope or tenant policy does not authorize this session lifecycle operation.",
     )
 }
-fn failure(
+pub(super) fn failure(
     store: &impl crate::tenant_store::StoreHealth,
     error: anyhow::Error,
 ) -> (StatusCode, Json<Value>) {

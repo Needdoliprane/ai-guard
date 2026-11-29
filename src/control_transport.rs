@@ -161,6 +161,17 @@ pub fn control_route(method: &Method, path: &str) -> Option<ControlRouteIdentity
     {
         return None;
     }
+    // Owned Kubernetes session port (G11 Source17): exact owned targets use
+    // the broker session capacity. The gateway gate authenticates the owned
+    // broker proof; a gateway without an owned source refuses them first.
+    if crate::control::kubernetes_session::owned::OwnedKubernetesSessionOperationV2::classify(
+        method.as_str(),
+        path,
+    )
+    .is_some()
+    {
+        return Some(ControlRouteIdentity::BrokerSession);
+    }
     let (path, v1) = if let Some(path) = path.strip_prefix("/api/v1/") {
         (path, true)
     } else {

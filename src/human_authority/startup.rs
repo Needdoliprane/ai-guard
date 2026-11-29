@@ -605,6 +605,31 @@ impl HumanOwnedStartupBundle {
     }
 }
 
+impl HumanOwnedStartupBundle {
+    /// G11 F: activate the execution authority of each retained native tenant
+    /// Store after proven quiescence. Each attempt runs in its own scoped
+    /// transaction under a write epoch of this owner. A source that is not
+    /// quiescent, or a migrated source, stays inactive without error; a
+    /// refused audit write is an error and leaves the lease inactive.
+    pub fn activate_native_execution(&self) -> Result<()> {
+        self.activate_native_execution_outcomes().map(|_| ())
+    }
+
+    pub(crate) fn activate_native_execution_outcomes(
+        &self,
+    ) -> Result<BTreeMap<Uuid, crate::audit::fresh_tenant::NativeActivationOutcomeV1>> {
+        let mut outcomes = BTreeMap::new();
+        for (source_id, store) in &self.stores {
+            let source = self.owner.source_token(*source_id)?;
+            let epoch = self.owner.try_write_epoch()?;
+            let outcome = store.activate_native_execution(&epoch, &source)?;
+            epoch.validate_source(&source)?;
+            outcomes.insert(*source_id, outcome);
+        }
+        Ok(outcomes)
+    }
+}
+
 impl Drop for HumanOwnedStartupBundle {
     fn drop(&mut self) {
         if !self.transferred {

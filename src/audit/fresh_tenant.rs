@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 pub(in crate::audit) mod catalog_origin;
 pub(in crate::audit) mod flow_genesis;
+pub(in crate::audit) mod native_activation;
+pub(crate) use native_activation::NativeActivationOutcomeV1;
 #[cfg(test)]
 mod tests;
 
@@ -153,6 +155,12 @@ fn read_creation(
             hash: first.hash,
         },
     )))
+}
+
+/// True only for a Store whose first durable event is a native tenant
+/// creation; a migrated source never qualifies.
+pub(in crate::audit) fn native_origin(db: &Connection) -> anyhow::Result<bool> {
+    Ok(read_creation(db)?.is_some())
 }
 
 /// Review, E1 and the earlier catalogs keep their own record contracts on a
@@ -427,6 +435,8 @@ impl Store {
         kubernetes_admission::initialize_policy(self, &tx)?;
         self.initialize_human_workers(&tx)?;
         kubernetes_session::initialize_fresh(self, &tx, &origin)?;
+        // G11 D1: the effect ledger family belongs to the native catalog.
+        kubernetes_session::effects::initialize_fresh(self, &tx, &origin)?;
         broker_checkpoint_migration::initialize_fresh(self, &tx, &origin)?;
         kubernetes_admission::initialize_fresh_recovery(self, &tx, &origin)?;
         self.initialize_fresh_human_rights(&tx, &origin)?;

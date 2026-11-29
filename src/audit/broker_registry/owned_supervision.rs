@@ -75,7 +75,7 @@ impl<'a> OwnedBrokerWindow<'a> {
 }
 
 /// How the broker proof of one owned transaction is established.
-pub(super) enum OwnedProof<'a> {
+pub(in crate::audit) enum OwnedProof<'a> {
     /// Offline maintenance: the entry's proof was authenticated in this
     /// retained source by the maintenance's own read; no discovery window
     /// exists offline.
@@ -196,7 +196,7 @@ pub(in crate::audit) struct OwnedSourceAnchor {
 }
 
 /// Engaged identity, broker projection and control time of one transaction.
-pub(super) struct OwnedCurrent {
+pub(in crate::audit) struct OwnedCurrent {
     pub(super) identity: OwnedBrokerIdentityViewV2,
     pub(super) broker: BrokerV1,
     pub(super) evaluated_at: String,
@@ -394,13 +394,18 @@ impl Store {
     /// classified code without mutation. For a mutating entry, any commit
     /// failure is `ResponseWithheld`: the outcome may be durable, so the
     /// publisher reconciles the same operation by an exact self-read.
-    fn owned_transaction<T>(
+    ///
+    /// The entry chooses its error type: the closed owned code for the
+    /// supervision entries, or an error that also carries the entry's own
+    /// typed refusal (the Kubernetes session port). Every refusal of this
+    /// helper is still a closed owned code converted into it.
+    fn owned_transaction<T, E: From<Code>>(
         &self,
         access: &HumanSourceAccess<'_>,
         window: Option<&OwnedBrokerWindow<'_>>,
         mutating: bool,
-        work: impl FnOnce(&CheckedTransaction<'_>, &AuthorizedControlTimeV1) -> OwnedChecked<T>,
-    ) -> OwnedChecked<T> {
+        work: impl FnOnce(&CheckedTransaction<'_>, &AuthorizedControlTimeV1) -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut db = self.db.lock().map_err(|_| Code::SupervisionUnavailable)?;
         let tx = self
             .begin_checked_scoped(&mut db, access, StoreOperationClass::Business)
@@ -427,13 +432,13 @@ impl Store {
     /// re-authenticated from the same bearer in this transaction and must
     /// still be the gate's proof; an offline proof was authenticated by the
     /// maintenance read. Every entry then rebuilds the engaged identity.
-    pub(super) fn owned_business<T>(
+    pub(in crate::audit) fn owned_business<T, E: From<Code>>(
         &self,
         access: &HumanSourceAccess<'_>,
         proof: &OwnedProof<'_>,
         mutating: bool,
-        work: impl FnOnce(&CheckedTransaction<'_>, &AuthorizedControlTimeV1) -> OwnedChecked<T>,
-    ) -> OwnedChecked<T> {
+        work: impl FnOnce(&CheckedTransaction<'_>, &AuthorizedControlTimeV1) -> Result<T, E>,
+    ) -> Result<T, E> {
         let window = match proof {
             OwnedProof::Offline => None,
             OwnedProof::Windowed(window, _) => Some(*window),
@@ -500,7 +505,7 @@ impl Store {
     /// Engaged identity built in the transaction: retained source facts,
     /// exact format, tenant binding, control namespace and the revalidated
     /// broker proof (binding, grant, incarnation, expiry and time floor).
-    pub(super) fn owned_current(
+    pub(in crate::audit) fn owned_current(
         &self,
         tx: &CheckedTransaction<'_>,
         clock: &AuthorizedControlTimeV1,
@@ -756,10 +761,12 @@ impl Store {
     }
 
     /// Identity-authority grant for an owned broker, under a real write epoch
-    /// of the retained source. The owned profile v1 pins exactly one authority
-    /// per grant, never of the Kubernetes runtime kind (no Kubernetes broker
-    /// adapter is admitted); the registry still requires a fresh incarnation
-    /// per grant. Offline maintenance is the recommended caller (decision D1).
+    /// of the retained source. The owned profile pins exactly one authority
+    /// per grant; since the G11 B1 decision of 29 November 2026 it may be a
+    /// Kubernetes authority, which the owned Kubernetes session port then
+    /// requires per reservation. The registry still requires a fresh
+    /// incarnation per grant. Offline maintenance is the recommended caller
+    /// (decision D1).
     pub(crate) fn owned_broker_grant(
         &self,
         epoch: &HumanSourcesWriteEpoch,
@@ -767,10 +774,7 @@ impl Store {
         mutation: &BrokerGrantMutationV1,
     ) -> anyhow::Result<BrokerMutationResultV1> {
         mutation.validate()?;
-        require(matches!(
-            mutation.authorities.as_slice(),
-            [only] if only.runtime_kind != BrokerRuntimeKindV1::Kubernetes
-        ))?;
+        require(matches!(mutation.authorities.as_slice(), [_only]))?;
         self.owned_authority_change(
             epoch,
             source,

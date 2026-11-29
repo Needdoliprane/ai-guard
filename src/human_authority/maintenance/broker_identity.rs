@@ -527,12 +527,11 @@ fn broker_subject(broker_id: &str, incarnation_id: &str) -> WorkloadSubjectV1 {
     }
 }
 
-/// Exactly one authority, never of the Kubernetes runtime kind, with a short
-/// non-path label: the owned profile v1 pins one admitted authority.
+/// Exactly one authority with a short non-path label: the owned profile pins
+/// one admitted authority, a Kubernetes one included since G11 B1.
 fn admitted_authorities(authorities: &[BrokerAuthorityV1]) -> bool {
     matches!(authorities, [only]
-        if only.runtime_kind != BrokerRuntimeKindV1::Kubernetes
-            && !only.authority_id.is_empty()
+        if !only.authority_id.is_empty()
             && only.authority_id.len() <= MAX_AUTHORITY_ID_BYTES
             && only
                 .authority_id

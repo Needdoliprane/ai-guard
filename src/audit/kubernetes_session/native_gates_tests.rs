@@ -1,20 +1,17 @@
-//! G11 Source17 (29 November 2026): what a fresh native Store15 admits for
-//! the Kubernetes V2 sessions before the capability arbitration.
+//! G11 Source17 (29 November 2026): the Kubernetes V2 session capabilities
+//! of a fresh native Store15, after the B1, C1 and D1 decisions.
 //!
-//! The native V1 catalog already carries the V2 reservation family (its
-//! three objects and genesis) and no effect ledger. Four gates stand between
-//! that catalog and an owned broker port: the owned grant refuses a
-//! Kubernetes authority, the reservation and effect entries admit only the
-//! Legacy formats 11 to 13, their unscoped transactions refuse an owned
-//! source, and the existing effect maintenance refuses it too. Each refusal
-//! leaves the audit head unchanged; a reopen of the same file appends only
-//! the owned startup's own incarnation record and installs no capability.
-//! A Docker grant on the same source and write epoch is the contrast that
-//! isolates the Kubernetes refusal.
+//! The native V1 catalog carries the V2 reservation family and, since D1,
+//! the effect ledger family (four tables and their genesis bound to the
+//! Store's first receipt). The owned grant admits exactly one authority, a
+//! Kubernetes one included (B1). The session entries admit the native format
+//! only through the owned scope (C1): the unscoped schema gate still refuses
+//! it, the unscoped transaction refuses an owned source and the Legacy effect
+//! maintenance refuses it too, each without trace. A reopen of the same file
+//! appends only the owned startup's own incarnation record.
 //!
 //! This oracle describes the source; it qualifies no session, cluster or
-//! runtime. A change that admits one of these capabilities updates it in the
-//! same commit.
+//! runtime.
 use super::*;
 use crate::{
     audit::{
@@ -40,10 +37,10 @@ use uuid::Uuid;
 const MAX_EVENTS: u64 = 10_000;
 const TENANT: &str = "A";
 
-struct Native {
+pub(in crate::audit) struct Native {
     _temporary: tempfile::TempDir,
-    directory: Directory,
-    descriptor: HumanSourceDescriptorV1,
+    pub(in crate::audit) directory: Directory,
+    pub(in crate::audit) descriptor: HumanSourceDescriptorV1,
     files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
     manifest: PrivateFile,
     closure: HumanAuthorityClosureV1,
@@ -52,7 +49,7 @@ struct Native {
 impl Native {
     /// A new private directory, a fresh native Store15 for tenant A and the
     /// one-source manifest of its installation.
-    fn create() -> anyhow::Result<Self> {
+    pub(in crate::audit) fn create() -> anyhow::Result<Self> {
         let temporary = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)?;
@@ -115,7 +112,7 @@ impl Native {
     }
 
     /// The real owned startup of the native file, as the gateway opens it.
-    fn open(&self) -> anyhow::Result<HumanOwnedStartupBundle> {
+    pub(in crate::audit) fn open(&self) -> anyhow::Result<HumanOwnedStartupBundle> {
         let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
         let options = HumanOwnedSourceOptions::TenantStore {
             redactor: Redactor::new(vec![]),
@@ -215,18 +212,18 @@ fn owned_grant(
 }
 
 #[test]
-fn fresh_native_store15_admits_no_kubernetes_v2_session_capability_before_arbitration()
+fn fresh_native_store15_carries_the_kubernetes_v2_capabilities_only_through_the_owned_scope()
 -> anyhow::Result<()> {
     let native = Native::create()?;
     let source = native.descriptor.source_id;
     let bundle = native.open()?;
     let initial = observe(&bundle, source)?;
     assert_eq!(initial.format, 15);
-    assert!(!initial.effect_ledger, "no native effect genesis");
-    assert_eq!(initial.effect_tables, 0, "no native effect table");
+    assert!(initial.effect_ledger, "D1: native effect genesis");
+    assert_eq!(initial.effect_tables, 4, "D1: the four effect tables");
 
-    // C. The reservation family is installed natively, yet its mutating
-    // entries admit only the Legacy formats; its replay reader admits 15.
+    // C1. Both families are installed natively; only the owned gate admits
+    // them, the unscoped gate keeps the Legacy formats.
     {
         let token = bundle.owner.source_token(source)?;
         let epoch = bundle.owner.try_read_epoch()?;
@@ -234,7 +231,9 @@ fn fresh_native_store15_admits_no_kubernetes_v2_session_capability_before_arbitr
         bundle.stores[&source].with_modern_read(&access, |tx| {
             let (seq, hash) = migration::genesis(tx, TENANT)?;
             assert!(seq > 1 && hash.len() == 64);
-            let refused = require_schema(tx).expect_err("native mutation schema admitted");
+            super::effects::validate(tx)?;
+            owned::require_owned_schema(tx)?;
+            let refused = require_schema(tx).expect_err("unscoped gate admitted Store15");
             assert!(
                 matches!(
                     refused.downcast_ref::<Failure>(),
@@ -247,8 +246,7 @@ fn fresh_native_store15_admits_no_kubernetes_v2_session_capability_before_arbitr
         })?;
     }
 
-    // E. Every Kubernetes session entry opens an unscoped transaction, which
-    // an owned Store15 refuses before any lease, read or write.
+    // An unscoped transaction refuses the owned source before any work.
     {
         let store = &bundle.stores[&source];
         let mut db = store
@@ -267,8 +265,8 @@ fn fresh_native_store15_admits_no_kubernetes_v2_session_capability_before_arbitr
         }
     }
 
-    // D. The existing effect maintenance refuses the owned source at the
-    // same unscoped gate, before its format check and before any backup.
+    // The Legacy effect maintenance refuses it at the same gate, without
+    // creating a backup.
     let backup = native.directory.path().join("effects-backup.sqlite");
     let Err(refused) = bundle.stores[&source].enable_kubernetes_session_effects_v1(&backup) else {
         panic!("effect maintenance accepted an owned Store15");
@@ -282,10 +280,14 @@ fn fresh_native_store15_admits_no_kubernetes_v2_session_capability_before_arbitr
     );
     assert!(!backup.exists(), "no backup destination created");
 
-    // B. The owned grant refuses a Kubernetes authority in its identity
-    // authority entry.
-    let refused = owned_grant(&bundle, source, &grant(BrokerRuntimeKindV1::Kubernetes))
-        .expect_err("owned grant admitted a Kubernetes authority");
+    // B1 keeps exactly one authority per owned grant.
+    let mut two = grant(BrokerRuntimeKindV1::Kubernetes);
+    two.authorities.push(BrokerAuthorityV1 {
+        authority_id: "g11-native-gate-second-authority".into(),
+        runtime_kind: BrokerRuntimeKindV1::Kubernetes,
+    });
+    let refused =
+        owned_grant(&bundle, source, &two).expect_err("owned grant admitted two authorities");
     assert!(
         matches!(
             refused.downcast_ref::<BrokerRegistryFailureV1>(),
@@ -315,15 +317,13 @@ fn fresh_native_store15_admits_no_kubernetes_v2_session_capability_before_arbitr
             reopened.effect_tables
         ),
         (initial.format, initial.effect_ledger, initial.effect_tables),
-        "reopened without a Kubernetes capability"
     );
 
-    // Contrast: the same entry, source and epoch admit a Docker authority,
-    // so the refusal above is the Kubernetes gate and nothing else.
-    owned_grant(&bundle, source, &grant(BrokerRuntimeKindV1::Docker))?;
+    // B1: the owned grant admits one Kubernetes authority on the same
+    // source and epoch.
+    owned_grant(&bundle, source, &grant(BrokerRuntimeKindV1::Kubernetes))?;
     let granted = observe(&bundle, source)?;
     assert!(granted.events > reopened.events && granted.head != reopened.head);
     assert_eq!(granted.format, 15);
-    assert!(!granted.effect_ledger && granted.effect_tables == 0);
     Ok(())
 }

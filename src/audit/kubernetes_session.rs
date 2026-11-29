@@ -16,7 +16,11 @@ pub(super) use migration::initialize_fresh;
 mod model;
 mod mutations;
 #[cfg(test)]
-mod native_gates_tests;
+pub(in crate::audit) mod native_gates_tests;
+mod owned;
+pub(crate) use owned::OwnedSessionScope;
+#[cfg(test)]
+mod owned_tests;
 mod replay;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -67,6 +71,43 @@ fn require_schema(db: &Connection) -> anyhow::Result<()> {
         Err(Failure::MigrationRequired.into())
     }
 }
+
+/// Transaction of one session entry: the existing unscoped transaction, or
+/// one owned `Business` transaction that rebuilds the gate's broker proof
+/// before the entry body. Both run the same body, records and replay rules.
+#[derive(Clone, Copy)]
+pub(crate) enum SessionScope<'a> {
+    Unscoped,
+    Owned(&'a OwnedSessionScope<'a>),
+}
+
+impl Store {
+    /// The entry body inside its single checked transaction, after the
+    /// session schema gate; committed only when the body succeeds.
+    fn session_transaction<T>(
+        &self,
+        scope: SessionScope<'_>,
+        mutating: bool,
+        work: impl FnOnce(
+            &CheckedTransaction<'_>,
+            &workload::AuthorizedControlTimeV1,
+        ) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        match scope {
+            SessionScope::Unscoped => {
+                let mut db = self.db.lock().map_err(|_| Failure::Unavailable)?;
+                let tx = self.begin_checked(&mut db)?;
+                require_schema(&tx)?;
+                let clock = workload::capture_control_time(&tx)?;
+                let value = work(&tx, &clock)?;
+                self.commit_authorized(tx, &clock)?;
+                Ok(value)
+            }
+            SessionScope::Owned(owned) => self.owned_session(owned, mutating, work),
+        }
+    }
+}
+
 fn require_replay_schema(db: &Connection) -> anyhow::Result<()> {
     let version = crate::audit::fresh_tenant::inherited_format(db)?;
     if [11, 12, 13, 14, 15].contains(&version) {

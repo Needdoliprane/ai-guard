@@ -340,6 +340,7 @@ fn validate_projections(
     let mut workers: BTreeMap<String, WorkerV1> = BTreeMap::new();
     let mut cleanup_history = owned_cleanup::History::default();
     let mut overlay = supervision::Replay::new(db, version, namespace.clone(), bound_supervision)?;
+    let mut native_activations = std::collections::BTreeSet::new();
     let mut statement=db.prepare("SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE seq>?1 AND kind GLOB 'control.*' ORDER BY seq")?;
     for stored in statement.query_map([genesis_seq], row_event)? {
         let stored = stored?;
@@ -476,6 +477,19 @@ fn validate_projections(
                 [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version),
                 "identity event requires schema4 or5"
             );
+            continue;
+        }
+        if stored.event.kind == super::fresh_tenant::native_activation::ACTIVATION_KIND {
+            // One record per startup incarnation of a native source (G11 F).
+            anyhow::ensure!(
+                version == 15 && super::fresh_tenant::inherited_format(db)? == 15,
+                "native execution activation requires a native Store15 or Store16"
+            );
+            super::fresh_tenant::native_activation::validate_marker(
+                db,
+                &stored,
+                &mut native_activations,
+            )?;
             continue;
         }
         if stored.event.kind == "control.supervision.genesis" {
@@ -1042,7 +1056,8 @@ fn load_worker_event(db: &Connection, id: &str) -> anyhow::Result<Option<StoredE
 }
 
 pub(super) fn quota_usage(db: &Connection, policy: &QuotaPolicyV1) -> anyhow::Result<QuotaUsageV1> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    // A native Store16 holds the Store15 quota projections (G11 C1).
+    let version = fresh_tenant::inherited_format(db)?;
     // This reader is a projection, not a business-access gate. Its callers
     // retain their own checked transaction and exact legacy schema guards.
     invalid([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version))?;

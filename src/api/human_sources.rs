@@ -1177,6 +1177,38 @@ const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/owned/brokers/heartbeats", &["POST"]),
     ("/api/v1/owned/brokers/heartbeats/reconcile", &["POST"]),
     ("/api/v1/owned/brokers/identity", &["GET", "HEAD"]),
+    (
+        "/api/v1/owned/brokers/kubernetes/session-reservation-protocol",
+        &["GET", "HEAD"],
+    ),
+    (
+        "/api/v1/owned/brokers/kubernetes/session-reservations",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/kubernetes/session-reservations/{id}",
+        &["GET", "HEAD"],
+    ),
+    (
+        "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/confirmations",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/effect-results",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/effects",
+        &["GET", "HEAD", "POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/settlements",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/terminals",
+        &["POST"],
+    ),
     ("/api/v1/owned/brokers/self", &["GET", "HEAD"]),
     ("/api/v1/quota", &["GET", "HEAD"]),
     ("/api/v1/relay/channels/admissions", &["POST"]),
@@ -1267,6 +1299,7 @@ pub(super) async fn route_gate(
         && (request.method() == "GET" || request.method() == "HEAD"))
         || super::control_transport::owned_protocol_request(&request)
         || super::control_transport::owned_broker_request(&request)
+        || super::control_transport::owned_kubernetes_session_request(&request)
         || super::control_transport::owned_policy_request(&request)
         || super::control_transport::owned_policy_inspection_request(&request)
         || request.method() == "GET"

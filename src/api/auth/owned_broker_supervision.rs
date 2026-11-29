@@ -404,3 +404,161 @@ impl OwnedBrokerSupervisionWork {
         .await
     }
 }
+
+/// Refusal of one owned Kubernetes session job: a closed owned code (proof,
+/// source, coverage, transport or a withheld publication) or the session
+/// entry's own typed refusal. The latter is always returned before any
+/// commit, so it is published under the session lifecycle envelope.
+pub(in crate::api) enum OwnedSessionRefusal {
+    Owned(Code),
+    Session(anyhow::Error),
+}
+
+/// Private retained work of one owned Kubernetes session operation: the
+/// owned broker proof, the operation chosen by the gate's exact route
+/// classification and the tenant's broker session permit.
+pub(in crate::api) struct OwnedKubernetesSessionWork {
+    identity: OwnedBrokerSupervisionIdentity,
+    operation: crate::control::kubernetes_session::owned::OwnedKubernetesSessionOperationV2,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl OwnedBrokerSupervisionIdentity {
+    pub(in crate::api) fn accept_kubernetes_session(
+        self,
+        operation: crate::control::kubernetes_session::owned::OwnedKubernetesSessionOperationV2,
+        permit: OwnedSemaphorePermit,
+    ) -> OwnedKubernetesSessionWork {
+        OwnedKubernetesSessionWork {
+            identity: self,
+            operation,
+            _permit: permit,
+        }
+    }
+
+    /// The candidate, then the single owned job of the retained source
+    /// whose transaction the session entry opens itself, then the
+    /// publication screen. A closed owned code raised inside the entry keeps
+    /// its owned meaning; any other entry error is the session's refusal.
+    fn session_revalidated<T: Serialize>(
+        &self,
+        mutating: bool,
+        target: impl FnOnce(
+            &Store,
+            &crate::audit::kubernetes_session::OwnedSessionScope<'_>,
+            &TenantState,
+        ) -> anyhow::Result<T>,
+    ) -> Result<T, OwnedSessionRefusal> {
+        let store: &Store = self
+            .tenant
+            .store
+            .sqlite()
+            .map_err(|_| OwnedSessionRefusal::Owned(Code::SupervisionUnavailable))?;
+        require(
+            self.owned
+                .broker_source(&self.digest)
+                .map_err(OwnedSessionRefusal::Owned)?
+                == self.index,
+            Code::SourceRebuildRequired,
+        )
+        .map_err(OwnedSessionRefusal::Owned)?;
+        let outcome = self
+            .owned
+            .owned_broker_job(
+                self.index,
+                store,
+                &self.token,
+                mutating,
+                |access, window| {
+                    let scope = crate::audit::kubernetes_session::OwnedSessionScope::new(
+                        access,
+                        window,
+                        &self.facts,
+                        &self.broker,
+                    );
+                    match target(store, &scope, &self.tenant) {
+                        Ok(value) => Ok(Ok(value)),
+                        Err(error) => match error.downcast_ref::<Code>() {
+                            Some(code) => Err(*code),
+                            None => Ok(Err(error)),
+                        },
+                    }
+                },
+            )
+            .map_err(OwnedSessionRefusal::Owned)?;
+        let value = outcome.map_err(OwnedSessionRefusal::Session)?;
+        self.publishable(&value)
+            .map_err(|code| OwnedSessionRefusal::Owned(withheld(mutating, code)))?;
+        Ok(value)
+    }
+}
+
+impl OwnedKubernetesSessionWork {
+    /// Operation chosen by the transport gate's exact route classification.
+    pub(in crate::api) fn operation(
+        &self,
+    ) -> crate::control::kubernetes_session::owned::OwnedKubernetesSessionOperationV2 {
+        self.operation
+    }
+
+    /// Gateway dictionary plus this bearer, for the input screen of a body.
+    pub(in crate::api) fn redactor(&self) -> &Redactor {
+        &self.identity.redactor
+    }
+
+    /// Store health of the authenticated tenant, for the session refusal
+    /// mapping only; it is never a permission.
+    pub(in crate::api) fn store_health(&self) -> &impl crate::tenant_store::StoreHealth {
+        &self.identity.tenant.store
+    }
+
+    /// Runs one operation in its blocking Store job. The job owns `Arc<Self>`
+    /// and therefore the permit and the accepted usage until it completes.
+    pub(in crate::api) async fn run<T, F>(
+        self: Arc<Self>,
+        expected: crate::control::kubernetes_session::owned::OwnedKubernetesSessionOperationV2,
+        target: F,
+    ) -> Result<T, OwnedSessionRefusal>
+    where
+        T: Serialize + Send + 'static,
+        F: FnOnce(
+                &Store,
+                &crate::audit::kubernetes_session::OwnedSessionScope<'_>,
+                &TenantState,
+            ) -> anyhow::Result<T>
+            + Send
+            + 'static,
+    {
+        if self.operation != expected {
+            return Err(OwnedSessionRefusal::Owned(Code::ProtocolMismatch));
+        }
+        let mutating = expected.mutating();
+        let owned = Arc::clone(&self.identity.owned);
+        let shared = Arc::clone(&self.identity.state.io);
+        let tenant = Arc::clone(&self.identity.tenant.io);
+        let outcome = store_io::run(
+            shared,
+            Some(tenant),
+            store_io::Lane::Read,
+            true,
+            move || Ok(self.identity.session_revalidated(mutating, target)),
+        )
+        .await;
+        let value = match outcome {
+            Ok(value) => value?,
+            Err((status, _)) if status == StatusCode::TOO_MANY_REQUESTS => {
+                return Err(OwnedSessionRefusal::Owned(Code::SupervisionUnavailable));
+            }
+            Err(_) => {
+                return Err(OwnedSessionRefusal::Owned(withheld(
+                    mutating,
+                    Code::SupervisionUnavailable,
+                )));
+            }
+        };
+        owned
+            .owned_health()
+            .map_err(|code| OwnedSessionRefusal::Owned(withheld(mutating, code)))?;
+        Ok(value)
+    }
+}

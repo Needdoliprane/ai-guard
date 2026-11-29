@@ -12,10 +12,12 @@ use serde::Serialize;
 
 const MAX_INPUT: usize = 80 * 1024;
 mod lifecycle;
+mod owned;
 
 pub(super) fn routes() -> Router<GatewayState> {
     Router::new()
         .merge(lifecycle::routes())
+        .merge(owned::routes())
         .route(
             "/kubernetes/session-reservations/{id}/control-recovery",
             post(recover),

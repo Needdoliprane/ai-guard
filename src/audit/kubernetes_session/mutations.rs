@@ -209,16 +209,32 @@ impl Store {
         let tx = self.begin_checked(&mut db)?;
         require_schema(&tx)?;
         let clock = workload::capture_control_time(&tx)?;
-        current_evidence(&tx, identity, evidence, intent, &self.tenant_id, clock.at())?;
+        let response = self.persist_in(&tx, &clock, identity, evidence, intent, change)?;
+        self.commit_authorized(tx, &clock)?;
+        Ok(response)
+    }
+    /// One reservation change inside the caller's checked transaction, after
+    /// its schema gate: fresh evidence, exact replay or one audited event with
+    /// its projection. The caller commits; a replay returns its receipt.
+    pub(super) fn persist_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        clock: &workload::AuthorizedControlTimeV1,
+        identity: &BrokerIdentityV1,
+        evidence: &Evidence,
+        intent: &KubernetesSessionReservationIntentV2,
+        change: Change,
+    ) -> anyhow::Result<KubernetesSessionReservationMutationResponseV2> {
+        intent.validate()?;
+        current_evidence(tx, identity, evidence, intent, &self.tenant_id, clock.at())?;
         evidence.allows(&change, intent)?;
-        if let Some((stored, record)) = exact_operation(&tx, evidence, intent, &change)? {
+        if let Some((stored, record)) = exact_operation(tx, evidence, intent, &change)? {
             let response = KubernetesSessionReservationMutationResponseV2 {
                 version: 2,
                 receipt: model::receipt(&stored, &record)?,
                 snapshot: model::snapshot(intent, record.post_state, &self.tenant_id)?,
                 replayed: true,
             };
-            self.commit_authorized(tx, &clock)?;
             return Ok(response);
         }
         if matches!(change, Change::Reserve) {
@@ -226,26 +242,26 @@ impl Store {
                 return Err(Failure::SupervisionInactive.into());
             }
             conflict(!super::super::legacy_session_prepare::session_is_fenced(
-                &tx,
+                tx,
                 intent.ids()?.session_id,
             )?)?;
-            replay::ensure_no_legacy_identity(&tx, intent)?;
-            let usage = control::quota_usage(&tx, &evidence.quota)?;
+            replay::ensure_no_legacy_identity(tx, intent)?;
+            let usage = control::quota_usage(tx, &evidence.quota)?;
             replay::ensure_quota(&usage, intent, true)?;
         }
-        let (record, event, payload) = prepared(self, &tx, evidence, intent, &change, clock.at())?;
+        let (record, event, payload) = prepared(self, tx, evidence, intent, &change, clock.at())?;
         let stored = self.append_authorized_workload_in_transaction(
-            &tx,
+            tx,
             event,
             payload,
             capacity::WorkloadAuditPrincipalV1::Broker {
                 broker_id: intent.ids()?.broker_id.to_string(),
             },
-            &clock,
+            clock,
         )?;
         let snapshot = model::snapshot(intent, record.post_state.clone(), &self.tenant_id)?;
         replay::write_snapshot(
-            &tx,
+            tx,
             &snapshot,
             stored.seq,
             (record.previous_revision > 0).then_some(record.previous_revision),
@@ -257,7 +273,6 @@ impl Store {
             snapshot,
             replayed: false,
         };
-        self.commit_authorized(tx, &clock)?;
         Ok(response)
     }
     pub(crate) fn observe_kubernetes_session(
@@ -307,12 +322,28 @@ impl Store {
         let tx = self.begin_checked(&mut db)?;
         require_schema(&tx)?;
         let clock = workload::capture_control_time(&tx)?;
-        workload::revalidate_broker_identity(&tx, identity, clock.at())?;
+        let current = self.observe_in(&tx, &clock, identity, evidence, id, reserved)?;
+        self.commit_authorized(tx, &clock)?;
+        Ok(current)
+    }
+    /// Current reservation read inside the caller's checked transaction,
+    /// after its schema gate, under the authorization's exact target.
+    pub(super) fn observe_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        clock: &workload::AuthorizedControlTimeV1,
+        identity: &BrokerIdentityV1,
+        evidence: &Evidence,
+        id: &str,
+        reserved: bool,
+    ) -> anyhow::Result<KubernetesSessionReservationCurrentV2> {
+        uuid(id)?;
+        workload::revalidate_broker_identity(tx, identity, clock.at())?;
         permission(identity.tenant_id() == self.tenant_id)?;
         let (snapshot, seq) =
-            replay::load_snapshot(&tx, id, &self.tenant_id)?.ok_or(Failure::NotFound)?;
+            replay::load_snapshot(tx, id, &self.tenant_id)?.ok_or(Failure::NotFound)?;
         current_evidence(
-            &tx,
+            tx,
             identity,
             evidence,
             &snapshot.intent,
@@ -332,7 +363,6 @@ impl Store {
         let hash: String = tx.query_row("SELECT hash FROM events WHERE seq=?1", [seq], |row| {
             row.get(0)
         })?;
-        self.commit_authorized(tx, &clock)?;
         Ok(KubernetesSessionReservationCurrentV2 {
             version: 2,
             snapshot,

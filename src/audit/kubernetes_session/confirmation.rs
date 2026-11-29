@@ -42,7 +42,7 @@ impl ConfirmedSessionReservationV2 {
 
 // Kept private: a deserialized response alone cannot mint this evidence.
 // Callers below first complete the actual checked Store observation.
-fn confirmed(
+pub(super) fn confirmed(
     tenant_id: &str,
     current: KubernetesSessionReservationCurrentV2,
 ) -> anyhow::Result<ConfirmedSessionReservationV2> {

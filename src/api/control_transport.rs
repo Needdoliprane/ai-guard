@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     broker_registry::owned_supervision::OwnedBrokerOperationV2,
+    control::kubernetes_session::owned::OwnedKubernetesSessionOperationV2,
     control::session_control::LEGACY_NAMED_ADMISSION_REQUEST_BYTES,
     control::{MutationResultV1, WorkerMutationV1},
     control_transport::{
@@ -87,6 +88,42 @@ impl OwnedBrokerRoute {
     pub(super) fn operation(self) -> OwnedBrokerOperationV2 {
         self.0
     }
+}
+
+/// Produced only here after owned authentication of a Kubernetes session
+/// target classified by its exact method and path.
+#[derive(Clone, Copy)]
+pub(super) struct OwnedKubernetesSessionRoute(OwnedKubernetesSessionOperationV2);
+impl OwnedKubernetesSessionRoute {
+    pub(super) fn operation(self) -> OwnedKubernetesSessionOperationV2 {
+        self.0
+    }
+}
+
+pub(super) fn owned_kubernetes_session_request(request: &Request) -> bool {
+    let Some(route) = request
+        .extensions()
+        .get::<OwnedKubernetesSessionRoute>()
+        .copied()
+    else {
+        return false;
+    };
+    let operation = route.operation();
+    request.method().as_str() == operation.method()
+        && request.uri().query().is_none()
+        && OwnedKubernetesSessionOperationV2::classify(
+            request.method().as_str(),
+            request.uri().path(),
+        )
+        .is_some_and(|target| target.operation == operation)
+        && request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|path| path.as_str() == operation.matched_path())
+        && request
+            .extensions()
+            .get::<Arc<auth::owned_broker_supervision::OwnedKubernetesSessionWork>>()
+            .is_some_and(|work| work.operation() == operation)
 }
 
 pub(super) fn owned_broker_request(request: &Request) -> bool {
@@ -242,9 +279,15 @@ async fn gate(
 ) -> Response {
     let owned_broker =
         OwnedBrokerOperationV2::classify(request.method().as_str(), request.uri().path());
+    let owned_session = OwnedKubernetesSessionOperationV2::classify(
+        request.method().as_str(),
+        request.uri().path(),
+    )
+    .map(|target| target.operation);
     let source15_cleanup = source15_cleanup_route(request.method(), request.uri().path());
     if source15_cleanup && matches!(mount, Mount::PublicNest)
-        || state.owned_human.is_none() && (owned_broker.is_some() || source15_cleanup)
+        || state.owned_human.is_none()
+            && (owned_broker.is_some() || owned_session.is_some() || source15_cleanup)
     {
         return refused(
             StatusCode::NOT_FOUND,
@@ -268,7 +311,8 @@ async fn gate(
         && !(crate::control_transport::owned_protocol_route(request.method(), request.uri().path())
             || source15_cleanup
             || policy_route
-            || owned_broker.is_some())
+            || owned_broker.is_some()
+            || owned_session.is_some())
     {
         let method = if request.method() == "HEAD" {
             &axum::http::Method::GET
@@ -325,6 +369,8 @@ async fn gate(
         MAX_SOURCE15_CLEANUP_BODY
     } else if let Some(operation) = owned_broker {
         operation.request_limit()
+    } else if let Some(operation) = owned_session {
+        operation.request_limit()
     } else if identity == ControlRouteIdentity::BrokerSession {
         LEGACY_NAMED_ADMISSION_REQUEST_BYTES
     } else {
@@ -335,6 +381,7 @@ async fn gate(
     let mut owned_identity = None;
     let mut owned_policy_identity = None;
     let mut owned_broker_identity = None;
+    let mut owned_session_identity = None;
     let semaphore = match identity {
         ControlRouteIdentity::Runner => {
             if state.owned_human.is_some() && policy_route {
@@ -370,6 +417,16 @@ async fn gate(
                 };
             let capacity = identity.tenant().control_capacity.presence.clone();
             owned_broker_identity = Some(identity);
+            capacity
+        }
+        ControlRouteIdentity::BrokerSession if owned_session.is_some() => {
+            let identity =
+                match auth::owned_broker_supervision::authenticate(&state, &parts.headers).await {
+                    Ok(identity) => identity,
+                    Err(rejection) => return rejection.into_response(),
+                };
+            let capacity = identity.tenant().control_capacity.broker_sessions.clone();
+            owned_session_identity = Some(identity);
             capacity
         }
         ControlRouteIdentity::BrokerPresence | ControlRouteIdentity::BrokerSession => {
@@ -443,6 +500,12 @@ async fn gate(
         parts
             .extensions
             .insert(Arc::new(identity.accept(route, operation)));
+        None
+    } else if let (Some(route), Some(identity)) = (owned_session, owned_session_identity) {
+        parts.extensions.insert(OwnedKubernetesSessionRoute(route));
+        parts.extensions.insert(Arc::new(
+            identity.accept_kubernetes_session(route, operation),
+        ));
         None
     } else {
         Some(operation)

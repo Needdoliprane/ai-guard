@@ -161,6 +161,11 @@ struct Genesis {
     reservation_genesis_seq: i64,
     previous_seq: i64,
     previous_hash: String,
+    /// First tenant receipt of a native Store that installed the ledger at
+    /// its creation (G11 D1). Absent on a ledger enabled by maintenance; the
+    /// validator requires it to match the Store's own origin either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_receipt: Option<crate::audit::AuthorityReceiptV1>,
 }
 
 /// One audited change of the ledger. The tenant and broker come from the
@@ -602,6 +607,10 @@ fn genesis_marker(event: &Event) -> anyhow::Result<()> {
     crate::tenancy::validate_tenant_id(&marker.tenant_id)?;
     uuid(&marker.control_namespace_uuid)?;
     hash(&marker.previous_hash)?;
+    if let Some(receipt) = &marker.first_receipt {
+        conflict(receipt.seq == 1)?;
+        hash(&receipt.hash)?;
+    }
     conflict(
         marker.version == 1
             && marker.protocol == "kubernetes_session_effect_ledger_v1"
@@ -661,6 +670,49 @@ pub(crate) fn settled_clause(db: &Connection) -> anyhow::Result<&'static str> {
     })
 }
 
+/// G11 D1: the four tables and the genesis marker of the capability, written
+/// in the transaction that creates a native tenant Store, right after the
+/// reservation family. The marker carries the Store's first receipt.
+pub(in crate::audit) fn initialize_fresh(
+    store: &Store,
+    tx: &Transaction<'_>,
+    origin: &crate::audit::fresh_tenant::FreshTenantOrigin,
+) -> anyhow::Result<()> {
+    conflict(!enabled(tx)?)?;
+    crate::audit::fresh_tenant::verify_first_receipt(tx, origin.first_receipt())?;
+    let (reservation_genesis_seq, _) = migration::genesis(tx, &store.tenant_id)?;
+    for (_, _, sql) in SCHEMA {
+        tx.execute_batch(sql)?;
+    }
+    let (previous_seq, previous_hash) = audit_head(tx)?;
+    let namespace: String = tx.query_row(
+        "SELECT namespace_uuid FROM control_meta WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut event = Event::new(GENESIS_KIND);
+    event.data = serde_json::to_value(Genesis {
+        version: 1,
+        protocol: "kubernetes_session_effect_ledger_v1".into(),
+        tenant_id: store.tenant_id.clone(),
+        control_namespace_uuid: namespace,
+        reservation_genesis_seq,
+        previous_seq,
+        previous_hash,
+        first_receipt: Some(origin.first_receipt().clone()),
+    })?;
+    genesis_marker(&event)?;
+    let original = serde_json::to_value(&event)?;
+    let (event, payload) = store.prepare_event(event)?;
+    permission(serde_json::to_value(&event)? == original)?;
+    let stored = store.append_in_transaction(tx, event, payload)?;
+    tx.execute(
+        "INSERT INTO kubernetes_session_effect_meta(singleton,genesis_seq,genesis_hash) VALUES(1,?1,?2)",
+        params![stored.seq, stored.hash],
+    )?;
+    Ok(())
+}
+
 /// Additive DDL and genesis marker of the capability, inside the backed-up
 /// maintenance transaction (`Store::enable_kubernetes_session_effects_v1`).
 pub(crate) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
@@ -685,6 +737,7 @@ pub(crate) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<
         reservation_genesis_seq,
         previous_seq,
         previous_hash,
+        first_receipt: None,
     })?;
     genesis_marker(&event)?;
     let original = serde_json::to_value(&event)?;
@@ -709,6 +762,15 @@ impl Store {
         request: &KubernetesSessionEffectRequestV2,
         policy: Option<&KubernetesSessionEffectPolicyV2>,
     ) -> anyhow::Result<KubernetesSessionEffectClaimAckV2> {
+        self.claim_effect_in_scope(SessionScope::Unscoped, identity, request, policy)
+    }
+    pub(super) fn claim_effect_in_scope(
+        &self,
+        scope: SessionScope<'_>,
+        identity: &BrokerIdentityV1,
+        request: &KubernetesSessionEffectRequestV2,
+        policy: Option<&KubernetesSessionEffectPolicyV2>,
+    ) -> anyhow::Result<KubernetesSessionEffectClaimAckV2> {
         request.validate()?;
         let cleanup = matches!(request.action, Action::Delete | Action::ReleaseFinalizer);
         // Cleanup of effects already issued stays possible without a policy.
@@ -722,6 +784,7 @@ impl Store {
         };
         let input_hash = request.input_hash()?;
         self.mutate(
+            scope,
             identity,
             &request.reservation_id,
             &request.operation_id,
@@ -786,9 +849,18 @@ impl Store {
         identity: &BrokerIdentityV1,
         result: &KubernetesSessionEffectResultV2,
     ) -> anyhow::Result<KubernetesSessionEffectStateV2> {
+        self.effect_result_in_scope(SessionScope::Unscoped, identity, result)
+    }
+    pub(super) fn effect_result_in_scope(
+        &self,
+        scope: SessionScope<'_>,
+        identity: &BrokerIdentityV1,
+        result: &KubernetesSessionEffectResultV2,
+    ) -> anyhow::Result<KubernetesSessionEffectStateV2> {
         result.validate()?;
         let input_hash = result.input_hash()?;
         self.mutate(
+            scope,
             identity,
             &result.reservation_id,
             &result.operation_id,
@@ -846,9 +918,18 @@ impl Store {
         identity: &BrokerIdentityV1,
         observed: &KubernetesSessionTerminalV2,
     ) -> anyhow::Result<KubernetesSessionEffectStateV2> {
+        self.terminal_in_scope(SessionScope::Unscoped, identity, observed)
+    }
+    pub(super) fn terminal_in_scope(
+        &self,
+        scope: SessionScope<'_>,
+        identity: &BrokerIdentityV1,
+        observed: &KubernetesSessionTerminalV2,
+    ) -> anyhow::Result<KubernetesSessionEffectStateV2> {
         observed.validate()?;
         let input_hash = observed.input_hash()?;
         self.mutate(
+            scope,
             identity,
             &observed.reservation_id,
             &observed.operation_id,
@@ -899,9 +980,18 @@ impl Store {
         identity: &BrokerIdentityV1,
         settlement: &KubernetesSessionSettlementV2,
     ) -> anyhow::Result<KubernetesSessionEffectStateV2> {
+        self.settle_in_scope(SessionScope::Unscoped, identity, settlement)
+    }
+    pub(super) fn settle_in_scope(
+        &self,
+        scope: SessionScope<'_>,
+        identity: &BrokerIdentityV1,
+        settlement: &KubernetesSessionSettlementV2,
+    ) -> anyhow::Result<KubernetesSessionEffectStateV2> {
         settlement.validate()?;
         let input_hash = settlement.input_hash()?;
         self.mutate(
+            scope,
             identity,
             &settlement.reservation_id,
             &settlement.operation_id,
@@ -936,33 +1026,42 @@ impl Store {
         identity: &BrokerIdentityV1,
         reservation_id: &str,
     ) -> anyhow::Result<KubernetesSessionEffectStateV2> {
+        self.effect_state_in_scope(SessionScope::Unscoped, identity, reservation_id)
+    }
+    pub(super) fn effect_state_in_scope(
+        &self,
+        scope: SessionScope<'_>,
+        identity: &BrokerIdentityV1,
+        reservation_id: &str,
+    ) -> anyhow::Result<KubernetesSessionEffectStateV2> {
         uuid(reservation_id)?;
-        let mut db = self.db.lock().map_err(|_| Failure::Unavailable)?;
-        let tx = self.begin_checked(&mut db)?;
-        require_schema(&tx)?;
-        if !enabled(&tx)? {
-            return Err(Failure::MigrationRequired.into());
-        }
-        let clock = workload::capture_control_time(&tx)?;
-        let (_, original) = replay::reservation(&tx, reservation_id, &self.tenant_id)?;
-        authorization::current(
-            &tx,
-            identity,
-            &original.intent,
-            &self.tenant_id,
-            true,
-            clock.at(),
-        )?;
-        let state = load_state(&tx, reservation_id)?
-            .map_or_else(|| initial_state(reservation_id), |(state, _)| state);
-        self.commit_authorized(tx, &clock)?;
-        Ok(state)
+        self.session_transaction(scope, false, |tx, clock| {
+            if !enabled(tx)? {
+                return Err(Failure::MigrationRequired.into());
+            }
+            let (_, original) = replay::reservation(tx, reservation_id, &self.tenant_id)?;
+            authorization::current(
+                tx,
+                identity,
+                &original.intent,
+                &self.tenant_id,
+                true,
+                clock.at(),
+            )?;
+            Ok(load_state(tx, reservation_id)?
+                .map_or_else(|| initial_state(reservation_id), |(state, _)| state))
+        })
     }
 
     /// Shared transaction of every ledger change: fresh broker identity,
     /// exact replay, one audited event and its projection rows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the shared ledger change: scope, proof, target, identity and decision"
+    )]
     fn mutate(
         &self,
+        scope: SessionScope<'_>,
         identity: &BrokerIdentityV1,
         reservation_id: &str,
         operation_id: &str,
@@ -976,75 +1075,71 @@ impl Store {
             DateTime<Utc>,
         ) -> anyhow::Result<(Change, KubernetesSessionEffectStateV2)>,
     ) -> anyhow::Result<(StoredEvent, Record, bool, String)> {
-        let mut db = self.db.lock().map_err(|_| Failure::Unavailable)?;
-        let tx = self.begin_checked(&mut db)?;
-        require_schema(&tx)?;
-        if !enabled(&tx)? {
-            return Err(Failure::MigrationRequired.into());
-        }
-        let clock = workload::capture_control_time(&tx)?;
-        let (_, original) = replay::reservation(&tx, reservation_id, &self.tenant_id)?;
-        let intent = original.intent.clone();
-        let broker = authorization::current(
-            &tx,
-            identity,
-            &intent,
-            &self.tenant_id,
-            successor_allowed,
-            clock.at(),
-        )?;
-        let namespace = intent.ids()?.control_namespace_uuid.to_string();
-        let (snapshot, _) = replay::load_snapshot(&tx, reservation_id, &self.tenant_id)?
-            .ok_or(Failure::NotFound)?;
-        // A reservation closed before any effect never gains one.
-        conflict(
-            snapshot.state.state == KubernetesSessionReservationStateV2::Reserved
-                && snapshot.state.quota_held,
-        )?;
-        let (state, previous_seq) = match load_state(&tx, reservation_id)? {
-            Some((state, seq)) => (state, Some(seq)),
-            None => (initial_state(reservation_id), None),
-        };
-        if let Some((stored, record)) = exact_operation(
-            &tx,
-            operation_id,
-            input_hash,
-            reservation_id,
-            &self.tenant_id,
-        )? {
-            self.commit_authorized(tx, &clock)?;
-            return Ok((stored, record, true, namespace));
-        }
-        let steps = load_steps(&tx, reservation_id)?;
-        let (change, post_state) = decide(&tx, &intent, &state, &steps, clock.at())?;
-        conflict(change.operation_id() == operation_id && change.input_hash()? == input_hash)?;
-        let record = Record {
-            version: 1,
-            tenant_id: self.tenant_id.clone(),
-            broker_id: identity.broker_id().into(),
-            incarnation_id: broker.incarnation_id.clone(),
-            reservation_id: reservation_id.into(),
-            input_hash: change.input_hash()?,
-            change,
-            post_state,
-        };
-        let event = event(&record, clock.at())?;
-        require(serde_json::to_vec(&event)?.len() <= 64 * 1024)?;
-        let original_event = serde_json::to_value(&event)?;
-        let (event, payload) = self.prepare_event(event)?;
-        permission(serde_json::to_value(&event)? == original_event)?;
-        let stored = self.append_authorized_workload_in_transaction(
-            &tx,
-            event,
-            payload,
-            capacity::WorkloadAuditPrincipalV1::Broker {
+        self.session_transaction(scope, true, |tx, clock| {
+            if !enabled(tx)? {
+                return Err(Failure::MigrationRequired.into());
+            }
+            let (_, original) = replay::reservation(tx, reservation_id, &self.tenant_id)?;
+            let intent = original.intent.clone();
+            let broker = authorization::current(
+                tx,
+                identity,
+                &intent,
+                &self.tenant_id,
+                successor_allowed,
+                clock.at(),
+            )?;
+            let namespace = intent.ids()?.control_namespace_uuid.to_string();
+            let (snapshot, _) = replay::load_snapshot(tx, reservation_id, &self.tenant_id)?
+                .ok_or(Failure::NotFound)?;
+            // A reservation closed before any effect never gains one.
+            conflict(
+                snapshot.state.state == KubernetesSessionReservationStateV2::Reserved
+                    && snapshot.state.quota_held,
+            )?;
+            let (state, previous_seq) = match load_state(tx, reservation_id)? {
+                Some((state, seq)) => (state, Some(seq)),
+                None => (initial_state(reservation_id), None),
+            };
+            if let Some((stored, record)) = exact_operation(
+                tx,
+                operation_id,
+                input_hash,
+                reservation_id,
+                &self.tenant_id,
+            )? {
+                return Ok((stored, record, true, namespace));
+            }
+            let steps = load_steps(tx, reservation_id)?;
+            let (change, post_state) = decide(tx, &intent, &state, &steps, clock.at())?;
+            conflict(change.operation_id() == operation_id && change.input_hash()? == input_hash)?;
+            let record = Record {
+                version: 1,
+                tenant_id: self.tenant_id.clone(),
                 broker_id: identity.broker_id().into(),
-            },
-            &clock,
-        )?;
-        write_projection(&tx, &record, &stored, previous_seq)?;
-        self.commit_authorized(tx, &clock)?;
-        Ok((stored, record, false, namespace))
+                incarnation_id: broker.incarnation_id.clone(),
+                reservation_id: reservation_id.into(),
+                input_hash: change.input_hash()?,
+                change,
+                post_state,
+            };
+            let event = event(&record, clock.at())?;
+            require(serde_json::to_vec(&event)?.len() <= 64 * 1024)?;
+            let original_event = serde_json::to_value(&event)?;
+            let (event, payload) = self.prepare_event(event)?;
+            permission(serde_json::to_value(&event)? == original_event)?;
+            let stored = self.append_authorized_workload_in_transaction(
+                tx,
+                event,
+                payload,
+                capacity::WorkloadAuditPrincipalV1::Broker {
+                    broker_id: identity.broker_id().into(),
+                },
+                clock,
+            )?;
+            write_projection(tx, &record, &stored, previous_seq)?;
+            Ok((stored, record, false, namespace))
+        })
     }
 }
 
@@ -1156,6 +1251,18 @@ pub(crate) fn validate(db: &Connection) -> anyhow::Result<()> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     conflict(marker == genesis)?;
+    // The origin of the marker equals the Store's own origin: a native Store
+    // carries its first receipt, a maintained Legacy Store carries none.
+    let payload: String = db.query_row(
+        "SELECT payload FROM events WHERE seq=?1",
+        [genesis.0],
+        |row| row.get(0),
+    )?;
+    let genesis_event: Event = serde_json::from_str(&payload)?;
+    genesis_marker(&genesis_event)?;
+    let origin: Genesis = serde_json::from_value(genesis_event.data)?;
+    crate::audit::fresh_tenant::verify_genesis_origin(db, origin.first_receipt.as_ref())
+        .map_err(|_| Failure::Conflict)?;
     let mut states = BTreeMap::<String, (KubernetesSessionEffectStateV2, i64)>::new();
     let mut statement = db.prepare(
         "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind GLOB 'control.kubernetes.session_effect.*' AND kind<>?1 ORDER BY seq",
