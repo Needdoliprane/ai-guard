@@ -759,3 +759,126 @@ async fn a_human_stop_of_a_never_accepted_launch_needs_no_cancellation() {
         native_stop_command(Uuid::new_v4())
     );
 }
+
+/// QA only, on a Linux runner with passwordless `sudo` (decision D4 of 29
+/// November 2026): another OS user that can reach the private socket never
+/// reaches the local emergency STOP. The child runs as root, which passes
+/// the directory permissions, so the peer-uid check alone must refuse it.
+/// Both tests are ignored by default; the QA conductor step runs the parent
+/// explicitly, and the parent runs the child under `sudo`.
+#[cfg(target_os = "linux")]
+mod foreign_uid {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    const SOCKET: &str = "AI_GUARD_QA_FOREIGN_UID_SOCKET";
+    const PARENT_UID: &str = "AI_GUARD_QA_FOREIGN_UID_PARENT";
+    const CHILD: &str = "broker::service::server::native_launch::tests::foreign_uid::foreign_uid_child_sends_a_well_formed_local_stop";
+
+    fn socket_under(root: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::FileTypeExt;
+        let mut pending = vec![root.to_path_buf()];
+        let mut found = Vec::new();
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                } else if kind.is_socket() {
+                    found.push(entry.path());
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "one private listener");
+        found.pop().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "QA only: Linux with passwordless sudo, run by the foreign-uid conductor step"]
+    async fn a_foreign_os_user_never_reaches_the_local_emergency_stop() {
+        let fixture = Fixture::new(vec![material(Uuid::new_v4())]).unwrap();
+        let served = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&served);
+        let serving = Arc::clone(&fixture.service);
+        let peer = owned_ipc_peer::OwnedIpcPeer::start(move |stream| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let serving = Arc::clone(&serving);
+            async move {
+                Box::pin(serving.connection(stream)).await;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        let socket = socket_under(&peer.root);
+        let parent = crate::broker::local_ipc::effective_uid();
+        let executable = std::env::current_exe().unwrap();
+        let status = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("sudo")
+                .args(["-n", "env"])
+                .arg(format!("{SOCKET}={}", socket.display()))
+                .arg(format!("{PARENT_UID}={parent}"))
+                .arg(executable)
+                .args([CHILD, "--exact", "--ignored", "--test-threads=1"])
+                .status()
+        })
+        .await
+        .unwrap()
+        .expect("passwordless sudo is a prerequisite of this QA step");
+        assert!(status.success(), "the foreign client observes its refusal");
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            0,
+            "nothing from another OS user is dispatched"
+        );
+        // The listener refused the peer itself, with its closed class.
+        let refusal = peer.finish().await.unwrap_err();
+        assert_eq!(
+            refusal.downcast_ref::<crate::broker::local_ipc::IpcError>(),
+            Some(&crate::broker::local_ipc::IpcError::Unauthorized)
+        );
+        assert_eq!(fixture.calls(), 0, "nothing was read from the gateway");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "QA only: the foreign process of the test above"]
+    async fn foreign_uid_child_sends_a_well_formed_local_stop() {
+        let socket = std::env::var_os(SOCKET).expect("run only by its parent test");
+        let parent: u32 = std::env::var(PARENT_UID).unwrap().parse().unwrap();
+        assert_ne!(
+            crate::broker::local_ipc::effective_uid(),
+            parent,
+            "the child runs as another OS user"
+        );
+        // A raw connection: the product client would refuse this broker's
+        // uid itself, before sending anything.
+        let mut stream = tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("root passes the directory permissions");
+        let envelope = EnvelopeV1 {
+            version: OWNED_ENVELOPE_VERSION,
+            profile_id: PROFILE.into(),
+            credential: String::new(),
+            request: BrokerCommandV1::Cancel {
+                operation_id: Uuid::new_v4(),
+                command_id: Uuid::new_v4(),
+            },
+        };
+        // The write may land in the socket buffer or fail after the close.
+        let _ = crate::broker::local_ipc::write_frame(
+            &mut stream,
+            &envelope,
+            512 * 1024,
+            Duration::from_secs(15),
+        )
+        .await;
+        let mut answer = [0_u8; 64];
+        match tokio::time::timeout(Duration::from_secs(30), stream.read(&mut answer)).await {
+            Ok(Ok(0) | Err(_)) => {}
+            Ok(Ok(bytes)) => panic!("a foreign OS user received {bytes} reply bytes"),
+            Err(_) => panic!("the listener neither refused nor answered"),
+        }
+    }
+}
