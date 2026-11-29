@@ -480,7 +480,7 @@ impl Execution<'_> {
             let mut acknowledgements = Vec::new();
             for entry in stops.pending_retirement_events(self.operation).await? {
                 let seq = self
-                    .client
+                    .control
                     .post_control_event(serde_json::to_value(entry.event())?)
                     .await?;
                 acknowledgements.push((entry.event_id(), entry.input_hash().to_owned(), seq));

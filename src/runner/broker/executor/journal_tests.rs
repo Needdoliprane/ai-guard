@@ -10,6 +10,7 @@ mod export_retirement_tests;
 use super::super::egress::EgressOpeningProgress;
 use super::super::{diagnostics::BrokerStep, finish_joined_stop_reconciliation};
 use super::*;
+use crate::runner::AuditClient;
 use crate::{
     api::{GatewayState, gateway_router},
     audit::{EventQuery, Store},

@@ -824,7 +824,7 @@ impl Execution<'_> {
             .enqueue_event(self.operation, event.clone())
             .await?;
         let seq = self
-            .client
+            .control
             .post_event(serde_json::to_value(&event)?)
             .await?;
         self.executor

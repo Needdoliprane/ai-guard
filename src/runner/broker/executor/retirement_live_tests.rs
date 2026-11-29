@@ -5,6 +5,7 @@
 //! original ownership, C/T/join/Q,
 //! Journal/Writer and SQLite remain in use. No engine is invoked or qualified.
 use super::*;
+use crate::runner::AuditClient;
 use crate::{
     api::{GatewayState, TenantGateway, gateway_router},
     audit::{EventQuery, Store},

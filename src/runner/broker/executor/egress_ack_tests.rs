@@ -201,7 +201,7 @@ async fn run_held_egress_oracle(
         executor: &executor,
         context,
         operation,
-        client: base.client.clone(),
+        control: crate::runner::broker::ExecutionControlV1::Runner(base.client.clone()),
         activity_directory: tokio::sync::OnceCell::new(),
         generation: context.expected_generation(),
         phase: AtomicU8::new(0),

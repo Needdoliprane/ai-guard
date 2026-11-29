@@ -2,6 +2,7 @@
 //! explicit synthetic DATA and the native fixture supplies SyntheticReady;
 //! no ManagedRuntime, engine effect or provider is invoked or qualified.
 use super::*;
+use crate::runner::AuditClient;
 use crate::{
     api::{GatewayState, TenantGateway, gateway_router},
     broker::{
