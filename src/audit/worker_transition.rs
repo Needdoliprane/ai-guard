@@ -11,6 +11,48 @@ use crate::{
 };
 use anyhow::{Context, Result};
 
+/// Inner record action of an owned settlement (`Input::OwnedSettlement`).
+/// It is never a `WorkerTransitionV1`: only the supervision input carries it.
+pub(crate) const OWNED_SETTLEMENT_ACTION: &str = "owned_settle_unclaimed";
+
+/// Settlement of a never-claimed owned worker, deterministic and without
+/// runtime effect: admitted while the worker holds quota and its start was
+/// never claimed, from reserved, preparing (also after a durable
+/// CreateIssued), in doubt or created. `Removed` names the runtime object of
+/// a durable creation, so it needs a durable CreateIssued. The worker leaves
+/// into `cancelled` and releases its quota.
+pub(crate) fn settle_unclaimed(
+    worker: &mut WorkerV1,
+    evidence: crate::broker_registry::owned_reservation::OwnedSettlementEvidenceV1,
+) -> Result<()> {
+    settle(worker)?;
+    invalid(
+        evidence == crate::broker_registry::owned_reservation::OwnedSettlementEvidenceV1::Absent
+            || worker.attempt.create_operation_id.is_some(),
+    )
+}
+
+fn settle(worker: &mut WorkerV1) -> Result<()> {
+    conflict(
+        worker.quota_held
+            && worker.attempt.start_operation_id.is_none()
+            && [
+                WorkerStateV1::Reserved,
+                WorkerStateV1::Preparing,
+                WorkerStateV1::InDoubt,
+                WorkerStateV1::Created,
+            ]
+            .contains(&worker.state),
+    )?;
+    worker.state = WorkerStateV1::Cancelled;
+    worker.quota_held = false;
+    worker.revision = worker
+        .revision
+        .checked_add(1)
+        .context("worker revision exhausted")?;
+    Ok(())
+}
+
 pub(super) fn validate_identity(mutation: &WorkerMutationV1) -> Result<()> {
     invalid(mutation.version == 1 && mutation.expected_revision > 0)?;
     uuid(&mutation.operation_id)?;
@@ -309,6 +351,22 @@ pub(crate) fn replay_record(previous: &WorkerV1, record: &ControlRecord) -> Resu
         .worker
         .as_ref()
         .context("worker mutation snapshot missing")?;
+    if record.action == OWNED_SETTLEMENT_ACTION {
+        // The supervision replay binds the input hash to the settlement input
+        // and admits its evidence; the result is rebuilt here.
+        let mut expected = previous.clone();
+        settle(&mut expected)?;
+        anyhow::ensure!(
+            record.previous_revision == Some(previous.revision)
+                && record.observation.is_none()
+                && record.allocation.is_none()
+                && record.refusal.is_none()
+                && record.admission_policy.is_none()
+                && serde_json::to_value(expected)? == serde_json::to_value(worker)?,
+            "owned settlement result differs from journal"
+        );
+        return Ok(());
+    }
     // Version 1 stores each mutation's full input across its identity, action,
     // snapshot and observation. Rebuild that input without trusting its result.
     // Admission inputs have a different contract and are validated separately.

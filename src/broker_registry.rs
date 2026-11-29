@@ -12,6 +12,8 @@ mod checkpoint;
 mod federation;
 /// Owned broker-execution profile: closed operation set, routes and codes.
 pub mod owned_execution;
+/// Owned supervised reservation profile (G05/E3): pure shared contract only.
+pub mod owned_reservation;
 /// Proposed owned broker-supervision profile: pure shared contract only.
 pub mod owned_supervision;
 pub use checkpoint::{
@@ -87,6 +89,16 @@ pub enum BrokerRuntimeKindV1 {
     Docker,
     Podman,
     Kubernetes,
+}
+
+impl BrokerRuntimeKindV1 {
+    /// The registry kind of a supervised launch runtime (Docker or Podman).
+    pub fn for_launch(kind: crate::control::RuntimeKindV1) -> Self {
+        match kind {
+            crate::control::RuntimeKindV1::Docker => Self::Docker,
+            crate::control::RuntimeKindV1::Podman => Self::Podman,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

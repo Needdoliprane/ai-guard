@@ -3,7 +3,7 @@ export type ResourceKind = "session" | "sandbox" | "agent" | "project";
 /** Closed list of the capabilities the Rust control can place in a context. Presence is a server fact, not a permission check. */
 export const CAPABILITIES = ["read_metadata", "read_content", "export", "read_tenant_metadata", "manage_memberships", "manage_grants",
   "read_broker_registry", "read_worker_registry", "approve_launch", "read_memberships", "read_configuration", "launch_session",
-  "send_session_message", "approve_egress", "stop_session"] as const;
+  "send_session_message", "approve_egress", "stop_session", "settle_execution"] as const;
 export type Capability = typeof CAPABILITIES[number];
 /** Closed operation catalogue of a context, in the exact order the Rust control serves it (src/identity/operations.rs). */
 export const OPERATIONS = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream",

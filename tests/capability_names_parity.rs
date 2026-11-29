@@ -22,6 +22,7 @@ fn position(capability: HumanCapabilityV1) -> usize {
         C::SendSessionMessage => 12,
         C::ApproveEgress => 13,
         C::StopSession => 14,
+        C::SettleExecution => 15,
     }
 }
 fn rust_names() -> Vec<String> {

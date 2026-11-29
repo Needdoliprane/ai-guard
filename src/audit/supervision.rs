@@ -10,8 +10,14 @@ use crate::audit::{
     supervision_admission::{self as admission_codec, Binding, receipt_for},
     supervision_genesis,
 };
+use crate::broker_registry::owned_reservation::{
+    OwnedReservationAttributionV1, OwnedSettlementV1, OwnedSupervisedReservationRequestV1,
+};
 use crate::control::session_control::LegacyNamedImportObservationRequestV1;
 use std::collections::BTreeSet;
+
+#[path = "supervision/owned_admission.rs"]
+pub(in crate::audit) mod owned_admission;
 
 pub(in crate::audit) const SCHEMA: [(&str, &str, &str); 6] = [
     (
@@ -84,6 +90,11 @@ const QUERIES: [(&str, &str); 5] = [
 )]
 pub(crate) enum Input {
     Admission(Box<SupervisedAdmissionV1>),
+    /// Owned reservation authenticated by the broker subject (record v3).
+    OwnedAdmission(Box<OwnedSupervisedReservationRequestV1>),
+    /// Settlement of a never-claimed owned worker with its presenter (record
+    /// v3).
+    OwnedSettlement(Box<OwnedSettlementV1>),
     Bind(Box<BindLegacyIntentV1>),
     Arm(Box<ArmV1>),
     LegacyNamedArm(Box<LegacyNamedArmV1>),
@@ -129,10 +140,14 @@ pub(crate) struct Record {
     pub(in crate::audit) version: u32,
     pub(in crate::audit) input: Input,
     pub(in crate::audit) worker_record: Option<ControlRecord>,
+    /// Present only on an owned reservation (record v3). Absent from every
+    /// historical record, whose bytes are therefore unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::audit) attribution: Option<OwnedReservationAttributionV1>,
 }
 pub(super) fn worker_snapshot(stored: &StoredEvent) -> anyhow::Result<Option<WorkerV1>> {
-    let record: Record = serde_json::from_value(stored.event.data.clone())?;
-    invalid(record.version == 2 && stored.event.kind == record.input.kind())?;
+    let record = admission_codec::record_from(&stored.event.data)?;
+    invalid(record.version_matches() && stored.event.kind == record.input.kind())?;
     Ok(record.worker_record.and_then(|record| record.worker))
 }
 #[derive(Clone)]
@@ -146,6 +161,8 @@ impl Input {
     pub(crate) fn operation_id(&self) -> &str {
         match self {
             Self::Admission(r) => &r.admission.operation_id,
+            Self::OwnedAdmission(r) => r.operation_id(),
+            Self::OwnedSettlement(r) => &r.request.operation_id,
             Self::Bind(r) => &r.operation_id,
             Self::Arm(r) => &r.operation_id,
             Self::LegacyNamedArm(r) | Self::LegacyNamedImportVerificationArm(r) => {
@@ -164,12 +181,16 @@ impl Input {
     }
     pub(crate) fn action(&self) -> &'static str {
         match self {
-            Self::Admission(_) => admission_codec::ACTION,
+            // The worker snapshot index names this action for both rails.
+            Self::Admission(_) | Self::OwnedAdmission(_) => admission_codec::ACTION,
             Self::Bind(_) => "bind_intent",
             Self::Arm(_) | Self::LegacyNamedImportVerificationArm(_) => "arm",
             // The existing snapshot index includes this state transition.
             Self::LegacyNamedArm(_) => "prepare",
             Self::LegacyNamedCancel(_) => "cancel_reserved",
+            // A settlement releases quota like a cancellation; the snapshot
+            // index names it so.
+            Self::OwnedSettlement(_) => "cancel_reserved",
             Self::WorkerClaim(_) => "armed_start_claim",
             Self::HelperClaim(_)
             | Self::LegacyNamedImportClaim(_)
@@ -195,6 +216,8 @@ impl Input {
     pub(crate) fn hash(&self) -> anyhow::Result<String> {
         match self {
             Self::Admission(r) => r.input_hash(),
+            Self::OwnedAdmission(r) => Ok(r.input_hash()?),
+            Self::OwnedSettlement(r) => r.input_hash(),
             Self::Bind(r) => r.input_hash(),
             Self::Arm(r) => r.input_hash(),
             Self::LegacyNamedArm(r) => r.input_hash(),
@@ -212,7 +235,7 @@ impl Input {
     }
     pub(in crate::audit) fn worker_id<'a>(&'a self, record: &'a Record) -> Option<&'a str> {
         match self {
-            Self::Admission(_) => record
+            Self::Admission(_) | Self::OwnedAdmission(_) => record
                 .worker_record
                 .as_ref()
                 .and_then(|r| r.worker.as_ref())
@@ -223,6 +246,7 @@ impl Input {
                 Some(&r.arm.worker_id)
             }
             Self::LegacyNamedCancel(r) => Some(&r.request.mutation.worker_id),
+            Self::OwnedSettlement(r) => Some(&r.request.worker_id),
             Self::WorkerClaim(r) => Some(&r.worker_id),
             Self::HelperClaim(r) => Some(&r.arm_receipt.worker_id),
             Self::LegacyNamedImportClaim(r) => Some(&r.request.claim.arm_receipt.worker_id),
@@ -270,8 +294,8 @@ pub(in crate::audit) fn load_record(
                     | LEGACY_NAMED_IMPORT_OBSERVATION_KIND
                     | "control.supervision.transition"
             ))?;
-            let record: Record = serde_json::from_value(stored.event.data.clone())?;
-            invalid(record.version == 2 && record.input.kind() == stored.event.kind)?;
+            let record = admission_codec::record_from(&stored.event.data)?;
+            invalid(record.version_matches() && record.input.kind() == stored.event.kind)?;
             Ok((stored, record))
         })
         .transpose()
@@ -402,6 +426,8 @@ fn terminal_parent(worker: &WorkerV1) -> bool {
 /// Replay overlay state is derived from events; SQL projections are compared only afterwards.
 pub(super) struct Replay {
     namespace: String,
+    /// Exact `user_version` of the replayed source.
+    format: i64,
     genesis_seq: Option<i64>,
     genesis_hash: Option<String>,
     bound_projections: bool,
@@ -477,7 +503,7 @@ impl Replay {
         )?;
         for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
             let event: Event = serde_json::from_str(&row?)?;
-            let record: Record = serde_json::from_value(event.data)?;
+            let record = admission_codec::record_from(&event.data)?;
             match record.input {
                 Input::Export(r) => {
                     state.exports.insert(r.operation_id.clone(), *r);
@@ -519,8 +545,12 @@ impl Replay {
         } else {
             (None, None)
         };
+        // The attribution names the physical format, also on a source whose
+        // projections are replayed as an inherited format.
+        let format = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         Ok(Self {
             namespace,
+            format,
             genesis_seq,
             genesis_hash,
             bound_projections,
@@ -947,6 +977,63 @@ impl Replay {
                     )?;
                 }
             }
+            Input::OwnedAdmission(_) => {
+                let (request, legacy, attribution) = record.owned_admission()?;
+                // Only an owned source carries the profile; its namespace is
+                // the one this replay validates.
+                invalid(
+                    owned_admission::admits_owned_rail(self.format)
+                        && i64::from(attribution.source_format) == self.format
+                        && attribution.control_namespace_uuid == self.namespace,
+                )?;
+                owned_admission::replay_attribution(db, stored, attribution)?;
+                if let Some(worker) = &legacy.worker {
+                    self.binding(
+                        worker,
+                        &request.admission.intent_hash,
+                        record.input.clone(),
+                        stored.seq,
+                    )?;
+                }
+            }
+            Input::OwnedSettlement(settlement) => {
+                let request = &settlement.request;
+                request
+                    .validate()
+                    .map_err(|_| ControlFailure::InvalidRequest)?;
+                invalid(owned_admission::admits_owned_rail(self.format))?;
+                let parent = self.parent(workers, &request.worker_id)?;
+                conflict(
+                    parent.attempt.attempt_id == request.attempt_id
+                        && parent.revision == request.expected_revision,
+                )?;
+                // Only the reservation's broker, its revocation, or a local
+                // operator once its incarnation is retired presents it.
+                let (reservation_event, reservation) =
+                    owned_admission::worker_attribution(db, parent)?
+                        .ok_or(ControlFailure::InvalidRequest)?;
+                let (_, _, attribution) = reservation.owned_admission()?;
+                owned_admission::require_settlement_presenter(
+                    db,
+                    settlement,
+                    attribution,
+                    reservation_event.seq,
+                    stored.seq,
+                )?;
+                owned_admission::require_presenter(settlement, parent)?;
+                let legacy = record
+                    .worker_record
+                    .as_ref()
+                    .ok_or(ControlFailure::InvalidRequest)?;
+                invalid(
+                    legacy.action == worker_transition::OWNED_SETTLEMENT_ACTION
+                        && legacy.operation_id == request.operation_id
+                        && legacy.input_hash == settlement.input_hash()?,
+                )?;
+                // The evidence is admitted for the parent; the result itself
+                // is compared by the worker journal replay.
+                worker_transition::settle_unclaimed(&mut parent.clone(), request.evidence)?;
+            }
             Input::WorkerClaim(request) => {
                 let parent = self.parent(workers, &request.worker_id)?;
                 let entry = self.checked_manual_arm(&request.arm_receipt)?;
@@ -1141,6 +1228,32 @@ struct Persisted {
     replayed: bool,
     namespace: String,
 }
+/// How a first-start claim is presented.
+#[derive(Clone, Copy)]
+enum ClaimPresenter {
+    /// An entry without broker proof: no owned worker is claimable through it.
+    Unproved,
+    /// The owned entry, whose broker proof engaged the attributed broker and
+    /// incarnation in this transaction at this control time.
+    Broker(chrono::DateTime<chrono::Utc>),
+}
+fn claim_result(saved: &Persisted) -> anyhow::Result<MutationResultV1> {
+    let worker = saved
+        .record
+        .worker_record
+        .as_ref()
+        .and_then(|r| r.worker.clone())
+        .ok_or(ControlFailure::InvalidRequest)?;
+    Ok(MutationResultV1 {
+        worker,
+        receipt: receipt_for(&saved.stored, &saved.record)?,
+        disposition: Some(if saved.replayed {
+            ClaimDispositionV1::AlreadyConsumed
+        } else {
+            ClaimDispositionV1::EmitOnce
+        }),
+    })
+}
 impl Store {
     pub(in crate::audit) fn initialize_supervision(
         &self,
@@ -1263,7 +1376,10 @@ impl Store {
             self.write_control_projection(
                 tx,
                 legacy,
-                matches!(&record.input, Input::Admission(_)),
+                matches!(
+                    &record.input,
+                    Input::Admission(_) | Input::OwnedAdmission(_)
+                ),
                 &stored,
                 mutation_row,
             )?;
@@ -1316,7 +1432,6 @@ impl Store {
         input: Input,
         build: impl FnOnce(&Transaction<'_>) -> anyhow::Result<Option<ControlRecord>>,
     ) -> anyhow::Result<Persisted> {
-        let input_hash = admission_codec::validate_input(&input, &self.redactor)?;
         let mut db = self
             .db
             .lock()
@@ -1327,18 +1442,35 @@ impl Store {
             }
             None => self.begin_checked(&mut db)?,
         };
-        require_v3(&tx, access)?;
-        let namespace = namespace(&tx)?;
-        if let Input::Admission(request) = &input {
+        let saved = self.persist_supervision_in(&tx, access, input, build)?;
+        self.commit_checked(tx)?;
+        Ok(saved)
+    }
+    /// The body of `persist_supervision_input` in the caller's checked
+    /// transaction, which the caller commits: an owned entry runs it inside
+    /// its broker-proved transaction. An exact replay returns the recorded
+    /// event without a new write.
+    fn persist_supervision_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: Option<&HumanSourceAccess<'_>>,
+        input: Input,
+        build: impl FnOnce(&Transaction<'_>) -> anyhow::Result<Option<ControlRecord>>,
+    ) -> anyhow::Result<Persisted> {
+        let input_hash = admission_codec::validate_input(&input, &self.redactor)?;
+        require_v3(tx, access)?;
+        let namespace = namespace(tx)?;
+        // The named-confirmation fence belongs to the unscoped formats 10 to
+        // 13 only; a scoped source never carries that capability.
+        if let (Input::Admission(request), None) = (&input, access) {
             super::legacy_session_prepare::protect_manual(
-                &tx,
+                tx,
                 &request.admission.operation_id,
                 &request.admission.launch.session_id,
             )?;
         }
-        if let Some((stored, record)) = load_record(&tx, input.operation_id())? {
+        if let Some((stored, record)) = load_record(tx, input.operation_id())? {
             admission_codec::require_replay(&record, &input, &input_hash)?;
-            self.commit_checked(tx)?;
             return Ok(Persisted {
                 stored,
                 record,
@@ -1349,10 +1481,12 @@ impl Store {
         if matches!(&input, Input::Bind(_)) {
             return Err(ControlFailure::SupervisionInactive.into());
         }
+        // A settlement creates nothing: it releases a never-claimed worker
+        // after a restart too.
         if !tx.lease.active
             && !matches!(
                 &input,
-                Input::HelperObservation(_) | Input::HelperCleanup(_)
+                Input::HelperObservation(_) | Input::HelperCleanup(_) | Input::OwnedSettlement(_)
             )
         {
             return Err(ControlFailure::SupervisionInactive.into());
@@ -1377,11 +1511,15 @@ impl Store {
             )?;
             conflict(!named)?;
         }
-        let worker_record = build(&tx)?;
-        let record = Record::new(input, worker_record);
-        let stored = self.persist_supervision_record(&tx, &record)?;
-        self.validate_supervision_write(&tx)?;
-        self.commit_checked(tx)?;
+        let worker_record = build(tx)?;
+        let record = match input {
+            Input::OwnedSettlement(settlement) => {
+                Record::owned_settlement(*settlement, worker_record)
+            }
+            input => Record::new(input, worker_record),
+        };
+        let stored = self.persist_supervision_record(tx, &record)?;
+        self.validate_supervision_write(tx)?;
         Ok(Persisted {
             stored,
             record,
@@ -1560,34 +1698,124 @@ impl Store {
         let saved = self.persist_supervision_input(
             access,
             Input::WorkerClaim(Box::new(request.clone())),
+            |tx| self.claim_record(tx, request, ClaimPresenter::Unproved),
+        )?;
+        claim_result(&saved)
+    }
+    /// The first-start claim of an owned worker in the owned entry's checked
+    /// transaction, which the caller commits. The entry proved, in this
+    /// transaction at `now`, the broker and incarnation of the worker's
+    /// attribution.
+    pub(in crate::audit) fn claim_armed_start_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: &HumanSourceAccess<'_>,
+        request: &ArmedStartClaimV1,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<MutationResultV1> {
+        let saved = self.persist_supervision_in(
+            tx,
+            Some(access),
+            Input::WorkerClaim(Box::new(request.clone())),
+            |tx| self.claim_record(tx, request, ClaimPresenter::Broker(now)),
+        )?;
+        claim_result(&saved)
+    }
+    /// The claimed worker mutation. On an owned source format only a worker
+    /// of the owned rail is claimable, so no other rail gains a scoped claim,
+    /// and an owned worker only by its attributed broker: an owned
+    /// reservation closes at the first claim once its broker, binding or
+    /// session grant is no longer current.
+    fn claim_record(
+        &self,
+        tx: &Transaction<'_>,
+        request: &ArmedStartClaimV1,
+        presenter: ClaimPresenter,
+    ) -> anyhow::Result<Option<ControlRecord>> {
+        let mut worker = load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
+        conflict(
+            worker.attempt.attempt_id == request.attempt_id
+                && worker.revision == request.expected_revision,
+        )?;
+        match (owned_admission::worker_attribution(tx, &worker)?, presenter) {
+            (Some((_, record)), ClaimPresenter::Broker(now)) => {
+                let (_, _, attribution) = record.owned_admission()?;
+                owned_admission::require_current(tx, &self.tenant_id, attribution, now)
+                    .map_err(owned_admission::closed_as_conflict)?;
+            }
+            (Some(_), ClaimPresenter::Unproved) => {
+                return Err(
+                    crate::broker_registry::BrokerRegistryFailureV1::PermissionDenied.into(),
+                );
+            }
+            (None, presenter) => conflict(
+                matches!(presenter, ClaimPresenter::Unproved)
+                    && !owned_admission::owned_format(tx)?,
+            )?,
+        }
+        let mutation = WorkerMutationV1 {
+            version: 1,
+            operation_id: request.operation_id.clone(),
+            worker_id: request.worker_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            expected_revision: request.expected_revision,
+            transition: WorkerTransitionV1::StartClaim {
+                emitter_id: request.emitter_id.clone(),
+            },
+        };
+        let (observation, allocation) = apply_worker_transition(&mut worker, &mutation)?;
+        Ok(Some(ControlRecord {
+            version: 1,
+            operation_id: request.operation_id.clone(),
+            action: "start_claim".into(),
+            input_hash: content_hash("ai-guard:worker-mutation:v1", &mutation)?,
+            previous_revision: Some(request.expected_revision),
+            snapshot_hash: Some(content_hash("ai-guard:worker-snapshot:v1", &worker)?),
+            worker: Some(worker),
+            observation,
+            allocation,
+            refusal: None,
+            admission_policy: None,
+        }))
+    }
+    /// Settlement of a never-claimed owned worker in the owned entry's
+    /// checked transaction, which the caller commits (H2). The entry proved
+    /// the presenter recorded in `settlement`. It needs no live execution
+    /// authority and no current grant: it creates nothing and releases the
+    /// worker's quota into `cancelled`. An exact replay returns the same
+    /// receipt; another payload under the same operation is a conflict.
+    pub(in crate::audit) fn settle_unclaimed_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: &HumanSourceAccess<'_>,
+        settlement: &OwnedSettlementV1,
+    ) -> anyhow::Result<MutationResultV1> {
+        let saved = self.persist_supervision_in(
+            tx,
+            Some(access),
+            Input::OwnedSettlement(Box::new(settlement.clone())),
             |tx| {
+                let request = &settlement.request;
                 let mut worker =
                     load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
                 conflict(
                     worker.attempt.attempt_id == request.attempt_id
                         && worker.revision == request.expected_revision,
                 )?;
-                let mutation = WorkerMutationV1 {
-                    version: 1,
-                    operation_id: request.operation_id.clone(),
-                    worker_id: request.worker_id.clone(),
-                    attempt_id: request.attempt_id.clone(),
-                    expected_revision: request.expected_revision,
-                    transition: WorkerTransitionV1::StartClaim {
-                        emitter_id: request.emitter_id.clone(),
-                    },
-                };
-                let (observation, allocation) = apply_worker_transition(&mut worker, &mutation)?;
+                owned_admission::worker_attribution(tx, &worker)?
+                    .ok_or(ControlFailure::Conflict)?;
+                owned_admission::require_presenter(settlement, &worker)?;
+                worker_transition::settle_unclaimed(&mut worker, request.evidence)?;
                 Ok(Some(ControlRecord {
                     version: 1,
                     operation_id: request.operation_id.clone(),
-                    action: "start_claim".into(),
-                    input_hash: content_hash("ai-guard:worker-mutation:v1", &mutation)?,
+                    action: worker_transition::OWNED_SETTLEMENT_ACTION.into(),
+                    input_hash: settlement.input_hash()?,
                     previous_revision: Some(request.expected_revision),
                     snapshot_hash: Some(content_hash("ai-guard:worker-snapshot:v1", &worker)?),
                     worker: Some(worker),
-                    observation,
-                    allocation,
+                    observation: None,
+                    allocation: None,
                     refusal: None,
                     admission_policy: None,
                 }))
@@ -1602,11 +1830,7 @@ impl Store {
         Ok(MutationResultV1 {
             worker,
             receipt: receipt_for(&saved.stored, &saved.record)?,
-            disposition: Some(if saved.replayed {
-                ClaimDispositionV1::AlreadyConsumed
-            } else {
-                ClaimDispositionV1::EmitOnce
-            }),
+            disposition: None,
         })
     }
     pub fn claim_helper_start(
@@ -1728,6 +1952,9 @@ pub(super) fn can_create(db: &Connection, worker: &WorkerV1) -> anyhow::Result<(
     conflict(state.bindings.contains_key(&worker.worker_id) && state.import_verified(worker))
 }
 
+#[cfg(all(test, unix))]
+#[path = "supervision/owned_claim_tests.rs"]
+mod owned_claim_tests;
 #[cfg(test)]
 #[path = "supervision/scoped_tests.rs"]
 mod scoped_tests;

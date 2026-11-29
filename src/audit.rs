@@ -282,6 +282,7 @@ mod relay;
 mod relay_admission;
 mod validated;
 pub(crate) mod workload;
+pub(crate) use broker_registry::owned_reservation::OwnedSettlementDiagnosticV1;
 pub(crate) use broker_registry::owned_supervision::{OwnedBrokerWindow, OwnedRetainedSourceFacts};
 pub(crate) use human::HumanProfileSnapshotV1;
 pub(crate) use human::{HumanEventFilterV1, HumanEventPollV1, HumanStorePageV1};

@@ -376,6 +376,7 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
         C::LaunchSession,
         C::SendSessionMessage,
         C::StopSession,
+        C::SettleExecution,
     ];
     let personal = [
         C::ReadMetadata,
@@ -402,7 +403,8 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
             "read_configuration",
             "launch_session",
             "send_session_message",
-            "stop_session"
+            "stop_session",
+            "settle_execution"
         ])
     );
     // Every bootstrap mutation is attributed to the declared installer of this

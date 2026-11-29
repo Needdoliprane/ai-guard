@@ -26,13 +26,14 @@ test("les éditeurs ne sont offerts que lorsque le catalogue accorde et sert leu
 test("une capacité ne s’ajoute que si le contexte la détient, et jamais une capacité réservée au contrôle", () => {
   const actor = admin(["read_metadata", "read_content", "manage_memberships", "read_memberships", "read_worker_registry"]);
   const choices = Object.fromEntries(capabilityChoices(actor, membership(["read_worker_registry", "read_metadata"])).map((choice) => [choice.capability, choice]));
-  assert.equal(Object.keys(choices).length, 14, "every capability the control knows is listed");
+  assert.equal(Object.keys(choices).length, 16, "every capability the control knows is listed");
   // Held by the membership: kept or removed, whatever its kind.
   assert.deepEqual([choices.read_worker_registry.current, choices.read_worker_registry.addable, choices.read_worker_registry.reason], [true, false, "control_only"]);
   assert.deepEqual([choices.read_metadata.current, choices.read_metadata.addable], [true, true]);
   // Not held: addable only when the context holds it and it is not control-only.
   assert.deepEqual([choices.read_content.current, choices.read_content.addable, choices.read_content.reason], [false, true, null]);
   assert.deepEqual([choices.export.addable, choices.export.reason], [false, "not_held"]);
+  assert.deepEqual([choices.settle_execution.addable, choices.settle_execution.reason], [false, "not_held"]);
   assert.deepEqual([choices.read_memberships.addable, choices.read_memberships.reason], [false, "control_only"], "held by the context, yet reserved to the control");
   for (const capability of CONTROL_ONLY_CAPABILITIES) assert.equal(choices[capability].addable, false, capability);
   assert.match(CHOICE_REASON.control_only, /jamais ajoutée/);

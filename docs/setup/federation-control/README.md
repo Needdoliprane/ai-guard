@@ -21,6 +21,7 @@ covers:
   `resume`, `status` (subcommands of `agentsandbox human-sources broker-identity`);
 - the trust model of the enrollment handoff;
 - the seven closed owned supervision routes on the control transport;
+- the owned supervised reservation (`broker_reservation_owned_v1`, G05/E3);
 - the owned human broker page on `GET /api/v1/human/owned/brokers` and its
   source-integrated dashboard candidate (HTTP and visual qualification remain
   `NOT_RUN` on this composition);
@@ -258,8 +259,16 @@ names a credential of another broker (or of a worker) is refused with
 are kept: a revoked digest stays a collision and is never reissued. After
 the next gateway start the publisher's next operation is
 refused (`owned_broker_forbidden` or `owned_broker_authentication_required`).
-Revocation does not prove that workers stopped, release a quota or send a
-command; follow the broker stop and runtime reconciliation procedures.
+Revocation does not prove that workers stopped or send a command; follow the
+broker stop and runtime reconciliation procedures. Right after the grant
+revocation commits, the broker's never-started reserved workers are settled
+and their quota released ([owned supervised
+reservation](#owned-supervised-reservation-control-side)). The report of a
+plan with a grant revocation names the outcome in `revoked_reservations`:
+`{"state":"settled","count":<n>}`, or `{"state":"held","code":"<owned code>"}`
+when that settlement failed; the revocation stays committed and the next
+gateway start settles those workers. `resume` replays the revocation and
+settles them again. Workers that may hold a runtime object stay held.
 
 ## Resume a partial maintenance
 
@@ -452,6 +461,112 @@ offline tests on a natively prepared gateway. A stored batch needs a worker
 admitted under the broker's grant, which no native path creates before the
 owned worker reservation; it is `NOT_RUN`, as are the three-worker recipe
 and runtime execution.
+
+## Owned supervised reservation (control side)
+
+Maintainer decisions of 29 November 2026 (G05/E3 in owned mode). The
+target is one member of the closed owned execution set
+`broker_execution_owned_v1`, `POST /api/v1/owned/brokers/supervised-reservations`
+(route, gate, and execution permits are wired above; the handler currently
+answers `503 owned_execution_operation_not_available` until connected to the
+Store body below, which is verified at the Store level only).
+
+The request carries the subject the broker expects (installation, closure,
+tenant, namespace, source, format, broker, incarnation, credential, grant
+revision) and the exact `SupervisedAdmissionV1`. Its decision receipt is the
+durable initial decision of the launch; the reservation calls no external
+evaluator. A broker cannot claim human approval. In one checked transaction
+of the source, which authenticates the same bearer again and rebuilds the
+engaged subject:
+
+1. another subject (incarnation, tenant, grant) is refused with head and
+   quota unchanged;
+2. an existing operation is replayed only for the same request hash and
+   returns the **same receipt** (sequence and hash); other content under the
+   same operation is a conflict;
+3. a new operation requires the live execution authority (`lease.active`),
+   a current grant whose authority is exactly the launch authority with the
+   launch runtime (Docker or Podman), an active nominative Session grant and
+   an initiator who is still an active account holding `LaunchSession`;
+4. the durable decision receipt is verified, the deterministic policy and
+   the tenant quota are applied, and the reservation and its attribution are
+   recorded in one event.
+
+The event is a supervision record of version 3. It links tenant, namespace,
+source, broker and incarnation to the operation, worker, attempt, runtime
+authority and decision receipt, with the verified binding, grant and
+Session-grant revisions and the request hash. A policy or quota refusal is a
+durable attributed receipt without a worker.
+
+Every later step of an owned worker is presented by the broker incarnation
+of its attribution, authenticated again in the step's transaction: another
+broker or incarnation of the tenant is refused (`Forbidden`) and a worker of
+another rail is a state conflict. Prepare and CreateIssued need the live
+execution authority and a still-current attribution; `Created` after a
+durable CreateIssued is an observation and needs neither. The first start
+claim revalidates the attribution: a revoked or expired grant, a revoked
+binding, an ended Session grant or an initiator without `LaunchSession`
+closes it as a conflict. A grant names one incarnation: a rotated binding of
+that incarnation stays admitted, and a later grant is a new incarnation,
+which never takes the worker over. Without broker proof, a scoped claim on
+formats 14 and 15 claims no worker.
+
+A worker whose start was never claimed (reserved, preparing, in doubt or
+created, with its quota held) can be settled by that broker incarnation,
+also after a restart and without a grant that still covers it: its quota is
+released into `cancelled` and nothing is created. The settlement records its
+presenter and the stated evidence (`absent`, or `removed` after a durable
+creation) with its provenance (`declared` or `observed`); the control plane
+does not verify that evidence. An exact replay returns the same receipt and
+another payload under the same operation is a conflict; a claimed or settled
+worker is refused. The native activation of a later startup then finds the
+Store quiescent.
+
+These checks and the lookup of an execution by the `start_operation_id` of
+its claim are verified at the Store level only; their routes belong to the
+execution set and remain `NOT_RUN` over HTTP.
+
+Not available yet: the initial-decision producer (`security.decision`), the
+binding to the launch material and its template, Store16 sources, and MySQL
+owned 14/15 sources, which this lot does not implement. A SQLite 14 source is
+refused (`FormatNotAdmitted`): SQLite 14 leaves the product.
+
+A renewed grant is a new incarnation, which never takes a worker over; only
+a revocation or an operator settlement releases the earlier incarnation's
+workers. Right after a broker's revocation commits, its never-claimed
+reserved workers are settled, each in its own transaction: they have no
+runtime object, so the revocation (its operation and event) declares them
+`absent`. Only a worker whose durable state proves that no start was issued
+is settled this way: reserved (never start-issued or in doubt), holding
+quota, with no CreateIssued, no start claim, no execution arm, no helper
+claim and no Kubernetes effect step. A failure of that settlement never
+blocks or undoes the revocation; it is reported as a diagnostic (the
+[`revoke` report](#revoke) names it), and the next startup settles those
+workers before the native activation, without operator action. With nothing
+to settle, that startup step writes nothing.
+
+The broker's workers that may hold a runtime object (preparing, in doubt,
+created) stay held until a nominative operator settles them. That operator
+settlement exists as a Store body only: its route is pending and it remains
+`NOT_RUN` over HTTP. It requires the tenant capability `settle_execution`
+([SSO guide](../sso/README.md#configure-effective-permissions)): an active
+local account whose active membership of the tenant holds it, revalidated in
+the settling transaction; an OIDC operator is refused until the identity lot
+can re-check its admitted session. It applies only once the worker's
+incarnation can no longer present (its broker is revoked or a later grant
+names another incarnation); before that, the broker settles its own workers.
+It admits a worker whose start was never claimed: reserved (with `absent`
+evidence), preparing (also after CreateIssued), in doubt or created. It
+records the operator and the stated evidence as `declared`; `removed` needs a
+durable CreateIssued, and a worker whose start exists is refused. The control
+plane does not verify that evidence.
+
+Until the identity lot can re-check that an OIDC initiator's session is
+still admitted, with the ceiling recorded at launch, a session whose owner
+is an OIDC identity is refused: the reservation answers `LaunchClosed` and
+the first claim a conflict. Only local initiators are admitted.
+The execution authority comes from the native activation after proven
+quiescence (G11). Qualification on a real engine is `NOT_RUN`.
 
 ## Owned human broker page
 

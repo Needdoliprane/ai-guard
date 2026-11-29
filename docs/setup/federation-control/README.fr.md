@@ -22,6 +22,7 @@ guide couvre :
   `agentsandbox human-sources broker-identity`) ;
 - le modèle de confiance de la remise d'enrôlement ;
 - les sept routes fermées de supervision owned sur le transport de contrôle ;
+- la réservation supervisée owned (`broker_reservation_owned_v1`, G05/E3) ;
 - la page humaine des brokers owned sur `GET /api/v1/human/owned/brokers` et
   son candidat dashboard intégré en source (qualification HTTP et visuelle
   encore `NOT_RUN` sur cette composition) ;
@@ -272,8 +273,16 @@ L'historique et les empreintes sont conservés : une empreinte révoquée reste
 une collision et n'est jamais réémise. Après le démarrage suivant du gateway,
 l'opération suivante du publisher est refusée (`owned_broker_forbidden` ou
 `owned_broker_authentication_required`). La révocation ne prouve pas que les
-workers se sont arrêtés, ne libère pas de quota et n'envoie aucune commande ;
-suivre les procédures d'arrêt du broker et de réconciliation runtime.
+workers se sont arrêtés et n'envoie aucune commande ; suivre les procédures
+d'arrêt du broker et de réconciliation runtime. Juste après la validation de
+la révocation du grant, les workers réservés jamais démarrés du broker sont
+soldés et leur quota libéré ([réservation supervisée
+owned](#réservation-supervisée-owned-côté-contrôle)). Le rapport d'un plan
+qui révoque le grant nomme le résultat dans `revoked_reservations` :
+`{"state":"settled","count":<n>}`, ou `{"state":"held","code":"<code owned>"}`
+si ce solde a échoué ; la révocation reste validée et le démarrage suivant
+du gateway solde ces workers. `resume` rejoue la révocation et les solde de
+nouveau. Les workers qui peuvent détenir un objet runtime restent retenus.
 
 ## Reprendre une maintenance partielle
 
@@ -474,6 +483,119 @@ couverts par des tests hors ligne sur un gateway préparé nativement. Un lot
 enregistré exige un worker admis sous la concession du broker, qu'aucun chemin
 natif ne crée avant la réservation owned de worker ; il est `NOT_RUN`, comme la
 recette à trois workers et l'exécution runtime.
+
+## Réservation supervisée owned (côté contrôle)
+
+Décisions du mainteneur du 29 novembre 2026 (G05/E3 en mode owned). La
+cible est un membre de l'ensemble fermé des opérations d'exécution owned
+`broker_execution_owned_v1`, `POST /api/v1/owned/brokers/supervised-reservations`
+(route, gate et permis d'exécution figurent ci-dessus ; le handler répond
+actuellement `503 owned_execution_operation_not_available` jusqu'à son
+raccordement aux corps Store ci-dessous, vérifiés au niveau Store seulement).
+
+La requête porte le sujet attendu par le broker (installation, clôture,
+tenant, namespace, source, format, broker, incarnation, credential, révision
+de grant) et le `SupervisedAdmissionV1` exact. Son reçu de décision est la
+décision initiale durable du lancement ; la réservation n'appelle aucun
+évaluateur externe. Un broker ne peut pas revendiquer une approbation
+humaine. Dans une transaction contrôlée de la source, qui authentifie de
+nouveau le même bearer et reconstruit le sujet engagé :
+
+1. un autre sujet (incarnation, tenant, grant) est refusé, tête et quota
+   inchangés ;
+2. une opération existante n'est rejouée que pour le même hash de requête et
+   rend le **même reçu** (séquence et empreinte) ; un autre contenu sous la
+   même opération est un conflit ;
+3. une opération neuve exige l'autorité d'exécution vivante (`lease.active`),
+   un grant courant dont l'autorité est exactement celle du lancement avec
+   son runtime (Docker ou Podman), un grant nominatif de Session actif et un
+   initiateur qui reste un compte actif détenant `LaunchSession` ;
+4. le reçu de décision durable est vérifié, la politique déterministe et le
+   quota du tenant sont appliqués, puis la réservation et son attribution
+   sont inscrites dans un seul événement.
+
+L'événement est un enregistrement de supervision de version 3. Il lie
+tenant, namespace, source, broker et incarnation à l'opération, au worker, à
+la tentative, à l'autorité runtime et au reçu de décision, avec les
+révisions vérifiées du binding, du grant et du grant de Session et le hash
+de la requête. Un refus de politique ou de quota est un reçu durable
+attribué, sans worker.
+
+Chaque étape suivante d'un worker owned est présentée par l'incarnation de
+broker de son attribution, authentifiée de nouveau dans la transaction de
+l'étape : un autre broker ou une autre incarnation du tenant est refusé
+(`Forbidden`) et un worker d'un autre rail est un conflit d'état. Prepare et
+CreateIssued exigent l'autorité d'exécution vivante et une attribution encore
+courante ; `Created` après un CreateIssued durable est une observation et
+n'exige ni l'une ni l'autre. Le premier claim de démarrage revalide
+l'attribution : un grant révoqué ou expiré, un binding révoqué, un grant de
+Session clos ou un initiateur sans `LaunchSession` la ferme comme un
+conflit. Un grant nomme une seule incarnation : un binding renouvelé
+(rotation) de cette incarnation reste admis, et un grant ultérieur est une
+nouvelle incarnation, qui ne reprend jamais le worker. Sans preuve de broker,
+un claim scopé sur les formats 14 et 15 ne réclame aucun worker.
+
+Un worker dont le démarrage n'a jamais été réclamé (réservé, en préparation,
+incertain ou créé, quota retenu) peut être soldé par cette incarnation de
+broker, y compris après un redémarrage et sans grant qui le couvre encore :
+son quota est libéré vers `cancelled` et rien n'est créé. Le solde inscrit
+son présentateur et la preuve déclarée (`absent`, ou `removed` après une
+création durable) avec sa provenance (`declared` ou `observed`) ; le plan de
+contrôle ne vérifie pas cette preuve. Un rejeu exact rend le même reçu et un
+autre contenu sous la même opération est un conflit ; un worker réclamé ou
+déjà soldé est refusé. L'activation native d'un démarrage ultérieur trouve
+alors le Store au repos.
+
+Ces contrôles et la recherche d'une exécution par le `start_operation_id`
+de son claim sont vérifiés au niveau Store seulement ; leurs routes
+appartiennent à l'ensemble d'exécution et restent `NOT_RUN` en HTTP.
+
+Pas encore disponible : le producteur de la décision initiale
+(`security.decision`), la liaison au matériel du lancement et à son gabarit,
+les sources Store16 et les sources MySQL owned 14/15, que ce lot
+n'implémente pas. Une source SQLite 14 est refusée (`FormatNotAdmitted`) :
+SQLite 14 sort du produit.
+
+Un grant renouvelé est une nouvelle incarnation, qui ne reprend jamais un
+worker ; seuls une révocation ou un solde par un opérateur libèrent les
+workers de l'incarnation précédente. Juste après la validation de la
+révocation d'un broker, ses workers réservés jamais réclamés sont soldés,
+chacun dans sa propre transaction : ils n'ont aucun objet runtime, donc la
+révocation (son opération et son événement) les déclare `absent`. Seul un
+worker dont l'état durable prouve qu'aucun démarrage n'a été émis est soldé
+ainsi : réservé (jamais en démarrage émis ni incertain), quota retenu, sans
+CreateIssued, sans claim de démarrage, sans armement d'exécution, sans claim
+de helper et sans étape d'effet Kubernetes. Un échec de ce solde ne bloque ni
+n'annule jamais la révocation ; il est signalé par un diagnostic (le
+[rapport de `revoke`](#révoquer) le nomme), et le démarrage suivant solde ces
+workers avant l'activation native, sans action d'un opérateur. Sans rien à
+solder, cette étape du démarrage n'écrit rien.
+
+Les workers du broker qui peuvent détenir un objet runtime (en préparation,
+incertains, créés) restent retenus jusqu'au solde par un opérateur
+nominatif. Ce solde par un opérateur existe seulement comme corps Store : sa
+route est en attente et il reste `NOT_RUN` en HTTP. Il exige la capacité de
+tenant `settle_execution`, règlement d'exécution ([guide
+SSO](../sso/README.fr.md#configurer-les-permissions-effectives)) : un compte
+local actif dont l'appartenance active au tenant la détient, revérifiée dans
+la transaction du solde ; un opérateur OIDC est refusé tant que le lot
+identité ne sait pas revérifier sa session admise. Il ne s'applique qu'une
+fois que l'incarnation du worker ne peut plus se présenter (son broker est
+révoqué ou un grant ultérieur nomme une autre incarnation) ; avant, le broker
+solde lui-même ses workers. Il admet un worker dont le démarrage n'a jamais
+été réclamé : réservé (avec la preuve `absent`), en préparation (y compris
+après CreateIssued), incertain ou créé. Il inscrit l'opérateur et la preuve
+énoncée comme `declared` ; `removed` exige un CreateIssued durable, et un
+worker dont le démarrage existe est refusé. Le plan de contrôle ne vérifie
+pas cette preuve.
+
+Tant que le lot identité ne sait pas revérifier
+que la session OIDC d'un initiateur reste admise, sous le plafond
+enregistré au lancement, une session dont le propriétaire est une identité
+OIDC est refusée : la réservation répond `LaunchClosed` et le premier claim
+un conflit. Seuls les initiateurs locaux sont admis. L'autorité d'exécution vient de
+l'activation native après quiescence prouvée (G11). La qualification sur
+moteur réel est `NOT_RUN`.
 
 ## Page humaine des brokers owned
 

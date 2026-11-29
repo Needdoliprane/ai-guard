@@ -56,11 +56,11 @@ By default the initial account is the tenant administrator: one local
 membership with `read_metadata`, `read_content`, `read_tenant_metadata`,
 `manage_memberships`, `manage_grants`, `read_broker_registry`,
 `read_worker_registry`, `read_memberships`, `read_configuration`,
-`launch_session`, `send_session_message` and `stop_session`, which the
-administrator holds so that it can assign it to other members.
-`human identity` offers a personal context (`read_metadata`, `read_content`,
-`launch_session`, `send_session_message`, `stop_session`) and an
-administration context with all twelve.
+`launch_session`, `send_session_message`, `stop_session` (which the
+administrator holds so that it can assign it to other members) and
+`settle_execution`. `human identity` offers a personal context
+(`read_metadata`, `read_content`, `launch_session`, `send_session_message`,
+`stop_session`) and an administration context with all thirteen.
 `--initial-operator-capabilities` records instead an exact, explicit
 comma-separated set of known capabilities (for example
 `read-metadata,launch-session,approve-launch,approve-egress`); an unknown value
@@ -457,7 +457,7 @@ autonomous eviction guarantee.
 
 **Historical.** V1 creates its native markers directly. The migration below is absent from the V1 CLI.
 
-Six capabilities are fenced by an explicit identity marker: `read_memberships`, `read_configuration` and `approve_egress` (administration contexts) and `launch_session`, `send_session_message` and `stop_session` (personal contexts). On a legacy store the marker also admits `approve_launch`, which the owned formats 14 and 15 already accept. Until a tenant store carries the marker, a membership or local preparation that contains any of them is refused with `migration_required` and nothing is appended; the new human read actions (summary, memberships, quota, usage, configuration and the session-control reads) are refused the same way. The marker does not change the store format; it is an identity-chain event that earlier releases refuse to replay: they open such a store unhealthy and refuse every operation on it. Keep the backup it creates if you may need to return to an earlier release.
+Seven capabilities are fenced by an explicit identity marker: `read_memberships`, `read_configuration`, `approve_egress` and `settle_execution` (administration contexts) and `launch_session`, `send_session_message` and `stop_session` (personal contexts). On a legacy store the marker also admits `approve_launch`, which the owned formats 14 and 15 already accept. Until a tenant store carries the marker, a membership or local preparation that contains any of them is refused with `migration_required` and nothing is appended; the new human read actions (summary, memberships, quota, usage, configuration and the session-control reads) are refused the same way. The marker does not change the store format; it is an identity-chain event that earlier releases refuse to replay: they open such a store unhealthy and refuse every operation on it. Keep the backup it creates if you may need to return to an earlier release.
 
 The marker requires a store that already carries the worker registry marker (formats 10 to 13, after the explicit 9→10 migration). Stop the gateway and every broker first, then run:
 

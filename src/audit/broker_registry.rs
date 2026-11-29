@@ -18,6 +18,8 @@ mod owned_execution;
 /// Owned provider-activity batches of an attempt in the broker's grant.
 mod owned_provider_activity;
 mod owned_reconciliation;
+/// Owned supervised reservation (`broker_reservation_owned_v1`), G05/E3.
+pub(super) mod owned_reservation;
 pub(super) mod owned_supervision;
 #[cfg(feature = "mysql-storage")]
 pub(crate) mod prepared_admin;

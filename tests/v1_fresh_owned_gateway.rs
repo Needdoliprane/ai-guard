@@ -58,11 +58,11 @@ struct InitialOperator {
     capabilities: Vec<HumanCapabilityV1>,
 }
 
-/// The default initial operator's exact membership (decision of 29 November
+/// The default initial operator's exact membership (decisions of 29 November
 /// 2026), in wire order: the tenant administrator with the complete 360°
-/// administration reads and the personal product capabilities, StopSession
-/// included.
-const ADMINISTRATOR: [HumanCapabilityV1; 12] = [
+/// administration reads, the personal product capabilities (StopSession
+/// included), and execution settlement.
+const ADMINISTRATOR: [HumanCapabilityV1; 13] = [
     HumanCapabilityV1::ReadMetadata,
     HumanCapabilityV1::ReadContent,
     HumanCapabilityV1::ReadTenantMetadata,
@@ -75,6 +75,7 @@ const ADMINISTRATOR: [HumanCapabilityV1; 12] = [
     HumanCapabilityV1::LaunchSession,
     HumanCapabilityV1::SendSessionMessage,
     HumanCapabilityV1::StopSession,
+    HumanCapabilityV1::SettleExecution,
 ];
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]

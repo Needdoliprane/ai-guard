@@ -58,11 +58,11 @@ une appartenance locale avec `read_metadata`, `read_content`,
 `read_tenant_metadata`, `manage_memberships`, `manage_grants`,
 `read_broker_registry`, `read_worker_registry`, `read_memberships`,
 `read_configuration`, `launch_session`, `send_session_message` et
-`stop_session`, que l’administrateur détient pour pouvoir l’attribuer à
-d’autres membres. `human identity` propose un contexte personnel
-(`read_metadata`, `read_content`, `launch_session`, `send_session_message`,
-`stop_session`) et un contexte d’administration avec les douze.
-`--initial-operator-capabilities` enregistre
+`stop_session` (que l’administrateur détient pour pouvoir l’attribuer à
+d’autres membres) et `settle_execution`. `human identity` propose un contexte
+personnel (`read_metadata`, `read_content`, `launch_session`,
+`send_session_message`, `stop_session`) et un contexte d’administration avec
+les treize. `--initial-operator-capabilities` enregistre
 à la place un ensemble exact et explicite de capacités connues, séparées par
 des virgules (par exemple
 `read-metadata,launch-session,approve-launch,approve-egress`) ; une valeur
@@ -470,7 +470,7 @@ les sockets HTTP ni une éviction autonome.
 
 **Historique.** La V1 installe directement les marqueurs natifs du format choisi. La migration ci-dessous a quitté le CLI V1.
 
-Six capacités sont protégées par un marqueur d’identité explicite : `read_memberships`, `read_configuration` et `approve_egress` (contextes d’administration), `launch_session`, `send_session_message` et `stop_session` (contextes personnels). Sur une base legacy, le marqueur admet aussi `approve_launch`, déjà accepté par les formats possédés 14 et 15. Tant que la base du tenant ne porte pas ce marqueur, un membership ou une préparation locale qui en contient une est refusé avec `migration_required` et rien n’est ajouté ; les nouvelles actions de lecture humaine (synthèse, appartenances, quota, usage, configuration et lectures du contrôle de session) sont refusées de la même façon. Le marqueur ne change pas le format de la base ; c’est un événement de la chaîne d’identité que les versions antérieures refusent de rejouer : elles ouvrent alors la base comme défaillante et refusent toute opération. Conservez donc la sauvegarde qu’il crée si un retour à une version précédente peut être nécessaire.
+Sept capacités sont protégées par un marqueur d’identité explicite : `read_memberships`, `read_configuration`, `approve_egress` et `settle_execution` (contextes d’administration), `launch_session`, `send_session_message` et `stop_session` (contextes personnels). Sur une base legacy, le marqueur admet aussi `approve_launch`, déjà accepté par les formats possédés 14 et 15. Tant que la base du tenant ne porte pas ce marqueur, un membership ou une préparation locale qui en contient une est refusé avec `migration_required` et rien n’est ajouté ; les nouvelles actions de lecture humaine (synthèse, appartenances, quota, usage, configuration et lectures du contrôle de session) sont refusées de la même façon. Le marqueur ne change pas le format de la base ; c’est un événement de la chaîne d’identité que les versions antérieures refusent de rejouer : elles ouvrent alors la base comme défaillante et refusent toute opération. Conservez donc la sauvegarde qu’il crée si un retour à une version précédente peut être nécessaire.
 
 Le marqueur exige une base qui porte déjà le marqueur du registre workers (formats 10 à 13, après la migration explicite 9→10). Arrêtez d’abord le gateway et tous les brokers, puis exécutez :
 
