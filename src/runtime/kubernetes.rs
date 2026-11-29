@@ -29,8 +29,7 @@ pub(crate) mod session;
 pub(crate) mod session_admission;
 pub(crate) mod session_attach;
 #[cfg(test)]
-#[path = "kubernetes/session_attach_support.rs"]
-pub(crate) mod session_attach_support;
+mod session_attach_support;
 pub(crate) mod session_claim;
 pub(crate) mod session_driver;
 pub(crate) mod session_effect;

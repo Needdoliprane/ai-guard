@@ -22,28 +22,32 @@ use tokio::{
     sync::Semaphore,
 };
 
-pub(crate) const NODE: &str = "node-a";
-pub(crate) const CONTAINER_ID: &str = "containerd://0123456789abcdef";
-pub(crate) const IMAGE_ID: &str = "sha256:fedcba9876543210";
-pub(crate) const STARTED_AT: &str = "2026-11-12T08:01:00Z";
+pub(in crate::runtime::kubernetes) const NODE: &str = "node-a";
+pub(in crate::runtime::kubernetes) const CONTAINER_ID: &str = "containerd://0123456789abcdef";
+pub(in crate::runtime::kubernetes) const IMAGE_ID: &str = "sha256:fedcba9876543210";
+pub(in crate::runtime::kubernetes) const STARTED_AT: &str = "2026-11-12T08:01:00Z";
 
 /// Test watchdog: a wrong implementation fails here instead of hanging the
 /// suite. It is not a product bound.
-pub(crate) async fn watched<F: std::future::Future>(future: F) -> F::Output {
+pub(in crate::runtime::kubernetes) async fn watched<F: std::future::Future>(
+    future: F,
+) -> F::Output {
     tokio::time::timeout(Duration::from_secs(10), future)
         .await
         .expect("the step did not end within the test watchdog")
 }
 
-pub(crate) fn bootstrap_pool() -> Arc<Semaphore> {
+pub(in crate::runtime::kubernetes) fn bootstrap_pool() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(4 * RESERVED_BYTES as usize))
 }
 
-pub(crate) fn bootstrap_capacity(pool: &Arc<Semaphore>) -> BootstrapCapacity {
+pub(in crate::runtime::kubernetes) fn bootstrap_capacity(
+    pool: &Arc<Semaphore>,
+) -> BootstrapCapacity {
     BootstrapCapacity::new(pool.clone().try_acquire_many_owned(RESERVED_BYTES).unwrap()).unwrap()
 }
 
-pub(crate) fn attach_target(pod_name: &str) -> String {
+pub(in crate::runtime::kubernetes) fn attach_target(pod_name: &str) -> String {
     // Written out by hand: the fixture routes only this exact target.
     format!(
         "/api/v1/namespaces/tenant-a/pods/{pod_name}/attach?container=worker&stdin=true&stdout=true&stderr=true&tty=false"
@@ -51,7 +55,7 @@ pub(crate) fn attach_target(pod_name: &str) -> String {
 }
 
 /// Released, scheduled on a node, one Running `worker` container.
-pub(crate) fn running(held: &Value) -> Value {
+pub(in crate::runtime::kubernetes) fn running(held: &Value) -> Value {
     let mut pod = held.clone();
     assert!(
         pod["spec"]
@@ -69,7 +73,7 @@ pub(crate) fn running(held: &Value) -> Value {
 }
 
 /// The admitted Pod without its scheduling gate, at `resource_version`.
-pub(crate) fn without_gate(pod: &Value, resource_version: &str) -> Value {
+pub(in crate::runtime::kubernetes) fn without_gate(pod: &Value, resource_version: &str) -> Value {
     let mut pod = pod.clone();
     assert!(
         pod["spec"]
@@ -83,7 +87,7 @@ pub(crate) fn without_gate(pod: &Value, resource_version: &str) -> Value {
 }
 
 /// The `running` Pod whose `worker` container ended with exit code 0.
-pub(crate) fn terminated(pod: &Value) -> Value {
+pub(in crate::runtime::kubernetes) fn terminated(pod: &Value) -> Value {
     let mut pod = running(pod);
     pod["status"]["phase"] = json!("Succeeded");
     pod["status"]["containerStatuses"][0]["state"] = json!({"terminated":{"exitCode":0,
@@ -91,7 +95,7 @@ pub(crate) fn terminated(pod: &Value) -> Value {
     pod
 }
 
-pub(crate) fn namespace_reply(name: &str, uid: &str) -> PeerReply {
+pub(in crate::runtime::kubernetes) fn namespace_reply(name: &str, uid: &str) -> PeerReply {
     PeerReply::json(
         200,
         &json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name,"uid":uid},
@@ -99,11 +103,13 @@ pub(crate) fn namespace_reply(name: &str, uid: &str) -> PeerReply {
     )
 }
 
-pub(crate) fn not_found() -> PeerReply {
+pub(in crate::runtime::kubernetes) fn not_found() -> PeerReply {
     PeerReply::json(404, &json!({"kind":"Status","code":404}))
 }
 
-pub(crate) fn exact_headers(request: &PeerRequest) -> Vec<(String, String)> {
+pub(in crate::runtime::kubernetes) fn exact_headers(
+    request: &PeerRequest,
+) -> Vec<(String, String)> {
     let key = request.header("sec-websocket-key").unwrap_or_default();
     vec![
         ("Upgrade".into(), "websocket".into()),
@@ -116,27 +122,27 @@ pub(crate) fn exact_headers(request: &PeerRequest) -> Vec<(String, String)> {
 /// What the fixture stream received. Every frame it read carried the mask
 /// bit: `read_client_frame` refuses any other frame.
 #[derive(Clone, Default)]
-pub(crate) struct Seen {
+pub(in crate::runtime::kubernetes) struct Seen {
     /// Stdin payload bytes, in order.
-    pub(crate) stdin: Vec<u8>,
+    pub(in crate::runtime::kubernetes) stdin: Vec<u8>,
     /// The Ready envelope computed for the Hello, sent or not.
-    pub(crate) ready: Vec<u8>,
-    pub(crate) stdin_closes: usize,
-    pub(crate) stdin_bytes_after_close: usize,
+    pub(in crate::runtime::kubernetes) ready: Vec<u8>,
+    pub(in crate::runtime::kubernetes) stdin_closes: usize,
+    pub(in crate::runtime::kubernetes) stdin_bytes_after_close: usize,
     /// Codes of the close frames received, with or without a reason.
-    pub(crate) closes: Vec<u16>,
+    pub(in crate::runtime::kubernetes) closes: Vec<u16>,
     /// Close frames received without a body.
-    pub(crate) empty_closes: usize,
-    pub(crate) pongs: Vec<Vec<u8>>,
+    pub(in crate::runtime::kubernetes) empty_closes: usize,
+    pub(in crate::runtime::kubernetes) pongs: Vec<Vec<u8>>,
     /// Frames that are none of the above, or that are not final.
-    pub(crate) unexpected: usize,
+    pub(in crate::runtime::kubernetes) unexpected: usize,
     /// Pod GETs served by the peer when the stdin close was read.
-    pub(crate) pod_gets_at_stdin_close: Option<usize>,
-    pub(crate) ended: bool,
+    pub(in crate::runtime::kubernetes) pod_gets_at_stdin_close: Option<usize>,
+    pub(in crate::runtime::kubernetes) ended: bool,
 }
 
 /// Bridges one upgraded fixture stream to a worker pipe in both directions.
-pub(crate) async fn bridge_stream(
+pub(in crate::runtime::kubernetes) async fn bridge_stream(
     stream: PeerStream,
     worker: DuplexStream,
     seen: Arc<Mutex<Seen>>,
@@ -198,7 +204,7 @@ pub(crate) async fn bridge_stream(
     tokio::join!(inbound, outbound);
 }
 
-pub(crate) fn supervisor_config(
+pub(in crate::runtime::kubernetes) fn supervisor_config(
     workspace: &std::path::Path,
     home: &std::path::Path,
 ) -> crate::runtime::kubernetes::session_supervisor::SupervisorConfigV3 {

@@ -566,14 +566,23 @@ async fn owned_driver_attaches_once_carries_one_start_frame_then_settles_the_sam
     let contains = |bytes: &[u8]| bytes.windows(canary.len()).any(|window| window == canary);
     assert!(contains(&seen.stdin), "the handoff carried the credential");
     assert!(!contains(&worker_bytes));
-    for suffix in ["", "-wal", "-journal"] {
+    // The Store file itself must be read; only its WAL and rollback journal
+    // may be absent.
+    let store = std::fs::read(database)?;
+    assert!(
+        !store.is_empty() && !contains(&store),
+        "the credential reached the tenant Store"
+    );
+    for suffix in ["-wal", "-journal"] {
         let mut path = database.as_os_str().to_owned();
         path.push(suffix);
-        if let Ok(bytes) = std::fs::read(&path) {
-            assert!(
+        match std::fs::read(&path) {
+            Ok(bytes) => assert!(
                 !contains(&bytes),
-                "the credential reached the tenant Store{suffix}"
-            );
+                "the credential reached the Store{suffix}"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
     assert_eq!((seen.stdin_closes, seen.unexpected), (1, 0));
