@@ -165,7 +165,9 @@ pub(in crate::audit) fn native_origin(db: &Connection) -> anyhow::Result<bool> {
 
 /// Review, E1 and the earlier catalogs keep their own record contracts on a
 /// native16 Store. Its first durable event identifies the inherited profile.
-/// Readers of those projections cannot use this to admit a service writer.
+/// This alone never admits a writer: the scoped owned entries (G11 C1) and
+/// the checked registry and workload schemas also require the retained
+/// source's scoped access.
 pub(in crate::audit) fn inherited_format(db: &Connection) -> anyhow::Result<i64> {
     let physical: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if physical == 16 {

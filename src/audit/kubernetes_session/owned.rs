@@ -110,6 +110,9 @@ impl Store {
     ) -> anyhow::Result<KubernetesSessionReservationMutationResponseV2> {
         intent.validate()?;
         quota.validate()?;
+        // The intent names the installation of the retained source that
+        // authenticated this broker, never another one.
+        permission(intent.ids()?.installation_id == scope.facts.installation_id())?;
         let policy = policy.canonicalized()?;
         permission(policy.approves(intent)?)?;
         let policy_hash = policy.policy_hash()?;

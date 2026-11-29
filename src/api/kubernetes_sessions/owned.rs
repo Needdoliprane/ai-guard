@@ -131,12 +131,22 @@ fn json_content(request: &Request) -> bool {
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
 }
 
-fn published<T: Serialize>(status: StatusCode, value: &T) -> Response {
+/// After a mutating commit an unpublishable DTO is withheld: the broker
+/// reconciles the same operation by its exact replay.
+fn published<T: Serialize>(status: StatusCode, value: &T, mutating: bool) -> Response {
+    let unpublishable = || {
+        refusal(if mutating {
+            Code::ResponseWithheld
+        } else {
+            Code::ResponseUnpublishable
+        })
+        .into_response()
+    };
     let Ok(bytes) = serde_json::to_vec(value) else {
-        return refusal(Code::ResponseUnpublishable).into_response();
+        return unpublishable();
     };
     if bytes.len() > MAX_RESPONSE_BYTES {
-        return refusal(Code::ResponseUnpublishable).into_response();
+        return unpublishable();
     }
     (
         status,
@@ -177,7 +187,7 @@ where
 {
     let work = Arc::clone(&admitted.work);
     match admitted.work.run(operation, target).await {
-        Ok(value) => published(status(&value), &value),
+        Ok(value) => published(status(&value), &value, operation.mutating()),
         Err(refusal_value) => refused(&work, refusal_value),
     }
 }

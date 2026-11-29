@@ -607,28 +607,76 @@ impl HumanOwnedStartupBundle {
 
 impl HumanOwnedStartupBundle {
     /// G11 F: activate the execution authority of each retained native tenant
-    /// Store after proven quiescence. Each attempt runs in its own scoped
-    /// transaction under a write epoch of this owner. A source that is not
-    /// quiescent, or a migrated source, stays inactive without error; a
-    /// refused audit write is an error and leaves the lease inactive.
-    pub fn activate_native_execution(&self) -> Result<()> {
-        self.activate_native_execution_outcomes().map(|_| ())
+    /// Store after proven quiescence, each in its own scoped transaction under
+    /// a write epoch of this owner. One tenant's refusal or failure never
+    /// stops the others: that tenant stays inactive (its supervision state
+    /// reports `active: false`) and one diagnostic line names it with its
+    /// recovery action. Only an owner-level failure is an error.
+    pub fn activate_native_execution(&self) -> Result<Vec<String>> {
+        use crate::audit::fresh_tenant::NativeActivationOutcomeV1 as Outcome;
+        let mut diagnostics = Vec::new();
+        for (source, outcome) in self.activate_native_execution_outcomes()? {
+            let tenant = self
+                .owner
+                .closure()
+                .sources
+                .iter()
+                .find(|descriptor| descriptor.source_id == source)
+                .and_then(|descriptor| descriptor.tenant_id.clone())
+                .unwrap_or_default();
+            let line = match outcome {
+                Ok(Outcome::Activated { .. } | Outcome::AlreadyActive) => continue,
+                Ok(Outcome::NotQuiescent) => {
+                    "not activated: an earlier execution may be \
+                    outstanding; reconcile it (observation, cleanup, terminal, settlement), \
+                    then restart the gateway"
+                }
+                Ok(Outcome::NotNative) => {
+                    "not activated: the source has no native origin; recreate it natively"
+                }
+                Err(ActivationFailed) => {
+                    "not activated: the activation audit write was \
+                    refused; check the tenant Store, then restart the gateway"
+                }
+            };
+            diagnostics.push(format!(
+                "native execution authority of tenant {tenant}: {line}"
+            ));
+        }
+        Ok(diagnostics)
     }
 
+    /// Per-source outcome of one activation attempt; a source failure is kept
+    /// as `Err(ActivationFailed)` and the next source is still attempted.
     pub(crate) fn activate_native_execution_outcomes(
         &self,
-    ) -> Result<BTreeMap<Uuid, crate::audit::fresh_tenant::NativeActivationOutcomeV1>> {
+    ) -> Result<
+        BTreeMap<
+            Uuid,
+            std::result::Result<
+                crate::audit::fresh_tenant::NativeActivationOutcomeV1,
+                ActivationFailed,
+            >,
+        >,
+    > {
         let mut outcomes = BTreeMap::new();
         for (source_id, store) in &self.stores {
             let source = self.owner.source_token(*source_id)?;
             let epoch = self.owner.try_write_epoch()?;
-            let outcome = store.activate_native_execution(&epoch, &source)?;
+            let outcome = store
+                .activate_native_execution(&epoch, &source)
+                .map_err(|_| ActivationFailed);
             epoch.validate_source(&source)?;
             outcomes.insert(*source_id, outcome);
         }
         Ok(outcomes)
     }
 }
+
+/// A tenant Store refused its activation transaction (for example its audit
+/// write); the tenant stays inactive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActivationFailed;
 
 impl Drop for HumanOwnedStartupBundle {
     fn drop(&mut self) {

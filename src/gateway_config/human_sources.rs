@@ -176,10 +176,14 @@ impl ResolvedOwnedSources {
             self.into_startup_parts().map_err(owned_startup_refused)?;
         let mut bundle = HumanOwnedStartupBundle::open_native_sqlite_with_limits(request, &limits)
             .map_err(owned_startup_refused)?;
-        // G11 F: the serving gateway activates each quiescent native source.
-        bundle
+        // G11 F: the serving gateway activates each quiescent native source;
+        // a tenant left inactive is reported with its recovery action.
+        for diagnostic in bundle
             .activate_native_execution()
-            .map_err(owned_startup_refused)?;
+            .map_err(owned_startup_refused)?
+        {
+            eprintln!("{diagnostic}");
+        }
         if let Some(public) = gateway_oidc {
             bundle = bundle
                 .with_gateway_oidc(public)

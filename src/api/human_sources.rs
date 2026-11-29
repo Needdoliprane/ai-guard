@@ -1179,7 +1179,7 @@ const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/owned/brokers/identity", &["GET", "HEAD"]),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservation-protocol",
-        &["GET", "HEAD"],
+        &["GET"],
     ),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservations",
@@ -1187,7 +1187,7 @@ const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservations/{id}",
-        &["GET", "HEAD"],
+        &["GET"],
     ),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/confirmations",
@@ -1199,7 +1199,7 @@ const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/effects",
-        &["GET", "HEAD", "POST"],
+        &["GET", "POST"],
     ),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/settlements",

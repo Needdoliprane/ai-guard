@@ -410,6 +410,22 @@ pub(super) struct Replay {
     exports: BTreeMap<String, ExportRequestV1>,
     expected: BTreeMap<&'static str, TableRows>,
 }
+/// Helper claims with neither a terminal observation nor a cleanup, including
+/// the export and final-scan helpers that run after the worker terminal. The
+/// native activation (G11 F) treats each as a possibly running execution.
+pub(in crate::audit) fn open_helper_claims(db: &Connection) -> anyhow::Result<usize> {
+    let state = Replay::current(db)?;
+    Ok(state
+        .claims
+        .keys()
+        .filter(|helper| {
+            !state.generic_terminals.contains_key(*helper)
+                && !state.named_import_terminals.contains_key(*helper)
+                && !state.cleanups.contains_key(*helper)
+        })
+        .count())
+}
+
 impl Replay {
     fn current(db: &Connection) -> anyhow::Result<Self> {
         let mut state = Self::new(db, 3, namespace(db)?, false)?;

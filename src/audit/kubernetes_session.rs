@@ -76,7 +76,7 @@ fn require_schema(db: &Connection) -> anyhow::Result<()> {
 /// one owned `Business` transaction that rebuilds the gate's broker proof
 /// before the entry body. Both run the same body, records and replay rules.
 #[derive(Clone, Copy)]
-pub(crate) enum SessionScope<'a> {
+pub(super) enum SessionScope<'a> {
     Unscoped,
     Owned(&'a OwnedSessionScope<'a>),
 }

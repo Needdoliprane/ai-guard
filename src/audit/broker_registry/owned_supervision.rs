@@ -394,11 +394,6 @@ impl Store {
     /// classified code without mutation. For a mutating entry, any commit
     /// failure is `ResponseWithheld`: the outcome may be durable, so the
     /// publisher reconciles the same operation by an exact self-read.
-    ///
-    /// The entry chooses its error type: the closed owned code for the
-    /// supervision entries, or an error that also carries the entry's own
-    /// typed refusal (the Kubernetes session port). Every refusal of this
-    /// helper is still a closed owned code converted into it.
     fn owned_transaction<T>(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -409,6 +404,10 @@ impl Store {
         self.owned_transaction_with::<T, Code>(access, window, mutating, work)
     }
 
+    /// `owned_transaction` with the entry's own error type: an error that
+    /// also carries the entry's typed refusal (the Kubernetes session port).
+    /// Every refusal of this helper is still a closed owned code converted
+    /// into it.
     fn owned_transaction_with<T, E: From<Code>>(
         &self,
         access: &HumanSourceAccess<'_>,

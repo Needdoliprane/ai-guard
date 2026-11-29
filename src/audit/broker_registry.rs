@@ -418,9 +418,13 @@ fn require_schema(db: &Connection) -> anyhow::Result<()> {
 
 fn require_checked_schema(tx: &CheckedTransaction<'_>) -> anyhow::Result<()> {
     tx.require_business_access()?;
-    // A native Store16 keeps the Store15 registry (G11 C1).
-    let version = super::fresh_tenant::inherited_format(tx)?;
-    if matches!(version, 14 | 15) {
+    // A native Store16 keeps the Store15 catalog (G11 C1), and only under
+    // the scoped access of its retained owned source.
+    let physical: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let native16 = physical == 16
+        && tx.source_access.is_some()
+        && super::fresh_tenant::inherited_format(tx)? == 15;
+    if matches!(physical, 14 | 15) || native16 {
         Ok(())
     } else {
         require_schema(tx)

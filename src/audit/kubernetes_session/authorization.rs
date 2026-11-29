@@ -441,7 +441,11 @@ impl Store {
         quota: &crate::control::QuotaPolicyV1,
     ) -> anyhow::Result<KubernetesSessionReservationAuthorizationV2> {
         let broker = current(tx, identity, intent, &self.tenant_id, false, clock.at())?;
-        if !tx.lease.active {
+        // An exact replay of a recorded reservation keeps its receipt after a
+        // restart; only a new reservation needs the active authority.
+        if !tx.lease.active
+            && replay::operation(tx, Change::Reserve.operation_id(intent))?.is_none()
+        {
             return Err(Failure::SupervisionInactive.into());
         }
         let basis = Basis::Reserve {

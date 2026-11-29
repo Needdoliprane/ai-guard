@@ -7,8 +7,11 @@
 //! the retained source under the write epoch and the exclusive owner lock,
 //! that no execution of an earlier gateway life can still be outstanding: no
 //! worker outside a terminal state, no retained quota (workers, held CREATEs
-//! and unsettled Kubernetes session reservations) and no claimed Kubernetes
-//! effect step without its result. The same transaction appends one audited
+//! and unsettled Kubernetes session reservations), no claimed Kubernetes
+//! effect step without its result and no helper claim (export or final scan
+//! included) without its terminal observation or cleanup. Quiescence is
+//! proven against this Store only: a runtime object outside its records is
+//! not observed here. The same transaction appends one audited
 //! activation record bound to the startup incarnation receipt and asks the
 //! commit to publish the lease. A source that is not quiescent stays inactive
 //! (observation, cleanup, terminal and settlement do not need the lease) and
@@ -63,6 +66,16 @@ pub(in crate::audit) fn validate_marker(
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    // The record binds the latest startup incarnation before it.
+    let later_incarnations: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE kind=?1 AND seq>?2 AND seq<?3",
+        params![
+            review_authority::INCARNATION_KIND,
+            record.incarnation.seq,
+            stored.seq
+        ],
+        |row| row.get(0),
+    )?;
     let incarnation: Option<(String, String)> = db
         .query_row(
             "SELECT kind,hash FROM events WHERE seq=?1",
@@ -96,6 +109,8 @@ pub(in crate::audit) fn validate_marker(
             && event.command.is_none()
             && event.decision.is_none()
             && event.result.is_none()
+            && later_incarnations == 0
+            && super::native_origin(db)?
             && incarnations.insert(record.incarnation.seq),
         "invalid native execution authority activation"
     );
@@ -119,30 +134,35 @@ fn quiescent(tx: &CheckedTransaction<'_>) -> anyhow::Result<bool> {
     } else {
         0
     };
+    let open_helpers = control::supervision::open_helper_claims(tx)?;
     Ok(usage.held_workers == 0
         && usage.held_cpu_millis == 0
         && usage.held_memory_bytes == 0
         && open_workers == 0
-        && open_steps == 0)
+        && open_steps == 0
+        && open_helpers == 0)
 }
 
-/// Activation record already committed for this startup incarnation.
+/// Sequence of the activation record already committed for this startup
+/// incarnation, if any.
 fn recorded_for(
     tx: &CheckedTransaction<'_>,
     incarnation: &AuthorityReceiptV1,
-) -> anyhow::Result<bool> {
-    let mut statement = tx.prepare("SELECT payload FROM events WHERE kind=?1 ORDER BY seq")?;
-    let payloads = statement
-        .query_map([ACTIVATION_KIND], |row| row.get::<_, String>(0))?
+) -> anyhow::Result<Option<i64>> {
+    let mut statement = tx.prepare("SELECT seq,payload FROM events WHERE kind=?1 ORDER BY seq")?;
+    let rows = statement
+        .query_map([ACTIVATION_KIND], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for payload in payloads {
+    for (seq, payload) in rows {
         let event: Event = serde_json::from_str(&payload)?;
         let record: ActivationV1 = serde_json::from_value(event.data)?;
         if record.incarnation == *incarnation {
-            return Ok(true);
+            return Ok(Some(seq));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -187,10 +207,10 @@ impl Store {
             .incarnation_receipt()
             .cloned()
             .context("native activation requires the startup incarnation")?;
-        let seq = if recorded_for(&tx, &incarnation)? {
+        let seq = if let Some(seq) = recorded_for(&tx, &incarnation)? {
             // A commit whose publication failed: the record stands, only the
             // lease is published again from a new committed transaction.
-            audit_head(&tx)?.0
+            seq
         } else {
             let (previous_seq, previous_hash) = audit_head(&tx)?;
             let control_namespace_uuid = tx.query_row(

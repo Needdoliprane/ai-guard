@@ -790,6 +790,9 @@ impl Store {
             &request.operation_id,
             &input_hash,
             cleanup,
+            // G11 F: a new effect needs an active execution authority;
+            // cleanup of issued effects stays open.
+            !cleanup,
             |tx, intent, state, steps, at| {
                 require(request.reservation_input_hash == intent.input_hash(&self.tenant_id)?)?;
                 // R7: a new effect needs an activation of this exact authority.
@@ -866,6 +869,7 @@ impl Store {
             &result.operation_id,
             &input_hash,
             true,
+            false,
             |tx, _, state, steps, _| {
             let step = steps
                 .iter()
@@ -935,6 +939,7 @@ impl Store {
             &observed.operation_id,
             &input_hash,
             true,
+            false,
             |_, _, state, steps, _| {
                 conflict(
                     pod_uid(state, observed.subject) == Some(observed.pod_uid.as_str())
@@ -997,6 +1002,7 @@ impl Store {
             &settlement.operation_id,
             &input_hash,
             true,
+            false,
             |_, intent, state, steps, _| {
                 require(settlement.reservation_input_hash == intent.input_hash(&self.tenant_id)?)?;
                 conflict(
@@ -1045,7 +1051,7 @@ impl Store {
                 identity,
                 &original.intent,
                 &self.tenant_id,
-                true,
+                matches!(scope, SessionScope::Unscoped),
                 clock.at(),
             )?;
             Ok(load_state(tx, reservation_id)?
@@ -1067,6 +1073,7 @@ impl Store {
         operation_id: &str,
         input_hash: &str,
         successor_allowed: bool,
+        requires_active: bool,
         decide: impl FnOnce(
             &Connection,
             &KubernetesSessionReservationIntentV2,
@@ -1081,6 +1088,9 @@ impl Store {
             }
             let (_, original) = replay::reservation(tx, reservation_id, &self.tenant_id)?;
             let intent = original.intent.clone();
+            // Successor recovery is not on the owned port: the owned scope
+            // always requires the reservation's own incarnation and authority.
+            let successor_allowed = successor_allowed && matches!(scope, SessionScope::Unscoped);
             let broker = authorization::current(
                 tx,
                 identity,
@@ -1109,6 +1119,12 @@ impl Store {
                 &self.tenant_id,
             )? {
                 return Ok((stored, record, true, namespace));
+            }
+            // An exact replay keeps its receipt; anything new that may start
+            // or move a workload needs the source's active execution authority.
+            // The unscoped Legacy entries keep their behaviour until removed.
+            if requires_active && matches!(scope, SessionScope::Owned(_)) && !tx.lease.active {
+                return Err(Failure::SupervisionInactive.into());
             }
             let steps = load_steps(tx, reservation_id)?;
             let (change, post_state) = decide(tx, &intent, &state, &steps, clock.at())?;
