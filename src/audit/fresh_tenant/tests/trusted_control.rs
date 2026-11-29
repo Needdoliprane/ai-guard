@@ -11,7 +11,6 @@ use crate::identity::{
 use crate::model::Event;
 use anyhow::Context;
 use rusqlite::{Connection, OpenFlags, params};
-use std::path::Path;
 use uuid::Uuid;
 
 fn account(namespace: &str) -> IdentityChangeV1 {
@@ -46,11 +45,10 @@ fn legacy_runner() -> PrincipalRefV1 {
     }
 }
 
-fn head(path: &Path) -> anyhow::Result<(i64, i64)> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+/// Read through the Store's own connection: a second SQLite handle on the
+/// file while the owned startup holds it would disturb the owner itself.
+fn head(store: &Store) -> anyhow::Result<(i64, i64)> {
+    let db = store.db.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
     Ok(db.query_row(
         "SELECT max(seq),(SELECT count(*) FROM identity_operations) FROM events",
         [],
@@ -79,7 +77,7 @@ fn native_identity_writes_admit_only_the_installer_of_this_installation() -> any
             let epoch = opened.owner.try_write_epoch()?;
             store.mutate_identity_scoped(&epoch, &token, &mutation(actor, change))
         };
-    let before = head(&path)?;
+    let before = head(store)?;
     for (case, actor, change) in [
         ("legacy runner", legacy_runner(), account(&namespace)),
         (
@@ -97,12 +95,12 @@ fn native_identity_writes_admit_only_the_installer_of_this_installation() -> any
             .err()
             .with_context(|| format!("{case} was admitted on a native Store"))?;
         assert!(permission_denied(&error), "{case}: {error:#}");
-        assert_eq!(head(&path)?, before, "{case} changed the audit head");
+        assert_eq!(head(store)?, before, "{case} changed the audit head");
     }
     let installer =
         PrincipalRefV1::trusted_control(installation, TrustedControlComponentV1::Installer);
     let receipt = write(installer.clone(), account(&namespace))?;
-    let after = head(&path)?;
+    let after = head(store)?;
     assert!(receipt.audit_seq > before.0 && after.0 >= receipt.audit_seq);
     assert_eq!(after.1, before.1 + 1);
     drop(opened);
