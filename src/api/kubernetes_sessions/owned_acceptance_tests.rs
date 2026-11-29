@@ -278,13 +278,14 @@ impl Chain<'_> {
 }
 
 #[tokio::test]
-async fn owned_port_holds_quota_after_declared_exit_and_settles_one_attempt_exactly_once() {
-    let served = serve().await.unwrap();
+async fn owned_port_holds_quota_after_declared_exit_and_settles_one_attempt_exactly_once()
+-> anyhow::Result<()> {
+    let served = serve().await?;
     let client = &served.client;
     let intent = &served.intent;
-    let reserved = client.reserve(intent).await.unwrap();
+    let reserved = client.reserve(intent).await?;
     assert!(!reserved.replayed && reserved.snapshot.state.quota_held);
-    client.confirm(intent).await.unwrap();
+    client.confirm(intent).await?;
     assert_eq!(durable(&served.database).unwrap().1, 1);
 
     let mut chain = Chain {
@@ -450,6 +451,7 @@ async fn owned_port_holds_quota_after_declared_exit_and_settles_one_attempt_exac
         SessionControlErrorV2::Forbidden
     );
     assert_eq!(durable(&served.database).unwrap(), after);
+    Ok(())
 }
 
 mod driver {
@@ -505,16 +507,17 @@ mod driver {
     }
 
     #[tokio::test]
-    async fn owned_driver_creates_and_releases_one_pod_then_settles_its_observed_end_once() {
+    async fn owned_driver_creates_and_releases_one_pod_then_settles_its_observed_end_once()
+    -> anyhow::Result<()> {
         let peer = SessionTestPeer::start().await;
         let ca = PrivateFile::open(peer.ca(), 64 * 1024).unwrap();
         let trust = ca.digest().to_owned();
         let authority = fixture::authority(peer.endpoint(), &trust).unwrap();
-        let served = serve_for(Some(authority)).await.unwrap();
+        let served = serve_for(Some(authority)).await?;
         let client = &served.client;
         let intent = &served.intent;
-        client.reserve(intent).await.unwrap();
-        let confirmed = client.confirm(intent).await.unwrap();
+        client.reserve(intent).await?;
+        let confirmed = client.confirm(intent).await?;
 
         // Local preparation of the confirmed reservation, then the workspace
         // claim step recorded through the owned ledger (its PVC is a fixture).
@@ -698,5 +701,6 @@ mod driver {
             SessionDriverErrorV2::Control(SessionControlErrorV2::Conflict)
         );
         assert_eq!(effects(), ["POST", "PATCH", "PATCH"]);
+        Ok(())
     }
 }
