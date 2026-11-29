@@ -1,5 +1,24 @@
 # Synthèse courante — 29 novembre 2026
 
+Sur le candidat d’intégration, le profil CLI OIDC et l’intention
+éphémère utilisent l’epoch Auth5 du propriétaire courant. Le test
+du routeur après préparation SQLite neuve et réouverture passe sur
+`8da66068`. L’admission après preuve de l’IdP reste ouverte.
+[Validation Auth5](VALIDATION.md#29-novembre-2026--profil-cli-et-intention-native-auth5).
+
+Le contrôle de cohérence MySQL History vérifie la référence de
+l’incarnation Review dans le journal du tenant. Le sélecteur
+exact passe sur `203da743` avec des lignes synthétiques. La recette
+physique TLS/mTLS et l’usage par le gateway ont leurs propres preuves.
+[Validation History](VALIDATION.md#29-novembre-2026--validation-de-la-référence-review-dans-mysql-history).
+
+Sur Docker Desktop ARM64, le CSI épinglé est inscrit, les 88 revues
+RBAC concordent et un PVC jetable ReadWriteOncePod est provisionné
+puis retiré. La recette locale garde son pilote, sa classe et ses
+namespaces. G11 attend la preuve d’exécution du produit sous identité
+broker et l’application réseau sur le périmètre de la session.
+[Préparation Kubernetes locale](VALIDATION.md#29-novembre-2026--prérequis-de-la-recette-kubernetes-locale).
+
 Sur `d1bac22b`, le Journal passe cinq sélecteurs du vrai gateway
 Rust et le rejeu d’une réponse paginée et de refus dans le client
 TypeScript. Les sept tests de notices et de gardes de publication
