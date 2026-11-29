@@ -547,7 +547,7 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             .await
             .map_err(driver_error);
         witness_lock.release(&mut witness).await?;
-        let mut expected = before;
+        let mut expected = before.clone();
         expected.7 = Some(2);
         expected.8 = Some(anchor_hash.as_bytes().to_vec());
         expected.9 = 1;
