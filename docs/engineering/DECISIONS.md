@@ -148,6 +148,16 @@ redémarrage du gateway, une session OIDC non réadmise ne permet plus
 d'effet (fail-closed). Pour une identité locale, l'appartenance et le
 contexte personnel courants s'appliquent seuls.
 
+Décision du mainteneur, le même jour, sur l'intégrité à l'ouverture d'une
+base de tenant (SQLite ou MySQL) : chaque ouverture revérifie toute la
+chaîne avant tout effet, sans témoin de tête vérifiée conservé hors de la
+base. Le nombre de passages complets est réduit (une ou deux par
+ouverture, hors de tout epoch) sans changer cette garantie ; aucune
+vérification complète n'est tenue sous l'epoch d'écriture. Le coût
+d'ouverture croît donc avec la taille de la base. La détection d'une copie
+plus ancienne restaurée ou d'une troncature cohérente reste hors périmètre
+de la V1 et figure comme limite publiée.
+
 La coordination passe à Claude Code seul, à la demande du mainteneur,
 qui arrête Codex. Les worktrees et branches de Codex sont repris à
 partir de leur état Git.
