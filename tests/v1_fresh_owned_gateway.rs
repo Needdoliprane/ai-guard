@@ -45,7 +45,6 @@ struct Installation {
     tenant_id: String,
     tenants_file: PathBuf,
     human_sources_manifest: PathBuf,
-    human_credentials_envelope: PathBuf,
     human_control_config_revision: u64,
     initial_operator: InitialOperator,
 }
@@ -240,8 +239,6 @@ impl Gateway {
             .arg(&installation.tenants_file)
             .arg("--human-sources-manifest")
             .arg(&installation.human_sources_manifest)
-            .arg("--human-credentials-envelope")
-            .arg(&installation.human_credentials_envelope)
             .arg("--human-control-config-revision")
             .arg(installation.human_control_config_revision.to_string())
             .arg("--policy")
@@ -530,10 +527,13 @@ async fn fresh_owned_gateway_reopens_the_audited_local_operator() -> Result<()> 
     ensure!(installation.version == 1 && installation.state == "initialized");
     ensure!(installation.tenant_id == TENANT && installation.human_control_config_revision == 1);
     ensure!(installation.tenants_file == directory.join("tenants.json"));
-    ensure!(
-        installation.human_credentials_envelope == directory.join("technical-credentials.json")
-    );
     ensure!(installation.human_sources_manifest == directory.join("closure/manifest.json"));
+    for absent in ["runner.token", "viewer.token", "technical-credentials.json"] {
+        ensure!(
+            !directory.join(absent).exists(),
+            "native initialization must not create legacy file {absent}"
+        );
+    }
     let operator = &installation.initial_operator;
     ensure!(operator.capabilities == ADMINISTRATOR);
     let operator_dir = directory.join("closure/initial-operator");
@@ -630,10 +630,9 @@ async fn verify_reopened_audit(
         serde_json::from_slice(&fs::read(&installation.tenants_file)?)?;
     let tenant = &registry["tenants"][0];
     ensure!(tenant["tenant_id"] == TENANT);
-    let viewer = Path::new(
-        tenant["viewer_token_file"]
-            .as_str()
-            .context("missing viewer file")?,
+    ensure!(
+        tenant.get("runner_token_file").is_none() && tenant.get("viewer_token_file").is_none(),
+        "owned tenants.json must not declare legacy runner/viewer token files"
     );
     let (head, hash, stored, capability, segments): (i64, String, i64, bool, i64) =
         readonly(database)?.query_row(
@@ -659,10 +658,10 @@ async fn verify_reopened_audit(
                     "verify-audit",
                     "--gateway",
                     &gateway.origin,
-                    "--viewer-token-file",
+                    "--credential-file",
                 ])
-                .arg(viewer),
-            "verify the reopened Store15 audit with its viewer",
+                .arg(&installation.initial_operator.credential_file),
+            "verify the reopened Store15 audit with nominative operator credential",
         )
         .await?,
     )?;
@@ -674,41 +673,68 @@ async fn verify_reopened_audit(
             && report["stored_events"] == stored
             && report["retention"]["capability"] == capability
             && report["retention"]["segments"] == segments,
-        "the viewer report differs from the reopened tenant audit"
+        "the nominative integrity report differs from the reopened tenant audit"
+    );
+    // Removed --viewer-token-file flag must fail closed explicitly.
+    let refused_cli = cli()
+        .args([
+            "verify-audit",
+            "--gateway",
+            &gateway.origin,
+            "--viewer-token-file",
+        ])
+        .arg(&installation.initial_operator.credential_file)
+        .output()
+        .await?;
+    ensure!(
+        !refused_cli.status.success(),
+        "verify-audit --viewer-token-file must fail closed"
     );
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()?;
-    let uri = format!("{}/api/integrity", gateway.origin);
-    let viewer_token = fs::read_to_string(viewer)?;
-    let wrong_scope = http
-        .get(&uri)
-        .query(&[("tenant_id", "tenant-b")])
-        .bearer_auth(&viewer_token)
+    let operator_token = fs::read_to_string(&installation.initial_operator.credential_file)?;
+    // Legacy viewer integrity endpoints are closed fail-closed on owned gateways.
+    for legacy in ["/api/integrity", "/api/v1/integrity"] {
+        let uri = format!("{}{legacy}", gateway.origin);
+        let response = http.get(&uri).bearer_auth(&operator_token).send().await?;
+        ensure!(
+            response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "legacy {legacy} must be closed on owned gateway"
+        );
+    }
+    // Nominative integrity route requires authentication + Administration context.
+    let admin_uri = format!("{}/api/v1/human/admin/integrity", gateway.origin);
+    let unauth = http.get(&admin_uri).send().await?;
+    ensure!(unauth.status() == reqwest::StatusCode::UNAUTHORIZED);
+    let no_context = http
+        .get(&admin_uri)
+        .bearer_auth(&operator_token)
         .send()
         .await?;
-    ensure!(wrong_scope.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    let human = http
-        .get(&uri)
-        .bearer_auth(fs::read_to_string(
-            &installation.initial_operator.credential_file,
-        )?)
+    ensure!(no_context.status() == reqwest::StatusCode::FORBIDDEN);
+    let identity =
+        operator_identity(gateway, &installation.initial_operator.credential_file).await?;
+    let personal = identity
+        .contexts
+        .iter()
+        .find(|context| context.mode == ContextModeV1::Personal)
+        .context("missing personal context")?;
+    let personal_refused = http
+        .get(&admin_uri)
+        .bearer_auth(&operator_token)
+        .header("x-aiguard-context", &personal.id)
         .send()
         .await?;
-    ensure!(human.status() == reqwest::StatusCode::UNAUTHORIZED);
-    let runner_file = tenant["runner_token_file"]
-        .as_str()
-        .context("missing runner file")?;
-    let runner = http
-        .get(&uri)
-        .bearer_auth(fs::read_to_string(runner_file)?)
+    ensure!(personal_refused.status() == reqwest::StatusCode::FORBIDDEN);
+    let head_refused = http
+        .head(&admin_uri)
+        .bearer_auth(&operator_token)
         .send()
         .await?;
-    ensure!(runner.status() == reqwest::StatusCode::FORBIDDEN);
-    let head = http.head(&uri).bearer_auth(&viewer_token).send().await?;
-    ensure!(head.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    ensure!(head_refused.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
 }
 

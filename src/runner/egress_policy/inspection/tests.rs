@@ -17,7 +17,8 @@ use std::time::Duration;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspection_sdk_uses_actual_reserved_owned15_metadata_and_closed_role_errors() {
     let mut fixture = Store::owned_control_fixture_for_test(15);
-    let (bundle, credentials, tokens) = fixture.take_startup();
+    let operator = fixture.operator_token().to_owned();
+    let bundle = fixture.take_startup();
     let namespace = bundle
         .owner
         .closure()
@@ -29,8 +30,6 @@ async fn inspection_sdk_uses_actual_reserved_owned15_metadata_and_closed_role_er
         .to_string();
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),
@@ -47,18 +46,35 @@ async fn inspection_sdk_uses_actual_reserved_owned15_metadata_and_closed_role_er
             })
             .await
     });
-    let client = AuditClient::new(&origin, "synthetic-A-runner").unwrap();
+    let client = AuditClient::new(&origin, &operator).unwrap();
     let exercised = std::panic::AssertUnwindSafe(async {
-        assert_eq!(
-            client
-                .control_supervision_identity()
-                .await
-                .unwrap()
-                .schema_version,
-            15
-        );
+        let identity = client.human_identity().await.unwrap();
+        let context_id = AuditClient::select_admin_context(
+            &identity,
+            Some("A"),
+            None,
+            &[
+                crate::identity::HumanCapabilityV1::ApproveEgress,
+                crate::identity::HumanCapabilityV1::ReadTenantMetadata,
+            ],
+        )
+        .unwrap()
+        .id
+        .clone();
+        let personal_id = identity
+            .contexts
+            .iter()
+            .find(|ctx| {
+                ctx.tenant_id == "A" && ctx.mode == crate::identity::ContextModeV1::Personal
+            })
+            .unwrap()
+            .id
+            .clone();
         let request = EgressPolicyInspectionRequestV1::new(EgressPolicySelectorV1::Tenant).unwrap();
-        let observation = client.egress_inspect_policy(&request).await.unwrap();
+        let observation = client
+            .egress_inspect_policy(&context_id, &request)
+            .await
+            .unwrap();
         assert_eq!(observation.scope().tenant_id(), "A");
         assert_eq!(observation.scope().control_namespace_uuid(), namespace);
         assert_eq!(*observation.head(), EgressPolicyObservedHeadV1::Absent);
@@ -73,10 +89,20 @@ async fn inspection_sdk_uses_actual_reserved_owned15_metadata_and_closed_role_er
                 .unwrap(),
             observation
         );
+        assert_eq!(
+            client
+                .egress_inspect_policy(&personal_id, &request)
+                .await
+                .unwrap_err(),
+            E::Forbidden
+        );
         let denied = AuditClient::new(&origin, "synthetic-A-viewer").unwrap();
         assert_eq!(
-            denied.egress_inspect_policy(&request).await.unwrap_err(),
-            E::Forbidden
+            denied
+                .egress_inspect_policy(&context_id, &request)
+                .await
+                .unwrap_err(),
+            E::Unauthenticated
         );
     })
     .catch_unwind()
@@ -248,7 +274,10 @@ async fn inspection_sdk_rejects_invalid_wire_once_without_fallback_or_remote_tex
         ];
         for (index, failure) in expected.into_iter().enumerate() {
             assert_eq!(
-                client.egress_inspect_policy(&request).await.unwrap_err(),
+                client
+                    .egress_inspect_policy("synthetic-context-id", &request)
+                    .await
+                    .unwrap_err(),
                 failure
             );
             assert_eq!(seen.lock().unwrap().len(), index + 1);
@@ -256,7 +285,7 @@ async fn inspection_sdk_rejects_invalid_wire_once_without_fallback_or_remote_tex
         assert!(replies.lock().unwrap().is_empty());
         for (method, path, authorization, body) in seen.lock().unwrap().iter() {
             assert_eq!(*method, reqwest::Method::POST);
-            assert_eq!(path, "/control/api/v1/egress/policies/inspect");
+            assert_eq!(path, "/api/v1/egress/policies/inspect");
             assert_eq!(authorization, "Bearer synthetic-inspection-secret");
             assert_eq!(body, &request.canonical_bytes().unwrap());
         }

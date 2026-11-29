@@ -19,14 +19,14 @@ const BINDING_DOMAIN: &str = "ai-guard:fresh-tenant-storage:v1";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum FreshTenantProfile {
+pub enum FreshTenantProfile {
     #[default]
     Store15,
     Store16(Source16EgressLimitsV1),
 }
 
 impl FreshTenantProfile {
-    fn format(self) -> u32 {
+    pub(crate) fn format(self) -> u32 {
         match self {
             Self::Store15 => 15,
             Self::Store16(_) => 16,

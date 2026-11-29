@@ -217,9 +217,28 @@ impl EgressPolicyInspectionV1 {
         session_resource: EgressPolicyObservedSessionResourceV1,
         observed_at: String,
     ) -> Result<Self> {
+        Self::observed_for_format(
+            15,
+            scope,
+            selector,
+            head,
+            tenant_ceiling,
+            session_resource,
+            observed_at,
+        )
+    }
+    pub(crate) fn observed_for_format(
+        schema_version: u32,
+        scope: EgressPolicyExpectedScopeV1,
+        selector: EgressPolicySelectorV1,
+        head: EgressPolicyObservedHeadV1,
+        tenant_ceiling: EgressPolicyObservedCeilingV1,
+        session_resource: EgressPolicyObservedSessionResourceV1,
+        observed_at: String,
+    ) -> Result<Self> {
         let value = Self {
             version: 1,
-            schema_version: 15,
+            schema_version,
             scope,
             selector,
             head,
@@ -231,6 +250,9 @@ impl EgressPolicyInspectionV1 {
         };
         value.validate()?;
         Ok(value)
+    }
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
     }
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > RECEIPT_BYTES {
@@ -245,7 +267,9 @@ impl EgressPolicyInspectionV1 {
     }
     fn validate(&self) -> Result<()> {
         let shape = (|| {
-            require(self.version == 1 && self.schema_version == 15 && self.historical)?;
+            require(
+                self.version == 1 && matches!(self.schema_version, 15 | 16) && self.historical,
+            )?;
             self.scope.validate()?;
             self.selector.validate().map_err(|_| E::InvalidRequest)?;
             self.head.validate()?;

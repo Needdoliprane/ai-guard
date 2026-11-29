@@ -56,7 +56,8 @@ impl Store {
             return Err(IdentityFailureV1::MigrationRequired.into());
         }
         let store_format: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let declared_runtime_kinds = if (6..=15).contains(&store_format) {
+        let inherited = super::fresh_tenant::inherited_format(tx)?;
+        let declared_runtime_kinds = if (6..=15).contains(&inherited) {
             let mut statement = tx.prepare(
                 "SELECT DISTINCT runtime_kind FROM broker_registry_authorities ORDER BY runtime_kind",
             )?;

@@ -313,10 +313,10 @@ mod native_oidc {
         use HumanConfigurationFileKindV1::*;
         let expected = [
             (ControlConfiguration, "tenants.json"),
-            (TechnicalCredentials, "technical-credentials.json"),
             (OidcConfiguration, "oidc.json"),
             (OidcTrustBundle, "ca-bundle.pem"),
         ];
+        assert!(!root.join("technical-credentials.json").try_exists()?);
         assert_eq!(closure.configuration.files.len(), expected.len());
         let mut files = BTreeMap::new();
         for (binding, (kind, name)) in closure.configuration.files.iter().zip(expected) {
@@ -367,28 +367,12 @@ mod native_oidc {
             closure.configuration.public_config_digest,
             public_control_digest_v1(&public)?
         );
-        let mut credentials = Vec::new();
         for tenant in &input.tenants {
             let directory = root.join("tenants").join(&tenant.tenant_id);
-            let runner = parse_private_token_file(&fs::read(directory.join("runner"))?)?;
-            let viewer = parse_private_token_file(&fs::read(directory.join("viewer"))?)?;
-            credentials.push((tenant.tenant_id.as_str(), runner, viewer));
+            assert!(!directory.join("runner").try_exists()?);
+            assert!(!directory.join("viewer").try_exists()?);
         }
-        let tuples: Vec<_> = credentials
-            .iter()
-            .map(|(tenant, runner, viewer)| (*tenant, runner.as_str(), viewer.as_str()))
-            .collect();
-        crate::api::validate_owned_technical_credentials_configuration(
-            files[&TechnicalCredentials].bytes(),
-            closure,
-            &tuples,
-        )?;
-        let redactor = Redactor::new(
-            credentials
-                .into_iter()
-                .flat_map(|(_, runner, viewer)| [runner, viewer])
-                .collect(),
-        );
+        let redactor = Redactor::new(vec![]);
         let sources = closure
             .sources
             .iter()
@@ -987,18 +971,18 @@ mod native_oidc {
             "secret-material.json",
             "completion.json",
             "tenants.json",
-            "technical-credentials.json",
             "oidc.json",
             "ca-bundle.pem",
             "authentication.sqlite",
         ] {
             files.push(root.join(name));
         }
+        assert!(!root.join("technical-credentials.json").try_exists()?);
         for tenant in &input.tenants {
             let directory = root.join("tenants").join(&tenant.tenant_id);
-            for name in ["runner", "viewer", "audit.sqlite"] {
-                files.push(directory.join(name));
-            }
+            assert!(!directory.join("runner").try_exists()?);
+            assert!(!directory.join("viewer").try_exists()?);
+            files.push(directory.join("audit.sqlite"));
         }
         let mut before = Vec::new();
         for path in files {

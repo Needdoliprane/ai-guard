@@ -3,7 +3,6 @@
 #![allow(dead_code)]
 use super::*;
 use crate::{
-    api::AuthenticatedReviewRunnerCredential,
     egress::{Authority, EgressPolicyV1, EgressTransport, PolicyLimits},
     human_authority::{HumanSourcesWriteEpoch, OwnedSourceToken},
 };
@@ -23,9 +22,7 @@ mod inspection;
 mod replay;
 pub(super) use inspection::require_inspection_format;
 use replay::*;
-pub(super) use replay::{
-    emission_policy_receipts_at, marker, policy_context_unavailable_at, validate,
-};
+pub(super) use replay::{emission_policy_receipts_at, marker, validate};
 mod mutation;
 pub(super) use mutation::TerminalReservation;
 mod migration;

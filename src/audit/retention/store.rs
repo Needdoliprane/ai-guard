@@ -19,14 +19,15 @@ use super::{
     snapshot::{self, SnapshotFold},
 };
 use crate::{
-    api::AuthenticatedAuditViewer,
     audit::review_authority::ReviewAuthorityFailure,
     audit::{
         HumanSourceAccess, Integrity, Store, StoreOperationClass, audit_head, capacity, control,
         fresh_tenant, validate_schema,
     },
     broker_registry::{format_time, parse_time},
+    identity::{AuthorizedScopeV1, ContextModeV1, HumanCapabilityV1, IdentityFailureV1},
     model::{Event, event_kind_in_namespace},
+    redaction::Redactor,
 };
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -1523,25 +1524,41 @@ impl Store {
         })
     }
 
-    /// Read the verified head and its retention accounting from the same owned snapshot.
+    /// Read the verified head and its retention accounting from the same owned
+    /// snapshot for a nominative administrator holding `ReadTenantMetadata`.
+    /// Admits both native Store15 and Store16.
     pub(crate) fn owned_audit_integrity(
         &self,
         access: &HumanSourceAccess<'_>,
-        viewer: &AuthenticatedAuditViewer<'_>,
+        scope: &AuthorizedScopeV1,
+        transient: &Redactor,
     ) -> anyhow::Result<OwnedAuditIntegrity> {
         let HumanSourceAccess::Read { source, .. } = access else {
             return Err(ReviewAuthorityFailure::Required.into());
         };
         let descriptor = source.descriptor();
         anyhow::ensure!(
-            descriptor.required_format == 15 && viewer.matches(self.tenant_id(), source),
+            matches!(descriptor.required_format, 15 | 16)
+                && descriptor.tenant_id.as_deref() == Some(self.tenant_id()),
             ReviewAuthorityFailure::Required
         );
         self.with_modern_read(access, |tx| {
+            anyhow::ensure!(
+                fresh_tenant::inherited_format(tx)? == 15,
+                ReviewAuthorityFailure::Required
+            );
+            crate::audit::identity::require_human_read(tx)?;
+            let current =
+                crate::audit::identity::revalidate_scope_checked(tx, scope, self.tenant_id())?;
+            if current.mode() != ContextModeV1::Administration
+                || !current.has_capability(HumanCapabilityV1::ReadTenantMetadata)
+            {
+                return Err(IdentityFailureV1::PermissionDenied.into());
+            }
             // The checked transaction verifies the source, retained prefix and any
             // changes since its last validated chain before exposing this head.
             let (head, head_hash) = audit_head(tx)?;
-            Ok(OwnedAuditIntegrity {
+            let report = OwnedAuditIntegrity {
                 tenant_id: self.tenant_id().to_owned(),
                 integrity: Integrity {
                     valid: true,
@@ -1551,7 +1568,14 @@ impl Store {
                 },
                 stored_events: ledger::stored_events(tx, head)?,
                 retention: ledger_of(tx)?,
-            })
+            };
+            let redactor = self.redactor.union(transient);
+            let value = serde_json::to_value(&report)?;
+            anyhow::ensure!(
+                redactor.value(&value) == value,
+                "owned integrity report requires redaction"
+            );
+            Ok(report)
         })
     }
 

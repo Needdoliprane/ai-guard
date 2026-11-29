@@ -505,7 +505,7 @@ fn the_launch_component_writes_only_an_initial_session_grant() -> anyhow::Result
 #[test]
 fn converted_store15_keeps_legacy_control_and_refuses_trusted_control() -> anyhow::Result<()> {
     let mut fixture = Store::owned_control_fixture_for_test(15);
-    let (bundle, _, _) = fixture.take_startup();
+    let bundle = fixture.take_startup();
     let installation = bundle.owner.closure().installation_id;
     let (source_id, namespace) = bundle
         .owner

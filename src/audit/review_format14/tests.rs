@@ -115,26 +115,14 @@ impl Fixture {
         let control = config_parent
             .persistent_create("control.json", b"synthetic private control configuration")
             .unwrap();
-        let credentials = config_parent
-            .persistent_create(
-                "credentials.json",
-                b"synthetic private credential reference",
-            )
-            .unwrap();
         let configuration = HumanAuthorityConfigurationV1 {
             control_config_revision: 1,
             public_config_digest: "ac".repeat(32),
             oidc: None,
-            files: vec![
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                    storage_binding: binding(&config_parent, "control.json"),
-                },
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                    storage_binding: binding(&config_parent, "credentials.json"),
-                },
-            ],
+            files: vec![HumanConfigurationFileV1 {
+                kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                storage_binding: binding(&config_parent, "control.json"),
+            }],
         };
         let plan = HumanSourcesMaintenancePlanV1 {
             version: 1,
@@ -159,13 +147,7 @@ impl Fixture {
             source,
             plan,
             plan_file,
-            config_files: vec![
-                (HumanConfigurationFileKindV1::ControlConfiguration, control),
-                (
-                    HumanConfigurationFileKindV1::TechnicalCredentials,
-                    credentials,
-                ),
-            ],
+            config_files: vec![(HumanConfigurationFileKindV1::ControlConfiguration, control)],
         }
     }
 
@@ -472,83 +454,6 @@ fn prepared_format13_backup_resumes_without_rewriting_then_installs_once() {
         tx.commit().unwrap();
     }
     complete_replay(&fixture.reopen()).unwrap();
-}
-
-#[test]
-fn binding_marker_dispatch_uses_the_closed_record_and_exact_envelope() {
-    use crate::control::review_binding::{ReviewBindingSnapshotV1, tests::provision};
-    let command = provision();
-    let snapshot = ReviewBindingSnapshotV1 {
-        version: 1,
-        binding: command.binding.clone(),
-        policy: command.policy.clone(),
-        binding_digest: command.binding.digest().unwrap(),
-        policy_digest: command.policy.digest().unwrap(),
-    };
-    let mut event = Event::new("control.review_binding.provisioned");
-    event.id = command.operation_id.clone();
-    event.coverage = "native".into();
-    event.data = serde_json::json!({
-        "version":1,
-        "authority_source_id":Uuid::from_u128(40).to_string(),
-        "owner_incarnation":Uuid::from_u128(41).to_string(),
-        "input_hash":command.input_hash().unwrap(),
-        "previous_revision":0,
-        "change":{"action":"provision","command":command},
-        "snapshot":snapshot,
-    });
-    // This is a descriptive decoder fixture, never a runtime ownership proof.
-    review_binding::marker(&event, "tenant-A").unwrap();
-    assert!(review_binding::marker(&event, "tenant-B").is_err());
-    for changed in [
-        {
-            let mut e = event.clone();
-            e.kind = "control.review_binding.unknown".into();
-            e
-        },
-        {
-            let mut e = event.clone();
-            e.kind = "control.review_binding.revoked".into();
-            e
-        },
-        {
-            let mut e = event.clone();
-            e.id = Uuid::new_v4().to_string();
-            e
-        },
-        {
-            let mut e = event.clone();
-            e.source = "worker".into();
-            e
-        },
-        {
-            let mut e = event.clone();
-            e.coverage = "observed".into();
-            e
-        },
-        {
-            let mut e = event.clone();
-            e.session_id = Some(Uuid::new_v4().to_string());
-            e
-        },
-        {
-            let mut e = event.clone();
-            e.data["unexpected"] = serde_json::json!(true);
-            e
-        },
-        {
-            let mut e = event.clone();
-            e.data["change"]["action"] = serde_json::json!("unknown");
-            e
-        },
-        {
-            let mut e = event.clone();
-            e.data["input_hash"] = serde_json::json!("00".repeat(32));
-            e
-        },
-    ] {
-        assert!(review_binding::marker(&changed, "tenant-A").is_err());
-    }
 }
 
 #[test]

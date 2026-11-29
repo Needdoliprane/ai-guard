@@ -13,11 +13,9 @@ async fn body_json(response: Response) -> Value {
 #[tokio::test]
 async fn owned_build_status_is_public_without_store_work_and_is_not_health() {
     let fixture = crate::human_authority::migration::tests::Fixture::new_owned();
-    let (bundle, credentials, tokens) = fixture.owned_startup();
+    let bundle = fixture.owned_startup();
     let mut state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),

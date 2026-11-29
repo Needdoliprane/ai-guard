@@ -130,8 +130,8 @@ struct GatewayArgs {
     /// Existing private closure manifest; never creates or migrates a source.
     #[arg(long, requires = "tenants_file")]
     human_sources_manifest: Option<PathBuf>,
-    /// Existing private technical credential envelope, matching tenant tokens.
-    #[arg(long, requires = "human_sources_manifest")]
+    /// Removed legacy technical credential envelope flag (explicitly refused).
+    #[arg(long, hide = true)]
     human_credentials_envelope: Option<PathBuf>,
     /// Independent positive revision of the retained public control configuration.
     #[arg(long, requires = "human_sources_manifest")]
@@ -170,10 +170,12 @@ struct GatewayArgs {
     initialize_oidc_audit: bool,
     #[arg(long, default_value = ".agentsandbox/audit.sqlite")]
     data: PathBuf,
-    #[arg(long, default_value = ".agentsandbox/secrets/runner")]
-    runner_token_file: PathBuf,
-    #[arg(long, default_value = ".agentsandbox/secrets/viewer")]
-    viewer_token_file: PathBuf,
+    /// Removed legacy shared runner token flag (explicitly refused).
+    #[arg(long, hide = true)]
+    runner_token_file: Option<PathBuf>,
+    /// Removed legacy shared viewer token flag (explicitly refused).
+    #[arg(long, hide = true)]
+    viewer_token_file: Option<PathBuf>,
     #[arg(long, default_value = "policies/default.json")]
     policy: PathBuf,
     #[arg(long, default_value = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG)]
@@ -336,8 +338,8 @@ struct DashboardArgs {
     /// Accept viewer identities of all tenants configured by the gateway.
     #[arg(long, conflicts_with = "viewer_token_file")]
     shared_tenants: bool,
-    /// Restrict presentation to this viewer; defaults to .agentsandbox/secrets/viewer.
-    #[arg(long)]
+    /// Removed legacy shared viewer token flag (explicitly refused).
+    #[arg(long, hide = true)]
     viewer_token_file: Option<PathBuf>,
     #[arg(long, default_value = "front/dist")]
     front_dir: PathBuf,
@@ -545,50 +547,38 @@ fn open_mysql_tenant(
     ))))
 }
 
-fn configured_local_tenant(args: &GatewayArgs) -> Result<gateway_config::ConfiguredTenant> {
-    Ok(gateway_config::ConfiguredTenant {
-        tenant_id: "local".into(),
-        storage: gateway_config::ConfiguredStorage::Sqlite(args.data.clone()),
-        technical: Some(gateway_config::TechnicalTokens {
-            runner_token_file: args.runner_token_file.clone(),
-            viewer_token_file: args.viewer_token_file.clone(),
-            runner_token: read_token(&args.runner_token_file)?,
-            viewer_token: read_token(&args.viewer_token_file)?,
-        }),
-        worker_quota: agentsandbox::control::QuotaPolicyV1 {
-            version: 1,
-            max_active_workers: args.worker_limit,
-            max_cpu_millis: args.worker_cpu_millis,
-            max_memory_bytes: args.worker_memory_bytes,
-            max_timeout_seconds: args.worker_max_seconds,
-        },
-        audit_capacity_policy: args
-            .audit_capacity_file
-            .as_deref()
-            .map(Store::load_capacity_policy)
-            .transpose()?,
-        workload_audit_policy: args
-            .workload_audit_file
-            .as_deref()
-            .map(Store::load_workload_audit_policy)
-            .transpose()?,
-        relay_retention_policy: args
-            .relay_retention_file
-            .as_deref()
-            .map(Store::load_relay_retention_policy)
-            .transpose()?,
-        source16_egress_limits: None,
-        egress_policy: args
-            .egress_policy_file
-            .as_deref()
-            .map(Store::load_egress_policy)
-            .transpose()?,
-        held_create_policy: None,
-        session_reservation_policy: None,
-        session_recovery_policy: None,
-        session_control_recovery_policy: None,
-        session_effect_policy: None,
-    })
+fn validate_removed_gateway_flags(args: &GatewayArgs) -> Result<()> {
+    anyhow::ensure!(
+        args.human_credentials_envelope.is_none(),
+        "--human-credentials-envelope is removed: owned sources no longer use technical runner/viewer credential envelopes"
+    );
+    anyhow::ensure!(
+        args.runner_token_file.is_none(),
+        "--runner-token-file is removed: shared runner technical tokens are forbidden"
+    );
+    anyhow::ensure!(
+        args.viewer_token_file.is_none(),
+        "--viewer-token-file is removed: shared viewer technical tokens are forbidden"
+    );
+    Ok(())
+}
+
+fn validate_dashboard_args(args: &DashboardArgs) -> Result<()> {
+    anyhow::ensure!(
+        args.viewer_token_file.is_none(),
+        "--viewer-token-file is removed: dashboard viewer token login is forbidden; authenticate with a nominative operator identity"
+    );
+    anyhow::ensure!(
+        args.human_source_mode != "owned_sources" || args.shared_tenants,
+        "owned human dashboard requires --shared-tenants; no viewer fallback"
+    );
+    Ok(())
+}
+
+fn configured_local_tenant(_args: &GatewayArgs) -> Result<gateway_config::ConfiguredTenant> {
+    anyhow::bail!(
+        "local shared runner/viewer token mode is removed: configure owned sources with --human-source-mode owned_sources --tenants-file <FILE> --human-sources-manifest <FILE> --human-control-config-revision <N>"
+    )
 }
 
 #[derive(Default)]
@@ -622,7 +612,6 @@ async fn serve_owned_human_gateway(
         args.human_sources_manifest
             .as_deref()
             .context("owned human manifest required")?,
-        args.human_credentials_envelope.as_deref(),
         args.tenants_file
             .as_deref()
             .context("owned human tenant configuration required")?,
@@ -647,32 +636,12 @@ async fn serve_prepared_owned_human_gateway(
     redactor: Redactor,
 ) -> Result<()> {
     let policies = GatewaySessionPolicies::from_tenants(&tenants);
-    // An owned MySQL tenant has no runner/viewer credential.
-    let tokens = tenants
-        .iter()
-        .filter_map(|tenant| {
-            tenant.technical.as_ref().map(|technical| {
-                (
-                    tenant.tenant_id.clone(),
-                    technical.runner_token.clone(),
-                    technical.viewer_token.clone(),
-                )
-            })
-        })
-        .collect();
     let mysql_tenants = tenants
         .iter()
         .filter(|tenant| tenant.storage.is_owned_mysql())
         .map(|tenant| tenant.tenant_id.clone())
         .collect::<Vec<_>>();
-    let mut state = GatewayState::for_owned_human_sources_with_mysql(
-        prepared.bundle,
-        prepared.credentials,
-        tokens,
-        policy,
-        jev,
-        redactor,
-    )?;
+    let mut state = GatewayState::for_owned_human_sources(prepared.bundle, policy, jev, redactor)?;
     // Construction reserves cleanup before any later fallible builder/bind.
     let server = GatewayServer::new_owned(
         state.control_recovery_retirement(),
@@ -808,6 +777,7 @@ async fn run() -> Result<()> {
             .map_err(|_| anyhow::anyhow!("model TLS import refused"))?,
         Command::Gateway(args) => {
             let args = *args;
+            validate_removed_gateway_flags(&args)?;
             gateway_config::validate_human_mode(
                 args.human_source_mode.as_deref().unwrap_or("legacy"),
                 args.human_sources_manifest.as_deref(),
@@ -1182,34 +1152,18 @@ async fn run() -> Result<()> {
         }
         Command::Dashboard(args) => {
             validate_bind(args.listen, args.container_listen)?;
-            anyhow::ensure!(
-                args.human_source_mode != "owned_sources" || args.shared_tenants,
-                "owned human dashboard requires --shared-tenants; no viewer fallback"
-            );
+            validate_dashboard_args(&args)?;
             anyhow::ensure!(
                 args.front_dir.join("index.html").is_file(),
                 "Front absent : exécuter npm ci && npm run build dans front/"
             );
-            let router = if args.shared_tenants {
-                api::dashboard_router_with_human_mode(
-                    &args.upstream,
-                    None,
-                    args.front_dir,
-                    args.oidc_web_origin,
-                    args.human_source_mode == "owned_sources",
-                )?
-            } else {
-                let token_path = args
-                    .viewer_token_file
-                    .unwrap_or_else(|| PathBuf::from(".agentsandbox/secrets/viewer"));
-                api::dashboard_router_with_human_mode(
-                    &args.upstream,
-                    Some(read_token(&token_path)?),
-                    args.front_dir,
-                    args.oidc_web_origin,
-                    args.human_source_mode == "owned_sources",
-                )?
-            };
+            let router = api::dashboard_router_with_human_mode(
+                &args.upstream,
+                None,
+                args.front_dir,
+                args.oidc_web_origin,
+                args.human_source_mode == "owned_sources",
+            )?;
             let shutdown = shutdown_signal()?;
             let listener = tokio::net::TcpListener::bind(args.listen).await?;
             eprintln!(
@@ -1744,7 +1698,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_gateway_accepts_manifest_options_with_compose_binding() {
+    fn owned_gateway_accepts_manifest_options_without_envelope_and_refuses_removed_flags() {
         let args = gateway_arguments(&[
             "--human-source-mode",
             "owned_sources",
@@ -1752,8 +1706,6 @@ mod tests {
             "tenants.json",
             "--human-sources-manifest",
             "manifest.json",
-            "--human-credentials-envelope",
-            "credentials.json",
             "--human-control-config-revision",
             "1",
             "--require-native-compose-binding",
@@ -1763,11 +1715,49 @@ mod tests {
             args.human_sources_manifest.as_deref(),
             Some(Path::new("manifest.json"))
         );
-        assert_eq!(
-            args.human_credentials_envelope.as_deref(),
-            Some(Path::new("credentials.json"))
-        );
+        assert!(args.human_credentials_envelope.is_none());
         assert!(args.require_native_compose_binding);
+        validate_removed_gateway_flags(&args).expect("owned args without envelope must pass");
+
+        for removed in [
+            vec![
+                "--human-source-mode",
+                "owned_sources",
+                "--tenants-file",
+                "tenants.json",
+                "--human-sources-manifest",
+                "manifest.json",
+                "--human-credentials-envelope",
+                "credentials.json",
+                "--human-control-config-revision",
+                "1",
+            ],
+            vec!["--runner-token-file", "runner.token"],
+            vec!["--viewer-token-file", "viewer.token"],
+        ] {
+            let args = gateway_arguments(&removed);
+            assert!(
+                validate_removed_gateway_flags(&args).is_err(),
+                "removed flag must fail closed: {removed:?}"
+            );
+        }
+
+        let dashboard = match Cli::try_parse_from([
+            "agentsandbox",
+            "dashboard",
+            "--viewer-token-file",
+            "viewer.token",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Dashboard(args) => args,
+            _ => unreachable!(),
+        };
+        assert!(
+            validate_dashboard_args(&dashboard).is_err(),
+            "dashboard --viewer-token-file must fail closed"
+        );
     }
 
     fn gateway_arguments(arguments: &[&str]) -> GatewayArgs {

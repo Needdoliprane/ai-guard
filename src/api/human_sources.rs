@@ -5,12 +5,19 @@ use crate::{
         HumanDiscoveryGeneration, HumanDiscoveryStale, HumanSourceAccess, HumanUsageFrameV1,
         HumanUsageStorePageV1, HumanWorkerFrameV1, HumanWorkerStorePageV1,
         authentication::{AuthenticationAudit, AuthenticationSourceAccess},
+        egress::EgressStoreFailure,
+        retention::OwnedAuditIntegrity,
     },
-    control::QuotaPolicyV1,
-    control_fs::PrivateFile,
+    control::{
+        QuotaPolicyV1,
+        egress_policy::{
+            EgressPolicyAdminErrorV1, EgressPolicyInspectionRequestV1, EgressPolicyInspectionV1,
+            EgressPolicyReceiptV1, EgressReplacePolicyRequestV1, EgressRevokePolicyRequestV1,
+        },
+    },
     human_authority::{
-        HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedHumanSources, OwnedSourceToken,
-        startup::HumanOwnedStartupBundle,
+        HumanAuthorityFailure, HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedHumanSources,
+        OwnedSourceToken, startup::HumanOwnedStartupBundle,
     },
     identity::*,
     tenant_store::TenantStore,
@@ -25,9 +32,6 @@ use tokio::sync::Notify;
 mod broker_candidates;
 mod recent;
 
-#[cfg(test)]
-mod owned_policy_cli_tests;
-
 const MAX_CANDIDATES: usize = 65_536;
 const MAX_CANDIDATE_BYTES: usize = 16 * 1024 * 1024;
 const CLOSED: usize = 1usize << (usize::BITS - 1);
@@ -41,7 +45,6 @@ enum Candidate {
     Local(usize),
     /// Historical workload digest of its only retained source by index.
     Workload(usize),
-    Technical,
 }
 #[derive(Default)]
 struct CandidateIndex {
@@ -86,9 +89,6 @@ pub(super) struct OwnedHumanGateway {
     pub(super) sources: Vec<OwnedSourceToken>,
     discovery_generations: Vec<arc_swap::ArcSwap<HumanDiscoveryGeneration>>,
     candidates: CandidateIndex,
-    /// Absent exactly when no tenant has runner/viewer credentials: an owned
-    /// MySQL tenant has none.
-    pub(super) registry: Option<Arc<auth::ReviewCredentialRegistry>>,
     authentication: Option<(Arc<AuthenticationAudit>, OwnedSourceToken)>,
     coverage: AtomicUsize,
     usages: AtomicUsize,
@@ -137,74 +137,6 @@ pub(super) fn unavailable() -> (StatusCode, Json<Value>) {
         "The selected human source coverage is unavailable.",
         "contact_operator",
     )
-}
-
-/// Created only after authenticating the technical viewer against the configuration
-/// checked at startup and revalidated under its own source's read epoch.
-pub(crate) struct AuthenticatedAuditViewer<'a> {
-    tenant_id: &'a str,
-    source: &'a OwnedSourceToken,
-}
-
-impl AuthenticatedAuditViewer<'_> {
-    pub(crate) fn matches(&self, tenant_id: &str, source: &OwnedSourceToken) -> bool {
-        self.tenant_id == tenant_id
-            && self.source.same_owner_and_source(source)
-            && source.descriptor().tenant_id.as_deref() == Some(tenant_id)
-    }
-}
-
-pub(super) async fn viewer_integrity(
-    State(state): State<GatewayState>,
-    headers: HeaderMap,
-) -> ApiResult<Json<crate::audit::retention::OwnedAuditIntegrity>> {
-    let owned = state.owned_human.as_ref().ok_or_else(unavailable)?;
-    let (tenant, binding) = state.control_binding(&headers, false)?;
-    if binding.role != CredentialRole::Viewer {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "Identité de consultation requise.",
-        ));
-    }
-    let token = bearer(&headers).ok_or_else(unavailable)?;
-    let digest = Sha256::digest(token.as_bytes()).into();
-    if !owned.technical_candidate(&digest)? {
-        return Err(unavailable());
-    }
-    let usage = owned.admit()?;
-    let job = owned.clone();
-    let report = store_io::run_retaining(
-        state.io.clone(),
-        Some(tenant.io.clone()),
-        store_io::Lane::Read,
-        true,
-        usage,
-        move || {
-            if !job.technical_candidate(&digest)? {
-                return Err(unavailable());
-            }
-            let store = tenant.store.sqlite_api()?;
-            let source = job
-                .sources
-                .get(binding.tenant_index)
-                .ok_or_else(unavailable)?;
-            if source.descriptor().required_format != 15 {
-                return Err(unavailable());
-            }
-            job.read(binding.tenant_index, store, |access| {
-                let viewer = AuthenticatedAuditViewer {
-                    tenant_id: &tenant.tenant_id,
-                    source,
-                };
-                store.owned_audit_integrity(access, &viewer)
-            })
-        },
-    )
-    .await?;
-    if !owned.healthy() {
-        return Err(unavailable());
-    }
-    Ok(Json(report))
 }
 
 /// Synchronous, post-verification initial admission. The common write epoch
@@ -394,14 +326,10 @@ impl OwnedHumanGateway {
             .local_source(digest)
             .map_err(|_| unavailable())
     }
-    /// Complete startup collision coverage, not a substitute for the live
-    /// registry, source generation or transaction-bound runner binding.
-    pub(super) fn technical_candidate(&self, digest: &[u8; 32]) -> ApiResult<bool> {
-        self.check()?;
-        Ok(matches!(
-            self.candidates.entries.get(digest).map(Vec::as_slice),
-            Some([Candidate::Technical])
-        ))
+    pub(super) fn source_index_for_tenant(&self, tenant_id: &str) -> Option<usize> {
+        self.sources
+            .iter()
+            .position(|source| source.descriptor().tenant_id.as_deref() == Some(tenant_id))
     }
 
     /// Read the expected generation while holding the owner's read or write
@@ -833,6 +761,153 @@ impl OwnedHumanGateway {
             store.modern_human_events(access, scope, filter, after, upper, limit, redactor)
         })
     }
+
+    pub(super) fn audit_integrity(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        redactor: &Redactor,
+    ) -> ApiResult<OwnedAuditIntegrity> {
+        self.read(index, store, |access| {
+            store.owned_audit_integrity(access, scope, redactor)
+        })
+    }
+
+    pub(super) fn egress_inspect_policy(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        request: &EgressPolicyInspectionRequestV1,
+    ) -> Result<EgressPolicyInspectionV1, EgressPolicyAdminErrorV1> {
+        use EgressPolicyAdminErrorV1 as E;
+        self.check().map_err(|_| E::Unavailable)?;
+        let source = self.sources.get(index).ok_or(E::Unavailable)?;
+        let epoch = self.owner.try_read_epoch().map_err(|error| {
+            if matches!(
+                error,
+                HumanAuthorityFailure::OwnerInvalid
+                    | HumanAuthorityFailure::StorageBindingMismatch
+                    | HumanAuthorityFailure::ConfigurationMismatch
+            ) {
+                self.coverage.store(INVALID, Ordering::Release);
+            }
+            if matches!(error, HumanAuthorityFailure::GateBusy) {
+                E::Busy
+            } else {
+                E::Unavailable
+            }
+        })?;
+        let access = HumanSourceAccess::read(&epoch, source).map_err(|_| E::Unavailable)?;
+        let expected = self.discovery_generation(index).ok_or(E::Unavailable)?;
+        let observation = store
+            .modern_egress_policy_inspection(&access, scope, expected, request)
+            .map_err(|error| {
+                if error.downcast_ref::<EgressStoreFailure>()
+                    == Some(&EgressStoreFailure::DiscoveryStale)
+                {
+                    self.require_rebuild();
+                    E::Unavailable
+                } else {
+                    EgressStoreFailure::admin_error(&error)
+                }
+            })?;
+        epoch.check().map_err(|_| E::Unavailable)?;
+        self.check().map_err(|_| E::Unavailable)?;
+        Ok(observation)
+    }
+
+    pub(super) fn egress_replace_policy(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        request: &EgressReplacePolicyRequestV1,
+    ) -> Result<EgressPolicyReceiptV1, EgressPolicyAdminErrorV1> {
+        use EgressPolicyAdminErrorV1 as E;
+        let change = request.store_request().map_err(|_| E::InvalidRequest)?;
+        self.egress_mutate_policy(index, |epoch, source, expected| {
+            store.egress_replace_policy_scoped(
+                epoch,
+                source,
+                scope,
+                request.expected_scope(),
+                expected,
+                &change,
+            )
+        })
+    }
+
+    pub(super) fn egress_revoke_policy(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        request: &EgressRevokePolicyRequestV1,
+    ) -> Result<EgressPolicyReceiptV1, EgressPolicyAdminErrorV1> {
+        use EgressPolicyAdminErrorV1 as E;
+        let change = request.store_request().map_err(|_| E::InvalidRequest)?;
+        self.egress_mutate_policy(index, |epoch, source, expected| {
+            store.egress_revoke_policy_scoped(
+                epoch,
+                source,
+                scope,
+                request.expected_scope(),
+                expected,
+                &change,
+            )
+        })
+    }
+
+    fn egress_mutate_policy(
+        &self,
+        index: usize,
+        mutate: impl FnOnce(
+            &HumanSourcesWriteEpoch,
+            &OwnedSourceToken,
+            HumanDiscoveryGeneration,
+        ) -> anyhow::Result<EgressPolicyReceiptV1>,
+    ) -> Result<EgressPolicyReceiptV1, EgressPolicyAdminErrorV1> {
+        use EgressPolicyAdminErrorV1 as E;
+        self.check().map_err(|_| E::Unavailable)?;
+        let source = self.sources.get(index).ok_or(E::Unavailable)?;
+        let expected = self.discovery_generation(index).ok_or(E::Unavailable)?;
+        let receipt = {
+            let epoch = self.owner.try_write_epoch().map_err(|error| {
+                if matches!(
+                    error,
+                    HumanAuthorityFailure::OwnerInvalid
+                        | HumanAuthorityFailure::StorageBindingMismatch
+                        | HumanAuthorityFailure::ConfigurationMismatch
+                ) {
+                    self.coverage.store(INVALID, Ordering::Release);
+                }
+                if matches!(error, HumanAuthorityFailure::GateBusy) {
+                    E::Busy
+                } else {
+                    E::Unavailable
+                }
+            })?;
+            self.check().map_err(|_| E::Unavailable)?;
+            epoch.validate_source(source).map_err(|_| E::Unavailable)?;
+            let receipt = mutate(&epoch, source, expected).map_err(|error| {
+                if error.downcast_ref::<EgressStoreFailure>()
+                    == Some(&EgressStoreFailure::DiscoveryStale)
+                {
+                    self.require_rebuild();
+                    E::Unavailable
+                } else {
+                    EgressStoreFailure::admin_error(&error)
+                }
+            })?;
+            epoch.validate_source(source).map_err(|_| E::Unavailable)?;
+            self.check().map_err(|_| E::Unavailable)?;
+            receipt
+        };
+        self.check().map_err(|_| E::Unavailable)?;
+        Ok(receipt)
+    }
 }
 
 impl GatewayState {
@@ -855,67 +930,32 @@ impl GatewayState {
             })
     }
 
-    /// The complete already opened bundle and exact configured technical
-    /// credentials enter together. No legacy opener/integrity/metadata scan.
+    /// The complete already opened bundle enters directly without any technical
+    /// runner/viewer credential envelope. Both SQLite (Store15/Store16) and
+    /// MySQL owned tenants use the same nominative-only seam.
     pub fn for_owned_human_sources(
-        bundle: HumanOwnedStartupBundle,
-        credentials: PrivateFile,
-        tokens: Vec<(String, String, String)>,
-        policy: Policy,
-        jev: Option<JevBackend>,
-        redactor: Redactor,
-    ) -> anyhow::Result<Self> {
-        Self::for_owned_human_sources_with_mysql(
-            bundle,
-            Some(credentials),
-            tokens,
-            policy,
-            jev,
-            redactor,
-        )
-    }
-
-    /// As `for_owned_human_sources`, with the union's owned MySQL tenants.
-    /// `tokens` names the SQLite tenants, which keep runner/viewer
-    /// credentials and come first. Each MySQL tenant follows with none: it is
-    /// absent from the credential index, the envelope registry, the technical
-    /// redaction and the discovery of local credentials, and its index has no
-    /// file source, so every owned route that needs one answers unavailable.
-    /// `credentials` is absent exactly when `tokens` is empty.
-    pub fn for_owned_human_sources_with_mysql(
         mut bundle: HumanOwnedStartupBundle,
-        credentials: Option<PrivateFile>,
-        tokens: Vec<(String, String, String)>,
         policy: Policy,
         jev: Option<JevBackend>,
         redactor: Redactor,
     ) -> anyhow::Result<Self> {
-        let mut gateways = Vec::new();
+        let mut sqlite_tenants = Vec::new();
         let mut sources = Vec::new();
         let mut ids = HashSet::new();
-        for (tenant_id, runner_token, viewer_token) in tokens {
+        for descriptor in bundle.owner.closure().sources.clone() {
+            let Some(tenant_id) = descriptor.tenant_id.clone() else {
+                continue;
+            };
             anyhow::ensure!(ids.insert(tenant_id.clone()), "duplicate human tenant");
-            let descriptor = bundle
-                .owner
-                .closure()
-                .sources
-                .iter()
-                .find(|source| source.tenant_id.as_deref() == Some(&tenant_id))
-                .ok_or_else(|| anyhow::anyhow!("human source absent"))?;
             let store = bundle
                 .stores
                 .remove(&descriptor.source_id)
                 .ok_or_else(|| anyhow::anyhow!("retained human store absent"))?;
             sources.push(bundle.owner.source_token(descriptor.source_id)?);
-            gateways.push(TenantGateway {
-                tenant_id,
-                runner_token,
-                viewer_token,
-                store: TenantStore::from(Arc::new(store)),
-            });
+            sqlite_tenants.push((tenant_id, TenantStore::from(Arc::new(store))));
         }
         anyhow::ensure!(bundle.stores.is_empty(), "incomplete human tenant union");
-        let technical_tenants = gateways.len();
+        let sqlite_count = sqlite_tenants.len();
         #[cfg(feature = "mysql-storage")]
         let mut mysql_tenants = Vec::new();
         #[cfg(feature = "mysql-storage")]
@@ -937,33 +977,14 @@ impl GatewayState {
                     || bundle.authentication.is_none() && bundle.gateway_oidc.is_none()),
             "incomplete human tenant union or owned OIDC with a MySQL tenant"
         );
+        anyhow::ensure!(!ids.is_empty(), "incomplete human tenant union");
         anyhow::ensure!(
-            !ids.is_empty() && credentials.is_some() == (technical_tenants > 0),
-            "incomplete human tenant union"
-        );
-        let index = if gateways.is_empty() {
-            CredentialIndex::default()
-        } else {
-            CredentialIndex::for_tenants(&gateways)?
-        };
-        let redactor = gateways.iter().fold(redactor, |redactor, tenant| {
-            redactor.union(&Redactor::new(vec![
-                tenant.runner_token.clone(),
-                tenant.viewer_token.clone(),
-            ]))
-        });
-        anyhow::ensure!(
-            gateways
+            sqlite_tenants
                 .iter()
-                .all(|gateway| gateway.store.owned_redaction_covers(&redactor)),
+                .all(|(_, store)| store.owned_redaction_covers(&redactor)),
             "owned source redaction configuration differs"
         );
         if let Some(jev) = &jev {
-            jev.validate_control_credentials(
-                gateways.iter().flat_map(|tenant| {
-                    [tenant.runner_token.as_str(), tenant.viewer_token.as_str()]
-                }),
-            )?;
             jev.validate_redaction(&redactor)?;
         }
         #[cfg(feature = "mysql-storage")]
@@ -975,9 +996,9 @@ impl GatewayState {
         );
         let io = Arc::new(store_io::Gate::new(true));
         #[allow(unused_mut)]
-        let mut tenants = gateways
+        let mut tenants = sqlite_tenants
             .into_iter()
-            .map(|gateway| TenantState::from_gateway(gateway, io.clone()))
+            .map(|(tenant_id, store)| TenantState::new(tenant_id, store, io.clone()))
             .collect::<Vec<_>>();
         #[cfg(feature = "mysql-storage")]
         tenants.extend(
@@ -988,20 +1009,9 @@ impl GatewayState {
         let human = Arc::new(human::HumanAccessState::for_tenants(
             tenants.iter().map(|tenant| tenant.tenant_id.as_str()),
         )?);
-        let registry = credentials
-            .map(|credentials| {
-                auth::ReviewCredentialRegistry::from_private_file(
-                    credentials,
-                    bundle.owner.clone(),
-                    &index,
-                    &tenants[..technical_tenants],
-                )
-                .map(Arc::new)
-            })
-            .transpose()?;
         let mut candidates = CandidateIndex::default();
         let mut discovery_generations = Vec::new();
-        for (i, tenant) in tenants.iter().enumerate().take(technical_tenants) {
+        for (i, tenant) in tenants.iter().enumerate().take(sqlite_count) {
             let epoch = bundle.owner.try_read_epoch()?;
             let access = HumanSourceAccess::read(&epoch, &sources[i])?;
             let store = tenant.store.sqlite()?;
@@ -1017,9 +1027,6 @@ impl GatewayState {
             })?;
             discovery_generations.push(arc_swap::ArcSwap::from_pointee(revision));
             epoch.check()?;
-        }
-        for digest in index.digests() {
-            candidates.insert(*digest, Candidate::Technical)?;
         }
         let oidc_selected = bundle.owner.closure().configuration.oidc.is_some();
         anyhow::ensure!(
@@ -1062,7 +1069,6 @@ impl GatewayState {
             sources,
             discovery_generations,
             candidates,
-            registry,
             authentication,
             coverage: AtomicUsize::new(COMPLETE),
             usages: AtomicUsize::new(0),
@@ -1072,7 +1078,7 @@ impl GatewayState {
         bundle.transferred = true;
         Ok(Self {
             tenants: Arc::new(tenants),
-            credential_index: Arc::new(index),
+            credential_index: Arc::new(CredentialIndex::default()),
             valid_credentials: true,
             policy: Arc::new(policy),
             jev: jev.map(Arc::new),
@@ -1083,8 +1089,6 @@ impl GatewayState {
             io_scope: Arc::default(),
             control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
             owned_human: Some(owned),
-            #[cfg(test)]
-            owned_control_hook: Arc::default(),
         })
     }
 }
@@ -1092,11 +1096,7 @@ impl GatewayState {
 #[cfg(test)]
 mod journal_tests;
 #[cfg(all(test, unix))]
-mod owned_control_tests;
-#[cfg(all(test, unix))]
-pub(super) fn provision_runner_b_for_test(bundle: &HumanOwnedStartupBundle) {
-    owned_control_tests::negative::provision_b(bundle);
-}
+mod owned_policy_cli_tests;
 #[cfg(all(test, unix))]
 mod owned_policy_inspection_cli_tests;
 #[cfg(all(test, unix))]
@@ -1134,6 +1134,7 @@ pub(super) fn membership_change_id<'a>(
 const OWNED_HUMAN_GET_PATHS: &[&str] = &[
     "/api/v1/human/admin/configuration",
     HUMAN_GRANT_CHANGE_PATH,
+    "/api/v1/human/admin/integrity",
     "/api/v1/human/admin/memberships",
     "/api/v1/human/admin/quota",
     "/api/v1/human/admin/usage",
@@ -1216,6 +1217,7 @@ const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/human/admin/configuration", &["GET", "HEAD"]),
     // The S6 POST on this path still uses the existing mutation handler.
     (HUMAN_GRANT_CHANGE_PATH, &["GET", "HEAD"]),
+    ("/api/v1/human/admin/integrity", &["GET", "HEAD"]),
     ("/api/v1/human/admin/memberships", &["GET", "HEAD"]),
     (HUMAN_MEMBERSHIP_CHANGE_PATH, &["POST"]),
     ("/api/v1/human/admin/quota", &["GET", "HEAD"]),
@@ -1370,18 +1372,16 @@ pub(super) async fn route_gate(
     let path = request.uri().path();
     let allowed = (["/healthz", "/api/v1/status"].contains(&path)
         && (request.method() == "GET" || request.method() == "HEAD"))
-        || super::control_transport::owned_protocol_request(&request)
         || super::control_transport::owned_broker_request(&request)
         || super::control_transport::owned_kubernetes_session_request(&request)
-        || super::control_transport::owned_policy_request(&request)
-        || super::control_transport::owned_policy_inspection_request(&request)
-        || request.method() == "GET"
-            && matches!(path, "/api/integrity" | "/api/v1/integrity")
+        || request.method() == "POST"
             && request.uri().query().is_none()
-            && owned
-                .sources
-                .iter()
-                .any(|source| source.descriptor().required_format == 15)
+            && matches!(
+                path,
+                "/api/v1/egress/policies/replace"
+                    | "/api/v1/egress/policies/revoke"
+                    | "/api/v1/egress/policies/inspect"
+            )
         || request.method() == "GET"
             && (OWNED_HUMAN_GET_PATHS.contains(&path)
                 || matches!(

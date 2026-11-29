@@ -35,9 +35,13 @@ pub(crate) fn print(completed: Completed) {
 /// library opens only the selected tenant Store from it. A refusal here keeps
 /// the gateway's path-free startup message.
 pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwnedStartupRequest> {
-    let (Some(manifest), Some(envelope), Some(tenants_file), Some(revision)) = (
+    if owned.human_credentials_envelope.is_some() {
+        anyhow::bail!(
+            "--human-credentials-envelope is removed: owned sources no longer use technical runner/viewer credential envelopes"
+        );
+    }
+    let (Some(manifest), Some(tenants_file), Some(revision)) = (
         owned.human_sources_manifest.as_deref(),
-        owned.human_credentials_envelope.as_deref(),
         owned.tenants_file.as_deref(),
         owned.human_control_config_revision,
     ) else {
@@ -45,9 +49,8 @@ pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwne
     };
     let resolved = (|| -> Result<HumanOwnedStartupRequest> {
         let tenants = load_owned_tenants(tenants_file)?;
-        let (request, _credentials) = resolve_owned_sources(
+        resolve_owned_sources(
             manifest,
-            envelope,
             tenants_file,
             owned.oidc_config.as_deref(),
             &tenants,
@@ -56,8 +59,7 @@ pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwne
             owned.human_oidc_mapping_revision,
             Redactor::new(vec![]),
         )?
-        .into_startup_request()?;
-        Ok(request)
+        .into_startup_request()
     })();
     resolved.map_err(|_| anyhow::anyhow!(OWNED_STARTUP_REFUSED))
 }
@@ -97,8 +99,6 @@ mod tests {
             owned: vec![
                 "--human-sources-manifest".into(),
                 path(&installation.manifest),
-                "--human-credentials-envelope".into(),
-                path(&installation.envelope),
                 "--tenants-file".into(),
                 path(&installation.registry),
                 "--human-control-config-revision".into(),
@@ -280,9 +280,8 @@ mod tests {
                 open(
                     &agentsandbox::audit::retention::cli::OwnedSourceArgs {
                         human_sources_manifest: Some(native.owned[1].clone().into()),
-                        human_credentials_envelope: Some(native.owned[3].clone().into()),
-                        tenants_file: Some(native.owned[5].clone().into()),
-                        human_control_config_revision: Some(native.owned[7].parse().unwrap()),
+                        tenants_file: Some(native.owned[3].clone().into()),
+                        human_control_config_revision: Some(native.owned[5].parse().unwrap()),
                         ..Default::default()
                     },
                     100_000,

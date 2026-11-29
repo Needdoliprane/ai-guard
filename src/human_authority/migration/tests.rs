@@ -300,7 +300,6 @@ impl Fixture {
         let mut config_descriptors = Vec::new();
         for (index, kind) in [
             HumanConfigurationFileKindV1::ControlConfiguration,
-            HumanConfigurationFileKindV1::TechnicalCredentials,
             HumanConfigurationFileKindV1::OidcConfiguration,
             HumanConfigurationFileKindV1::OidcTrustBundle,
         ]
@@ -317,12 +316,7 @@ impl Fixture {
                 continue;
             }
             let name = format!("config-{index}.json");
-            let bytes = if owned && kind == HumanConfigurationFileKindV1::TechnicalCredentials {
-                let entries=["A","B"].into_iter().flat_map(|tenant|["runner","viewer"].into_iter().map(move |role|serde_json::json!({"tenant_id":tenant,"role":role,"credential_id":Uuid::new_v4(),"generation":1,"token":format!("synthetic-{tenant}-{role}-credential-long-enough")}))).collect::<Vec<_>>();
-                serde_json::to_vec(&serde_json::json!({"version":1,"installation_id":installation,"closure_id":closure_id,"closure_revision":1,"control_config_public_digest":"ab".repeat(32),"entries":entries})).unwrap()
-            } else {
-                b"private synthetic resolved configuration".to_vec()
-            };
+            let bytes = b"private synthetic resolved configuration".to_vec();
             files.push((
                 kind,
                 configuration_parent
@@ -397,27 +391,13 @@ impl Fixture {
     pub(crate) fn migrated(&self) -> MigratedHumanSources {
         migrate_human_sources(self.request()).unwrap()
     }
-    pub(crate) fn owned_startup(
-        &self,
-    ) -> (
-        crate::human_authority::startup::HumanOwnedStartupBundle,
-        PrivateFile,
-        Vec<(String, String, String)>,
-    ) {
-        let (request, credentials, tokens) = self.owned_request();
-        (
-            crate::human_authority::startup::HumanOwnedStartupBundle::open(request).unwrap(),
-            credentials,
-            tokens,
-        )
+    pub(crate) fn owned_startup(&self) -> crate::human_authority::startup::HumanOwnedStartupBundle {
+        crate::human_authority::startup::HumanOwnedStartupBundle::open(self.owned_request())
+            .unwrap()
     }
     pub(crate) fn owned_request(
         &self,
-    ) -> (
-        crate::human_authority::startup::HumanOwnedStartupRequest,
-        PrivateFile,
-        Vec<(String, String, String)>,
-    ) {
+    ) -> crate::human_authority::startup::HumanOwnedStartupRequest {
         use crate::human_authority::startup::*;
         let migrated = self.migrated();
         let manifest = migrated.manifest().clone();
@@ -429,16 +409,7 @@ impl Fixture {
             self.files.clone(),
         )
         .unwrap();
-        let redactor = Redactor::new(
-            ["A", "B"]
-                .into_iter()
-                .flat_map(|tenant| {
-                    ["runner", "viewer"].into_iter().map(move |role| {
-                        format!("synthetic-{tenant}-{role}-credential-long-enough")
-                    })
-                })
-                .collect(),
-        );
+        let redactor = Redactor::new(vec![]);
         let sources = closure
             .sources
             .iter()
@@ -469,29 +440,11 @@ impl Fixture {
                 )
             })
             .collect();
-        let request = HumanOwnedStartupRequest {
+        HumanOwnedStartupRequest {
             manifest,
             configuration,
             sources,
-        };
-        let credentials = self
-            .files
-            .iter()
-            .find(|(kind, _)| *kind == HumanConfigurationFileKindV1::TechnicalCredentials)
-            .unwrap()
-            .1
-            .clone();
-        let tokens = ["A", "B"]
-            .into_iter()
-            .map(|tenant| {
-                (
-                    tenant.to_owned(),
-                    format!("synthetic-{tenant}-runner-credential-long-enough"),
-                    format!("synthetic-{tenant}-viewer-credential-long-enough"),
-                )
-            })
-            .collect();
-        (request, credentials, tokens)
+        }
     }
     pub(crate) fn principal(&self) -> &PrincipalRefV1 {
         &self.account

@@ -1,45 +1,36 @@
 //! Main's real policy handoff, prepared before the assembly change.
 use super::*;
-use std::{
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-};
+use std::os::unix::fs::PermissionsExt;
 
 fn local_tenant_fixture() -> (tempfile::TempDir, gateway_config::ConfiguredTenant) {
     let directory = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
-    let runner = directory.path().join("runner");
-    let viewer = directory.path().join("viewer");
-    for (path, token) in [
-        (&runner, "fixture-main-session-policy-runner-20261108"),
-        (&viewer, "fixture-main-session-policy-viewer-20261108"),
-    ] {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .unwrap();
-        file.write_all(token.as_bytes()).unwrap();
-    }
     let database = directory.path().join("local.sqlite");
-    let cli = Cli::try_parse_from([
-        "agentsandbox",
-        "gateway",
-        "--data",
-        database.to_str().unwrap(),
-        "--runner-token-file",
-        runner.to_str().unwrap(),
-        "--viewer-token-file",
-        viewer.to_str().unwrap(),
-    ])
-    .unwrap();
-    let Command::Gateway(arguments) = cli.command else {
-        unreachable!()
+    let tenant = gateway_config::ConfiguredTenant {
+        tenant_id: "local".into(),
+        storage: gateway_config::ConfiguredStorage::Sqlite(database),
+        technical: None,
+        worker_quota: agentsandbox::control::QuotaPolicyV1 {
+            version: 1,
+            max_active_workers: 3,
+            max_cpu_millis: 6000,
+            max_memory_bytes: 3 * 1024 * 1024 * 1024,
+            max_timeout_seconds: 3600,
+        },
+        audit_capacity_policy: None,
+        workload_audit_policy: None,
+        relay_retention_policy: None,
+        source16_egress_limits: None,
+        egress_policy: None,
+        held_create_policy: None,
+        session_reservation_policy: None,
+        session_recovery_policy: None,
+        session_control_recovery_policy: None,
+        session_effect_policy: None,
     };
-    (directory, configured_local_tenant(&arguments).unwrap())
+    (directory, tenant)
 }
 
 fn state(directory: &tempfile::TempDir) -> GatewayState {

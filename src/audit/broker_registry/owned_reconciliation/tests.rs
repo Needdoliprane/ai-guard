@@ -604,28 +604,9 @@ async fn reserved_reconciliation_authenticates_before_body_and_publishes_real_sc
         .fold(Redactor::new(vec![]), |redactor, (_, runner, viewer)| {
             redactor.union(&Redactor::new(vec![runner.clone(), viewer.clone()]))
         });
-    let mut reopening = request_for_reopen(bundle.owner().closure(), bundle.manifest().clone());
-    // Configure the exact gateway credentials before retaining the reopened Stores.
-    for options in reopening.sources.values_mut() {
-        if let HumanOwnedSourceOptions::TenantStore {
-            redactor: value, ..
-        } = options
-        {
-            *value = redactor.clone();
-        }
-    }
+    let reopening = request_for_reopen(bundle.owner().closure(), bundle.manifest().clone());
     drop(bundle);
     let bundle = HumanOwnedStartupBundle::open(reopening).unwrap();
-    let closure = bundle.owner.closure();
-    let credentials = closure
-        .configuration
-        .files
-        .iter()
-        .find(|file| {
-            file.kind == crate::human_authority::HumanConfigurationFileKindV1::TechnicalCredentials
-        })
-        .unwrap();
-    let credentials = PrivateFile::open(&credentials.storage_binding.path(), 1_048_576).unwrap();
     let database = source(&bundle).descriptor().storage_binding.path();
     let events = || {
         rusqlite::Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -637,8 +618,6 @@ async fn reserved_reconciliation_authenticates_before_body_and_publishes_real_sc
     };
     let state = crate::api::GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         crate::policy::Policy::default(),
         None,
         Redactor::new(vec![]),

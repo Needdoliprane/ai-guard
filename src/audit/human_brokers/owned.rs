@@ -372,7 +372,7 @@ impl Store {
         limit: usize,
         transient: &Redactor,
     ) -> anyhow::Result<OwnedHumanBrokerStorePageV1> {
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let version = super::super::fresh_tenant::inherited_format(tx)?;
         if !matches!(version, 14 | 15) || tx.source_access.is_none() {
             return Err(IdentityFailureV1::MigrationRequired.into());
         }

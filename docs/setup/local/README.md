@@ -20,7 +20,7 @@ AIGUARD_DASHBOARD="http://127.0.0.1:4000"
 "$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG"
 ```
 
-`init` creates distinct runner and viewer credentials and preserves existing credentials. The configuration directory must be private (`0700`), with private source credentials (`0600`). It also prepares the read-only projections used by containers; do not loosen the source files to make a container read them. Keep configuration, databases, session plans and credentials out of Git, screenshots and exported workspaces.
+`init` prepares the private control configuration directory (`0700`) and projects an optional `jev` key without creating shared technical `runner` or `viewer` tokens. Keep configuration, databases, session plans and nominative operator credentials private (`0600`) and out of Git, screenshots and exported workspaces.
 
 Choose one engine for this installation:
 
@@ -324,7 +324,7 @@ Runner control identity, admission, decisions, typed control reads/writes and tr
 
 Open `AIGUARD_DASHBOARD` in your browser. The gateway URL is for CLI/API access; `/healthz` reports service availability, not permission to run a worker or proof that an AI provider is authenticated.
 
-Native creation enrolls the named account as the local tenant's administrator, with the personal session capabilities; the [identity guide](../identity/README.md#initialize-a-named-operator-on-a-fresh-v1-sqlite-store) lists the exact default capabilities. In the dashboard’s human sign-in form, use the credential from `$AIGUARD_CONFIG/native-local/credential`, opened in a private editor. Keep technical runner and viewer keys in the trusted control plane. The [identity guide](../identity/README.md) covers resource permissions and the OIDC choice.
+Native creation enrolls the named account as the local tenant's administrator, with the personal session capabilities; the [identity guide](../identity/README.md#initialize-a-named-operator-on-a-fresh-v1-sqlite-store) lists the exact default capabilities. In the dashboard’s human sign-in form, use the credential from `$AIGUARD_CONFIG/native-local/credential`, opened in a private editor. No shared technical `runner` or `viewer` keys are created; passing `--viewer-token-file` is refused fail-closed. The [identity guide](../identity/README.md) covers resource permissions and the OIDC choice.
 
 The dashboard presents session provenance, decisions, runtime observations and changes. A stale connection, partial coverage, denied request and empty result are different states. Use the displayed last observation and scope when deciding whether to refresh, reconnect or request access.
 
@@ -370,16 +370,16 @@ Once those terminal facts are validated, the work deadline closes before waiting
 
 The configured timeout is not a total wall-clock budget or a real-time stop guarantee, even when set to one second. Inspection, authority checks, audit and drainage can take longer, particularly when the host or engine is blocked. This batch behavior does not cover interactive terminal sessions or the broker transport armed by an independent enforcer, and does not make external task cancellation or abrupt CLI termination safe.
 
-## Verify the audit for a SetupV2 tenant
+## Verify the audit with a nominative operator credential
 
-In the prepared installation's `tenants.json`, find `viewer_token_file` for the authorized tenant. Use the corresponding private file as seen from the machine running the CLI. The gateway selects the tenant from that credential.
+Use a private nominative operator credential file holding an active Administration context with `ReadTenantMetadata` (such as `$AIGUARD_CONFIG/native-local/credential` for a local Compose installation). `verify-audit` authenticates via `GET /api/v1/human/identity` and calls `GET /api/v1/human/admin/integrity` with `X-AiGuard-Context` (supported on both Store15 and Store16). Passing the removed `--viewer-token-file` option is refused fail-closed.
 
 ```sh
-AIGUARD_VIEWER_FILE="/absolute/private/installation/tenants/<tenant>/viewer"
-"$AIGUARD_BIN" verify-audit --gateway "$AIGUARD_GATEWAY" --viewer-token-file "$AIGUARD_VIEWER_FILE"
+AIGUARD_CREDENTIAL_FILE="$AIGUARD_CONFIG/native-local/credential"
+"$AIGUARD_BIN" verify-audit --gateway "$AIGUARD_GATEWAY" --credential-file "$AIGUARD_CREDENTIAL_FILE"
 ```
 
-Omit `--viewer-token-file` to read `<config-dir>/secrets/viewer`. An unreadable explicit file fails the command. To add the offline signed report, use the [checkpoint guide](../audit-signatures/README.md) and select the database, checkpoints and anchor for the same tenant.
+Pass `--context <CONTEXT_ID>` if the operator holds more than one matching Administration context. An unreadable or missing `--credential-file` fails closed. To add the offline signed report, use the [checkpoint guide](../audit-signatures/README.md) and select the database, checkpoints and anchor for the same tenant.
 
 ## Inspect and export changes
 

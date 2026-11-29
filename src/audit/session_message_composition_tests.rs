@@ -105,27 +105,14 @@ impl Harness {
         let control = config
             .persistent_create("control.json", b"synthetic configuration")
             .unwrap();
-        let envelope = json!({"version":1,"installation_id":installation_id,"closure_id":Uuid::from_u128(9000),"closure_revision":1,"control_config_public_digest":"ac".repeat(32),"entries":[
-            {"tenant_id":"A","role":"runner","credential_id":Uuid::from_u128(100),"generation":1,"token":"synthetic-A-runner"},
-            {"tenant_id":"A","role":"viewer","credential_id":Uuid::from_u128(101),"generation":1,"token":"synthetic-A-viewer"}
-        ]});
-        let credentials = config
-            .persistent_create("credentials.json", &serde_json::to_vec(&envelope).unwrap())
-            .unwrap();
         let configuration = HumanAuthorityConfigurationV1 {
             control_config_revision: 1,
             public_config_digest: "ac".repeat(32),
             oidc: None,
-            files: vec![
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                    storage_binding: binding(&config, "control.json"),
-                },
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                    storage_binding: binding(&config, "credentials.json"),
-                },
-            ],
+            files: vec![HumanConfigurationFileV1 {
+                kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                storage_binding: binding(&config, "control.json"),
+            }],
         };
         let plan = HumanSourcesMaintenancePlanV1 {
             version: 1,
@@ -143,13 +130,8 @@ impl Harness {
         let plan_file = config
             .persistent_create("maintenance.json", &serde_json::to_vec(&plan).unwrap())
             .unwrap();
-        let configuration_files = vec![
-            (HumanConfigurationFileKindV1::ControlConfiguration, control),
-            (
-                HumanConfigurationFileKindV1::TechnicalCredentials,
-                credentials,
-            ),
-        ];
+        let configuration_files =
+            vec![(HumanConfigurationFileKindV1::ControlConfiguration, control)];
         // Adopt format 14 through the real maintenance writer and backup.
         let target = HumanMaintenanceResolvedViewV1::new(
             plan.target.sources.clone(),

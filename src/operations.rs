@@ -33,7 +33,7 @@ pub use broker_run::RunCommand;
 #[doc(hidden)]
 pub use fresh_owned_sqlite::{
     FreshOwnedSqliteInstallation, InitialOwnedOperator, InitialOwnedOperatorFiles,
-    initialize_fresh_owned_sqlite,
+    initialize_fresh_owned_sqlite, initialize_fresh_owned_sqlite_with_profile,
 };
 
 const DEFAULT_STACK_NAME: &str = "agentsandbox";
@@ -64,7 +64,7 @@ fn parse_stack_name(value: &str) -> std::result::Result<String, &'static str> {
 
 #[derive(Subcommand, Debug)]
 pub enum OperatorCommand {
-    /// Create isolated configuration and two distinct random authentication keys.
+    /// Create isolated private control configuration directories.
     Init {
         #[arg(long, default_value = ".agentsandbox")]
         config_dir: PathBuf,
@@ -216,12 +216,18 @@ pub enum OperatorCommand {
         #[arg(long, default_value = "http://127.0.0.1:8787")]
         gateway: String,
     },
-    /// Ask the gateway to verify its local hash chain.
+    /// Ask the gateway to verify the tenant audit hash chain using a nominative operator credential.
     VerifyAudit {
         #[arg(long, default_value = ".agentsandbox")]
         config_dir: PathBuf,
-        /// Private viewer credential file. Defaults to <config-dir>/secrets/viewer.
+        /// Private nominative operator credential file with ReadTenantMetadata.
         #[arg(long, value_name = "FILE")]
+        credential_file: Option<PathBuf>,
+        /// Explicit administration context identifier when the operator holds multiple contexts.
+        #[arg(long)]
+        context: Option<String>,
+        /// Removed legacy shared viewer token flag (explicitly refused).
+        #[arg(long, value_name = "FILE", hide = true)]
         viewer_token_file: Option<PathBuf>,
         #[arg(long, default_value = "http://127.0.0.1:8787")]
         gateway: String,
@@ -640,7 +646,7 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
         OperatorCommand::Init { config_dir } => {
             let config = initialize_config_directory(&config_dir)?;
             println!(
-                "Configuration ready at {}. Authentication keys were preserved or created; no key was printed.",
+                "Configuration ready at {}. Private control directories are prepared; no shared runner/viewer tokens were created.",
                 config.path().display()
             );
         }
@@ -1053,7 +1059,9 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             println!("Exported {count} verified files into {}", output.display());
         }
         OperatorCommand::VerifyAudit {
-            config_dir,
+            config_dir: _,
+            credential_file,
+            context,
             viewer_token_file,
             gateway,
             checkpoint_dir,
@@ -1061,57 +1069,42 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             data,
             archive_dir,
         } => {
-            use crate::audit::retention::{
-                OwnedAuditIntegrity, RetentionLedgerV1, verify_archive_chain,
-            };
+            use crate::audit::retention::{OwnedAuditIntegrity, verify_archive_chain};
+            use crate::identity::HumanCapabilityV1;
             use serde::Deserialize;
 
-            let viewer_token_file =
-                viewer_token_file.unwrap_or_else(|| config_dir.join("secrets/viewer"));
-            let token = runner::read_token(&viewer_token_file)?;
+            anyhow::ensure!(
+                viewer_token_file.is_none(),
+                "--viewer-token-file is removed: shared viewer technical tokens are forbidden; authenticate with a nominative operator --credential-file holding ReadTenantMetadata"
+            );
+            let credential_file = credential_file.context(
+                "--credential-file is required: verify-audit authenticates with a nominative operator credential holding ReadTenantMetadata",
+            )?;
+            let token = runner::read_token(&credential_file)?;
             let client = AuditClient::new(&gateway, &token)?;
-            let answer = client.get_json("api/integrity").await?;
-            let (tenant_id, ledger) = if answer.get("tenant_id").is_some() {
-                let (tenant, ledger) = OwnedAuditIntegrity::deserialize(&answer)
-                    .context("the gateway reported an invalid owned audit")?
-                    .checked_retention()?;
-                (Some(tenant), Some(ledger))
-            } else {
-                let ledger = answer
-                    .get("retention")
-                    .map(RetentionLedgerV1::deserialize)
-                    .transpose()
-                    .context("the gateway reported an invalid retention ledger")?;
-                (None, ledger)
-            };
-            if let Some(ledger) = &ledger {
-                anyhow::ensure!(
-                    i64::try_from(ledger.segment_list.len())? == ledger.segments,
-                    "the gateway ledger does not list every segment"
-                );
-            }
+            let identity = client.human_identity().await?;
+            let selected = AuditClient::select_admin_context(
+                &identity,
+                None,
+                context.as_deref(),
+                &[HumanCapabilityV1::ReadTenantMetadata],
+            )?;
+            let answer = client
+                .get_json_with_context("api/v1/human/admin/integrity", &selected.id)
+                .await?;
+            let (tenant, ledger) = OwnedAuditIntegrity::deserialize(&answer)
+                .context("the gateway reported an invalid owned audit")?
+                .checked_retention()?;
+            anyhow::ensure!(
+                i64::try_from(ledger.segment_list.len())? == ledger.segments,
+                "the gateway ledger does not list every segment"
+            );
             println!("{}", serde_json::to_string_pretty(&answer)?);
             if answer.get("valid").and_then(serde_json::Value::as_bool) != Some(true) {
                 bail!("audit chain verification failed");
             }
-            if ledger.as_ref().is_some_and(|ledger| ledger.segments > 0) || !archive_dir.is_empty()
-            {
-                // A retained store verifies end to end only with its archives.
-                let ledger = ledger.context("the gateway did not report its retention ledger")?;
-                // Owned reports include the tenant of the verified snapshot.
-                // Older gateways provide it through the authenticated identity route.
-                let identity;
-                let tenant = if let Some(tenant) = tenant_id.as_deref() {
-                    tenant
-                } else {
-                    identity = client.get_json("api/identity").await?;
-                    let id = identity["tenant_id"]
-                        .as_str()
-                        .context("the gateway did not report the tenant")?;
-                    crate::tenancy::validate_tenant_id(id)?;
-                    id
-                };
-                let report = verify_archive_chain(tenant, &ledger, &archive_dir);
+            if ledger.segments > 0 || !archive_dir.is_empty() {
+                let report = verify_archive_chain(&tenant, &ledger, &archive_dir);
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 if report.verdict != "verified" {
                     bail!("audit retention archive verification failed");
@@ -1377,37 +1370,17 @@ fn initialize_config_directory(path: &Path) -> Result<crate::control_fs::Directo
     directory.revalidate()?;
     let sources = secret_projections::open_root(&sources_guard)?;
     let projected = secret_projections::open_root(&projected_guard)?;
-    let runner = secret_projections::source(&sources, "runner", true)?
-        .context("runner source was not created")?;
-    let viewer = secret_projections::source(&sources, "viewer", true)?
-        .context("viewer source was not created")?;
     let jev = secret_projections::source(&sources, "jev", false)?;
-    if runner == viewer {
-        bail!("runner and viewer keys must be distinct; existing values were not changed");
-    }
-    if let Some(key) = &jev {
-        crate::jev::validate_credential_separation(key, [runner.as_str(), viewer.as_str()])?;
-    }
     let mut source_files = Vec::new();
-    for (role, value) in [
-        ("runner", Some(runner.as_str())),
-        ("viewer", Some(viewer.as_str())),
-        ("jev", jev.as_deref()),
-    ] {
-        if let Some(value) = value {
-            let source = sources_guard.read_private_file(role, 514)?;
-            anyhow::ensure!(
-                std::str::from_utf8(source.bytes())?.trim() == value,
-                "control secret source changed during initialization; existing values were preserved"
-            );
-            source_files.push(source);
-        }
+    if let Some(value) = jev.as_deref() {
+        let source = sources_guard.read_private_file("jev", 514)?;
+        anyhow::ensure!(
+            std::str::from_utf8(source.bytes())?.trim() == value,
+            "control secret source changed during initialization; existing values were preserved"
+        );
+        source_files.push(source);
     }
-    for role in ["runner", "viewer", "jev"] {
-        secret_projections::validate_existing(&projected, role)?;
-    }
-    secret_projections::publish(&projected, "runner", &runner)?;
-    secret_projections::publish(&projected, "viewer", &viewer)?;
+    secret_projections::validate_existing(&projected, "jev")?;
     if let Some(jev) = jev {
         secret_projections::publish(&projected, "jev", &jev)?;
     } else {

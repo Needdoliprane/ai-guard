@@ -1,6 +1,7 @@
 //! Binding between the operator's private Compose configuration and its native local Store.
 use super::fresh_owned_sqlite::{ComposeCredentials, InitialOwnedOperator, initialize_native};
 use crate::{
+    audit::fresh_tenant::FreshTenantProfile,
     control_fs::{Directory, PrivateFile},
     human_authority::{
         HumanAuthorityClosureV1, HumanSourceDescriptorV1, HumanSourceKindV1,
@@ -12,7 +13,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs::OpenOptions,
     io::Read,
@@ -42,8 +42,6 @@ struct InstallationPlan {
     installation_id: Uuid,
     operator_name: String,
     organization: String,
-    runner_digest: String,
-    viewer_digest: String,
 }
 
 impl InstallationPlan {
@@ -51,15 +49,7 @@ impl InstallationPlan {
         super::parse_stack_name(&self.project).map_err(anyhow::Error::msg)?;
         self.operator()?;
         ensure!(
-            self.version == 1
-                && !self.installation_id.is_nil()
-                && self.runner_digest != self.viewer_digest
-                && [&self.runner_digest, &self.viewer_digest]
-                    .iter()
-                    .all(|digest| digest.len() == 64
-                        && digest
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+            self.version == 1 && !self.installation_id.is_nil(),
             "invalid local installation request"
         );
         Ok(())
@@ -69,28 +59,16 @@ impl InstallationPlan {
         InitialOwnedOperator::for_compose(&self.operator_name, &self.organization)
     }
 
-    fn check_keys(&self, runner: &str, viewer: &str) -> Result<()> {
-        ensure!(
-            self.runner_digest == digest(runner) && self.viewer_digest == digest(viewer),
-            "technical credentials differ from this installation's retained configuration"
-        );
-        Ok(())
-    }
-
     fn check_source(&self, source: &HumanSourceDescriptorV1) -> Result<()> {
         ensure!(
             source.installation_id == self.installation_id
                 && source.kind == HumanSourceKindV1::TenantStore
                 && source.tenant_id.as_deref() == Some(LOCAL_TENANT)
-                && source.required_format == 15,
+                && matches!(source.required_format, 15 | 16),
             "native source differs from the selected installation or tenant"
         );
         Ok(())
     }
-}
-
-fn digest(secret: &str) -> String {
-    hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -162,28 +140,21 @@ pub fn prepare_local_volume(
     let projections = Directory::open_existing(Path::new(PROJECTION_DIRECTORY))?;
     let request: BootstrapRequest =
         decode_closed(&projected(&projections, INPUT, MAX_PLAN)?, MAX_PLAN, 16)?;
-    let runner = parse_private_token_file(&projected(&projections, "runner", 514)?)?;
-    let viewer = parse_private_token_file(&projected(&projections, "viewer", 514)?)?;
     let operator = parse_private_token_file(&projected(&projections, OPERATOR, 128)?)?;
-    prepare_at(&volume, &request, runner, viewer, operator, resolve)
+    prepare_at(&volume, &request, operator, resolve)
 }
 
 fn prepare_at(
     volume: &Directory,
     request: &BootstrapRequest,
-    runner: String,
-    viewer: String,
     operator: String,
     resolve: impl FnOnce(&PrivateFile, u64) -> Result<String>,
 ) -> Result<HumanSourceDescriptorV1> {
     let plan = &request.plan;
     plan.validate()?;
-    plan.check_keys(&runner, &viewer)?;
     ensure!(
-        crate::identity::local_credential_format(&operator)
-            && operator != runner
-            && operator != viewer,
-        "invalid or reused initial operator credential"
+        crate::identity::local_credential_format(&operator),
+        "invalid initial operator credential"
     );
     let root = volume.path().join(INSTALLATION);
     let entries = volume.persistent_inventory(2)?;
@@ -202,11 +173,10 @@ fn prepare_at(
                 &root,
                 LOCAL_TENANT,
                 max_events,
+                FreshTenantProfile::Store15,
                 Some(plan.operator()?),
                 Some(ComposeCredentials {
                     installation_id: plan.installation_id,
-                    runner,
-                    viewer,
                     operator,
                 }),
                 resolve,
@@ -219,17 +189,11 @@ fn prepare_at(
                     && entries.entries[0].directory,
                 "no complete native installation to reopen"
             );
-            for (path, expected) in [
-                ("runner.token", &runner),
-                ("viewer.token", &viewer),
-                ("closure/initial-operator/credential", &operator),
-            ] {
-                let file = PrivateFile::open(&root.join(path), 514)?;
-                ensure!(
-                    parse_private_token_file(file.bytes())? == *expected,
-                    "native installation credentials differ; preserve the volume"
-                );
-            }
+            let file = PrivateFile::open(&root.join("closure/initial-operator/credential"), 514)?;
+            ensure!(
+                parse_private_token_file(file.bytes())? == operator,
+                "native installation credentials differ; preserve the volume"
+            );
         }
     }
     let manifest = PrivateFile::open(
@@ -274,7 +238,7 @@ pub fn verify_expected_local_source(manifest: &PrivateFile) -> Result<()> {
         expected.storage_binding.path() == Path::new("/data/installation/events.sqlite")
             && expected.kind == HumanSourceKindV1::TenantStore
             && expected.tenant_id.as_deref() == Some(LOCAL_TENANT)
-            && expected.required_format == 15
+            && matches!(expected.required_format, 15 | 16)
             && closure.sources.as_slice() == std::slice::from_ref(&expected),
         "local volume differs from the operator's retained installation"
     );
@@ -294,8 +258,6 @@ mod tests {
             .tempdir()?;
         let parent = Directory::open_existing(&temp.path().canonicalize()?)?;
         let volume = parent.exclusive_child("volume")?;
-        let runner = "compose-test-runner-credential-000000000000";
-        let viewer = "compose-test-viewer-credential-000000000000";
         let operator = crate::identity::generate_local_credential()?;
         let mut request = BootstrapRequest {
             action: BootstrapAction::Recover,
@@ -305,19 +267,10 @@ mod tests {
                 installation_id: Uuid::new_v4(),
                 operator_name: "Fixture Operator".into(),
                 organization: "fixture".into(),
-                runner_digest: digest(runner),
-                viewer_digest: digest(viewer),
             },
         };
         let prepare = |volume: &Directory, request: &BootstrapRequest| {
-            prepare_at(
-                volume,
-                request,
-                runner.into(),
-                viewer.into(),
-                operator.clone(),
-                |_, _| Ok("a".repeat(64)),
-            )
+            prepare_at(volume, request, operator.clone(), |_, _| Ok("a".repeat(64)))
         };
         assert!(prepare(&volume, &request).is_err());
         assert_eq!(volume.persistent_inventory(1)?.visited, 0);

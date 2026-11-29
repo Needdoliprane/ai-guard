@@ -89,21 +89,9 @@ async fn fresh_auth5_validates_native_profile_and_one_use_intent_under_the_curre
     let registry = root.join("tenants.json");
     let tenants = load_owned_tenants(&registry)?;
     let open = || -> Result<GatewayState> {
-        let redactor = Redactor::new(
-            tenants
-                .iter()
-                .flat_map(|tenant| tenant.technical.iter())
-                .flat_map(|technical| {
-                    [
-                        technical.runner_token.clone(),
-                        technical.viewer_token.clone(),
-                    ]
-                })
-                .collect(),
-        );
+        let redactor = Redactor::new(vec![]);
         let prepared = load_owned_sources(
             &root.join("closure/manifest.json"),
-            &root.join("technical-credentials.json"),
             &registry,
             Some(&root.join("oidc.json")),
             &tenants,
@@ -112,24 +100,7 @@ async fn fresh_auth5_validates_native_profile_and_one_use_intent_under_the_curre
             Some(1),
             redactor.clone(),
         )?;
-        GatewayState::for_owned_human_sources(
-            prepared.bundle,
-            prepared.credentials,
-            tenants
-                .iter()
-                .map(|t| {
-                    let technical = t.technical.as_ref().unwrap();
-                    (
-                        t.tenant_id.clone(),
-                        technical.runner_token.clone(),
-                        technical.viewer_token.clone(),
-                    )
-                })
-                .collect(),
-            Policy::default(),
-            None,
-            redactor,
-        )
+        GatewayState::for_owned_human_sources(prepared.bundle, Policy::default(), None, redactor)
     };
     let login = || json!({"version":1,"action":{"kind":"login"}});
     let finish = |ticket: &Value| json!({"version":1,"action":{"kind":"finish","intent_id":ticket,"outcome":"cancelled"}});

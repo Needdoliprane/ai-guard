@@ -6,6 +6,7 @@ mod tests;
 use agentsandbox::{
     control::egress_policy::{EgressPolicyInspectionRequestV1, EgressPolicySelectorV1},
     control_fs::{PrivateFile, absolute_path},
+    identity::HumanCapabilityV1,
     runner::AuditClient,
 };
 use anyhow::{Result, anyhow, ensure};
@@ -14,6 +15,7 @@ use std::{io::Write, path::PathBuf};
 pub(super) async fn execute(
     gateway: String,
     token_path: PathBuf,
+    explicit_context: Option<String>,
     tenant: bool,
     session: Option<String>,
     output_dir: PathBuf,
@@ -50,9 +52,25 @@ pub(super) async fn execute(
     let client = AuditClient::new(&gateway, credential)
         .map_err(|_| anyhow!("egress_policy_invalid_origin_or_token"))?;
     revalidate_token()?;
+    let identity = client
+        .human_identity()
+        .await
+        .map_err(|_| anyhow!("egress_policy_preflight_unavailable"))?;
+    revalidate_token()?;
+    let context = AuditClient::select_admin_context(
+        &identity,
+        None,
+        explicit_context.as_deref(),
+        &[
+            HumanCapabilityV1::ApproveEgress,
+            HumanCapabilityV1::ReadTenantMetadata,
+        ],
+    )
+    .map_err(|_| anyhow!("egress_policy_forbidden"))?;
+    let context_id = context.id.clone();
     // Only this command asks for a fresh observation. Preparation and mutation
     // never inspect implicitly or repair a retained request.
-    let result = client.egress_inspect_policy(&request).await;
+    let result = client.egress_inspect_policy(&context_id, &request).await;
     revalidate_token()?;
     let observation = result.map_err(|error| anyhow!(error.code()))?;
     observation

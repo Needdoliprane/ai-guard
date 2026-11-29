@@ -285,7 +285,7 @@ async fn store14_startup_stale_cas_refuses_without_changing_revision_head_incarn
     let fixture = super::super::tests::Fixture::new_owned_local();
     // owned_request performs the real13->14 coordinator and returns its actual
     // PrivateFile/closure. No test writes marker, receipt or incarnation SQL.
-    let (mut request, _, _) = fixture.owned_request();
+    let mut request = fixture.owned_request();
     let descriptor = request
         .configuration
         .sources
@@ -395,7 +395,7 @@ async fn store14_startup_stale_cas_refuses_without_changing_revision_head_incarn
 async fn auth5_startup_stale_cas_refuses_without_changing_revision_head_incarnation_or_floor() {
     use crate::human_authority::{OwnedHumanSources, startup::HumanOwnedSourceOptions};
     let fixture = super::super::tests::Fixture::new_owned();
-    let (mut request, _, _) = fixture.owned_request();
+    let mut request = fixture.owned_request();
     let descriptor = request
         .configuration
         .sources

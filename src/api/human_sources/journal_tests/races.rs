@@ -2,16 +2,9 @@
 use super::*;
 
 pub(super) fn state(fixture: &Fixture) -> GatewayState {
-    let (bundle, credentials, tokens) = fixture.owned_startup();
-    GatewayState::for_owned_human_sources(
-        bundle,
-        credentials,
-        tokens,
-        Policy::default(),
-        None,
-        Redactor::new(vec![]),
-    )
-    .unwrap()
+    let bundle = fixture.owned_startup();
+    GatewayState::for_owned_human_sources(bundle, Policy::default(), None, Redactor::new(vec![]))
+        .unwrap()
 }
 
 pub(super) fn connection(state: &GatewayState) -> rusqlite::Connection {

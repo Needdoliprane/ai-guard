@@ -92,24 +92,14 @@ impl BaseFixture {
         let control = config
             .persistent_create("control.json", b"synthetic configuration")
             .unwrap();
-        let envelope = json!({"version":1,"installation_id":installation_id,"closure_id":Uuid::from_u128(9000),"closure_revision":1,"control_config_public_digest":"ac".repeat(32),"entries":tenants.iter().enumerate().flat_map(|(i,tenant)|[json!({"tenant_id":tenant,"role":"runner","credential_id":Uuid::from_u128(100+i as u128*2),"generation":1,"token":format!("synthetic-{tenant}-runner")}),json!({"tenant_id":tenant,"role":"viewer","credential_id":Uuid::from_u128(101+i as u128*2),"generation":1,"token":format!("synthetic-{tenant}-viewer")})]).collect::<Vec<_>>()});
-        let credentials = config
-            .persistent_create("credentials.json", &serde_json::to_vec(&envelope).unwrap())
-            .unwrap();
         let configuration = HumanAuthorityConfigurationV1 {
             control_config_revision: 1,
             public_config_digest: "ac".repeat(32),
             oidc: None,
-            files: vec![
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                    storage_binding: binding(&config, "control.json"),
-                },
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                    storage_binding: binding(&config, "credentials.json"),
-                },
-            ],
+            files: vec![HumanConfigurationFileV1 {
+                kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                storage_binding: binding(&config, "control.json"),
+            }],
         };
         let plan = HumanSourcesMaintenancePlanV1 {
             version: 1,
@@ -133,13 +123,10 @@ impl BaseFixture {
             stores,
             plan,
             plan_file,
-            configuration_files: vec![
-                (HumanConfigurationFileKindV1::ControlConfiguration, control),
-                (
-                    HumanConfigurationFileKindV1::TechnicalCredentials,
-                    credentials,
-                ),
-            ],
+            configuration_files: vec![(
+                HumanConfigurationFileKindV1::ControlConfiguration,
+                control,
+            )],
         }
     }
 
@@ -326,7 +313,9 @@ pub(super) struct Fixture {
     pub(super) owner: OwnedHumanSources,
     pub(super) sources: Vec<OwnedSourceToken>,
     pub(super) stores: Vec<Arc<Store>>,
-    pub(super) credential: AuthenticatedReviewRunnerCredential,
+    pub(super) scope: crate::identity::AuthorizedScopeV1,
+    other_scope: crate::identity::AuthorizedScopeV1,
+    membership: crate::identity::MembershipV1,
     account: crate::identity::HumanAccountV1,
     policy_start: u64,
     policy_end: u64,
@@ -334,6 +323,10 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) fn new(limits: EgressStoreLimitsV1) -> Self {
+        use crate::identity::{
+            ContextModeV1, HumanAccountV1, HumanCapabilityV1, IdentityChangeV1, MembershipV1,
+            PrincipalRefV1,
+        };
         let base = BaseFixture::new(&["A", "B"]);
         let anchors = base.migrate_all();
         migrate15(&base, &limits);
@@ -358,84 +351,118 @@ impl Fixture {
                 Arc::new(store)
             })
             .collect::<Vec<_>>();
-        let mut command = crate::control::review_binding::tests::provision();
-        command.binding.tenant_id = "A".into();
-        command.policy.tenant_id = "A".into();
-        command.binding.credential_id = Uuid::from_u128(100).to_string();
-        command.binding.control_namespace_uuid =
-            sources[0].descriptor().durable_namespace_id.to_string();
-        command.policy.control_namespace_uuid = command.binding.control_namespace_uuid.clone();
-        command.binding.closure_id = owner.closure().closure_id.to_string();
-        command.binding.closure_revision = owner.closure().closure_revision;
-        command.binding.closure_digest = owner.closure().closure_digest.clone();
-        command.binding.control_config_public_digest =
-            owner.closure().configuration.public_config_digest.clone();
-        command.policy.shares.clear();
-        command.policy.owner_permissions =
-            vec![crate::control::review_binding::ReviewSessionPermissionV1::Content];
-        command.binding.session_binding_policy_digest = command.policy.digest().unwrap();
-        let account = crate::identity::HumanAccountV1 {
+        let installation = owner.closure().installation_id.to_string();
+        let account = HumanAccountV1 {
             version: 1,
-            principal: command.policy.owner.clone(),
-            display_name: "Synthetic owner".into(),
+            principal: PrincipalRefV1::HumanLocal {
+                installation_id: installation.clone(),
+                account_id: Uuid::from_u128(0xA001).to_string(),
+            },
+            display_name: "Synthetic operator A".into(),
             revision: 1,
             active: true,
         };
-        let member = crate::identity::MembershipV1 {
+        let membership = MembershipV1 {
             version: 1,
-            membership_id: Uuid::new_v4().to_string(),
+            membership_id: Uuid::from_u128(0xA002).to_string(),
             principal: account.principal.clone(),
             tenant_id: "A".into(),
-            organization_scope: command.policy.organization_scope.clone(),
+            organization_scope: "synthetic-org".into(),
             revision: 1,
             active: true,
-            capabilities: [crate::identity::HumanCapabilityV1::ReadContent]
-                .into_iter()
-                .collect(),
+            capabilities: [
+                HumanCapabilityV1::ReadContent,
+                HumanCapabilityV1::ReadTenantMetadata,
+                HumanCapabilityV1::ApproveEgress,
+            ]
+            .into_iter()
+            .collect(),
         };
         for change in [
-            crate::identity::IdentityChangeV1::Account {
+            IdentityChangeV1::Account {
                 expected_revision: 0,
                 account: account.clone(),
             },
-            crate::identity::IdentityChangeV1::Membership {
+            IdentityChangeV1::Membership {
                 expected_revision: 0,
-                membership: member,
+                membership: membership.clone(),
             },
         ] {
             mutate(&owner, &sources[0], &stores[0], change);
         }
-        {
-            let epoch = owner.try_write_epoch().unwrap();
-            stores[0]
-                .provision_review_binding(&epoch, &sources[0], &command)
-                .unwrap();
+        let other_account = HumanAccountV1 {
+            version: 1,
+            principal: PrincipalRefV1::HumanLocal {
+                installation_id: installation,
+                account_id: Uuid::from_u128(0xB001).to_string(),
+            },
+            display_name: "Synthetic operator B".into(),
+            revision: 1,
+            active: true,
+        };
+        let other_membership = MembershipV1 {
+            version: 1,
+            membership_id: Uuid::from_u128(0xB002).to_string(),
+            principal: other_account.principal.clone(),
+            tenant_id: "B".into(),
+            organization_scope: "synthetic-org".into(),
+            revision: 1,
+            active: true,
+            capabilities: [
+                HumanCapabilityV1::ReadContent,
+                HumanCapabilityV1::ReadTenantMetadata,
+                HumanCapabilityV1::ApproveEgress,
+            ]
+            .into_iter()
+            .collect(),
+        };
+        for change in [
+            IdentityChangeV1::Account {
+                expected_revision: 0,
+                account: other_account.clone(),
+            },
+            IdentityChangeV1::Membership {
+                expected_revision: 0,
+                membership: other_membership.clone(),
+            },
+        ] {
+            mutate(&owner, &sources[1], &stores[1], change);
         }
-        let file = base
-            .configuration_files
-            .iter()
-            .find(|(kind, _)| *kind == HumanConfigurationFileKindV1::TechnicalCredentials)
-            .unwrap()
-            .1
-            .clone();
-        let credential = crate::api::authenticate_review_runner_fixture(
-            file,
-            owner.clone(),
-            stores
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (if i == 0 { "A".into() } else { "B".into() }, Arc::clone(s)))
-                .collect(),
-            "synthetic-A-runner",
-        )
-        .unwrap();
+        let scope = {
+            let epoch = owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &sources[0]).unwrap();
+            stores[0]
+                .modern_authorize_human_context(
+                    &access,
+                    &account.principal,
+                    &membership.membership_id,
+                    membership.revision,
+                    ContextModeV1::Administration,
+                )
+                .unwrap()
+        };
+        let other_scope = {
+            let epoch = owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &sources[1]).unwrap();
+            stores[1]
+                .modern_authorize_human_context(
+                    &access,
+                    &other_account.principal,
+                    &other_membership.membership_id,
+                    other_membership.revision,
+                    ContextModeV1::Administration,
+                )
+                .unwrap()
+        };
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
         Self {
             base,
             owner,
             sources,
             stores,
-            credential,
+            scope,
+            other_scope,
+            membership,
             account,
             policy_start: now.saturating_sub(60_000),
             policy_end: now + 600_000,
@@ -538,7 +565,7 @@ impl Fixture {
         store.egress_replace_policy_scoped(
             &epoch,
             source,
-            &self.credential,
+            &self.scope,
             &expected,
             generation,
             request,
@@ -548,24 +575,6 @@ impl Fixture {
         &self,
         request: &EgressReplacePolicyV1,
     ) -> anyhow::Result<EgressPolicyReceiptV1> {
-        let file = self
-            .base
-            .configuration_files
-            .iter()
-            .find(|(kind, _)| *kind == HumanConfigurationFileKindV1::TechnicalCredentials)
-            .unwrap()
-            .1
-            .clone();
-        let credential = crate::api::authenticate_review_runner_fixture(
-            file,
-            self.owner.clone(),
-            self.stores
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (if i == 0 { "A".into() } else { "B".into() }, Arc::clone(s)))
-                .collect(),
-            "synthetic-B-runner",
-        )?;
         let epoch = self.owner.try_write_epoch()?;
         let access = HumanSourceAccess::write(&epoch, &self.sources[0])?;
         let generation = self.stores[0].modern_discovery_generation(&access)?;
@@ -579,36 +588,25 @@ impl Fixture {
         self.stores[0].egress_replace_policy_scoped(
             &epoch,
             &self.sources[0],
-            &credential,
+            &self.other_scope,
             &expected,
             generation,
             request,
         )
     }
     pub(super) fn revoke_control_binding(&self) {
-        use crate::control::review_binding::{
-            ReviewBindingRevocationReasonV1, ReviewBindingSnapshotV1, RevokeRunnerReviewBindingV1,
-        };
-        let snapshot: ReviewBindingSnapshotV1 = identity::json_row(
-            &self.stores[0].db.lock().unwrap(),
-            "SELECT snapshot_json FROM runner_review_bindings WHERE binding_id=?1",
-            "11000000-0000-4000-8000-000000000001",
-        )
-        .unwrap()
-        .unwrap();
-        let command = RevokeRunnerReviewBindingV1 {
-            version: 1,
-            operation_id: Uuid::new_v4().to_string(),
-            operator_delegation_id: Uuid::new_v4().to_string(),
-            binding_id: snapshot.binding.binding_id,
-            expected_revision: snapshot.binding.revision,
-            expected_binding_digest: snapshot.binding_digest,
-            reason: ReviewBindingRevocationReasonV1::OperatorRevoked,
-        };
-        let epoch = self.owner.try_write_epoch().unwrap();
-        self.stores[0]
-            .revoke_review_binding(&epoch, &self.sources[0], &command)
-            .unwrap();
+        let mut revoked = self.membership.clone();
+        revoked.revision += 1;
+        revoked.active = false;
+        mutate(
+            &self.owner,
+            &self.sources[0],
+            &self.stores[0],
+            crate::identity::IdentityChangeV1::Membership {
+                expected_revision: self.membership.revision,
+                membership: revoked,
+            },
+        );
     }
     pub(super) fn advance_clock_floor(&self) {
         let epoch = self.owner.try_write_epoch().unwrap();
@@ -676,7 +674,7 @@ impl Fixture {
         self.stores[0].egress_revoke_policy_scoped(
             &epoch,
             &self.sources[0],
-            &self.credential,
+            &self.scope,
             &expected,
             generation,
             request,
@@ -1322,7 +1320,6 @@ pub(super) fn assert_operator_recovers_after_confirmed_genesis_before_closure_pu
                 configuration,
                 sources,
             },
-            configured_credentials: &configured,
             tenant: "A",
             operation_id,
             output_directory: &output,
@@ -2422,29 +2419,22 @@ pub(super) fn assert_stopped_consumer_maintenance_refusal_is_typed_and_effect_fr
     );
 }
 
-// A0 test-only adapter: reuse the existing real E1 migrations and the W0
-// startup; never construct an actor proof or a diagnostic DTO from metadata.
 pub(crate) struct OwnedControlFixture {
     base: BaseFixture,
     bundle: Option<crate::human_authority::startup::HumanOwnedStartupBundle>,
-    credentials: PrivateFile,
-    tokens: Vec<(String, String, String)>,
+    operator_a_token: String,
+    operator_b_token: String,
+    operator_a_membership: crate::identity::MembershipV1,
 }
 
 fn owned_control_startup_request(
     base: &BaseFixture,
     closure: &HumanAuthorityClosureV1,
     manifest: PrivateFile,
-    tokens: &[(String, String, String)],
 ) -> crate::human_authority::startup::HumanOwnedStartupRequest {
     use crate::human_authority::startup::{HumanOwnedSourceOptions, HumanOwnedStartupRequest};
 
-    let redactor = Redactor::new(
-        tokens
-            .iter()
-            .flat_map(|(_, runner, viewer)| [runner.clone(), viewer.clone()])
-            .collect(),
-    );
+    let redactor = Redactor::new(vec![]);
     let configuration = HumanSourcesConfigurationV1::new(
         closure.sources.clone(),
         closure.configuration.clone(),
@@ -2478,18 +2468,22 @@ fn owned_control_startup_request(
 impl OwnedControlFixture {
     pub(crate) fn take_startup(
         &mut self,
-    ) -> (
-        crate::human_authority::startup::HumanOwnedStartupBundle,
-        PrivateFile,
-        Vec<(String, String, String)>,
-    ) {
-        (
-            self.bundle
-                .take()
-                .expect("fixture startup may be consumed once"),
-            self.credentials.clone(),
-            self.tokens.clone(),
-        )
+    ) -> crate::human_authority::startup::HumanOwnedStartupBundle {
+        self.bundle
+            .take()
+            .expect("fixture startup may be consumed once")
+    }
+
+    pub(crate) fn operator_token(&self) -> &str {
+        &self.operator_a_token
+    }
+
+    pub(crate) fn operator_b_token(&self) -> &str {
+        &self.operator_b_token
+    }
+
+    pub(crate) fn operator_a_membership(&self) -> &crate::identity::MembershipV1 {
+        &self.operator_a_membership
     }
 
     pub(crate) fn reopen_claim_copy(
@@ -2525,14 +2519,85 @@ impl OwnedControlFixture {
             .persistent_create("claim-copy.json", &serde_json::to_vec(&closure).unwrap())
             .unwrap();
         HumanOwnedStartupBundle::open(owned_control_startup_request(
-            &self.base,
-            &closure,
-            manifest,
-            &self.tokens,
+            &self.base, &closure, manifest,
         ))
         .unwrap()
     }
 }
+
+fn provision_fixture_operator(
+    bundle: &crate::human_authority::startup::HumanOwnedStartupBundle,
+    source_index: usize,
+    tenant_id: &str,
+    bearer: &str,
+    account_id: Uuid,
+    membership_id: Uuid,
+) -> crate::identity::MembershipV1 {
+    use crate::identity::{
+        HumanAccountV1, HumanCapabilityV1, IdentityChangeV1, LocalCredentialV1, MembershipV1,
+        PrincipalRefV1,
+    };
+    use sha2::{Digest, Sha256};
+    let source = bundle
+        .owner
+        .source_token(bundle.owner.closure().sources[source_index].source_id)
+        .unwrap();
+    let store = bundle.stores.get(&source.source_id()).unwrap();
+    let principal = PrincipalRefV1::HumanLocal {
+        installation_id: bundle.owner.closure().installation_id.to_string(),
+        account_id: account_id.to_string(),
+    };
+    let account = HumanAccountV1 {
+        version: 1,
+        principal: principal.clone(),
+        display_name: format!("Synthetic operator {tenant_id}"),
+        revision: 1,
+        active: true,
+    };
+    let credential = LocalCredentialV1 {
+        version: 1,
+        credential_id: Uuid::new_v4().to_string(),
+        principal: principal.clone(),
+        sha256_digest: hex::encode(Sha256::digest(bearer.as_bytes())),
+        revision: 1,
+        active: true,
+        expires_at: None,
+    };
+    let membership = MembershipV1 {
+        version: 1,
+        membership_id: membership_id.to_string(),
+        principal,
+        tenant_id: tenant_id.into(),
+        organization_scope: "synthetic-org".into(),
+        revision: 1,
+        active: true,
+        capabilities: [
+            HumanCapabilityV1::ReadContent,
+            HumanCapabilityV1::ReadTenantMetadata,
+            HumanCapabilityV1::ApproveEgress,
+        ]
+        .into_iter()
+        .collect(),
+    };
+    for change in [
+        IdentityChangeV1::Account {
+            expected_revision: 0,
+            account,
+        },
+        IdentityChangeV1::Credential {
+            expected_revision: 0,
+            binding: credential,
+        },
+        IdentityChangeV1::Membership {
+            expected_revision: 0,
+            membership: membership.clone(),
+        },
+    ] {
+        mutate(&bundle.owner, &source, store, change);
+    }
+    membership
+}
+
 impl Store {
     pub(crate) fn owned_control_fixture_for_test(format: u32) -> OwnedControlFixture {
         Self::owned_control_fixture_with_legacy_setup_for_test(format, |_| {})
@@ -2557,110 +2622,45 @@ impl Store {
         // Release the actual temporary owner before the genuine startup opens
         // its retained consumer and CAS incarnation. No lock is fabricated.
         drop(owner);
-        let credentials = base
-            .configuration_files
-            .iter()
-            .find(|(kind, _)| *kind == HumanConfigurationFileKindV1::TechnicalCredentials)
-            .unwrap()
-            .1
-            .clone();
-        let tokens = ["A", "B"]
-            .into_iter()
-            .map(|tenant| {
-                (
-                    tenant.to_owned(),
-                    format!("synthetic-{tenant}-runner"),
-                    format!("synthetic-{tenant}-viewer"),
-                )
-            })
-            .collect::<Vec<_>>();
         let manifest = PrivateFile::open(
             &base.root.path().join("configuration/a0-active.json"),
             1024 * 1024,
         )
         .unwrap();
-        let bundle = HumanOwnedStartupBundle::open(owned_control_startup_request(
-            &base, &closure, manifest, &tokens,
-        ))
-        .unwrap();
-        let source = bundle
-            .owner
-            .source_token(closure.sources[0].source_id)
-            .unwrap();
-        let store = bundle.stores.get(&source.source_id()).unwrap();
-        let mut command = crate::control::review_binding::tests::provision();
-        command.binding.tenant_id = "A".into();
-        command.policy.tenant_id = "A".into();
-        command.binding.credential_id = Uuid::from_u128(100).to_string();
-        command.binding.control_namespace_uuid =
-            source.descriptor().durable_namespace_id.to_string();
-        command.policy.control_namespace_uuid = command.binding.control_namespace_uuid.clone();
-        command.binding.closure_id = bundle.owner.closure().closure_id.to_string();
-        command.binding.closure_revision = bundle.owner.closure().closure_revision;
-        command.binding.closure_digest = bundle.owner.closure().closure_digest.clone();
-        command.binding.control_config_public_digest = bundle
-            .owner
-            .closure()
-            .configuration
-            .public_config_digest
-            .clone();
-        command.policy.shares.clear();
-        command.policy.owner_permissions =
-            vec![crate::control::review_binding::ReviewSessionPermissionV1::Content];
-        command.binding.session_binding_policy_digest = command.policy.digest().unwrap();
-        let account = crate::identity::HumanAccountV1 {
-            version: 1,
-            principal: command.policy.owner.clone(),
-            display_name: "Synthetic A0 owner".into(),
-            revision: 1,
-            active: true,
-        };
-        let membership = crate::identity::MembershipV1 {
-            version: 1,
-            membership_id: Uuid::new_v4().to_string(),
-            principal: account.principal.clone(),
-            tenant_id: "A".into(),
-            organization_scope: command.policy.organization_scope.clone(),
-            revision: 1,
-            active: true,
-            capabilities: [crate::identity::HumanCapabilityV1::ReadContent]
-                .into_iter()
-                .collect(),
-        };
-        for change in [
-            crate::identity::IdentityChangeV1::Account {
-                expected_revision: 0,
-                account,
-            },
-            crate::identity::IdentityChangeV1::Membership {
-                expected_revision: 0,
-                membership,
-            },
-        ] {
-            mutate(&bundle.owner, &source, store, change);
-        }
-        {
-            let epoch = bundle.owner.try_write_epoch().unwrap();
-            store
-                .provision_review_binding(&epoch, &source, &command)
+        let bundle =
+            HumanOwnedStartupBundle::open(owned_control_startup_request(&base, &closure, manifest))
                 .unwrap();
-        }
+        let operator_a_token = "aig_h1_synthetic_operator_a_000000000000000000000000".to_owned();
+        let operator_b_token = "aig_h1_synthetic_operator_b_000000000000000000000000".to_owned();
+        let operator_a_membership = provision_fixture_operator(
+            &bundle,
+            0,
+            "A",
+            &operator_a_token,
+            Uuid::from_u128(0xA101),
+            Uuid::from_u128(0xA102),
+        );
+        let _ = provision_fixture_operator(
+            &bundle,
+            1,
+            "B",
+            &operator_b_token,
+            Uuid::from_u128(0xB101),
+            Uuid::from_u128(0xB102),
+        );
         OwnedControlFixture {
             base,
             bundle: Some(bundle),
-            credentials,
-            tokens,
+            operator_a_token,
+            operator_b_token,
+            operator_a_membership,
         }
     }
 
-    // Called only after the real registry lookup, on the real retained Store.
-    // It deliberately avoids ControlProtocolV1::validate: diagnostic15 is the
-    // behavior under test, not a prerequisite that may fail before its oracle.
-    pub(crate) fn assert_owned_control_fixture_binding_for_test(
+    pub(crate) fn assert_owned_egress_format_for_test(
         &self,
         epoch: &crate::human_authority::HumanSourcesReadEpoch,
         source: &OwnedSourceToken,
-        credential: &AuthenticatedReviewRunnerCredential,
         expected_format: u32,
     ) -> (String, bool) {
         let access = HumanSourceAccess::read(epoch, source).unwrap();
@@ -2672,30 +2672,18 @@ impl Store {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(actual, expected_format);
-        let verified = self
-            .verify_review_binding_in_transaction(&tx, epoch, source, credential)
-            .unwrap();
-        assert_eq!(verified.binding().tenant_id, "A");
-        assert_eq!(
-            verified.binding().credential_id,
-            credential.credential_id().to_string()
-        );
         let namespace = authority::namespace(&tx).unwrap().to_string();
-        assert_eq!(verified.binding().control_namespace_uuid, namespace);
-        assert!(verified.binding().active);
-        if expected_format == 15 {
+        if matches!(expected_format, 15 | 16) {
             let anchored: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM egress_policy_meta m JOIN events e ON e.seq=m.genesis_seq AND e.hash=m.genesis_hash WHERE m.singleton=1)",
                 [], |row| row.get(0),
             ).unwrap();
             assert!(
                 anchored,
-                "format15 must come from its actual anchored E1 migration"
+                "format15/16 must come from its actual anchored E1 genesis/migration"
             );
         }
         let active = tx.lease.active;
-        verified.revalidate().unwrap();
-        drop(verified);
         self.commit_checked(tx).unwrap();
         epoch.check().unwrap();
         (namespace, active)

@@ -492,12 +492,14 @@ impl OwnedBrokerOperationV2 {
 pub enum OwnedSourceFormatV2 {
     Format14,
     Format15,
+    Format16,
 }
 impl OwnedSourceFormatV2 {
     pub const fn from_verified(format: u32) -> Option<Self> {
         match format {
             14 => Some(Self::Format14),
             15 => Some(Self::Format15),
+            16 => Some(Self::Format16),
             _ => None,
         }
     }
@@ -505,6 +507,7 @@ impl OwnedSourceFormatV2 {
         match self {
             Self::Format14 => 14,
             Self::Format15 => 15,
+            Self::Format16 => 16,
         }
     }
 }

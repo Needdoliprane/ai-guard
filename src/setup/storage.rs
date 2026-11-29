@@ -73,18 +73,10 @@ pub(super) struct TenantOperations {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct NativeCredentialIds {
-    pub(super) tenant_id: String,
-    pub(super) runner: Uuid,
-    pub(super) viewer: Uuid,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct NativeOwnedPreparation {
     pub(super) closure_id: Uuid,
     pub(super) control_revision: u64,
     pub(super) mapping_revision: u64,
-    pub(super) credential_ids: Vec<NativeCredentialIds>,
 }
 impl NativeOwnedPreparation {
     fn deserialize_present<'de, D: serde::Deserializer<'de>>(
@@ -94,42 +86,22 @@ impl NativeOwnedPreparation {
         Self::deserialize(deserializer).map(Some)
     }
 
-    fn new(manifest: &SetupManifest) -> Self {
+    fn new(_manifest: &SetupManifest) -> Self {
         Self {
             closure_id: Uuid::new_v4(),
             control_revision: 1,
             mapping_revision: 1,
-            credential_ids: manifest
-                .tenants
-                .iter()
-                .map(|tenant| NativeCredentialIds {
-                    tenant_id: tenant.tenant_id.clone(),
-                    runner: Uuid::new_v4(),
-                    viewer: Uuid::new_v4(),
-                })
-                .collect(),
         }
     }
 
-    fn validate(&self, manifest: &SetupManifest, ids: &mut BTreeSet<Uuid>) -> Result<()> {
+    fn validate(&self, _manifest: &SetupManifest, ids: &mut BTreeSet<Uuid>) -> Result<()> {
         ensure!(
             self.control_revision == 1
                 && self.mapping_revision == 1
                 && !self.closure_id.is_nil()
-                && ids.insert(self.closure_id)
-                && self.credential_ids.len() == manifest.tenants.len(),
-            "retained native setup closure, revisions or credential count conflict"
+                && ids.insert(self.closure_id),
+            "retained native setup closure or revisions conflict"
         );
-        for (credentials, tenant) in self.credential_ids.iter().zip(&manifest.tenants) {
-            ensure!(
-                credentials.tenant_id == tenant.tenant_id
-                    && !credentials.runner.is_nil()
-                    && !credentials.viewer.is_nil()
-                    && ids.insert(credentials.runner)
-                    && ids.insert(credentials.viewer),
-                "retained native setup tenant or credential identities conflict"
-            );
-        }
         Ok(())
     }
 }
@@ -249,22 +221,26 @@ pub(super) fn prepare(manifest: impl Into<SetupManifest>, path: &Path) -> Result
     parent.require_absent_child(&leaf)?;
     let final_path = parent.path().join(&leaf);
     let installation_id = Uuid::new_v4();
+    let native = native::selected(&manifest);
     let material = SecretMaterial {
         version: 1,
         installation_id,
-        tenants: manifest
-            .tenants
-            .iter()
-            .map(|tenant| -> Result<_> {
-                Ok(TenantSecrets {
-                    tenant_id: tenant.tenant_id.clone(),
-                    runner: generate_local_credential()?,
-                    viewer: generate_local_credential()?,
+        tenants: if native {
+            Vec::new()
+        } else {
+            manifest
+                .tenants
+                .iter()
+                .map(|tenant| -> Result<_> {
+                    Ok(TenantSecrets {
+                        tenant_id: tenant.tenant_id.clone(),
+                        runner: generate_local_credential()?,
+                        viewer: generate_local_credential()?,
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>>>()?,
+                .collect::<Result<Vec<_>>>()?
+        },
     };
-    let native = native::selected(&manifest);
     let staging_leaf = stage_name(&final_path);
     // Size the actual intention before the destination exists. Only the
     // directory and material file identities must wait for creation.
@@ -454,8 +430,12 @@ fn validate(
         );
     }
     ensure!(
-        material.tenants.len() == preparation.manifest.tenants.len()
-            && preparation.operations.len() == material.tenants.len(),
+        preparation.operations.len() == preparation.manifest.tenants.len()
+            && if preparation.native_owned.is_some() {
+                material.tenants.is_empty()
+            } else {
+                material.tenants.len() == preparation.manifest.tenants.len()
+            },
         "retained setup tenant count conflicts"
     );
     let mut operations = BTreeSet::new();
@@ -464,25 +444,30 @@ fn validate(
         native.validate(&preparation.manifest, &mut operations)?;
     }
     let mut credentials = BTreeSet::new();
-    for ((tenant, secrets), ops) in preparation
+    for (index, (tenant, ops)) in preparation
         .manifest
         .tenants
         .iter()
-        .zip(&material.tenants)
         .zip(&preparation.operations)
+        .enumerate()
     {
         ensure!(
-            tenant.tenant_id == secrets.tenant_id
-                && tenant.tenant_id == ops.tenant_id
-                && tenant.identities.len() == ops.identities.len(),
+            tenant.tenant_id == ops.tenant_id && tenant.identities.len() == ops.identities.len(),
             "retained setup tenant or identity order conflicts"
         );
-        for token in [&secrets.runner, &secrets.viewer] {
+        if preparation.native_owned.is_none() {
+            let secrets = &material.tenants[index];
             ensure!(
-                local_credential_format(token)
-                    && credentials.insert(hex::encode(Sha256::digest(token.as_bytes()))),
-                "invalid or duplicate retained technical credential"
+                tenant.tenant_id == secrets.tenant_id,
+                "retained setup tenant or identity order conflicts"
             );
+            for token in [&secrets.runner, &secrets.viewer] {
+                ensure!(
+                    local_credential_format(token)
+                        && credentials.insert(hex::encode(Sha256::digest(token.as_bytes()))),
+                    "invalid or duplicate retained technical credential"
+                );
+            }
         }
         for ids in &ops.identities {
             for id in [ids.account, ids.membership, ids.membership_id] {

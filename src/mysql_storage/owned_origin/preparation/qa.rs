@@ -5,7 +5,7 @@ use super::{
     prepare_owned_fresh_source, verify_owned_audit_chain,
 };
 use crate::{
-    audit::{event_codec::prepare_event, review_binding_fixture, worker_admission::ControlRecord},
+    audit::{event_codec::prepare_event, worker_admission::ControlRecord},
     control::{AdmissionRefusalV1, QuotaPolicyV1},
     control_fs::PrivateFile,
     diagnostics::gateway_files::{
@@ -556,21 +556,13 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             "refusing the creation anchor as an incarnation changed the retained state"
         );
 
-        // Remove the foreign Review row and append a typed Review binding together.
-        // The QA operator holds DELETE on its disposable schema for this fixture.
+        // Remove the foreign Review row and verify a foreign runner_review_bindings row is refused.
         let clear_incarnation = "DELETE FROM review_authority_meta WHERE singleton=1";
         let mut head = AuditHead {
             seq: receipt.head_seq,
             hash: receipt.head_hash.clone(),
             payload_bytes: *payload_bytes,
         };
-        let (event, binding) = review_binding_fixture(
-            &anchor.tenant_id,
-            anchor.source_id,
-            anchor.namespace_id,
-            head.seq + 1,
-        )?;
-        let (event, payload) = prepare_event(&redactor, event)?;
         let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
         let mut tx = witness
             .start_transaction(TxOpts::default())
@@ -580,49 +572,8 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
         tx.query_drop(clear_incarnation)
             .await
             .map_err(driver_error)?;
-        super::publication::insert_event(&mut tx, &mut head, &event, &payload).await?;
-        tx.exec_drop(
-            "UPDATE ai_guard_audit_state SET head_seq=?,head_hash=?,payload_bytes=? WHERE singleton=1",
-            (head.seq, &head.hash, head.payload_bytes),
-        )
-        .await
-        .map_err(driver_error)?;
-        tx.exec_drop(
-            "INSERT INTO runner_review_bindings \
-             (binding_id,credential_id,tenant_id,active,binding_revision,policy_revision, \
-              snapshot_json,snapshot_hash,last_event_seq) VALUES (?,?,?,?,?,?,?,?,?)",
-            (
-                &binding.binding_id,
-                &binding.credential_id,
-                &binding.tenant_id,
-                u8::from(binding.active),
-                binding.binding_revision,
-                binding.policy_revision,
-                &binding.snapshot_json,
-                &binding.snapshot_hash,
-                binding.last_event_seq,
-            ),
-        )
-        .await
-        .map_err(driver_error)?;
         tx.commit().await.map_err(driver_error)?;
         witness_lock.release(&mut witness).await?;
-        let bound = verify_history()
-            .await
-            .context("history rejected the exact Review binding projection")?;
-        ensure!(
-            bound.verification_mode == "owned_audit_chain"
-                && bound.target_schema_version == version
-                && (bound.head_seq, bound.head_hash.clone(), bound.payload_bytes)
-                    == (head.seq, head.hash.clone(), head.payload_bytes)
-                && matches!(
-                    (version, &bound.configured_authentication),
-                    (14, MysqlAuthentication::Password)
-                        | (15, MysqlAuthentication::PasswordAndMtls)
-                )
-                && bound.tls_version == receipt.tls_version,
-            "Review binding replay returned a different mode, head or connection profile"
-        );
 
         // A row naming an existing event that is not an incarnation, with
         // the anchor's hash, is refused.
@@ -655,7 +606,7 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             "expected refusal of the divergent incarnation hash"
         );
 
-        // Restore the authority row before checking the binding's own SQL reference.
+        // Clear the synthetic authority row before testing worker projection consistency.
         let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
         let mut tx = witness
             .start_transaction(TxOpts::default())
@@ -665,44 +616,8 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
         tx.query_drop(clear_incarnation)
             .await
             .map_err(driver_error)?;
-        tx.exec_drop(
-            "UPDATE runner_review_bindings SET last_event_seq=? WHERE binding_id=?",
-            (receipt.head_seq, &binding.binding_id),
-        )
-        .await
-        .map_err(driver_error)?;
         tx.commit().await.map_err(driver_error)?;
         witness_lock.release(&mut witness).await?;
-        ensure!(
-            verify_history()
-                .await
-                .err()
-                .context("history accepted the Review binding at a different sequence")?
-                .to_string()
-                == "MySQL Review binding projection differs from the verified audit chain",
-            "expected refusal of the Review binding at a different sequence"
-        );
-        let witness_lock = OwnedAuditLock::acquire(&mut witness, server, &profile.database).await?;
-        let after_binding_refusal = witness
-            .query_first::<(i64, String, u64, i64, String), _>(
-                "SELECT s.head_seq,s.head_hash,s.payload_bytes,r.last_event_seq,r.snapshot_hash \
-                 FROM ai_guard_audit_state s CROSS JOIN runner_review_bindings r \
-                 WHERE s.singleton=1",
-            )
-            .await
-            .map_err(driver_error);
-        witness_lock.release(&mut witness).await?;
-        ensure!(
-            after_binding_refusal?
-                == Some((
-                    head.seq,
-                    head.hash.clone(),
-                    head.payload_bytes,
-                    receipt.head_seq,
-                    binding.snapshot_hash,
-                )),
-            "refusing the Review binding at a different sequence changed the retained state"
-        );
 
         // A valid journal extension still requires the matching worker projection.
         // Use a refusal receipt so the fixture never reserves a worker or quota.
@@ -726,12 +641,6 @@ async fn owned_fresh_source_publishes_once_and_replays_exactly() -> Result<()> {
             .await
             .map_err(driver_error)?;
         witness_lock.verify(&mut tx).await?;
-        tx.exec_drop(
-            "UPDATE runner_review_bindings SET last_event_seq=? WHERE binding_id=?",
-            (binding.last_event_seq, &binding.binding_id),
-        )
-        .await
-        .map_err(driver_error)?;
         super::publication::insert_event(&mut tx, &mut head, &event, &payload).await?;
         tx.exec_drop(
             "UPDATE ai_guard_audit_state SET head_seq=?,head_hash=?,payload_bytes=? WHERE singleton=1",

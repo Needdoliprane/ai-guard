@@ -34,6 +34,7 @@ mod event_query;
 pub(crate) mod fresh_tenant;
 pub use event_query::EventQuery;
 pub(crate) use event_query::InvalidEventFilter;
+pub use fresh_tenant::FreshTenantProfile;
 pub(crate) mod overview;
 pub(crate) mod supervision_admission;
 pub(crate) mod supervision_genesis;
@@ -206,7 +207,6 @@ mod metadata;
 mod review_access;
 mod review_authority;
 mod review_authority_migration;
-mod review_binding;
 mod review_format14;
 mod review_startup;
 pub(crate) mod session_message;
@@ -222,12 +222,6 @@ pub(crate) use review_authority::AuthorityReceiptV1;
 pub(crate) use review_authority::owned_mysql as owned_mysql_authority;
 pub(crate) use review_authority_migration::{
     LegacySessionPrepareAdoptionRefused, ReviewSourceMigrationState, VerifiedReviewSourceBackup,
-};
-#[cfg(all(test, feature = "mysql-storage"))]
-pub(crate) use review_binding::review_binding_fixture;
-#[cfg(feature = "mysql-storage")]
-pub(crate) use review_binding::{
-    MAX_REVIEW_BINDING_RECORD_BYTES, Projection as ReviewBindingProjection, ReviewBindingRow,
 };
 pub(crate) use review_startup::{
     ReviewStoreMaintenance, ReviewStoreMaintenanceWriter, ReviewStoreStartup,
@@ -948,12 +942,6 @@ fn validate_schema_for(
                         "relay_messages_retained" | "relay_messages_rate" | "relay_messages_inbox"
                     ) {
                         "relay_messages"
-                    } else if matches!(
-                        name.as_str(),
-                        "runner_review_bindings_active_credential"
-                            | "runner_review_bindings_active_tenant"
-                    ) {
-                        "runner_review_bindings"
                     } else {
                         "events"
                     },

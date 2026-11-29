@@ -80,7 +80,7 @@ impl OwnedHumanGateway {
         match self.candidates.entries.get(digest).map(Vec::as_slice) {
             None => Err(Code::AuthenticationRequired),
             Some([Candidate::Workload(source)]) if *source < self.sources.len() => Ok(*source),
-            Some([Candidate::Local(_) | Candidate::Technical]) => Err(Code::Forbidden),
+            Some([Candidate::Local(_)]) => Err(Code::Forbidden),
             Some(_) => Err(Code::CredentialAmbiguous),
         }
     }

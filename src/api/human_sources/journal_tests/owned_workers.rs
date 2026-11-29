@@ -1,10 +1,112 @@
 use super::*;
-use crate::api::human_sources::owned_control_tests::negative::reserve_workload_fixture_worker;
 use crate::human_authority::startup::HumanOwnedStartupBundle;
 use sha2::{Digest, Sha256};
 
 const WORKERS: &str = "/api/v1/human/workers?limit=1";
 const RECEIPT_KIND: &str = "control.identity.workers.access";
+
+pub(in crate::api::human_sources) fn reserve_workload_fixture_worker(
+    store: &Store,
+) -> crate::control::WorkerV1 {
+    use crate::control::*;
+    use crate::model::{CommandSpec, DecisionRequest, Outcome};
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let request = DecisionRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        profile: "strict".into(),
+        command: CommandSpec {
+            argv: vec!["/usr/bin/id".into()],
+            cwd: "/workspace".into(),
+        },
+        project_id: None,
+        sandbox_id: None,
+        agent_id: None,
+        session_id: Some(session_id.clone()),
+        correlation_id: None,
+        trace_id: None,
+        human_approved: false,
+        approval_hash: None,
+        execution_mode: None,
+        provider_resolution: None,
+    };
+    let policy = Policy::default();
+    let decision = crate::policy::evaluate(&policy, &request);
+    assert_eq!(decision.outcome, Outcome::Allow);
+    let stored = store
+        .decision(&request, Some((decision, json!(null))))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.event.decision.as_ref().unwrap().outcome,
+        Outcome::Allow
+    );
+    let admission = SupervisedAdmissionV1 {
+        version: 1,
+        protocol: SupervisionProtocolV1::BrokerSupervisionV1,
+        intent_hash: hex::encode(Sha256::digest(request.request_id.as_bytes())),
+        admission: AdmissionV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            receipt: DecisionReceiptV1 {
+                version: 1,
+                request_id: request.request_id.clone(),
+                request_hash: crate::policy::request_hash(&request),
+                phase: DecisionPhaseV1::Initial,
+                audit_seq: stored.seq,
+                audit_hash: stored.hash.clone(),
+            },
+            launch: LaunchSpecV1 {
+                version: 1,
+                session_id,
+                command: request.command.clone(),
+                profile: request.profile.clone(),
+                runtime_kind: RuntimeKindV1::Docker,
+                authority_id: uuid::Uuid::new_v4().to_string(),
+                image_ref: "worker:fixture".into(),
+                image_id: format!("sha256:{}", "aa".repeat(32)),
+                network: NetworkV1::None,
+                cpu_millis: 2000,
+                memory_bytes: 1_073_741_824,
+                pids_limit: 256,
+                timeout_seconds: 600,
+                security_preset: SecurityPresetV1::FixedSandboxV2,
+                restart_policy: RestartPolicyV1::No,
+                workspace_manifest_digest: "bb".repeat(32),
+                workspace_import_policy_version: 1,
+                provider: "generic".into(),
+                capture_output: false,
+                credential_binding_id: None,
+                credential_names: vec![],
+                provider_resolution: None,
+                egress: None,
+            },
+            decision_request: request,
+        },
+    };
+    let result = store
+        .admit_supervised(
+            &admission,
+            &policy,
+            crate::policy::evaluate(&policy, &admission.admission.decision_request),
+            json!(null),
+            &QuotaPolicyV1::default(),
+        )
+        .unwrap();
+    assert!(result.accepted);
+    assert!(!result.replayed);
+    assert!(result.refusal.is_none());
+    assert!(result.receipt.audit_seq > stored.seq);
+    let worker = result
+        .worker
+        .expect("actual admission must reserve a worker");
+    let persisted = store.worker(&worker.worker_id).unwrap().unwrap();
+    assert_eq!(persisted.worker_id, worker.worker_id);
+    assert_eq!(persisted.attempt.attempt_id, worker.attempt.attempt_id);
+    assert!(persisted.quota_held);
+    assert_eq!(persisted.state, WorkerStateV1::Reserved);
+    assert!(persisted.attempt.container_id.is_none());
+    persisted
+}
 
 pub(super) fn provision_reader(
     bundle: &HumanOwnedStartupBundle,
@@ -116,7 +218,7 @@ async fn owned_workers_on(format: u32, worker_count: usize) {
         workers.extend((0..worker_count).map(|_| reserve_workload_fixture_worker(legacy)));
     });
     workers.sort_unstable_by(|left, right| left.worker_id.cmp(&right.worker_id));
-    let (bundle, credentials, tokens) = fixture.take_startup();
+    let bundle = fixture.take_startup();
     let reader = provision_reader(&bundle, HumanCapabilityV1::ReadWorkerRegistry);
     let other_admin = provision_reader(&bundle, HumanCapabilityV1::ReadBrokerRegistry);
     let descriptor = bundle
@@ -130,8 +232,6 @@ async fn owned_workers_on(format: u32, worker_count: usize) {
     let source = descriptor.storage_binding.path();
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),

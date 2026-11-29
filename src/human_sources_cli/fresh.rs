@@ -1,4 +1,4 @@
-use super::broker_identity::{ExplicitOwnedSourcesArgs, technical_tokens};
+use super::broker_identity::ExplicitOwnedSourcesArgs;
 use crate::gateway_config::human_sources::{load_owned_tenants, resolve_owned_sources};
 use agentsandbox::{operations::InitialOwnedOperator, redaction::Redactor};
 use anyhow::{Context, Result, bail, ensure};
@@ -63,7 +63,6 @@ pub(super) fn run(args: InitializeNativeArgs) -> Result<()> {
         "tenant_id": args.tenant_id,
         "tenants_file": installation.registry,
         "human_sources_manifest": installation.manifest,
-        "human_credentials_envelope": installation.envelope,
         "human_control_config_revision": installation.control_revision,
     });
     if let Some(operator) = installation.initial_operator {
@@ -107,6 +106,10 @@ pub(super) fn provision_local_reader(args: ProvisionLocalReaderArgs) -> Result<(
         "confirm the stopped control and explicitly grant read-content"
     );
     let sources = &args.sources;
+    ensure!(
+        sources.human_credentials_envelope.is_none(),
+        "--human-credentials-envelope is removed: owned sources no longer use technical runner/viewer credential envelopes"
+    );
     let registry = sources
         .tenants_file
         .as_deref()
@@ -123,10 +126,6 @@ pub(super) fn provision_local_reader(args: ProvisionLocalReaderArgs) -> Result<(
             .human_sources_manifest
             .as_deref()
             .context("select the owned manifest")?,
-        sources
-            .human_credentials_envelope
-            .as_deref()
-            .context("select the technical credential envelope")?,
         registry,
         sources.oidc_config.as_deref(),
         &tenants,
@@ -137,10 +136,10 @@ pub(super) fn provision_local_reader(args: ProvisionLocalReaderArgs) -> Result<(
             .human_control_config_revision
             .context("select the control configuration revision")?,
         sources.human_oidc_mapping_revision,
-        Redactor::new(technical_tokens(&tenants)),
+        Redactor::new(vec![]),
     )?;
     resolved.validate_for_maintenance(&tenants)?;
-    let (request, _credentials) = resolved.into_startup_request()?;
+    let request = resolved.into_startup_request()?;
     let receipt = agentsandbox::identity_cli::provision_native_local_reader(
         request,
         &args.tenant_id,
@@ -236,10 +235,6 @@ mod tests {
         words.push(installation.control_revision.to_string().into());
         for (option, path) in [
             ("--human-sources-manifest", installation.manifest.as_path()),
-            (
-                "--human-credentials-envelope",
-                installation.envelope.as_path(),
-            ),
             ("--tenants-file", installation.registry.as_path()),
             ("--output-dir", output),
         ] {
@@ -347,14 +342,13 @@ mod tests {
         let tenants = load_owned_tenants(&installation.registry)?;
         let active = crate::gateway_config::load_owned_sources(
             &installation.manifest,
-            &installation.envelope,
             &installation.registry,
             None,
             &tenants,
             super::super::broker_identity::DEFAULT_MAX_EVENTS,
             installation.control_revision,
             None,
-            Redactor::new(technical_tokens(&tenants)),
+            Redactor::new(vec![]),
         )?;
         ensure!(
             provision_local_reader(select(&installation, &output, false)?).is_err()
@@ -463,8 +457,7 @@ mod tests {
         let database = root.path().join("installation/events.sqlite");
         let output = root.path().join("reader");
         let initial = native_state(&database)?;
-        let configured = load_owned_tenants(&installation.registry)?;
-        let token = &configured[0].technical()?.runner_token;
+        let token = "sk-ant-api03-1234567890abcdef1234567890".to_owned();
         for is_name in [true, false] {
             let mut args = select(&installation, &output, false)?;
             if is_name {

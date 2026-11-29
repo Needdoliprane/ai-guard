@@ -51,30 +51,6 @@ pub enum ControlRouteIdentity {
     WorkerRelay,
 }
 
-/// Exact reserved owned policy methods; classification alone grants no authority.
-pub(crate) fn owned_policy_route(method: &Method, path: &str) -> bool {
-    *method == Method::POST
-        && matches!(
-            path,
-            "/api/v1/egress/policies/replace" | "/api/v1/egress/policies/revoke"
-        )
-}
-
-/// Exact technical read; it is never a policy writer classifier.
-pub(crate) fn owned_policy_inspection_route(method: &Method, path: &str) -> bool {
-    *method == Method::POST && path == "/api/v1/egress/policies/inspect"
-}
-
-pub(crate) fn owned_protocol_route(method: &Method, path: &str) -> bool {
-    *method == Method::GET && path == "/api/v1/control/protocol"
-}
-
-pub(crate) const SOURCE15_CLEANUP_ROUTE: &str = "/api/v1/control/source15/cleanup-results";
-
-pub(crate) fn source15_cleanup_route(method: &Method, path: &str) -> bool {
-    *method == Method::POST && path == SOURCE15_CLEANUP_ROUTE
-}
-
 /// The only query accepted by the control transport. Values are parsed without
 /// URL decoding; forwarding reconstructs this object rather than its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,9 +172,6 @@ pub fn control_route(method: &Method, path: &str) -> Option<ControlRouteIdentity
         | (&Method::GET, ["control", "capabilities"])
         | (&Method::GET, ["workers", _, "arms", _])
         | (&Method::POST, ["control", "events"])
-        | (&Method::POST, ["egress", "policies", "replace"])
-        | (&Method::POST, ["egress", "policies", "revoke"])
-        | (&Method::POST, ["egress", "policies", "inspect"])
         | (&Method::POST, ["workers", "supervised-reservations"])
         | (&Method::POST, ["workers", _, "arms"])
         | (&Method::POST, ["workers", _, "armed-start-claims"])

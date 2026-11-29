@@ -602,7 +602,7 @@ pub(super) fn verify_connection_main(
 }
 
 fn physical(store: &Store, db: &Connection, source: &OwnedSourceToken) -> anyhow::Result<()> {
-    exact(matches!(physical_format(store, db, source)?, 14 | 15))
+    exact(matches!(physical_format(store, db, source)?, 14 | 15 | 16))
 }
 
 fn physical_format(
@@ -677,7 +677,7 @@ pub(super) fn append_incarnation_in_transaction(
     let (source, operation_id) = admission.checked_source(tx)?;
     id(operation_id)?;
     let format = physical_format(store, tx, source)?;
-    exact(matches!(format, 14 | 15) || (format == 16 && expected_revision == 0))?;
+    exact(matches!(format, 14 | 15 | 16))?;
     let snapshot = replay(tx)?;
     let descriptor = source.descriptor();
     let closure = source.closure();
@@ -816,7 +816,10 @@ impl RetainedReviewAuthority {
         if !self.source.same_owner_and_source(source) {
             return Err(ReviewAuthorityFailure::Required.into());
         }
-        exact(matches!(connection_format(store, db, source)?, 14 | 15))?;
+        exact(matches!(
+            connection_format(store, db, source)?,
+            14 | 15 | 16
+        ))?;
         let snapshot = replay(db)?;
         exact(snapshot == self.snapshot)?;
         match_token(&snapshot, source)
@@ -880,13 +883,6 @@ fn invalidate_mismatch<T>(source: &OwnedSourceToken, result: &anyhow::Result<T>)
     }
 }
 impl Store {
-    pub(crate) fn revalidate_review_binding_source_in_transaction(
-        &self,
-        tx: &Transaction<'_>,
-        source: &OwnedSourceToken,
-    ) -> anyhow::Result<()> {
-        self.revalidate_review_source_on_connection(tx, source)
-    }
     // The same retained connection is available after Transaction::commit has
     // consumed the transaction. This performs the identical physical/marker/
     // incarnation check without manufacturing a postcommit Transaction.

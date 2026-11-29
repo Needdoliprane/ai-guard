@@ -414,7 +414,11 @@ fn migrate(store: &Store, directory: &Directory) -> Result<()> {
 pub(super) fn registry(preparation: &Preparation) -> serde_json::Value {
     serde_json::json!({"version":1,"tenants":preparation.manifest.tenants.iter().map(|tenant| {
         let root = preparation.final_path.join("tenants").join(&tenant.tenant_id);
-        serde_json::json!({"tenant_id":tenant.tenant_id,"data":root.join("audit.sqlite"),"runner_token_file":root.join("runner"),"viewer_token_file":root.join("viewer"),"worker_quota":tenant.worker_quota})
+        if preparation.native_owned.is_some() {
+            serde_json::json!({"tenant_id":tenant.tenant_id,"data":root.join("audit.sqlite"),"worker_quota":tenant.worker_quota})
+        } else {
+            serde_json::json!({"tenant_id":tenant.tenant_id,"data":root.join("audit.sqlite"),"runner_token_file":root.join("runner"),"viewer_token_file":root.join("viewer"),"worker_quota":tenant.worker_quota})
+        }
     }).collect::<Vec<_>>()})
 }
 

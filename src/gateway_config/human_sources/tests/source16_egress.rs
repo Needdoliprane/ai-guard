@@ -13,7 +13,6 @@ const CONTROL_REVISION: u64 = 1;
 struct Fixture {
     _private: tempfile::TempDir,
     registry: PathBuf,
-    envelope: PathBuf,
     manifest: PathBuf,
     initial_tenants: Vec<ConfiguredTenant>,
 }
@@ -39,23 +38,11 @@ impl Fixture {
         let mut sources = Vec::new();
         for (index, tenant_id) in ["tenant-a", "tenant-b"].into_iter().enumerate() {
             let data = format!("{tenant_id}.sqlite");
-            let runner = format!("{tenant_id}-runner");
-            let viewer = format!("{tenant_id}-viewer");
             // These files supply filesystem identities only. No Store is opened.
             let database = write(&data, b"synthetic retained source binding")?;
-            write(
-                &runner,
-                format!("synthetic-private-credential-{runner}").as_bytes(),
-            )?;
-            write(
-                &viewer,
-                format!("synthetic-private-credential-{viewer}").as_bytes(),
-            )?;
             let mut tenant = json!({
                 "tenant_id": tenant_id,
                 "data": data,
-                "runner_token_file": runner,
-                "viewer_token_file": viewer,
             });
             if let Some((open, retained)) = limits[index] {
                 tenant["source16_egress_limits"] = json!({
@@ -82,7 +69,6 @@ impl Fixture {
             "tenants.json",
             &serde_json::to_vec(&json!({"version": 1, "tenants": tenants}))?,
         )?;
-        let envelope = write("technical.json", b"synthetic retained envelope")?;
         let initial_tenants = load_owned_tenants(&registry)?;
         let resolved = resolved_control(CONTROL_REVISION, MAX_EVENTS, &initial_tenants, None)?;
         let mut closure = HumanAuthorityClosureV1 {
@@ -96,16 +82,10 @@ impl Fixture {
                 control_config_revision: CONTROL_REVISION,
                 public_config_digest: public_control_digest_v1(&resolved)?,
                 oidc: None,
-                files: vec![
-                    HumanConfigurationFileV1 {
-                        kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                        storage_binding: observe_human_storage_binding(&registry)?,
-                    },
-                    HumanConfigurationFileV1 {
-                        kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                        storage_binding: observe_human_storage_binding(&envelope)?,
-                    },
-                ],
+                files: vec![HumanConfigurationFileV1 {
+                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                    storage_binding: observe_human_storage_binding(&registry)?,
+                }],
             },
             supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
             mysql_sources: Vec::new(),
@@ -115,7 +95,6 @@ impl Fixture {
         Ok(Self {
             _private: private,
             registry,
-            envelope,
             manifest,
             initial_tenants,
         })
@@ -124,7 +103,6 @@ impl Fixture {
     fn resolve(&self, tenants: &[ConfiguredTenant]) -> Result<ResolvedOwnedSources> {
         resolve_owned_sources(
             &self.manifest,
-            &self.envelope,
             &self.registry,
             None,
             tenants,

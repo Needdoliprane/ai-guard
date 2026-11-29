@@ -15,9 +15,6 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 
-mod review_binding;
-pub use review_binding::provision_first_native_review_binding;
-
 /// A metadata snapshot for expected configuration only. It owns no lock or
 /// SQLite connection and cannot authenticate a source across this TOCTOU gap.
 /// acquire/startup must revalidate the real retained filesystem and source.
@@ -157,22 +154,14 @@ fn check_setup_publication(
 /// Public, data-free reasons for stopping native SQLite16 before any writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeStore16StartupRefusal {
-    WriterUnavailable,
     AttributedReplayRequired,
-    AuthenticationPreflightUnavailable,
 }
 
 impl std::fmt::Display for NativeStore16StartupRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::WriterUnavailable => {
-                "Native SQLite16 catalogue, source binding and inactive E2 history verified. The service writer is unavailable."
-            }
             Self::AttributedReplayRequired => {
                 "Native SQLite16 startup requires attributed replay of E2 activity."
-            }
-            Self::AuthenticationPreflightUnavailable => {
-                "Native SQLite16 startup with Auth5 requires a read-only authentication preflight."
             }
         })
     }
@@ -258,6 +247,8 @@ impl HumanOwnedStartupBundle {
     }
 
     /// Use the private tenant limits resolved for this exact source union.
+    /// Cold preflight runs over every Store16 source before opening any source
+    /// read-write; active E2 flow histories still require attributed replay.
     pub fn open_native_sqlite_with_limits(
         request: HumanOwnedStartupRequest,
         limits: &BTreeMap<Uuid, Source16EgressLimitsV1>,
@@ -285,7 +276,7 @@ impl HumanOwnedStartupBundle {
                     (source.kind, source.required_format, options),
                     (
                         HumanSourceKindV1::TenantStore,
-                        16,
+                        15 | 16,
                         Some(HumanOwnedSourceOptions::TenantStore { .. })
                     ) | (
                         HumanSourceKindV1::AuthenticationLedger,
@@ -296,20 +287,7 @@ impl HumanOwnedStartupBundle {
                 "configured source options differ from the SQLite16 profile"
             );
         }
-        let preflight = OwnedStartupPreparation::acquire_with_limits(request, true, limits)?;
-        let has_auth = preflight
-            .owner
-            .closure()
-            .sources
-            .iter()
-            .any(|source| source.kind == HumanSourceKindV1::AuthenticationLedger);
-        let refusal = if has_auth {
-            NativeStore16StartupRefusal::AuthenticationPreflightUnavailable
-        } else {
-            NativeStore16StartupRefusal::WriterUnavailable
-        };
-        preflight.owner.begin_close();
-        Err(refusal.into())
+        OwnedStartupPreparation::acquire_with_limits(request, true, limits)?.open(|| Ok(()))
     }
 }
 
@@ -562,6 +540,7 @@ impl OwnedStartupPreparation {
             self.owner.clone(),
             self.sources,
             self.require_native,
+            &self.native16_limits,
             selected,
             check_preparation,
         );
@@ -577,6 +556,7 @@ impl HumanOwnedStartupBundle {
         owner: OwnedHumanSources,
         mut options: BTreeMap<Uuid, HumanOwnedSourceOptions>,
         require_native: bool,
+        native16_limits: &BTreeMap<Uuid, Source16EgressLimitsV1>,
         selected: Option<Uuid>,
         check_preparation: impl Fn() -> Result<()>,
     ) -> Result<Self> {
@@ -599,7 +579,7 @@ impl HumanOwnedStartupBundle {
                         ..
                     },
                     HumanSourceKindV1::TenantStore,
-                ) => Opening::Store(Store::open_review_startup_with_origin(
+                ) => Opening::Store(Store::open_review_startup_with_limits(
                     &descriptor.storage_binding.path(),
                     descriptor
                         .tenant_id
@@ -609,6 +589,7 @@ impl HumanOwnedStartupBundle {
                     *max_events,
                     &source,
                     require_native,
+                    native16_limits.get(&descriptor.source_id).copied(),
                 )?),
                 (
                     HumanOwnedSourceOptions::AuthenticationLedger {

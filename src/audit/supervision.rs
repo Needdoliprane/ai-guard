@@ -295,7 +295,7 @@ fn require_v3(
     db: &CheckedTransaction<'_>,
     access: Option<&HumanSourceAccess<'_>>,
 ) -> anyhow::Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = super::fresh_tenant::inherited_format(db)?;
     if [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&version) {
         Ok(())
     } else if matches!(version, 14 | 15) && access.is_some() {
@@ -1198,9 +1198,10 @@ impl Store {
         tx: &CheckedTransaction<'_>,
     ) -> anyhow::Result<SupervisionStateV1> {
         let schema_version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let supported = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&schema_version)
-            || (matches!(schema_version, 14 | 15) && tx.source_access.is_some());
-        if matches!(schema_version, 14 | 15) && tx.source_access.is_some() {
+        let inherited = super::fresh_tenant::inherited_format(tx)?;
+        let supported = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&inherited)
+            || (matches!(inherited, 14 | 15) && tx.source_access.is_some());
+        if matches!(inherited, 14 | 15) && tx.source_access.is_some() {
             tx.require_business_access()?;
         }
         let state = SupervisionStateV1 {

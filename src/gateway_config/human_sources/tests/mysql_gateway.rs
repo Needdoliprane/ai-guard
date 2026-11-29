@@ -327,15 +327,10 @@ impl Installation {
         })
     }
 
-    fn resolve(
-        &self,
-        envelope: Option<&Path>,
-        oidc: Option<&Path>,
-    ) -> Result<ResolvedOwnedSources> {
+    fn resolve(&self, oidc: Option<&Path>) -> Result<ResolvedOwnedSources> {
         let tenants = load_owned_tenants(&self.registry)?;
         resolve_owned_gateway_sources(
             &self.manifest,
-            envelope,
             &self.registry,
             oidc,
             &tenants,
@@ -347,11 +342,9 @@ impl Installation {
     }
 
     fn open(&self) -> Result<GatewayState> {
-        let opened = self.resolve(None, None)?.open_owned_gateway(false)?;
-        GatewayState::for_owned_human_sources_with_mysql(
+        let opened = self.resolve(None)?.open_owned_gateway(false)?;
+        GatewayState::for_owned_human_sources(
             opened.bundle,
-            opened.credentials,
-            Vec::new(),
             Policy::default(),
             None,
             Redactor::new(Vec::new()),
@@ -450,7 +443,7 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
             d.storage_binding.port += 1
         })?;
         let refusal = mismatched
-            .resolve(None, None)
+            .resolve(None)
             .err()
             .context("a closure naming another port must be refused")?;
         ensure!(
@@ -461,21 +454,11 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
             "registry and closure mismatch"
         );
         let installation = Installation::new(&config, &base, profile, ids, &anchor, false, |_| {})?;
-        let envelope = installation._root.path().join("envelope.json");
-        private_write(&envelope, b"{}")?;
+        let oidc = installation._root.path().join("oidc.json");
+        private_write(&oidc, b"{}")?;
         ensure!(
             installation
-                .resolve(Some(&envelope), None)
-                .err()
-                .is_some_and(
-                    |error| error.downcast_ref::<OwnedEnvelopeSelectionRefused>()
-                        == Some(&OwnedEnvelopeSelectionRefused::AbsentForMysqlOnlyUnion)
-                ),
-            "an envelope must be refused for a union of MySQL tenants only"
-        );
-        ensure!(
-            installation
-                .resolve(None, Some(&envelope))
+                .resolve(Some(&oidc))
                 .err()
                 .is_some_and(|error| error.is::<OwnedMysqlOidcUnavailable>()),
             "owned OIDC must be refused with a MySQL tenant"
@@ -484,9 +467,9 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
         ensure!(
             load_owned_tenants(&with_keys.registry)
                 .err()
-                .is_some_and(|error| error
-                    .is::<crate::gateway_config::MysqlOwnedTechnicalCredentialRefused>(
-                )),
+                .is_some_and(
+                    |error| error.is::<crate::gateway_config::OwnedTechnicalCredentialRefused>()
+                ),
             "runner/viewer key files must be refused for an owned MySQL tenant"
         );
         ensure!(

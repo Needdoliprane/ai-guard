@@ -291,26 +291,14 @@ impl Fixture {
         let control = configuration_parent
             .persistent_create("control.json", b"synthetic projection14 configuration")
             .unwrap();
-        let credentials = configuration_parent
-            .persistent_create(
-                "credentials.json",
-                b"synthetic projection14 credential reference",
-            )
-            .unwrap();
         let configuration = HumanAuthorityConfigurationV1 {
             control_config_revision: 1,
             public_config_digest: "ac".repeat(32),
             oidc: None,
-            files: vec![
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                    storage_binding: storage_binding(&configuration_parent, "control.json"),
-                },
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                    storage_binding: storage_binding(&configuration_parent, "credentials.json"),
-                },
-            ],
+            files: vec![HumanConfigurationFileV1 {
+                kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                storage_binding: storage_binding(&configuration_parent, "control.json"),
+            }],
         };
         let plan = HumanSourcesMaintenancePlanV1 {
             version: 1,
@@ -346,13 +334,10 @@ impl Fixture {
             source,
             plan,
             plan_file,
-            configuration_files: vec![
-                (HumanConfigurationFileKindV1::ControlConfiguration, control),
-                (
-                    HumanConfigurationFileKindV1::TechnicalCredentials,
-                    credentials,
-                ),
-            ],
+            configuration_files: vec![(
+                HumanConfigurationFileKindV1::ControlConfiguration,
+                control,
+            )],
         }
     }
 

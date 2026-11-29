@@ -13,8 +13,6 @@ use std::collections::HashMap;
 mod control_recovery;
 /// Proposed owned broker-supervision proof, authenticated only by the gate.
 pub(super) mod owned_broker_supervision;
-pub(super) mod owned_control;
-mod review_credentials;
 pub(crate) use control_recovery::AuthenticatedControlRecoveryV2;
 pub use control_recovery::GatewayControlRecoveryRetirementV2;
 #[cfg(test)]
@@ -22,17 +20,6 @@ pub(crate) use control_recovery::with_authenticated_control_recovery_for_test;
 #[cfg(test)]
 pub(crate) use control_recovery::with_control_recovery_auth_pair_for_test;
 pub(super) use control_recovery::{ControlRecoveryAuthEpochV2, VerifiedControlRecoveryRunnerV2};
-pub(crate) use review_credentials::AuthenticatedReviewRunnerCredential;
-pub(super) use review_credentials::ReviewCredentialRegistry;
-#[cfg(test)]
-pub(crate) use review_credentials::authenticate_review_runner_fixture;
-pub(crate) use review_credentials::preparation::prepare_successor_technical_credentials_configuration;
-pub use review_credentials::preparation::{
-    EnvelopeExpectationsV1, TechnicalCredentialIdentityV1, TechnicalCredentialInput,
-    TechnicalCredentialRoleV1, prepare_envelope_configuration,
-    validate_owned_technical_credentials_configuration,
-    validate_technical_credentials_configuration,
-};
 
 const MAX_CREDENTIAL_BYTES: usize = 4096;
 

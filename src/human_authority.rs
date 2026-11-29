@@ -194,7 +194,7 @@ impl HumanSourcesConfigurationV1 {
             manifest::validate_sources(&sources, installation_id)?;
         }
         manifest::validate_mysql_sources(&mysql_sources, &sources, installation_id)?;
-        configuration.validate(manifest::has_file_tenant_source(&sources))?;
+        configuration.validate()?;
         let mut retained = BTreeMap::new();
         if files.len() != configuration.files.len() {
             return Err(HumanAuthorityFailure::ConfigurationMismatch);

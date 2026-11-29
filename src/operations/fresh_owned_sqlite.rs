@@ -1,7 +1,6 @@
 //! Exclusive local SQLite bootstrap for one owned tenant.
 
 use crate::{
-    api::{EnvelopeExpectationsV1, TechnicalCredentialInput, TechnicalCredentialRoleV1},
     audit::{
         AuditCapacityPolicyV1, Store, WorkloadAuditPolicyV1, fresh_tenant::FreshTenantProfile,
     },
@@ -68,7 +67,6 @@ pub struct InitialOwnedOperatorFiles {
 pub struct FreshOwnedSqliteInstallation {
     pub registry: PathBuf,
     pub manifest: PathBuf,
-    pub envelope: PathBuf,
     pub control_revision: u64,
     pub initial_operator: Option<InitialOwnedOperatorFiles>,
 }
@@ -105,15 +103,11 @@ impl FreshDirectory {
         &'a self,
         tenant_id: &'a str,
         profile: FreshTenantProfile,
-        runner_file: &PrivateFile,
-        viewer_file: &PrivateFile,
     ) -> Result<RegisteredFreshTenant<'a>> {
         let database = self.0.path().join("events.sqlite");
         let mut tenant = json!({
             "tenant_id": tenant_id,
             "data": database,
-            "runner_token_file": runner_file.path(),
-            "viewer_token_file": viewer_file.path(),
         });
         if let FreshTenantProfile::Store16(limits) = profile {
             limits.validate()?;
@@ -166,9 +160,10 @@ impl RegisteredFreshTenant<'_> {
     }
 }
 
-/// Initialize one SQLite tenant under an absent absolute path below a private
-/// parent. The trusted CLI supplies the ordinary gateway configuration resolver
-/// for the retained registry file and supplied revision, using the same event cap.
+/// Initialize one SQLite Store15 tenant under an absent absolute path below a
+/// private parent. The trusted CLI supplies the ordinary gateway configuration
+/// resolver for the retained registry file and supplied revision, using the
+/// same event cap.
 pub fn initialize_fresh_owned_sqlite(
     output: &Path,
     tenant_id: &str,
@@ -176,10 +171,32 @@ pub fn initialize_fresh_owned_sqlite(
     initial_operator: Option<InitialOwnedOperator<'_>>,
     resolve_public_digest: impl FnOnce(&PrivateFile, u64) -> Result<String>,
 ) -> Result<FreshOwnedSqliteInstallation> {
+    initialize_fresh_owned_sqlite_with_profile(
+        output,
+        tenant_id,
+        max_events,
+        FreshTenantProfile::Store15,
+        initial_operator,
+        resolve_public_digest,
+    )
+}
+
+/// Initialize one SQLite Store15 or Store16 tenant under an absent absolute
+/// path below a private parent. No runner/viewer technical credential files or
+/// envelope are created.
+pub fn initialize_fresh_owned_sqlite_with_profile(
+    output: &Path,
+    tenant_id: &str,
+    max_events: u64,
+    profile: FreshTenantProfile,
+    initial_operator: Option<InitialOwnedOperator<'_>>,
+    resolve_public_digest: impl FnOnce(&PrivateFile, u64) -> Result<String>,
+) -> Result<FreshOwnedSqliteInstallation> {
     initialize_native(
         output,
         tenant_id,
         max_events,
+        profile,
         initial_operator,
         None,
         resolve_public_digest,
@@ -188,8 +205,6 @@ pub fn initialize_fresh_owned_sqlite(
 
 pub(super) struct ComposeCredentials {
     pub installation_id: Uuid,
-    pub runner: String,
-    pub viewer: String,
     pub operator: String,
 }
 
@@ -197,6 +212,7 @@ pub(super) fn initialize_native(
     output: &Path,
     tenant_id: &str,
     max_events: u64,
+    profile: FreshTenantProfile,
     initial_operator: Option<InitialOwnedOperator<'_>>,
     compose: Option<ComposeCredentials>,
     resolve_public_digest: impl FnOnce(&PrivateFile, u64) -> Result<String>,
@@ -209,60 +225,16 @@ pub(super) fn initialize_native(
         operator.validate()?;
     }
     let compose_installation = compose.is_some();
-    let (installation_id, runner, viewer, operator_credential) = match compose {
-        Some(material) => (
-            material.installation_id,
-            material.runner,
-            material.viewer,
-            Some(material.operator),
-        ),
-        None => (
-            Uuid::new_v4(),
-            hex::encode(crate::identity::random_bytes()?),
-            hex::encode(crate::identity::random_bytes()?),
-            None,
-        ),
+    let (installation_id, operator_credential) = match compose {
+        Some(material) => (material.installation_id, Some(material.operator)),
+        None => (Uuid::new_v4(), None),
     };
     let fresh = FreshDirectory::create(output, operator_credential)?;
     let root = &fresh.0;
-    let runner_file = root.persistent_create("runner.token", runner.as_bytes())?;
-    let viewer_file = root.persistent_create("viewer.token", viewer.as_bytes())?;
-    let registered = fresh.register_tenant(
-        tenant_id,
-        FreshTenantProfile::Store15,
-        &runner_file,
-        &viewer_file,
-    )?;
+    let registered = fresh.register_tenant(tenant_id, profile)?;
     let public_config_digest = resolve_public_digest(&registered.file, INITIAL_REVISION)?;
     let closure_id = Uuid::new_v4();
-    let inputs = [
-        (TechnicalCredentialRoleV1::Runner, runner.as_str()),
-        (TechnicalCredentialRoleV1::Viewer, viewer.as_str()),
-    ]
-    .map(|(role, token)| TechnicalCredentialInput {
-        tenant_id,
-        role,
-        credential_id: Uuid::new_v4(),
-        generation: INITIAL_REVISION,
-        token,
-    });
-    let expectations = EnvelopeExpectationsV1::from_configured_inputs(
-        installation_id,
-        closure_id,
-        INITIAL_REVISION,
-        public_config_digest.clone(),
-        &[tenant_id.into()],
-        &inputs,
-    )?;
-    let envelope = root.persistent_create(
-        "technical-credentials.json",
-        &crate::api::prepare_envelope_configuration(&expectations, &inputs)?,
-    )?;
-    for file in [&runner_file, &viewer_file, &envelope] {
-        file.persistent_sync()?;
-        file.persistent_revalidate()?;
-    }
-    let redactor = Redactor::new(vec![runner, viewer]);
+    let redactor = Redactor::new(Vec::new());
     let descriptor = registered.prepare_store(
         installation_id,
         redactor.clone(),
@@ -270,8 +242,8 @@ pub(super) fn initialize_native(
         capacity.clone(),
     )?;
     ensure!(
-        descriptor.required_format == 15,
-        "native manifest publication requires Store15"
+        descriptor.required_format == profile.format(),
+        "native manifest publication format differs from requested profile"
     );
     let registry = registered.file;
     let database = registered.database;
@@ -286,32 +258,18 @@ pub(super) fn initialize_native(
             control_config_revision: INITIAL_REVISION,
             public_config_digest,
             oidc: None,
-            files: [
-                (
-                    HumanConfigurationFileKindV1::ControlConfiguration,
-                    &registry,
-                ),
-                (
-                    HumanConfigurationFileKindV1::TechnicalCredentials,
-                    &envelope,
-                ),
-            ]
-            .into_iter()
-            .map(|(kind, file)| {
-                Ok(HumanConfigurationFileV1 {
-                    kind,
-                    storage_binding: observe_private_file_binding(file)?,
-                })
-            })
-            .collect::<Result<_>>()?,
+            files: vec![HumanConfigurationFileV1 {
+                kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                storage_binding: observe_private_file_binding(&registry)?,
+            }],
         },
         supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
         mysql_sources: Vec::new(),
     };
     closure.closure_digest = closure.compute_digest()?;
 
-    // Keep the final manifest absent until the configuration, credentials and
-    // real Store are durable at the physical paths named by the manifest.
+    // Keep the final manifest absent until the configuration and real Store are
+    // durable at the physical paths named by the manifest.
     let stage = root.exclusive_child(&format!("closure-stage-{closure_id}"))?;
     let manifest = stage.persistent_create("manifest.json", &serde_json::to_vec(&closure)?)?;
     manifest.persistent_sync()?;
@@ -322,16 +280,10 @@ pub(super) fn initialize_native(
             configuration: HumanSourcesConfigurationV1::new(
                 closure.sources.clone(),
                 closure.configuration.clone(),
-                vec![
-                    (
-                        HumanConfigurationFileKindV1::ControlConfiguration,
-                        registry.clone(),
-                    ),
-                    (
-                        HumanConfigurationFileKindV1::TechnicalCredentials,
-                        envelope.clone(),
-                    ),
-                ],
+                vec![(
+                    HumanConfigurationFileKindV1::ControlConfiguration,
+                    registry.clone(),
+                )],
             )?,
             sources: [(
                 closure.sources[0].source_id,
@@ -345,12 +297,12 @@ pub(super) fn initialize_native(
             )]
             .into(),
         };
-        Some(fresh.prepare_initial_operator(&stage, operator, &closure, request)?)
+        Some(fresh.prepare_initial_operator(&stage, operator, &closure, request, profile)?)
     } else {
         None
     };
     // This native-only record makes a lost host acknowledgement recoverable
-    // from a fully published closure without adopting another Store15 origin.
+    // from a fully published closure without adopting another Store origin.
     if compose_installation {
         stage
             .persistent_create(
@@ -360,9 +312,7 @@ pub(super) fn initialize_native(
             .persistent_sync()?;
         stage.sync()?;
     }
-    for file in [&runner_file, &viewer_file, &registry, &envelope] {
-        file.persistent_revalidate()?;
-    }
+    registry.persistent_revalidate()?;
     root.sync()?;
     ensure!(
         closure.sources[0].storage_binding == observe_human_storage_binding(&database)?,
@@ -387,7 +337,6 @@ pub(super) fn initialize_native(
     );
     Ok(FreshOwnedSqliteInstallation {
         registry: registry.path().to_owned(),
-        envelope: envelope.path().to_owned(),
         manifest: final_manifest.path().to_owned(),
         control_revision: INITIAL_REVISION,
         initial_operator: operator_publication

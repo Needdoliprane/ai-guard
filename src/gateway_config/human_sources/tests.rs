@@ -23,11 +23,13 @@ fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Resu
     let installation = initialize_native_owned_sqlite(&output, "tenant-a", None)?;
     assert!(installation.initial_operator.is_none());
     assert_eq!(installation.registry, output.join("tenants.json"));
-    assert_eq!(
-        installation.envelope,
-        output.join("technical-credentials.json")
-    );
     assert_eq!(installation.manifest, output.join("closure/manifest.json"));
+    for absent in ["runner.token", "viewer.token", "technical-credentials.json"] {
+        assert!(
+            !output.join(absent).exists(),
+            "unexpected legacy file {absent}"
+        );
+    }
     let bytes = fs::read(&installation.manifest)?;
     let manifest = HumanAuthorityClosureV1::from_bytes(&bytes)?;
     assert_eq!(manifest.closure_revision, 1);
@@ -41,16 +43,8 @@ fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Resu
 
     let tenants = load_owned_tenants(&installation.registry)?;
     assert_eq!(tenants.len(), 1);
-    let technical = tenants[0].technical()?;
-    assert!(technical.runner_token != technical.viewer_token);
-    for path in [
-        &database,
-        &installation.registry,
-        &installation.envelope,
-        &installation.manifest,
-        &technical.runner_token_file,
-        &technical.viewer_token_file,
-    ] {
+    assert!(tenants[0].technical.is_none());
+    for path in [&database, &installation.registry, &installation.manifest] {
         let facts = fs::symlink_metadata(path)?;
         assert!(facts.is_file());
         assert_eq!(facts.mode() & 0o7777, 0o600);
@@ -75,7 +69,6 @@ fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Resu
     for expected in [initial + 1, initial + 2] {
         let startup = load_owned_sources(
             &installation.manifest,
-            &installation.envelope,
             &installation.registry,
             None,
             &tenants,
@@ -88,7 +81,6 @@ fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Resu
         // its typed root, under the same pathless message.
         let busy = load_owned_sources(
             &installation.manifest,
-            &installation.envelope,
             &installation.registry,
             None,
             &tenants,
@@ -194,7 +186,6 @@ fn owned_gateway_and_broker_loader_refuse_a_native_copy_at_another_inode() -> Re
     // itself and discovers that its native genesis binds the original inode.
     let resolved = resolve_owned_sources(
         &manifest_path,
-        &installation.envelope,
         &registry,
         None,
         &tenants,
@@ -207,7 +198,6 @@ fn owned_gateway_and_broker_loader_refuse_a_native_copy_at_another_inode() -> Re
     assert!(
         load_owned_sources(
             &manifest_path,
-            &installation.envelope,
             &registry,
             None,
             &tenants,
@@ -335,22 +325,12 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
     }
 
     let tenants = load_owned_tenants(&ready.registry)?;
+    assert!(tenants[0].technical.is_none());
     let max_events = agentsandbox::audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG.parse()?;
-    let redactor = Redactor::new(vec![credential.clone()]).with_secrets(
-        tenants
-            .iter()
-            .flat_map(|tenant| tenant.technical.iter())
-            .flat_map(|technical| {
-                [
-                    technical.runner_token.clone(),
-                    technical.viewer_token.clone(),
-                ]
-            }),
-    );
+    let redactor = Redactor::new(vec![credential.clone()]);
     for _ in 0..2 {
         let loaded = load_owned_sources(
             &ready.manifest,
-            &ready.envelope,
             &ready.registry,
             None,
             &tenants,
@@ -361,18 +341,6 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
         )?;
         let state = GatewayState::for_owned_human_sources(
             loaded.bundle,
-            loaded.credentials,
-            tenants
-                .iter()
-                .map(|tenant| {
-                    let technical = tenant.technical.as_ref().unwrap();
-                    (
-                        tenant.tenant_id.clone(),
-                        technical.runner_token.clone(),
-                        technical.viewer_token.clone(),
-                    )
-                })
-                .collect(),
             Policy::default(),
             None,
             redactor.clone(),
@@ -409,7 +377,7 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
             assert_eq!(context.capabilities, expected, "{mode:?}");
         }
         let refused = router
-            .oneshot(get(&tenants[0].technical()?.runner_token)?)
+            .oneshot(get("synthetic-non-human-technical-token-value")?)
             .await?;
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = to_bytes(refused.into_body(), 4_096)
@@ -547,7 +515,7 @@ fn mode_selection_refuses_ambiguous_or_missing_inputs_without_opening_sources() 
 }
 
 #[test]
-fn owned_tenants_load_private_role_files_without_opening_the_store() {
+fn owned_tenants_refuse_runner_and_viewer_token_files_and_load_without_them() {
     use std::{
         fs,
         io::Write,
@@ -571,12 +539,25 @@ fn owned_tenants_load_private_role_files_without_opening_the_store() {
             .unwrap();
         path
     };
-    let runner = "synthetic-runner-credential-long-enough";
-    let viewer = "synthetic-viewer-credential-long-enough";
-    let runner_file = write("runner.token", runner.as_bytes());
-    let viewer_file = write("viewer.token", viewer.as_bytes());
-    let registry = write(
+    let clean = write(
         "tenants.json",
+        &serde_json::to_vec(&json!({
+            "version": 1,
+            "tenants": [{
+                "tenant_id": "tenant-a",
+                "data": "events.sqlite"
+            }]
+        }))
+        .unwrap(),
+    );
+    let tenants = load_owned_tenants(&clean).unwrap();
+    let [tenant] = tenants.as_slice() else {
+        panic!("expected one configured tenant");
+    };
+    assert!(tenant.technical.is_none());
+
+    let with_tokens = write(
+        "tenants-with-tokens.json",
         &serde_json::to_vec(&json!({
             "version": 1,
             "tenants": [{
@@ -588,16 +569,34 @@ fn owned_tenants_load_private_role_files_without_opening_the_store() {
         }))
         .unwrap(),
     );
-    let tenants = load_owned_tenants(&registry).unwrap();
-    let [tenant] = tenants.as_slice() else {
-        panic!("expected one configured tenant");
-    };
-    let technical = tenant.technical.as_ref().unwrap();
-    assert_eq!(technical.runner_token_file, runner_file);
-    assert_eq!(technical.viewer_token_file, viewer_file);
-    assert!(technical.runner_token == runner && technical.viewer_token == viewer);
-
-    fs::set_permissions(&viewer_file, fs::Permissions::from_mode(0o640)).unwrap();
-    assert!(load_owned_tenants(&registry).is_err());
-    assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    let error = load_owned_tenants(&with_tokens)
+        .err()
+        .expect("owned tenants with runner/viewer token files must fail closed");
+    assert!(
+        error.is::<crate::gateway_config::OwnedTechnicalCredentialRefused>(),
+        "unexpected error: {error}"
+    );
+    assert!(
+        validate_human_mode(
+            "owned_sources",
+            Some(Path::new("/manifest")),
+            Some(Path::new("/envelope")),
+            Some(Path::new("/registry")),
+            false,
+            false
+        )
+        .is_err(),
+        "passing --human-credentials-envelope must fail closed"
+    );
+    assert!(
+        validate_human_mode(
+            "owned_sources",
+            Some(Path::new("/manifest")),
+            None,
+            Some(Path::new("/registry")),
+            false,
+            false
+        )
+        .is_ok()
+    );
 }

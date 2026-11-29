@@ -1,12 +1,11 @@
 //! Offline, single-tenant activation of the existing E1 maintenance journal.
 use super::{observe_private_file_binding, validate_absolute_path};
 use crate::{
-    api::prepare_successor_technical_credentials_configuration,
     audit::{Store, authentication::AuthenticationAudit, egress::EgressStoreLimitsV1},
     control_fs::{Directory, PrivateFile},
     human_authority::{
-        HumanAuthorityClosureV1, HumanConfigurationFileKindV1, HumanSourceKindV1,
-        HumanSourcesConfigurationV1, MAX_HUMAN_MANIFEST_BYTES, OwnedHumanSources,
+        HumanAuthorityClosureV1, HumanSourceKindV1, HumanSourcesConfigurationV1,
+        MAX_HUMAN_MANIFEST_BYTES, OwnedHumanSources,
         maintenance::{
             HumanMaintenanceActiveManifestV1, HumanMaintenanceResolvedViewV1,
             HumanMaintenanceViewV1, HumanSourcesMaintenanceConfigurationV1,
@@ -20,13 +19,11 @@ use anyhow::{Context, Result, ensure};
 use std::{ffi::OsStr, fmt, path::Path};
 use uuid::Uuid;
 
-const TECHNICAL: &str = "technical-credentials.json";
 const PLAN: &str = "maintenance-plan.json";
 const BACKUP: &str = "backup";
 const JOURNAL: &str = "journal";
 const CLOSURE: &str = "closure";
 const MANIFEST: &str = "manifest.json";
-const MAX_ENVELOPE_BYTES: u64 = 1_048_576;
 const MAX_PLAN_BYTES: u64 = 512 * 1024;
 const MAX_OUTPUT_ENTRIES: u32 = 32;
 const CLOSURE_STAGE: &str = "closure-stage-";
@@ -39,7 +36,6 @@ thread_local! {
 
 pub struct Store15UpgradeRequest<'a> {
     pub prior: HumanOwnedStartupRequest,
-    pub configured_credentials: &'a [(&'a str, &'a str, &'a str)],
     pub tenant: &'a str,
     pub operation_id: Uuid,
     pub output_directory: &'a Path,
@@ -133,16 +129,6 @@ pub fn upgrade_store15(request: Store15UpgradeRequest<'_>) -> Result<Store15Upgr
     target.closure_revision = closure_revision;
     target.sources[position].required_format = 15;
 
-    let technical_kind = HumanConfigurationFileKindV1::TechnicalCredentials;
-    let old_credentials = actual
-        .files
-        .get(&technical_kind)
-        .context("Store15 envelope missing")?;
-    let target_bytes = prepare_successor_technical_credentials_configuration(
-        old_credentials.bytes(),
-        &prior,
-        request.configured_credentials,
-    )?;
     request.prior.manifest.persistent_revalidate()?;
     let prior_manifest = HumanMaintenanceActiveManifestV1 {
         storage_binding: observe_private_file_binding(&request.prior.manifest)?,
@@ -154,7 +140,7 @@ pub fn upgrade_store15(request: Store15UpgradeRequest<'_>) -> Result<Store15Upgr
         sources: prior.sources.iter().map(from_active_source).collect(),
         configuration: prior.configuration,
     };
-    let mut plan = HumanSourcesMaintenancePlanV1 {
+    let plan = HumanSourcesMaintenancePlanV1 {
         version: 1,
         migration_id: request.operation_id,
         installation_id: target.installation_id,
@@ -178,17 +164,11 @@ pub fn upgrade_store15(request: Store15UpgradeRequest<'_>) -> Result<Store15Upgr
         .file_name()
         .and_then(OsStr::to_str)
         .context("Store15 output name invalid")?;
-    // The initial activation's closed catalogue holds its technical envelope.
-    // With explicit references, the prior manifest/envelope may also be seals
-    // of another operation. Preserve their directories in both cases.
     let protected_directories = prior_view
         .sources
         .iter()
         .map(|source| source.storage_binding.parent_path.as_path())
-        .chain([
-            retained_parent(&request.prior.manifest)?,
-            retained_parent(old_credentials)?,
-        ])
+        .chain([retained_parent(&request.prior.manifest)?])
         .map(Directory::open_existing)
         .collect::<Result<Vec<_>>>()?;
     for protected in &protected_directories {
@@ -218,11 +198,6 @@ pub fn upgrade_store15(request: Store15UpgradeRequest<'_>) -> Result<Store15Upgr
         )?;
         let stage = parent.exclusive_child(&format!("store15-stage-{}", Uuid::new_v4()))?;
         parent.require_same_mount_child(&stage)?;
-        let credentials = stage.persistent_create(TECHNICAL, &target_bytes)?;
-        credentials.persistent_sync()?;
-        let mut binding = observe_private_file_binding(&credentials)?;
-        binding.parent_path = request.output_directory.to_owned();
-        update_envelope_binding(&mut plan.target, binding)?;
         let plan_bytes = serde_json::to_vec(&plan)?;
         ensure!(
             plan_bytes.len() as u64 <= MAX_PLAN_BYTES,
@@ -256,21 +231,13 @@ pub fn upgrade_store15(request: Store15UpgradeRequest<'_>) -> Result<Store15Upgr
         );
     }
     output.persistent_entries(MAX_OUTPUT_ENTRIES)?;
-    let envelope = read_exact(&output, TECHNICAL, &target_bytes, MAX_ENVELOPE_BYTES)?;
-    let binding = observe_private_file_binding(&envelope)?;
-    update_envelope_binding(&mut plan.target, binding)?;
     let plan_file = read_exact(&output, PLAN, &serde_json::to_vec(&plan)?, MAX_PLAN_BYTES)?;
-    let mut files: Vec<_> = actual.files.into_iter().collect();
+    let files: Vec<_> = actual.files.into_iter().collect();
     let prior_resolved = HumanMaintenanceResolvedViewV1::new(
         prior_view.sources,
         prior_view.configuration,
         files.clone(),
     )?;
-    let (_, file) = files
-        .iter_mut()
-        .find(|(kind, _)| *kind == technical_kind)
-        .context("Store15 target envelope missing")?;
-    *file = envelope;
     let target_resolved = HumanMaintenanceResolvedViewV1::new(
         plan.target.sources,
         plan.target.configuration.clone(),
@@ -388,20 +355,6 @@ fn retained_parent(file: &PrivateFile) -> Result<&Path> {
     file.path()
         .parent()
         .context("Store15 retained file parent missing")
-}
-
-fn update_envelope_binding(
-    view: &mut HumanMaintenanceViewV1,
-    binding: crate::human_authority::SourceStorageBindingV1,
-) -> Result<()> {
-    let file = view
-        .configuration
-        .files
-        .iter_mut()
-        .find(|file| file.kind == HumanConfigurationFileKindV1::TechnicalCredentials)
-        .context("Store15 missing configuration envelope")?;
-    file.storage_binding = binding;
-    Ok(())
 }
 
 fn read_exact(

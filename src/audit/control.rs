@@ -10,9 +10,6 @@ use crate::control::*;
 pub(in crate::audit) mod channel_origin;
 #[cfg(all(test, unix))]
 mod native16_worker_tests;
-mod owned_cleanup;
-#[cfg(all(test, unix))]
-mod owned_cleanup_tests;
 
 #[path = "supervision.rs"]
 pub(super) mod supervision;
@@ -331,15 +328,13 @@ fn validate_projections(
     }
     // The retention marker and every applied segment against the ledger.
     super::retention::ledger::validate(db, version)?;
-    let review_tenant: Option<String> = if matches!(version, 14 | 15) {
-        Some(db.query_row(
+    if matches!(version, 14 | 15) {
+        let _: String = db.query_row(
             "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
             [],
             |row| row.get(0),
-        )?)
-    } else {
-        None
-    };
+        )?;
+    }
     let (namespace, genesis_event) = verified_genesis(db)?;
     let (genesis_seq, genesis_hash) = (genesis_event.seq, genesis_event.hash.clone());
     uuid(&namespace)?;
@@ -377,7 +372,6 @@ fn validate_projections(
             ],
         );
     let mut workers: BTreeMap<String, WorkerV1> = BTreeMap::new();
-    let mut cleanup_history = owned_cleanup::History::default();
     let mut overlay = supervision::Replay::new(db, version, namespace.clone(), bound_supervision)?;
     let mut native_activations = std::collections::BTreeSet::new();
     let mut statement=db.prepare("SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE seq>?1 AND kind GLOB 'control.*' ORDER BY seq")?;
@@ -402,9 +396,6 @@ fn validate_projections(
         if stored.event.kind.starts_with("control.egress_policy.") {
             anyhow::ensure!(version == 15, "egress policy requires exact schema15");
             super::egress::marker(&stored.event)?;
-            if stored.event.kind == "control.egress_policy.genesis" {
-                cleanup_history.source15_genesis();
-            }
             continue;
         }
         if stored.event.kind.starts_with("control.session_prepare.") {
@@ -446,18 +437,6 @@ fn validate_projections(
                 "review authority requires schema14"
             );
             super::review_authority::marker(&stored.event)?;
-            cleanup_history.observe_authority(&stored.event)?;
-            continue;
-        }
-        if matches!(
-            stored.event.kind.as_str(),
-            "control.review_binding.provisioned" | "control.review_binding.revoked"
-        ) {
-            let tenant = review_tenant
-                .as_deref()
-                .context("review binding requires schema14")?;
-            super::review_binding::marker(&stored.event, tenant)?;
-            cleanup_history.observe_binding(&stored.event)?;
             continue;
         }
         if stored.event.kind == super::broker_checkpoint_migration::GENESIS_KIND {
@@ -540,8 +519,7 @@ fn validate_projections(
                 stored.event.source == "gateway" && stored.event.provenance == "observed",
                 "unexpected control provenance"
             );
-            let (record, reporter) = owned_cleanup::decode(&stored.event)?;
-            cleanup_history.verify_result(&record, reporter.as_ref(), &workers)?;
+            let record: ControlRecord = serde_json::from_value(stored.event.data.clone())?;
             overlay.legacy_allowed(stored.seq, &record)?;
             let row = mutation_row(&record, stored.seq);
             (Some(record), row)
@@ -1035,7 +1013,7 @@ fn worker_snapshot_before(
         return Ok(None);
     };
     let worker = if stored.event.kind == "control.worker.transition" {
-        owned_cleanup::decode(&stored.event)?.0.worker
+        serde_json::from_value::<ControlRecord>(stored.event.data.clone())?.worker
     } else {
         supervision::worker_snapshot(&stored)?
     };
@@ -1082,7 +1060,7 @@ fn load_operation(
     let Some(stored) = load_worker_event(db, id)? else {
         return Ok(None);
     };
-    let (record, _) = owned_cleanup::decode(&stored.event)?;
+    let record: ControlRecord = serde_json::from_value(stored.event.data.clone())?;
     Ok(Some((stored, record)))
 }
 

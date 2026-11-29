@@ -367,12 +367,17 @@ fn maintenance_resume_requires_a_distinct_backup_parent() {
     use std::os::unix::fs::PermissionsExt;
 
     let mut fixture = Store::owned_control_fixture_for_test(14);
-    let (bundle, credentials, _) = fixture.take_startup();
+    let bundle = fixture.take_startup();
     let closure = bundle.owner.closure().clone();
     let source = &closure.sources[0];
     let source_path = source.storage_binding.path();
     let tenant = source.tenant_id.as_deref().unwrap();
-    let manifest_path = credentials.path().parent().unwrap().join("a0-active.json");
+    let manifest_path = closure.configuration.files[0]
+        .storage_binding
+        .path()
+        .parent()
+        .unwrap()
+        .join("a0-active.json");
     let prior_manifest =
         PrivateFile::open(&manifest_path, MAX_HUMAN_MANIFEST_BYTES as u64).unwrap();
     drop(bundle);
@@ -551,7 +556,7 @@ fn historical_schemas_reject_source16_egress_families_and_preserve_policy15() {
     let retained = policy15.rows(0);
 
     let mut files14 = Store::owned_control_fixture_for_test(14);
-    let (bundle14, _, _) = files14.take_startup();
+    let bundle14 = files14.take_startup();
     let store14 = bundle14
         .stores
         .values()

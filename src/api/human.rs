@@ -450,9 +450,9 @@ fn cursor_unavailable() -> (StatusCode, Json<Value>) {
 #[derive(Clone)]
 pub(super) struct VerifiedHuman {
     credential: HumanAuthenticationProof,
-    source: HumanProofSource,
+    pub(super) source: HumanProofSource,
     digest: [u8; 32],
-    redactor: Redactor,
+    pub(super) redactor: Redactor,
     _owned_usage: Option<Arc<super::human_sources::HumanOwnedUsage>>,
 }
 #[derive(Clone)]
@@ -463,7 +463,7 @@ struct HumanAuthenticationProof {
     expires_at: Option<String>,
 }
 #[derive(Clone)]
-enum HumanProofSource {
+pub(super) enum HumanProofSource {
     Local(usize),
     Oidc(super::oidc::OidcHumanProof),
 }
@@ -734,7 +734,7 @@ pub(super) fn reject_control_collision(
     }
     Ok(())
 }
-fn reauthenticate(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> {
+pub(super) fn reauthenticate(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> {
     if let Some(owned) = &state.owned_human {
         let HumanProofSource::Local(source) = proof.source else {
             return Err(super::human_sources::unavailable());
@@ -856,7 +856,7 @@ fn state_failure(error: StateFailure) -> (StatusCode, Json<Value>) {
         ),
     }
 }
-fn registered_context(
+pub(super) fn registered_context(
     state: &GatewayState,
     proof: &VerifiedHuman,
     headers: &HeaderMap,
@@ -893,7 +893,7 @@ fn registered_context(
     context.ensure_valid().map_err(state_failure)?;
     Ok((context, tenant))
 }
-fn selected_context(
+pub(super) fn selected_context(
     state: &GatewayState,
     proof: &VerifiedHuman,
     headers: &HeaderMap,
@@ -1547,6 +1547,7 @@ pub(super) fn routes() -> Router<GatewayState> {
         )
         .route("/human/owned/admin/grants", post(admin::change_owned_grant))
         .route("/human/admin/configuration", get(admin::configuration))
+        .route("/human/admin/integrity", get(admin::integrity))
         .route("/human/resources", get(resources))
         .route("/human/events", get(events))
         .route("/human/events/recent", get(recent::recent))

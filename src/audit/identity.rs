@@ -181,7 +181,7 @@ pub(super) fn require_identity(db: &Connection) -> anyhow::Result<()> {
 // Business readers enter through the separately checked read guards below;
 // the legacy Connection-only guards retain their historical formats.
 fn require_identity_projection(db: &Connection) -> anyhow::Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = crate::audit::fresh_tenant::inherited_format(db)?;
     if [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version) {
         Ok(())
     } else {
@@ -199,12 +199,13 @@ pub(super) fn require_human_access(db: &Connection) -> anyhow::Result<()> {
     }
 }
 
-/// Format 14 is usable only through an actual, live checked transaction that
-/// retains its borrowed source authority through commit. A header alone and
-/// the Connection-only legacy guards never acquire that authority.
+/// Format 14, 15 and native Store16 are usable only through an actual, live
+/// checked transaction that retains its borrowed source authority through
+/// commit. A header alone and the Connection-only legacy guards never acquire
+/// that authority.
 pub(super) fn identity_read_format(tx: &CheckedTransaction<'_>) -> anyhow::Result<bool> {
     tx.require_business_access()?;
-    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = crate::audit::fresh_tenant::inherited_format(tx)?;
     Ok([4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&version)
         || (matches!(version, 14 | 15) && tx.source_access.is_some()))
 }
@@ -219,7 +220,7 @@ pub(super) fn require_identity_read(tx: &CheckedTransaction<'_>) -> anyhow::Resu
 
 pub(super) fn require_human_read(tx: &CheckedTransaction<'_>) -> anyhow::Result<()> {
     tx.require_business_access()?;
-    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = crate::audit::fresh_tenant::inherited_format(tx)?;
     if [5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&version)
         || (matches!(version, 14 | 15) && tx.source_access.is_some())
     {
@@ -1072,7 +1073,7 @@ impl Store {
             )?;
             conflict(empty)?;
         }
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version = crate::audit::fresh_tenant::inherited_format(&tx)?;
         let rights_access = super::human_rights::installed(&tx)?;
         // Validate the complete atomic preparation before any replay lookup or
         // append, including the schema7 capability retained by schemas8–10 in its
@@ -1129,7 +1130,7 @@ impl Store {
         // Deref to a raw SQLite transaction must not bypass Write authority.
         tx.require_identity_authority()?;
         mutation.validate()?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version = crate::audit::fresh_tenant::inherited_format(tx)?;
         projection::require_format_actor(mutation, origin)?;
         let rights_access = super::human_rights::installed(tx)?;
         require_approval_capability_format(mutation, version, rights_access)?;

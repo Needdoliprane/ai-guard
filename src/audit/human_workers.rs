@@ -227,7 +227,7 @@ impl Store {
         transient: &Redactor,
     ) -> anyhow::Result<HumanWorkerStorePageV1> {
         let owned = tx.source_access.is_some();
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version = super::fresh_tenant::inherited_format(tx)?;
         let current = if owned {
             identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?
         } else {

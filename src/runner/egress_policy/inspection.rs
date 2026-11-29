@@ -1,4 +1,4 @@
-//! One explicit metadata inspection; no fallback, retry or policy effect.
+//! One explicit nominative metadata inspection; no fallback, retry or policy effect.
 use super::{AuditClient, E, policy_error};
 use crate::control::egress_policy::{
     EgressPolicyInspectionRequestV1, EgressPolicyInspectionV1, RECEIPT_BYTES,
@@ -7,10 +7,14 @@ use crate::control::egress_policy::{
 impl AuditClient {
     pub async fn egress_inspect_policy(
         &self,
+        context_id: &str,
         request: &EgressPolicyInspectionRequestV1,
     ) -> Result<EgressPolicyInspectionV1, E> {
         let bytes = request.canonical_bytes()?;
-        if self.token.is_empty() {
+        if self.token.is_empty()
+            || context_id.is_empty()
+            || context_id.chars().any(char::is_whitespace)
+        {
             return Err(E::InvalidRequest);
         }
         let value: serde_json::Value =
@@ -24,12 +28,14 @@ impl AuditClient {
         self.validate_identity_payload(&value)
             .map_err(|_| E::InvalidRequest)?;
         let url = self
-            .control_url(reqwest::Method::POST, "/api/v1/egress/policies/inspect")
+            .base
+            .join("api/v1/egress/policies/inspect")
             .map_err(|_| E::InvalidRequest)?;
         let mut response = self
             .http
             .post(url)
             .bearer_auth(&self.token)
+            .header("x-aiguard-context", context_id)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::CACHE_CONTROL, "no-store")
             .body(bytes)

@@ -1,7 +1,6 @@
 //! First installation at the final SQLite paths, published by the closure directory.
 use super::{installation, storage::*, *};
 use crate::{
-    api::{EnvelopeExpectationsV1, TechnicalCredentialInput, TechnicalCredentialRoleV1},
     audit::Store,
     control_fs::{Directory, PrivateFile, publication::PublicationFailure},
     diagnostics::gateway_files::decode_tenant_registry,
@@ -11,7 +10,7 @@ use crate::{
         HumanSourceKindV1, HumanSourcesConfigurationV1, HumanStorageProfileV1,
         HumanTenantPublicPoliciesV1, MAX_HUMAN_MANIFEST_BYTES, MAX_HUMAN_SOURCES,
         ResolvedHumanControlPublicV1, ResolvedHumanOidcPublicV1, SourceStorageBindingV1,
-        migration::operator::{observe_private_file_binding, parse_private_token_file},
+        migration::operator::observe_private_file_binding,
         public_control_digest_v1, public_oidc_digest_v1,
         startup::{
             HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
@@ -41,14 +40,8 @@ pub(super) fn selected(manifest: &SetupManifest) -> bool {
         )
 }
 
-fn redactor(material: &SecretMaterial) -> Redactor {
-    Redactor::new(
-        material
-            .tenants
-            .iter()
-            .flat_map(|tenant| [tenant.runner.clone(), tenant.viewer.clone()])
-            .collect(),
-    )
+fn redactor(_material: &SecretMaterial) -> Redactor {
+    Redactor::new(Vec::new())
 }
 
 pub(super) fn preflight(preparation: &Preparation, material: &SecretMaterial) -> Result<()> {
@@ -161,7 +154,6 @@ fn check_output_sizes(preparation: &Preparation) -> Result<()> {
     use HumanConfigurationFileKindV1::*;
     let files = [
         (ControlConfiguration, "tenants.json"),
-        (TechnicalCredentials, "technical-credentials.json"),
         (OidcConfiguration, "oidc.json"),
         (OidcTrustBundle, "ca-bundle.pem"),
     ]
@@ -239,17 +231,10 @@ fn exact_file(directory: &Directory, name: &str, expected: &[u8]) -> Result<Priv
     Ok(file)
 }
 
-fn write_configuration(
-    root: &Directory,
-    preparation: &Preparation,
-    material: &SecretMaterial,
-) -> Result<()> {
+fn write_configuration(root: &Directory, preparation: &Preparation) -> Result<()> {
     let tenants = root.exclusive_child("tenants")?;
-    for tenant in &material.tenants {
-        let directory = tenants.exclusive_child(&tenant.tenant_id)?;
-        for (name, token) in [("runner", &tenant.runner), ("viewer", &tenant.viewer)] {
-            save(&directory, name, token.as_bytes())?;
-        }
+    for tenant in &preparation.manifest.tenants {
+        tenants.exclusive_child(&tenant.tenant_id)?;
     }
     save(
         root,
@@ -274,7 +259,6 @@ struct Inputs {
     registry: PrivateFile,
     oidc: PrivateFile,
     trust: PrivateFile,
-    tokens: Vec<PrivateFile>,
     public: ResolvedHumanControlPublicV1,
     redactor: Redactor,
 }
@@ -337,93 +321,29 @@ impl Inputs {
             Some(oidc_public),
         )?;
         let tenants = existing_child(root, "tenants")?;
-        let mut tokens = Vec::new();
-        for tenant in &material.tenants {
-            let directory = existing_child(&tenants, &tenant.tenant_id)?;
-            for (name, value) in [("runner", &tenant.runner), ("viewer", &tenant.viewer)] {
-                let file = exact_file(&directory, name, value.as_bytes())?;
-                ensure!(
-                    parse_private_token_file(file.bytes())? == *value,
-                    "native technical credential differs"
-                );
-                tokens.push(file);
-            }
+        for tenant in &manifest.tenants {
+            let _ = existing_child(&tenants, &tenant.tenant_id)?;
         }
         Ok(Self {
             registry,
             oidc,
             trust,
-            tokens,
             public,
             redactor,
         })
     }
 
-    fn envelope(&self, preparation: &Preparation, material: &SecretMaterial) -> Result<Vec<u8>> {
-        let native = settings(preparation)?;
-        ensure!(
-            material.tenants.len() == native.credential_ids.len(),
-            "native credential count differs"
-        );
-        let mut inputs = Vec::new();
-        let mut order = Vec::new();
-        for (tenant, ids) in material.tenants.iter().zip(&native.credential_ids) {
-            ensure!(
-                tenant.tenant_id == ids.tenant_id,
-                "native credential tenant differs"
-            );
-            order.push(tenant.tenant_id.clone());
-            for (role, credential_id, token) in [
-                (
-                    TechnicalCredentialRoleV1::Runner,
-                    ids.runner,
-                    tenant.runner.as_str(),
-                ),
-                (
-                    TechnicalCredentialRoleV1::Viewer,
-                    ids.viewer,
-                    tenant.viewer.as_str(),
-                ),
-            ] {
-                inputs.push(TechnicalCredentialInput {
-                    tenant_id: &tenant.tenant_id,
-                    role,
-                    credential_id,
-                    generation: 1,
-                    token,
-                });
-            }
-        }
-        let expected = EnvelopeExpectationsV1::from_configured_inputs(
-            preparation.installation_id,
-            native.closure_id,
-            1,
-            public_control_digest_v1(&self.public)?,
-            &order,
-            &inputs,
-        )?;
-        crate::api::prepare_envelope_configuration(&expected, &inputs)
-    }
-
-    fn files(&self, envelope: &PrivateFile) -> Vec<(HumanConfigurationFileKindV1, PrivateFile)> {
+    fn files(&self) -> Vec<(HumanConfigurationFileKindV1, PrivateFile)> {
         use HumanConfigurationFileKindV1::*;
         vec![
             (ControlConfiguration, self.registry.clone()),
-            (TechnicalCredentials, envelope.clone()),
             (OidcConfiguration, self.oidc.clone()),
             (OidcTrustBundle, self.trust.clone()),
         ]
     }
 
-    fn configuration(
-        &self,
-        preparation: &Preparation,
-        envelope: &PrivateFile,
-    ) -> Result<HumanAuthorityConfigurationV1> {
+    fn configuration(&self, preparation: &Preparation) -> Result<HumanAuthorityConfigurationV1> {
         let oidc = self.public.oidc().context("native OIDC policy missing")?;
-        for token in &self.tokens {
-            token.revalidate()?;
-        }
         Ok(HumanAuthorityConfigurationV1 {
             control_config_revision: settings(preparation)?.control_revision,
             public_config_digest: public_control_digest_v1(&self.public)?,
@@ -432,7 +352,7 @@ impl Inputs {
                 mapping_revision: oidc.mapping_revision(),
             }),
             files: self
-                .files(envelope)
+                .files()
                 .iter()
                 .map(|(kind, file)| {
                     Ok(HumanConfigurationFileV1 {
@@ -709,13 +629,8 @@ pub(super) fn complete(
     let native = settings(preparation)?;
     root.require_absent_child("closure")?;
     let intent = exact_file(root, "preparation.json", &bytes(preparation)?)?;
-    write_configuration(root, preparation, material)?;
+    write_configuration(root, preparation)?;
     let inputs = Inputs::load(root, preparation, material)?;
-    let envelope = save(
-        root,
-        "technical-credentials.json",
-        &inputs.envelope(preparation, material)?,
-    )?;
     let mut closure = HumanAuthorityClosureV1 {
         version: 1,
         installation_id: preparation.installation_id,
@@ -723,7 +638,7 @@ pub(super) fn complete(
         closure_revision: 1,
         closure_digest: String::new(),
         sources: create_sources(root, preparation, &inputs)?,
-        configuration: inputs.configuration(preparation, &envelope)?,
+        configuration: inputs.configuration(preparation)?,
         supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
         mysql_sources: Vec::new(),
     };
@@ -736,7 +651,7 @@ pub(super) fn complete(
         configuration: HumanSourcesConfigurationV1::new(
             closure.sources.clone(),
             closure.configuration.clone(),
-            inputs.files(&envelope),
+            inputs.files(),
         )?,
         sources: inputs.options(preparation, &closure.sources)?,
     };
@@ -765,7 +680,7 @@ pub(super) fn complete(
     drop(bundle);
     sync_tree(root)?;
     ensure!(
-        inputs.configuration(preparation, &envelope)? == closure.configuration,
+        inputs.configuration(preparation)? == closure.configuration,
         "native configuration changed before publication"
     );
     check_sources(root, preparation, &closure)?;
@@ -823,13 +738,8 @@ pub(super) fn confirm_published(
     receipt.check(preparation, &closure)?;
     check_sources(root, preparation, &closure)?;
     let inputs = Inputs::load(root, preparation, material)?;
-    let envelope = exact_file(
-        root,
-        "technical-credentials.json",
-        &inputs.envelope(preparation, material)?,
-    )?;
     ensure!(
-        inputs.configuration(preparation, &envelope)? == closure.configuration,
+        inputs.configuration(preparation)? == closure.configuration,
         "published native configuration differs"
     );
     for retained in [&manifest, &completion, &seal_file, &intent] {
@@ -868,11 +778,10 @@ pub(crate) fn open_owned_gateway_fixture(path: &Path) -> Result<crate::api::Gate
     let manifest = directory.read_private_file("manifest.json", MAX_HUMAN_MANIFEST_BYTES as u64)?;
     let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes())?;
     let inputs = Inputs::load(&root, &preparation, &material)?;
-    let credentials = root.read_private_file("technical-credentials.json", MAX_RECOVERY)?;
     let configuration = HumanSourcesConfigurationV1::new(
         closure.sources.clone(),
-        inputs.configuration(&preparation, &credentials)?,
-        inputs.files(&credentials),
+        inputs.configuration(&preparation)?,
+        inputs.files(),
     )?;
     let request = HumanOwnedStartupRequest {
         manifest,
@@ -886,15 +795,8 @@ pub(crate) fn open_owned_gateway_fixture(path: &Path) -> Result<crate::api::Gate
             .context("test provider missing")?
             .clone(),
     )?;
-    let tokens = material
-        .tenants
-        .into_iter()
-        .map(|tenant| (tenant.tenant_id, tenant.runner, tenant.viewer))
-        .collect();
     crate::api::GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         crate::policy::Policy::default(),
         None,
         inputs.redactor,

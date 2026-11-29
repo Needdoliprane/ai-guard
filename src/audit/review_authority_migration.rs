@@ -347,10 +347,7 @@ impl Store {
         backup.backup.revalidate(self, tx)?;
         let descriptor = token.descriptor();
         let prefix = audit_head(tx)?;
-        for (_, _, sql) in authority::SCHEMA
-            .iter()
-            .chain(super::review_binding::SCHEMA.iter())
-        {
+        for (_, _, sql) in authority::SCHEMA.iter() {
             tx.execute_batch(sql)?;
         }
         // This private14 profile is exactly13 plus authority and binding.

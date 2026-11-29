@@ -104,7 +104,7 @@ fn assert_owned_claim_backup(format: u32, case: ClaimBackupCase) {
         seeded = Some((claim, worker, receipts, claim_receipt));
     });
     let (claim, worker, receipts, claim_receipt) = seeded.unwrap();
-    let (bundle, _, _) = fixture.take_startup();
+    let bundle = fixture.take_startup();
     let source_id = bundle
         .owner
         .closure()

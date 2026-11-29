@@ -272,7 +272,7 @@ fn owned() -> (Box<dyn Send>, Arc<Owned>) {
         seeded = Some((claude, codex, foreign, reserved, cancelled, terminal));
     });
     let (claude, codex, foreign, reserved, cancelled, terminal) = seeded.unwrap();
-    let (bundle, _, _) = files.take_startup();
+    let bundle = files.take_startup();
     let (a, b) = (source_id(&bundle, "A"), source_id(&bundle, "B"));
     let grant_a = grant(AUTHORITY_A);
     enroll(&bundle, a, &grant_a, BROKER_A);
