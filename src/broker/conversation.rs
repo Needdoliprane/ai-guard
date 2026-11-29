@@ -355,8 +355,10 @@ impl<'a> SessionConversationComposerV1<'a> {
             self.reap_predecessor(existing)?;
         }
 
-        // Resolve the durable operation before checking the epoch of a fresh
-        // bind or starting a thread. A replay must keep the current local slot.
+        // Resolve binds already committed at this point, before starting a
+        // thread. An exact replay must keep the current local slot. Concurrent
+        // fresh admissions are arbitrated by the slot recheck and the bind
+        // transaction after the handshake.
         {
             let epoch = self.write_epoch()?;
             let access = HumanSourceAccess::write(&epoch, self.source)?;
