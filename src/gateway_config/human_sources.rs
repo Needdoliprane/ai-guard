@@ -1,17 +1,15 @@
 //! One public configuration digest producer shared with future offline tools.
 //! No DTO, digest, pathname or expected binding is a source authenticator.
 use super::*;
+pub(crate) use agentsandbox::human_authority::{ResolvedHumanOidcPublicV1, public_oidc_digest_v1};
 use agentsandbox::{
     api::validate_owned_technical_credentials_configuration,
-    audit::{
-        AuditCapacityPolicyV1, WorkloadAuditPolicyV1,
-        authentication::{AuthenticationAuditPolicyV1, AuthenticationCapacityPlanV1},
-    },
+    audit::{AuditCapacityPolicyV1, WorkloadAuditPolicyV1},
     control_fs::{PrivateFile, absolute_path},
     human_authority::{
         HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanConfigurationFileKindV1,
         HumanConfigurationFileV1, HumanOidcConfigurationV1, HumanSourceDescriptorV1,
-        HumanSourceKindV1, HumanSourcesConfigurationV1,
+        HumanSourceKindV1, HumanSourcesConfigurationV1, canonical_public_json_v1,
         migration::operator::parse_private_token_file,
         startup::{
             HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
@@ -21,12 +19,14 @@ use agentsandbox::{
     redaction::Redactor,
 };
 use serde::Serialize;
+#[cfg(test)]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-const CONTROL_DOMAIN: &[u8] = b"ai-guard/human-control-public/v1\0";
-const OIDC_DOMAIN: &[u8] = b"ai-guard/human-oidc-public/v1\0";
+const CONTROL_DOMAIN: &str = "ai-guard/human-control-public/v1";
+#[cfg(test)]
+const OIDC_DOMAIN: &str = ResolvedHumanOidcPublicV1::DIGEST_DOMAIN;
 
 #[cfg(unix)]
 pub(crate) fn initialize_native_owned_sqlite(
@@ -65,14 +65,6 @@ pub(crate) struct ResolvedHumanTenantPublicV1 {
     pub(crate) session_control_recovery_policy: Option<KubernetesSessionControlRecoveryPolicyV2>,
 }
 #[derive(Clone, Serialize)]
-pub(crate) struct ResolvedHumanOidcPublicV1 {
-    pub(crate) gateway: agentsandbox::api::OidcGatewayConfigV1,
-    pub(crate) authentication_policy: AuthenticationAuditPolicyV1,
-    pub(crate) capacity_plan: AuthenticationCapacityPlanV1,
-    pub(crate) mapping_revision: u64,
-    pub(crate) trust_bundle_sha256: String,
-}
-#[derive(Clone, Serialize)]
 pub(crate) struct ResolvedHumanControlPublicV1 {
     pub(crate) version: u32,
     pub(crate) human_source_mode: &'static str,
@@ -82,34 +74,10 @@ pub(crate) struct ResolvedHumanControlPublicV1 {
     pub(crate) oidc: Option<ResolvedHumanOidcPublicV1>,
 }
 
-pub(crate) fn canonical_public_json_v1(value: Value) -> Result<Vec<u8>> {
-    fn canonical(value: Value) -> Result<Value> {
-        Ok(match value {
-            Value::Object(object) => {
-                let sorted = object
-                    .into_iter()
-                    .map(|(key, value)| Ok((key, canonical(value)?)))
-                    .collect::<Result<BTreeMap<_, _>>>()?;
-                Value::Object(sorted.into_iter().collect())
-            }
-            Value::Array(values) => {
-                Value::Array(values.into_iter().map(canonical).collect::<Result<_>>()?)
-            }
-            Value::Number(number) => {
-                anyhow::ensure!(
-                    number.as_i64().is_some() || number.as_u64().is_some(),
-                    "public configuration numbers must be integers"
-                );
-                Value::Number(number)
-            }
-            value => value,
-        })
-    }
-    Ok(serde_json::to_vec(&canonical(value)?)?)
-}
-fn digest_public(domain: &[u8], bytes: &[u8]) -> String {
+fn digest_public(domain: &str, bytes: &[u8]) -> String {
     let mut digest = Sha256::new();
-    digest.update(domain);
+    digest.update(domain.as_bytes());
+    digest.update([0]);
     digest.update(bytes);
     hex::encode(digest.finalize())
 }
@@ -137,23 +105,6 @@ pub(crate) fn public_control_digest_v1(input: &ResolvedHumanControlPublicV1) -> 
     Ok(digest_public(
         CONTROL_DOMAIN,
         &canonical_control_bytes(input)?,
-    ))
-}
-pub(crate) fn public_oidc_digest_v1(input: &ResolvedHumanOidcPublicV1) -> Result<String> {
-    input.gateway.validate()?;
-    input.capacity_plan.validate()?;
-    anyhow::ensure!(
-        input.mapping_revision > 0
-            && input.trust_bundle_sha256.len() == 64
-            && input
-                .trust_bundle_sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-        "invalid public OIDC configuration"
-    );
-    Ok(digest_public(
-        OIDC_DOMAIN,
-        &canonical_public_json_v1(serde_json::to_value(input)?)?,
     ))
 }
 pub(crate) fn resolved_control(
@@ -372,20 +323,13 @@ pub(crate) fn resolved_oidc(
         .trust
         .as_ref()
         .context("owned OIDC requires an explicit retained public trust bundle")?;
-    trust.revalidate()?;
-    let public = ResolvedHumanOidcPublicV1 {
-        gateway: prepared.file.gateway.clone(),
-        authentication_policy: prepared.file.authentication_audit.policy.clone(),
-        capacity_plan: prepared
-            .file
-            .authentication_audit
-            .capacity_plan
-            .clone()
-            .context("owned OIDC capacity plan required")?,
+    let public = ResolvedHumanOidcPublicV1::from_retained_trust(
+        &prepared.file.gateway,
+        &prepared.file.authentication_audit.policy,
+        prepared.file.authentication_audit.capacity_plan.as_ref(),
         mapping_revision,
-        trust_bundle_sha256: trust.digest().to_owned(),
-    };
-    public_oidc_digest_v1(&public)?;
+        trust,
+    )?;
     prepared.held.revalidate()?;
     Ok(public)
 }
@@ -491,7 +435,7 @@ pub(crate) fn resolve_owned_sources(
                     .clone()
                     .context("owned OIDC trust bundle required")?;
                 let capacity_tenants = public
-                    .capacity_plan
+                    .capacity_plan()
                     .tenants
                     .iter()
                     .map(|tenant| tenant.tenant_id.as_str())
@@ -509,7 +453,7 @@ pub(crate) fn resolve_owned_sources(
                     prepared.held,
                 ));
                 files.push((HumanConfigurationFileKindV1::OidcTrustBundle, trust));
-                let capacity_plan = public.capacity_plan.clone();
+                let capacity_plan = public.capacity_plan().clone();
                 (
                     Some(public),
                     Some((
@@ -537,7 +481,7 @@ pub(crate) fn resolve_owned_sources(
         let oidc_configuration = match public.oidc.as_ref() {
             Some(oidc) => Some(HumanOidcConfigurationV1 {
                 public_config_digest: public_oidc_digest_v1(oidc)?,
-                mapping_revision: oidc.mapping_revision,
+                mapping_revision: oidc.mapping_revision(),
             }),
             None => None,
         };

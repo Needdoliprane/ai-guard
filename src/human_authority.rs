@@ -15,6 +15,10 @@
 
 mod manifest;
 pub use manifest::*;
+mod public_configuration;
+pub use public_configuration::{
+    ResolvedHumanOidcPublicV1, canonical_public_json_v1, public_oidc_digest_v1,
+};
 pub(crate) mod maintenance;
 /// Proposed offline owned broker identity maintenance, reachable by the
 /// binary's `human-sources broker-identity` command; the rest of the
