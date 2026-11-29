@@ -3,9 +3,15 @@
 use super::review_authority::{self as authority, AuthorityReceiptV1, ReviewAuthorityFailure};
 use super::*;
 use crate::control::Source16EgressLimitsV1;
+use crate::control_fs::Directory;
 use crate::human_authority::{
     HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedSourceToken,
     maintenance::HumanMaintenanceSourceToken, startup::NativeStore16StartupRefusal,
+};
+use std::{
+    ffi::OsStr,
+    fs::{File, Metadata},
+    os::unix::fs::{FileExt, MetadataExt},
 };
 
 fn require(value: bool) -> anyhow::Result<()> {
@@ -210,6 +216,105 @@ fn verified_startup_snapshot(
     Ok(snapshot)
 }
 
+/// The caller holds the exclusive installation Owner and the directory's
+/// SQLite initialization guard. Keep this raw FD until SQLite has closed.
+struct ColdNative16Main<'a> {
+    source: &'a OwnedSourceToken,
+    parent: Directory,
+    main: File,
+    initial: Metadata,
+    header: [u8; 100],
+}
+
+impl<'a> ColdNative16Main<'a> {
+    fn require_cold_names(parent: &Directory, source: &OwnedSourceToken) -> anyhow::Result<()> {
+        let binding = &source.descriptor().storage_binding;
+        require(
+            parent.physical_identity()? == (binding.parent_device, binding.parent_inode)
+                && parent
+                    .private_entry(OsStr::new(&binding.file_name))?
+                    .is_some_and(|entry| {
+                        entry.physical_identity() == (binding.source_device, binding.source_inode)
+                    }),
+        )?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let name = format!("{}{suffix}", binding.file_name);
+            anyhow::ensure!(
+                parent.private_entry(OsStr::new(&name))?.is_none(),
+                "native SQLite16 preflight requires absent SQLite companions"
+            );
+        }
+        Ok(())
+    }
+
+    fn observe(
+        backing: &StoreStorage,
+        source: &'a OwnedSourceToken,
+        tenant: &str,
+    ) -> anyhow::Result<Self> {
+        source.revalidate_authority()?;
+        let d = source.descriptor();
+        require(
+            d.kind == HumanSourceKindV1::TenantStore
+                && d.required_format == 16
+                && d.tenant_id.as_deref() == Some(tenant)
+                && d.storage_binding == backing.retained_binding()?,
+        )?;
+        let parent = Directory::open_existing(&d.storage_binding.parent_path)?;
+        Self::require_cold_names(&parent, source)?;
+        let (main, initial) =
+            parent.open_private_stream(OsStr::new(&d.storage_binding.file_name))?;
+        require(
+            (initial.dev(), initial.ino())
+                == (
+                    d.storage_binding.source_device,
+                    d.storage_binding.source_inode,
+                ),
+        )?;
+        let mut header = [0u8; 100];
+        main.read_exact_at(&mut header, 0)?;
+        // SQLite header offsets 18/19 select the write/read journal formats;
+        // user_version is a four-byte big-endian integer at offset 60.
+        anyhow::ensure!(
+            &header[..16] == b"SQLite format 3\0"
+                && header[18..20] == [1, 1]
+                && header[60..64] == 16u32.to_be_bytes(),
+            "native SQLite16 preflight requires a cold rollback SQLite16 header"
+        );
+        let cold = Self {
+            source,
+            parent,
+            main,
+            initial,
+            header,
+        };
+        cold.revalidate(backing)?;
+        Ok(cold)
+    }
+
+    fn revalidate(&self, backing: &StoreStorage) -> anyhow::Result<()> {
+        self.source.revalidate_authority()?;
+        require(self.source.descriptor().storage_binding == backing.retained_binding()?)?;
+        Self::require_cold_names(&self.parent, self.source)?;
+        let mut header = [0u8; 100];
+        self.main.read_exact_at(&mut header, 0)?;
+        let now = self.main.metadata()?;
+        anyhow::ensure!(
+            header == self.header
+                && now.dev() == self.initial.dev()
+                && now.ino() == self.initial.ino()
+                && now.len() == self.initial.len()
+                && now.mtime() == self.initial.mtime()
+                && now.mtime_nsec() == self.initial.mtime_nsec()
+                && now.ctime() == self.initial.ctime()
+                && now.ctime_nsec() == self.initial.ctime_nsec(),
+            "native SQLite16 main changed during read-only preflight"
+        );
+        Self::require_cold_names(&self.parent, self.source)?;
+        self.source.revalidate_authority().map_err(Into::into)
+    }
+}
+
 fn probe_review<T>(
     backing: &StoreStorage,
     tenant: &str,
@@ -217,24 +322,55 @@ fn probe_review<T>(
     native16_limits: Option<Source16EgressLimitsV1>,
     observe: impl FnOnce(&Transaction<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    // Inspect the exact real source read-only before the first SQLite open
-    // capable of changing journal state. There is no creation/adoption path.
+    if let Some(limits) = native16_limits {
+        let OpeningAuthority::Startup {
+            source,
+            require_native: true,
+        } = authority
+        else {
+            return Err(ReviewAuthorityFailure::Required.into());
+        };
+        let cold = ColdNative16Main::observe(backing, source, tenant)?;
+        let result = (|| {
+            let probe = Connection::open_with_flags(
+                workload::owned_broker_identity::immutable_uri(backing.path())?,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            probe_review_connection(
+                probe,
+                backing,
+                tenant,
+                authority,
+                Some((source, limits)),
+                observe,
+            )
+        })();
+        // Even a refused replay must release SQLite before rechecking the main.
+        cold.revalidate(backing)?;
+        return result;
+    }
     let probe = Connection::open_with_flags(
         backing.path(),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    probe_review_connection(probe, backing, tenant, authority, None, observe)
+}
+
+fn probe_review_connection<T>(
+    probe: Connection,
+    backing: &StoreStorage,
+    tenant: &str,
+    authority: &OpeningAuthority<'_>,
+    native16: Option<(&OwnedSourceToken, Source16EgressLimitsV1)>,
+    observe: impl FnOnce(&Transaction<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     probe.busy_timeout(std::time::Duration::ZERO)?;
     probe.execute_batch("PRAGMA trusted_schema=OFF;")?;
     let result = {
         let tx = Transaction::new_unchecked(&probe, rusqlite::TransactionBehavior::Deferred)?;
-        if let Some(limits) = native16_limits {
-            let OpeningAuthority::Startup {
-                source,
-                require_native: true,
-            } = authority
-            else {
-                return Err(ReviewAuthorityFailure::Required.into());
-            };
+        if let Some((source, limits)) = native16 {
             require(authority.bound_descriptor_format(backing, &tx, tenant)? == 16)?;
             control16_catalog::suffix::verify_owned_inactive_suffix(&tx, limits, |bounded| {
                 Store::validate_metadata(bounded, tenant)?;
@@ -260,7 +396,7 @@ fn probe_review<T>(
         tx.commit()?;
         result
     };
-    if native16_limits.is_some() {
+    if native16.is_some() {
         require(authority.bound_descriptor_format(backing, &probe, tenant)? == 16)?;
     } else {
         authority.physical(backing, &probe, tenant)?;
