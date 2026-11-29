@@ -42,6 +42,10 @@ l’installation publiée. Dans un second terminal, reprendre les variables
   --credential-file "$AIGUARD_INSTALLATION/closure/initial-operator/credential"
 ```
 
+Pour contrôler hors ligne le nouveau registre des clients, exécuter
+`ai-guard-diagnose --tenants-file "$AIGUARD_INSTALLATION/tenants.json"`.
+Utiliser `--oidc-config` pour examiner une configuration SSO.
+
 Après un arrêt ordinaire, redémarrer avec les mêmes arguments du gateway.
 Conserver le répertoire en cas de refus ou d’interruption. L’initialiseur
 refuse une destination existante ou partielle en préservant son contenu.

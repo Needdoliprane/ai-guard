@@ -41,6 +41,10 @@ installation. In a second terminal, set the same `AIGUARD_BIN` and
   --credential-file "$AIGUARD_INSTALLATION/closure/initial-operator/credential"
 ```
 
+For an offline check of the new tenant registry, run
+`ai-guard-diagnose --tenants-file "$AIGUARD_INSTALLATION/tenants.json"`.
+Use `--oidc-config` when inspecting an SSO configuration.
+
 After an ordinary stop, reopen with the same gateway arguments. Keep the initialized
 directory on a startup refusal or interruption. An existing or partial
 destination is preserved and refused by the initializer.
