@@ -127,7 +127,14 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
         holder.join().expect("tenant B holder ended");
         let positive = positive??;
         if first_start {
-            assert_eq!(positive.0, StatusCode::CREATED);
+            if positive.0 != StatusCode::CREATED {
+                let code = positive.1["error"]["code"].as_str();
+                let committed = head().ok().and_then(|records| records.checked_sub(before));
+                panic!(
+                    "expected 201, got {}, admission error code {code:?}, committed Auth5 records {committed:?}",
+                    positive.0
+                );
+            }
             let id = Uuid::parse_str(positive.1["authentication_id"].as_str().unwrap())?;
             first_session = Some(id);
             assert_eq!(positive.1["generation"], 1);
