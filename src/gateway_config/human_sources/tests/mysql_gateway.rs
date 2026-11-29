@@ -420,6 +420,7 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
                 10_000,
             )?
             .with_owned_source(request())?;
+            store.verify_control_projections().await?;
             store.owned_authority_state().await?.anchor_hash
         };
         wait_released(&mut admin_conn, &lock).await?;
