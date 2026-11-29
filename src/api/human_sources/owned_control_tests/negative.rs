@@ -1064,7 +1064,7 @@ async fn owned_control_unknown_diagnostic_formats_remain_closed() {
     let (bundle, credentials, tokens) = fixture.take_startup();
     let state = gateway(bundle, credentials, tokens);
     let protocol = require_protocol(&gateway_router(state.clone()), RUNNER, "A").await;
-    for format in [0, 16, u32::MAX] {
+    for format in [0, 17, u32::MAX] {
         for modern_shape in [false, true] {
             let mut value = serde_json::to_value(&protocol).unwrap();
             value["schema_version"] = json!(format);

@@ -206,6 +206,15 @@ fn a_native_store16_grants_the_registry_reads_and_reopens_with_them() -> anyhow:
     Ok(())
 }
 
+/// The `synchronous` setting of the retained Store's own writer connection.
+fn writer_synchronous(bundle: &HumanOwnedStartupBundle, source: Uuid) -> anyhow::Result<i64> {
+    let db = bundle.stores[&source]
+        .db
+        .lock()
+        .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+    Ok(db.pragma_query_value(None, "synchronous", |row| row.get(0))?)
+}
+
 /// The scoped owned supervision of one retained source, as the owned gate
 /// reads it: supervision state, the scoped arm lookup and the bearer of the
 /// enrolled broker authenticated in its discovery window.
@@ -255,12 +264,16 @@ fn a_native_store16_serves_scoped_owned_supervision_across_a_reopen() -> anyhow:
     for (create, format) in PROFILES.into_iter().zip([15_u32, 16]) {
         let native = create(&[TENANT])?;
         let source = native.descriptor.source_id;
+        // A Store16 writer syncs as EXTRA (3), a Store15 one as FULL (2).
+        let synchronous = if format == 16 { 3 } else { 2 };
         let bundle = native.open()?;
+        assert_eq!(writer_synchronous(&bundle, source)?, synchronous);
         enroll(&bundle, source)?;
         serve_owned_supervision(&bundle, source, format)?;
         drop(bundle);
         native.assert_cold();
         let bundle = native.open()?;
+        assert_eq!(writer_synchronous(&bundle, source)?, synchronous);
         serve_owned_supervision(&bundle, source, format)?;
     }
     Ok(())

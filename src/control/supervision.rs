@@ -887,7 +887,8 @@ mod schema11_compatibility_tests {
 
     #[test]
     fn schema11_retains_supervision_v1_and_the_closed_schema_range() {
-        for schema_version in 3..=15 {
+        // 16 is the native Store16, served only through its owned scope.
+        for schema_version in 3..=16 {
             let state = supervised(schema_version);
             assert!(state.validate().is_ok(), "schema {schema_version}");
         }
@@ -899,7 +900,7 @@ mod schema11_compatibility_tests {
             state.active = true;
             assert!(state.validate().is_err());
         }
-        for schema_version in [0, 16, u32::MAX] {
+        for schema_version in [0, 17, u32::MAX] {
             let mut state = supervised(schema_version);
             assert!(state.validate().is_err());
             // Unknown schemas cannot enter through the legacy inactive shape.

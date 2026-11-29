@@ -556,6 +556,9 @@ fn prepared_review_state(tx: &Transaction<'_>) -> anyhow::Result<PreparedStoreSt
     })
 }
 
+/// `PRAGMA synchronous` reads back 3 for EXTRA.
+const NATIVE16_SYNCHRONOUS_EXTRA: i64 = 3;
+
 /// `probe` is `Full` unless the union preflight has just checked these
 /// contents read-only under the same owner (`NativeContentsPreflight`).
 fn open_review(
@@ -594,11 +597,14 @@ fn open_review(
     if native16 {
         // The next startup's cold preflight reads a rollback-journal main
         // without companions, so a Store16 keeps its persisted DELETE mode.
+        // EXTRA also syncs the directory after the journal unlink: a power
+        // loss cannot bring back the hot journal of a committed transaction.
         db.execute_batch(
-            "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;",
+            "PRAGMA synchronous=EXTRA; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;",
         )?;
         let journal: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-        require(journal == "delete")?;
+        let synchronous: i64 = db.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        require(journal == "delete" && synchronous == NATIVE16_SYNCHRONOUS_EXTRA)?;
     } else {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
         PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=16777216;")?;
