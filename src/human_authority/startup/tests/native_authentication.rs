@@ -274,10 +274,6 @@ fn owned_startup_refuses_converted_auth4_to_auth5_ledger_without_writing() -> Re
                 maint_config_dir.persistent_create("control.json", b"synthetic control")?,
             ),
             (
-                HumanConfigurationFileKindV1::TechnicalCredentials,
-                maint_config_dir.persistent_create("technical.json", b"synthetic technical")?,
-            ),
-            (
                 HumanConfigurationFileKindV1::OidcConfiguration,
                 maint_config_dir.persistent_create("oidc.json", b"synthetic oidc")?,
             ),
