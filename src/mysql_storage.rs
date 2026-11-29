@@ -13,14 +13,16 @@ mod decision;
 mod event_read;
 mod identity;
 mod owned_origin;
+mod owned_session;
 mod supervision;
 mod worker;
 mod workload;
 
 pub use owned_origin::{
     MysqlOwnedAuditChainReceipt, MysqlOwnedPreparationPreflight, MysqlOwnedPreparationReceipt,
-    MysqlOwnedPreparationRefusal, MysqlOwnedPreparationRequest, preflight_owned_preparation,
-    publish_owned_fresh_source, verify_owned_audit_chain, verify_owned_fresh_source,
+    MysqlOwnedPreparationRefusal, MysqlOwnedPreparationRequest, MysqlOwnedRuntimeGrantsRefused,
+    preflight_owned_preparation, publish_owned_fresh_source, verify_owned_audit_chain,
+    verify_owned_fresh_source,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);

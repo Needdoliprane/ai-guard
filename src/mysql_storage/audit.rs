@@ -4,7 +4,10 @@ use super::{
     driver_error,
     event_read::Selection,
     identity, open_verified,
-    owned_origin::{MysqlOwnedPreparationRequest, OwnedAuditLock, OwnedAuditSource},
+    owned_origin::{
+        MysqlOwnedPreparationRequest, OwnedAuditLock, OwnedAuditSource, verify_runtime_structure,
+    },
+    owned_session::DedicatedSession,
     supervision, worker, workload,
 };
 use crate::{
@@ -467,7 +470,7 @@ enum ConnectionState {
 }
 
 struct AuditConnection {
-    conn: Conn,
+    conn: DedicatedSession,
     ownership: Option<OwnedAuditLock>,
 }
 
@@ -603,6 +606,23 @@ impl RequiredAuditVerificationFailed {
 /// the transaction has verified its durable prefix and required authority.
 fn is_verified_business_refusal(error: &anyhow::Error, proof_pending: bool) -> bool {
     if proof_pending || error.is::<RequiredAuditVerificationFailed>() {
+        return false;
+    }
+    // A SQL or transport failure anywhere in the chain is an exception, even
+    // when a business refusal is its root or its context. Deadlocks and lock
+    // wait timeouts are server errors too: they close the epoch.
+    // `downcast_ref` covers every anyhow context layer; `chain` covers the
+    // standard sources below them.
+    let exceptional = |cause: &(dyn std::error::Error + 'static)| {
+        cause.is::<MysqlProbeError>()
+            || cause.is::<mysql_async::Error>()
+            || cause.is::<CommitUncertain>()
+    };
+    if error.downcast_ref::<MysqlProbeError>().is_some()
+        || error.downcast_ref::<mysql_async::Error>().is_some()
+        || error.downcast_ref::<CommitUncertain>().is_some()
+        || error.chain().any(exceptional)
+    {
         return false;
     }
 
@@ -849,7 +869,7 @@ impl MysqlAuditStore {
             ConnectionState::Legacy => {
                 confirmed.connection = ConnectionState::Legacy;
                 Ok(AuditConnection {
-                    conn: self.connect().await?,
+                    conn: DedicatedSession::adopt(self.connect().await?),
                     ownership: None,
                 })
             }
@@ -858,9 +878,12 @@ impl MysqlAuditStore {
                     .owned_source
                     .as_ref()
                     .context("MySQL owned source is missing")?;
-                let mut conn = self.connect().await?;
+                // Server-side waits share the Store deadline, so a cancelled
+                // statement cannot retain the session and its lock beyond it.
+                let mut conn =
+                    DedicatedSession::owned(self.connect().await?, DEADLINE.as_secs()).await?;
                 let ownership =
-                    OwnedAuditLock::acquire(&mut conn, source.server(), &self.database).await?;
+                    OwnedAuditLock::acquire(conn.conn()?, source.server(), &self.database).await?;
                 Ok(AuditConnection {
                     conn,
                     ownership: Some(ownership),
@@ -1496,11 +1519,11 @@ impl MysqlAuditStore {
                 .await
                 .map_err(verification_failure)?;
             let ownership = connection.ownership.as_ref();
-            require_ownership(ownership, &mut connection.conn)
+            let conn = connection.conn.conn().map_err(verification_failure)?;
+            require_ownership(ownership, conn)
                 .await
                 .map_err(verification_failure)?;
-            let mut tx = connection
-                .conn
+            let mut tx = conn
                 .start_transaction(read_snapshot_options())
                 .await
                 .map_err(|error| verification_failure(driver_error(error).into()))?;
@@ -1512,6 +1535,14 @@ impl MysqlAuditStore {
             require_transactional_schema(&mut tx)
                 .await
                 .map_err(verification_failure)?;
+            if startup && let (Some(source), Some(ownership)) = (&self.owned_source, ownership) {
+                // Each opening proves the exact owned catalogue under the
+                // execution account, without foreign triggers, events or
+                // routines, before replaying the chain.
+                verify_runtime_structure(&mut tx, ownership, source.version(), &self.database)
+                    .await
+                    .map_err(verification_failure)?;
+            }
             let (prefix, origin) = self
                 .verify_bound_origin(&mut tx, bound, prior, &confirmed.head, observer)
                 .await
@@ -1865,7 +1896,8 @@ impl MysqlAuditStore {
             .map_err(|_| verification_failure(MysqlProbeError::TimedOut.into()))?
             .map_err(verification_failure)?;
         let ownership = connection.ownership.as_ref();
-        timeout_at(deadline, require_ownership(ownership, &mut connection.conn))
+        let conn = connection.conn.conn().map_err(verification_failure)?;
+        timeout_at(deadline, require_ownership(ownership, conn))
             .await
             .map_err(|_| verification_failure(MysqlProbeError::TimedOut.into()))?
             .map_err(verification_failure)?;
@@ -1873,7 +1905,7 @@ impl MysqlAuditStore {
         options
             .with_readonly(false)
             .with_isolation_level(IsolationLevel::RepeatableRead);
-        let mut tx = timeout_at(deadline, connection.conn.start_transaction(options))
+        let mut tx = timeout_at(deadline, conn.start_transaction(options))
             .await
             .map_err(|_| verification_failure(MysqlProbeError::TimedOut.into()))?
             .map_err(|error| verification_failure(driver_error(error).into()))?;
@@ -1909,7 +1941,10 @@ impl MysqlAuditStore {
                         if let Some(ownership) = ownership
                             && retain
                         {
-                            timeout_at(deadline, ownership.verify(&mut connection.conn))
+                            let conn = connection.conn.conn().map_err(|error| {
+                                RequiredAuditVerificationFailed::tag(error, true)
+                            })?;
+                            timeout_at(deadline, ownership.verify(conn))
                                 .await
                                 .map_err(|_| {
                                     RequiredAuditVerificationFailed::tag(
@@ -2482,6 +2517,92 @@ mod tests {
         ] {
             assert!(!is_verified_business_refusal(&unknown, false));
         }
+    }
+
+    #[test]
+    fn owned_epoch_closes_on_a_sql_failure_anywhere_in_the_error_chain() {
+        // Access, duplicate key, privilege, lock wait timeout and deadlock.
+        for code in [1045, 1062, 1142, 1205, 1213] {
+            let server = MysqlProbeError::ServerRefused(code);
+            for error in [
+                anyhow::Error::new(server).context(ControlFailure::Conflict),
+                anyhow::Error::new(ControlFailure::Conflict).context(server),
+                anyhow::Error::new(WorkloadFailureV1::Conflict)
+                    .context(server)
+                    .context("MySQL workload projection"),
+                anyhow::Error::new(DecisionFailure::Conflict).context(CommitUncertain),
+            ] {
+                assert!(
+                    !is_verified_business_refusal(&error, false),
+                    "server code {code} must close the epoch"
+                );
+            }
+        }
+        for transport in [
+            MysqlProbeError::TransportUnavailable,
+            MysqlProbeError::TimedOut,
+        ] {
+            let error = anyhow::Error::new(BatchConflict).context(transport);
+            assert!(!is_verified_business_refusal(&error, false));
+        }
+        let business = anyhow::Error::new(ControlFailure::Conflict).context("MySQL worker");
+        assert!(is_verified_business_refusal(&business, false));
+    }
+
+    #[tokio::test]
+    async fn a_failed_owned_startup_leaves_the_store_closed_without_retrying() -> Result<()> {
+        let namespace = Uuid::from_u128(1);
+        let store = MysqlAuditStore::new(
+            MysqlEndpoint {
+                host: "127.0.0.1",
+                port: 1,
+                database: "audit_a",
+                username: "fixture_writer",
+            },
+            MysqlCredentials {
+                password: "fixture-password",
+                ca_pem: b"-----BEGIN CERTIFICATE-----\n",
+                client_identity: None,
+            },
+            "tenant_a",
+            namespace,
+            Redactor::new(Vec::new()),
+            100,
+        )?
+        .with_owned_source(MysqlOwnedPreparationRequest {
+            tenant_id: "tenant_a",
+            namespace_id: namespace,
+            schema_version: 14,
+            server_uuid: Uuid::from_u128(2),
+            operation_id: Uuid::from_u128(3),
+            installation_id: Uuid::from_u128(4),
+            source_id: Uuid::from_u128(5),
+        })?;
+        // The first startup attempt reaches the closed port and fails.
+        let failed = store
+            .verify_control_projections()
+            .await
+            .err()
+            .context("startup unexpectedly succeeded")?;
+        assert!(failed.is::<RequiredAuditVerificationFailed>());
+        assert!(matches!(
+            &store.confirmed.lock().await.connection,
+            ConnectionState::Unavailable
+        ));
+        // No later call, including a second startup, opens a new session.
+        for error in [
+            store.verify_control_projections().await.err(),
+            store.head().await.err(),
+            store.append(Event::new("qa.mysql.owned")).await.err(),
+        ] {
+            assert_eq!(
+                error
+                    .context("operation unexpectedly completed")?
+                    .to_string(),
+                "MySQL owned audit session is unavailable; restart and verify the source"
+            );
+        }
+        Ok(())
     }
 
     #[test]

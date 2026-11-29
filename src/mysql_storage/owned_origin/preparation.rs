@@ -23,8 +23,12 @@ mod egress_manifest;
 mod publication;
 #[cfg(test)]
 mod qa;
+mod runtime_grants;
 mod supervision_manifest;
 mod worker_manifest;
+
+pub(in crate::mysql_storage) use audit_manifest::verify_runtime_structure;
+pub use runtime_grants::MysqlOwnedRuntimeGrantsRefused;
 
 const REQUIRED_GRANTS: [&str; 6] = [
     "SELECT",

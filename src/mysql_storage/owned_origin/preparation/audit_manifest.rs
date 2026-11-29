@@ -792,6 +792,28 @@ pub(super) async fn verify_structure(
     lock.verify(tx).await
 }
 
+/// The same exact manifest, verified by the execution account when the gateway
+/// opens the source. Its own exact grants prove the visibility of the schema's
+/// triggers, events and routines, which must be absent.
+pub(in crate::mysql_storage) async fn verify_runtime_structure(
+    tx: &mut Transaction<'_>,
+    lock: &OwnedAuditLock,
+    version: u16,
+    database: &str,
+) -> Result<()> {
+    ensure!(
+        matches!(version, 14 | 15),
+        "invalid MySQL owned audit format"
+    );
+    lock.verify(tx).await?;
+    super::runtime_grants::require_runtime_visibility(tx, database).await?;
+    pin_history_tables(tx, version).await?;
+    require_constraints_enabled(tx).await?;
+    require_inventory(tx, version).await?;
+    verify_physical_structure(tx, version).await?;
+    lock.verify(tx).await
+}
+
 /// Compare the column, index, constraint and foreign-key manifests. The caller
 /// has already proven catalog visibility and the exact table inventory.
 async fn verify_physical_structure(tx: &mut Transaction<'_>, version: u16) -> Result<()> {

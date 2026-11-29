@@ -12,10 +12,12 @@ use uuid::Uuid;
 
 mod fresh_anchor;
 mod preparation;
+pub(super) use preparation::verify_runtime_structure;
 pub use preparation::{
     MysqlOwnedAuditChainReceipt, MysqlOwnedPreparationPreflight, MysqlOwnedPreparationReceipt,
-    MysqlOwnedPreparationRefusal, MysqlOwnedPreparationRequest, preflight_owned_preparation,
-    publish_owned_fresh_source, verify_owned_audit_chain, verify_owned_fresh_source,
+    MysqlOwnedPreparationRefusal, MysqlOwnedPreparationRequest, MysqlOwnedRuntimeGrantsRefused,
+    preflight_owned_preparation, publish_owned_fresh_source, verify_owned_audit_chain,
+    verify_owned_fresh_source,
 };
 
 /// The exact origin configured by the control, independent of rows read from SQL.
