@@ -195,12 +195,12 @@ spec:
                   fieldPath: spec.nodeName
           ports:
             - containerPort: 9809
-              name: healthz
+              name: registrar-http
               protocol: TCP
           livenessProbe:
             httpGet:
               path: /healthz
-              port: healthz
+              port: registrar-http
             initialDelaySeconds: 30
             timeoutSeconds: 15
             periodSeconds: 10

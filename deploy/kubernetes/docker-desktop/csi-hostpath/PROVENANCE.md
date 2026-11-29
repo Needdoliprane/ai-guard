@@ -60,6 +60,12 @@ a notice that names its origin and states that it was changed.
 5. Changed the `hostpathplugin` tag from `v1.18.0` (the value in the `v1.19.0`
    manifest) to `v1.19.0`, the image of the release. `kustomization.yaml`
    pins every image by digest.
+6. Renamed the `node-driver-registrar` port to `registrar-http` and updated its
+   HTTP liveness probe reference. Docker Desktop Kubernetes v1.36.1 warned
+   about the duplicate `healthz` port name in the Pod. The kubelet resolves
+   named HTTP probe ports within the probed container. The registrar probe
+   uses `/healthz` on TCP 9809 and the hostpath probe uses `/healthz` on TCP 9898.
+   [Kubelet probe](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/kubelet/prober/prober.go) · [Named port lookup](https://github.com/kubernetes/kubernetes/blob/v1.36.1/pkg/probe/util.go)
 
 `external-provisioner-rbac.yaml` and `external-attacher-rbac.yaml`:
 
