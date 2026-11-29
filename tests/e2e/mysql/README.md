@@ -296,6 +296,58 @@ diagnostic reports `registry.mysql_owned_unavailable`. A publication or
 verification receipt covers the operator command. Gateway startup, the
 owner epoch, restoration and SQL-04 through SQL-06 require separate checks.
 
+## Execution account of an owned source
+
+The runtime Store of an owned source connects with its own execution
+account, never with the preparation account. Grant it exactly these
+privileges, with the schema name written literally (escape `_` and `%`):
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER, EVENT ON `tenant\_a\_audit`.* TO 'gateway_a'@'%';
+GRANT SHOW_ROUTINE ON *.* TO 'gateway_a'@'%';
+```
+
+`DELETE` is optional. TRIGGER and EVENT let the account see the schema's
+triggers and events, and SHOW_ROUTINE lets it see routines. The Store refuses
+the account if it has an active role, a `REVOKE`, a grant option, a wildcard
+or second schema grant, a table, column or routine grant, any other global
+privilege or a DDL privilege such as `CREATE`. Only the preparation account
+holds DDL. Use `REQUIRE SSL` for the password profile and `REQUIRE X509` for
+the mTLS profile.
+
+At each opening, on the dedicated session that holds the source lock, the
+Store checks these grants, the exact catalogue of the selected format and
+the absence of any trigger, event, routine or partition in the schema. It
+then replays the whole chain and compares its creation anchor with the
+configured source. A failed check
+writes nothing and the source stays closed.
+
+The dedicated session waits at most 8 seconds for an outside row or
+metadata lock. When an operation is cancelled or the Store drops the session,
+the Store sends `COM_QUIT` within 2 seconds and closes the socket. The
+server then rolls back any open transaction and releases the source lock. A
+deadlock, a lock wait timeout, a lost or killed session and an uncertain
+commit close the epoch. The same Store then refuses every operation without
+opening a new session. A new Store must reopen and verify the source.
+
+The Store recipe `tests/mysql_owned_runtime.rs` exercises these rules on two
+fresh schemas, format 14 with password and TLS, then format 15 with password
+and mTLS. Its private JSON configuration names the loopback endpoint, the
+expected server UUID, the CA, the preparation and execution accounts of each
+profile, an execution account that also holds `CREATE`, a client certificate
+from another CA, a witness schema and a fixture account holding only
+`CONNECTION_ADMIN` and `TRIGGER` on the two schemas. The fixture account
+ends the dedicated session and plants a foreign trigger.
+
+```sh
+AI_GUARD_MYSQL_OWNED_RUNTIME_QA_CONFIG="$QA_MYSQL_PRIVATE_DIR/runtime-qa.json" \
+  cargo test --locked --offline --test mysql_owned_runtime -- \
+  --ignored --exact owned_runtime_store_reopens_extends_and_closes_its_epoch --test-threads=1
+```
+
+This recipe covers the Store only. Gateway startup on an owned MySQL source,
+the nominative CLI action and the human source closure remain closed.
+
 ## What this preflight does not cover
 
 The connection preflight verifies the server, accounts and certificates. Gateway startup with each profile, the refusal of a wrong password, CA, server name or client certificate with no business audit row, and the SQL-04 to SQL-06 application scenarios have separate verdicts in `docs/engineering/`. An expired client certificate is not issued by the helpers above: issue one with a validity window in the past (for example with `openssl ca -startdate/-enddate`) in a private directory when that case is needed.

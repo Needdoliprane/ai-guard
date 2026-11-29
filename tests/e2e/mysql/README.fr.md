@@ -301,3 +301,58 @@ indisponibles. Le diagnostic hors ligne affiche
 vérification couvre la commande opérateur. Le démarrage du gateway, l’epoch
 du propriétaire, la restauration et SQL-04 à SQL-06 exigent des contrôles
 distincts.
+
+## Compte d’exécution d’une source owned
+
+Le Store d’exécution d’une source owned se connecte avec son propre compte
+d’exécution, jamais avec le compte de préparation. Lui accorder exactement
+ces droits, avec le nom du schéma écrit littéralement (`_` et `%` échappés) :
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER, EVENT ON `tenant\_a\_audit`.* TO 'gateway_a'@'%';
+GRANT SHOW_ROUTINE ON *.* TO 'gateway_a'@'%';
+```
+
+`DELETE` est facultatif. TRIGGER et EVENT rendent visibles au compte les
+triggers et events du schéma, et SHOW_ROUTINE ses routines. Le Store refuse
+le compte s’il a un rôle actif, un `REVOKE`, une option de délégation, un
+second grant ou un grant à joker sur le schéma, un grant de table, de colonne
+ou de routine, un autre droit global ou un droit DDL comme `CREATE`. Seul le
+compte de préparation détient le DDL. Utiliser `REQUIRE SSL` pour le profil
+mot de passe et `REQUIRE X509` pour le profil mTLS.
+
+À chaque ouverture, sur la session dédiée qui détient le verrou de la source,
+le Store vérifie ces droits, le catalogue exact du format choisi et l’absence
+de trigger, d’event, de routine et de partition dans le schéma. Il rejoue
+ensuite toute la chaîne et compare son ancre de création à la source
+configurée. Un contrôle en échec
+n’écrit rien et la source reste fermée.
+
+La session dédiée attend au plus 8 secondes un verrou de ligne ou de
+métadonnées extérieur. À l’annulation d’une opération ou à l’abandon de la
+session par le Store, celui-ci envoie `COM_QUIT` sous 2 secondes et ferme la
+socket. Le serveur annule alors la transaction ouverte et libère le verrou de
+la source. Un deadlock, une attente de verrou expirée, une session perdue ou
+tuée et un commit incertain ferment l’epoch. Le même Store refuse ensuite
+toute opération sans ouvrir de nouvelle session. Un nouveau Store doit
+rouvrir et vérifier la source.
+
+La recette du Store `tests/mysql_owned_runtime.rs` exerce ces règles sur deux
+schémas neufs, au format 14 avec mot de passe et TLS puis au format 15 avec
+mot de passe et mTLS. Sa configuration JSON privée désigne le point d’accès
+loopback, l’UUID serveur attendu, la CA, les comptes de préparation et
+d’exécution de chaque profil, un compte d’exécution qui détient aussi
+`CREATE`, un certificat client d’une autre CA, un schéma témoin et un compte
+de fixture qui ne détient que `CONNECTION_ADMIN` et `TRIGGER` sur les deux
+schémas. Ce compte de fixture termine la session dédiée et pose un trigger
+étranger.
+
+```sh
+AI_GUARD_MYSQL_OWNED_RUNTIME_QA_CONFIG="$QA_MYSQL_PRIVATE_DIR/runtime-qa.json" \
+  cargo test --locked --offline --test mysql_owned_runtime -- \
+  --ignored --exact owned_runtime_store_reopens_extends_and_closes_its_epoch --test-threads=1
+```
+
+Cette recette couvre seulement le Store. Le démarrage du gateway sur une
+source MySQL owned, l’action CLI nominative et la closure de la source
+humaine restent fermés.
