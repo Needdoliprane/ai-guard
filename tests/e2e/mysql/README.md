@@ -344,9 +344,8 @@ refused without effect. `review_authority_meta` stays empty until the first
 incarnation. It then holds one row: the anchor and latest incarnation
 receipts, the revision and the authority recalculated from the chain, as
 canonical JSON with its SHA-256. The Store compares this row with the
-replayed chain at each opening and in each write transaction. The operator
-`--verify-chain` check still accepts a wider set of Review rows than the
-Store; aligning it is open.
+replayed chain at each opening and in each write transaction, and the operator
+`--verify-chain` check applies the same exact comparison.
 
 The Store recipe `tests/mysql_owned_runtime.rs` exercises these rules on two
 fresh schemas, format 14 with password and TLS, then format 15 with password
@@ -354,8 +353,10 @@ and mTLS. Its private JSON configuration names the loopback endpoint, the
 expected server UUID, the CA, the preparation and execution accounts of each
 profile, an execution account that also holds `CREATE`, a client certificate
 from another CA, a witness schema and a fixture account holding only
-`CONNECTION_ADMIN` and `TRIGGER` on the two schemas. The fixture account
-ends the dedicated session and plants a foreign trigger.
+`CONNECTION_ADMIN`, and `TRIGGER` plus `UPDATE` on `review_authority_meta` in
+the two schemas. The fixture account ends the dedicated session, plants a
+foreign trigger and makes the Review projection diverge, which both the
+opening and `--verify-chain` must refuse.
 
 ```sh
 AI_GUARD_MYSQL_OWNED_RUNTIME_QA_CONFIG="$QA_MYSQL_PRIVATE_DIR/runtime-qa.json" \

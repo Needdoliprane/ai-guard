@@ -260,6 +260,7 @@ fn classify(error: &anyhow::Error) -> &'static str {
         ("session is unavailable", "epoch_closed"),
         ("differs from the locked target", "lock_lost"),
         ("conflicts with durable content or state", "conflict"),
+        ("Review authority projection differs", "review_projection"),
         ("server code", "other_server_code"),
     ] {
         if text.contains(needle) {
@@ -685,6 +686,45 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
         drop(store);
         wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
         step("foreign trigger refused: foreign_objects; head unchanged after its removal");
+
+        // 11. A Review projection that differs from the chain blocks both the
+        // opening and the operator History check; restoring it reopens.
+        let tamper = |delta: &str| {
+            format!(
+                "UPDATE `{}`.review_authority_meta \
+                 SET incarnation_revision = incarnation_revision {delta} WHERE singleton = 1",
+                profile.database
+            )
+        };
+        admin_conn.query_drop(tamper("+ 1")).await?;
+        let refused = config
+            .runtime_store(profile, &runtime, ids)?
+            .verify_control_projections()
+            .await
+            .expect_err("a divergent Review projection must block the opening");
+        wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+        let history = verify_owned_audit_chain(
+            config.endpoint(&profile.database, &profile.operator.username),
+            operator.credentials(),
+            config.request(profile, ids),
+        )
+        .await
+        .expect_err("a divergent Review projection must fail the History check");
+        admin_conn.query_drop(tamper("- 1")).await?;
+        ensure!(
+            classify(&refused) == "review_projection" && classify(&history) == "review_projection",
+            "divergent Review projection: opening {}, History {}",
+            classify(&refused),
+            classify(&history)
+        );
+        let chain = verify_owned_audit_chain(
+            config.endpoint(&profile.database, &profile.operator.username),
+            operator.credentials(),
+            config.request(profile, ids),
+        )
+        .await?;
+        ensure!(chain.head_seq == 9 && chain.head_hash == second.hash);
+        step("divergent Review projection refused by the opening and by History; restored");
     }
 
     ensure!(

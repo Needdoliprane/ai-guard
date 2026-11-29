@@ -352,9 +352,8 @@ périmée est refusée sans effet. `review_authority_meta` reste vide jusqu’à
 la première incarnation. Elle porte ensuite une ligne : reçus de l’ancre et
 de la dernière incarnation, révision et autorité recalculée depuis la chaîne,
 en JSON canonique avec son SHA-256. Le Store compare cette ligne à la chaîne
-rejouée à chaque ouverture et dans chaque transaction d’écriture. La
-vérification opérateur `--verify-chain` accepte encore un ensemble plus
-large de lignes Review que le Store ; son alignement reste ouvert.
+rejouée à chaque ouverture et dans chaque transaction d’écriture, et la
+vérification opérateur `--verify-chain` applique la même comparaison exacte.
 
 La recette du Store `tests/mysql_owned_runtime.rs` exerce ces règles sur deux
 schémas neufs, au format 14 avec mot de passe et TLS puis au format 15 avec
@@ -362,9 +361,10 @@ mot de passe et mTLS. Sa configuration JSON privée désigne le point d’accès
 loopback, l’UUID serveur attendu, la CA, les comptes de préparation et
 d’exécution de chaque profil, un compte d’exécution qui détient aussi
 `CREATE`, un certificat client d’une autre CA, un schéma témoin et un compte
-de fixture qui ne détient que `CONNECTION_ADMIN` et `TRIGGER` sur les deux
-schémas. Ce compte de fixture termine la session dédiée et pose un trigger
-étranger.
+de fixture qui ne détient que `CONNECTION_ADMIN`, ainsi que `TRIGGER` et
+`UPDATE` sur `review_authority_meta` dans les deux schémas. Ce compte de
+fixture termine la session dédiée, pose un trigger étranger et fait diverger
+la projection Review, que l’ouverture et `--verify-chain` doivent refuser.
 
 ```sh
 AI_GUARD_MYSQL_OWNED_RUNTIME_QA_CONFIG="$QA_MYSQL_PRIVATE_DIR/runtime-qa.json" \
