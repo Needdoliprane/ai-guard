@@ -71,9 +71,9 @@ enum Contents {
     CatalogOnly,
 }
 /// Minted only by the union preflight, after its read-only full content check
-/// of one owned source. The opener that follows under the same owner then
-/// checks source, catalog and authority on its own read-only probe, and its
-/// writer checks the whole contents again before the Store exists: every
+/// of one owned Store15 source. The opener that follows under the same owner
+/// then checks source, catalog and authority on its own read-only probe, and
+/// its writer checks the whole contents again before the Store exists: every
 /// opening still checks every byte before any effect, twice instead of three
 /// times.
 pub(crate) struct NativeContentsPreflight {
@@ -1417,13 +1417,15 @@ impl Store {
         }
     }
 
-    /// The union preflight of one native tenant source, with the proof that
-    /// its whole contents were checked read-only under this owner.
+    /// The union preflight of one native Store15 tenant source, with the proof
+    /// that its whole contents were checked read-only under this owner.
     pub(crate) fn preflight_native_review_contents(
         source: &OwnedSourceToken,
-        limits: Option<Source16EgressLimitsV1>,
     ) -> anyhow::Result<NativeContentsPreflight> {
-        Self::preflight_native_review_startup(source, limits)?;
+        if source.descriptor().required_format != 15 {
+            return Err(ReviewAuthorityFailure::Required.into());
+        }
+        Self::preflight_native_review_startup(source, None)?;
         Ok(NativeContentsPreflight {
             source: source.clone(),
         })

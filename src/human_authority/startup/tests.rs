@@ -1122,3 +1122,73 @@ fn native_store16_preflight_bounds_supervision_genesis_and_extra_arm() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn native_preflight_proof_is_kept_only_for_store15_in_a_mixed_store16_union() -> Result<()> {
+    let (_temporary, directory) = private_directory()?;
+    let installation = Uuid::new_v4();
+    let limits = Source16EgressLimitsV1 {
+        max_open_flows: 2,
+        max_retained_flows: 5,
+    };
+    let store15 = Store::create_fresh_owned_tenant_with_profile(
+        &directory.path().join("A.sqlite"),
+        "A",
+        installation,
+        Redactor::new(vec![]),
+        MAX_EVENTS,
+        AuditCapacityPolicyV1::resolved(MAX_EVENTS),
+        crate::audit::fresh_tenant::FreshTenantProfile::Store15,
+    )?;
+    let store16 = Store::create_fresh_owned_tenant_with_profile(
+        &directory.path().join("B.sqlite"),
+        "B",
+        installation,
+        Redactor::new(vec![]),
+        MAX_EVENTS,
+        AuditCapacityPolicyV1::resolved(MAX_EVENTS),
+        crate::audit::fresh_tenant::FreshTenantProfile::Store16(limits),
+    )?;
+    let store15_id = store15.source_id;
+    let store15_path = store15.storage_binding.path();
+    let store16_id = store16.source_id;
+    let store16_path = store16.storage_binding.path();
+    let store16_before = store16_head(&store16_path)?;
+    let store16_bytes = fs::read(&store16_path)?;
+    let union = StartupTestUnion::new(&directory, vec![store15, store16], None)?;
+    let selected = BTreeMap::from([(store16_id, limits)]);
+    let preparation =
+        OwnedStartupPreparation::acquire_with_limits(union.request()?, true, &selected)?;
+    assert_eq!(
+        preparation.preflights.keys().copied().collect::<Vec<_>>(),
+        vec![store15_id]
+    );
+    assert!(!preparation.preflights.contains_key(&store16_id));
+    let store15_token = preparation.owner.source_token(store15_id)?;
+    let Some(store15_preflight) = preparation.preflights.get(&store15_id) else {
+        anyhow::bail!("missing Store15 preflight proof");
+    };
+    let store15_startup = Store::open_review_startup_preflighted(
+        &store15_path,
+        "A",
+        Redactor::new(vec![]),
+        MAX_EVENTS,
+        &store15_token,
+        store15_preflight,
+    )?;
+    drop(store15_startup);
+    drop(store15_token);
+    let store16_token = preparation.owner.source_token(store16_id)?;
+    assert_eq!(
+        Store::preflight_native_review_contents(&store16_token)
+            .err()
+            .map(|error| error.to_string()),
+        Some("retained human source authority required".to_owned())
+    );
+    assert_eq!(store16_head(&store16_path)?, store16_before);
+    assert_eq!(fs::read(&store16_path)?, store16_bytes);
+    drop(store16_token);
+    preparation.owner.begin_close();
+    drop(preparation);
+    Ok(())
+}

@@ -213,7 +213,7 @@ fn open_startup(
     });
     let source = owner.source_token(source_id).unwrap();
     let preflight = phases.run("preflight", || {
-        Store::preflight_native_review_contents(&source, None)
+        Store::preflight_native_review_contents(&source)
     });
     let mut startup = phases.run("open", || {
         Store::open_review_startup_preflighted(
@@ -291,7 +291,7 @@ fn a_union_preflight_proof_opens_only_its_own_source() {
     let owner = OwnedHumanSources::acquire(request.manifest, request.configuration).unwrap();
     let source = owner.source_token(a.source_id).unwrap();
     let other = owner.source_token(fixture.source("B").source_id).unwrap();
-    let foreign = Store::preflight_native_review_contents(&other, None).unwrap();
+    let foreign = Store::preflight_native_review_contents(&other).unwrap();
     let refused = Store::open_review_startup_preflighted(
         &a.storage_binding.path(),
         "A",
@@ -319,6 +319,52 @@ fn a_union_preflight_proof_opens_only_its_own_source() {
     )
     .unwrap();
     assert_eq!(checks_since(checks), [2, 2, 2]);
+}
+
+#[test]
+fn a_foreign_commit_between_preflight_and_open_is_refused() {
+    let fixture = NativeFixture::new_owned_local();
+    let stored = fixture.seed_events("A", vec![activity(0, 200)]);
+    let (request, _, _) = fixture.owned_request();
+    let a = fixture.source("A");
+    let Some(HumanOwnedSourceOptions::TenantStore {
+        redactor,
+        max_events,
+        ..
+    }) = request.sources.get(&a.source_id)
+    else {
+        panic!("fixture tenant options");
+    };
+    let owner = OwnedHumanSources::acquire(request.manifest, request.configuration).unwrap();
+    let source = owner.source_token(a.source_id).unwrap();
+    let preflight_checks = content_check_probe::counts();
+    let preflight = Store::preflight_native_review_contents(&source).unwrap();
+    assert_eq!(checks_since(preflight_checks), FULL);
+
+    // Another SQLite connection alters a stored payload after the union
+    // preflight succeeded and before the preflighted opener runs.
+    let other = Connection::open(a.storage_binding.path()).unwrap();
+    alter_payload(&other, stored[0].seq);
+    drop(other);
+
+    let open_checks = content_check_probe::counts();
+    let refused = Store::open_review_startup_preflighted(
+        &a.storage_binding.path(),
+        "A",
+        redactor.clone(),
+        *max_events,
+        &source,
+        &preflight,
+    );
+    assert_eq!(
+        refused.err().and_then(|error| error
+            .downcast::<review_authority::ReviewAuthorityFailure>()
+            .ok()),
+        Some(review_authority::ReviewAuthorityFailure::Mismatch)
+    );
+    // The preflighted probe stayed catalog-only; the writer's full check
+    // caught the tamper before returning a startup handle.
+    assert_eq!(checks_since(open_checks), FULL);
 }
 
 #[test]

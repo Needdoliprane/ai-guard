@@ -373,7 +373,7 @@ pub(crate) struct OwnedStartupPreparation {
     sources: BTreeMap<Uuid, HumanOwnedSourceOptions>,
     require_native: bool,
     native16_limits: BTreeMap<Uuid, Source16EgressLimitsV1>,
-    /// The union preflight's read-only full content checks, by tenant source.
+    /// The union preflight's read-only full content checks, by native Store15 tenant source.
     preflights: BTreeMap<Uuid, NativeContentsPreflight>,
 }
 
@@ -502,11 +502,13 @@ impl OwnedStartupPreparation {
             for descriptor in &owner.closure().sources {
                 if descriptor.kind == HumanSourceKindV1::TenantStore {
                     let source = owner.source_token(descriptor.source_id)?;
-                    let preflight = Store::preflight_native_review_contents(
-                        &source,
-                        limits.get(&descriptor.source_id).copied(),
-                    )?;
-                    preflights.insert(descriptor.source_id, preflight);
+                    let selected_limits = limits.get(&descriptor.source_id).copied();
+                    if descriptor.required_format == 15 && selected_limits.is_none() {
+                        let preflight = Store::preflight_native_review_contents(&source)?;
+                        preflights.insert(descriptor.source_id, preflight);
+                    } else {
+                        let _ = Store::preflight_native_review_startup(&source, selected_limits)?;
+                    }
                 }
             }
         }
