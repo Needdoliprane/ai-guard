@@ -111,8 +111,9 @@ pouvoir référencer les tables de la cible et garder `foreign_key_checks` et
   [`review_authority_meta`](../../../src/audit/review_authority.rs) et
   [`runner_review_bindings`](../../../src/audit/review_binding.rs). Une
   colonne générée nulle pour les bindings révoqués porte les deux index
-  uniques des bindings actifs. History rejoue les marqueurs de binding
-  et compare la projection avec le même canon que SQLite. Le rejeu complet
+  uniques des bindings actifs. Un tenant MySQL owned n’a pas de runner :
+  History, comme l’ouverture du Store, exige que `runner_review_bindings`
+  reste vide et refuse un marqueur de binding Review. Le rejeu complet
   de l’autorité Review requiert une incarnation associée à l’ancre de
   création MySQL. Le lecteur SQLite valide une ancre de conversion 13→14.
 - **Format 15.** Le DDL reprend les clés tenant/session, les références à
@@ -190,13 +191,27 @@ Toutes ces lectures utilisent la même transaction. Chaque comparaison
 d’identité, de workload et de registre lit au plus une ligne de plus que le
 rejeu en attend, afin de détecter une ligne surnuméraire.
 
-History rejoue aussi les marqueurs provision et révocation des bindings
-Review. Il lie chaque marqueur au tenant, au namespace et à la source de
-l’ancre de création. Chaque ligne de `runner_review_bindings` doit correspondre
-aux neuf colonnes dérivées, dont le JSON canonique, son empreinte et la
-séquence du dernier événement. L’authentification d’un credential, l’époque
-du propriétaire et le snapshot de `review_authority_meta` demandent leurs
-propres preuves.
+History refuse un marqueur de binding Review runner, un événement d’autorité
+Review autre qu’une incarnation et un événement egress
+(`UnsupportedOwnedProjection`). Il exige que `runner_review_bindings` et, au
+format 15, les cinq tables `egress_policy_*` soient vides, comme l’ouverture
+du Store. L’authentification d’un credential et l’époque du propriétaire
+demandent leurs propres preuves.
+
+Risque résiduel de la preuve de visibilité. À chaque ouverture, le Store lit
+`SHOW GRANTS FOR CURRENT_USER()` sur la session qui détient le verrou de la
+source, refuse un rôle actif et compare les droits au profil exact. Ce
+contrôle vaut pour l’instant de l’ouverture : un droit accordé ensuite au
+compte d’exécution (par exemple `DELETE` ou un DDL), un trigger, un event ou
+une routine créés ensuite ne sont vus qu’à l’ouverture suivante. Une
+modification en place d’une ligne ancienne du journal ou d’une projection
+par une autre session disposant de droits DML n’est pas vue par le Store
+ouvert : sa vérification après l’ouverture ne relit que ses propres ajouts,
+et l’ouverture suivante la refuse. Une copie plus ancienne restaurée sur le
+même UUID de serveur n’est pas détectée : la V1 ne conserve aucun témoin de
+tête vérifiée hors de la base. Réserver le compte d’exécution au gateway,
+restreindre son hôte et auditer le DDL du schéma lorsque le déploiement MySQL
+le permet.
 
 Coordonner les opérations d’administration du schéma avec le verrou de la
 cible. Pour les objets créés sous d’autres noms
@@ -308,12 +323,12 @@ une opération de l’opérateur lors d’un changement de stockage.
   sans modifier la tête ni la ligne. Une connexion indépendante reprend le
   verrou après chaque appel et vérifie l’état durable. La vérification Fresh
   refuse aussi la projection renseignée. Le témoin retire ensuite la ligne,
-  ajoute un marqueur de binding Review et la projection exacte : History
-  accepte cet état. Une ligne Review désignant cet événement de binding, qui
-  n’est pas une incarnation, est refusée. Le témoin déplace enfin la séquence
-  de la projection de binding vers un autre événement existant, et History
-  refuse cette séquence divergente. Pour ces fixtures, le compte opérateur
-  de recette reçoit aussi `DELETE` sur son seul schéma jetable. Ce droit est
+  ajoute un marqueur de binding Review runner et sa projection : History les
+  refuse (`UnsupportedOwnedProjection`), puis accepte de nouveau la tête
+  publiée une fois le marqueur, sa ligne et la tête retirés. Une ligne Review
+  désignant un événement existant qui n’est pas une incarnation est refusée.
+  Pour ces fixtures, le compte opérateur de recette reçoit aussi `DELETE` sur
+  son seul schéma jetable. Ce droit est
   propre à la recette : il n’appartient jamais au compte d’exécution, que le
   Store refuse s’il détient `DELETE`. Les
   incarnations réelles et leur vérification History après réouverture sont
