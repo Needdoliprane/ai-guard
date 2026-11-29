@@ -3,9 +3,12 @@
 //! Delivery never removes spooled events. A batch is retried with backoff;
 //! because each event id derives from its spool position, a replay after an
 //! interruption returns the stored rows instead of appending duplicates.
-use super::{collector::ActivityCollector, spool::SpooledEvent};
-use crate::model::Event;
-use std::time::Duration;
+use super::{
+    collector::{ActivityCollector, DeliveryCursor},
+    spool::SpooledEvent,
+};
+use crate::{model::Event, runner::EventPostFailure};
+use std::{io, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
 /// Gateway batch bounds (`POST /api/v1/events/batch`).
@@ -37,11 +40,6 @@ pub struct ForwardOutcome {
     pub undelivered: Option<u64>,
 }
 
-struct DeliveryCursor {
-    spooled: u64,
-    delivered: u64,
-}
-
 trait ForwardSpool: Sync {
     fn batch(&self) -> Vec<SpooledEvent>;
     fn persist_delivery(&self, through: u64) -> anyhow::Result<()>;
@@ -58,11 +56,7 @@ impl ForwardSpool for ActivityCollector {
     }
 
     fn delivery_cursor(&self) -> anyhow::Result<DeliveryCursor> {
-        let summary = self.summary()?;
-        Ok(DeliveryCursor {
-            spooled: summary.spooled_events,
-            delivered: summary.delivered_events,
-        })
+        ActivityCollector::delivery_cursor(self)
     }
 }
 
@@ -75,7 +69,7 @@ pub async fn forward<S: ActivitySink>(
     stop: watch::Receiver<bool>,
     drain: Duration,
 ) -> ForwardOutcome {
-    forward_spool(&collector, sink, stop, drain).await
+    forward_spool(&collector, sink, stop, drain, io::stderr()).await
 }
 
 async fn forward_spool(
@@ -83,10 +77,12 @@ async fn forward_spool(
     sink: &impl ActivitySink,
     mut stop: watch::Receiver<bool>,
     drain: Duration,
+    mut diagnostics: impl io::Write,
 ) -> ForwardOutcome {
     let mut outcome = ForwardOutcome::default();
     let mut backoff = MIN_BACKOFF;
     let mut drain_until: Option<Instant> = None;
+    let mut reported_refusal = false;
     loop {
         if drain_until.is_none() && (*stop.borrow() || stop.has_changed().is_err()) {
             drain_until = Some(Instant::now() + drain);
@@ -141,6 +137,28 @@ async fn forward_spool(
             Err(error) => {
                 outcome.failed_attempts += 1;
                 outcome.last_error = Some(crate::redaction::clip(&format!("{error:#}"), 300));
+                // Report the first refusal while the owner can still observe it.
+                // A terminal drain can cancel a forwarder that never recovers.
+                if !reported_refusal
+                    && let Some(EventPostFailure::Rejected(status)) =
+                        error.downcast_ref::<EventPostFailure>()
+                {
+                    reported_refusal = true;
+                    let status = status.as_u16();
+                    let unconfirmed = spool
+                        .delivery_cursor()
+                        .and_then(DeliveryCursor::unconfirmed);
+                    let _ = match unconfirmed {
+                        Ok(count) if count > 0 => writeln!(
+                            diagnostics,
+                            "provider_activity phase=delivery state=retained gateway_http={status} unconfirmed_events={count}"
+                        ),
+                        _ => writeln!(
+                            diagnostics,
+                            "provider_activity phase=delivery state=unknown gateway_http={status}"
+                        ),
+                    };
+                }
                 if wait_with_drain(
                     tokio::time::sleep(backoff),
                     &mut stop,
@@ -156,12 +174,10 @@ async fn forward_spool(
             }
         }
     }
-    match spool.delivery_cursor().and_then(|cursor| {
-        cursor
-            .spooled
-            .checked_sub(cursor.delivered)
-            .ok_or_else(|| anyhow::anyhow!("invalid provider activity delivery cursor"))
-    }) {
+    match spool
+        .delivery_cursor()
+        .and_then(DeliveryCursor::unconfirmed)
+    {
         Ok(count) => outcome.undelivered = Some(count),
         Err(error) => {
             outcome.last_error = Some(crate::redaction::clip(&format!("{error:#}"), 300));

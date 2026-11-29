@@ -154,6 +154,19 @@ pub struct ActivitySummary {
     pub complete: bool,
 }
 
+pub(super) struct DeliveryCursor {
+    pub(super) spooled: u64,
+    pub(super) delivered: u64,
+}
+
+impl DeliveryCursor {
+    pub(super) fn unconfirmed(self) -> Result<u64> {
+        self.spooled
+            .checked_sub(self.delivered)
+            .ok_or_else(|| anyhow::anyhow!("invalid provider activity delivery cursor"))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HookCoverage {
     Unattached,
@@ -640,6 +653,18 @@ impl ActivityCollector {
 
     pub fn mark_delivered(&self, through: u64) -> Result<()> {
         self.lock()?.spool.mark_delivered(through)
+    }
+
+    pub(super) fn delivery_cursor(&self) -> Result<DeliveryCursor> {
+        let state = self.lock()?;
+        anyhow::ensure!(
+            !state.spool.failed(),
+            "provider activity spool is unavailable"
+        );
+        Ok(DeliveryCursor {
+            spooled: state.spool.len(),
+            delivered: state.spool.delivered_through(),
+        })
     }
 
     pub fn summary(&self) -> Result<ActivitySummary> {

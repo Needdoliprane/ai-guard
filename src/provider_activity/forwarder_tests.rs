@@ -85,7 +85,8 @@ async fn marker_fault_does_not_repost_an_acknowledged_batch() {
         let sink = RecordingSink::default();
         let (_stop, stopped) = watch::channel(true);
 
-        let result = forward_spool(&spool, &sink, stopped, Duration::from_secs(1)).await;
+        let result =
+            forward_spool(&spool, &sink, stopped, Duration::from_secs(1), io::sink()).await;
 
         assert_eq!(
             sink.0.lock().unwrap().len(),
@@ -99,7 +100,8 @@ async fn marker_fault_does_not_repost_an_acknowledged_batch() {
         assert_eq!(spool.delivery_cursor().unwrap().delivered, 0);
 
         let (_stop, stopped) = watch::channel(true);
-        let replayed = forward_spool(&spool, &sink, stopped, Duration::from_secs(1)).await;
+        let replayed =
+            forward_spool(&spool, &sink, stopped, Duration::from_secs(1), io::sink()).await;
         assert_eq!(replayed.delivered_through, 1);
         assert_eq!(replayed.undelivered, Some(0));
         let id = &spool.event.as_ref().unwrap().event.id;
@@ -118,13 +120,106 @@ async fn an_unavailable_cursor_does_not_report_zero_or_advance_the_confirmed_mar
         let sink = RecordingSink::default();
         let (_stop, stopped) = watch::channel(true);
 
-        let result = forward_spool(&spool, &sink, stopped, Duration::from_secs(1)).await;
+        let result =
+            forward_spool(&spool, &sink, stopped, Duration::from_secs(1), io::sink()).await;
 
         assert_eq!(sink.0.lock().unwrap().len(), usize::from(pending));
         assert_eq!(result.undelivered, None);
         assert_eq!(result.delivered_through, 0);
         assert!(result.last_error.is_some());
     }
+}
+
+struct RefusingSink;
+
+impl ActivitySink for RefusingSink {
+    async fn deliver(&self, _events: &[Event]) -> anyhow::Result<()> {
+        Err(EventPostFailure::Rejected(reqwest::StatusCode::SERVICE_UNAVAILABLE).into())
+    }
+}
+
+#[tokio::test]
+async fn gateway_refusal_reports_retained_unconfirmed_events() -> anyhow::Result<()> {
+    use crate::{
+        control_fs::{Directory, absolute_path},
+        provider_activity::{ActivityClient, ActivityContext, ActivityLimits, ActivitySpool},
+        redaction::Redactor,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let temporary = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let root = Directory::open_existing(&absolute_path(temporary.path())?)?;
+    let session = uuid::Uuid::new_v4();
+    let mut spool = ActivitySpool::create(&root, session)?;
+    spool.append(vec![Event::new("activity.channel")])?;
+    let event_id = spool.events()[0].event.id.clone();
+    let context = ActivityContext {
+        session,
+        session_id: Some(session.to_string()),
+        project_id: None,
+        sandbox_id: None,
+        agent_id: None,
+        correlation_id: None,
+        trace_id: None,
+        worker_id: None,
+        attempt_id: None,
+        client: ActivityClient::ClaudeCode,
+        interactive: false,
+        client_version_label: None,
+    };
+    let collector = ActivityCollector::new(
+        spool,
+        context,
+        Redactor::new(Vec::new()),
+        ActivityLimits::default(),
+    )?;
+    let (_stop, stopped) = watch::channel(true);
+    let mut diagnostics = Vec::new();
+    let outcome = forward_spool(
+        &collector,
+        &RefusingSink,
+        stopped,
+        Duration::from_secs(1),
+        &mut diagnostics,
+    )
+    .await;
+    assert_eq!(outcome.undelivered, Some(1));
+    assert_eq!(outcome.delivered_through, 0);
+    assert_eq!(
+        std::str::from_utf8(&diagnostics)?,
+        "provider_activity phase=delivery state=retained gateway_http=503 unconfirmed_events=1\n"
+    );
+    drop(collector);
+
+    let (spool, _) = ActivitySpool::reopen(&root, session)?;
+    assert_eq!(spool.delivered_through(), 0);
+    assert_eq!(spool.pending(1, usize::MAX)[0].event.id, event_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_refusal_leaves_unverified_count_unknown() -> anyhow::Result<()> {
+    let spool = FixtureSpool::with_event();
+    spool.cursor_unavailable.store(true, Ordering::SeqCst);
+    let (_stop, stopped) = watch::channel(true);
+    let mut diagnostics = Vec::new();
+    let outcome = forward_spool(
+        &spool,
+        &RefusingSink,
+        stopped,
+        Duration::from_secs(1),
+        &mut diagnostics,
+    )
+    .await;
+    assert_eq!(outcome.undelivered, None);
+    assert_eq!(outcome.delivered_through, 0);
+    assert_eq!(
+        std::str::from_utf8(&diagnostics)?,
+        "provider_activity phase=delivery state=unknown gateway_http=503\n"
+    );
+    Ok(())
 }
 
 #[derive(Default)]
@@ -152,6 +247,7 @@ async fn stop_bounds_an_in_flight_gateway_await_without_reposting() {
             &sink,
             stopped,
             Duration::from_millis(30),
+            io::sink(),
         ));
         tokio::select! {
             _ = sink.started.notified() => {}
