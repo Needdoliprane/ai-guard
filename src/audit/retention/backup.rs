@@ -19,6 +19,7 @@ use crate::{
     broker_registry::format_time,
     control_fs::{Directory, absolute_path},
 };
+use anyhow::Context;
 use chrono::Utc;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -123,22 +124,27 @@ fn prove_copy(db: &Connection, tenant_id: &str) -> anyhow::Result<Proven> {
         )
         .with("store_format", store_format)
     );
+    // Each step names itself in the refusal's `cause`.
     let proof = (|| -> anyhow::Result<Proven> {
-        validate_schema(db, false)?;
-        let found = heads(db)?;
-        Store::validate_metadata(db, tenant_id)?;
-        let integrity = Store::check_integrity(db)?;
+        validate_schema(db, false).context("catalog")?;
+        let found = heads(db).context("heads")?;
+        Store::validate_metadata(db, tenant_id).context("tenant binding")?;
+        let integrity = Store::check_integrity(db).context("chain")?;
         anyhow::ensure!(
             integrity.valid
                 && integrity.event_count == u64::try_from(found.head_seq)?
                 && integrity.head_hash == found.head_hash,
-            "the copied chain does not verify to its head"
+            "chain: the copied chain does not verify to its head"
         );
-        control::validate(db)?;
-        let quick: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-        anyhow::ensure!(quick == "ok", "SQLite quick_check failed");
+        control::validate(db).context("control projections and retention ledger")?;
+        let quick: String = db
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .context("quick_check")?;
+        anyhow::ensure!(quick == "ok", "quick_check: SQLite integrity check failed");
         // The durable source anchor names the installation and the source.
-        let anchor = review_authority::replay(db)?.anchor;
+        let anchor = review_authority::replay(db)
+            .context("source anchor")?
+            .anchor;
         Ok(Proven {
             heads: found,
             installation_id: anchor.installation_id,
@@ -497,14 +503,19 @@ fn verify_in(
         .with("head_seq", found.head_seq)
         .with("head_hash", found.head_hash));
     }
-    let named = (
-        uuid::Uuid::parse_str(&manifest.installation_id),
-        uuid::Uuid::parse_str(&manifest.source_id),
-    );
-    let (Ok(installation_id), Ok(source_id)) = named else {
+    // Only the canonical text of each identifier is a manifest the tool wrote.
+    let canonical = |text: &str| {
+        uuid::Uuid::parse_str(text)
+            .ok()
+            .filter(|parsed| parsed.to_string() == text)
+    };
+    let (Some(installation_id), Some(source_id)) = (
+        canonical(&manifest.installation_id),
+        canonical(&manifest.source_id),
+    ) else {
         return Err(refused(
             code::BACKUP_MANIFEST_INVALID,
-            "the backup manifest does not name a valid installation and source",
+            "the backup manifest does not name a canonical installation and source",
         ));
     };
     if (proven.installation_id, proven.source_id) != (installation_id, source_id) {

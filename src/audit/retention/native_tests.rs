@@ -665,7 +665,11 @@ fn a_native_backup_proof_refuses_a_resealed_copy_whose_chain_ledger_or_format_di
     );
     reseal(&ledger, |_| {});
     assert_eq!(backup_code(&ledger, "A"), Some("backup_invalid"));
-    assert!(!backup_cause(&ledger, "A").is_empty());
+    assert!(
+        backup_cause(&ledger, "A").starts_with("control projections and retention ledger"),
+        "{}",
+        backup_cause(&ledger, "A")
+    );
 
     // A copy and manifest that both claim another format.
     let format = homes.path().join("backup-format");
@@ -785,8 +789,8 @@ fn fill(opened: &NativeOpened, payload: Option<u64>) -> (usize, bool) {
             }) {
                 Ok(stored) => filled += stored.len(),
                 Err(error) => {
-                    // assert_eq! keeps the diagnostic on the line the lane
-                    // receipt captures: stage, size reached and batch time.
+                    // The message starts with "Error" so that the line the lane
+                    // receipt captures carries the stage, size and batch time.
                     let message = format!("{error:#}");
                     assert!(
                         message.contains("audit capacity"),
@@ -900,15 +904,72 @@ fn offline_command_refused_while_held(fixture: &NativeFixture, homes: &Path) -> 
 /// through the offline commands on a closed native installation. Every
 /// phase held under an epoch must stay below its 2 s bound, otherwise the
 /// command fails; the wall times of the commands are bounded too.
-fn offline_commands_recover(fixture: &NativeFixture, homes: &Path) -> Vec<(&'static str, f64)> {
+/// The private policy file of `policy()`, for the offline commands.
+fn policy_file(homes: &Path) -> String {
     let policy = homes.join("retention-policy.json");
-    std::fs::write(
-        &policy,
-        br#"{"version":1,"min_age_seconds":86400,"keep_recent_events":1,"max_segment_events":100000,"classes":["ordinary","human_read"]}"#,
+    if !policy.exists() {
+        std::fs::write(
+            &policy,
+            br#"{"version":1,"min_age_seconds":86400,"keep_recent_events":1,"max_segment_events":100000,"classes":["ordinary","human_read"]}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    policy.display().to_string()
+}
+
+/// `plan` in one opening of the installation: its `last_seq` and hash.
+fn offline_plan(fixture: &NativeFixture, homes: &Path) -> (String, String) {
+    let policy = policy_file(homes);
+    let (exit, planned, seconds) = offline(
+        fixture,
+        &[
+            "audit-retention",
+            "plan",
+            "--policy",
+            &policy,
+            "--without-signed-checkpoints",
+            "--confirm-control-stopped",
+        ],
+    );
+    assert_eq!(exit, 0, "stage=plan seconds={seconds:.3} {planned}");
+    (
+        planned["plan"]["last_seq"].as_i64().unwrap().to_string(),
+        planned["plan_sha256"].as_str().unwrap().to_owned(),
     )
-    .unwrap();
-    std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let policy = policy.display().to_string();
+}
+
+/// `apply` of a reviewed plan in another opening of the installation.
+fn offline_apply(
+    fixture: &NativeFixture,
+    homes: &Path,
+    (last, sha): &(String, String),
+    archive: &Path,
+) -> (i32, serde_json::Value) {
+    let policy = policy_file(homes);
+    let archive = archive.display().to_string();
+    let (exit, document, _) = offline(
+        fixture,
+        &[
+            "audit-retention",
+            "apply",
+            "--policy",
+            &policy,
+            "--through-seq",
+            last,
+            "--expect-plan",
+            sha,
+            "--archive-dir",
+            &archive,
+            "--without-signed-checkpoints",
+            "--confirm-control-stopped",
+        ],
+    );
+    (exit, document)
+}
+
+fn offline_commands_recover(fixture: &NativeFixture, homes: &Path) -> Vec<(&'static str, f64)> {
+    let policy = policy_file(homes);
     let segment = homes.join("segment-1").display().to_string();
     let backup = homes.join("backup-1").display().to_string();
     let attest = "--confirm-control-stopped";
@@ -1098,10 +1159,10 @@ fn a_tenant_at_its_absolute_cap_no_longer_blocks_the_maintenance_of_another() {
         "A {a_before} -> {a_after} after {opened} openings"
     );
     assert!(a_after < 128);
-    assert!(
-        HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0).is_err(),
-        "the whole union stays blocked by B"
-    );
+    let still = HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0)
+        .err()
+        .expect("the whole union stays blocked by B");
+    assert!(format!("{still:#}").contains("audit capacity"), "{still:#}");
     let b_before = raw_head(&fixture, "B");
 
     // A's maintenance takes every owner lock but opens only A.
@@ -1129,13 +1190,13 @@ fn a_tenant_at_its_absolute_cap_no_longer_blocks_the_maintenance_of_another() {
     assert_eq!(raw_head(&fixture, "B"), b_before, "B was not touched");
 
     // B itself cannot be opened even alone: its opening needs an incarnation.
-    assert!(
-        HumanOwnedStartupBundle::open_native_sqlite_for_maintenance(
-            fixture.owned_request().0,
-            fixture.source("B").source_id,
-        )
-        .is_err()
-    );
+    let alone = HumanOwnedStartupBundle::open_native_sqlite_for_maintenance(
+        fixture.owned_request().0,
+        fixture.source("B").source_id,
+    )
+    .err()
+    .expect("B opened beyond its absolute cap");
+    assert!(format!("{alone:#}").contains("audit capacity"), "{alone:#}");
     assert_eq!(raw_head(&fixture, "B"), b_before);
 }
 
@@ -1243,4 +1304,100 @@ fn a_live_owner_and_an_offline_command_exclude_each_other_at_once() {
     }
     offline_command_refused_while_held(&fixture, homes.path());
     gateway_start_refused_during_a_backup(&fixture, homes.path());
+}
+
+/// A closed small installation with reclaimable history in tenant A.
+fn closed_installation() -> (NativeFixture, tempfile::TempDir) {
+    let fixture = NativeFixture::new_owned_local();
+    {
+        let opened = fixture.open();
+        seed(&opened, "A", 0, 24);
+    }
+    (fixture, archive_home())
+}
+
+#[test]
+fn offline_commands_plan_and_apply_in_separate_openings_of_a_small_store() {
+    let (fixture, homes) = closed_installation();
+    // Each command is its own opening, as separate processes are, and each
+    // opening records an incarnation after the planned head.
+    offline_commands_recover(&fixture, homes.path());
+    assert_eq!(segments(&fixture.open(), "A"), 1);
+}
+
+#[test]
+fn an_unrelated_event_between_plan_and_apply_refuses_plan_mismatch() {
+    let (fixture, homes) = closed_installation();
+    let reviewed = offline_plan(&fixture, homes.path());
+    // Another opening appends an ordinary event after the planned head.
+    fixture.open().seed_events("A", vec![activity(700)]);
+    let archive = homes.path().join("segment-after-event");
+    let (exit, refused) = offline_apply(&fixture, homes.path(), &reviewed, &archive);
+    assert_eq!(
+        (exit, refused["code"].as_str()),
+        (2, Some("plan_mismatch")),
+        "{refused}"
+    );
+    assert!(!archive.exists());
+    assert_eq!(segments(&fixture.open(), "A"), 0);
+}
+
+#[test]
+fn after_an_unconfirmed_commit_a_new_opening_applies_the_reviewed_plan_into_a_new_directory() {
+    let (fixture, homes) = closed_installation();
+    let reviewed = offline_plan(&fixture, homes.path());
+    let first = homes.path().join("segment-unconfirmed");
+    act_at(TestPoint::BeforeCommit, |_: &Store, _: &OwnedEpochs<'_>| {
+        std::thread::sleep(std::time::Duration::from_millis(2_200));
+        Ok(())
+    });
+    let (exit, refused) = offline_apply(&fixture, homes.path(), &reviewed, &first);
+    assert_eq!(
+        (exit, refused["code"].as_str()),
+        (1, Some("retention_commit_unconfirmed")),
+        "{refused}"
+    );
+    assert_eq!(segments(&fixture.open(), "A"), 0);
+    // Same command, same directory: nothing was committed, so it is not new.
+    let (exit, refused) = offline_apply(&fixture, homes.path(), &reviewed, &first);
+    assert_eq!(
+        (exit, refused["code"].as_str()),
+        (2, Some("archive_destination_not_new")),
+        "{refused}"
+    );
+    // A new opening applies the same reviewed plan into a new directory.
+    let second = homes.path().join("segment-new");
+    let (exit, applied) = offline_apply(&fixture, homes.path(), &reviewed, &second);
+    assert_eq!(exit, 0, "{applied}");
+    assert_eq!(applied["plan_sha256"].as_str(), Some(reviewed.1.as_str()));
+    assert!(applied["reclaimed_events"].as_i64().unwrap() > 0);
+    assert_eq!(segments(&fixture.open(), "A"), 1);
+    // A retry of that successful command returns its receipt.
+    let (exit, replayed) = offline_apply(&fixture, homes.path(), &reviewed, &second);
+    assert_eq!(exit, 0, "{replayed}");
+    assert_eq!(
+        replayed["retention_event_seq"],
+        applied["retention_event_seq"]
+    );
+    assert_eq!(segments(&fixture.open(), "A"), 1);
+}
+
+#[test]
+fn a_backup_manifest_with_a_non_canonical_source_id_is_invalid() {
+    let fixture = NativeFixture::new_owned_local();
+    let homes = archive_home();
+    let opened = fixture.open();
+    seed(&opened, "A", 0, 4);
+    let directory = homes.path().join("backup-upper");
+    let manifest = create_backup(&opened, "A", &directory).unwrap();
+    // The same identifier in upper case still parses as a UUID.
+    let upper = manifest.source_id.to_uppercase();
+    assert_ne!(upper, manifest.source_id);
+    reseal(&directory, |document| {
+        document["source_id"] = serde_json::json!(upper);
+    });
+    assert_eq!(
+        backup_code(&directory, "A"),
+        Some("backup_manifest_invalid")
+    );
 }

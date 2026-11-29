@@ -511,8 +511,6 @@ fn is_constraint(error: &rusqlite::Error) -> bool {
     )
 }
 
-/// A directory already tied to the exact operation in the checked store can
-/// confirm a previous apply. An unrecorded or older archive remains occupied.
 /// A segment already recorded for this archive and plan: its receipt, still
 /// to be confirmed against the archive itself, which `confirm` re-reads.
 struct RecordedApply {
@@ -537,7 +535,9 @@ impl RecordedApply {
 }
 
 /// The ledger lookup of a replayed apply: the archive manifest and the
-/// recorded segment only; the archive content is read by `confirm`.
+/// recorded segment only; the archive content is read by `confirm`. A
+/// directory already tied to the exact operation in the checked store can
+/// confirm a previous apply. An unrecorded or older archive remains occupied.
 fn confirm_apply(
     db: &Connection,
     request: &RetentionApplyRequest<'_>,
@@ -646,11 +646,84 @@ pub(super) fn same_head(db: &Connection, expected: &Head) -> anyhow::Result<()> 
 /// A planned segment whose archive is written and re-read, not yet reclaimed.
 struct Segment {
     planned: PlannedRetentionV1,
+    /// The hash of the plan the operator reviewed; recorded and returned, so
+    /// a retry of the same command finds its receipt.
+    reviewed_sha256: String,
     reclaim: Vec<i64>,
     previous: Option<SegmentRow>,
     written: WrittenArchive,
     snapshot_json: String,
     snapshot_sha256: String,
+}
+
+/// Which head a reviewed plan may have been computed at.
+#[derive(Clone, Copy)]
+enum PlannedHead {
+    /// Exactly the current head (single transaction of a historical Store).
+    Current,
+    /// The current head, or an earlier one that only startup incarnation
+    /// records follow: every owned opening, including the one of `apply`
+    /// itself and of a retry, records one in the opened Store.
+    OwnedIncarnations,
+}
+
+/// How many trailing incarnation records a reviewed plan may precede.
+const MAX_TRAILING_INCARNATIONS: usize = 1024;
+
+/// Accept the reviewed plan of `request` against `planned`, the same plan
+/// recomputed at the current head. On an owned source the reviewed plan may
+/// name an earlier head: it is accepted only if that head is still in the
+/// chain with its hash, every event after it is a startup incarnation record
+/// of this Store's single source authority (the checked transaction has
+/// replayed them against its anchor), the policy would have admitted the
+/// segment at that head, and the plan rebuilt at that head has the reviewed
+/// hash. Any other event after the planned head refuses with plan_mismatch.
+fn accept_reviewed_plan(
+    db: &Connection,
+    planned: &PlannedRetentionV1,
+    request: &RetentionApplyRequest<'_>,
+    after_plan: PlannedHead,
+) -> anyhow::Result<()> {
+    if planned.plan_sha256 == request.expect_plan_sha256 {
+        return Ok(());
+    }
+    let mismatch = || -> anyhow::Error {
+        RetentionFailure::new(
+            code::PLAN_MISMATCH,
+            "the store no longer matches the reviewed plan; plan again",
+        )
+        .with("plan_sha256", planned.plan_sha256.clone())
+        .into()
+    };
+    if matches!(after_plan, PlannedHead::Current) {
+        return Err(mismatch());
+    }
+    let keep = i64::try_from(request.policy.keep_recent_events)?;
+    let mut candidate = planned.plan.clone();
+    let mut following = planned.plan.head_seq;
+    for _ in 0..MAX_TRAILING_INCARNATIONS {
+        let kind: String =
+            db.query_row("SELECT kind FROM events WHERE seq=?1", [following], |row| {
+                row.get(0)
+            })?;
+        if kind != crate::audit::review_authority::INCARNATION_KIND {
+            break;
+        }
+        let head = following - 1;
+        if head < candidate.last_seq.saturating_add(keep) {
+            break;
+        }
+        candidate.head_seq = head;
+        candidate.head_hash =
+            db.query_row("SELECT hash FROM events WHERE seq=?1", [head], |row| {
+                row.get(0)
+            })?;
+        if candidate.sha256() == request.expect_plan_sha256 {
+            return Ok(());
+        }
+        following = head;
+    }
+    Err(mismatch())
 }
 
 impl Segment {
@@ -949,7 +1022,7 @@ impl Store {
         if let Some(recorded) = confirm_apply(&tx, request)? {
             return recorded.confirm();
         }
-        let segment = self.prepare_segment(&tx, request)?;
+        let segment = self.prepare_segment(&tx, request, PlannedHead::Current)?;
         let receipt = self
             .reclaim_segment(&tx, &segment)
             .map_err(|error| segment.orphan(error))?;
@@ -982,7 +1055,7 @@ impl Store {
         }
         let segment = self.outside_epoch_with(
             &head,
-            |db| self.prepare_segment(db, request),
+            |db| self.prepare_segment(db, request, PlannedHead::OwnedIncarnations),
             |segment, error| segment.orphan(error),
         )?;
         #[cfg(test)]
@@ -1032,6 +1105,7 @@ impl Store {
         &self,
         db: &Connection,
         request: &RetentionApplyRequest<'_>,
+        after_plan: PlannedHead,
     ) -> anyhow::Result<Segment> {
         let Work { planned, reclaim } = plan_in(
             self,
@@ -1041,14 +1115,7 @@ impl Store {
             Some(request.through_seq),
             request.kept_positions,
         )?;
-        if planned.plan_sha256 != request.expect_plan_sha256 {
-            return Err(RetentionFailure::new(
-                code::PLAN_MISMATCH,
-                "the store no longer matches the reviewed plan; plan again",
-            )
-            .with("plan_sha256", planned.plan_sha256.clone())
-            .into());
-        }
+        accept_reviewed_plan(db, &planned, request, after_plan)?;
         let plan = planned.plan.clone();
         let rows = ledger::segments(db)?;
         let previous = rows.last().cloned();
@@ -1139,6 +1206,7 @@ impl Store {
         }
         Ok(Segment {
             planned,
+            reviewed_sha256: request.expect_plan_sha256.to_owned(),
             reclaim,
             previous,
             written,
@@ -1156,6 +1224,7 @@ impl Store {
     ) -> anyhow::Result<RetentionReceiptV1> {
         let Segment {
             planned,
+            reviewed_sha256,
             reclaim,
             previous,
             written,
@@ -1234,7 +1303,7 @@ impl Store {
             previous_seq: plan.head_seq,
             previous_hash: plan.head_hash.clone(),
             apply: Some(RetentionApplyRecordV1 {
-                plan_sha256: planned.plan_sha256.clone(),
+                plan_sha256: reviewed_sha256.clone(),
                 usage_before: planned.usage_before.clone(),
             }),
         };
@@ -1290,7 +1359,7 @@ impl Store {
             stored_bytes: quota_bytes(tx)?,
         };
         Ok(RetentionReceiptV1 {
-            plan_sha256: planned.plan_sha256.clone(),
+            plan_sha256: reviewed_sha256.clone(),
             archive: ArchiveSummaryV1::of(
                 &written.path,
                 &written.manifest,

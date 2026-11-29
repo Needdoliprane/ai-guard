@@ -1,6 +1,7 @@
 //! One public configuration digest producer shared with future offline tools.
 //! No DTO, digest, pathname or expected binding is a source authenticator.
 use super::*;
+use agentsandbox::audit::retention::cli::OWNED_STARTUP_REFUSED;
 #[cfg(test)]
 use agentsandbox::human_authority::canonical_public_json_v1;
 pub(crate) use agentsandbox::human_authority::{
@@ -409,8 +410,6 @@ fn owned_startup_refused(error: anyhow::Error) -> anyhow::Error {
     }
     anyhow::anyhow!(OWNED_STARTUP_REFUSED)
 }
-
-const OWNED_STARTUP_REFUSED: &str = "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks.";
 
 /// No ordinary Store/AuthLedger opener occurs here. Expected binding snapshots
 /// are rechecked by acquire and the actual floor/CAS/retain source protocol.
