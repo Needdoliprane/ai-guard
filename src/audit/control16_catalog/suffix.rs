@@ -138,6 +138,8 @@ fn verified_audit_prefix_with(
         normalized_native16_inherited_schema(&events_sql)
             == normalized_native16_inherited_schema(EVENTS_SCHEMA),
     )?;
+    let encoding: String = tx.query_row("PRAGMA main.encoding", [], |row| row.get(0))?;
+    exact(encoding == "UTF-8")?;
     // A retained chain may verify cryptographically with archived gaps. Until
     // archived records are replayed, such a chain cannot establish inactivity.
     // SQLite can count the bytes of a direct column without loading its text.
