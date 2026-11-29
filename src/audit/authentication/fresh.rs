@@ -24,6 +24,58 @@ impl FreshAuthenticationSource {
     }
 }
 
+/// Payloads funded before any user-scoped facts or terminal promises exist.
+fn funded_prefix(
+    installation: Uuid,
+    namespace: Uuid,
+    policy: &AuthenticationAuditPolicyV1,
+    capacity: &AuthenticationCapacityPlanV1,
+    redactor: &Redactor,
+) -> Result<(String, String, budget::BudgetReplay)> {
+    let genesis = format::genesis_payload(installation, namespace, policy, redactor)?;
+    let plan = format::checked_json(
+        &format::Entry::CapacityPlan {
+            plan: capacity.clone(),
+        },
+        redactor,
+    )?;
+    let budget = format::fund_new_plan(policy, capacity, &genesis, &plan)?;
+    Ok((genesis, plan, budget))
+}
+
+fn native_anchor(
+    installation: Uuid,
+    namespace: Uuid,
+    source: Uuid,
+    previous_hash: &str,
+) -> format::Entry {
+    format::Entry::SourceAnchor {
+        anchor: authority::SourceAnchor {
+            version: 2,
+            protocol: authority::PROTOCOL.to_owned(),
+            from_format: None,
+            format: 5,
+            migration_id: None,
+            installation_id: installation,
+            source_id: source,
+            durable_namespace_id: namespace,
+            kind: HumanSourceKindV1::AuthenticationLedger,
+            previous_sequence: 2,
+            previous_hash: previous_hash.to_owned(),
+        },
+    }
+}
+
+fn charged_payload(entry: format::Entry, redactor: &Redactor) -> Result<String> {
+    format::checked_json(
+        &format::Entry::Charged {
+            charge: CapacityOwner::Unscoped,
+            entry: Box::new(entry),
+        },
+        redactor,
+    )
+}
+
 struct NativeGenesis {
     received: String,
     genesis: String,
@@ -43,38 +95,12 @@ impl NativeGenesis {
         capacity.validate()?;
         let namespace = Uuid::new_v4();
         let received = format::timestamp();
-        let genesis = format::genesis_payload(installation, namespace, policy, redactor)?;
-        let plan = format::checked_json(
-            &format::Entry::CapacityPlan {
-                plan: capacity.clone(),
-            },
-            redactor,
-        )?;
-        let budget = format::fund_new_plan(policy, capacity, &genesis, &plan)?;
+        let (genesis, plan, budget) =
+            funded_prefix(installation, namespace, policy, capacity, redactor)?;
         let genesis_hash = format::digest(1, &received, format::ZERO_HASH, &genesis);
         let plan_hash = format::digest(2, &received, &genesis_hash, &plan);
-        let logical = format::Entry::SourceAnchor {
-            anchor: authority::SourceAnchor {
-                version: 2,
-                protocol: authority::PROTOCOL.to_owned(),
-                from_format: None,
-                format: 5,
-                migration_id: None,
-                installation_id: installation,
-                source_id: Uuid::new_v4(),
-                durable_namespace_id: namespace,
-                kind: HumanSourceKindV1::AuthenticationLedger,
-                previous_sequence: 2,
-                previous_hash: plan_hash.clone(),
-            },
-        };
-        let anchor = format::checked_json(
-            &format::Entry::Charged {
-                charge: CapacityOwner::Unscoped,
-                entry: Box::new(logical.clone()),
-            },
-            redactor,
-        )?;
+        let logical = native_anchor(installation, namespace, Uuid::new_v4(), &plan_hash);
+        let anchor = charged_payload(logical.clone(), redactor)?;
         budget.validate_authority(Some(&CapacityOwner::Unscoped), u64::try_from(anchor.len())?)?;
         let receipt = AuthenticationReceiptV1 {
             namespace_id: namespace,
@@ -112,6 +138,53 @@ impl NativeGenesis {
 }
 
 impl AuthenticationAudit {
+    /// Check that both the Auth5 marker and the first Owner incarnation fit the
+    /// configured partition before setup reserves its final directory.
+    pub(crate) fn validate_fresh_owned_source(
+        installation_id: Uuid,
+        policy: &AuthenticationAuditPolicyV1,
+        plan: &AuthenticationCapacityPlanV1,
+        redactor: &Redactor,
+    ) -> Result<()> {
+        format::validate_policy(installation_id, policy, redactor)?;
+        plan.validate()?;
+        let (_, _, mut budget) =
+            funded_prefix(installation_id, installation_id, policy, plan, redactor)?;
+        // Only encoded lengths are used. Nil UUIDs cannot identify an actual
+        // source or owner. UUIDs and hashes have fixed canonical widths; the
+        // first incarnation follows receipt 3 at revision 1 without a prior one.
+        let id = Uuid::nil();
+        let hash = format::ZERO_HASH;
+        let sizing = Redactor::new(vec![]);
+        let marker = native_anchor(installation_id, id, id, hash);
+        let incarnation = format::Entry::SourceIncarnation {
+            incarnation: authority::SourceIncarnation {
+                version: 1,
+                protocol: authority::PROTOCOL.into(),
+                operation_id: id,
+                anchor: AuthenticationReceiptV1 {
+                    namespace_id: id,
+                    sequence: 3,
+                    hash: hash.into(),
+                },
+                closure_id: id,
+                closure_revision: 1,
+                closure_digest: hash.into(),
+                control_config_public_digest: hash.into(),
+                owner_incarnation: id,
+                revision: 1,
+                previous_incarnation: None,
+                previous_sequence: 3,
+                previous_hash: hash.into(),
+            },
+        };
+        for entry in [marker, incarnation] {
+            let bytes = charged_payload(entry, &sizing)?.len();
+            budget.accept_authority(Some(&CapacityOwner::Unscoped), u64::try_from(bytes)?)?;
+        }
+        Ok(())
+    }
+
     /// Create a fresh Auth5 source in an existing private directory. The
     /// logical marker is 5 and the SQLite AIGA user_version is 1_000_005.
     /// Any existing main or companion is refused before SQLite opens it.

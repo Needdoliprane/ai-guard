@@ -213,3 +213,527 @@ fn v2_bootstrap_retry_fault_cuts_preserve_binding_receipts_and_credentials() {
         assert_eq!(audit(&output, &preparation).verify().unwrap(), verified);
     }
 }
+
+mod native_oidc {
+    use super::*;
+    use crate::{
+        control_fs::PrivateFile,
+        human_authority::{
+            HumanAuthorityClosureV1, HumanConfigurationFileKindV1, HumanSourceDescriptorV1,
+            HumanSourceKindV1, HumanSourcesConfigurationV1, HumanTenantPublicPoliciesV1,
+            ResolvedHumanControlPublicV1, ResolvedHumanOidcPublicV1,
+            migration::operator::parse_private_token_file,
+            public_control_digest_v1, public_oidc_digest_v1,
+            startup::{
+                HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
+                observe_human_storage_binding,
+            },
+        },
+        identity::IdentityReceiptV1,
+    };
+    use rusqlite::{Connection, OpenFlags};
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeMap, io::ErrorKind, os::unix::fs::MetadataExt};
+
+    const ROOT_PEM: &str =
+        include_str!("../../tests/diagnose_support/fixtures/public-test-root.pem");
+
+    fn input() -> Result<SetupManifestV2> {
+        let example: Value = serde_json::from_str(include_str!(
+            "../../docs/setup/sso/examples/gateway.https.json"
+        ))?;
+        let gateway: OidcGatewayConfigV1 = serde_json::from_value(example["gateway"].clone())?;
+        let audit = &example["authentication_audit"];
+        let tenants = [
+            ("tenant-a", &["setup-test-a1", "setup-test-a2"][..]),
+            ("tenant-b", &["setup-test-b1"][..]),
+        ]
+        .map(|(tenant, subjects)| SetupTenantV1 {
+            tenant_id: tenant.into(),
+            organization_id: format!("org-{tenant}"),
+            worker_quota: Default::default(),
+            identities: subjects
+                .iter()
+                .map(|&subject| SetupIdentityV1 {
+                    principal: PrincipalRefV1::HumanOidc {
+                        issuer: gateway.provider.issuer.clone(),
+                        subject: subject.into(),
+                    },
+                    display_name: subject.into(),
+                    capabilities: vec![HumanCapabilityV1::ReadMetadata],
+                })
+                .collect(),
+        });
+        Ok(SetupManifestV2 {
+            version: 2,
+            gateway,
+            authentication_policy: serde_json::from_value(audit["policy"].clone())?,
+            capacity_plan: serde_json::from_value(audit["capacity_plan"].clone())?,
+            ca_bundle_pem: Some(ROOT_PEM.into()),
+            tenants: Vec::from(tenants),
+        })
+    }
+
+    fn startup_request(
+        root: &Path,
+        manifest: PrivateFile,
+        closure: &HumanAuthorityClosureV1,
+        input: &SetupManifestV2,
+    ) -> Result<HumanOwnedStartupRequest> {
+        use HumanConfigurationFileKindV1::*;
+        let expected = [
+            (ControlConfiguration, "tenants.json"),
+            (TechnicalCredentials, "technical-credentials.json"),
+            (OidcConfiguration, "oidc.json"),
+            (OidcTrustBundle, "ca-bundle.pem"),
+        ];
+        assert_eq!(closure.configuration.files.len(), expected.len());
+        let mut files = BTreeMap::new();
+        for (binding, (kind, name)) in closure.configuration.files.iter().zip(expected) {
+            let file = PrivateFile::open(&root.join(name), MAX_RECOVERY)?;
+            assert_eq!(binding.kind, kind);
+            assert!(binding.storage_binding == observe_human_storage_binding(file.path())?);
+            files.insert(kind, file);
+        }
+        let oidc = ResolvedHumanOidcPublicV1::from_retained_trust(
+            &input.gateway,
+            &input.authentication_policy,
+            Some(&input.capacity_plan),
+            1,
+            &files[&OidcTrustBundle],
+        )?;
+        let published_oidc = closure
+            .configuration
+            .oidc
+            .as_ref()
+            .context("missing OIDC configuration")?;
+        assert_eq!(published_oidc.mapping_revision, 1);
+        assert_eq!(
+            published_oidc.public_config_digest,
+            public_oidc_digest_v1(&oidc)?
+        );
+        let public = ResolvedHumanControlPublicV1::resolve(
+            1,
+            MAX_EVENTS,
+            input
+                .tenants
+                .iter()
+                .map(|tenant| HumanTenantPublicPoliciesV1 {
+                    tenant_id: &tenant.tenant_id,
+                    worker_quota: &tenant.worker_quota,
+                    audit_capacity_policy: None,
+                    workload_audit_policy: None,
+                    relay_retention_policy: None,
+                    held_create_policy: None,
+                    session_reservation_policy: None,
+                    session_recovery_policy: None,
+                    session_control_recovery_policy: None,
+                }),
+            Some(oidc),
+        )?;
+        assert_eq!(closure.configuration.control_config_revision, 1);
+        assert_eq!(
+            closure.configuration.public_config_digest,
+            public_control_digest_v1(&public)?
+        );
+        let mut credentials = Vec::new();
+        for tenant in &input.tenants {
+            let directory = root.join("tenants").join(&tenant.tenant_id);
+            let runner = parse_private_token_file(&fs::read(directory.join("runner"))?)?;
+            let viewer = parse_private_token_file(&fs::read(directory.join("viewer"))?)?;
+            credentials.push((tenant.tenant_id.as_str(), runner, viewer));
+        }
+        let tuples: Vec<_> = credentials
+            .iter()
+            .map(|(tenant, runner, viewer)| (*tenant, runner.as_str(), viewer.as_str()))
+            .collect();
+        crate::api::validate_owned_technical_credentials_configuration(
+            files[&TechnicalCredentials].bytes(),
+            closure,
+            &tuples,
+        )?;
+        let redactor = Redactor::new(
+            credentials
+                .into_iter()
+                .flat_map(|(_, runner, viewer)| [runner, viewer])
+                .collect(),
+        );
+        let sources = closure
+            .sources
+            .iter()
+            .map(|source| {
+                let options = match source.kind {
+                    HumanSourceKindV1::TenantStore => {
+                        let (capacity, workload, retention) = source
+                            .tenant_id
+                            .as_deref()
+                            .and_then(|tenant| public.tenant_store_policies(tenant))
+                            .context("missing tenant policies")?;
+                        HumanOwnedSourceOptions::TenantStore {
+                            redactor: redactor.clone(),
+                            max_events: MAX_EVENTS,
+                            workload: workload.clone(),
+                            capacity: capacity.clone(),
+                            retention: retention.clone(),
+                        }
+                    }
+                    HumanSourceKindV1::AuthenticationLedger => {
+                        HumanOwnedSourceOptions::AuthenticationLedger {
+                            redactor: redactor.clone(),
+                            policy: input.authentication_policy.clone(),
+                            capacity_plan: input.capacity_plan.clone(),
+                        }
+                    }
+                };
+                Ok((source.source_id, options))
+            })
+            .collect::<Result<_>>()?;
+        Ok(HumanOwnedStartupRequest {
+            manifest,
+            configuration: HumanSourcesConfigurationV1::new(
+                closure.sources.clone(),
+                closure.configuration.clone(),
+                files.into_iter().collect(),
+            )?,
+            sources,
+        })
+    }
+
+    fn read_only(path: &Path) -> Result<Connection> {
+        Ok(Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?)
+    }
+
+    // Inspect after the owned bundle drops. The hashes are read at the marker
+    // sequences from the actual ledgers, independently of the published JSON.
+    fn durable_incarnation(source: &HumanSourceDescriptorV1) -> Result<(Uuid, u64)> {
+        let (format, stored_version, sequence_key, query) = match source.kind {
+            HumanSourceKindV1::TenantStore => (
+                15,
+                15,
+                "seq",
+                "SELECT s.snapshot_json,e.hash FROM review_authority_meta s JOIN events e ON e.seq=?1 WHERE s.singleton=1",
+            ),
+            HumanSourceKindV1::AuthenticationLedger => {
+                assert_eq!(source.authority_marker_receipt.seq, 3);
+                (
+                    5,
+                    1_000_005,
+                    "sequence",
+                    "SELECT s.snapshot_json,e.hash FROM authentication_source_authority s JOIN authentication_entries e ON e.seq=?1 WHERE s.singleton=1",
+                )
+            }
+        };
+        assert_eq!(source.required_format, format);
+        let db = read_only(&source.storage_binding.path())?;
+        let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version, stored_version);
+        let marker = &source.authority_marker_receipt;
+        let (snapshot, hash): (String, String) =
+            db.query_row(query, [marker.seq], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let snapshot: Value = serde_json::from_str(&snapshot)?;
+        let anchor = &snapshot["anchor"];
+        assert_eq!(anchor["version"], 2);
+        assert!(anchor.get("migration_id").is_none() && anchor.get("from_format").is_none());
+        assert_eq!(
+            anchor["installation_id"],
+            source.installation_id.to_string()
+        );
+        assert_eq!(anchor["source_id"], source.source_id.to_string());
+        assert_eq!(
+            anchor["durable_namespace_id"],
+            source.durable_namespace_id.to_string()
+        );
+        assert_eq!(snapshot["anchor_receipt"][sequence_key], marker.seq);
+        assert_eq!(snapshot["anchor_receipt"]["hash"], marker.hash);
+        assert_eq!(hash, marker.hash);
+        let current = &snapshot["incarnation"][0];
+        Ok((
+            serde_json::from_value(current["owner_incarnation"].clone())?,
+            current["revision"]
+                .as_u64()
+                .context("missing durable incarnation revision")?,
+        ))
+    }
+
+    #[derive(Deserialize)]
+    struct Completion {
+        version: u32,
+        installation_id: Uuid,
+        input_sha256: String,
+        closure_id: Uuid,
+        closure_digest: String,
+        tenants: Vec<CompletedTenant>,
+    }
+
+    #[derive(Deserialize)]
+    struct CompletedTenant {
+        tenant_id: String,
+        control_namespace_uuid: Uuid,
+        receipts: Vec<IdentityReceiptV1>,
+    }
+
+    fn check_identity_receipts(
+        path: &Path,
+        tenant: &SetupTenantV1,
+        receipts: &[IdentityReceiptV1],
+    ) -> Result<()> {
+        let db = read_only(path)?;
+        let count: i64 =
+            db.query_row("SELECT count(*) FROM identity_operations", [], |r| r.get(0))?;
+        assert_eq!(receipts.len(), tenant.identities.len() * 2);
+        assert_eq!(count, i64::try_from(receipts.len())?);
+        for identity in &tenant.identities {
+            let (account, membership): (i64, i64) = db.query_row(
+                "SELECT a.event_seq,m.event_seq FROM identity_accounts a JOIN identity_memberships m USING(principal_key)
+                 WHERE a.principal_key=?1 AND m.organization_scope=?2 AND m.active=1",
+                rusqlite::params![identity.principal.key()?, tenant.organization_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            for sequence in [account, membership] {
+                let receipt = receipts
+                    .iter()
+                    .find(|r| r.audit_seq == sequence)
+                    .context("missing subject receipt")?;
+                let (operation, input_hash, hash, revision): (String, String, String, u64) = db.query_row(
+                    "SELECT o.operation_id,o.input_hash,e.hash,json_extract(e.payload,'$.data.authorization_revision')
+                     FROM identity_operations o JOIN events e ON e.seq=o.event_seq WHERE e.seq=?1",
+                    [sequence], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+                assert_eq!(receipt.version, 1);
+                assert_eq!(receipt.operation_id, operation);
+                assert_eq!(receipt.input_hash, input_hash);
+                assert_eq!(receipt.audit_hash, hash);
+                assert_eq!(receipt.authorization_revision, revision);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_committed_setup(
+        root: &Path,
+        input: &SetupManifestV2,
+        closure: &HumanAuthorityClosureV1,
+    ) -> Result<Uuid> {
+        let complete: Completion =
+            serde_json::from_slice(&fs::read(root.join("completion.json"))?)?;
+        assert_eq!(complete.version, 3);
+        assert_eq!(complete.installation_id, closure.installation_id);
+        assert_eq!(
+            complete.input_sha256,
+            hex::encode(Sha256::digest(serde_json::to_vec(input)?))
+        );
+        assert_eq!(complete.closure_id, closure.closure_id);
+        assert_eq!(complete.closure_digest, closure.closure_digest);
+        assert!(fs::read(root.join("ca-bundle.pem"))?.as_slice() == ROOT_PEM.as_bytes());
+        assert_eq!(closure.sources.len(), input.tenants.len() + 1);
+        assert_eq!(complete.tenants.len(), input.tenants.len());
+        let mut original_owners = BTreeSet::new();
+        for source in &closure.sources {
+            assert_eq!(source.installation_id, closure.installation_id);
+            let path = match source.kind {
+                HumanSourceKindV1::TenantStore => {
+                    let tenant = input
+                        .tenants
+                        .iter()
+                        .find(|tenant| Some(&tenant.tenant_id) == source.tenant_id.as_ref())
+                        .context("unexpected Store tenant")?;
+                    let completed = complete
+                        .tenants
+                        .iter()
+                        .find(|t| t.tenant_id == tenant.tenant_id)
+                        .context("missing tenant completion")?;
+                    assert_eq!(
+                        completed.control_namespace_uuid,
+                        source.durable_namespace_id
+                    );
+                    let path = root
+                        .join("tenants")
+                        .join(&tenant.tenant_id)
+                        .join("audit.sqlite");
+                    check_identity_receipts(&path, tenant, &completed.receipts)?;
+                    path
+                }
+                HumanSourceKindV1::AuthenticationLedger => root.join("authentication.sqlite"),
+            };
+            assert!(source.storage_binding == observe_human_storage_binding(&path)?);
+            let (owner, revision) = durable_incarnation(source)?;
+            assert_eq!(revision, 1);
+            assert!(!owner.is_nil());
+            original_owners.insert(owner);
+        }
+        assert_eq!(original_owners.len(), 1);
+        Ok(*original_owners.first().context("missing setup owner")?)
+    }
+
+    #[test]
+    fn https_setup_publishes_both_store15s_and_auth5_with_their_native_receipts() -> Result<()> {
+        let temporary = parent();
+        let root = temporary.path().join("installation");
+        let input = input()?;
+        let input_file = crate::control_fs::Directory::open_existing(temporary.path())?
+            .persistent_create("input.json", &serde_json::to_vec(&input)?)?;
+        crate::setup::execute(SetupArgs {
+            command: SetupCommand::Prepare(PrepareArgs {
+                input: input_file.path().to_owned(),
+                output_dir: root.clone(),
+                demo_defaults: false,
+            }),
+        })?;
+        let manifest = PrivateFile::open(&root.join("closure/manifest.json"), MAX_RECOVERY)?;
+        let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes())?;
+        let initial_owner = check_committed_setup(&root, &input, &closure)?;
+        crate::setup::execute(SetupArgs {
+            command: SetupCommand::Resume(ResumeArgs {
+                recovery_dir: root.clone(),
+                confirm_control_stopped: true,
+            }),
+        })?;
+        for source in &closure.sources {
+            assert_eq!(durable_incarnation(source)?, (initial_owner, 1));
+        }
+        let request = startup_request(&root, manifest, &closure, &input)?;
+        let opened = HumanOwnedStartupBundle::open_native_sqlite(request)?;
+        assert_eq!(opened.stores.len(), 2);
+        assert!(opened.authentication.is_some());
+        let owner = opened.owner.incarnation();
+        assert!(!owner.is_nil() && owner != initial_owner);
+        drop(opened);
+        for source in &closure.sources {
+            assert_eq!(durable_incarnation(source)?, (owner, 2));
+        }
+        Ok(())
+    }
+
+    type FileFingerprint = (u64, u64, [u8; 32]);
+
+    fn fingerprint(path: &Path) -> Result<Option<FileFingerprint>> {
+        match fs::symlink_metadata(path) {
+            Ok(facts) => {
+                ensure!(facts.is_file(), "expected regular retained file");
+                Ok(Some((
+                    facts.dev(),
+                    facts.ino(),
+                    Sha256::digest(fs::read(path)?).into(),
+                )))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    #[test]
+    fn interrupted_https_setup_preserves_committed_sources_and_refuses_to_publish_on_retry()
+    -> Result<()> {
+        let temporary = parent();
+        let root = temporary.path().join("installation");
+        let input = input()?;
+        native::FAIL_BEFORE_CLOSURE.with(|hook| hook.set(true));
+        assert!(storage::prepare(input.clone(), &root).is_err());
+        assert!(!root.join("closure").try_exists()?);
+        let journal: Value = serde_json::from_slice(&fs::read(root.join("preparation.json"))?)?;
+        assert_eq!(journal["version"], 3);
+        assert_eq!(journal["manifest"]["version"], 2);
+        assert_eq!(journal["native_owned"]["control_revision"], 1);
+        assert_eq!(journal["native_owned"]["mapping_revision"], 1);
+        let closure_id: Uuid =
+            serde_json::from_value(journal["native_owned"]["closure_id"].clone())?;
+        let staged = root.join(format!("closure-stage-{closure_id}/manifest.json"));
+        let closure = HumanAuthorityClosureV1::from_bytes(&fs::read(&staged)?)?;
+        assert_eq!(closure.closure_id, closure_id);
+        assert_eq!(
+            journal["installation_id"],
+            closure.installation_id.to_string()
+        );
+
+        let staged_completion = staged.with_file_name("setup-completion.json");
+        let mut files = vec![staged, staged_completion];
+        for name in [
+            "preparation.json",
+            "secret-material.json",
+            "completion.json",
+            "tenants.json",
+            "technical-credentials.json",
+            "oidc.json",
+            "ca-bundle.pem",
+            "authentication.sqlite",
+        ] {
+            files.push(root.join(name));
+        }
+        for tenant in &input.tenants {
+            let directory = root.join("tenants").join(&tenant.tenant_id);
+            for name in ["runner", "viewer", "audit.sqlite"] {
+                files.push(directory.join(name));
+            }
+        }
+        let mut before = Vec::new();
+        for path in files {
+            let original = fingerprint(&path)?.context("missing committed setup file")?;
+            if path.extension().is_some_and(|ext| ext == "sqlite") {
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    let mut name = path.as_os_str().to_owned();
+                    name.push(suffix);
+                    let sidecar = PathBuf::from(name);
+                    before.push((sidecar.clone(), fingerprint(&sidecar)?));
+                }
+            }
+            before.push((path, Some(original)));
+        }
+        let unchanged = || -> Result<()> {
+            assert!(!root.join("closure").try_exists()?);
+            for (path, expected) in &before {
+                assert!(
+                    fingerprint(path)? == *expected,
+                    "retained file changed: {}",
+                    path.display()
+                );
+            }
+            Ok(())
+        };
+        assert!(storage::prepare(input.clone(), &root).is_err());
+        unchanged()?;
+        assert!(storage::resume(&root).is_err());
+        unchanged()?;
+        // Read the SQLite projections only after measuring both refusals.
+        check_committed_setup(&root, &input, &closure)?;
+
+        // Reuse the two charges committed above. UUIDs and hashes in these
+        // first two authority records have fixed widths across installations.
+        let db = read_only(&root.join("authentication.sqlite"))?;
+        let (marker_bytes, incarnation_bytes): (u64, u64) = db.query_row(
+            "SELECT length(CAST(m.payload AS BLOB)), length(CAST(i.payload AS BLOB))
+             FROM authentication_entries m JOIN authentication_entries i ON i.seq=4 WHERE m.seq=3",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        drop(db);
+        assert!(marker_bytes > 0 && incarnation_bytes > 0);
+        let bytes_for_both = marker_bytes + incarnation_bytes;
+        let ample = input.capacity_plan.unscoped.max_serialized_bytes;
+        assert!(ample >= bytes_for_both);
+        let empty = parent();
+        let target = empty.path().join("installation");
+        for (records, bytes) in [(0, ample), (1, ample), (2, bytes_for_both - 1)] {
+            let mut unfunded = input.clone();
+            unfunded.capacity_plan.unscoped = AuthenticationCapacityV1 {
+                max_records: records,
+                max_serialized_bytes: bytes,
+            };
+            AuthenticationAudit::validate_new_v4(
+                Uuid::from_u128(1),
+                &unfunded.authentication_policy,
+                &unfunded.capacity_plan,
+                &Redactor::new(vec![]),
+            )?;
+            assert!(storage::prepare(unfunded, &target).is_err());
+            assert!(
+                entries(empty.path()).is_empty(),
+                "unfunded Auth5 setup created artifacts"
+            );
+        }
+        Ok(())
+    }
+}

@@ -24,6 +24,7 @@ use std::{
 use uuid::Uuid;
 
 mod installation;
+mod native;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -43,7 +44,7 @@ pub struct SetupArgs {
 }
 #[derive(Subcommand)]
 enum SetupCommand {
-    /// Prepare a new private installation offline; never adopt an existing destination.
+    /// Prepare a new private installation offline. V2 HTTPS with an explicit CA creates native owned SQLite sources.
     Prepare(PrepareArgs),
     /// Resume the exact retained preparation, without regenerating credentials.
     Resume(ResumeArgs),
@@ -175,7 +176,11 @@ impl SetupManifest {
             ),
             "unsupported setup manifest version/plan combination"
         );
-        self.common.validate()?;
+        if native::selected(self) {
+            self.common.validate_common("prepare without infrastructure registry capabilities, then apply a trusted control membership mutation")?;
+        } else {
+            self.common.validate()?;
+        }
         if let Some(plan) = &self.capacity_plan {
             let configured: BTreeSet<_> = self
                 .tenants
@@ -224,11 +229,11 @@ pub struct SetupIdentityV1 {
 
 impl SetupManifestV1 {
     fn validate(&self) -> Result<()> {
-        ensure!(self.version == 1, "unsupported setup manifest version");
-        self.validate_common()
+        self.validate_common("prepare without infrastructure registry capabilities, explicitly migrate to the required schema, then apply a trusted control membership mutation")
     }
 
-    fn validate_common(&self) -> Result<()> {
+    fn validate_common(&self, registry_capability_diagnostic: &str) -> Result<()> {
+        ensure!(self.version == 1, "unsupported setup manifest version");
         ensure!(
             !self.tenants.is_empty(),
             "unsupported or empty setup manifest"
@@ -284,7 +289,7 @@ impl SetupManifestV1 {
                     !capabilities.contains(&crate::identity::HumanCapabilityV1::ReadBrokerRegistry)
                         && !capabilities
                             .contains(&crate::identity::HumanCapabilityV1::ReadWorkerRegistry),
-                    "prepare without infrastructure registry capabilities, explicitly migrate to the required schema, then apply a trusted control membership mutation"
+                    "{registry_capability_diagnostic}"
                 );
                 ensure!(
                     capabilities.len() == identity.capabilities.len(),
