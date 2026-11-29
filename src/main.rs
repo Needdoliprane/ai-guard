@@ -26,6 +26,7 @@ use std::{
     sync::Arc,
 };
 
+mod audit_retention_owned;
 mod broker_cli;
 mod gateway_config;
 mod human_sources_cli;
@@ -789,7 +790,8 @@ async fn run() -> Result<()> {
         Command::Workload(args) => agentsandbox::workload_cli::run(args).await?,
         Command::Kubernetes(args) => agentsandbox::kubernetes_cli::execute(args).await?,
         Command::AuditRetention(args) => {
-            let completed = agentsandbox::audit::retention::cli::run(args);
+            let completed =
+                agentsandbox::audit::retention::cli::run_with(args, &audit_retention_owned::open);
             let mut stdout = std::io::stdout().lock();
             let written = writeln!(stdout, "{}", completed.stdout).and_then(|()| stdout.flush());
             drop(stdout);

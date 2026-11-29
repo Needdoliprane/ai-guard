@@ -1,0 +1,262 @@
+//! The owned union of `audit-retention`, opened with the same private loaders
+//! and owned startup as the gateway (`load_owned_tenants`, then
+//! `load_owned_sources`). A running gateway holds the owner locks and makes the
+//! command refuse; opening the union records a startup incarnation in every
+//! source. Retention records carry no secret, so no technical token feeds the
+//! redaction dictionary here, exactly as on the historical `--data` path.
+use crate::gateway_config::{load_owned_sources, load_owned_tenants};
+use agentsandbox::{
+    audit::retention::cli::OwnedSourceArgs, human_authority::startup::HumanOwnedStartupBundle,
+    redaction::Redactor,
+};
+use anyhow::Result;
+
+pub(crate) fn open(owned: &OwnedSourceArgs, max_events: u64) -> Result<HumanOwnedStartupBundle> {
+    let (Some(manifest), Some(envelope), Some(tenants_file), Some(revision)) = (
+        owned.human_sources_manifest.as_deref(),
+        owned.human_credentials_envelope.as_deref(),
+        owned.tenants_file.as_deref(),
+        owned.human_control_config_revision,
+    ) else {
+        anyhow::bail!("the owned source options are incomplete");
+    };
+    let tenants = load_owned_tenants(tenants_file)?;
+    let prepared = load_owned_sources(
+        manifest,
+        envelope,
+        tenants_file,
+        owned.oidc_config.as_deref(),
+        &tenants,
+        max_events,
+        revision,
+        owned.human_oidc_mapping_revision,
+        Redactor::new(vec![]),
+    )?;
+    Ok(prepared.bundle)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::open;
+    use crate::{Cli, Command, gateway_config::human_sources::initialize_native_owned_sqlite};
+    use agentsandbox::audit::retention::cli::{run, run_with};
+    use clap::Parser;
+    use serde_json::Value;
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
+
+    struct Installation {
+        _temporary: tempfile::TempDir,
+        root: PathBuf,
+        database: PathBuf,
+        owned: Vec<String>,
+    }
+
+    fn installation() -> Installation {
+        let temporary = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let output = root.join("native");
+        let installation = initialize_native_owned_sqlite(&output, "tenant-a", None).unwrap();
+        let path = |path: &Path| path.display().to_string();
+        Installation {
+            _temporary: temporary,
+            database: output.join("events.sqlite"),
+            owned: vec![
+                "--human-sources-manifest".into(),
+                path(&installation.manifest),
+                "--human-credentials-envelope".into(),
+                path(&installation.envelope),
+                "--tenants-file".into(),
+                path(&installation.registry),
+                "--human-control-config-revision".into(),
+                installation.control_revision.to_string(),
+            ],
+            root,
+        }
+    }
+
+    impl Installation {
+        fn policy(&self) -> String {
+            let path = self.root.join("retention-policy.json");
+            if !path.exists() {
+                fs::write(
+                    &path,
+                    br#"{"version":1,"min_age_seconds":86400,"keep_recent_events":1,"max_segment_events":100000,"classes":["ordinary","human_read"]}"#,
+                )
+                .unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            path.display().to_string()
+        }
+
+        fn args(&self, command: &str, tenant: &str, extra: &[&str]) -> Vec<String> {
+            [
+                "agentsandbox",
+                "audit-retention",
+                command,
+                "--tenant-id",
+                tenant,
+            ]
+            .into_iter()
+            .map(String::from)
+            .chain(self.owned.iter().cloned())
+            .chain(extra.iter().map(|value| (*value).to_owned()))
+            .collect()
+        }
+
+        fn head(&self) -> (i64, String) {
+            let db = rusqlite::Connection::open_with_flags(
+                &self.database,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .unwrap();
+            db.query_row(
+                "SELECT seq,hash FROM events ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        }
+    }
+
+    fn parse(arguments: Vec<String>) -> agentsandbox::audit::retention::cli::AuditRetentionArgs {
+        match Cli::try_parse_from(arguments).unwrap().command {
+            Command::AuditRetention(args) => args,
+            _ => panic!("expected audit-retention"),
+        }
+    }
+
+    fn execute(arguments: Vec<String>) -> (i32, Value) {
+        let completed = run_with(parse(arguments), &open);
+        (
+            completed.exit_code,
+            serde_json::from_str(&completed.stdout).unwrap(),
+        )
+    }
+
+    #[test]
+    fn owned_retention_commands_reach_the_native_tenant_store() {
+        let native = installation();
+        let policy = native.policy();
+        let confirm = "--confirm-control-stopped";
+        let checkpoints = "--without-signed-checkpoints";
+
+        // A fresh native history is younger than the policy floor.
+        let (exit, planned) = execute(native.args(
+            "plan",
+            "tenant-a",
+            &["--policy", &policy, checkpoints, confirm],
+        ));
+        assert_eq!(
+            (exit, planned["code"].as_str()),
+            (2, Some("nothing_to_reclaim")),
+            "{planned}"
+        );
+        let archive = native.root.join("segment-1");
+        let archive_arg = archive.display().to_string();
+        let (exit, applied) = execute(native.args(
+            "apply",
+            "tenant-a",
+            &[
+                "--policy",
+                &policy,
+                "--through-seq",
+                "3",
+                "--expect-plan",
+                &"0".repeat(64),
+                "--archive-dir",
+                &archive_arg,
+                checkpoints,
+                confirm,
+            ],
+        ));
+        assert_eq!(
+            (exit, applied["code"].as_str()),
+            (2, Some("nothing_to_reclaim")),
+            "{applied}"
+        );
+        assert!(!archive.exists(), "a refused apply creates no archive");
+
+        // An export of the live chain verifies against the same Store.
+        let export = native.root.join("export-1");
+        let export_arg = export.display().to_string();
+        let (exit, exported) = execute(native.args(
+            "export",
+            "tenant-a",
+            &["--archive-dir", &export_arg, confirm],
+        ));
+        assert_eq!(exit, 0, "{exported}");
+        assert_eq!(exported["archive"]["purpose"], "export");
+        let (exit, verified) = execute(native.args(
+            "verify",
+            "tenant-a",
+            &["--archive-dir", &export_arg, confirm],
+        ));
+        assert_eq!(exit, 0, "{verified}");
+        assert_eq!(verified["verdict"], "verified");
+        assert_eq!(verified["exports_verified"], 1);
+        assert_eq!(verified["segments"], 0);
+    }
+
+    #[test]
+    fn owned_retention_refusals_name_their_closed_code_without_effect() {
+        let native = installation();
+        let policy = native.policy();
+        // Opening the union records a startup incarnation: attest the stop.
+        let before = native.head();
+        let (exit, refused) = execute(native.args(
+            "plan",
+            "tenant-a",
+            &["--policy", &policy, "--without-signed-checkpoints"],
+        ));
+        assert_eq!(
+            (exit, refused["code"].as_str()),
+            (2, Some("control_stop_attestation_required")),
+            "{refused}"
+        );
+        assert_eq!(native.head(), before);
+
+        let backup = native.root.join("backup.sqlite");
+        let backup_arg = backup.display().to_string();
+        let (exit, refused) = execute(native.args(
+            "install",
+            "tenant-a",
+            &["--backup", &backup_arg, "--confirm-control-stopped"],
+        ));
+        assert_eq!(
+            (exit, refused["code"].as_str()),
+            (2, Some("retention_native_store")),
+            "{refused}"
+        );
+        assert!(!backup.exists());
+        assert_eq!(native.head(), before);
+
+        let (exit, refused) =
+            execute(native.args("verify", "tenant-b", &["--confirm-control-stopped"]));
+        assert_eq!(
+            (exit, refused["code"].as_str()),
+            (2, Some("owned_tenant_source_missing")),
+            "{refused}"
+        );
+
+        // The historical path and the owned sources are exclusive.
+        let mut both = native.args("verify", "tenant-a", &["--confirm-control-stopped"]);
+        both.extend(["--data".into(), native.database.display().to_string()]);
+        assert!(Cli::try_parse_from(both).is_err());
+
+        // The library entry without an opener refuses owned options.
+        let completed = run(parse(native.args(
+            "verify",
+            "tenant-a",
+            &["--confirm-control-stopped"],
+        )));
+        assert_eq!(completed.exit_code, 1, "{}", completed.stdout);
+    }
+}

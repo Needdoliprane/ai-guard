@@ -1,12 +1,22 @@
 //! `agentsandbox audit-retention`: offline operator commands. Each prints
 //! exactly one JSON document on standard output. Exit status 0 is success, 2
 //! a refusal with a closed code (nothing changed), 1 an operational error.
+//!
+//! A native V1 tenant Store is selected by `--tenant-id` among the owned
+//! sources named by `--human-sources-manifest` and its companion options; the
+//! binary opens that union exactly like the gateway, which records a startup
+//! incarnation in every source, so every owned command requires
+//! `--confirm-control-stopped`. `--data` keeps the historical format 13 path.
 use super::{
     failure::{RetentionFailure, code, refusal},
     policy::AuditRetentionPolicyV1,
     store::RetentionApplyRequest,
 };
-use crate::{audit::Store, redaction::Redactor};
+use crate::{
+    audit::{HumanSourceAccess, Store},
+    human_authority::{HumanSourceKindV1, startup::HumanOwnedStartupBundle},
+    redaction::Redactor,
+};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::PathBuf};
@@ -36,18 +46,61 @@ enum RetentionCommand {
 
 #[derive(Args, Debug)]
 struct StoreArgs {
-    /// Existing private SQLite tenant store.
-    #[arg(long)]
-    data: PathBuf,
+    /// Existing private SQLite tenant store of the historical format 13.
+    #[arg(
+        long,
+        required_unless_present = "human_sources_manifest",
+        conflicts_with = "human_sources_manifest"
+    )]
+    data: Option<PathBuf>,
     #[arg(long)]
     tenant_id: String,
     /// The audit event bound the gateway uses for this store.
     #[arg(long, default_value_t = 100_000)]
     max_events: u64,
-    /// The payload byte cap the gateway uses for this store (`--audit-max-bytes`).
-    #[arg(long, default_value_t = crate::audit::DEFAULT_PHYSICAL_BYTES)]
-    audit_max_bytes: u64,
+    /// The payload byte cap the gateway uses for a `--data` store
+    /// (`--audit-max-bytes`, default 256 MiB).
+    #[arg(long, conflicts_with = "human_sources_manifest")]
+    audit_max_bytes: Option<u64>,
+    #[command(flatten)]
+    owned: OwnedSourceArgs,
 }
+
+/// Explicit references of the published owned-source closure, the same files
+/// the gateway opens. The tenant Store is the source of `--tenant-id`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct OwnedSourceArgs {
+    /// Existing private closure manifest of the native owned sources.
+    #[arg(
+        long,
+        requires_all = [
+            "human_credentials_envelope",
+            "tenants_file",
+            "human_control_config_revision",
+        ]
+    )]
+    pub human_sources_manifest: Option<PathBuf>,
+    /// Existing private technical credential envelope of that manifest.
+    #[arg(long, requires = "human_sources_manifest")]
+    pub human_credentials_envelope: Option<PathBuf>,
+    /// Owned tenant registry of that manifest.
+    #[arg(long, requires = "human_sources_manifest")]
+    pub tenants_file: Option<PathBuf>,
+    /// Explicit positive revision of the retained public control configuration.
+    #[arg(long, requires = "human_sources_manifest")]
+    pub human_control_config_revision: Option<u64>,
+    /// Private OIDC configuration of that manifest, when OIDC is selected.
+    #[arg(long, requires_all = ["human_sources_manifest", "human_oidc_mapping_revision"])]
+    pub oidc_config: Option<PathBuf>,
+    /// Explicit positive OIDC mapping closure revision.
+    #[arg(long, requires = "oidc_config")]
+    pub human_oidc_mapping_revision: Option<u64>,
+}
+
+/// Opens the owned union exactly as the gateway does. The binary supplies it,
+/// since the private configuration loaders live there.
+pub type OwnedOpener<'a> =
+    &'a dyn Fn(&OwnedSourceArgs, u64) -> anyhow::Result<HumanOwnedStartupBundle>;
 
 /// Every reclaim keeps the signed checkpoint positions of the tenant live, so
 /// that `ai-guard-audit-checkpoint` keeps comparing the store with them. The
@@ -90,6 +143,10 @@ struct PlanArgs {
     through_seq: Option<i64>,
     #[command(flatten)]
     checkpoints: CheckpointArgs,
+    /// Operator attestation, required with owned sources: gateway, dashboard
+    /// and brokers are stopped; not runtime fencing.
+    #[arg(long)]
+    confirm_control_stopped: bool,
 }
 
 #[derive(Args, Debug)]
@@ -121,6 +178,10 @@ struct VerifyArgs {
     /// Archive directory; repeat for every segment and export to examine.
     #[arg(long)]
     archive_dir: Vec<PathBuf>,
+    /// Operator attestation, required with owned sources: gateway, dashboard
+    /// and brokers are stopped; not runtime fencing.
+    #[arg(long)]
+    confirm_control_stopped: bool,
 }
 
 #[derive(Args, Debug)]
@@ -135,6 +196,10 @@ struct ExportArgs {
     /// Last exported sequence; defaults to the verified head.
     #[arg(long)]
     last_seq: Option<i64>,
+    /// Operator attestation, required with owned sources: gateway, dashboard
+    /// and brokers are stopped; not runtime fencing.
+    #[arg(long)]
+    confirm_control_stopped: bool,
 }
 
 pub struct Completed {
@@ -142,18 +207,106 @@ pub struct Completed {
     pub stdout: String,
 }
 
-fn open(args: &StoreArgs) -> anyhow::Result<Store> {
+fn check_max_events(args: &StoreArgs) -> anyhow::Result<()> {
     anyhow::ensure!(
         (1..=1_000_000).contains(&args.max_events),
         RetentionFailure::new(code::RANGE_INVALID, "--max-events must be 1 to 1000000")
     );
+    Ok(())
+}
+
+/// The historical `--data` Store (format 13).
+fn open(args: &StoreArgs) -> anyhow::Result<Store> {
+    check_max_events(args)?;
+    let data = args
+        .data
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--data or --human-sources-manifest is required"))?;
     Store::open_existing_for_tenant(
-        &args.data,
+        data,
         &args.tenant_id,
         Redactor::new(vec![]),
         args.max_events,
     )?
-    .with_physical_bytes(args.audit_max_bytes)
+    .with_physical_bytes(
+        args.audit_max_bytes
+            .unwrap_or(crate::audit::DEFAULT_PHYSICAL_BYTES),
+    )
+}
+
+/// The selected tenant source of an owned union opened like the gateway.
+struct OwnedTenant {
+    bundle: HumanOwnedStartupBundle,
+    source_id: uuid::Uuid,
+}
+
+impl OwnedTenant {
+    fn open(
+        args: &StoreArgs,
+        confirm_control_stopped: bool,
+        opener: OwnedOpener<'_>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            confirm_control_stopped,
+            RetentionFailure::new(
+                code::CONTROL_STOP_REQUIRED,
+                "opening the owned sources records a startup incarnation; stop the gateway, dashboard and brokers, then pass --confirm-control-stopped",
+            )
+        );
+        check_max_events(args)?;
+        let bundle = opener(&args.owned, args.max_events)?;
+        let mut matching = bundle.owner.closure().sources.iter().filter(|source| {
+            source.kind == HumanSourceKindV1::TenantStore
+                && source.tenant_id.as_deref() == Some(args.tenant_id.as_str())
+        });
+        let source_id = match (matching.next(), matching.next()) {
+            (Some(source), None) if bundle.stores.contains_key(&source.source_id) => {
+                source.source_id
+            }
+            _ => {
+                return Err(RetentionFailure::new(
+                    code::OWNED_TENANT_MISSING,
+                    "the owned sources hold no single tenant Store for --tenant-id",
+                )
+                .with("tenant_id", args.tenant_id.clone())
+                .into());
+            }
+        };
+        Ok(Self { bundle, source_id })
+    }
+
+    fn store(&self) -> &Store {
+        &self.bundle.stores[&self.source_id]
+    }
+
+    fn read<T>(
+        &self,
+        work: impl FnOnce(&Store, &HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let source = self.bundle.owner.source_token(self.source_id)?;
+        let epoch = self.bundle.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, &source)?;
+        work(self.store(), &access)
+    }
+
+    fn write<T>(
+        &self,
+        work: impl FnOnce(&Store, &HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let source = self.bundle.owner.source_token(self.source_id)?;
+        let epoch = self.bundle.owner.try_write_epoch()?;
+        let access = HumanSourceAccess::write(&epoch, &source)?;
+        work(self.store(), &access)
+    }
+}
+
+fn owned(args: &StoreArgs) -> bool {
+    args.owned.human_sources_manifest.is_some()
+}
+
+/// The library entry without an owned-source opener refuses owned options.
+fn no_owned_opener(_: &OwnedSourceArgs, _: u64) -> anyhow::Result<HumanOwnedStartupBundle> {
+    anyhow::bail!("owned sources are opened only by the agentsandbox binary")
 }
 
 fn kept_positions(args: &CheckpointArgs, tenant_id: &str) -> anyhow::Result<BTreeSet<i64>> {
@@ -190,9 +343,16 @@ fn command(name: &str, mut body: Value) -> Value {
     body
 }
 
-fn execute(args: AuditRetentionArgs) -> anyhow::Result<(i32, Value)> {
+fn execute(args: AuditRetentionArgs, opener: OwnedOpener<'_>) -> anyhow::Result<(i32, Value)> {
     match args.command {
         RetentionCommand::Install(args) => {
+            if owned(&args.store) {
+                return Err(RetentionFailure::new(
+                    code::NATIVE_STORE,
+                    "a native V1 store carries audit retention from its creation; run plan and apply through its owned sources",
+                )
+                .into());
+            }
             anyhow::ensure!(
                 args.confirm_control_stopped,
                 "stop the control plane and all brokers before installing retention"
@@ -217,9 +377,22 @@ fn execute(args: AuditRetentionArgs) -> anyhow::Result<(i32, Value)> {
         RetentionCommand::Plan(args) => {
             let policy = AuditRetentionPolicyV1::load(&args.policy)?;
             let kept = kept_positions(&args.checkpoints, &args.store.tenant_id)?;
-            let store = open(&args.store)?;
-            let planned =
-                store.audit_retention_plan(&policy, chrono::Utc::now(), args.through_seq, &kept)?;
+            let now = chrono::Utc::now();
+            let planned = if owned(&args.store) {
+                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.read(
+                    |store, access| {
+                        store.audit_retention_plan_scoped(
+                            access,
+                            &policy,
+                            now,
+                            args.through_seq,
+                            &kept,
+                        )
+                    },
+                )?
+            } else {
+                open(&args.store)?.audit_retention_plan(&policy, now, args.through_seq, &kept)?
+            };
             Ok((0, command("plan", serde_json::to_value(planned)?)))
         }
         RetentionCommand::Apply(args) => {
@@ -229,35 +402,66 @@ fn execute(args: AuditRetentionArgs) -> anyhow::Result<(i32, Value)> {
             );
             let policy = AuditRetentionPolicyV1::load(&args.policy)?;
             let kept = kept_positions(&args.checkpoints, &args.store.tenant_id)?;
-            let store = open(&args.store)?;
-            let receipt = store.apply_audit_retention(&RetentionApplyRequest {
+            let request = RetentionApplyRequest {
                 policy: &policy,
                 now: chrono::Utc::now(),
                 through_seq: args.through_seq,
                 expect_plan_sha256: &args.expect_plan,
                 archive_dir: &args.archive_dir,
                 kept_positions: &kept,
-            })?;
+            };
+            let receipt = if owned(&args.store) {
+                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?
+                    .write(|store, access| store.apply_audit_retention_scoped(access, &request))?
+            } else {
+                open(&args.store)?.apply_audit_retention(&request)?
+            };
             Ok((0, command("apply", serde_json::to_value(receipt)?)))
         }
         RetentionCommand::Verify(args) => {
-            let store = open(&args.store)?;
-            let report = store.verify_audit_archives(&args.archive_dir)?;
+            let report = if owned(&args.store) {
+                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.read(
+                    |store, access| store.verify_audit_archives_scoped(access, &args.archive_dir),
+                )?
+            } else {
+                open(&args.store)?.verify_audit_archives(&args.archive_dir)?
+            };
             let exit = if report.verdict == "verified" { 0 } else { 2 };
             Ok((exit, serde_json::to_value(report)?))
         }
         RetentionCommand::Export(args) => {
-            let store = open(&args.store)?;
-            let archive =
-                store.export_audit_archive(&args.archive_dir, args.first_seq, args.last_seq)?;
+            let archive = if owned(&args.store) {
+                OwnedTenant::open(&args.store, args.confirm_control_stopped, opener)?.read(
+                    |store, access| {
+                        store.export_audit_archive_scoped(
+                            access,
+                            &args.archive_dir,
+                            args.first_seq,
+                            args.last_seq,
+                        )
+                    },
+                )?
+            } else {
+                open(&args.store)?.export_audit_archive(
+                    &args.archive_dir,
+                    args.first_seq,
+                    args.last_seq,
+                )?
+            };
             Ok((0, command("export", json!({ "archive": archive }))))
         }
     }
 }
 
-/// Run one command; never panics on a refusal and never prints a secret.
+/// Run one command on a historical `--data` Store; owned options refuse.
 pub fn run(args: AuditRetentionArgs) -> Completed {
-    let (exit_code, document) = match execute(args) {
+    run_with(args, &no_owned_opener)
+}
+
+/// Run one command; never panics on a refusal and never prints a secret.
+/// `opener` opens the owned union for a native tenant Store.
+pub fn run_with(args: AuditRetentionArgs, opener: OwnedOpener<'_>) -> Completed {
+    let (exit_code, document) = match execute(args, opener) {
         Ok(done) => done,
         Err(error) => match refusal(&error) {
             Some(refused) => (
