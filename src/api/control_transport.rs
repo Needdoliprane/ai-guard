@@ -106,6 +106,10 @@ impl OwnedKubernetesSessionRoute {
     pub(super) fn reservation_id(&self) -> Option<&str> {
         self.0.reservation_id.as_deref()
     }
+    /// The exact classified target, for the handler's second path check.
+    pub(super) fn target(&self) -> &OwnedKubernetesSessionTargetV2 {
+        &self.0
+    }
     /// Test-only marker of one classified target, for the handler's
     /// admission unit test; production markers come from the gate only.
     #[cfg(test)]

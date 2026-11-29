@@ -69,14 +69,15 @@ async fn admit(operation: Operation, request: Request) -> Result<Admitted, Respo
         .extensions
         .get::<Arc<OwnedKubernetesSessionWork>>()
         .cloned();
-    let reservation_id = admitted(
+    let admission = admission(
         operation,
         parts.extensions.get::<OwnedKubernetesSessionRoute>(),
         work.as_ref().map(|work| work.operation()),
         parts.method.as_str(),
         parts.uri.query().is_some(),
+        parts.uri.path(),
     );
-    let (Some(work), Some(reservation_id)) = (work, reservation_id) else {
+    let (Some(work), Admission::Admitted { reservation_id }) = (work, admission) else {
         return Err(human_sources::unavailable().into_response());
     };
     if parts.headers.get_all(header::ORIGIN).iter().count() > 1
@@ -98,24 +99,49 @@ async fn admit(operation: Operation, request: Request) -> Result<Admitted, Respo
     })
 }
 
-/// Admission from the gate's private extensions only: the route marker and
-/// the retained work of this exact operation, its method and no query. It
-/// returns the canonical reservation segment of the gate's classification.
-/// An absent or different marker or work refuses; nothing here reads the
-/// URI path, which this nested handler sees without its `/api/v1` prefix.
-fn admitted(
+/// Admission of one owned handler. Closed: only the gate's exact
+/// classification of this operation admits the request.
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Refused,
+    /// The canonical reservation segment of the gate's classified target.
+    Admitted {
+        reservation_id: Option<String>,
+    },
+}
+
+/// Admission from the gate's private extensions: the route marker and the
+/// retained work of this exact operation, its method and no query. The
+/// marker carries the gate's classification of the complete target, which
+/// supplies the reservation segment. As a second check, the path this
+/// handler sees inside the `/api/v1` nest, with that prefix restored, must
+/// classify to the same target; it never replaces the marker. An absent or
+/// different marker, work, method, query or path refuses.
+fn admission(
     operation: Operation,
     marker: Option<&OwnedKubernetesSessionRoute>,
     work: Option<Operation>,
     method: &str,
     query: bool,
-) -> Option<Option<String>> {
-    let marker = marker?;
-    (marker.operation() == operation
-        && work? == operation
+    nested_path: &str,
+) -> Admission {
+    let (Some(marker), Some(work)) = (marker, work) else {
+        return Admission::Refused;
+    };
+    let same_target = Operation::classify(method, &format!("/api/v1{nested_path}"))
+        .is_some_and(|target| &target == marker.target());
+    if marker.operation() == operation
+        && work == operation
         && method == operation.method()
-        && !query)
-        .then(|| marker.reservation_id().map(str::to_owned))
+        && !query
+        && same_target
+    {
+        Admission::Admitted {
+            reservation_id: marker.reservation_id().map(str::to_owned),
+        }
+    } else {
+        Admission::Refused
+    }
 }
 
 /// A closed R2 request DTO: one JSON content type, unique keys, bounded
@@ -473,63 +499,142 @@ mod admission_tests {
     use super::*;
 
     const ID: &str = "4f1b2a3c-5d6e-4f70-8a91-b2c3d4e5f607";
+    const OTHER_ID: &str = "5a2c3b4d-6e7f-4a81-9b02-c3d4e5f60718";
 
-    /// The gate's classification of the complete `/api/v1` target.
+    /// The complete `/api/v1` target of `operation` for `id`.
+    fn full_path(operation: Operation, id: &str) -> String {
+        operation.matched_path().replace("{id}", id)
+    }
+    /// The path a handler sees inside the `/api/v1` nest.
+    fn nested(operation: Operation, id: &str) -> String {
+        full_path(operation, id)
+            .strip_prefix("/api/v1")
+            .expect("an /api/v1 target")
+            .to_owned()
+    }
+    /// The gate's classification of the complete target.
     fn marker(operation: Operation) -> OwnedKubernetesSessionRoute {
-        let path = operation.matched_path().replace("{id}", ID);
         OwnedKubernetesSessionRoute::classified_for_test(
-            Operation::classify(operation.method(), &path).expect("exact target"),
+            Operation::classify(operation.method(), &full_path(operation, ID))
+                .expect("exact target"),
         )
     }
 
     #[test]
     fn a_handler_admits_only_the_gate_marker_and_work_of_its_own_operation() {
+        use Admission::Refused;
         for operation in Operation::ALL {
-            let expected = (!matches!(operation, Operation::Protocol | Operation::Reserve))
-                .then(|| ID.to_owned());
+            let expected = Admission::Admitted {
+                reservation_id: (!matches!(operation, Operation::Protocol | Operation::Reserve))
+                    .then(|| ID.to_owned()),
+            };
             let own = marker(operation);
             let method = operation.method();
+            let path = nested(operation, ID);
             assert_eq!(
-                admitted(operation, Some(&own), Some(operation), method, false),
-                Some(expected),
+                admission(operation, Some(&own), Some(operation), method, false, &path),
+                expected,
                 "{operation:?}"
             );
-            // Absent marker or work: refused, the URI is never classified.
+            // Absent marker or work: refused, never classified from the URI.
             assert_eq!(
-                admitted(operation, None, Some(operation), method, false),
-                None
+                admission(operation, None, Some(operation), method, false, &path),
+                Refused
             );
-            assert_eq!(admitted(operation, Some(&own), None, method, false), None);
+            assert_eq!(
+                admission(operation, Some(&own), None, method, false, &path),
+                Refused
+            );
             // Exact method and no query.
             let other_method = if method == "GET" { "POST" } else { "GET" };
             assert_eq!(
-                admitted(operation, Some(&own), Some(operation), other_method, false),
-                None
+                admission(
+                    operation,
+                    Some(&own),
+                    Some(operation),
+                    other_method,
+                    false,
+                    &path
+                ),
+                Refused
             );
             assert_eq!(
-                admitted(operation, Some(&own), Some(operation), "HEAD", false),
-                None
+                admission(operation, Some(&own), Some(operation), "HEAD", false, &path),
+                Refused
             );
             assert_eq!(
-                admitted(operation, Some(&own), Some(operation), method, true),
-                None
+                admission(operation, Some(&own), Some(operation), method, true, &path),
+                Refused
             );
-            // A marker or work of any other operation is refused.
+            // The nested path must classify to the marker's own target: not
+            // the unstripped target, another reservation or another route.
+            let unstripped = full_path(operation, ID);
+            assert_eq!(
+                admission(
+                    operation,
+                    Some(&own),
+                    Some(operation),
+                    method,
+                    false,
+                    &unstripped
+                ),
+                Refused
+            );
+            if expected
+                != (Admission::Admitted {
+                    reservation_id: None,
+                })
+            {
+                let other = nested(operation, OTHER_ID);
+                assert_eq!(
+                    admission(
+                        operation,
+                        Some(&own),
+                        Some(operation),
+                        method,
+                        false,
+                        &other
+                    ),
+                    Refused
+                );
+            }
+            // A marker, work or path of any other operation is refused.
             for other in Operation::ALL
                 .into_iter()
                 .filter(|other| *other != operation)
             {
                 let foreign = marker(other);
                 assert_eq!(
-                    admitted(operation, Some(&foreign), Some(operation), method, false),
-                    None,
+                    admission(
+                        operation,
+                        Some(&foreign),
+                        Some(operation),
+                        method,
+                        false,
+                        &path
+                    ),
+                    Refused,
                     "{operation:?} admitted the marker of {other:?}"
                 );
                 assert_eq!(
-                    admitted(operation, Some(&own), Some(other), method, false),
-                    None,
+                    admission(operation, Some(&own), Some(other), method, false, &path),
+                    Refused,
                     "{operation:?} admitted the work of {other:?}"
                 );
+                if other.router_path() != operation.router_path() {
+                    assert_eq!(
+                        admission(
+                            operation,
+                            Some(&own),
+                            Some(operation),
+                            method,
+                            false,
+                            &nested(other, ID)
+                        ),
+                        Refused,
+                        "{operation:?} admitted the path of {other:?}"
+                    );
+                }
             }
         }
     }
