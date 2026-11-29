@@ -125,6 +125,46 @@ impl MysqlSourceBindingV1 {
     }
 }
 
+/// The facts of one configured MySQL tenant target, compared with the source
+/// that a closure binds.
+pub struct MysqlSourceTargetV1<'a> {
+    pub tenant_id: &'a str,
+    pub source_id: Uuid,
+    pub installation_id: Uuid,
+    pub durable_namespace_id: Uuid,
+    pub required_format: u32,
+    pub server_uuid: Uuid,
+    pub schema: &'a str,
+    pub host: &'a str,
+    pub port: u16,
+}
+
+impl HumanMysqlSourceDescriptorV1 {
+    /// The one binding rule shared by the gateway registry check and the
+    /// Store: every fact equal, the host compared without case and without
+    /// resolving aliases. A difference is `StorageBindingMismatch`.
+    pub fn require_target(
+        &self,
+        target: &MysqlSourceTargetV1<'_>,
+    ) -> Result<(), HumanAuthorityFailure> {
+        let binding = &self.storage_binding;
+        if self.tenant_id == target.tenant_id
+            && self.source_id == target.source_id
+            && self.installation_id == target.installation_id
+            && self.durable_namespace_id == target.durable_namespace_id
+            && self.required_format == target.required_format
+            && binding.server_uuid == target.server_uuid
+            && binding.schema == target.schema
+            && binding.host.eq_ignore_ascii_case(target.host)
+            && binding.port == target.port
+        {
+            Ok(())
+        } else {
+            Err(HumanAuthorityFailure::StorageBindingMismatch)
+        }
+    }
+}
+
 /// A tenant source stored in an owned MySQL schema (formats 14 and 15). Its
 /// authority marker receipt is the creation anchor of the publication, at
 /// sequence 2. Only the native owned paths read these descriptors.

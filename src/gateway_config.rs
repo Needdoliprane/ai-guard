@@ -68,14 +68,33 @@ pub struct ConfiguredTenant {
         Option<agentsandbox::control::kubernetes_session::effects::KubernetesSessionEffectPolicyV2>,
 }
 
+/// Refusal of an operation that needs the runner/viewer credentials of an
+/// owned MySQL tenant, which has none.
+pub const NO_TECHNICAL_CREDENTIALS: &str =
+    "This operation uses the tenant's runner/viewer credentials; an owned MySQL tenant has none";
+
 impl ConfiguredTenant {
     /// The tenant's runner/viewer credentials, for the operations that still
     /// use them. An owned MySQL tenant has none and refuses them.
     pub fn technical(&self) -> Result<&TechnicalTokens> {
-        self.technical.as_ref().context(
-            "This operation uses the tenant's runner/viewer credentials; an owned MySQL tenant has none",
-        )
+        self.technical.as_ref().context(NO_TECHNICAL_CREDENTIALS)
     }
+}
+
+/// The runner/viewer secrets of the tenants that still have them, for the
+/// redaction dictionary and the credential separation checks. An owned MySQL
+/// tenant contributes none.
+pub fn technical_secrets(tenants: &[ConfiguredTenant]) -> Vec<String> {
+    tenants
+        .iter()
+        .flat_map(|tenant| tenant.technical.iter())
+        .flat_map(|technical| {
+            [
+                technical.runner_token.clone(),
+                technical.viewer_token.clone(),
+            ]
+        })
+        .collect()
 }
 
 /// The tenant's selected audit backend with its private material, already read.
@@ -214,19 +233,17 @@ impl MysqlTarget {
         let request = self
             .owned_source_request(tenant_id)
             .ok_or(MysqlOwnedSourceDescriptorRequired)?;
-        let binding = &expected.storage_binding;
-        anyhow::ensure!(
-            expected.tenant_id == tenant_id
-                && expected.source_id == request.source_id
-                && expected.installation_id == request.installation_id
-                && expected.durable_namespace_id == request.namespace_id
-                && expected.required_format == u32::from(request.schema_version)
-                && binding.server_uuid == request.server_uuid
-                && binding.schema == self.database
-                && binding.host.eq_ignore_ascii_case(&self.host)
-                && binding.port == self.port,
-            agentsandbox::human_authority::HumanAuthorityFailure::StorageBindingMismatch
-        );
+        expected.require_target(&agentsandbox::human_authority::MysqlSourceTargetV1 {
+            tenant_id,
+            source_id: request.source_id,
+            installation_id: request.installation_id,
+            durable_namespace_id: request.namespace_id,
+            required_format: u32::from(request.schema_version),
+            server_uuid: request.server_uuid,
+            schema: &self.database,
+            host: &self.host,
+            port: self.port,
+        })?;
         Ok(())
     }
 

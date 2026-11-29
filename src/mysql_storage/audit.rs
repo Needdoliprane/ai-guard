@@ -67,11 +67,11 @@ use uuid::Uuid;
 pub use super::supervision::MysqlSupervisionOrigin;
 pub use crate::audit::BatchConflict;
 
-pub(crate) const DEADLINE: Duration = Duration::from_secs(8);
+pub const DEADLINE: Duration = Duration::from_secs(8);
 /// Bound on the full verification of an owned source at its opening, outside
 /// any owner epoch. Later operations verify only their delta under
 /// `DEADLINE`.
-pub(crate) const OPENING_DEADLINE: Duration = Duration::from_secs(120);
+pub const OPENING_DEADLINE: Duration = Duration::from_secs(120);
 // The gateway's CredentialIndex admits one runner and one viewer for at most 256 tenants.
 const MAX_CONTROL_COLLISION_CANDIDATES: usize = 512;
 const GENESIS: &str = "control.mysql.audit.genesis";
@@ -2324,21 +2324,19 @@ impl MysqlAuditStore {
             .owned_source
             .as_ref()
             .context("MySQL owned binding requires an owned source")?;
-        let binding = &descriptor.storage_binding;
-        ensure!(
-            binding
-                .host
-                .eq_ignore_ascii_case(self.options.ip_or_hostname())
-                && binding.port == self.options.tcp_port()
-                && binding.schema == self.database
-                && binding.server_uuid == source.server()
-                && descriptor.required_format == u32::from(source.version())
-                && descriptor.source_id == source.source_id()
-                && descriptor.installation_id == source.installation_id()
-                && descriptor.durable_namespace_id.to_string() == self.namespace
-                && descriptor.tenant_id == self.tenant,
-            "MySQL owned Store differs from the retained source binding"
-        );
+        let namespace = Uuid::parse_str(&self.namespace)
+            .map_err(|_| crate::human_authority::HumanAuthorityFailure::StorageBindingMismatch)?;
+        descriptor.require_target(&crate::human_authority::MysqlSourceTargetV1 {
+            tenant_id: &self.tenant,
+            source_id: source.source_id(),
+            installation_id: source.installation_id(),
+            durable_namespace_id: namespace,
+            required_format: u32::from(source.version()),
+            server_uuid: source.server(),
+            schema: &self.database,
+            host: self.options.ip_or_hostname(),
+            port: self.options.tcp_port(),
+        })?;
         Ok(())
     }
 
