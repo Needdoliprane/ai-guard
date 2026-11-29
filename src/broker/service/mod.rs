@@ -220,6 +220,97 @@ struct VerifiedProfile {
     gateway_trust: crate::tls::ClientTrust,
     scope: JournalScopeV1,
 }
+
+/// The owned execution channel of one owned execution profile, derived once
+/// from its admitted owned presence (decision D1 of 29 November 2026). It
+/// carries only the broker's own binding: no runner, viewer, human or worker
+/// credential. The control plane authenticates the binding on every member.
+struct OwnedProfileExecution {
+    client: Arc<crate::runner::broker::OwnedExecutionClient>,
+    broker_id: Uuid,
+}
+
+impl OwnedProfileExecution {
+    /// Bind the enrolled subject to the operator profile it serves: the same
+    /// tenant, control namespace and canonical gateway origin, or nothing.
+    fn new(
+        profile: &profile::ControlProfileV1,
+        transport: Arc<dyn crate::runner::broker::OwnedExecutionTransport>,
+        enrolled_origin: &str,
+        subject: &crate::broker_registry::owned_supervision::OwnedBrokerSubjectV2,
+        literals: Vec<String>,
+    ) -> Result<Self> {
+        ensure!(
+            profile.owned_execution
+                && subject.tenant_id == profile.tenant_id
+                && subject.control_namespace_uuid == profile.control_namespace_uuid.to_string()
+                && enrolled_origin == profile.gateway,
+            "owned execution binding differs from its broker profile"
+        );
+        let broker_id = Uuid::parse_str(&subject.broker_id)?;
+        ensure!(!broker_id.is_nil(), "owned execution binding has no broker");
+        let client = crate::runner::broker::OwnedExecutionClient::new(
+            transport,
+            crate::redaction::Redactor::new(literals),
+        );
+        Ok(Self {
+            client: Arc::new(client),
+            broker_id,
+        })
+    }
+
+    fn client(&self) -> &crate::runner::broker::OwnedExecutionClient {
+        &self.client
+    }
+
+    fn broker_id(&self) -> Uuid {
+        self.broker_id
+    }
+
+    /// Journal scope of the operator profile bound to this binding.
+    fn scope(
+        &self,
+        registry: &profile::Registry,
+        profile: &profile::ControlProfileV1,
+    ) -> Result<JournalScopeV1> {
+        JournalScopeV1::new(
+            registry.data.installation_id,
+            &profile.tenant_id,
+            &profile.gateway,
+            profile.control_namespace_uuid,
+            &profile.id,
+        )
+        .map_err(|_| anyhow!("invalid owned execution scope"))
+    }
+
+    /// Execution context of this binding for one job. The scope comes from
+    /// the operator profile already bound to the enrolled subject; no runner
+    /// identity read precedes it, since every member authenticates itself.
+    #[allow(clippy::too_many_arguments)]
+    fn open_context(
+        &self,
+        registry: &profile::Registry,
+        profile: &profile::ControlProfileV1,
+        root: &Directory,
+        cancel: CancelGeneration,
+        preclaim: preclaim::PreclaimControlV1,
+        source: Option<Arc<AuthorizedSource>>,
+        literals: Vec<String>,
+    ) -> Result<AuthenticatedBatchContext> {
+        let scope = self.scope(registry, profile)?;
+        open_context_with(
+            ExecutionControlV1::Owned(Arc::clone(&self.client)).with_secrets(literals),
+            registry.gateway_trust(&profile.id),
+            scope,
+            registry,
+            profile,
+            root,
+            cancel,
+            preclaim,
+            source,
+        )
+    }
+}
 impl VerifiedProfile {
     async fn authenticate(
         registry: &profile::Registry,
@@ -293,43 +384,100 @@ impl VerifiedProfile {
         preclaim: preclaim::PreclaimControlV1,
         source: Option<Arc<AuthorizedSource>>,
     ) -> Result<AuthenticatedBatchContext> {
-        // Capture once, before any filesystem operation or deferred task. A
-        // context created before cancellation must never adopt its new epoch.
-        let expected_generation = cancel.current();
-        ensure!(
-            self.scope.profile_id() == profile.id && self.scope.tenant_id() == profile.tenant_id,
-            "broker profile identity changed"
-        );
-        let config_path = absolute_path(&profile.config_dir)
-            .map_err(|_| anyhow!("invalid private broker configuration root"))?;
-        let config = Directory::open_or_create(&config_path)
-            .map_err(|_| anyhow!("private broker configuration root is unavailable"))?;
-        let runtime = Runtime::with_program(profile.runtime, &profile.runtime_program)
-            .map_err(|_| anyhow!("approved broker runtime is unavailable"))?;
-        let exclusions = vec![
-            root.try_clone_file()
-                .map_err(|_| anyhow!("broker control root changed"))?,
-            config
-                .try_clone_file()
-                .map_err(|_| anyhow!("broker configuration root changed"))?,
-            registry
-                .source_directory
-                .try_clone_file()
-                .map_err(|_| anyhow!("broker registry root changed"))?,
-        ];
-        Ok(AuthenticatedBatchContext {
-            control: ExecutionControlV1::Runner(self.client),
-            gateway_trust: self.gateway_trust,
-            scope: self.scope,
-            config,
-            runtime,
+        open_context_with(
+            ExecutionControlV1::Runner(self.client),
+            self.gateway_trust,
+            self.scope,
+            registry,
+            profile,
+            root,
             cancel,
             preclaim,
-            expected_generation,
             source,
-            exclusions,
-        })
+        )
     }
+}
+
+/// The control authority of one job context: the historical runner
+/// verification, or the broker's own owned binding.
+enum ContextAuthority {
+    Runner(VerifiedProfile),
+    Owned(Arc<OwnedProfileExecution>),
+}
+
+impl ContextAuthority {
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        self,
+        registry: &profile::Registry,
+        profile: &profile::ControlProfileV1,
+        root: &Directory,
+        cancel: CancelGeneration,
+        preclaim: preclaim::PreclaimControlV1,
+        source: Option<Arc<AuthorizedSource>>,
+        literals: Vec<String>,
+    ) -> Result<AuthenticatedBatchContext> {
+        match self {
+            Self::Runner(mut verified) => {
+                verified.client = verified.client.with_secrets(literals);
+                verified.open_context(registry, profile, root, cancel, preclaim, source)
+            }
+            Self::Owned(owned) => {
+                owned.open_context(registry, profile, root, cancel, preclaim, source, literals)
+            }
+        }
+    }
+}
+
+/// One execution context of a verified scope and its control channel.
+#[allow(clippy::too_many_arguments)]
+fn open_context_with(
+    control: ExecutionControlV1,
+    gateway_trust: crate::tls::ClientTrust,
+    scope: JournalScopeV1,
+    registry: &profile::Registry,
+    profile: &profile::ControlProfileV1,
+    root: &Directory,
+    cancel: CancelGeneration,
+    preclaim: preclaim::PreclaimControlV1,
+    source: Option<Arc<AuthorizedSource>>,
+) -> Result<AuthenticatedBatchContext> {
+    // Capture once, before any filesystem operation or deferred task. A
+    // context created before cancellation must never adopt its new epoch.
+    let expected_generation = cancel.current();
+    ensure!(
+        scope.profile_id() == profile.id && scope.tenant_id() == profile.tenant_id,
+        "broker profile identity changed"
+    );
+    let config_path = absolute_path(&profile.config_dir)
+        .map_err(|_| anyhow!("invalid private broker configuration root"))?;
+    let config = Directory::open_or_create(&config_path)
+        .map_err(|_| anyhow!("private broker configuration root is unavailable"))?;
+    let runtime = Runtime::with_program(profile.runtime, &profile.runtime_program)
+        .map_err(|_| anyhow!("approved broker runtime is unavailable"))?;
+    let exclusions = vec![
+        root.try_clone_file()
+            .map_err(|_| anyhow!("broker control root changed"))?,
+        config
+            .try_clone_file()
+            .map_err(|_| anyhow!("broker configuration root changed"))?,
+        registry
+            .source_directory
+            .try_clone_file()
+            .map_err(|_| anyhow!("broker registry root changed"))?,
+    ];
+    Ok(AuthenticatedBatchContext {
+        control,
+        gateway_trust,
+        scope,
+        config,
+        runtime,
+        cancel,
+        preclaim,
+        expected_generation,
+        source,
+        exclusions,
+    })
 }
 
 #[cfg(test)]

@@ -458,7 +458,10 @@ async fn check_cold_stop_reconcile_loop(seed: &ColdRecoverySeed) -> Result<()> {
         let client = BrokerClient::open(
             peer.root.clone(),
             seed.scope().profile_id().to_owned(),
-            &profile.runner_token_file,
+            profile
+                .runner_token_file
+                .as_deref()
+                .expect("this recovery profile presents its runner key"),
         )?;
         check_stop_recovery_status(&client, seed).await?;
         check_stop_result_refused(&client, seed.operation_id()).await?;

@@ -1,0 +1,543 @@
+//! Native owned launch entry: the owned envelope carries no credential, the
+//! launch material is read through the broker's own channel, bound to this
+//! broker, profile and target source, reserved once and replayed exactly
+//! from the durable journal. The fixture gateway is an in-process transport
+//! serving fixed material; no runtime, enforcer or provider is reachable, so
+//! every accepted preparation stops at the closed start gate.
+
+use super::super::*;
+use super::*;
+use crate::control_fs::Directory;
+use std::{os::unix::fs::PermissionsExt, sync::Mutex};
+
+const INSTALLATION: &str = "11111111-1111-4111-8111-111111111111";
+const NAMESPACE: &str = "a3b4c5d6-e7f8-4091-92a3-b4c5d6e7f809";
+const BROKER: &str = "6f708192-a3b4-4c5d-9e6f-708192a3b4c5";
+const OTHER_BROKER: &str = "7f708192-a3b4-4c5d-9e6f-708192a3b4c5";
+const TARGET: &str = "92a3b4c5-d6e7-4f80-8192-a3b4c5d6e7f8";
+const UNMAPPED_TARGET: &str = "93a3b4c5-d6e7-4f80-8192-a3b4c5d6e7f8";
+const PROFILE: &str = "owned-local";
+const IMAGE: &str = "ai-guard/worker:test";
+
+fn id(text: &str) -> Uuid {
+    Uuid::parse_str(text).unwrap()
+}
+
+fn material(launch: Uuid) -> OwnedLaunchMaterialV1 {
+    crate::control::session_execution::test_material(launch, id(BROKER), PROFILE, IMAGE)
+}
+
+fn now() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
+/// The owned operator profile as the version 2 registry describes it.
+fn profile_wire(base: &Path) -> serde_json::Value {
+    json!({
+        "id": PROFILE,
+        "gateway": "http://127.0.0.1:18787",
+        "tenant_id": "tenant-a",
+        "control_namespace_uuid": NAMESPACE,
+        "config_dir": base.join("config"),
+        "owned_execution": true,
+        "launch_sources": [{
+            "launch_target_id": TARGET,
+            "source": base.join("sources/project"),
+        }],
+        "runtime": "docker",
+        "runtime_program": "/usr/bin/false",
+        "runtime_endpoint": "unix:///never-used",
+        "image": IMAGE,
+        "policy_profile": "strict",
+        "network": "none",
+        "allow_rootful_runtime": false,
+        "max_timeout_seconds": 120,
+        "allow_capture_output": false,
+        "managed_clients": false,
+        "source_roots": [base.join("sources")],
+        "export_roots": [base.join("exports")],
+        "prearmed_start_profile": {"version": 1, "mode": "legacy"},
+        "presence_file": base.join("presence-not-opened.json"),
+    })
+}
+
+fn registry_wire(base: &Path) -> serde_json::Value {
+    json!({
+        "version": 2,
+        "installation_id": INSTALLATION,
+        "root": base.join("broker"),
+        "max_enforcer_slots": 8,
+        "profiles": [profile_wire(base)],
+        "additional_control_secret_files": [],
+    })
+}
+
+/// Fixed material per launch path; every exchange is recorded.
+struct FixtureGateway {
+    responses: BTreeMap<String, Vec<u8>>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl crate::runner::broker::OwnedExecutionTransport for FixtureGateway {
+    fn send<'a>(
+        &'a self,
+        method: reqwest::Method,
+        path: &'a str,
+        body: Option<Vec<u8>>,
+        _limits: (u64, u64, u64),
+    ) -> futures_util::future::BoxFuture<'a, Result<(u16, Vec<u8>)>> {
+        Box::pin(async move {
+            assert_eq!(method, reqwest::Method::GET, "only the material is read");
+            assert!(body.is_none());
+            self.calls.lock().unwrap().push(path.to_owned());
+            Ok(match self.responses.get(path) {
+                Some(bytes) => (200, bytes.clone()),
+                None => (
+                    Remote::NotFound.status(),
+                    serde_json::to_vec(&Remote::NotFound.body())?,
+                ),
+            })
+        })
+    }
+}
+
+fn material_path(launch: Uuid) -> String {
+    OwnedExecutionTargetV1::launch(Member::LaunchMaterial, launch)
+        .unwrap()
+        .path()
+}
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    service: Arc<Service>,
+    gateway: Arc<FixtureGateway>,
+}
+
+impl Fixture {
+    fn new(materials: Vec<OwnedLaunchMaterialV1>) -> Result<Self> {
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let base = directory.path().canonicalize()?;
+        for child in ["broker", "config", "sources/project", "exports"] {
+            std::fs::create_dir_all(base.join(child))?;
+        }
+        let registry_root = Directory::open_or_create(&base.join("registry"))?;
+        let file = registry_root
+            .persistent_create("registry.json", &serde_json::to_vec(&registry_wire(&base))?)?;
+        file.persistent_sync()?;
+        registry_root.sync()?;
+        let registry = Registry::load(file.path())?;
+        let gateway = Arc::new(FixtureGateway {
+            responses: materials
+                .iter()
+                .map(|material| {
+                    Ok((
+                        material_path(material.launch_operation_id),
+                        serde_json::to_vec(material)?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+            calls: Mutex::new(Vec::new()),
+        });
+        let transport: Arc<dyn crate::runner::broker::OwnedExecutionTransport> = gateway.clone();
+        let channel = OwnedProfileExecution {
+            client: Arc::new(crate::runner::broker::OwnedExecutionClient::new(
+                transport,
+                Redactor::new(Vec::new()),
+            )),
+            broker_id: id(BROKER),
+        };
+        assert!(
+            registry
+                .owned_executions
+                .set(BTreeMap::from([(PROFILE.to_owned(), Arc::new(channel))]))
+                .is_ok()
+        );
+        let service = Arc::new(Service {
+            registry: Arc::new(registry),
+            root: Directory::open_existing(&base.join("broker"))?,
+            material: Arc::new(Material {
+                literals: Vec::new(),
+                files: Vec::new(),
+                parents: Vec::new(),
+                exclusions: FsExclusions::new(),
+                complete: true,
+            }),
+            profiles: BTreeMap::from([(PROFILE.into(), Arc::new(ProfileJobs::new()))]),
+            // No enforcer: the start gate stays closed after reservation.
+            enforcer: None,
+            stop_enforcer: None,
+            blocking: Arc::new(Semaphore::new(1)),
+            preparation: Arc::new(Semaphore::new(1)),
+            execution: Arc::new(Semaphore::new(1)),
+            cold_owners: retained_audit::ColdOwners::new(1)?,
+            full_owners: FullOwners::new(1)?,
+            stopping: Arc::new(AtomicBool::new(false)),
+            fenced: Arc::new(AtomicBool::new(false)),
+        });
+        Ok(Self {
+            _directory: directory,
+            service,
+            gateway,
+        })
+    }
+
+    async fn send(
+        &self,
+        version: u32,
+        credential: &str,
+        request: BrokerCommandV1,
+    ) -> Result<BrokerReplyV1, BrokerErrorCodeV1> {
+        self.service
+            .dispatch(EnvelopeV1 {
+                version,
+                profile_id: PROFILE.into(),
+                credential: credential.into(),
+                request,
+            })
+            .await
+            .map(|response| {
+                assert!(response.run.is_none(), "no execution can start here");
+                response.reply
+            })
+    }
+
+    fn calls(&self) -> usize {
+        self.gateway.calls.lock().unwrap().len()
+    }
+
+    fn operation(launch: Uuid) -> Uuid {
+        native_job_operation(id(INSTALLATION), PROFILE, launch)
+    }
+}
+
+fn launch(command: Uuid) -> BrokerCommandV1 {
+    BrokerCommandV1::ExecuteLaunch {
+        launch_operation_id: command,
+    }
+}
+
+#[test]
+fn a_launch_maps_to_one_job_per_installation_and_profile() {
+    let launch = Uuid::new_v4();
+    let job = native_job_operation(id(INSTALLATION), PROFILE, launch);
+    assert_eq!(job, native_job_operation(id(INSTALLATION), PROFILE, launch));
+    assert!(!job.is_nil());
+    for other in [
+        native_job_operation(Uuid::new_v4(), PROFILE, launch),
+        native_job_operation(id(INSTALLATION), "owned-other", launch),
+        native_job_operation(id(INSTALLATION), PROFILE, Uuid::new_v4()),
+    ] {
+        assert_ne!(other, job);
+    }
+    assert_ne!(job, launch, "the job never reuses the gateway identity");
+}
+
+#[test]
+fn launch_material_must_designate_this_broker_profile_and_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut profile: ControlProfileV1 = serde_json::from_value({
+        let mut wire = profile_wire(directory.path());
+        let object = wire.as_object_mut().unwrap();
+        for key in [
+            "owned_execution",
+            "launch_sources",
+            "prearmed_start_profile",
+            "presence_file",
+        ] {
+            object.remove(key);
+        }
+        wire
+    })
+    .unwrap();
+    profile.owned_execution = true;
+    let launch = Uuid::new_v4();
+    let good = material(launch);
+    assert_eq!(
+        check_material(&good, launch, id(BROKER), &profile, now()),
+        Ok(())
+    );
+    // Another launch, broker, profile or control namespace.
+    assert_eq!(
+        check_material(&good, Uuid::new_v4(), id(BROKER), &profile, now()),
+        Err(BrokerErrorCodeV1::Forbidden)
+    );
+    assert_eq!(
+        check_material(&good, launch, id(OTHER_BROKER), &profile, now()),
+        Err(BrokerErrorCodeV1::Forbidden)
+    );
+    let mut other_profile = good.clone();
+    other_profile.execution.broker_profile_id = "owned-other".into();
+    assert_eq!(
+        check_material(&other_profile, launch, id(BROKER), &profile, now()),
+        Err(BrokerErrorCodeV1::Forbidden)
+    );
+    let mut other_namespace = good.clone();
+    other_namespace.control_namespace_uuid = Uuid::new_v4();
+    assert_eq!(
+        check_material(&other_namespace, launch, id(BROKER), &profile, now()),
+        Err(BrokerErrorCodeV1::Forbidden)
+    );
+    // An expired launch is closed before any reservation.
+    let mut expired = good.clone();
+    expired.expires_at = "2026-11-29T11:59:59Z".into();
+    assert_eq!(
+        check_material(&expired, launch, id(BROKER), &profile, now()),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+    // The operator profile must reproduce the values the broker supplies.
+    let mut image = profile.clone();
+    image.image = "ai-guard/worker:other".into();
+    let mut policy = profile.clone();
+    policy.policy_profile = "review".into();
+    let mut runtime = profile.clone();
+    runtime.runtime = RuntimeKind::Podman;
+    let mut timeout = profile.clone();
+    timeout.max_timeout_seconds = 59;
+    for mismatch in [image, policy, runtime, timeout] {
+        assert_eq!(
+            check_material(&good, launch, id(BROKER), &mismatch, now()),
+            Err(BrokerErrorCodeV1::Conflict)
+        );
+    }
+    let mut capture = good.clone();
+    capture.execution.template.capture_output = true;
+    assert_eq!(
+        check_material(&capture, launch, id(BROKER), &profile, now()),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+    // An invalid material never reaches the binding comparison.
+    let mut invalid = good;
+    invalid.execution.template.provider = "codex".into();
+    assert_eq!(
+        check_material(&invalid, launch, id(BROKER), &profile, now()),
+        Err(BrokerErrorCodeV1::IncompatibleControl)
+    );
+}
+
+#[test]
+fn material_read_refusals_keep_their_closed_class() {
+    let refusal = |failure| anyhow::Error::new(OwnedExecutionRefusal(failure));
+    let cases = [
+        (
+            OwnedExecutionRemoteFailureV1::Execution(Remote::AuthenticationRequired),
+            BrokerErrorCodeV1::Unauthorized,
+        ),
+        (
+            OwnedExecutionRemoteFailureV1::Execution(Remote::IdentityMismatch),
+            BrokerErrorCodeV1::Forbidden,
+        ),
+        (
+            OwnedExecutionRemoteFailureV1::Execution(Remote::NotFound),
+            BrokerErrorCodeV1::InvalidInput,
+        ),
+        (
+            OwnedExecutionRemoteFailureV1::Execution(Remote::LaunchClosed),
+            BrokerErrorCodeV1::Conflict,
+        ),
+        (
+            OwnedExecutionRemoteFailureV1::Execution(Remote::OperationNotAvailable),
+            BrokerErrorCodeV1::IncompatibleControl,
+        ),
+        (
+            OwnedExecutionRemoteFailureV1::Execution(Remote::AuditUnavailable),
+            BrokerErrorCodeV1::Unavailable,
+        ),
+        (
+            OwnedExecutionRemoteFailureV1::Transport(OwnedRemoteFailureV2::GatewayCapacityBusy),
+            BrokerErrorCodeV1::Busy,
+        ),
+        (
+            OwnedExecutionRemoteFailureV1::Transport(OwnedRemoteFailureV2::TransportOutcomeUnknown),
+            BrokerErrorCodeV1::Unavailable,
+        ),
+        (
+            OwnedExecutionRemoteFailureV1::Unrecognized,
+            BrokerErrorCodeV1::IncompatibleControl,
+        ),
+    ];
+    for (failure, expected) in cases {
+        assert_eq!(material_refusal(&refusal(failure)), expected);
+    }
+    assert_eq!(
+        material_refusal(&anyhow!("transport lost")),
+        BrokerErrorCodeV1::Unavailable
+    );
+}
+
+#[test]
+fn owned_envelopes_carry_no_credential_field() {
+    let envelope = EnvelopeV1 {
+        version: OWNED_ENVELOPE_VERSION,
+        profile_id: PROFILE.into(),
+        credential: String::new(),
+        request: launch(Uuid::new_v4()),
+    };
+    let wire = serde_json::to_value(&envelope).unwrap();
+    assert!(wire.get("credential").is_none());
+    let parsed: EnvelopeV1 = serde_json::from_value(wire).unwrap();
+    assert!(parsed.credential.is_empty());
+    assert_eq!(parsed.version, OWNED_ENVELOPE_VERSION);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_owned_profile_admits_only_its_native_commands_without_a_credential() {
+    let launch_id = Uuid::new_v4();
+    let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
+    // A runner key, even with the historical envelope, is never accepted.
+    for (version, credential) in [(1, "runner-key"), (OWNED_ENVELOPE_VERSION, "runner-key")] {
+        assert_eq!(
+            fixture
+                .send(version, credential, launch(launch_id))
+                .await
+                .err(),
+            Some(BrokerErrorCodeV1::Unauthorized)
+        );
+    }
+    // The historical submission, approval, export and STOP are not native yet.
+    for request in [
+        BrokerCommandV1::Submit {
+            payload: "{}".into(),
+        },
+        BrokerCommandV1::Cancel {
+            operation_id: Uuid::new_v4(),
+            command_id: Uuid::new_v4(),
+        },
+        BrokerCommandV1::RecoveryStatus {
+            operation_id: Uuid::new_v4(),
+        },
+    ] {
+        assert_eq!(
+            fixture
+                .send(OWNED_ENVELOPE_VERSION, "", request)
+                .await
+                .err(),
+            Some(BrokerErrorCodeV1::Forbidden)
+        );
+    }
+    assert_eq!(
+        fixture
+            .send(OWNED_ENVELOPE_VERSION, "", launch(Uuid::nil()))
+            .await
+            .err(),
+        Some(BrokerErrorCodeV1::InvalidInput)
+    );
+    // An unknown profile is not an owned execution profile.
+    assert_eq!(
+        fixture
+            .service
+            .dispatch(EnvelopeV1 {
+                version: OWNED_ENVELOPE_VERSION,
+                profile_id: "unknown".into(),
+                credential: String::new(),
+                request: launch(launch_id),
+            })
+            .await
+            .map(|response| response.reply)
+            .err(),
+        Some(BrokerErrorCodeV1::Unauthorized)
+    );
+    assert_eq!(fixture.calls(), 0, "no refusal reads launch material");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_launch_is_reserved_once_and_replayed_from_the_journal() {
+    let launch_id = Uuid::new_v4();
+    let fixture = Fixture::new(vec![material(launch_id)]).unwrap();
+    let operation = Fixture::operation(launch_id);
+    let first = fixture
+        .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
+        .await
+        .unwrap();
+    let BrokerReplyV1::Rejected {
+        operation_id,
+        phase,
+        code,
+        record_hash,
+        replayed,
+    } = first
+    else {
+        panic!("the closed start gate completes the reservation as a rejection");
+    };
+    assert_eq!(operation_id, operation);
+    assert_eq!(phase, RejectionPhaseV1::SubmissionPreparation);
+    assert_eq!(code, RejectionCodeV1::PreparationFailed);
+    assert!(!replayed);
+    assert_eq!(fixture.calls(), 1);
+    // A lost reply: the same launch is answered from the durable journal,
+    // with no second material read, preparation or start.
+    let BrokerReplyV1::Rejected {
+        operation_id: again,
+        record_hash: again_hash,
+        replayed,
+        ..
+    } = fixture
+        .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
+        .await
+        .unwrap()
+    else {
+        panic!("the replay returns the same durable rejection");
+    };
+    assert_eq!(
+        (again, again_hash, replayed),
+        (operation, record_hash, true)
+    );
+    assert_eq!(fixture.calls(), 1);
+    // The read-only view of the same journal is available without a key.
+    assert!(matches!(
+        fixture
+            .send(
+                OWNED_ENVELOPE_VERSION,
+                "",
+                BrokerCommandV1::Status {
+                    operation_id: operation
+                }
+            )
+            .await,
+        Ok(BrokerReplyV1::Status { .. })
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_launch_for_another_broker_or_an_unmapped_target_reserves_nothing() {
+    let other_broker = Uuid::new_v4();
+    let unmapped = Uuid::new_v4();
+    let expired = Uuid::new_v4();
+    let unknown = Uuid::new_v4();
+    let mut foreign = material(other_broker);
+    foreign.execution.broker_id = id(OTHER_BROKER);
+    let mut elsewhere = material(unmapped);
+    elsewhere.launch_target_id = id(UNMAPPED_TARGET);
+    let mut closed = material(expired);
+    closed.expires_at = "2020-01-01T00:00:00Z".into();
+    let fixture = Fixture::new(vec![foreign, elsewhere, closed]).unwrap();
+    for (launch_id, expected) in [
+        (other_broker, BrokerErrorCodeV1::Forbidden),
+        (unmapped, BrokerErrorCodeV1::Forbidden),
+        (expired, BrokerErrorCodeV1::Conflict),
+        (unknown, BrokerErrorCodeV1::InvalidInput),
+    ] {
+        assert_eq!(
+            fixture
+                .send(OWNED_ENVELOPE_VERSION, "", launch(launch_id))
+                .await
+                .err(),
+            Some(expected)
+        );
+        let jobs = fixture.service.profile_jobs(PROFILE).unwrap();
+        let writer = jobs.writer.get().and_then(ProfileWriterCapabilities::full);
+        let writer = writer.expect("the status read opened this profile's journal");
+        assert!(
+            writer
+                .status(Fixture::operation(launch_id))
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused launch leaves no reservation"
+        );
+    }
+    assert_eq!(fixture.calls(), 4);
+}

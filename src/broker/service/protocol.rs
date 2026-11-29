@@ -18,8 +18,14 @@ pub use super::recovery_inventory::{
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EnvelopeV1 {
+    /// 1: historical profile presenting its runner key; 2: owned execution
+    /// profile, authenticated locally by the private listener's peer check
+    /// and towards the control plane by the broker's own owned binding.
     pub(super) version: u32,
     pub(super) profile_id: String,
+    /// Empty and omitted in version 2: no runner, viewer or human
+    /// credential crosses the owned execution IPC.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) credential: String,
     pub(super) request: BrokerCommandV1,
 }
@@ -89,6 +95,12 @@ pub enum BrokerCommandV1 {
         operation_id: Uuid,
         command_id: Uuid,
         destination: PathBuf,
+    },
+    /// Owned execution profile only: execute one committed launch designated
+    /// to this broker. The launch material read from the control plane is
+    /// the only authority; this command carries none.
+    ExecuteLaunch {
+        launch_operation_id: Uuid,
     },
 }
 impl fmt::Debug for BrokerCommandV1 {

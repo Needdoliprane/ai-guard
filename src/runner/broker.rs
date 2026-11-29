@@ -36,9 +36,13 @@ pub(crate) use super::managed::{
 
 /// Control channel of one execution: owned broker binding or runner transport.
 mod control_port;
-pub(crate) use control_port::ExecutionControlV1;
+pub(crate) use control_port::{
+    ExecutionControlV1, OwnedExecutionClient, OwnedExecutionRefusal, OwnedExecutionTransport,
+};
 mod executor;
 pub(crate) use executor::{BatchExecutor, BatchOutcome, deliver_cancellation};
+#[cfg(all(test, unix))]
+mod native_launch_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use executor::{
     ColdRecoverySeed, running_seed_for_cold_terminal_test, terminal_cleanup_jobs_for_test,
@@ -349,6 +353,78 @@ pub(crate) fn prepare_broker_submission_with_egress(
     );
     prepare_submission(options, operation_id, session_id, control_literals, egress)
         .map_err(|_| anyhow!("broker submission preparation failed"))
+}
+
+/// Prepare the immutable intent of one native owned launch. The operator's
+/// broker profile must reproduce the launch template exactly (command and
+/// policy profile); the decision request is then the one derived from the
+/// launch material alone, the same the control plane derives for the initial
+/// decision. The first native slice carries no credential, provider
+/// resolution or egress, and the session is the one the launch assigned.
+pub(crate) fn prepare_native_launch_submission(
+    options: RunOptions,
+    operation_id: Uuid,
+    material: &crate::control::session_execution::OwnedLaunchMaterialV1,
+    control_literals: &[String],
+) -> Result<PreparedSubmission> {
+    ensure!(
+        !operation_id.is_nil()
+            && options.approve_hash.is_none()
+            && !options.interactive
+            && options.secret_env_file.is_none()
+            && options.client.is_none()
+            && options.auth_mode.is_none(),
+        "native launch preparation requires the closed batch subset"
+    );
+    ensure!(
+        control_literals.len() <= 64
+            && control_literals
+                .iter()
+                .all(|value| !value.is_empty() && value.len() <= 4096)
+            && control_literals.iter().map(String::len).sum::<usize>() <= 256 * 1024,
+        "broker control literal context exceeds its bounds"
+    );
+    let request = material.decision_request()?;
+    let chosen = choose_plan_prepared(
+        options,
+        PlanPreparation::Broker {
+            operation_id,
+            session_id: material.session_id,
+            control_literals,
+            egress: None,
+        },
+    )
+    .map_err(|_| anyhow!("native launch preparation failed"))?;
+    let mut plan = chosen.plan;
+    ensure!(
+        plan.session == material.session_id
+            && plan.request.command == request.command
+            && plan.request.profile == request.profile
+            && plan.request.provider_resolution.is_none()
+            && plan.request.execution_mode.is_none()
+            && plan.credential_source.is_none()
+            && plan.provider_credential.is_none()
+            && chosen.provider_record.is_none(),
+        "the broker profile does not reproduce the native launch template"
+    );
+    plan.request = request;
+    validate_provider_plan(&plan, None)?;
+    let intent = ExecutionIntentV1::from_projection(
+        plan.version,
+        plan.operation_id,
+        plan.session,
+        plan.options,
+        plan.request,
+        plan.provider_input,
+        None,
+        None,
+    )?;
+    Ok(PreparedSubmission {
+        intent,
+        binding: PreparedBinding::None,
+        config: chosen.config,
+        launch: None,
+    })
 }
 
 /// The composition lot must establish a retained bootstrap before enabling this profile.

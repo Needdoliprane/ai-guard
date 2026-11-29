@@ -48,8 +48,12 @@ impl BrokerClient {
         profile: String,
         selection_source: Option<PrivateFile>,
     ) -> Result<Self> {
-        let token_file = &registry.profile(&profile)?.runner_token_file;
-        let mut client = Self::open(registry.data.root.clone(), profile, token_file)?;
+        let token_file = registry
+            .profile(&profile)?
+            .runner_token_file
+            .clone()
+            .ok_or_else(|| anyhow!("an owned execution profile has no runner key to present"))?;
+        let mut client = Self::open(registry.data.root.clone(), profile, &token_file)?;
         client.registry_source = Some((registry.source, registry.source_directory));
         client.selection_source = selection_source;
         Ok(client)

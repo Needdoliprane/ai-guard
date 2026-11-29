@@ -179,6 +179,30 @@ For new Docker configuration, select `docker_minimal` explicitly as in the compl
 
 All control paths are absolute, at most 4096 bytes and 64 path components. Keep registry, control credentials, provider inputs and broker data outside source/export trees. An unsafe or missing control credential closes new business work; it is not repaired by borrowing a different profile's key. Configuration is loaded at startup and retained files are revalidated. Editing a live registry is not hot reload and can cause requests to fail.
 
+### Configure an owned execution profile
+
+A native owned installation runs its sessions without any runner or viewer key. Select this explicitly in one Registry wire2 profile with `"owned_execution": true`, omit `runner_token_file`, and point `presence_file` at the owned presence of an enrolled broker ([presence guide](PRESENCE.md)). Every control-plane exchange of this profile then uses that broker's own owned binding; the control plane authenticates it on each owned execution route. The **fragment inside one profile** below maps native launch targets to their source directories:
+
+```json
+"owned_execution": true,
+"presence_file": "/absolute/private/ai-guard/broker/owned-presence.json",
+"launch_sources": [
+  {
+    "launch_target_id": "<native-launch-target-uuid>",
+    "source": "/absolute/private/ai-guard/projects/<project>"
+  }
+]
+```
+
+| Field | Meaning and bounds |
+|---|---|
+| `owned_execution` | `true` selects the owned binding for every execution of this profile. Such a profile refuses `runner_token_file`, `providers_file`, `manual_credential_file`, `managed_clients: true`, `relay`, `egress`, `legacy_named_sources` and any network other than `none`; a missing `presence_file` is refused too. A profile without it keeps its `runner_token_file`. |
+| `launch_sources` | Owned execution profiles only: up to 64 distinct non-nil `launch_target_id` values, each with one absolute source directory inside `source_roots`. The revision is not pinned: each launch engages its own, and the source identity it carries must match the directory reopened at preparation. |
+
+The local client of this profile uses IPC envelope version 2, which carries no credential field; the private listener only accepts the broker's own OS user. Version 2 admits `execute_launch` with a `launch_operation_id`, and the read-only `status`, `result` and `list`. Submission, approval, cancellation, resume, export and recovery are refused on this profile until their native slices land. `execute_launch` reads the launch material that the control plane serves only to the designated broker. It checks the broker, profile, control namespace, deadline and the values this profile supplies (image, policy profile, runtime, network `none`, timeout and capture). It then reserves one journal operation per launch, derived from the installation, the profile and the launch. Repeating the command after a lost reply returns the same journal result without a second read, preparation or start.
+
+**Current state:** the profile, the IPC entry and the reservation exist with offline tests. A broker CLI for this envelope, the inbox polling and the operator command that prints a source identity for target provisioning are still open. The owned decision and reservation members are not wired. An accepted owned job therefore stops before its decision, with no runtime effect, and recovery of owned jobs after a restart is a later slice. Linux, Full3 and runtime execution are `NOT_RUN`.
+
 The start-profile choice is used only for a **new acceptance**. An already Accepted operation, including one awaiting Review, keeps its accepted launch binding on exact Submit replay, approval and resume. Changing the registry selection cannot upgrade or downgrade it. Other frozen profile settings, the approved executable and its identity must still match; a mismatch is a refusal, not a new fingerprint. Registry wire2, launch-profile version1 and persistent bindings/Accepted version2 are different versioned formats. Do not infer that old binaries can read new jobs or roll back while jobs remain active.
 
 ## Start the foreground service

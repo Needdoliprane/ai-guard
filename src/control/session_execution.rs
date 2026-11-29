@@ -220,9 +220,9 @@ impl OwnedLaunchMaterialV1 {
             ),
             profile: template.profile.clone(),
             command: template.command.clone(),
-            project_id: None,
-            sandbox_id: None,
-            agent_id: None,
+            project_id: Some(format!("target-{}", self.launch_target_id)),
+            sandbox_id: Some(self.session_id.to_string()),
+            agent_id: Some(format!("{}-{}", template.provider, self.session_id)),
             session_id: Some(self.session_id.to_string()),
             correlation_id: Some(self.launch_operation_id.to_string()),
             trace_id: None,
@@ -278,6 +278,57 @@ pub struct OwnedLaunchInboxPageV1 {
     pub entries: Vec<OwnedLaunchInboxEntryV1>,
     /// Cursor for the next page; absent when this page reached the head.
     pub next_after_seq: Option<i64>,
+}
+
+/// Valid material of the closed first-slice template (`/bin/true`, strict,
+/// Docker, 60 s, no capture) for the tests of the broker and runner seams.
+#[cfg(test)]
+pub(crate) fn test_material(
+    launch_operation_id: Uuid,
+    broker_id: Uuid,
+    broker_profile_id: &str,
+    image_ref: &str,
+) -> OwnedLaunchMaterialV1 {
+    let fixed = |text: &str| Uuid::parse_str(text).expect("fixed test identity");
+    OwnedLaunchMaterialV1 {
+        version: 1,
+        launch_operation_id,
+        launch_id: crate::model::bound_event_id(b"fixture-launch", launch_operation_id),
+        session_id: fixed("8192a3b4-c5d6-4e7f-9081-92a3b4c5d6e7"),
+        launch_target_id: fixed("92a3b4c5-d6e7-4f80-8192-a3b4c5d6e7f8"),
+        target_revision: 1,
+        control_namespace_uuid: fixed("a3b4c5d6-e7f8-4091-92a3-b4c5d6e7f809"),
+        launch_audit_seq: 7,
+        launch_audit_hash: "c".repeat(64),
+        expires_at: "2099-01-01T00:00:00Z".into(),
+        execution: SessionExecutionTargetV1 {
+            version: 1,
+            broker_id,
+            broker_profile_id: broker_profile_id.into(),
+            source_identity_hash: "b".repeat(64),
+            template: SessionLaunchTemplateV1 {
+                version: 1,
+                command: CommandSpec {
+                    argv: vec!["/bin/true".into()],
+                    cwd: "/workspace".into(),
+                },
+                profile: "strict".into(),
+                runtime_kind: RuntimeKindV1::Docker,
+                image_ref: image_ref.into(),
+                image_id: format!("sha256:{}", "a".repeat(64)),
+                network: NetworkV1::None,
+                cpu_millis: 2000,
+                memory_bytes: 1_073_741_824,
+                pids_limit: 256,
+                timeout_seconds: 60,
+                security_preset: SecurityPresetV1::FixedSandboxV2,
+                restart_policy: RestartPolicyV1::No,
+                workspace_import_policy_version: 1,
+                provider: "generic".into(),
+                capture_output: false,
+            },
+        },
+    }
 }
 
 #[cfg(test)]

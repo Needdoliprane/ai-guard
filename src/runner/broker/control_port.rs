@@ -103,10 +103,6 @@ impl fmt::Debug for OwnedExecutionClient {
 }
 
 impl OwnedExecutionClient {
-    #[allow(
-        dead_code,
-        reason = "constructed by the native owned execution context of the next slice"
-    )]
     pub(crate) fn new(transport: Arc<dyn OwnedExecutionTransport>, redactor: Redactor) -> Self {
         Self {
             transport,
@@ -187,10 +183,6 @@ pub(crate) enum ExecutionControlV1 {
     /// Historical runner transport, removed with the Legacy runner.
     Runner(AuditClient),
     /// The broker's own owned binding.
-    #[allow(
-        dead_code,
-        reason = "constructed by the native owned execution context of the next slice"
-    )]
     Owned(Arc<OwnedExecutionClient>),
 }
 

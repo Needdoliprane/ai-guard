@@ -432,6 +432,21 @@ impl PreparedOwnedPresence {
     pub(crate) fn secret_literals(&self) -> Vec<String> {
         vec![self.bearer.clone()]
     }
+    /// The same binding as an owned execution channel (decision D1 of 29
+    /// November 2026): the protected transport with this bearer, the gateway
+    /// origin it was enrolled for and the enrolled subject. It authenticates
+    /// nothing by itself; the control plane authenticates every member.
+    pub(crate) fn execution_channel(
+        &self,
+    ) -> Result<(super::http::Client, String, OwnedBrokerSubjectV2)> {
+        let client =
+            super::http::Client::build(&self.scope.gateway, self.ca.as_ref(), &self.bearer)?;
+        Ok((
+            client,
+            self.pins.gateway_origin.clone(),
+            self.pins.enrolled.clone(),
+        ))
+    }
     /// The configured journal directories, opened read-only by `load`. The
     /// service keeps them apart from every other profile's journals and
     /// protected files; nothing is created here.

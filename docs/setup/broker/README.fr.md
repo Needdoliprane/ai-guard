@@ -182,6 +182,30 @@ Pour une nouvelle configuration Docker, sélectionner explicitement `docker_mini
 
 Tous les chemins de contrôle sont absolus, de 4096 octets et 64 composants au plus. Garder registre, credentials de contrôle, entrées fournisseurs et données broker hors des arbres source/export. Un credential de contrôle manquant ou dangereux ferme les nouveaux travaux métier ; emprunter la clé d'un autre profil ne le répare pas. La configuration est chargée au démarrage et les fichiers retenus sont revalidés. Modifier un registre vivant n'est pas un rechargement à chaud et peut faire échouer les requêtes.
 
+### Configurer un profil d'exécution owned
+
+Une installation native owned exécute ses sessions sans clé runner ni viewer. Ce choix est explicite dans un profil Registry wire2 : `"owned_execution": true`, sans `runner_token_file`, avec un `presence_file` qui désigne la présence owned d'un broker enrôlé ([guide de présence](PRESENCE.fr.md)). Chaque échange de ce profil avec le plan de contrôle utilise alors le binding owned propre à ce broker ; le plan de contrôle l'authentifie sur chaque route d'exécution owned. Le **fragment à placer dans un profil** ci-dessous associe les cibles de lancement natives à leur répertoire source :
+
+```json
+"owned_execution": true,
+"presence_file": "/absolute/private/ai-guard/broker/owned-presence.json",
+"launch_sources": [
+  {
+    "launch_target_id": "<native-launch-target-uuid>",
+    "source": "/absolute/private/ai-guard/projects/<project>"
+  }
+]
+```
+
+| Champ | Signification et bornes |
+|---|---|
+| `owned_execution` | `true` sélectionne le binding owned pour toute exécution de ce profil. Un tel profil refuse `runner_token_file`, `providers_file`, `manual_credential_file`, `managed_clients: true`, `relay`, `egress`, `legacy_named_sources` et tout réseau autre que `none` ; l'absence de `presence_file` est refusée aussi. Un profil sans ce champ conserve son `runner_token_file`. |
+| `launch_sources` | Profils d'exécution owned seulement : au plus 64 `launch_target_id` distincts et non nuls, chacun avec un répertoire source absolu situé dans `source_roots`. La révision n'est pas épinglée : chaque lancement engage la sienne, et l'identité de source qu'il porte doit correspondre au répertoire rouvert à la préparation. |
+
+Le client local de ce profil utilise l'enveloppe IPC version 2, qui ne porte aucun champ credential ; l'écoute privée n'accepte que l'utilisateur système du broker. La version 2 admet `execute_launch` avec un `launch_operation_id`, ainsi que les lectures `status`, `result` et `list`. Soumission, approbation, annulation, reprise, export et récupération sont refusés sur ce profil jusqu'à leurs tranches natives. `execute_launch` lit le matériau de lancement que le plan de contrôle sert au seul broker désigné. Il vérifie le broker, le profil, le namespace de contrôle, l'échéance et les valeurs fournies par ce profil (image, profil de politique, runtime, réseau `none`, durée et capture). Il réserve ensuite une seule opération de journal par lancement, dérivée de l'installation, du profil et du lancement. Répéter la commande après une réponse perdue rend le même résultat du journal, sans seconde lecture, préparation ni démarrage.
+
+**État actuel :** le profil, l'entrée IPC et la réservation existent avec des tests hors ligne. Il manque encore un client CLI pour cette enveloppe, le relevé de l'inbox et la commande opérateur qui affiche l'identité d'une source pour provisionner une cible. Les membres owned de décision et de réservation ne sont pas raccordés. Un job owned accepté s'arrête donc avant sa décision, sans effet runtime, et la reprise des jobs owned après redémarrage relève d'une tranche suivante. Linux, Full3 et l'exécution runtime sont `NOT_RUN`.
+
 Le choix du profil de démarrage ne sert qu'à une **nouvelle acceptation**. Une opération déjà Accepted, y compris en attente de Review, conserve son binding de lancement accepté lors du replay exact de Submit, de l'approbation et de resume. Changer la sélection du registre ne peut ni l'upgrader ni la downgrader. Les autres paramètres de profil figés, l'exécutable approuvé et son identité doivent toujours correspondre ; une divergence est un refus, pas un nouveau fingerprint. Registre wire2, profil de lancement version1 et bindings/Accepted persistants version2 sont des formats versionnés distincts. Ne pas en déduire qu'un ancien binaire lit les nouveaux jobs ou qu'un rollback est possible pendant que des jobs restent actifs.
 
 ## Démarrer le service au premier plan

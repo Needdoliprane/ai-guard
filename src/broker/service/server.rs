@@ -1,7 +1,7 @@
 //! Trusted broker process. A Unix peer UID routes a private transport; only a
 //! fresh gateway check of the presented credential authenticates a request.
 use super::{
-    AuthenticatedBatchContext, ServiceEnforcerSelectionV1, VerifiedProfile,
+    AuthenticatedBatchContext, ContextAuthority, ServiceEnforcerSelectionV1, VerifiedProfile,
     jobs::{self, Job, ProfileJobs, RunningJob},
     profile::{ControlProfileV1, Registry, SubmitV1},
     protocol::*,
@@ -91,6 +91,9 @@ pub(in crate::broker) use legacy_named_launch::{
 #[path = "owned_presence.rs"]
 mod owned_presence;
 
+#[path = "native_launch.rs"]
+mod native_launch;
+
 #[path = "retirement_settlement.rs"]
 mod retirement_settlement;
 
@@ -159,7 +162,7 @@ impl Material {
             .data
             .profiles
             .iter()
-            .map(|p| &p.runner_token_file)
+            .filter_map(|p| p.runner_token_file.as_ref())
             .chain(registry.data.additional_control_secret_files.iter())
             .collect::<BTreeSet<_>>();
         for path in paths {
@@ -272,7 +275,7 @@ impl Material {
         let file = self
             .files
             .iter()
-            .find(|file| file.path() == profile.runner_token_file)
+            .find(|file| Some(file.path()) == profile.runner_token_file.as_deref())
             .ok_or_else(|| anyhow!("private reconciler credential is unavailable"))?;
         Ok(std::str::from_utf8(file.bytes())
             .map_err(|_| anyhow!("invalid private reconciler credential"))?
@@ -285,7 +288,7 @@ impl Material {
         let file = self
             .files
             .iter()
-            .find(|file| file.path() == profile.runner_token_file)
+            .find(|file| Some(file.path()) == profile.runner_token_file.as_deref())
             .ok_or_else(|| anyhow!("private reconciler credential is unavailable"))?;
         let parent_path = file
             .path()
@@ -305,7 +308,8 @@ impl Material {
             .literals
             .iter()
             .cloned()
-            .chain(std::iter::once(presented.to_owned()))
+            // An owned execution envelope presents no credential at all.
+            .chain((!presented.is_empty()).then(|| presented.to_owned()))
             .collect::<Vec<_>>();
         let redactor = Redactor::new(literals.clone());
         fn safe(value: &Value, literals: &[String], redactor: &Redactor) -> bool {
@@ -798,6 +802,15 @@ async fn prepare_presence(
     .map_err(|_| anyhow!("broker presence preparation is unavailable"))?
 }
 
+fn log_owned_execution_unavailable(profile: &str, secrets: &[String]) {
+    let label = Redactor::new(secrets.to_vec()).text(profile);
+    eprintln!(
+        "{}",
+        json!({"component":"broker_owned_execution","event":"binding_unavailable",
+            "profile":label,"retry_action":"contact_operator","runtime_state":"unknown"})
+    );
+}
+
 fn log_presence_stopped(profile: &str, error: PresenceError, secrets: &[String]) {
     let label = Redactor::new(secrets.to_vec()).text(profile);
     eprintln!(
@@ -1183,7 +1196,27 @@ pub async fn serve_selected_owned(
     let mut presence_owners = Vec::new();
     let presence_attempts = Arc::new(Semaphore::new(4));
     let presence_io = Arc::new(Semaphore::new(2));
+    let mut owned_executions = BTreeMap::new();
     for (profile, presence) in prepared_presence {
+        // The owned execution channel of an owned execution profile is the
+        // same admitted binding as its presence; it is published below only
+        // once that presence publication has started.
+        let owned_execution = match (&presence, service.registry.profile(&profile)) {
+            (SelectedPresence::Owned(owned), Ok(operator)) if operator.owned_execution => {
+                match native_launch::owned_execution_channel(
+                    owned,
+                    operator,
+                    service.material.literals.clone(),
+                ) {
+                    Ok(channel) => Some(channel),
+                    Err(_) => {
+                        log_owned_execution_unavailable(&profile, &service.material.literals);
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         let named_control = match &presence {
             SelectedPresence::Legacy(legacy) => match legacy.named_control() {
                 Ok(control) => Some(control),
@@ -1232,6 +1265,9 @@ pub async fn serve_selected_owned(
                 publication.stop();
             }
         }
+        if let Some(channel) = owned_execution {
+            owned_executions.insert(profile.clone(), Arc::new(channel));
+        }
         // Keep a strong owner outside the cancellable join observer. Shutdown
         // must join its admitted FS work before dropping the service lease.
         presence_owners.push(Arc::clone(&publication));
@@ -1243,6 +1279,16 @@ pub async fn serve_selected_owned(
                 log_presence_stopped(&profile, error, &owner.material.literals);
             }
         });
+    }
+    // Set once, before the first connection is accepted. A profile without
+    // an admitted channel answers its owned commands as unavailable.
+    if service
+        .registry
+        .owned_executions
+        .set(owned_executions)
+        .is_err()
+    {
+        service.fenced.store(true, Ordering::SeqCst);
     }
     // An autonomous reconciler uses only the configured private runner key,
     // never as a substitute for an unauthenticated user's request.
@@ -2087,7 +2133,25 @@ impl Service {
 
     async fn context(
         &self,
-        mut verified: VerifiedProfile,
+        verified: VerifiedProfile,
+        profile: ControlProfileV1,
+        job: &Job,
+        generation: u64,
+        source: Option<Arc<AuthorizedSource>>,
+    ) -> Result<AuthenticatedBatchContext, BrokerErrorCodeV1> {
+        self.context_from(
+            ContextAuthority::Runner(verified),
+            profile,
+            job,
+            generation,
+            source,
+        )
+        .await
+    }
+
+    async fn context_from(
+        &self,
+        authority: ContextAuthority,
         profile: ControlProfileV1,
         job: &Job,
         generation: u64,
@@ -2106,9 +2170,15 @@ impl Service {
                 cancel.current() == generation,
                 "broker command generation changed"
             );
-            verified.client = verified.client.with_secrets(material.literals.clone());
-            let mut context =
-                verified.open_context(&registry, &profile, &root, cancel, preclaim, source)?;
+            let mut context = authority.open(
+                &registry,
+                &profile,
+                &root,
+                cancel,
+                preclaim,
+                source,
+                material.literals.clone(),
+            )?;
             ensure!(
                 context.expected_generation() == generation
                     && context.cancel_generation().current() == generation,
@@ -2172,9 +2242,24 @@ impl Service {
         self: &Arc<Self>,
         envelope: EnvelopeV1,
     ) -> Result<Response, BrokerErrorCodeV1> {
-        if envelope.version != 1 || envelope.profile_id.is_empty() || envelope.profile_id.len() > 80
+        if !(1..=native_launch::OWNED_ENVELOPE_VERSION).contains(&envelope.version)
+            || envelope.profile_id.is_empty()
+            || envelope.profile_id.len() > 80
         {
             return Err(BrokerErrorCodeV1::InvalidInput);
+        }
+        // An owned execution profile never presents a runner key, and the
+        // launch command exists only on that native path. The lookup reads
+        // validated operator memory only.
+        let owned = self
+            .registry
+            .profile(&envelope.profile_id)
+            .is_ok_and(|profile| profile.owned_execution);
+        if owned || envelope.version == native_launch::OWNED_ENVELOPE_VERSION {
+            return self.owned_dispatch(envelope).await;
+        }
+        if matches!(envelope.request, BrokerCommandV1::ExecuteLaunch { .. }) {
+            return Err(BrokerErrorCodeV1::Forbidden);
         }
         if matches!(
             &envelope.request,
@@ -2293,47 +2378,12 @@ impl Service {
                 self.abandon_before_claim(request, signal).await
             }
             BrokerCommandV1::Status { operation_id } => {
-                if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
-                    request.writer.invalidate_status_projection();
-                }
-                let durable = request
-                    .writer
-                    .last_confirmed_status(operation_id)
+                self.status_reply(&request.writer, &request.jobs, operation_id)
                     .await
-                    .map_err(jobs::journal_error)?;
-                let local = request.jobs.known(operation_id);
-                Ok(Response::reply(BrokerReplyV1::Status {
-                    status: match durable {
-                        Some(projection) => {
-                            jobs::last_confirmed_status(&projection, local.as_deref())
-                        }
-                        None => jobs::status(operation_id, None, local.as_deref()),
-                    },
-                }))
             }
             BrokerCommandV1::Result { operation_id, .. } => {
-                if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
-                    return Err(BrokerErrorCodeV1::NeedsReconciliation);
-                }
-                // Sample before the durable read so a concurrently finishing
-                // task cannot make a pre-completion head look abandoned.
-                let execution = request
-                    .jobs
-                    .known(operation_id)
-                    .as_deref()
-                    .map(Job::execution_status)
-                    .unwrap_or_default();
-                let durable = request
-                    .writer
-                    .result_status(operation_id)
+                self.result_reply(&request.writer, &request.jobs, operation_id)
                     .await
-                    .map_err(jobs::journal_error)?;
-                if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
-                    return Err(BrokerErrorCodeV1::NeedsReconciliation);
-                }
-                Ok(Response::reply(BrokerReplyV1::Result {
-                    result: result::project(operation_id, durable, execution),
-                }))
             }
             BrokerCommandV1::RelayStatus { operation_id } => {
                 // Resolve the authenticated profile's journal first. A caller
@@ -2363,33 +2413,7 @@ impl Service {
                 Ok(Response::reply(BrokerReplyV1::RelayStatus { status }))
             }
             BrokerCommandV1::List { after, limit } => {
-                if !(1..=100).contains(&limit) || after.is_some_and(|id| id.is_nil()) {
-                    return Err(BrokerErrorCodeV1::InvalidInput);
-                }
-                let page = request
-                    .writer
-                    .list(after, limit)
-                    .await
-                    .map_err(jobs::journal_error)?;
-                let mut entries = Vec::with_capacity(page.entries().len());
-                for entry in page.entries() {
-                    let local = request.jobs.known(entry.operation_id());
-                    let mut status = jobs::entry_status(entry, local.as_deref());
-                    if entry.kind() == crate::broker::journal::JournalEntryKindV1::Accepted {
-                        let durable = request
-                            .writer
-                            .load(entry.operation_id())
-                            .await
-                            .map_err(jobs::journal_error)?
-                            .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
-                        status.last_decision = jobs::last_decision(&durable);
-                    }
-                    entries.push(status);
-                }
-                Ok(Response::reply(BrokerReplyV1::Page {
-                    entries,
-                    next_after: page.next_after(),
-                }))
+                Self::list_reply(&request.writer, &request.jobs, after, limit).await
             }
             BrokerCommandV1::Approve {
                 operation_id,
@@ -2400,6 +2424,7 @@ impl Service {
                     .await
             }
             BrokerCommandV1::Cancel { .. }
+            | BrokerCommandV1::ExecuteLaunch { .. }
             | BrokerCommandV1::RecoveryStatus { .. }
             | BrokerCommandV1::RecoveryStatusV2 { .. }
             | BrokerCommandV1::RecoveryRelayStatus { .. }
@@ -2423,6 +2448,89 @@ impl Service {
                     .await
             }
         }
+    }
+    /// Last confirmed status of one job of the authenticated profile.
+    async fn status_reply(
+        &self,
+        writer: &WriterClient,
+        profile_jobs: &ProfileJobs,
+        operation_id: Uuid,
+    ) -> Result<Response, BrokerErrorCodeV1> {
+        if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
+            writer.invalidate_status_projection();
+        }
+        let durable = writer
+            .last_confirmed_status(operation_id)
+            .await
+            .map_err(jobs::journal_error)?;
+        let local = profile_jobs.known(operation_id);
+        Ok(Response::reply(BrokerReplyV1::Status {
+            status: match durable {
+                Some(projection) => jobs::last_confirmed_status(&projection, local.as_deref()),
+                None => jobs::status(operation_id, None, local.as_deref()),
+            },
+        }))
+    }
+    /// Versioned batch result of one job of the authenticated profile.
+    async fn result_reply(
+        &self,
+        writer: &WriterClient,
+        profile_jobs: &ProfileJobs,
+        operation_id: Uuid,
+    ) -> Result<Response, BrokerErrorCodeV1> {
+        if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+        // Sample before the durable read so a concurrently finishing
+        // task cannot make a pre-completion head look abandoned.
+        let execution = profile_jobs
+            .known(operation_id)
+            .as_deref()
+            .map(Job::execution_status)
+            .unwrap_or_default();
+        let durable = writer
+            .result_status(operation_id)
+            .await
+            .map_err(jobs::journal_error)?;
+        if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+        Ok(Response::reply(BrokerReplyV1::Result {
+            result: result::project(operation_id, durable, execution),
+        }))
+    }
+    /// One bounded page of the authenticated profile's journal.
+    async fn list_reply(
+        writer: &WriterClient,
+        profile_jobs: &ProfileJobs,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> Result<Response, BrokerErrorCodeV1> {
+        if !(1..=100).contains(&limit) || after.is_some_and(|id| id.is_nil()) {
+            return Err(BrokerErrorCodeV1::InvalidInput);
+        }
+        let page = writer
+            .list(after, limit)
+            .await
+            .map_err(jobs::journal_error)?;
+        let mut entries = Vec::with_capacity(page.entries().len());
+        for entry in page.entries() {
+            let local = profile_jobs.known(entry.operation_id());
+            let mut status = jobs::entry_status(entry, local.as_deref());
+            if entry.kind() == crate::broker::journal::JournalEntryKindV1::Accepted {
+                let durable = writer
+                    .load(entry.operation_id())
+                    .await
+                    .map_err(jobs::journal_error)?
+                    .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+                status.last_decision = jobs::last_decision(&durable);
+            }
+            entries.push(status);
+        }
+        Ok(Response::reply(BrokerReplyV1::Page {
+            entries,
+            next_after: page.next_after(),
+        }))
     }
     async fn require_starts(&self) -> Result<(), BrokerErrorCodeV1> {
         if self.recovery_only() || self.fenced.load(Ordering::SeqCst) {
@@ -4154,6 +4262,14 @@ impl Service {
         self: Arc<Self>,
         profile: ControlProfileV1,
     ) -> Result<(), BrokerErrorCodeV1> {
+        // This reconciliation authenticates with the historical runner key,
+        // which an owned execution profile does not have. Its native
+        // terminal and settlement path is a separate slice; until then an
+        // owned job never reaches a Full3 worker (its decision member is
+        // closed), so no retirement can be pending here.
+        if profile.owned_execution {
+            return Ok(());
+        }
         let jobs = self.profile_jobs(&profile.id)?;
         if let Some(owner) = jobs
             .retirement_startup

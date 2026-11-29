@@ -1,0 +1,483 @@
+//! Native owned execution entry of the broker service (coordination decision
+//! D1 of 29 November 2026). An owned execution profile never presents a
+//! runner key: the local caller is the broker's own OS user, checked by the
+//! private listener, and every control-plane exchange uses the broker's
+//! enrolled owned binding. The launch command names one committed launch; the
+//! only authority to run it is the launch material the gateway serves to the
+//! broker that launch designates.
+//!
+//! Order of one launch: exact replay from the durable journal, material read,
+//! binding to this broker and profile, reservation of a canonical document
+//! carrying the material commitment, then the same preparation, acceptance
+//! and deferred execution as every broker job. A failure after reservation
+//! completes the same durable ticket as a rejection.
+
+use super::*;
+use crate::{
+    broker::service::{OwnedProfileExecution, RequestedExecutionV1},
+    broker_registry::owned_execution::{
+        OwnedBrokerExecutionOperationV1 as Member, OwnedExecutionErrorCodeV1 as Remote,
+        OwnedExecutionRemoteFailureV1, OwnedExecutionTargetV1,
+    },
+    broker_registry::owned_supervision::OwnedRemoteFailureV2,
+    control::{RuntimeKindV1, session_execution::OwnedLaunchMaterialV1},
+    runner::broker::{OwnedExecutionRefusal, prepare_native_launch_submission},
+    runtime::{NetworkMode, RuntimeKind},
+};
+use serde::Serialize;
+
+/// Envelope version of an owned execution profile: no credential field.
+pub(super) const OWNED_ENVELOPE_VERSION: u32 = 2;
+const NATIVE_JOB_DOMAIN: &[u8] = b"ai-guard:owned-native-launch-job:v1";
+const NATIVE_RESERVATION_KIND: &str = "owned_native_launch";
+
+/// The broker job of one launch for this installation and profile. A replay
+/// of the same launch reaches the same journal reservation, never a second
+/// job or start.
+pub(super) fn native_job_operation(installation: Uuid, profile: &str, launch: Uuid) -> Uuid {
+    let digest = Sha256::new()
+        .chain_update(NATIVE_JOB_DOMAIN)
+        .chain_update([0])
+        .chain_update(installation.as_bytes())
+        .chain_update((profile.len() as u64).to_be_bytes())
+        .chain_update(profile.as_bytes())
+        .chain_update(launch.as_bytes())
+        .finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+/// The owned execution channel of one owned execution profile, derived from
+/// its admitted owned presence and bound to the operator profile it serves.
+pub(super) fn owned_execution_channel(
+    presence: &crate::broker::presence::owned::PreparedOwnedPresence,
+    profile: &ControlProfileV1,
+    literals: Vec<String>,
+) -> Result<OwnedProfileExecution> {
+    let (client, origin, subject) = presence
+        .execution_channel()
+        .map_err(|_| anyhow!("owned execution channel is unavailable"))?;
+    let transport: Arc<dyn crate::runner::broker::OwnedExecutionTransport> = Arc::new(client);
+    OwnedProfileExecution::new(profile, transport, &origin, &subject, literals)
+}
+
+/// The exact reserved document of one native launch. Only its hash is
+/// journaled; a different material for the same launch is a conflict.
+#[derive(Serialize)]
+struct NativeLaunchReservationV1<'a> {
+    version: u32,
+    kind: &'static str,
+    operation_id: Uuid,
+    launch_operation_id: Uuid,
+    material_hash: String,
+    submit: &'a SubmitV1,
+}
+
+/// Closed mapping of a material read refusal; no remote prose is kept.
+pub(super) fn material_refusal(error: &anyhow::Error) -> BrokerErrorCodeV1 {
+    let Some(OwnedExecutionRefusal(failure)) = error.downcast_ref::<OwnedExecutionRefusal>() else {
+        return BrokerErrorCodeV1::Unavailable;
+    };
+    match failure {
+        OwnedExecutionRemoteFailureV1::Execution(code) => match code {
+            Remote::AuthenticationRequired | Remote::CredentialAmbiguous => {
+                BrokerErrorCodeV1::Unauthorized
+            }
+            Remote::Forbidden | Remote::IdentityMismatch => BrokerErrorCodeV1::Forbidden,
+            Remote::InvalidRequest | Remote::NotFound => BrokerErrorCodeV1::InvalidInput,
+            Remote::LaunchClosed | Remote::OperationConflict | Remote::StateConflict => {
+                BrokerErrorCodeV1::Conflict
+            }
+            Remote::ProtocolMismatch
+            | Remote::FormatNotAdmitted
+            | Remote::SupervisionInactive
+            | Remote::SourceRebuildRequired
+            | Remote::OperationNotAvailable => BrokerErrorCodeV1::IncompatibleControl,
+            Remote::ClockUncertain
+            | Remote::ExecutionUnavailable
+            | Remote::AuditUnavailable
+            | Remote::ResponseWithheld
+            | Remote::ResponseUnpublishable => BrokerErrorCodeV1::Unavailable,
+        },
+        OwnedExecutionRemoteFailureV1::Transport(OwnedRemoteFailureV2::GatewayCapacityBusy) => {
+            BrokerErrorCodeV1::Busy
+        }
+        OwnedExecutionRemoteFailureV1::Transport(_) => BrokerErrorCodeV1::Unavailable,
+        OwnedExecutionRemoteFailureV1::Unrecognized => BrokerErrorCodeV1::IncompatibleControl,
+    }
+}
+
+/// The material designates this broker, this profile and this launch, and
+/// the operator profile reproduces the values the broker supplies itself.
+/// The control plane revalidates the complete prepared launch at admission.
+pub(super) fn check_material(
+    material: &OwnedLaunchMaterialV1,
+    launch_operation_id: Uuid,
+    broker_id: Uuid,
+    profile: &ControlProfileV1,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), BrokerErrorCodeV1> {
+    material
+        .validate()
+        .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
+    if material.launch_operation_id != launch_operation_id
+        || material.execution.broker_id != broker_id
+        || material.execution.broker_profile_id != profile.id
+        || material.control_namespace_uuid != profile.control_namespace_uuid
+    {
+        return Err(BrokerErrorCodeV1::Forbidden);
+    }
+    let expires = chrono::DateTime::parse_from_rfc3339(&material.expires_at)
+        .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
+    if expires.with_timezone(&chrono::Utc) <= now {
+        return Err(BrokerErrorCodeV1::Conflict);
+    }
+    let template = &material.execution.template;
+    let runtime = match profile.runtime {
+        RuntimeKind::Docker => RuntimeKindV1::Docker,
+        RuntimeKind::Podman => RuntimeKindV1::Podman,
+    };
+    if template.image_ref != profile.image
+        || template.profile != profile.policy_profile
+        || template.runtime_kind != runtime
+        || profile.network != NetworkMode::None
+        || template.timeout_seconds > profile.max_timeout_seconds
+        || (template.capture_output && !profile.allow_capture_output)
+    {
+        return Err(BrokerErrorCodeV1::Conflict);
+    }
+    Ok(())
+}
+
+impl Service {
+    /// Commands of an owned execution profile: the launch command and the
+    /// read-only journal views. Approval, resume, export, STOP and the
+    /// historical submission each arrive with their own native slice.
+    pub(super) async fn owned_dispatch(
+        self: &Arc<Self>,
+        envelope: EnvelopeV1,
+    ) -> Result<Response, BrokerErrorCodeV1> {
+        let profile = self
+            .registry
+            .profile(&envelope.profile_id)
+            .map_err(|_| BrokerErrorCodeV1::Unauthorized)?
+            .clone();
+        if !profile.owned_execution
+            || envelope.version != OWNED_ENVELOPE_VERSION
+            || !envelope.credential.is_empty()
+        {
+            return Err(BrokerErrorCodeV1::Unauthorized);
+        }
+        let read_only = matches!(
+            envelope.request,
+            BrokerCommandV1::Status { .. }
+                | BrokerCommandV1::Result { .. }
+                | BrokerCommandV1::List { .. }
+        );
+        if !read_only && !matches!(envelope.request, BrokerCommandV1::ExecuteLaunch { .. }) {
+            return Err(BrokerErrorCodeV1::Forbidden);
+        }
+        if matches!(
+            &envelope.request,
+            BrokerCommandV1::Result { version, operation_id }
+                if *version != JOB_RESULT_VERSION || operation_id.is_nil()
+        ) {
+            return Err(BrokerErrorCodeV1::InvalidInput);
+        }
+        // Owned recovery is its own slice: a restricted service serves none.
+        if self.recovery_only() {
+            return Err(BrokerErrorCodeV1::NeedsReconciliation);
+        }
+        if read_only {
+            self.validate_registry().await?;
+        } else {
+            self.validate_control().await?;
+        }
+        let owned = self
+            .registry
+            .owned_executions
+            .get()
+            .and_then(|channels| channels.get(&profile.id))
+            .cloned()
+            .ok_or(BrokerErrorCodeV1::Unavailable)?;
+        let scope = owned
+            .scope(&self.registry, &profile)
+            .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?;
+        let writer = if matches!(&envelope.request, BrokerCommandV1::Result { .. }) {
+            if self.fenced.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) {
+                return Err(BrokerErrorCodeV1::NeedsReconciliation);
+            }
+            self.profile_writers(&profile.id, &scope, false)
+                .await?
+                .full()
+                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?
+        } else {
+            self.writer(&profile.id, &scope).await?
+        };
+        let jobs = self.profile_jobs(&profile.id)?;
+        if !read_only && self.stopping.load(Ordering::SeqCst) {
+            return Err(BrokerErrorCodeV1::Unavailable);
+        }
+        match envelope.request {
+            BrokerCommandV1::Status { operation_id } => {
+                self.status_reply(&writer, &jobs, operation_id).await
+            }
+            BrokerCommandV1::Result { operation_id, .. } => {
+                self.result_reply(&writer, &jobs, operation_id).await
+            }
+            BrokerCommandV1::List { after, limit } => {
+                Self::list_reply(&writer, &jobs, after, limit).await
+            }
+            BrokerCommandV1::ExecuteLaunch {
+                launch_operation_id,
+            } => {
+                self.execute_launch(profile, owned, writer, jobs, launch_operation_id)
+                    .await
+            }
+            _ => Err(BrokerErrorCodeV1::Forbidden),
+        }
+    }
+
+    async fn execute_launch(
+        self: &Arc<Self>,
+        profile: ControlProfileV1,
+        owned: Arc<OwnedProfileExecution>,
+        writer: WriterClient,
+        jobs: Arc<ProfileJobs>,
+        launch_operation_id: Uuid,
+    ) -> Result<Response, BrokerErrorCodeV1> {
+        if launch_operation_id.is_nil() {
+            return Err(BrokerErrorCodeV1::InvalidInput);
+        }
+        let operation = native_job_operation(
+            self.registry.data.installation_id,
+            &profile.id,
+            launch_operation_id,
+        );
+        // Exact replay after a lost reply: the durable journal answers, with
+        // no second material read, preparation or start.
+        match writer
+            .status(operation)
+            .await
+            .map_err(jobs::journal_error)?
+        {
+            Some(JournalStatusV1::Accepted(job)) => {
+                return Ok(Response::reply(accepted(&job, true)));
+            }
+            Some(JournalStatusV1::Rejected(receipt)) => {
+                return Ok(Response::reply(rejected(&receipt, true)));
+            }
+            Some(JournalStatusV1::ReservedInProcess) => return Err(BrokerErrorCodeV1::Busy),
+            Some(JournalStatusV1::Interrupted) => return Err(BrokerErrorCodeV1::Interrupted),
+            None => {}
+        }
+        let target = OwnedExecutionTargetV1::launch(Member::LaunchMaterial, launch_operation_id)
+            .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
+        let material: OwnedLaunchMaterialV1 = owned
+            .client()
+            .exchange(target, None)
+            .await
+            .map_err(|error| material_refusal(&error))?;
+        check_material(
+            &material,
+            launch_operation_id,
+            owned.broker_id(),
+            &profile,
+            chrono::Utc::now(),
+        )?;
+        let source_path = self
+            .registry
+            .native_launch_source(&profile.id, material.launch_target_id)
+            .ok_or(BrokerErrorCodeV1::Forbidden)?
+            .to_owned();
+        let template = &material.execution.template;
+        let submit = SubmitV1 {
+            version: 1,
+            operation_id: operation,
+            project: source_path,
+            execution: RequestedExecutionV1::Command {
+                argv: template.command.argv.clone(),
+            },
+            timeout_seconds: Some(template.timeout_seconds),
+            capture_output: template.capture_output,
+        };
+        let payload = {
+            let reservation = NativeLaunchReservationV1 {
+                version: 1,
+                kind: NATIVE_RESERVATION_KIND,
+                operation_id: operation,
+                launch_operation_id,
+                material_hash: material
+                    .material_hash()
+                    .map_err(|_| BrokerErrorCodeV1::IncompatibleControl)?,
+                submit: &submit,
+            };
+            let document =
+                serde_json::to_value(&reservation).map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
+            self.material.screen(&document, "")?;
+            serde_json::to_vec(&document).map_err(|_| BrokerErrorCodeV1::InvalidInput)?
+        };
+        let job = jobs.job(operation)?;
+        let preparation_generation = job.cancel.current();
+        let owner = self.reserve_full_owner()?;
+        let ticket = match writer
+            .reserve_with_mode(operation, payload, ReservationMode::AllowNew(None))
+            .await
+            .map_err(jobs::journal_error)?
+        {
+            ReserveResult::Accepted(job) => return Ok(Response::reply(accepted(&job, true))),
+            ReserveResult::Rejected(receipt) => {
+                return Ok(Response::reply(rejected(&receipt, true)));
+            }
+            ReserveResult::InProgress => return Err(BrokerErrorCodeV1::Busy),
+            ReserveResult::Interrupted => return Err(BrokerErrorCodeV1::Interrupted),
+            ReserveResult::Absent => return Err(BrokerErrorCodeV1::IncompatibleControl),
+            ReserveResult::New(ticket) => ticket,
+        };
+        let running = match job.enter() {
+            Ok(running) => running,
+            Err(error) => {
+                job.result(Some(error));
+                let code = if job.cancel.current() != preparation_generation {
+                    RejectionCodeV1::CancelledBeforeAcceptance
+                } else {
+                    RejectionCodeV1::PreparationFailed
+                };
+                let receipt = complete_rejection(&writer, operation, ticket, &job, code).await?;
+                return Ok(Response::reply(rejected(&receipt, false)));
+            }
+        };
+        let preparation = match Arc::clone(&self.preparation).acquire_owned().await {
+            Ok(preparation) => preparation,
+            Err(_) => {
+                job.result(Some(BrokerErrorCodeV1::Unavailable));
+                let receipt = complete_rejection(
+                    &writer,
+                    operation,
+                    ticket,
+                    &job,
+                    RejectionCodeV1::PreparationFailed,
+                )
+                .await?;
+                return Ok(Response::reply(rejected(&receipt, false)));
+            }
+        };
+        // Every failure after reservation completes the same durable ticket.
+        let prepared = async {
+            if let Err(code) = self.require_starts().await {
+                write_bounded_broker_diagnostic(&json!({
+                    "version": 1,
+                    "component": "broker",
+                    "event": "launch_admission_refused",
+                    "stage": "start_gate",
+                    "operation_id": operation,
+                    "reason_code": code,
+                }));
+                return Err(code);
+            }
+            if job.cancel.current() != preparation_generation {
+                return Err(BrokerErrorCodeV1::Interrupted);
+            }
+            self.validate_control().await?;
+            let source_profile = profile.clone();
+            let expected_identity = material.execution.source_identity_hash.clone();
+            let (source, options) = self
+                .filesystem(move || {
+                    let source = Arc::new(AuthorizedSource::open(
+                        &submit.project,
+                        &source_profile.source_roots,
+                    )?);
+                    // The launch names its source only by this opaque
+                    // identity; a moved or replaced directory is refused.
+                    ensure!(
+                        source.identity_hash()? == expected_identity,
+                        "native launch source identity differs from its target"
+                    );
+                    let options = submit.options(&source_profile, &source)?;
+                    Ok((source, options))
+                })
+                .await?;
+            let literals = self.material.literals.clone();
+            let launch = material.clone();
+            let mut prepared = self
+                .filesystem(move || {
+                    prepare_native_launch_submission(options, operation, &launch, &literals)
+                })
+                .await?;
+            if job.cancel.current() != preparation_generation {
+                return Err(BrokerErrorCodeV1::Interrupted);
+            }
+            let start_profile = self.registry.start_profile(&profile.id);
+            let context = self
+                .context_from(
+                    ContextAuthority::Owned(owned),
+                    profile,
+                    &job,
+                    preparation_generation,
+                    Some(Arc::clone(&source)),
+                )
+                .await?;
+            if start_profile == super::super::profile::PrearmedStartProfile::DockerMinimal {
+                prepared
+                    .select_minimal_docker_start_profile(context.runtime())
+                    .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
+            }
+            if context.expected_generation() != preparation_generation
+                || job.cancel.current() != preparation_generation
+            {
+                return Err(BrokerErrorCodeV1::Interrupted);
+            }
+            job.set_source(Some(source))?;
+            let executor = self.executor(writer.clone())?;
+            Ok::<_, BrokerErrorCodeV1>((prepared, context, executor))
+        }
+        .await;
+        drop(preparation);
+        let (prepared, context, executor) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                job.result(Some(error));
+                let code = if job.cancel.current() != preparation_generation {
+                    RejectionCodeV1::CancelledBeforeAcceptance
+                } else {
+                    RejectionCodeV1::PreparationFailed
+                };
+                let receipt = complete_rejection(&writer, operation, ticket, &job, code).await?;
+                return Ok(Response::reply(rejected(&receipt, false)));
+            }
+        };
+        let accepted_job =
+            match complete_acceptance(&writer, ticket, prepared, &job, preparation_generation)
+                .await?
+            {
+                Acceptance::Accepted(job) => job,
+                Acceptance::Rejected(receipt) => {
+                    job.set_source(None)?;
+                    return Ok(Response::reply(rejected(&receipt, false)));
+                }
+            };
+        let capacity = Arc::clone(&self.execution)
+            .acquire_owned()
+            .await
+            .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
+        Ok(Response {
+            reply: accepted(&accepted_job, false),
+            cancel_observation: None,
+            run: Some(DeferredRun {
+                owner,
+                executor,
+                operation,
+                context,
+                job,
+                _running: running,
+                _capacity: capacity,
+                stopping: Arc::clone(&self.stopping),
+            }),
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "native_launch_tests.rs"]
+mod tests;

@@ -80,12 +80,17 @@ pub(super) struct Registry {
     start_profiles: BTreeMap<String, PrearmedStartProfile>,
     presence_profiles: BTreeMap<String, PathBuf>,
     legacy_named_sources: BTreeMap<String, LegacyNamedSources>,
+    native_launch_sources: BTreeMap<String, NativeLaunchSources>,
     gateway_trust: BTreeMap<String, crate::tls::ClientTrust>,
     relay_profiles: BTreeMap<String, RelayProfileV1>,
     egress_profiles: BTreeMap<String, EgressLaunchV1>,
     egress_resolver: Option<Arc<Resolver>>,
     pub(super) relay_service:
         std::sync::OnceLock<std::sync::Arc<crate::broker::relay_owner::RelayRegistry>>,
+    /// Owned execution channels, set once from the admitted owned presence of
+    /// each owned execution profile, before the listener opens.
+    pub(super) owned_executions:
+        std::sync::OnceLock<BTreeMap<String, std::sync::Arc<super::OwnedProfileExecution>>>,
 }
 
 /// The configured source of one initial intention. Initial can be recorded
@@ -193,7 +198,16 @@ struct ControlProfileV2 {
     tenant_id: String,
     control_namespace_uuid: Uuid,
     config_dir: PathBuf,
-    runner_token_file: PathBuf,
+    /// Historical runner key; absent from an owned execution profile.
+    #[serde(default)]
+    runner_token_file: Option<PathBuf>,
+    /// Explicit native selection: executions of this profile use the broker's
+    /// own owned binding (its owned presence file), never a runner key.
+    #[serde(default)]
+    owned_execution: bool,
+    /// Native launch targets mapped to their authorized source directory.
+    #[serde(default)]
+    launch_sources: Vec<NativeLaunchSourceV1>,
     runtime: RuntimeKind,
     runtime_program: PathBuf,
     runtime_endpoint: String,
@@ -224,6 +238,38 @@ struct ControlProfileV2 {
 }
 
 type LegacyNamedSources = BTreeMap<(Uuid, u64), PathBuf>;
+type NativeLaunchSources = BTreeMap<Uuid, PathBuf>;
+const MAX_NATIVE_LAUNCH_SOURCES_PER_PROFILE: usize = 64;
+
+/// One native target of an owned execution profile and its source directory.
+/// The target revision is not pinned here: each launch engages its revision,
+/// and the opaque source identity it carries is checked against this source.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeLaunchSourceV1 {
+    launch_target_id: Uuid,
+    source: PathBuf,
+}
+
+impl NativeLaunchSourceV1 {
+    fn resolve(entries: Vec<Self>) -> Result<NativeLaunchSources> {
+        ensure!(
+            entries.len() <= MAX_NATIVE_LAUNCH_SOURCES_PER_PROFILE,
+            "native broker launch source count exceeds its bound"
+        );
+        let mut sources = NativeLaunchSources::new();
+        for entry in entries {
+            ensure!(
+                !entry.launch_target_id.is_nil()
+                    && sources
+                        .insert(entry.launch_target_id, normalized(&entry.source)?)
+                        .is_none(),
+                "invalid or duplicate native broker launch target"
+            );
+        }
+        Ok(sources)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -319,6 +365,7 @@ impl ControlProfileV2 {
                 control_namespace_uuid: self.control_namespace_uuid,
                 config_dir: self.config_dir,
                 runner_token_file: self.runner_token_file,
+                owned_execution: self.owned_execution,
                 runtime: self.runtime,
                 runtime_program: self.runtime_program,
                 runtime_endpoint: self.runtime_endpoint,
@@ -422,6 +469,7 @@ impl Registry {
         let mut start_profiles = BTreeMap::new();
         let mut presence_profiles = BTreeMap::new();
         let mut legacy_named_sources = BTreeMap::new();
+        let mut native_launch_sources = BTreeMap::new();
         let mut gateway_ca_paths = BTreeMap::new();
         let mut relay_profiles = BTreeMap::new();
         let mut egress_profiles = BTreeMap::new();
@@ -439,6 +487,35 @@ impl Registry {
                     .map(Arc::new);
                 let mut profiles = Vec::with_capacity(wire.profiles.len());
                 for mut profile in wire.profiles {
+                    if profile.owned_execution {
+                        // The first native slice: owned presence; no runner
+                        // key, provider or manual credential, named Legacy
+                        // source, relay, egress or managed client; network
+                        // none.
+                        ensure!(
+                            profile.runner_token_file.is_none()
+                                && profile.presence_file.is_some()
+                                && profile.providers_file.is_none()
+                                && profile.manual_credential_file.is_none()
+                                && profile.legacy_named_sources.is_empty()
+                                && profile.relay.is_none()
+                                && profile.egress.is_none()
+                                && !profile.managed_clients
+                                && profile.network == NetworkMode::None,
+                            "owned execution profile carries a runner key or an unqualified option"
+                        );
+                        native_launch_sources.insert(
+                            profile.id.clone(),
+                            NativeLaunchSourceV1::resolve(std::mem::take(
+                                &mut profile.launch_sources,
+                            ))?,
+                        );
+                    } else {
+                        ensure!(
+                            profile.launch_sources.is_empty(),
+                            "native launch sources require an owned execution profile"
+                        );
+                    }
                     if !profile.legacy_named_sources.is_empty() {
                         let sources = LegacyNamedSourceV1::resolve(std::mem::take(
                             &mut profile.legacy_named_sources,
@@ -517,6 +594,17 @@ impl Registry {
         let mut ids = std::collections::HashSet::new();
         for profile in &mut data.profiles {
             profile.validate(data.installation_id, egress_resolver.as_deref())?;
+            if let Some(sources) = native_launch_sources.get(&profile.id) {
+                for source in sources.values() {
+                    ensure!(
+                        profile
+                            .source_roots
+                            .iter()
+                            .any(|root| source.starts_with(root)),
+                        "native broker launch source is outside the profile source roots"
+                    );
+                }
+            }
             if let Some(sources) = legacy_named_sources.get(&profile.id) {
                 for source in sources.values() {
                     ensure!(
@@ -585,12 +673,22 @@ impl Registry {
             start_profiles,
             presence_profiles,
             legacy_named_sources,
+            native_launch_sources,
             gateway_trust,
             relay_profiles,
             egress_profiles,
             egress_resolver,
             relay_service: std::sync::OnceLock::new(),
+            owned_executions: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Source directory of one native target of an owned execution profile.
+    pub(super) fn native_launch_source(&self, id: &str, target: Uuid) -> Option<&Path> {
+        self.native_launch_sources
+            .get(id)
+            .and_then(|sources| sources.get(&target))
+            .map(PathBuf::as_path)
     }
 
     pub(super) fn profile(&self, id: &str) -> Result<&ControlProfileV1> {
@@ -766,7 +864,11 @@ pub(super) struct ControlProfileV1 {
     pub(super) tenant_id: String,
     pub(super) control_namespace_uuid: Uuid,
     pub(super) config_dir: PathBuf,
-    pub(super) runner_token_file: PathBuf,
+    /// Historical runner key, required exactly when the profile is not owned.
+    pub(super) runner_token_file: Option<PathBuf>,
+    /// Set only by the version 2 registry for an explicit owned selection.
+    #[serde(skip)]
+    pub(super) owned_execution: bool,
     pub(super) runtime: RuntimeKind,
     pub(super) runtime_program: PathBuf,
     pub(super) runtime_endpoint: String,
@@ -849,7 +951,15 @@ impl ControlProfileV1 {
         )
         .map_err(|_| anyhow!("invalid broker profile scope"))?;
         self.config_dir = normalized(&self.config_dir)?;
-        self.runner_token_file = normalized(&self.runner_token_file)?;
+        ensure!(
+            self.owned_execution != self.runner_token_file.is_some(),
+            "a broker profile uses either its runner key or its owned execution binding"
+        );
+        self.runner_token_file = self
+            .runner_token_file
+            .as_deref()
+            .map(normalized)
+            .transpose()?;
         self.runtime_program = normalized(&self.runtime_program)?;
         self.providers_file = self.providers_file.as_deref().map(normalized).transpose()?;
         self.manual_credential_file = self
@@ -1639,6 +1749,108 @@ mod tests {
                 assert!(loaded.start_profile("strict-docker") == PrearmedStartProfile::Legacy);
             }
         }
+    }
+
+    #[test]
+    fn owned_execution_profiles_carry_no_runner_key_and_only_native_sources() {
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        let directory = Directory::open_or_create(&base.join("registry")).unwrap();
+        let project = base.join("source-not-opened/project");
+        let load = |wire: &serde_json::Value| -> Result<Registry> {
+            let name = format!("registry-{}.json", Uuid::new_v4());
+            let file = directory.persistent_create(&name, &serde_json::to_vec(wire)?)?;
+            file.persistent_sync()?;
+            directory.sync()?;
+            Registry::load(file.path())
+        };
+        let target = Uuid::new_v4();
+        let mut owned = registry_fixture_v1(&base);
+        owned["version"] = json!(2);
+        let profile = &mut owned["profiles"][0];
+        profile["prearmed_start_profile"] = json!({"version": 1, "mode": "legacy"});
+        profile.as_object_mut().unwrap().remove("runner_token_file");
+        profile["owned_execution"] = json!(true);
+        profile["presence_file"] = json!(base.join("presence-not-opened.json"));
+        profile["launch_sources"] = json!([{"launch_target_id": target, "source": project}]);
+        let registry = load(&owned).unwrap();
+        let resolved = registry.profile("strict-docker").unwrap();
+        assert!(resolved.owned_execution);
+        assert!(resolved.runner_token_file.is_none());
+        assert_eq!(
+            registry.native_launch_source("strict-docker", target),
+            Some(project.as_path())
+        );
+        assert!(
+            registry
+                .native_launch_source("strict-docker", Uuid::new_v4())
+                .is_none()
+        );
+        assert!(registry.owned_executions.get().is_none());
+
+        // Each variant is refused: a runner key, a missing owned presence, a
+        // credential, a managed client, a network, a source outside the
+        // roots, a duplicate or nil target, and too many targets.
+        let variants: [fn(&mut serde_json::Value, &Path); 10] = [
+            |p, base| p["runner_token_file"] = json!(base.join("runner-token-not-opened")),
+            |p, _| {
+                p.as_object_mut().unwrap().remove("presence_file");
+            },
+            |p, base| p["manual_credential_file"] = json!(base.join("credential-not-opened")),
+            |p, base| p["providers_file"] = json!(base.join("providers-not-opened")),
+            |p, _| p["managed_clients"] = json!(true),
+            |p, _| {
+                p["network"] = json!("bridge");
+                p["policy_profile"] = json!("observe");
+            },
+            |p, base| p["launch_sources"][0]["source"] = json!(base.join("elsewhere")),
+            |p, _| {
+                let entry = p["launch_sources"][0].clone();
+                p["launch_sources"].as_array_mut().unwrap().push(entry);
+            },
+            |p, _| p["launch_sources"][0]["launch_target_id"] = json!(Uuid::nil()),
+            |p, base| {
+                p["launch_sources"] = json!(
+                    (0..65)
+                        .map(|_| json!({
+                            "launch_target_id": Uuid::new_v4(),
+                            "source": base.join("source-not-opened/project"),
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            },
+        ];
+        for (index, variant) in variants.into_iter().enumerate() {
+            let mut wire = owned.clone();
+            variant(&mut wire["profiles"][0], &base);
+            assert!(load(&wire).is_err(), "owned profile variant {index} loads");
+        }
+
+        // A historical profile keeps its runner key and maps no native target;
+        // a version 1 registry cannot select the owned execution.
+        let mut historical = registry_fixture_v1(&base);
+        historical["version"] = json!(2);
+        historical["profiles"][0]["prearmed_start_profile"] =
+            json!({"version": 1, "mode": "legacy"});
+        let registry = load(&historical).unwrap();
+        let resolved = registry.profile("strict-docker").unwrap();
+        assert!(!resolved.owned_execution && resolved.runner_token_file.is_some());
+        let mut sources = historical.clone();
+        sources["profiles"][0]["launch_sources"] =
+            json!([{"launch_target_id": target, "source": project}]);
+        assert!(load(&sources).is_err());
+        let mut keyless = historical.clone();
+        keyless["profiles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("runner_token_file");
+        assert!(load(&keyless).is_err());
+        let mut v1 = registry_fixture_v1(&base);
+        v1["profiles"][0]["owned_execution"] = json!(true);
+        assert!(load(&v1).is_err());
     }
 
     #[test]
