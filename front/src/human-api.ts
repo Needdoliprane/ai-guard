@@ -485,8 +485,11 @@ export class HumanApiClient {
           if (new TextEncoder().encode(message.data).byteLength > 256 * 1024) throw new HumanContractError();
           if (message.event === "error") {
             const value = this.#parseText(message.data);
-            const code = object(value) && object(value.error) ? value.error.code : "identity_unavailable";
-            this.#reject(this.#parseError(value, ["authentication_required", "credential_invalid", "credential_expired", "identity_revoked"].includes(String(code)) ? 401 : 403));
+            const code = object(value) && object(value.error) ? String(value.error.code) : "identity_unavailable";
+            const status = ["authentication_required", "credential_invalid", "credential_expired", "identity_revoked"].includes(code)
+              ? 401
+              : code === "audit_read_budget_exhausted" ? 429 : 403;
+            this.#reject(this.#parseError(value, status));
           }
           if (message.event !== "human_audit") return;
           const page = this.#validateEventPage(parseHumanEventPage(this.#parseText(message.data), false, "stream"), snapshot, selection);

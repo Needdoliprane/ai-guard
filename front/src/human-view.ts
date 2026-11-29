@@ -133,7 +133,6 @@ export class HumanDashboard {
   #mode: DashboardMode = "contexts";
   #generation = 0;
   #selectionGeneration = 0;
-  #invalidation = 0;
   #scope = new AbortController();
   #selectionAbort = new AbortController();
   #exportAbort = new AbortController();
@@ -157,7 +156,6 @@ export class HumanDashboard {
   #streamLabel: HTMLElement | null = null;
   #navigation: HTMLElement | null = null;
   #poll: ReturnType<typeof setInterval> | undefined;
-  #refreshTimer: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
   #mounted = false;
   #visibilityGeneration = 0;
@@ -251,7 +249,7 @@ export class HumanDashboard {
         if (!readingIdentity && !this.#api.readBudgetStopped && this.#delegatedChange.phase !== "sending") void this.#loadIdentity();
       },
       onReadBudgetExhausted: () => {
-        this.#exportAbort.abort(); clearTimeout(this.#refreshTimer); this.#refreshTimer = undefined;
+        this.#exportAbort.abort();
         this.#resources.stale = true; this.#events.stale = true; this.#brokers.stale = true; this.#workers.stale = true;
         this.#streamStatus = "Lecture automatique suspendue"; this.#supervision?.budgetStopped(); this.#sessionConversation?.suspend(); this.#render();
       },
@@ -373,11 +371,10 @@ export class HumanDashboard {
     if (keepDelegatedChange) this.#delegatedChange.withdrawOffer();
     else this.#delegatedChange.clear();
     this.#closeEditor();
-    this.#generation++; this.#selectionGeneration++; this.#invalidation++;
+    this.#generation++; this.#selectionGeneration++;
     this.#scope.abort(); this.#scope = new AbortController();
     this.#selectionAbort.abort(); this.#selectionAbort = new AbortController();
     this.#exportAbort.abort(); this.#detailAbort.abort();
-    clearTimeout(this.#refreshTimer); this.#refreshTimer = undefined;
     this.#context = null; this.#selection = null; this.#resources = readState(); this.#events = readState();
     this.#closeSupervision(); this.#supervisionPreferences = defaultSupervisionPreferences();
     this.#closeJournal(); this.#journalPreferences = defaultJournalPreferences();
@@ -677,7 +674,6 @@ export class HumanDashboard {
     this.#selectionAbort.abort(); this.#selectionAbort = new AbortController();
     this.#exportAbort.abort(); this.#detailAbort.abort(); this.#detailGeneration++;
     this.#dialog?.close(); this.#dialog?.remove(); this.#dialog = null;
-    clearTimeout(this.#refreshTimer); this.#refreshTimer = undefined;
     if (this.#downloadUrl) URL.revokeObjectURL(this.#downloadUrl); this.#downloadUrl = null;
     this.#exporting = false; this.#exportMessage = ""; this.#exportPages = 0; this.#exportBytes = 0;
   }
@@ -1264,13 +1260,13 @@ export class HumanDashboard {
   async #loadResources(cursor = this.#resources.cursor, history = this.#resources.history, operatorRetry = false) {
     if (!this.#canResources() || this.#mode !== "resources" || this.#closed || this.#resources.loading ||
       this.#api.readBudgetStopped && !operatorRetry) return;
-    const state = this.#resources; const generation = this.#generation; const invalidation = this.#invalidation;
+    const state = this.#resources; const generation = this.#generation;
     state.loading = true; this.#render();
     try {
       const page = await this.#api.resources(cursor, this.#scope.signal);
       if (this.#closed || generation !== this.#generation) return;
       state.value = page; state.cursor = cursor; state.history = history; state.loadedAt = new Date().toISOString();
-      state.error = ""; state.stale = invalidation !== this.#invalidation;
+      state.error = ""; state.stale = false;
       const selected = this.#selection;
       const updated = selected && page.items.find((item) => item.resource.kind === selected.item.resource.kind && item.resource.resource_id === selected.item.resource.resource_id);
       if (updated && selected && (!updated.permissions.metadata || selected.view === "content" && !updated.permissions.content)) this.#denySelection("Les droits de cette ressource ont changé. Choisissez une consultation autorisée.");
@@ -1288,7 +1284,7 @@ export class HumanDashboard {
         state.value = null; if (this.#selection) this.#denySelection(error.message);
       }
       state.error = failure(error); state.stale = true;
-    } finally { state.loading = false; if (!this.#closed && generation === this.#generation) { this.#render(); if (state.stale && !state.error) this.#schedule(); } }
+    } finally { state.loading = false; if (!this.#closed && generation === this.#generation) this.#render(); }
   }
   #canReadConversation(item: HumanResource) {
     const principal = this.#identity?.principal;
@@ -1345,12 +1341,12 @@ export class HumanDashboard {
     const selection = this.#selection;
     if (!selection || this.#mode !== "events" || !this.#canEvents() || this.#closed || this.#events.loading ||
       this.#api.readBudgetStopped && !operatorRetry) return;
-    const state = this.#events; const generation = this.#generation; const selected = this.#selectionGeneration; const invalidation = this.#invalidation;
+    const state = this.#events; const generation = this.#generation; const selected = this.#selectionGeneration;
     state.loading = true; this.#render();
     try {
       const page = await this.#api.events({ view: selection.view, resource: selection.item.resource, cursor }, this.#selectionAbort.signal);
       if (this.#closed || generation !== this.#generation || selected !== this.#selectionGeneration) return;
-      state.value = page; state.cursor = cursor; state.history = history; state.error = ""; state.loadedAt = new Date().toISOString(); state.stale = invalidation !== this.#invalidation;
+      state.value = page; state.cursor = cursor; state.history = history; state.error = ""; state.loadedAt = new Date().toISOString(); state.stale = false;
       return true;
     } catch (error) {
       if (this.#closed || generation !== this.#generation || selected !== this.#selectionGeneration || error instanceof HumanSuperseded) return;
@@ -1358,7 +1354,7 @@ export class HumanDashboard {
         this.#denySelection(error.message); this.#refreshActive(true); return;
       }
       state.error = failure(error); state.stale = true;
-    } finally { state.loading = false; if (!this.#closed && generation === this.#generation && selected === this.#selectionGeneration) { this.#render(); if (state.stale && !state.error) this.#schedule(); } }
+    } finally { state.loading = false; if (!this.#closed && generation === this.#generation && selected === this.#selectionGeneration) this.#render(); }
   }
   #renderEvents() {
     const selection = this.#selection; const state = this.#events;
@@ -1382,14 +1378,6 @@ export class HumanDashboard {
                 item.metadata.decision ? badge(`Décision : ${item.metadata.decision}`) : badge("Décision non fournie"))),
             action("Détails", `human-event-${index}`, () => { void this.#showEvent(item); }, !this.#canShowEvent(selection, item))))),
       this.#pagination(state, (next, previous) => { void this.#loadEvents(next, previous); }), this.#renderExport());
-  }
-  #schedule() {
-    if (this.#refreshTimer !== undefined || this.#closed || this.#api.readBudgetStopped || !this.#canResources() || !["resources", "events"].includes(this.#mode)) return;
-    const generation = this.#generation; const mode = this.#mode;
-    this.#refreshTimer = setTimeout(() => {
-      this.#refreshTimer = undefined; if (generation !== this.#generation || mode !== this.#mode) return;
-      this.#refreshActive(true);
-    }, 1000);
   }
   #canShowEvent(selection: { item: HumanResource; view: HumanView }, item: HumanEvent) {
     return this.#mode === "events" && this.#canEvents() && selection.item.permissions.metadata &&

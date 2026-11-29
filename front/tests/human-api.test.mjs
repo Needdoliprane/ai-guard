@@ -232,6 +232,31 @@ test("SSE humain interprète son erreur terminale et ne traite pas une séquence
   } finally { client.close(); }
 });
 
+test("SSE humain arme immédiatement le budget durable sur audit_read_budget_exhausted (429)", async () => {
+  let budgetEvents = 0; let calls = 0;
+  const client = new HumanApiClient("private-human-bearer-123456789", {
+    onAuthentication: () => assert.fail("ne doit pas fermer la session"),
+    onContextInvalidated: () => assert.fail("ne doit pas fermer le contexte"),
+    onReadBudgetExhausted: (error) => { budgetEvents++; assert.equal(error.status, 429); assert.equal(error.code, "audit_read_budget_exhausted"); },
+  }, async (path) => {
+    calls++;
+    if (identityRoute(path)) return Response.json(identity());
+    const body = `event: error\ndata: ${JSON.stringify({ error: { code: "audit_read_budget_exhausted", message: "Budget atteint", retry_action: "contact_operator" } })}\n\n`;
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  });
+  try {
+    await client.identity(); client.selectContext("context-a");
+    await assert.rejects(client.listen({ view: "metadata" }, new AbortController().signal, () => {}, () => {}),
+      (error) => error instanceof HumanApiError && error.status === 429 && error.code === "audit_read_budget_exhausted");
+    assert.equal(budgetEvents, 1);
+    assert.equal(client.readBudgetStopped, true);
+    assert.equal(client.context?.id, "context-a");
+    const stopped = calls;
+    await assert.rejects(client.resources(), (error) => error.status === 429 && error.code === "audit_read_budget_exhausted");
+    assert.equal(calls, stopped, "aucune lecture automatique après fermeture SSE sur budget");
+  } finally { client.close(); }
+});
+
 test("la limite de réponse et l’annulation d’export ne livrent aucun contenu partiel", async () => {
   let oversized = true; let reads = 0;
   const { client } = make(async (path) => {
