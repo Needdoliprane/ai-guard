@@ -169,3 +169,226 @@ fn fresh_store15_and_auth5_share_the_owner_across_native_reopen() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn owned_startup_refuses_v4_authentication_ledger_without_writing() -> Result<()> {
+    use crate::audit::authentication::AuthenticationAuditFailureV1;
+
+    let (_temp, root) = private_directory()?;
+    let auth_dir = root
+        .persistent_child("auth-v4", true)?
+        .context("auth-v4 dir")?;
+    let installation = Uuid::new_v4();
+    let store = fresh_source(&root, "A", installation)?;
+    let (policy, plan) = policy_and_capacity();
+    let auth_path = auth_dir.path().join("authentication.sqlite");
+    let v4 = AuthenticationAudit::init_new_v4(
+        &auth_path,
+        installation,
+        policy,
+        plan,
+        Redactor::new(vec![]),
+    )?;
+    let verified = v4.verify()?;
+    drop(v4);
+    let auth_descriptor = HumanSourceDescriptorV1 {
+        source_id: Uuid::new_v4(),
+        kind: HumanSourceKindV1::AuthenticationLedger,
+        installation_id: installation,
+        durable_namespace_id: verified.namespace_id,
+        tenant_id: None,
+        storage_binding: observe_human_storage_binding(&auth_path)?,
+        required_format: 5,
+        authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
+            seq: i64::try_from(verified.head.sequence)?,
+            hash: verified.head.hash,
+        },
+    };
+    let oidc = HumanOidcConfigurationV1 {
+        public_config_digest: "cd".repeat(32),
+        mapping_revision: 1,
+    };
+    let union = StartupTestUnion::new(&root, vec![store.clone(), auth_descriptor], Some(oidc))?;
+    let store_before = checked_head(&store, None)?;
+    let store_bytes = fs::read(store.storage_binding.path())?;
+    let auth_bytes = fs::read(&auth_path)?;
+
+    for opener in [
+        HumanOwnedStartupBundle::open_native_sqlite,
+        HumanOwnedStartupBundle::open,
+    ] {
+        let Err(refusal) = opener(union.request()?) else {
+            anyhow::bail!("owned startup accepted a V4 authentication ledger");
+        };
+        assert_eq!(
+            refusal.downcast_ref::<AuthenticationAuditFailureV1>(),
+            Some(&AuthenticationAuditFailureV1::Format),
+            "unexpected V4 refusal: {refusal}"
+        );
+        assert_eq!(checked_head(&store, None)?, store_before);
+        assert_eq!(fs::read(store.storage_binding.path())?, store_bytes);
+        assert_eq!(fs::read(&auth_path)?, auth_bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn owned_startup_refuses_converted_auth4_to_auth5_ledger_without_writing() -> Result<()> {
+    use crate::audit::authentication::AuthenticationSourceFailure;
+    use crate::human_authority::maintenance::{
+        HumanMaintenanceResolvedViewV1, HumanMaintenanceSourceV1, HumanMaintenanceViewV1,
+        HumanSourcesMaintenanceConfigurationV1, HumanSourcesMaintenanceGuard,
+        HumanSourcesMaintenancePlanV1,
+    };
+
+    let (_temp, root) = private_directory()?;
+    let auth_dir = root
+        .persistent_child("auth-converted", true)?
+        .context("auth-converted dir")?;
+    let backup_dir = root
+        .persistent_child("auth-backup", true)?
+        .context("auth-backup dir")?;
+    let maint_config_dir = root
+        .persistent_child("maint-config", true)?
+        .context("maint-config dir")?;
+    let installation = Uuid::new_v4();
+    let store = fresh_source(&root, "A", installation)?;
+    let (policy, plan) = policy_and_capacity();
+    let auth_path = auth_dir.path().join("authentication.sqlite");
+    let v4 = AuthenticationAudit::init_new_v4(
+        &auth_path,
+        installation,
+        policy.clone(),
+        plan,
+        Redactor::new(vec![]),
+    )?;
+    let namespace = v4.verify()?.namespace_id;
+    drop(v4);
+
+    let auth_source_id = Uuid::new_v4();
+    let auth_binding = observe_human_storage_binding(&auth_path)?;
+    let anchor = {
+        let maint_files = vec![
+            (
+                HumanConfigurationFileKindV1::ControlConfiguration,
+                maint_config_dir.persistent_create("control.json", b"synthetic control")?,
+            ),
+            (
+                HumanConfigurationFileKindV1::TechnicalCredentials,
+                maint_config_dir.persistent_create("technical.json", b"synthetic technical")?,
+            ),
+            (
+                HumanConfigurationFileKindV1::OidcConfiguration,
+                maint_config_dir.persistent_create("oidc.json", b"synthetic oidc")?,
+            ),
+            (
+                HumanConfigurationFileKindV1::OidcTrustBundle,
+                maint_config_dir.persistent_create("trust.pem", b"synthetic trust")?,
+            ),
+        ];
+        let config_descriptors = maint_files
+            .iter()
+            .map(|(kind, file)| {
+                Ok(HumanConfigurationFileV1 {
+                    kind: *kind,
+                    storage_binding: observe_human_storage_binding(file.path())?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let maint_config = HumanAuthorityConfigurationV1 {
+            control_config_revision: 1,
+            public_config_digest: "ab".repeat(32),
+            oidc: Some(HumanOidcConfigurationV1 {
+                public_config_digest: "cd".repeat(32),
+                mapping_revision: 1,
+            }),
+            files: config_descriptors,
+        };
+        let view = HumanMaintenanceViewV1 {
+            sources: vec![HumanMaintenanceSourceV1 {
+                source_id: auth_source_id,
+                kind: HumanSourceKindV1::AuthenticationLedger,
+                installation_id: installation,
+                durable_namespace_id: namespace,
+                tenant_id: None,
+                storage_binding: auth_binding.clone(),
+                required_format: 5,
+            }],
+            configuration: maint_config,
+        };
+        let plan_doc = HumanSourcesMaintenancePlanV1 {
+            version: 1,
+            migration_id: Uuid::new_v4(),
+            installation_id: installation,
+            prior: None,
+            target: view.clone(),
+            prior_active_manifest: None,
+            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+            selected_source_id: None,
+        };
+        let plan_file =
+            root.persistent_create("maint-plan.json", &serde_json::to_vec(&plan_doc)?)?;
+        let resolved =
+            HumanMaintenanceResolvedViewV1::new(view.sources, view.configuration, maint_files)?;
+        let guard = HumanSourcesMaintenanceGuard::acquire(
+            plan_file,
+            HumanSourcesMaintenanceConfigurationV1::new(None, resolved, None),
+        )?;
+        let token = guard.target_source(auth_source_id)?;
+        let maintenance = AuthenticationAudit::open_review_maintenance(
+            &auth_path,
+            installation,
+            policy,
+            Redactor::new(vec![]),
+            &token,
+        )?;
+        maintenance.with_review_maintenance_writer(&token, |writer| {
+            let backup =
+                writer.prepare_backup(&token, &backup_dir.path().join("authentication.sqlite"))?;
+            let receipt = writer.install_format5(&backup)?;
+            writer.commit()?;
+            Ok(receipt)
+        })?
+    };
+
+    let converted_descriptor = HumanSourceDescriptorV1 {
+        source_id: auth_source_id,
+        kind: HumanSourceKindV1::AuthenticationLedger,
+        installation_id: installation,
+        durable_namespace_id: namespace,
+        tenant_id: None,
+        storage_binding: auth_binding,
+        required_format: 5,
+        authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
+            seq: i64::try_from(anchor.sequence)?,
+            hash: anchor.hash,
+        },
+    };
+    let oidc = HumanOidcConfigurationV1 {
+        public_config_digest: "cd".repeat(32),
+        mapping_revision: 1,
+    };
+    let union =
+        StartupTestUnion::new(&root, vec![store.clone(), converted_descriptor], Some(oidc))?;
+    let store_before = checked_head(&store, None)?;
+    let store_bytes = fs::read(store.storage_binding.path())?;
+    let auth_bytes = fs::read(&auth_path)?;
+
+    for opener in [
+        HumanOwnedStartupBundle::open_native_sqlite,
+        HumanOwnedStartupBundle::open,
+    ] {
+        let Err(refusal) = opener(union.request()?) else {
+            anyhow::bail!("owned startup accepted a converted Auth4->Auth5 ledger");
+        };
+        assert_eq!(
+            refusal.downcast_ref::<AuthenticationSourceFailure>(),
+            Some(&AuthenticationSourceFailure::NativeOriginRequired),
+            "unexpected converted Auth5 refusal: {refusal}"
+        );
+        assert_eq!(checked_head(&store, None)?, store_before);
+        assert_eq!(fs::read(store.storage_binding.path())?, store_bytes);
+        assert_eq!(fs::read(&auth_path)?, auth_bytes);
+    }
+    Ok(())
+}

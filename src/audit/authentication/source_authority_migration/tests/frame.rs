@@ -36,7 +36,7 @@ fn framed(
 
 #[test]
 fn auth5_framed_check_runs_two_owner_revalidations_against_four_through_physical() -> Result<()> {
-    let f = Fixture::new(8).activate();
+    let f = OwnedFixture::native(8);
     let epoch = f.owner.try_read_epoch()?;
     let access = AuthenticationSourceAccess::read(&epoch, &f.source)?;
     let db = durable::connection(&f.audit.inner.backing, true)?;
@@ -56,7 +56,7 @@ fn auth5_framed_check_runs_two_owner_revalidations_against_four_through_physical
 #[test]
 fn auth5_manifest_substituted_inside_the_comparison_is_refused_on_both_paths() -> Result<()> {
     for is_framed in [true, false] {
-        let f = Fixture::new(8).activate();
+        let f = OwnedFixture::native(8);
         let epoch = f.owner.try_read_epoch()?;
         let access = AuthenticationSourceAccess::read(&epoch, &f.source)?;
         let db = durable::connection(&f.audit.inner.backing, true)?;
@@ -100,7 +100,7 @@ fn auth5_manifest_substituted_inside_the_comparison_is_refused_on_both_paths() -
 /// comparison reaches the backing at all.
 #[test]
 fn auth5_manifest_substituted_before_the_call_is_refused_before_the_comparison() -> Result<()> {
-    let f = Fixture::new(8).activate();
+    let f = OwnedFixture::native(8);
     let epoch = f.owner.try_read_epoch()?;
     let access = AuthenticationSourceAccess::read(&epoch, &f.source)?;
     let db = durable::connection(&f.audit.inner.backing, true)?;

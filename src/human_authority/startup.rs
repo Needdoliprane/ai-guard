@@ -505,6 +505,30 @@ impl OwnedStartupPreparation {
                 }
             }
         }
+        // Every owned opening refuses V4 and converted Auth4→Auth5 ledgers
+        // read-only before any source in the union opens read-write. The
+        // Store16+Auth5 refusal keeps its dedicated preflight refusal above.
+        if limits.is_empty() {
+            for descriptor in &owner.closure().sources {
+                if descriptor.kind == HumanSourceKindV1::AuthenticationLedger {
+                    let source = owner.source_token(descriptor.source_id)?;
+                    let Some(HumanOwnedSourceOptions::AuthenticationLedger {
+                        redactor,
+                        policy,
+                        capacity_plan,
+                    }) = request.sources.get(&descriptor.source_id)
+                    else {
+                        anyhow::bail!("source options kind differs");
+                    };
+                    AuthenticationAudit::preflight_native_review_startup(
+                        &source,
+                        policy,
+                        capacity_plan,
+                        redactor,
+                    )?;
+                }
+            }
+        }
         Ok(Self {
             owner,
             sources: request.sources,
