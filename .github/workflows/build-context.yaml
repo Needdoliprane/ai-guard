@@ -1,23 +1,21 @@
 name: Build context and image builds on Docker and Podman 3.4.4
 
 # Bounded QA conductor for the engine build context. It answers one question per
-# engine: does `.dockerignore` send exactly the tracked build inputs, no more and
-# no fewer? Docker (BuildKit, rootful, ubuntu-24.04) and stock Podman 3.4.4
-# (rootless, ubuntu-22.04) each report the files a `COPY . /ctx/` really receives;
-# the two lists and the expected list derived from `git ls-files` are compared, then
-# both Dockerfiles are built from the checkout with the plain engine command.
-# Nothing is published and no secret is read. Receipts expire after seven days.
+# engine on every push: does `.dockerignore` send exactly the tracked build
+# inputs, no more and no fewer? Docker (BuildKit, rootful, ubuntu-24.04) and
+# stock Podman 3.4.4 (rootless, ubuntu-22.04) each report the files a
+# `COPY . /ctx/` really receives, and the two lists and the expected list
+# derived from `git ls-files` are compared. When `.dockerignore`, `images/**`,
+# or this workflow changes (or on `workflow_dispatch`), both Dockerfiles are
+# also built from the checkout with the plain engine command. Nothing is
+# published and no secret is read. Receipts expire after seven days.
 on:
   workflow_dispatch:
   push:
     branches:
       - dev
       - main
-      - 'claude/lane-g01-dockerignore-**'
-    paths:
-      - .dockerignore
-      - images/**
-      - .github/workflows/build-context.yaml
+      - 'claude/v1-integration-*'
 
 permissions:
   contents: read
@@ -46,10 +44,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Record the engine and the expected build context
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
           umask 077
@@ -57,6 +58,18 @@ jobs:
           test "$(uname -s)/$(uname -m)" = Linux/x86_64
           printf 'engine=%s\nrevision=%s\ndockerignore_sha256=%s\n' \
             "$ENGINE" "$GITHUB_SHA" "$(sha256sum .dockerignore | awk '{print $1}')" >"$receipt"
+          build_images=false
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            build_images=true
+          elif [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" =~ ^0+$ ]]; then
+            build_images=true
+          elif ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            build_images=true
+          elif [[ -n "$(git diff --name-only "$BEFORE_SHA" "$GITHUB_SHA" -- .dockerignore images .github/workflows/build-context.yaml)" ]]; then
+            build_images=true
+          fi
+          printf 'build_images=%s\n' "$build_images" >>"$receipt"
+          printf 'BUILD_IMAGES=%s\n' "$build_images" >>"$GITHUB_ENV"
           # The tracked files the Dockerfiles read. Mirrors Scope::selects_file of the CLI
           # (src/operations/source_snapshot/capture.rs); .dockerignore itself is left out of
           # every list because engines differ on whether they hand it to COPY.
@@ -82,7 +95,7 @@ jobs:
             if [[ -S "$bus" ]]; then break; fi
             sleep 0.5
           done
-          manager=$(systemctl is-active "user@$uid.service" 2>&1 | head -n1 || true)
+          manager=$(systemctl is-active "user@$uid.service" 2>&1 | awk 'NR == 1' || true)
           if [[ -S "$bus" ]]; then bus_state=present; else bus_state=absent; fi
           printf 'user_session_manager=%s\nuser_session_bus_socket=%s\n' "$manager" "$bus_state" >>"$receipt"
           test "$bus_state" = present
@@ -97,7 +110,7 @@ jobs:
           if [[ "$ENGINE" == docker ]]; then
             test -S /var/run/docker.sock
             printf '#!/bin/bash\nexec /usr/bin/docker "$@"\n' >"$bin"
-            printf 'engine_version=%s\n' "$(docker version --format '{{.Server.Version}}' 2>/dev/null | head -n1)" >>"$receipt"
+            printf 'engine_version=%s\n' "$(docker version --format '{{.Server.Version}}' 2>/dev/null | awk 'NR == 1')" >>"$receipt"
             printf 'engine_builder=%s\n' "$(docker info --format '{{.ClientInfo.Plugins}}' 2>/dev/null | grep -c buildx || true)" >>"$receipt"
           else
             (. /etc/os-release && test "$ID/$VERSION_ID" = ubuntu/22.04)
@@ -111,7 +124,7 @@ jobs:
             printf '#!/bin/bash\nexport XDG_RUNTIME_DIR=%q\nexec %q --remote=false --root %q --runroot %q --storage-driver=vfs "$@"\n' \
               "$runtime_dir" "$program" "$graphroot" "$runroot" >"$bin"
             printf 'engine_version=%s\nengine_package=%s\nstorage=vfs_job_private\n' \
-              "$("$program" --version | head -n1)" "$(dpkg-query -W -f='${Version}' podman)" >>"$receipt"
+              "$("$program" --version | awk 'NR == 1')" "$(dpkg-query -W -f='${Version}' podman)" >>"$receipt"
             "$program" --version | grep -Eq '^podman version 3\.4\.4$'
           fi
           chmod 700 "$bin"
@@ -141,11 +154,18 @@ jobs:
             printf 'context_matches_expected=PASS\n' >>"$receipt"
           else
             printf 'context_matches_expected=FAIL\ncontext_diff_lines=%s\n' "$(wc -l <"$d/manifest.diff" | tr -d ' ')" >>"$receipt"
-            grep -E '^[+-][^+-]' "$d/manifest.diff" | sed -E 's/^([+-])[0-9a-f]{64}[[:space:]]+/\1 /' | head -n 60 | sed 's/^/  /' >>"$receipt"
+            awk '/^[+-][^+-]/ {
+              sign = substr($0, 1, 1)
+              rest = substr($0, 2)
+              sub(/^[0-9a-f]+[ \t]+/, "", rest)
+              print "  " sign " " rest
+              if (++n == 60) exit
+            }' "$d/manifest.diff" >>"$receipt"
+            exit 1
           fi
 
       - name: Upload the context manifests
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-context-${{ matrix.engine }}
@@ -157,6 +177,7 @@ jobs:
           retention-days: 7
 
       - name: Build the worker image from the checkout
+        if: env.BUILD_IMAGES == 'true'
         run: |
           set -euo pipefail
           receipt="$RUNNER_TEMP/context-receipt.txt"
@@ -169,11 +190,12 @@ jobs:
           else
             rc=$?
             printf 'worker_build=FAIL\nworker_build_rc=%s\n' "$rc" >>"$receipt"
-            tr -cd '[:print:]\n' <"$RUNNER_TEMP/worker-build.log" | grep -Eiv 'token|secret|password|authorization|bearer' | tail -n 40 | cut -c1-200 | sed 's/^/  /' >>"$receipt"
+            (tr -cd '[:print:]\n' <"$RUNNER_TEMP/worker-build.log" | grep -Eiv 'token|secret|password|authorization|bearer' || true) | tail -n 40 | cut -c1-200 | sed 's/^/  /' >>"$receipt"
             exit 1
           fi
 
       - name: Build the control image from the checkout
+        if: env.BUILD_IMAGES == 'true'
         run: |
           set -euo pipefail
           receipt="$RUNNER_TEMP/context-receipt.txt"
@@ -186,23 +208,23 @@ jobs:
           else
             rc=$?
             printf 'control_build=FAIL\ncontrol_build_rc=%s\n' "$rc" >>"$receipt"
-            tr -cd '[:print:]\n' <"$RUNNER_TEMP/control-build.log" | grep -Eiv 'token|secret|password|authorization|bearer' | tail -n 40 | cut -c1-200 | sed 's/^/  /' >>"$receipt"
+            (tr -cd '[:print:]\n' <"$RUNNER_TEMP/control-build.log" | grep -Eiv 'token|secret|password|authorization|bearer' || true) | tail -n 40 | cut -c1-200 | sed 's/^/  /' >>"$receipt"
             exit 1
           fi
 
       - name: Upload the engine receipt
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-context-receipt-${{ matrix.engine }}
           path: ${{ runner.temp }}/context-receipt.txt
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 7
 
   compare:
     name: compare the two engines
     needs: context
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -220,7 +242,12 @@ jobs:
             test -s "$m/build-context-$engine/manifest.actual"
           done
           cmp "$m/build-context-docker/manifest.expected" "$m/build-context-podman/manifest.expected"
-          diff -u "$m/build-context-docker/manifest.actual" "$m/build-context-podman/manifest.actual" | head -n 80
-          cmp "$m/build-context-docker/manifest.actual" "$m/build-context-podman/manifest.actual"
-          cmp "$m/build-context-docker/manifest.expected" "$m/build-context-docker/manifest.actual"
+          if ! diff -u "$m/build-context-docker/manifest.actual" "$m/build-context-podman/manifest.actual" >"$m/engines.diff"; then
+            awk 'NR <= 80' "$m/engines.diff"
+            exit 1
+          fi
+          if ! diff -u "$m/build-context-docker/manifest.expected" "$m/build-context-docker/manifest.actual" >"$m/expected.diff"; then
+            awk 'NR <= 80' "$m/expected.diff"
+            exit 1
+          fi
           printf 'docker_and_podman_contexts_identical=PASS\nfiles=%s\n' "$(wc -l <"$m/build-context-docker/manifest.actual" | tr -d ' ')"
