@@ -621,13 +621,16 @@ async fn verify_reopened_audit(
         "the viewer report differs from the reopened tenant audit"
     );
     let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()?;
     let uri = format!("{}/api/integrity", gateway.origin);
+    let viewer_token = fs::read_to_string(viewer)?;
     let wrong_scope = http
         .get(&uri)
         .query(&[("tenant_id", "tenant-b")])
-        .bearer_auth(fs::read_to_string(viewer)?)
+        .bearer_auth(&viewer_token)
         .send()
         .await?;
     ensure!(wrong_scope.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
@@ -639,5 +642,16 @@ async fn verify_reopened_audit(
         .send()
         .await?;
     ensure!(human.status() == reqwest::StatusCode::UNAUTHORIZED);
+    let runner_file = tenant["runner_token_file"]
+        .as_str()
+        .context("missing runner file")?;
+    let runner = http
+        .get(&uri)
+        .bearer_auth(fs::read_to_string(runner_file)?)
+        .send()
+        .await?;
+    ensure!(runner.status() == reqwest::StatusCode::FORBIDDEN);
+    let head = http.head(&uri).bearer_auth(&viewer_token).send().await?;
+    ensure!(head.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
 }
