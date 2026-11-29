@@ -737,3 +737,281 @@ async fn owned_runtime_store_reopens_extends_and_closes_its_epoch() -> Result<()
     eprintln!("witness schema unchanged");
     Ok(())
 }
+
+mod owned_startup {
+    //! The human source owner opens an owned MySQL tenant source from its
+    //! retained closure and records the Review incarnation of each opening.
+    use super::*;
+    use agentsandbox::{
+        control_fs::PrivateFile,
+        human_authority::{
+            HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanAuthorityMarkerReceiptV1,
+            HumanConfigurationFileKindV1, HumanConfigurationFileV1, HumanMysqlSourceDescriptorV1,
+            HumanSourcesConfigurationV1, HumanStorageProfileV1, MAX_HUMAN_MANIFEST_BYTES,
+            MysqlSourceBindingV1,
+            startup::{
+                HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
+                observe_human_storage_binding,
+            },
+        },
+        tenant_store::MysqlTenant,
+    };
+    use std::{collections::BTreeMap, os::unix::fs::OpenOptionsExt, sync::Arc};
+
+    fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    struct Installation {
+        _root: tempfile::TempDir,
+        manifest: PathBuf,
+        control: PathBuf,
+        credentials: PathBuf,
+        descriptor: HumanMysqlSourceDescriptorV1,
+        configuration: HumanAuthorityConfigurationV1,
+    }
+
+    impl Installation {
+        /// One closure with a single MySQL source; `mutate` alters the
+        /// descriptor before the digest is computed.
+        fn new(
+            config: &Config,
+            profile: &Profile,
+            ids: Ids,
+            anchor_hash: &str,
+            mutate: impl FnOnce(&mut HumanMysqlSourceDescriptorV1),
+        ) -> Result<Self> {
+            let root = tempfile::Builder::new()
+                .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+            let control = root.path().join("control.json");
+            let credentials = root.path().join("credentials.json");
+            private_write(&control, b"{\"fixture\":\"control\"}")?;
+            private_write(&credentials, b"{\"fixture\":\"credentials\"}")?;
+            let configuration = HumanAuthorityConfigurationV1 {
+                control_config_revision: 1,
+                public_config_digest: "a".repeat(64),
+                oidc: None,
+                files: vec![
+                    HumanConfigurationFileV1 {
+                        kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                        storage_binding: observe_human_storage_binding(&control)?,
+                    },
+                    HumanConfigurationFileV1 {
+                        kind: HumanConfigurationFileKindV1::TechnicalCredentials,
+                        storage_binding: observe_human_storage_binding(&credentials)?,
+                    },
+                ],
+            };
+            let mut descriptor = HumanMysqlSourceDescriptorV1 {
+                source_id: ids.source,
+                installation_id: ids.installation,
+                durable_namespace_id: profile.namespace,
+                tenant_id: profile.tenant_id.clone(),
+                storage_binding: MysqlSourceBindingV1 {
+                    server_uuid: config.server_uuid,
+                    schema: profile.database.clone(),
+                    host: config.host.clone(),
+                    port: config.port,
+                },
+                required_format: u32::from(profile.schema_version),
+                authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
+                    seq: 2,
+                    hash: anchor_hash.into(),
+                },
+            };
+            mutate(&mut descriptor);
+            let mut closure = HumanAuthorityClosureV1 {
+                version: 1,
+                installation_id: ids.installation,
+                closure_id: Uuid::new_v4(),
+                closure_revision: 1,
+                closure_digest: String::new(),
+                sources: Vec::new(),
+                configuration: configuration.clone(),
+                supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+                mysql_sources: vec![descriptor.clone()],
+            };
+            closure.closure_digest = closure.compute_digest()?;
+            let manifest = root.path().join("manifest.json");
+            private_write(&manifest, &serde_json::to_vec(&closure)?)?;
+            Ok(Self {
+                _root: root,
+                manifest,
+                control,
+                credentials,
+                descriptor,
+                configuration,
+            })
+        }
+
+        fn request(&self, store: MysqlAuditStore) -> Result<HumanOwnedStartupRequest> {
+            let tenant = Arc::new(MysqlTenant::new(store, tokio::runtime::Handle::current()));
+            Ok(HumanOwnedStartupRequest {
+                manifest: PrivateFile::open(&self.manifest, MAX_HUMAN_MANIFEST_BYTES as u64)?,
+                configuration: HumanSourcesConfigurationV1::with_mysql_sources(
+                    Vec::new(),
+                    vec![self.descriptor.clone()],
+                    self.configuration.clone(),
+                    vec![
+                        (
+                            HumanConfigurationFileKindV1::ControlConfiguration,
+                            PrivateFile::open(&self.control, 4096)?,
+                        ),
+                        (
+                            HumanConfigurationFileKindV1::TechnicalCredentials,
+                            PrivateFile::open(&self.credentials, 4096)?,
+                        ),
+                    ],
+                )?,
+                sources: BTreeMap::from([(
+                    self.descriptor.source_id,
+                    HumanOwnedSourceOptions::MysqlTenantStore { tenant },
+                )]),
+            })
+        }
+    }
+
+    async fn revision(
+        config: &Config,
+        profile: &Profile,
+        runtime: &Material,
+        ids: Ids,
+    ) -> Result<u64> {
+        let store = config.runtime_store(profile, runtime, ids)?;
+        store.verify_control_projections().await?;
+        store.owned_incarnation_revision().await
+    }
+
+    fn startup_class(error: &anyhow::Error) -> &'static str {
+        let text = format!("{error:#}");
+        for (needle, class) in [
+            (
+                "differs from the retained source binding",
+                "binding_differs",
+            ),
+            ("storage_binding_mismatch", "anchor_differs"),
+            ("already held", "lock_already_held"),
+        ] {
+            if text.contains(needle) {
+                return class;
+            }
+        }
+        "unclassified"
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires a disposable MySQL 8.4 server with fresh owned 14/TLS and 15/mTLS schemas"]
+    async fn owned_human_startup_opens_the_mysql_source_and_records_its_incarnation() -> Result<()>
+    {
+        let (config, base) = Config::load()?;
+        let admin = config.material(&base, &config.admin)?;
+        let mut admin_conn = config.fixture(None, &config.admin.username, &admin).await?;
+        for profile in &config.profiles {
+            let version = profile.schema_version;
+            let step = |text: &str| eprintln!("[{version}] {text}");
+            let operator = config.material(&base, &profile.operator)?;
+            let runtime = config.material(&base, &profile.runtime)?;
+            let lock = lock_name(config.server_uuid, &profile.database);
+            let ids = Ids {
+                operation: Uuid::new_v4(),
+                installation: Uuid::new_v4(),
+                source: Uuid::new_v4(),
+            };
+            publish_owned_fresh_source(
+                config.endpoint(&profile.database, &profile.operator.username),
+                operator.credentials(),
+                config.request(profile, ids),
+            )
+            .await?;
+            let anchor = {
+                let store = config.runtime_store(profile, &runtime, ids)?;
+                store.verify_control_projections().await?;
+                store.owned_authority_state().await?
+            };
+            wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+            ensure!(anchor.anchor_seq == 2 && anchor.revision == 0);
+            step("fresh source published; anchor read at seq 2, revision 0");
+
+            // A closure whose receipt or binding differs opens nothing.
+            let foreign_anchor = Installation::new(&config, profile, ids, &"e".repeat(64), |_| {})?;
+            let refused = HumanOwnedStartupBundle::open(
+                foreign_anchor.request(config.runtime_store(profile, &runtime, ids)?)?,
+            )
+            .err()
+            .context("a closure with another anchor receipt must not open")?;
+            wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+            let other_port =
+                Installation::new(&config, profile, ids, &anchor.anchor_hash, |descriptor| {
+                    descriptor.storage_binding.port = config.port.wrapping_add(1)
+                })?;
+            let rebound = HumanOwnedStartupBundle::open(
+                other_port.request(config.runtime_store(profile, &runtime, ids)?)?,
+            )
+            .err()
+            .context("a closure binding another endpoint must not open")?;
+            ensure!(
+                startup_class(&refused) == "anchor_differs"
+                    && startup_class(&rebound) == "binding_differs",
+                "startup refusals: anchor {}, binding {}",
+                startup_class(&refused),
+                startup_class(&rebound)
+            );
+            ensure!(revision(&config, profile, &runtime, ids).await? == 0);
+            wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+            step("foreign anchor receipt and foreign endpoint refused; revision still 0");
+
+            // The exact closure opens and records incarnation 1, then 2.
+            let installation =
+                Installation::new(&config, profile, ids, &anchor.anchor_hash, |_| {})?;
+            let bundle = HumanOwnedStartupBundle::open(
+                installation.request(config.runtime_store(profile, &runtime, ids)?)?,
+            )?;
+            ensure!(
+                lock_holder(&mut admin_conn, &lock).await?.is_some(),
+                "the opened source must hold its named lock"
+            );
+            let rival = HumanOwnedStartupBundle::open(
+                installation.request(config.runtime_store(profile, &runtime, ids)?)?,
+            )
+            .err()
+            .context("a second owner must not open the same closure")?;
+            drop(bundle);
+            wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+            ensure!(revision(&config, profile, &runtime, ids).await? == 1);
+            wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+            step(&format!(
+                "owner opened the source with incarnation 1; rival owner refused ({})",
+                startup_class(&rival)
+            ));
+            let bundle = HumanOwnedStartupBundle::open(
+                installation.request(config.runtime_store(profile, &runtime, ids)?)?,
+            )?;
+            drop(bundle);
+            wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+            ensure!(revision(&config, profile, &runtime, ids).await? == 2);
+            wait_released(&mut admin_conn, &lock, Duration::from_secs(5)).await?;
+            let chain = verify_owned_audit_chain(
+                config.endpoint(&profile.database, &profile.operator.username),
+                operator.credentials(),
+                config.request(profile, ids),
+            )
+            .await?;
+            ensure!(
+                chain.head_seq == 7,
+                "two incarnations follow the fresh prefix"
+            );
+            step("reopened by a new owner with incarnation 2; History verified at seq 7");
+        }
+        admin_conn.disconnect().await?;
+        Ok(())
+    }
+}
