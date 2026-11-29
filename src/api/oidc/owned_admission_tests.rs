@@ -394,12 +394,27 @@ async fn verified_native_handler_commits_only_a_mapped_membership_and_reopen_ref
             )
             .await?;
             assert_eq!(status, StatusCode::OK);
+            // Tenant A's part refuses any new admission, yet the session's held
+            // close is recorded: the Logout intention and its Close.
             assert_eq!(
                 closed,
-                json!({"version":1,"local_session":"closed","provider_logout":"not_attempted","audit":"unavailable"})
+                json!({"version":1,"local_session":"closed","provider_logout":"not_attempted","audit":"recorded"})
             );
-            assert_eq!(head()?, exhausted_head);
-            // Revocation first: access is gone although the close is owed.
+            assert_eq!(head()?, exhausted_head + 2);
+            owned.inspect_authentication_for_test(|audit, access| {
+                assert_eq!(
+                    audit
+                        .session_current_owned(access, first_session.unwrap())?
+                        .unwrap()
+                        .state,
+                    SessionState::Closed {
+                        reason: Reason::UserRequested
+                    }
+                );
+                Ok(())
+            })?;
+            assert!(oidc.registry.lock().unwrap().owned_close_debt.is_empty());
+            // Revocation first: access is gone.
             assert_eq!(
                 error_code(
                     &call(&public, "/api/v1/human/identity", Some(&credential), None).await?
