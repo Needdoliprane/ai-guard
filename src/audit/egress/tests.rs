@@ -211,7 +211,7 @@ fn ordinary_control_and_identity_writes_preserve_terminal_audit_reservation() {
 #[test]
 fn session_requires_real_active_resource_and_historical_tenant_ceiling() {
     let fixture = Fixture::new(EgressStoreLimitsV1::default());
-    fixture
+    let tenant = fixture
         .install(&fixture.replace(
             EgressPolicySelectorV1::Tenant,
             0,
@@ -231,17 +231,31 @@ fn session_requires_real_active_resource_and_historical_tenant_ceiling() {
             .install(&fixture.replace(selector.clone(), 0, 0, &["other.example.test:443"]))
             .is_err()
     );
-    fixture
+    let session = fixture
         .install(&fixture.replace(selector.clone(), 0, 0, &["api.example.test:443"]))
         .unwrap();
-    fixture
+    let replacement = fixture
         .install(&fixture.replace(EgressPolicySelectorV1::Tenant, 1, 1, &[]))
         .unwrap();
     assert!(!fixture.current_intersection_allows(&selector, "api.example.test:443"));
+    let revoked = fixture
+        .revoke(
+            &EgressRevokePolicyV1::new(uuid::Uuid::new_v4(), EgressPolicySelectorV1::Tenant, 2, 2)
+                .unwrap(),
+        )
+        .unwrap();
     fixture.end_session(&selector);
     fixture
         .revoke(&EgressRevokePolicyV1::new(uuid::Uuid::new_v4(), selector, 1, 1).unwrap())
         .unwrap();
+    replay::emission_policy_tests::assert_owned_policy_receipts(
+        &mut fixture.stores[0].db.lock().unwrap(),
+        &tenant,
+        &session,
+        &replacement,
+        &revoked,
+    )
+    .unwrap();
 }
 
 // Missing mandatory audit and actual SQLite FULL must roll back all five

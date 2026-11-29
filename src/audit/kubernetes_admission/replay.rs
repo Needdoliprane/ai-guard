@@ -330,7 +330,7 @@ pub(super) fn held_usage_before(db: &Connection, before: i64) -> anyhow::Result<
 }
 
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let version = crate::audit::fresh_tenant::inherited_format(db)?;
     let mut statement = db.prepare("SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind GLOB 'control.kubernetes.create.*' ORDER BY seq")?;
     let events = statement
         .query_map([], row_event)?

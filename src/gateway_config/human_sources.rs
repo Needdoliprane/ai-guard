@@ -17,7 +17,7 @@ use agentsandbox::{
         migration::operator::parse_private_token_file,
         startup::{
             HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
-            observe_human_storage_binding,
+            NativeStore16StartupRefusal, observe_human_storage_binding,
         },
     },
     redaction::Redactor,
@@ -77,6 +77,7 @@ pub(crate) fn resolved_control(
         audit_capacity_policy: tenant.audit_capacity_policy.as_ref(),
         workload_audit_policy: tenant.workload_audit_policy.as_ref(),
         relay_retention_policy: tenant.relay_retention_policy.as_ref(),
+        source16_egress_limits: tenant.source16_egress_limits,
         held_create_policy: tenant.held_create_policy.as_ref(),
         session_reservation_policy: tenant.session_reservation_policy.as_ref(),
         session_recovery_policy: tenant.session_recovery_policy.as_ref(),
@@ -124,7 +125,7 @@ fn load_owned_tenants_from_registry(
     registry: &PrivateFile,
 ) -> Result<(Vec<ConfiguredTenant>, Vec<PrivateFile>)> {
     let mut token_files = Vec::new();
-    let tenants = super::load_from_retained_registry(registry, |path| {
+    let tenants = super::load_retained_registry_for_profile(registry, true, |path| {
         let file = PrivateFile::open(&absolute_path(path)?, 1024)?;
         let token = parse_private_token_file(file.bytes())?;
         token_files.push(file);
@@ -149,6 +150,7 @@ pub(crate) struct ResolvedOwnedSources {
     pub(crate) files: Vec<(HumanConfigurationFileKindV1, PrivateFile)>,
     pub(crate) token_files: Vec<PrivateFile>,
     sources: Vec<HumanSourceDescriptorV1>,
+    pub(crate) source16_egress_limits: BTreeMap<uuid::Uuid, Source16EgressLimitsV1>,
     options: BTreeMap<uuid::Uuid, HumanOwnedSourceOptions>,
     credentials: PrivateFile,
 }
@@ -161,9 +163,10 @@ impl ResolvedOwnedSources {
         if require_compose_binding {
             agentsandbox::operations::native_compose::verify_expected_local_source(&self.manifest)?;
         }
-        let (request, credentials) = self.into_startup_request().map_err(owned_startup_refused)?;
-        let bundle =
-            HumanOwnedStartupBundle::open_native_sqlite(request).map_err(owned_startup_refused)?;
+        let (request, credentials, limits) =
+            self.into_startup_parts().map_err(owned_startup_refused)?;
+        let bundle = HumanOwnedStartupBundle::open_native_sqlite_with_limits(request, &limits)
+            .map_err(owned_startup_refused)?;
         Ok(PreparedOwnedSources {
             bundle,
             credentials,
@@ -171,6 +174,21 @@ impl ResolvedOwnedSources {
     }
 
     pub(crate) fn into_startup_request(self) -> Result<(HumanOwnedStartupRequest, PrivateFile)> {
+        anyhow::ensure!(
+            self.source16_egress_limits.is_empty(),
+            "Owned SQLite16 startup requires verification of the E2 catalogue and limits"
+        );
+        let (request, credentials, _) = self.into_startup_parts()?;
+        Ok((request, credentials))
+    }
+
+    fn into_startup_parts(
+        self,
+    ) -> Result<(
+        HumanOwnedStartupRequest,
+        PrivateFile,
+        BTreeMap<uuid::Uuid, Source16EgressLimitsV1>,
+    )> {
         for file in &self.token_files {
             file.revalidate()?;
         }
@@ -181,7 +199,7 @@ impl ResolvedOwnedSources {
             configuration,
             sources: self.options,
         };
-        Ok((request, self.credentials))
+        Ok((request, self.credentials, self.source16_egress_limits))
     }
 
     /// Maintenance cannot rely on the later gateway credential registry.
@@ -249,7 +267,10 @@ pub(crate) fn resolved_oidc(
     Ok(public)
 }
 
-fn owned_startup_refused(_: anyhow::Error) -> anyhow::Error {
+fn owned_startup_refused(error: anyhow::Error) -> anyhow::Error {
+    if let Some(refusal) = error.downcast_ref::<NativeStore16StartupRefusal>() {
+        return (*refusal).into();
+    }
     anyhow::anyhow!(
         "Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks."
     )
@@ -320,7 +341,8 @@ pub(crate) fn resolve_owned_sources(
                 absolute_path(tenant.storage.sqlite_path()?)?
                     == absolute_path(other.storage.sqlite_path()?)?
                     && tenant.runner_token == other.runner_token
-                    && tenant.viewer_token == other.viewer_token,
+                    && tenant.viewer_token == other.viewer_token
+                    && tenant.source16_egress_limits == other.source16_egress_limits,
                 "tenant configuration changed"
             );
         }
@@ -420,6 +442,10 @@ pub(crate) fn resolve_owned_sources(
         );
         let mut sources = Vec::new();
         let mut options = BTreeMap::new();
+        let mut source16_egress_limits = BTreeMap::new();
+        let sqlite16 = closure.sources.iter().any(|source| {
+            source.kind == HumanSourceKindV1::TenantStore && source.required_format == 16
+        });
         let mut seen = BTreeSet::new();
         let mut auth_seen = false;
         for expected in &closure.sources {
@@ -432,10 +458,28 @@ pub(crate) fn resolve_owned_sources(
                             Some(tenant.tenant_id.as_str()) == expected.tenant_id.as_deref()
                         })
                         .context("configured human tenant source absent")?;
+                    match (
+                        sqlite16,
+                        expected.required_format,
+                        tenant.source16_egress_limits,
+                    ) {
+                        (true, 16, Some(limits)) => {
+                            source16_egress_limits.insert(expected.source_id, limits);
+                        }
+                        (true, 16, None) => anyhow::bail!(
+                            "SQLite16 requires explicit E2 limits for every tenant Store"
+                        ),
+                        (false, 14 | 15, None) => {}
+                        (false, 14 | 15, Some(_)) => {
+                            anyhow::bail!("E2 limits require a SQLite16 tenant Store")
+                        }
+                        _ => anyhow::bail!(
+                            "installed SQLite formats differ from the selected profile"
+                        ),
+                    }
                     anyhow::ensure!(
-                        matches!(expected.required_format, 14 | 15)
-                            && seen.insert(tenant.tenant_id.clone()),
-                        "human source format or union differs"
+                        seen.insert(tenant.tenant_id.clone()),
+                        "duplicate tenant in the human source union"
                     );
                     descriptor.storage_binding =
                         observe_human_storage_binding(tenant.storage.sqlite_path()?)?;
@@ -493,6 +537,7 @@ pub(crate) fn resolve_owned_sources(
             configuration,
             files,
             sources,
+            source16_egress_limits,
             options,
             credentials,
             token_files,

@@ -354,6 +354,7 @@ mod native_oidc {
                     audit_capacity_policy: None,
                     workload_audit_policy: None,
                     relay_retention_policy: None,
+                    source16_egress_limits: None,
                     held_create_policy: None,
                     session_reservation_policy: None,
                     session_recovery_policy: None,

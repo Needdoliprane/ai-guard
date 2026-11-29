@@ -397,6 +397,7 @@ pub(super) struct Replay {
     namespace: String,
     genesis_seq: Option<i64>,
     genesis_hash: Option<String>,
+    bound_projections: bool,
     seen_genesis: bool,
     bindings: BTreeMap<String, Binding>,
     arms: BTreeMap<String, ArmEntry>,
@@ -411,7 +412,7 @@ pub(super) struct Replay {
 }
 impl Replay {
     fn current(db: &Connection) -> anyhow::Result<Self> {
-        let mut state = Self::new(db, 3, namespace(db)?)?;
+        let mut state = Self::new(db, 3, namespace(db)?, false)?;
         state.seen_genesis = true;
         let mut stmt =
             db.prepare("SELECT payload_json FROM worker_supervision ORDER BY worker_id")?;
@@ -466,22 +467,40 @@ impl Replay {
         }
         Ok(state)
     }
-    pub(super) fn new(db: &Connection, version: i64, namespace: String) -> anyhow::Result<Self> {
-        let (genesis_seq, genesis_hash) =
-            if [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version) {
-                let row: (i64, String) = db.query_row(
+    pub(super) fn new(
+        db: &Connection,
+        version: i64,
+        namespace: String,
+        bound_projections: bool,
+    ) -> anyhow::Result<Self> {
+        let (genesis_seq, genesis_hash) = if (3..=15).contains(&version) {
+            let row: (i64, String) = if bound_projections {
+                // The native catalogue and UTF-8 encoding are already checked.
+                db.query_row(
+                    "SELECT genesis_seq,genesis_hash FROM main.supervision_meta NOT INDEXED
+                         WHERE singleton=1 AND typeof(genesis_seq)='integer'
+                           AND typeof(genesis_hash)='text' AND octet_length(genesis_hash)=64",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .context("native E2 supervision genesis projection has invalid storage bounds")?
+            } else {
+                db.query_row(
                     "SELECT genesis_seq,genesis_hash FROM supervision_meta WHERE singleton=1",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                (Some(row.0), Some(row.1))
-            } else {
-                (None, None)
+                )?
             };
+            (Some(row.0), Some(row.1))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             namespace,
             genesis_seq,
             genesis_hash,
+            bound_projections,
             seen_genesis: false,
             bindings: BTreeMap::new(),
             arms: BTreeMap::new(),
@@ -1061,30 +1080,31 @@ impl Replay {
             mutation_row_for(stored, &record)?,
         ))
     }
-    pub(super) fn finish(self, db: &Connection) -> anyhow::Result<()> {
+    pub(super) fn finish(mut self, db: &Connection) -> anyhow::Result<()> {
         invalid(self.genesis_seq.is_none() || self.seen_genesis)?;
         if self.genesis_seq.is_none() {
             return Ok(());
         }
         for (table, query) in QUERIES {
-            let mut statement = db.prepare(query)?;
-            let count = statement.column_count();
-            let actual = statement
-                .query_map([], |r| {
-                    (0..count)
-                        .map(|i| r.get::<_, rusqlite::types::Value>(i))
-                        .collect::<rusqlite::Result<Vec<_>>>()
+            let expected = self.expected.remove(table).context("missing table")?;
+            let matches = if self.bound_projections {
+                projection_matches(db, table, query, expected, true).with_context(|| {
+                    format!("supervision projection differs from audit: {table}")
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let expected = self
-                .expected
-                .get(table)
-                .context("missing table")?
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
+            } else {
+                let mut statement = db.prepare(query)?;
+                let count = statement.column_count();
+                let actual = statement
+                    .query_map([], |r| {
+                        (0..count)
+                            .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                actual == expected.into_values().collect::<Vec<_>>()
+            };
             anyhow::ensure!(
-                actual == expected,
+                matches,
                 "supervision projection differs from audit: {table}"
             );
         }

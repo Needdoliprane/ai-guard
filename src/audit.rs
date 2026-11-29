@@ -31,7 +31,7 @@ pub use decision_codec::DecisionFailure;
 pub(crate) mod entities;
 pub(crate) mod event_codec;
 mod event_query;
-mod fresh_tenant;
+pub(crate) mod fresh_tenant;
 pub use event_query::EventQuery;
 pub(crate) use event_query::InvalidEventFilter;
 pub(crate) mod overview;
@@ -178,6 +178,7 @@ mod capacity_tests;
 #[cfg(test)]
 mod collision_isolation_tests;
 mod control;
+mod control16_catalog;
 pub(crate) mod egress;
 pub mod egress_decisions;
 mod human;
@@ -592,7 +593,43 @@ fn normalized_schema(sql: &str) -> String {
         .map(str::to_ascii_lowercase)
         .collect::<Vec<_>>()
         .join(" ");
-    for kind in ["table", "index"] {
+    without_if_not_exists(normalized, &["table", "index"])
+}
+
+/// SQLite may preserve ordinary keyword casing and whitespace in sqlite_schema.
+/// Quoted values in inherited predicates and constraints are part of the format.
+fn normalized_native16_inherited_schema(sql: &str) -> String {
+    let mut normalized = String::with_capacity(sql.len());
+    let mut end_quote = None;
+    let mut pending_space = false;
+    for ch in sql.chars() {
+        if let Some(end) = end_quote {
+            normalized.push(ch);
+            if ch == end {
+                end_quote = None;
+            }
+        } else if ch.is_ascii_whitespace() {
+            pending_space = !normalized.is_empty();
+        } else {
+            if pending_space {
+                normalized.push(' ');
+                pending_space = false;
+            }
+            // Adjacent doubled delimiters close and immediately reopen the
+            // quoted region, preserving both bytes and all quoted content.
+            end_quote = match ch {
+                '\'' | '"' | '`' => Some(ch),
+                '[' => Some(']'),
+                _ => None,
+            };
+            normalized.push(ch.to_ascii_lowercase());
+        }
+    }
+    without_if_not_exists(normalized, &["table", "index", "unique index"])
+}
+
+fn without_if_not_exists(normalized: String, kinds: &[&str]) -> String {
+    for kind in kinds {
         if let Some(suffix) = normalized.strip_prefix(&format!("create {kind} if not exists ")) {
             return format!("create {kind} {suffix}");
         }
@@ -602,7 +639,13 @@ fn normalized_schema(sql: &str) -> String {
 
 /// Recognize the exact catalog or an empty database authorized for initialization.
 fn validate_schema(db: &Connection, allow_initialization: bool) -> anyhow::Result<bool> {
-    validate_schema_for(db, allow_initialization, false).map(|(empty, _)| empty)
+    validate_schema_for(
+        db,
+        CatalogAdmission::Ordinary {
+            allow_initialization,
+        },
+    )
+    .map(|(empty, _)| empty)
 }
 
 /// The in-place identity writer and its backup can inspect a known historical
@@ -610,16 +653,34 @@ fn validate_schema(db: &Connection, allow_initialization: bool) -> anyhow::Resul
 fn validate_in_place_identity_schema(
     db: &Connection,
 ) -> anyhow::Result<Option<session_prepare::catalog::HistoricalCatalog>> {
-    validate_schema_for(db, false, true).map(|(_, historical)| historical)
+    validate_schema_for(db, CatalogAdmission::HistoricalIdentity).map(|(_, historical)| historical)
+}
+
+enum CatalogAdmission {
+    Ordinary { allow_initialization: bool },
+    HistoricalIdentity,
+    Native16,
+}
+
+/// Check the exact catalog created for a native tenant. The creator also verifies
+/// the audit chain and the E1 and E2 origins and projections in its transaction.
+fn validate_native16_catalog(db: &Connection) -> anyhow::Result<()> {
+    validate_schema_for(db, CatalogAdmission::Native16).map(|_| ())
 }
 
 fn validate_schema_for(
     db: &Connection,
-    allow_initialization: bool,
-    allow_historical_prepare: bool,
+    admission: CatalogAdmission,
 ) -> anyhow::Result<(bool, Option<session_prepare::catalog::HistoricalCatalog>)> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version == 0 && allow_initialization {
+    let actual_version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if actual_version == 0
+        && matches!(
+            admission,
+            CatalogAdmission::Ordinary {
+                allow_initialization: true
+            }
+        )
+    {
         let empty: bool = db.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",
             [],
@@ -628,10 +689,24 @@ fn validate_schema_for(
         anyhow::ensure!(empty, "unversioned audit schema is not empty");
         return Ok((true, None));
     }
-    anyhow::ensure!(
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&version),
-        "unsupported audit schema version"
-    );
+    let allow_historical_prepare = matches!(admission, CatalogAdmission::HistoricalIdentity);
+    let native16 = matches!(admission, CatalogAdmission::Native16);
+    let (version, extension, extension_indexes) = if native16 {
+        anyhow::ensure!(actual_version == 16, "expected audit schema version 16");
+        // Source16 keeps every current Store15 capability and adds the exact
+        // E2 tables and indexes. No later format inherits this catalog.
+        (
+            15,
+            control16_catalog::SCHEMA.as_slice(),
+            control16_catalog::AUTO_INDEX_COUNTS.as_slice(),
+        )
+    } else {
+        anyhow::ensure!(
+            (1..=15).contains(&actual_version),
+            "unsupported audit schema version"
+        );
+        (actual_version, [].as_slice(), [].as_slice())
+    };
     let mut statement = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema")?;
     let objects = statement
         .query_map([], |row| {
@@ -660,6 +735,12 @@ fn validate_schema_for(
         !prepare || session_prepare::format_admits(version),
         "session prepare capability requires Store14 or Store15"
     );
+    if native16 {
+        anyhow::ensure!(
+            prepare,
+            "native tenant session preparation marker is missing"
+        );
+    }
     let historical_prepare = if prepare && allow_historical_prepare {
         session_prepare::catalog::historical_shape(|table| {
             objects
@@ -762,11 +843,27 @@ fn validate_schema_for(
                 .filter(move |_| prepare && historical_prepare.is_none()),
         )
         .chain(effect_indexes.iter())
+        .chain(extension_indexes.iter())
         .filter(|(table, _)| matches!(*table, "events" | "tenant_binding") || version >= 2)
         .flat_map(|(table, count)| {
             (1..=*count).map(move |ordinal| (format!("sqlite_autoindex_{table}_{ordinal}"), *table))
         })
         .collect::<Vec<_>>();
+    let inherited_objects = || {
+        schema_objects(
+            version,
+            retention,
+            prepare,
+            historical_prepare,
+            legacy_prepare,
+        )
+        .chain(effect_capability.iter())
+    };
+    let normalize_inherited: fn(&str) -> String = if native16 {
+        normalized_native16_inherited_schema
+    } else {
+        normalized_schema
+    };
     for (kind, name, table, sql) in &objects {
         if sql.is_none() {
             anyhow::ensure!(
@@ -779,19 +876,23 @@ fn validate_schema_for(
             );
             continue;
         }
-        let expected = schema_objects(
-            version,
-            retention,
-            prepare,
-            historical_prepare,
-            legacy_prepare,
-        )
-        .chain(effect_capability.iter())
-        .find(|(expected_kind, expected_name, _)| kind == expected_kind && name == expected_name);
+        if let Some((_, _, ddl)) = extension.iter().find(|(expected_kind, expected_name, _)| {
+            kind == expected_kind && name == expected_name
+        }) {
+            let owner = control16_catalog::index_table(name).map_or(name.as_str(), |owner| owner);
+            anyhow::ensure!(
+                sql.as_deref() == Some(*ddl) && table == owner,
+                "unexpected Source16 schema object"
+            );
+            continue;
+        }
+        let expected = inherited_objects().find(|(expected_kind, expected_name, _)| {
+            kind == expected_kind && name == expected_name
+        });
         anyhow::ensure!(
             expected.is_some_and(|(_, _, expected_sql)| sql
                 .as_ref()
-                .is_some_and(|sql| normalized_schema(sql) == normalized_schema(expected_sql)))
+                .is_some_and(|sql| normalize_inherited(sql) == normalize_inherited(expected_sql)))
                 && table
                     == if kind == "table" {
                         name
@@ -836,15 +937,7 @@ fn validate_schema_for(
             "unexpected audit schema object"
         );
     }
-    for &(kind, name, _) in schema_objects(
-        version,
-        retention,
-        prepare,
-        historical_prepare,
-        legacy_prepare,
-    )
-    .chain(effect_capability.iter())
-    {
+    for &(kind, name, _) in inherited_objects().chain(extension.iter()) {
         anyhow::ensure!(
             objects
                 .iter()
@@ -1893,6 +1986,30 @@ impl Store {
         class: capacity::Class<'_>,
         received_at: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<StoredEvent> {
+        let physical_schema: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if let capacity::Class::OwnedIncarnation(admission) = &class {
+            admission.check_event(tx, &event)?;
+        }
+        let schema = if physical_schema == 16 {
+            // Outside creation, only the verified startup CAS can finance an incarnation.
+            if !matches!(&class, capacity::Class::OwnedIncarnation(_)) {
+                anyhow::ensure!(
+                    self.backing.created_here()
+                        && tx.query_row(
+                            "SELECT NOT (EXISTS(SELECT 1 FROM egress_flow_meta)
+                        OR EXISTS(SELECT 1 FROM egress_channel_meta)
+                        OR EXISTS(SELECT 1 FROM egress_flow_reservations)
+                        OR EXISTS(SELECT 1 FROM egress_channel_reservations))",
+                            [],
+                            |row| row.get::<_, bool>(0),
+                        )?,
+                    "format16 append requires an unserved native genesis"
+                );
+            }
+            fresh_tenant::inherited_format(tx)?
+        } else {
+            physical_schema
+        };
         let existing = tx
             .query_row(
                 "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE id=?1",
@@ -1970,7 +2087,6 @@ impl Store {
                 .is_some_and(|next| next <= available.bytes),
             "audit byte capacity exhausted"
         );
-        let schema: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         // During the explicit5→6 migration the projection is created/seeded
         // before its genesis events, while user_version still correctly is5.
         let project_time = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&schema)
@@ -2262,7 +2378,8 @@ impl Store {
         use rusqlite::types::ValueRef;
 
         let schema: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        let query = if [6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&schema) {
+        let time_floors = matches!(schema, 6..=16);
+        let query = if time_floors {
             "SELECT e.seq,e.received_at,e.prev_hash,e.hash,e.payload,e.id,e.kind,e.agent_id,e.sandbox_id,e.project_id,e.decision,f.max_received_at FROM events e LEFT JOIN audit_time_floors f ON f.event_seq=e.seq ORDER BY e.seq"
         } else {
             "SELECT seq,received_at,prev_hash,hash,payload,id,kind,agent_id,sandbox_id,project_id,decision FROM events ORDER BY seq"
@@ -2318,7 +2435,7 @@ impl Store {
             } else {
                 false
             };
-            let time_valid = if [6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&schema) {
+            let time_valid = if time_floors {
                 let received = workload::canonical_control_time(
                     crate::broker_registry::parse_time(&received)?,
                 )?;
@@ -2373,7 +2490,7 @@ impl Store {
                 error: Some("audit retention accounting violation".into()),
             });
         }
-        if [6, 7, 8, 9, 10, 11, 12, 13, 14, 15].contains(&schema) {
+        if time_floors {
             let floors: i64 =
                 db.query_row("SELECT COUNT(*) FROM audit_time_floors", [], |row| {
                     row.get(0)

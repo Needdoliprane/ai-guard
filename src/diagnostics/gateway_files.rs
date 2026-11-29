@@ -25,7 +25,7 @@ use crate::{
         },
     },
     control::{
-        QuotaPolicyV1,
+        QuotaPolicyV1, Source16EgressLimitsV1,
         kubernetes_admission::KubernetesHeldCreatePolicyV1,
         kubernetes_session::{
             KubernetesSessionControlRecoveryPolicyV2, KubernetesSessionRecoveryPolicyV2,
@@ -63,6 +63,7 @@ pub const TENANT_FIELDS: &[&str] = &[
     "workload_audit_policy",
     "relay_retention_policy",
     "egress_policy",
+    "source16_egress_limits",
     "held_create_policy",
     "session_reservation_policy",
     "session_recovery_policy",
@@ -114,6 +115,8 @@ pub struct TenantFiles {
     pub relay_retention_policy: Option<RelayRetentionPolicyV1>,
     #[serde(default)]
     pub egress_policy: Option<crate::control::egress_decision::EgressTenantPolicyV1>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub source16_egress_limits: Option<Source16EgressLimitsV1>,
     pub held_create_policy: Option<KubernetesHeldCreatePolicyV1>,
     pub session_reservation_policy: Option<KubernetesSessionReservationPolicyV2>,
     pub session_recovery_policy: Option<KubernetesSessionRecoveryPolicyV2>,

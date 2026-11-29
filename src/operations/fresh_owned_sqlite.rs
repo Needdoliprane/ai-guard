@@ -2,12 +2,14 @@
 
 use crate::{
     api::{EnvelopeExpectationsV1, TechnicalCredentialInput, TechnicalCredentialRoleV1},
-    audit::{AuditCapacityPolicyV1, Store, WorkloadAuditPolicyV1},
+    audit::{
+        AuditCapacityPolicyV1, Store, WorkloadAuditPolicyV1, fresh_tenant::FreshTenantProfile,
+    },
     control_fs::{Directory, PrivateFile, publication::PublicationFailure},
     human_authority::{
         HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanConfigurationFileKindV1,
-        HumanConfigurationFileV1, HumanSourceKindV1, HumanSourcesConfigurationV1,
-        HumanStorageProfileV1,
+        HumanConfigurationFileV1, HumanSourceDescriptorV1, HumanSourceKindV1,
+        HumanSourcesConfigurationV1, HumanStorageProfileV1,
         migration::operator::{observe_private_file_binding, validate_absolute_path},
         startup::{
             HumanOwnedSourceOptions, HumanOwnedStartupRequest, observe_human_storage_binding,
@@ -21,6 +23,8 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 mod initial_operator;
+#[cfg(test)]
+mod tests;
 
 const INITIAL_REVISION: u64 = 1;
 
@@ -56,6 +60,14 @@ pub struct FreshOwnedSqliteInstallation {
 /// This handle exists only for the invocation that created the directory.
 struct FreshDirectory(Directory, Option<String>);
 
+struct RegisteredFreshTenant<'a> {
+    directory: &'a Directory,
+    tenant_id: &'a str,
+    database: PathBuf,
+    file: PrivateFile,
+    profile: FreshTenantProfile,
+}
+
 impl FreshDirectory {
     fn create(output: &Path, operator_credential: Option<String>) -> Result<Self> {
         let parent =
@@ -71,6 +83,70 @@ impl FreshDirectory {
         self.1
             .clone()
             .map_or_else(crate::identity::generate_local_credential, Ok)
+    }
+
+    fn register_tenant<'a>(
+        &'a self,
+        tenant_id: &'a str,
+        profile: FreshTenantProfile,
+        runner_file: &PrivateFile,
+        viewer_file: &PrivateFile,
+    ) -> Result<RegisteredFreshTenant<'a>> {
+        let database = self.0.path().join("events.sqlite");
+        let mut tenant = json!({
+            "tenant_id": tenant_id,
+            "data": database,
+            "runner_token_file": runner_file.path(),
+            "viewer_token_file": viewer_file.path(),
+        });
+        if let FreshTenantProfile::Store16(limits) = profile {
+            limits.validate()?;
+            tenant["source16_egress_limits"] = serde_json::to_value(limits)?;
+        }
+        let file = self.0.persistent_create(
+            "tenants.json",
+            &serde_json::to_vec(&json!({ "version": 1, "tenants": [tenant] }))?,
+        )?;
+        Ok(RegisteredFreshTenant {
+            directory: &self.0,
+            tenant_id,
+            database,
+            file,
+            profile,
+        })
+    }
+}
+
+impl RegisteredFreshTenant<'_> {
+    /// Synchronize the registered configuration and create its Store at the
+    /// final path. Return its durable descriptor to the publication step.
+    fn prepare_store(
+        &self,
+        installation_id: Uuid,
+        redactor: Redactor,
+        max_events: u64,
+        capacity: AuditCapacityPolicyV1,
+    ) -> Result<HumanSourceDescriptorV1> {
+        self.file.persistent_sync()?;
+        self.directory.sync()?;
+        let descriptor = Store::create_fresh_owned_tenant_with_profile(
+            &self.database,
+            self.tenant_id,
+            installation_id,
+            redactor,
+            max_events,
+            capacity,
+            self.profile,
+        )?;
+        self.file.persistent_revalidate()?;
+        ensure!(
+            descriptor.installation_id == installation_id
+                && descriptor.tenant_id.as_deref() == Some(self.tenant_id)
+                && descriptor.kind == HumanSourceKindV1::TenantStore
+                && descriptor.storage_binding == observe_human_storage_binding(&self.database)?,
+            "native Store differs from the bootstrap configuration"
+        );
+        Ok(descriptor)
     }
 }
 
@@ -135,20 +211,13 @@ pub(super) fn initialize_native(
     let root = &fresh.0;
     let runner_file = root.persistent_create("runner.token", runner.as_bytes())?;
     let viewer_file = root.persistent_create("viewer.token", viewer.as_bytes())?;
-    let database = root.path().join("events.sqlite");
-    let registry = root.persistent_create(
-        "tenants.json",
-        &serde_json::to_vec(&json!({
-            "version": 1,
-            "tenants": [{
-                "tenant_id": tenant_id,
-                "data": database,
-                "runner_token_file": runner_file.path(),
-                "viewer_token_file": viewer_file.path(),
-            }],
-        }))?,
+    let registered = fresh.register_tenant(
+        tenant_id,
+        FreshTenantProfile::Store15,
+        &runner_file,
+        &viewer_file,
     )?;
-    let public_config_digest = resolve_public_digest(&registry, INITIAL_REVISION)?;
+    let public_config_digest = resolve_public_digest(&registered.file, INITIAL_REVISION)?;
     let closure_id = Uuid::new_v4();
     let inputs = [
         (TechnicalCredentialRoleV1::Runner, runner.as_str()),
@@ -173,28 +242,23 @@ pub(super) fn initialize_native(
         "technical-credentials.json",
         &crate::api::prepare_envelope_configuration(&expectations, &inputs)?,
     )?;
-    for file in [&runner_file, &viewer_file, &registry, &envelope] {
+    for file in [&runner_file, &viewer_file, &envelope] {
         file.persistent_sync()?;
         file.persistent_revalidate()?;
     }
-    root.sync()?;
     let redactor = Redactor::new(vec![runner, viewer]);
-    let descriptor = Store::create_fresh_owned_tenant(
-        &database,
-        tenant_id,
+    let descriptor = registered.prepare_store(
         installation_id,
         redactor.clone(),
         max_events,
         capacity.clone(),
     )?;
     ensure!(
-        descriptor.installation_id == installation_id
-            && descriptor.tenant_id.as_deref() == Some(tenant_id)
-            && descriptor.kind == HumanSourceKindV1::TenantStore
-            && descriptor.required_format == 15
-            && descriptor.storage_binding == observe_human_storage_binding(&database)?,
-        "native Store differs from the bootstrap configuration"
+        descriptor.required_format == 15,
+        "native manifest publication requires Store15"
     );
+    let registry = registered.file;
+    let database = registered.database;
     let mut closure = HumanAuthorityClosureV1 {
         version: 1,
         installation_id,

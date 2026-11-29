@@ -6,7 +6,7 @@ use crate::{
         authentication::{AuthenticationAuditPolicyV1, AuthenticationCapacityPlanV1},
     },
     control::{
-        QuotaPolicyV1,
+        QuotaPolicyV1, Source16EgressLimitsV1,
         kubernetes_admission::KubernetesHeldCreatePolicyV1,
         kubernetes_session::{
             KubernetesSessionControlRecoveryPolicyV2, KubernetesSessionRecoveryPolicyV2,
@@ -75,6 +75,7 @@ pub struct HumanTenantPublicPoliciesV1<'a> {
     pub audit_capacity_policy: Option<&'a AuditCapacityPolicyV1>,
     pub workload_audit_policy: Option<&'a WorkloadAuditPolicyV1>,
     pub relay_retention_policy: Option<&'a RelayRetentionPolicyV1>,
+    pub source16_egress_limits: Option<Source16EgressLimitsV1>,
     pub held_create_policy: Option<&'a KubernetesHeldCreatePolicyV1>,
     pub session_reservation_policy: Option<&'a KubernetesSessionReservationPolicyV2>,
     pub session_recovery_policy: Option<&'a KubernetesSessionRecoveryPolicyV2>,
@@ -88,6 +89,8 @@ struct ResolvedHumanTenantPublicV1 {
     audit_capacity_policy: AuditCapacityPolicyV1,
     workload_audit_policy: WorkloadAuditPolicyV1,
     relay_retention_policy: RelayRetentionPolicyV1,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source16_egress_limits: Option<Source16EgressLimitsV1>,
     held_create_policy: Option<KubernetesHeldCreatePolicyV1>,
     session_reservation_policy: Option<KubernetesSessionReservationPolicyV2>,
     session_recovery_policy: Option<KubernetesSessionRecoveryPolicyV2>,
@@ -132,12 +135,16 @@ impl ResolvedHumanControlPublicV1 {
             workload.validate(max_events, &capacity)?;
             let retention = tenant.relay_retention_policy.cloned().unwrap_or_default();
             retention.validate()?;
+            if let Some(limits) = tenant.source16_egress_limits {
+                limits.validate()?;
+            }
             public.push(ResolvedHumanTenantPublicV1 {
                 tenant_id: tenant.tenant_id.to_owned(),
                 worker_quota: tenant.worker_quota.clone(),
                 audit_capacity_policy: capacity,
                 workload_audit_policy: workload,
                 relay_retention_policy: retention,
+                source16_egress_limits: tenant.source16_egress_limits,
                 held_create_policy: tenant
                     .held_create_policy
                     .map(KubernetesHeldCreatePolicyV1::canonicalized)
@@ -320,6 +327,7 @@ mod tests {
             audit_capacity_policy: None,
             workload_audit_policy: None,
             relay_retention_policy: None,
+            source16_egress_limits: None,
             held_create_policy: None,
             session_reservation_policy: None,
             session_recovery_policy: None,
@@ -365,6 +373,38 @@ mod tests {
                 .context("tenant-b missing")?;
             assert_eq!(retention, &retention_b);
         }
+        let limits = Some(Source16EgressLimitsV1 {
+            max_open_flows: 2,
+            max_retained_flows: 5,
+        });
+        let for_a = ResolvedHumanControlPublicV1::resolve(
+            7,
+            10_000,
+            [
+                tenant_b,
+                HumanTenantPublicPoliciesV1 {
+                    source16_egress_limits: limits,
+                    ..tenant_a
+                },
+            ],
+            None,
+        )?;
+        let for_b = ResolvedHumanControlPublicV1::resolve(
+            7,
+            10_000,
+            [
+                HumanTenantPublicPoliciesV1 {
+                    source16_egress_limits: limits,
+                    ..tenant_b
+                },
+                tenant_a,
+            ],
+            None,
+        )?;
+        assert_ne!(
+            public_control_digest_v1(&for_a)?,
+            public_control_digest_v1(&for_b)?
+        );
         Ok(())
     }
 }

@@ -50,6 +50,7 @@ use std::{
 
 /// Absolute ceiling in addition to each caller's smaller input bound.
 pub const MAX_PRIVATE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const SQLITE_INITIALIZATION_LOCK_NAME: &str = ".ai-guard-sqlite-open.lock";
 const DIRECTORY_FLAGS: libc::c_int =
     libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
 const FILE_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
@@ -331,7 +332,7 @@ impl Directory {
     /// Open the separately reserved SQLite initialization lock, never a main
     /// or sidecar inode. Its lifetime does not interfere with VFS POSIX locks.
     pub(crate) fn sqlite_initialization_lock(&self) -> Result<File> {
-        let name = OsStr::new(".ai-guard-sqlite-open.lock");
+        let name = OsStr::new(SQLITE_INITIALIZATION_LOCK_NAME);
         if self.private_entry(name)?.is_none() {
             match self.create_private_entry(name) {
                 Ok(file) => return Ok(file),

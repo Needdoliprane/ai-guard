@@ -325,6 +325,7 @@ impl Inputs {
                     audit_capacity_policy: tenant.audit_capacity_policy.as_ref(),
                     workload_audit_policy: tenant.workload_audit_policy.as_ref(),
                     relay_retention_policy: tenant.relay_retention_policy.as_ref(),
+                    source16_egress_limits: None,
                     held_create_policy: tenant.held_create_policy.as_ref(),
                     session_reservation_policy: tenant.session_reservation_policy.as_ref(),
                     session_recovery_policy: tenant.session_recovery_policy.as_ref(),

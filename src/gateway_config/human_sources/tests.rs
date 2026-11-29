@@ -2,6 +2,9 @@ use super::*;
 use serde_json::json;
 
 #[cfg(unix)]
+mod source16_egress;
+
+#[cfg(unix)]
 #[test]
 fn fresh_native_sqlite_loads_and_reopens_through_owned_gateway_startup() -> Result<()> {
     use std::{
@@ -365,6 +368,7 @@ fn tenant(id: &str) -> ConfiguredTenant {
         session_control_recovery_policy: None,
         session_effect_policy: None,
         egress_policy: None,
+        source16_egress_limits: None,
     }
 }
 
