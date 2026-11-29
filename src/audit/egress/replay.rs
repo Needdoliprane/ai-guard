@@ -1,5 +1,10 @@
 use super::*;
+use crate::control::egress_flow::{PolicyHeadV1, PolicyPairV1, ValidateV1};
 use rusqlite::types::Value as Sql;
+
+#[cfg(all(test, unix))]
+#[path = "replay/emission_policy_tests.rs"]
+pub(super) mod emission_policy_tests;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Head {
@@ -36,7 +41,7 @@ pub(in crate::audit) fn marker(event: &Event) -> anyhow::Result<()> {
         GENESIS_KIND => {
             let g: Genesis = serde_json::from_value(event.data.clone())?;
             ensure(
-                g.format == 15
+                (g.format == 15 || (g.format == 16 && g.first_receipt.is_some()))
                     && !g.source_id.is_nil()
                     && !g.namespace.is_nil()
                     && g.previous_seq > 0
@@ -94,9 +99,7 @@ pub(super) fn require_session(
     before_seq: Option<i64>,
     tenant: &str,
 ) -> anyhow::Result<()> {
-    use crate::identity::{
-        IdentityChangeV1, IdentityMutationV1, ResourceGrantV1, ResourceKindV1, ResourceRefV1,
-    };
+    use crate::identity::{IdentityChangeV1, ResourceGrantV1, ResourceKindV1, ResourceRefV1};
     let EgressPolicySelectorV1::Session(id) = selector else {
         return Ok(());
     };
@@ -109,11 +112,12 @@ pub(super) fn require_session(
         let mut found = None;
         for row in query.query_map([before], |r| r.get::<_, String>(0))? {
             let event: Event = serde_json::from_str(&row?)?;
-            let mutation: IdentityMutationV1 =
-                serde_json::from_value(event.data["mutation"].clone())?;
-            if let IdentityChangeV1::ResourceGrant { grant, .. } = mutation.change
+            ensure(event.kind == "control.identity.mutation")?;
+            let record = identity::projection::Record::decode_replay(&event.data)?;
+            if let IdentityChangeV1::ResourceGrant { grant, .. } = record.mutation.change
                 && grant.resource == resource
             {
+                ensure(grant.tenant_id == tenant)?;
                 found = Some(grant);
                 break;
             }
@@ -128,6 +132,185 @@ pub(super) fn require_session(
         Ok(())
     } else {
         Err(EgressStoreFailure::Permission.into())
+    }
+}
+
+/// Descriptive check for a pre-context E2 refusal on the caller's validated
+/// native Store snapshot. The caller verifies E1, identity and audit integrity
+/// in this transaction. The last policy and Session changes before the refusal
+/// determine whether that context existed at the supplied observation time.
+pub(in crate::audit) fn policy_context_unavailable_at(
+    db: &Connection,
+    session_id: &str,
+    at: chrono::DateTime<chrono::Utc>,
+    before_seq: i64,
+) -> anyhow::Result<bool> {
+    Ok(native_policy_receipts_at(db, session_id, at, before_seq)?.is_none())
+}
+
+/// Exact E1 writer receipts in tenant, session order, selected on the native
+/// read transaction whose audit and application ledgers the caller verified.
+/// A reduction does not require either policy to remain active.
+pub(in crate::audit) fn emission_policy_receipts_at(
+    phase: crate::audit::control::channel_origin::EmissionPolicyPrefix<'_, '_>,
+) -> anyhow::Result<(EgressPolicyReceiptV1, EgressPolicyReceiptV1)> {
+    let (at, before) = phase.boundary();
+    published_policy_receipts_at(
+        phase.transaction(),
+        phase.context().session_id.as_str(),
+        &phase.context().policy,
+        at,
+        before,
+    )
+}
+
+pub(super) fn published_policy_receipts_at(
+    db: &Transaction<'_>,
+    session_id: &str,
+    expected: &PolicyPairV1,
+    at: chrono::DateTime<chrono::Utc>,
+    before_seq: i64,
+) -> anyhow::Result<(EgressPolicyReceiptV1, EgressPolicyReceiptV1)> {
+    expected.validate()?;
+    let selected = native_policy_receipts_at(db, session_id, at, before_seq)?;
+    ensure(db.transaction_state(Some("main"))? == rusqlite::TransactionState::Read)?;
+    let receipts = selected.ok_or(EgressStoreFailure::Permission)?;
+    match_policy_receipts(db, &receipts, expected)?;
+    Ok(receipts)
+}
+
+fn match_policy_receipts(
+    db: &Connection,
+    (tenant, session): &(EgressPolicyReceiptV1, EgressPolicyReceiptV1),
+    expected: &PolicyPairV1,
+) -> anyhow::Result<()> {
+    let matches = |receipt: &EgressPolicyReceiptV1, head: &PolicyHeadV1| {
+        receipt.revision() == head.revision
+            && receipt.after_epoch() == head.epoch
+            && receipt.policy_digest() == head.digest.as_str()
+    };
+    ensure(matches(tenant, &expected.tenant) && matches(session, &expected.session))?;
+    // The audit selects the heads. Their immutable operation entries must
+    // still contain the exact receipts published by the E1 writer.
+    let mut statement = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM egress_policy_operations
+         WHERE operation_id=?1 AND event_seq=?2 AND action='replace' AND CAST(receipt_json AS BLOB)=?3)",
+    )?;
+    for receipt in [tenant, session] {
+        ensure(statement.query_row(
+            params![
+                receipt.operation_id().to_string(),
+                receipt.event_seq(),
+                receipt.canonical_bytes()?
+            ],
+            |row| row.get(0),
+        )?)?;
+    }
+    Ok(())
+}
+
+fn checked_policy_event(row: &rusqlite::Row<'_>) -> anyhow::Result<StoredEvent> {
+    let raw = row.get_ref(4)?.as_str()?;
+    ensure(raw.len() <= EVENT_BYTES)?;
+    let stored = row_event(row)?;
+    ensure(
+        stored.event.id == row.get_ref(5)?.as_str()?
+            && stored.event.kind == row.get_ref(6)?.as_str()?
+            && serde_json::to_string(&stored.event)? == raw
+            && event_codec::digest(stored.seq, &stored.received_at, &stored.prev_hash, raw)
+                == stored.hash,
+    )?;
+    marker(&stored.event)?;
+    Ok(stored)
+}
+
+fn native_policy_receipts_at(
+    db: &Connection,
+    session_id: &str,
+    at: chrono::DateTime<chrono::Utc>,
+    before_seq: i64,
+) -> anyhow::Result<Option<(EgressPolicyReceiptV1, EgressPolicyReceiptV1)>> {
+    valid(!db.is_autocommit() && before_seq > 0)?;
+    valid(db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? == 16)?;
+    let tenant: String = db.query_row(
+        "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    // A missing portion of the prefix cannot establish the absence of a policy.
+    ensure(db.query_row(
+        "SELECT COUNT(*)=?1-1 AND MIN(seq) IS 1 FROM events WHERE seq<?1",
+        [before_seq],
+        |r| r.get(0),
+    )?)?;
+    let mut query = db.prepare(POLICY_PREFIX)?;
+    let mut rows = query.query(params![0_i64, before_seq])?;
+    let first = checked_policy_event(rows.next()?.ok_or(EgressStoreFailure::Integrity)?)?;
+    ensure(first.event.kind == GENESIS_KIND)?;
+    let genesis: Genesis = serde_json::from_value(first.event.data)?;
+    ensure(
+        genesis.format == 16
+            && genesis.tenant_id == tenant
+            && genesis.previous_seq.checked_add(1) == Some(first.seq)
+            && genesis.previous_hash == first.prev_hash,
+    )?;
+    require_genesis_anchor_order(&genesis, first.seq)?;
+    fresh_tenant::verify_first_receipt(
+        db,
+        genesis
+            .first_receipt
+            .as_ref()
+            .ok_or(EgressStoreFailure::Integrity)?,
+    )?;
+    policy_receipts_from_rows(db, &genesis, session_id, at, before_seq, &mut rows)
+}
+
+const POLICY_PREFIX: &str = "SELECT seq,received_at,prev_hash,hash,payload,id,kind FROM events
+    WHERE seq>?1 AND seq<?2 AND (lower(kind) GLOB 'control.egress_policy.*' OR lower(kind)='control.egress_policy')
+    ORDER BY seq LIMIT 1000002";
+
+// The cursor starts just after the validated genesis on this connection.
+// Keep at most the two selected receipts, even on long histories.
+fn policy_receipts_from_rows(
+    db: &Connection,
+    genesis: &Genesis,
+    session_id: &str,
+    at: chrono::DateTime<chrono::Utc>,
+    before_seq: i64,
+    rows: &mut rusqlite::Rows<'_>,
+) -> anyhow::Result<Option<(EgressPolicyReceiptV1, EgressPolicyReceiptV1)>> {
+    let session = EgressPolicySelectorV1::session(session_id)?;
+    let at_ms = u64::try_from(at.timestamp_millis())?;
+    let mut tenant_head = None;
+    let mut session_head = None;
+    let mut mutations = 0usize;
+    while let Some(row) = rows.next()? {
+        mutations += 1;
+        ensure(mutations <= 1_000_000)?;
+        let stored = checked_policy_event(row)?;
+        ensure(stored.event.kind != GENESIS_KIND)?;
+        let record: MutationRecord = serde_json::from_value(stored.event.data.clone())?;
+        ensure(
+            record.tenant_id == genesis.tenant_id
+                && record.actor.source_id == genesis.source_id
+                && serde_json::to_value(&record)? == stored.event.data,
+        )?;
+        let head = match record.change.selector() {
+            EgressPolicySelectorV1::Tenant => &mut tenant_head,
+            scoped if scoped == &session => &mut session_head,
+            _ => continue,
+        };
+        *head = match &record.change {
+            Change::Replace { policy, .. } if policy.active_at(at_ms) => {
+                Some(EgressPolicyReceiptV1::from_event(&stored, &record, policy))
+            }
+            Change::Replace { .. } | Change::Revoke { .. } => None,
+        };
+    }
+    match require_session(db, &session, Some(before_seq), &genesis.tenant_id) {
+        Ok(()) => Ok(tenant_head.zip(session_head)),
+        Err(error) if error.downcast_ref() == Some(&EgressStoreFailure::Permission) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -317,7 +500,9 @@ fn verify_historical_actor(
 }
 
 pub(super) fn replay(db: &Connection) -> anyhow::Result<Projection> {
-    require15(db)?;
+    if fresh_tenant::inherited_format(db)? != 15 {
+        return Err(EgressStoreFailure::MigrationRequired.into());
+    }
     let tenant: String = db.query_row(
         "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
         [],
@@ -341,6 +526,7 @@ pub(super) fn replay(db: &Connection) -> anyhow::Result<Projection> {
             require_genesis_anchor_order(&g, stored.seq)?;
             ensure(
                 g.first_receipt == authority.anchor.first_receipt
+                    && (g.first_receipt.is_none() || g.format == authority.anchor.format)
                     && g.tenant_id == tenant
                     && g.source_id == authority.anchor.source_id
                     && g.namespace == authority.anchor.durable_namespace_id
@@ -372,7 +558,7 @@ pub(super) fn require_genesis_anchor_order(
     )
 }
 pub(in crate::audit) fn validate(db: &Connection) -> anyhow::Result<()> {
-    let format: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let format = fresh_tenant::inherited_format(db)?;
     if format == 15 {
         replay(db).map(|_| ())
     } else {

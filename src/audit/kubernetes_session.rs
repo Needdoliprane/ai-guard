@@ -65,10 +65,8 @@ fn require_schema(db: &Connection) -> anyhow::Result<()> {
         Err(Failure::MigrationRequired.into())
     }
 }
-// Descriptive replay must preserve the complete11..13 projection in14.
-// Mutations continue using require_schema and do not gain modern authority.
 fn require_replay_schema(db: &Connection) -> anyhow::Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let version = crate::audit::fresh_tenant::inherited_format(db)?;
     if [11, 12, 13, 14, 15].contains(&version) {
         Ok(())
     } else {

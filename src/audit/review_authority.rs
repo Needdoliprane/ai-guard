@@ -102,14 +102,14 @@ impl SourceAnchorV1 {
 
     fn validate(&self) -> anyhow::Result<()> {
         self.event_id()?;
-        let expected_format = if self.first_receipt.is_some() {
-            15
+        let valid_format = if self.first_receipt.is_some() {
+            matches!(self.format, 15 | 16)
         } else {
-            FORMAT
+            self.format == FORMAT
         };
         exact(
             self.protocol == SOURCE_PROTOCOL
-                && self.format == expected_format
+                && valid_format
                 && self.kind == HumanSourceKindV1::TenantStore
                 && self.previous_seq > 0,
         )?;
@@ -420,7 +420,7 @@ fn write_projection(db: &Connection, snapshot: &AuthoritySnapshot) -> anyhow::Re
     exact(changed == 1)
 }
 pub(super) fn replay(db: &Connection) -> anyhow::Result<AuthoritySnapshot> {
-    let format: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let format = fresh_tenant::inherited_format(db)?;
     exact(matches!(format, 14 | 15))?;
     let snapshot = replay_events(db)?
         .snapshot
@@ -463,7 +463,12 @@ pub(super) fn append_record(
 ) -> anyhow::Result<AuthorityReceiptV1> {
     id(operation_id)?;
     let format: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    exact(matches!(format, 14 | 15))?;
+    if format == 16 {
+        exact(matches!(&record, AuthorityRecordV1::SourceAnchor(anchor)
+            if anchor.format == 16 && anchor.first_receipt.is_some()))?;
+    } else {
+        exact(matches!(format, 14 | 15))?;
+    }
     if let AuthorityRecordV1::SourceAnchor(anchor) = &record {
         exact(anchor.event_id()? == operation_id)?;
     }

@@ -12,6 +12,8 @@ use std::os::unix::fs::PermissionsExt;
 
 const MAX_EVENTS: u64 = 10_000;
 
+mod flow;
+
 fn private_directory() -> anyhow::Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -115,6 +117,7 @@ fn native_store15_reopens_twice_through_owned_startup() -> anyhow::Result<()> {
     assert_eq!(descriptor.installation_id, installation);
     assert_eq!(descriptor.required_format, 15);
     let config = Configuration::for_source(&directory, &descriptor)?;
+    let mut previous_incarnation = None;
     for revision in 1..=2 {
         let opened = config.open()?;
         let token = opened.owner.source_token(descriptor.source_id)?;
@@ -128,6 +131,12 @@ fn native_store15_reopens_twice_through_owned_startup() -> anyhow::Result<()> {
             assert_eq!(creation.installation_id, installation);
             let source = review_authority::replay(tx)?;
             assert_eq!(source.incarnation_revision(), revision);
+            control::channel_origin::assert_owned_configuration_prefix(
+                tx,
+                &source,
+                &config.closure.configuration.public_config_digest,
+                &mut previous_incarnation,
+            )?;
             assert_eq!(
                 source.anchor_receipt.seq,
                 descriptor.authority_marker_receipt.seq

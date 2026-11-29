@@ -1,10 +1,9 @@
-//! Explicit nominative launch-preparation capability (`session_prepare_v1`),
-//! installed in place on adopted owned sources (Store14 and Store15) by the
-//! journaled offline identity-marker maintenance. The marker is an audit-chain
-//! event, not a store format number: the preparation tables exist exactly when
-//! the validated genesis does, so a reader that predates the capability refuses
-//! the extended source at open. Sources without the marker keep their current
-//! contract; the capability grants no permission, context, read or mutation.
+//! Native installation records the nominative launch-preparation capability
+//! (`session_prepare_v1`) after the tenant's human-rights marker. The journaled
+//! maintenance path can install it on adopted Store14 and Store15 sources.
+//! The preparation tables exist exactly when the audit chain contains the
+//! validated genesis. A reader that predates the capability refuses the
+//! extended source at open. Each operation checks its own authorization.
 //!
 //! A retained preparation links the operation, the authenticated initiator and
 //! its context to the mandatory audit receipt and the target's server revision.
@@ -298,7 +297,19 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
 /// follows. Refuses a second marker or a missing rights marker. The caller
 /// chooses the event id and the appender.
 pub(crate) fn marker_event(tx: &Transaction<'_>) -> anyhow::Result<Event> {
-    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let physical = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    marker_for_format(tx, physical)
+}
+
+pub(super) fn fresh_marker_event(
+    tx: &Transaction<'_>,
+    origin: &fresh_tenant::FreshTenantOrigin,
+) -> anyhow::Result<Event> {
+    fresh_tenant::verify_first_receipt(tx, origin.first_receipt())?;
+    marker_for_format(tx, fresh_tenant::inherited_format(tx)?)
+}
+
+fn marker_for_format(tx: &Transaction<'_>, version: i64) -> anyhow::Result<Event> {
     anyhow::ensure!(
         format_admits(version),
         "session prepare capability requires an owned Store14/15 source"
@@ -307,15 +318,8 @@ pub(crate) fn marker_event(tx: &Transaction<'_>) -> anyhow::Result<Event> {
         genesis(tx)?.is_none(),
         "session prepare marker already installed"
     );
-    anyhow::ensure!(
-        super::human_rights::installed(tx)?,
-        "session prepare capability requires the human rights marker"
-    );
-    let human_rights_seq: i64 = tx.query_row(
-        "SELECT MAX(seq) FROM events WHERE kind=?1",
-        [super::human_rights::GENESIS_KIND],
-        |r| r.get(0),
-    )?;
+    let (rights, _) = super::human_rights::genesis(tx)?
+        .context("session prepare capability requires the human rights marker")?;
     let control_namespace_uuid = tx.query_row(
         "SELECT namespace_uuid FROM control_meta WHERE singleton=1",
         [],
@@ -328,7 +332,7 @@ pub(crate) fn marker_event(tx: &Transaction<'_>) -> anyhow::Result<Event> {
         version: MARKER_VERSION,
         protocol: PROTOCOL.into(),
         control_namespace_uuid,
-        human_rights_seq,
+        human_rights_seq: rights.seq,
         authorization_revision: identity::authorization_revision(tx)?,
         previous_seq,
         previous_hash,
