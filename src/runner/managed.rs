@@ -1723,6 +1723,11 @@ async fn prepare_authority_for_launch(
             binding.docker_launch_profile.as_ref() == seed.docker_launch_profile.as_ref(),
             "runtime authority seed binding differs"
         );
+        // An owned launch reopens only a binding of its enrolled authority.
+        anyhow::ensure!(
+            enrolled.is_none_or(|enrolled| binding.authority_id == enrolled),
+            "runtime authority binding differs from the enrolled broker authority"
+        );
         if launch.is_some() {
             anyhow::ensure!(
                 binding.authority_id == seed.authority_id

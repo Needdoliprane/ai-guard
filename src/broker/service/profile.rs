@@ -535,6 +535,14 @@ impl Registry {
                         egress_profiles.insert(profile.id.clone(), egress);
                     }
                     let (profile, selection, presence, relay) = profile.resolve()?;
+                    // An owned Docker profile starts only through its own
+                    // minimal client configuration, never the host's.
+                    ensure!(
+                        !profile.owned_execution
+                            || profile.runtime != RuntimeKind::Docker
+                            || selection == PrearmedStartProfile::DockerMinimal,
+                        "an owned Docker execution profile requires the docker_minimal start profile"
+                    );
                     ensure!(
                         start_profiles
                             .insert(profile.id.clone(), selection)
@@ -548,6 +556,17 @@ impl Registry {
                         relay_profiles.insert(profile.id.clone(), relay);
                     }
                     profiles.push(profile);
+                }
+                // An owned profile never shares a configuration directory,
+                // and its runtime authority seeds, with a historical one.
+                for owned in profiles.iter().filter(|profile| profile.owned_execution) {
+                    let directory = normalized(&owned.config_dir)?;
+                    for historical in profiles.iter().filter(|profile| !profile.owned_execution) {
+                        ensure!(
+                            normalized(&historical.config_dir)? != directory,
+                            "an owned execution profile shares its config_dir with a historical profile"
+                        );
+                    }
                 }
                 RegistryWireV1 {
                     version: wire.version,
@@ -1771,7 +1790,7 @@ mod tests {
         let mut owned = registry_fixture_v1(&base);
         owned["version"] = json!(2);
         let profile = &mut owned["profiles"][0];
-        profile["prearmed_start_profile"] = json!({"version": 1, "mode": "legacy"});
+        profile["prearmed_start_profile"] = json!({"version": 1, "mode": "docker_minimal"});
         profile.as_object_mut().unwrap().remove("runner_token_file");
         profile["owned_execution"] = json!(true);
         profile["presence_file"] = json!(base.join("presence-not-opened.json"));
@@ -1791,43 +1810,106 @@ mod tests {
         );
         assert!(registry.owned_executions.get().is_none());
 
-        // Each variant is refused: a runner key, a missing owned presence, a
-        // credential, a managed client, a network, a source outside the
-        // roots, a duplicate or nil target, and too many targets.
-        let variants: [fn(&mut serde_json::Value, &Path); 10] = [
-            |p, base| p["runner_token_file"] = json!(base.join("runner-token-not-opened")),
-            |p, _| {
-                p.as_object_mut().unwrap().remove("presence_file");
-            },
-            |p, base| p["manual_credential_file"] = json!(base.join("credential-not-opened")),
-            |p, base| p["providers_file"] = json!(base.join("providers-not-opened")),
-            |p, _| p["managed_clients"] = json!(true),
-            |p, _| {
-                p["network"] = json!("bridge");
-                p["policy_profile"] = json!("observe");
-            },
-            |p, base| p["launch_sources"][0]["source"] = json!(base.join("elsewhere")),
-            |p, _| {
-                let entry = p["launch_sources"][0].clone();
-                p["launch_sources"].as_array_mut().unwrap().push(entry);
-            },
-            |p, _| p["launch_sources"][0]["launch_target_id"] = json!(Uuid::nil()),
-            |p, base| {
-                p["launch_sources"] = json!(
-                    (0..65)
-                        .map(|_| json!({
-                            "launch_target_id": Uuid::new_v4(),
-                            "source": base.join("source-not-opened/project"),
-                        }))
-                        .collect::<Vec<_>>()
-                );
-            },
+        // Each variant is refused with its own reason: a runner key, a missing
+        // owned presence, a credential, a managed client, a network, a source
+        // outside the roots, a duplicate or nil target, too many targets, and
+        // the host Docker start profile.
+        const UNQUALIFIED: &str =
+            "owned execution profile carries a runner key or an unqualified option";
+        const TARGET: &str = "invalid or duplicate native broker launch target";
+        let variants: [(fn(&mut serde_json::Value, &Path), &str); 11] = [
+            (
+                |p, base| p["runner_token_file"] = json!(base.join("runner-token-not-opened")),
+                UNQUALIFIED,
+            ),
+            (
+                |p, _| {
+                    p.as_object_mut().unwrap().remove("presence_file");
+                },
+                UNQUALIFIED,
+            ),
+            (
+                |p, base| p["manual_credential_file"] = json!(base.join("credential-not-opened")),
+                UNQUALIFIED,
+            ),
+            (
+                |p, base| p["providers_file"] = json!(base.join("providers-not-opened")),
+                UNQUALIFIED,
+            ),
+            (|p, _| p["managed_clients"] = json!(true), UNQUALIFIED),
+            (
+                |p, _| {
+                    p["network"] = json!("bridge");
+                    p["policy_profile"] = json!("observe");
+                },
+                UNQUALIFIED,
+            ),
+            (
+                |p, base| p["launch_sources"][0]["source"] = json!(base.join("elsewhere")),
+                "native broker launch source is outside the profile source roots",
+            ),
+            (
+                |p, _| {
+                    let entry = p["launch_sources"][0].clone();
+                    p["launch_sources"].as_array_mut().unwrap().push(entry);
+                },
+                TARGET,
+            ),
+            (
+                |p, _| p["launch_sources"][0]["launch_target_id"] = json!(Uuid::nil()),
+                TARGET,
+            ),
+            (
+                |p, base| {
+                    p["launch_sources"] = json!(
+                        (0..65)
+                            .map(|_| json!({
+                                "launch_target_id": Uuid::new_v4(),
+                                "source": base.join("source-not-opened/project"),
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+                },
+                "native broker launch source count exceeds its bound",
+            ),
+            (
+                |p, _| p["prearmed_start_profile"] = json!({"version": 1, "mode": "legacy"}),
+                "an owned Docker execution profile requires the docker_minimal start profile",
+            ),
         ];
-        for (index, variant) in variants.into_iter().enumerate() {
+        let refused = |wire: &serde_json::Value| -> String {
+            format!(
+                "{:#}",
+                load(wire).err().expect("the refused registry loaded")
+            )
+        };
+        for (index, (variant, reason)) in variants.into_iter().enumerate() {
             let mut wire = owned.clone();
             variant(&mut wire["profiles"][0], &base);
-            assert!(load(&wire).is_err(), "owned profile variant {index} loads");
+            let error = refused(&wire);
+            assert!(
+                error.contains(reason),
+                "owned profile variant {index}: {error}"
+            );
         }
+
+        // An owned profile never shares its config_dir with a historical one.
+        let mut shared = owned.clone();
+        let mut historical_profile = registry_fixture_v1(&base)["profiles"][0].clone();
+        historical_profile["id"] = json!("historical-docker");
+        historical_profile["prearmed_start_profile"] = json!({"version": 1, "mode": "legacy"});
+        historical_profile["config_dir"] = shared["profiles"][0]["config_dir"].clone();
+        shared["profiles"]
+            .as_array_mut()
+            .unwrap()
+            .push(historical_profile);
+        let error = refused(&shared);
+        assert!(
+            error.contains(
+                "an owned execution profile shares its config_dir with a historical profile"
+            ),
+            "{error}"
+        );
 
         // A historical profile keeps its runner key and maps no native target;
         // a version 1 registry cannot select the owned execution.
@@ -1841,16 +1923,30 @@ mod tests {
         let mut sources = historical.clone();
         sources["profiles"][0]["launch_sources"] =
             json!([{"launch_target_id": target, "source": project}]);
-        assert!(load(&sources).is_err());
+        let error = refused(&sources);
+        assert!(
+            error.contains("native launch sources require an owned execution profile"),
+            "{error}"
+        );
         let mut keyless = historical.clone();
         keyless["profiles"][0]
             .as_object_mut()
             .unwrap()
             .remove("runner_token_file");
-        assert!(load(&keyless).is_err());
+        let error = refused(&keyless);
+        assert!(
+            error.contains(
+                "a broker profile uses either its runner key or its owned execution binding"
+            ),
+            "{error}"
+        );
         let mut v1 = registry_fixture_v1(&base);
         v1["profiles"][0]["owned_execution"] = json!(true);
-        assert!(load(&v1).is_err());
+        let error = refused(&v1);
+        assert!(
+            error.contains("invalid private broker configuration"),
+            "{error}"
+        );
     }
 
     #[test]

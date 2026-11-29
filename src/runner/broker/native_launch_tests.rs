@@ -4,7 +4,7 @@
 //! credential, egress or runtime is reached.
 
 use super::*;
-use crate::control::session_execution::test_material;
+use crate::control::session_execution::{OwnedLaunchMaterialV1, test_material};
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 
@@ -95,13 +95,31 @@ fn a_profile_that_does_not_reproduce_the_template_prepares_nothing() {
     let paths = paths();
     let material = test_material(Uuid::new_v4(), Uuid::new_v4(), "owned-local", IMAGE);
     let operation = Uuid::new_v4();
-    // Another command or policy profile than the launch template.
-    for options in [
+    let refusal = |options, operation, material: &OwnedLaunchMaterialV1| {
+        let error = prepare_native_launch_submission(options, operation, material, &[])
+            .err()
+            .expect("the native launch was prepared");
+        format!("{error:#}")
+    };
+    const TEMPLATE: &str = "the broker profile does not reproduce the native launch template";
+    const SUBSET: &str = "native launch preparation requires the closed batch subset";
+    // Another command than the launch template.
+    let error = refusal(
         options(&paths, &["/bin/false"], "strict"),
+        operation,
+        &material,
+    );
+    assert!(error.contains(TEMPLATE), "{error}");
+    // Another policy profile: refused at the plan or at the comparison.
+    let error = refusal(
         options(&paths, &["/bin/true"], "review"),
-    ] {
-        assert!(prepare_native_launch_submission(options, operation, &material, &[]).is_err());
-    }
+        operation,
+        &material,
+    );
+    assert!(
+        error.contains(TEMPLATE) || error.contains("native launch preparation failed"),
+        "{error}"
+    );
     // The closed batch subset: no interactive run, approval or credential.
     let mut interactive = options(&paths, &["/bin/true"], "strict");
     interactive.interactive = true;
@@ -110,27 +128,31 @@ fn a_profile_that_does_not_reproduce_the_template_prepares_nothing() {
     let mut credential = options(&paths, &["/bin/true"], "strict");
     credential.secret_env_file = Some(paths.config.join("credential.env"));
     for options in [interactive, approval, credential] {
-        assert!(prepare_native_launch_submission(options, operation, &material, &[]).is_err());
+        let error = refusal(options, operation, &material);
+        assert!(error.contains(SUBSET), "{error}");
     }
-    assert!(
-        prepare_native_launch_submission(
-            options(&paths, &["/bin/true"], "strict"),
-            Uuid::nil(),
-            &material,
-            &[]
-        )
-        .is_err()
+    let error = refusal(
+        options(&paths, &["/bin/true"], "strict"),
+        Uuid::nil(),
+        &material,
     );
-    // An invalid material derives no decision request.
+    assert!(error.contains(SUBSET), "{error}");
+    // An invalid material derives no decision request: the same refusal.
     let mut invalid = material;
     invalid.execution.template.provider = "codex".into();
-    assert!(
-        prepare_native_launch_submission(
+    let expected = format!(
+        "{:#}",
+        invalid
+            .decision_request()
+            .err()
+            .expect("an invalid material derives a decision request")
+    );
+    assert_eq!(
+        refusal(
             options(&paths, &["/bin/true"], "strict"),
             operation,
-            &invalid,
-            &[]
-        )
-        .is_err()
+            &invalid
+        ),
+        expected
     );
 }

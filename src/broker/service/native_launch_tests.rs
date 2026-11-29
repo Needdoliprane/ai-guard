@@ -60,7 +60,7 @@ fn profile_wire(base: &Path) -> serde_json::Value {
         "managed_clients": false,
         "source_roots": [base.join("sources")],
         "export_roots": [base.join("exports")],
-        "prearmed_start_profile": {"version": 1, "mode": "legacy"},
+        "prearmed_start_profile": {"version": 1, "mode": "docker_minimal"},
         "presence_file": base.join("presence-not-opened.json"),
     })
 }
@@ -616,14 +616,18 @@ async fn the_source_identity_names_only_a_mapped_target_of_an_owned_profile() {
     assert_eq!(first.len(), 64);
     assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(identity(id(TARGET)).unwrap(), first, "a reopen keeps it");
-    assert!(identity(id(UNMAPPED_TARGET)).is_err());
+    let refusal = |result: Result<String>| format!("{:#}", result.err().expect("refused"));
     assert!(
-        crate::broker::service::native_launch_source_identity(
+        refusal(identity(id(UNMAPPED_TARGET)))
+            .contains("native launch target is not mapped by this broker profile")
+    );
+    assert!(
+        refusal(crate::broker::service::native_launch_source_identity(
             &fixture.config,
             "unknown",
             id(TARGET)
-        )
-        .is_err()
+        ))
+        .contains("broker request is not authorized")
     );
     assert_eq!(fixture.calls(), 0, "nothing is read from the control plane");
 }
@@ -660,16 +664,27 @@ fn an_owned_channel_carries_only_a_canonical_enrolled_authority_of_its_runtime()
         .unwrap(),
         id
     );
-    for refused in [
-        authority("tenant-a-local-docker".into(), Kind::Docker),
-        authority(id.to_string().to_uppercase(), Kind::Docker),
-        authority(Uuid::nil().to_string(), Kind::Docker),
-        authority(id.to_string(), Kind::Podman),
-        authority(id.to_string(), Kind::Kubernetes),
+    const NOT_UUID: &str = "an owned execution authority is one canonical UUID";
+    const DIFFERS: &str = "owned execution authority differs from its broker profile runtime";
+    for (refused, reason) in [
+        (
+            authority("tenant-a-local-docker".into(), Kind::Docker),
+            NOT_UUID,
+        ),
+        (
+            authority(id.to_string().to_uppercase(), Kind::Docker),
+            DIFFERS,
+        ),
+        (authority(Uuid::nil().to_string(), Kind::Docker), DIFFERS),
+        (authority(id.to_string(), Kind::Podman), DIFFERS),
+        (authority(id.to_string(), Kind::Kubernetes), DIFFERS),
     ] {
+        let error = crate::broker::service::enrolled_authority(&profile, &refused)
+            .err()
+            .expect("the authority was admitted");
         assert!(
-            crate::broker::service::enrolled_authority(&profile, &refused).is_err(),
-            "{}",
+            format!("{error:#}").contains(reason),
+            "{}: {error:#}",
             refused.authority_id
         );
     }
