@@ -102,7 +102,9 @@ pub(super) fn require_legacy(db: &Connection) -> anyhow::Result<()> {
     let format: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match format {
         1..=13 => Ok(()),
-        14 | 15 => Err(ReviewAuthorityFailure::Required.into()),
+        // The owned formats, the native Store16 included: an unscoped access
+        // is an admission refusal, never a latch of the retained origin.
+        14..=16 => Err(ReviewAuthorityFailure::Required.into()),
         _ => Err(UnknownAuditSchema.into()),
     }
 }

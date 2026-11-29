@@ -18,6 +18,7 @@ const MAX_EVENTS: u64 = 10_000;
 
 mod flow;
 mod framing;
+mod store16_open;
 mod trusted_control;
 
 fn read_only(path: &Path) -> anyhow::Result<Connection> {

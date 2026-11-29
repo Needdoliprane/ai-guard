@@ -77,7 +77,8 @@ fn native_store16_genesis_commits_the_selected_tenant_limits_and_prefix() -> any
             first_a = Some(first.clone());
         }
         assert!(Store::check_integrity(&db)?.valid);
-        assert!(validate_schema(&db, false).is_err());
+        // The ordinary catalog check recognizes the exact native catalog.
+        assert!(!validate_schema(&db, false)?);
         drop(db);
         if tenant == "A" {
             let directory = Directory::open_existing(root.path())?;

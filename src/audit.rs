@@ -705,14 +705,19 @@ fn without_if_not_exists(normalized: String, kinds: &[&str]) -> String {
 }
 
 /// Recognize the exact catalog or an empty database authorized for initialization.
+/// A physical Store16 is recognized only by its exact native catalog. This
+/// admits no writer: the Legacy openers refuse it, and the owned startup
+/// still checks its native origin, E2 prefix and projections.
 fn validate_schema(db: &Connection, allow_initialization: bool) -> anyhow::Result<bool> {
-    validate_schema_for(
-        db,
+    let physical: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let admission = if physical == 16 {
+        CatalogAdmission::Native16
+    } else {
         CatalogAdmission::Ordinary {
             allow_initialization,
-        },
-    )
-    .map(|(empty, _)| empty)
+        }
+    };
+    validate_schema_for(db, admission).map(|(empty, _)| empty)
 }
 
 /// The in-place identity writer and its backup can inspect a known historical
@@ -2433,7 +2438,7 @@ impl Store {
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         // The shared catalog validator also recognizes owned sources, whose
         // authority is checked before Legacy opens or prepares a writer.
-        if matches!(version, 14 | 15) {
+        if matches!(version, 14..=16) {
             review_access::require_legacy(db)?;
         }
         let empty = validate_schema(db, allow_initialization)?;
