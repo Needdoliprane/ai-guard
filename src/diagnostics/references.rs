@@ -85,9 +85,6 @@ pub(crate) struct Declared<'a> {
     pub role: ReferenceRole,
     /// The input whose file declares the reference: the scope of its findings.
     pub input: InputName,
-    /// The display of the historical config directory, for a key that
-    /// `agentsandbox init` recreates when it is missing.
-    pub init_target: Option<&'a str>,
 }
 
 fn role_noun(role: ReferenceRole) -> &'static str {
@@ -183,13 +180,7 @@ fn report_unusable(
         (Presence::Present, _) => FindingCode::ReferenceNotARegularFile,
     };
     record.attention = true;
-    let mut finding = draft(code, declared.input, &declared.owner);
-    if code == FindingCode::ReferenceAbsent
-        && let Some(target) = declared.init_target
-    {
-        finding = finding.variant("historical_key").target(target);
-    }
-    context.report(finding);
+    context.report(draft(code, declared.input, &declared.owner));
     true
 }
 

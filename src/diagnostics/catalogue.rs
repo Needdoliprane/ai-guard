@@ -202,8 +202,8 @@ catalogue! {
     // ---- layout -----------------------------------------------------------
     LayoutHistoricalConfigDir = "layout.historical_config_dir" {
         axis: Layout, status: Info, basis: Observed,
-        message: "This directory has the historical layout created by agentsandbox init: private key sources, their read-only projections, sessions and pending operations.",
-        action: "No action is needed. The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace, verify-audit and providers read this layout.",
+        message: "This directory has the historical layout created by agentsandbox init: private control directories (secrets, mounted-secrets, sessions and pending) and optional decision-engine projections.",
+        action: "No action is needed. The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace and providers read this layout.",
         commands: &[product(&["init"], &[])],
     }
     LayoutPreparedInstallation = "layout.prepared_installation" {
@@ -335,9 +335,9 @@ catalogue! {
     }
     LayoutLegacyCommandsDoNotReadThisLayout = "layout.legacy_commands_do_not_read_this_layout" {
         axis: Layout, status: Info, basis: Inferred,
-        message: "The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace and providers read a historical config directory. The default verify-audit path also reads that layout; an explicit viewer file can select a prepared tenant for its online audit check.",
-        action: "Use a separate historical config directory for those legacy commands. For a prepared tenant, agentsandbox verify-audit --viewer-token-file FILE --gateway URL reads the explicit viewer file. The gateway reads the installation through its registry and its OIDC file.",
-        commands: &[product(&["verify-audit"], &["--viewer-token-file", "--gateway"])],
+        message: "The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace and providers read a historical config directory. Online audit checks with verify-audit authenticate with a nominative operator credential file rather than reading this layout directly.",
+        action: "Use a separate historical config directory for those legacy commands. For an online tenant audit check, run agentsandbox verify-audit --credential-file FILE --gateway URL with a nominative operator credential holding ReadTenantMetadata. The gateway reads the installation through its registry and its OIDC file.",
+        commands: &[product(&["verify-audit"], &["--credential-file", "--gateway"])],
     }
     LayoutReferencesOutsideInspectedRoot = "layout.references_outside_inspected_root" {
         axis: Layout, status: Warning, basis: Observed,
@@ -803,15 +803,7 @@ catalogue! {
         axis: CredentialReferences, status: Error, basis: Observed,
         message: "A referenced file does not exist at its recorded path, inside the inspected directory or beside the registry.",
         action: "Restore the file at its recorded path or correct the reference. Rerun with --show-paths to see the recorded path.",
-        variants: &[TextVariant {
-            name: "historical_key",
-            message: Some("A key of this historical config directory does not exist at its fixed path."),
-            action: Some("Restore the file from your backup, or run agentsandbox init --config-dir {target}: it creates the missing key and preserves the existing ones. A recreated key is a new value: restart the services and the clients that held the previous one."),
-        }],
-        commands: &[
-            tool(&["--show-paths"]),
-            product(&["init"], &["--config-dir"]),
-        ],
+        commands: &[tool(&["--show-paths"])],
     }
     ReferenceNotFoundFromHere = "reference.not_found_from_here" {
         axis: CredentialReferences, status: Unknown, basis: Observed,
@@ -1359,16 +1351,16 @@ catalogue! {
         variants: &[
             TextVariant {
                 name: "historical",
-                message: Some("This diagnostic never opens SQLite connections to tenant stores or authentication audits: schema, tenant binding, audit format and integrity are not examined here. The online command agentsandbox verify-audit --config-dir DIR --gateway URL asks the running gateway for its local hash-chain check and reads the viewer file."),
+                message: Some("This diagnostic never opens SQLite connections to tenant stores or authentication audits: schema, tenant binding, audit format and integrity are not examined here. The online command agentsandbox verify-audit --credential-file FILE --gateway URL asks the running gateway for its local hash-chain check using a nominative operator credential holding ReadTenantMetadata."),
                 action: None,
             },
             TextVariant {
                 name: "prepared",
-                message: Some("This diagnostic never opens SQLite connections to tenant stores or authentication audits: schema, tenant binding, audit format and integrity are not examined here. The gateway validates its stores when it starts. For a tenant local-chain check, agentsandbox verify-audit --viewer-token-file FILE --gateway URL reads an explicit viewer file; it does not establish independent rollback continuity."),
+                message: Some("This diagnostic never opens SQLite connections to tenant stores or authentication audits: schema, tenant binding, audit format and integrity are not examined here. The gateway validates its stores when it starts. For a tenant local-chain check, agentsandbox verify-audit --credential-file FILE --gateway URL authenticates with a nominative operator credential holding ReadTenantMetadata; it does not establish independent rollback continuity."),
                 action: None,
             },
         ],
-        commands: &[product(&["verify-audit"], &["--config-dir", "--gateway", "--viewer-token-file"])],
+        commands: &[product(&["verify-audit"], &["--credential-file", "--gateway"])],
     }
     DataSignedCheckpointNotChecked = "data.signed_checkpoint_not_checked" {
         axis: Data, status: NotChecked, basis: Observed,

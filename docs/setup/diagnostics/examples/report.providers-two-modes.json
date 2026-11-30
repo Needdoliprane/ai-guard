@@ -58,11 +58,7 @@
     "tenant_count": 1
   },
   "identity": {
-    "technical_key_references": {
-      "present": 2,
-      "absent": 0,
-      "unknown": 0
-    },
+    "technical_key_references": null,
     "sso": null
   },
   "tenants": null,
@@ -82,78 +78,6 @@
       "mode": null,
       "owner_is_inspector": null,
       "single_link": null,
-      "private_rule": "not_evaluated",
-      "content": "not_read"
-    },
-    {
-      "owner": {
-        "kind": "installation",
-        "id": null,
-        "masked": false
-      },
-      "role": "runner",
-      "consumer": "private_file_reader",
-      "location": "inside_root",
-      "display": "<config>/secrets/runner",
-      "presence": "present",
-      "entry_kind": "regular_file",
-      "mode": "0600",
-      "owner_is_inspector": true,
-      "single_link": true,
-      "private_rule": "satisfied",
-      "content": "not_read"
-    },
-    {
-      "owner": {
-        "kind": "installation",
-        "id": null,
-        "masked": false
-      },
-      "role": "viewer",
-      "consumer": "private_file_reader",
-      "location": "inside_root",
-      "display": "<config>/secrets/viewer",
-      "presence": "present",
-      "entry_kind": "regular_file",
-      "mode": "0600",
-      "owner_is_inspector": true,
-      "single_link": true,
-      "private_rule": "satisfied",
-      "content": "not_read"
-    },
-    {
-      "owner": {
-        "kind": "installation",
-        "id": null,
-        "masked": false
-      },
-      "role": "projection",
-      "consumer": "compose_projection",
-      "location": "inside_root",
-      "display": "<config>/mounted-secrets/runner",
-      "presence": "present",
-      "entry_kind": "regular_file",
-      "mode": "0444",
-      "owner_is_inspector": true,
-      "single_link": true,
-      "private_rule": "not_evaluated",
-      "content": "not_read"
-    },
-    {
-      "owner": {
-        "kind": "installation",
-        "id": null,
-        "masked": false
-      },
-      "role": "projection",
-      "consumer": "compose_projection",
-      "location": "inside_root",
-      "display": "<config>/mounted-secrets/viewer",
-      "presence": "present",
-      "entry_kind": "regular_file",
-      "mode": "0444",
-      "owner_is_inspector": true,
-      "single_link": true,
       "private_rule": "not_evaluated",
       "content": "not_read"
     },
@@ -327,8 +251,8 @@
         "consumer": null,
         "assumes": []
       },
-      "message": "This directory has the historical layout created by agentsandbox init: private key sources, their read-only projections, sessions and pending operations.",
-      "action": "No action is needed. The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace, verify-audit and providers read this layout.",
+      "message": "This directory has the historical layout created by agentsandbox init: private control directories (secrets, mounted-secrets, sessions and pending) and optional decision-engine projections.",
+      "action": "No action is needed. The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace and providers read this layout.",
       "requires": null,
       "subjects": null,
       "details": null
@@ -741,7 +665,7 @@
         "consumer": null,
         "assumes": []
       },
-      "message": "This diagnostic never opens SQLite connections to tenant stores or authentication audits: schema, tenant binding, audit format and integrity are not examined here. The online command agentsandbox verify-audit --config-dir DIR --gateway URL asks the running gateway for its local hash-chain check and reads the viewer file.",
+      "message": "This diagnostic never opens SQLite connections to tenant stores or authentication audits: schema, tenant binding, audit format and integrity are not examined here. The online command agentsandbox verify-audit --credential-file FILE --gateway URL asks the running gateway for its local hash-chain check using a nominative operator credential holding ReadTenantMetadata.",
       "action": "For tenant audit evidence, use the signed-checkpoint guide as a separate explicit operation. A gateway local-chain check and independently anchored rollback verification are different operations.",
       "requires": null,
       "subjects": null,

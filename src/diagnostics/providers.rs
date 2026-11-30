@@ -565,7 +565,6 @@ fn reference(
         owner: RawOwner::profile(&profile.id),
         role: ReferenceRole::Provider,
         input: file.input,
-        init_target: None,
     };
     let (mut record, facts) = references::observe_shown(
         context,

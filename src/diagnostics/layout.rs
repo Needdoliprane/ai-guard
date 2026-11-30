@@ -498,7 +498,6 @@ fn describe_setup_records(context: &mut Context, target: &Target, native: bool) 
                 owner: RawOwner::installation(),
                 role: ReferenceRole::SetupMaterial,
                 input: target.name,
-                init_target: None,
             },
             Consumer::SetupRecovery,
             optional,
@@ -512,47 +511,34 @@ fn describe_setup_records(context: &mut Context, target: &Target, native: bool) 
     }
 }
 
-/// The references of the historical layout: the private key sources read by
-/// the legacy commands (`src/runner.rs`, `read_token`) and their read-only
-/// projections for the Compose stack. The decision-engine key is optional.
-/// `init_applies` is true for a directory that holds the historical layout
-/// alone: `init` recreates a missing key there, and must not be run again
-/// over a mixed directory.
-pub(crate) fn describe_historical(context: &mut Context, target: &Target, init_applies: bool) {
+/// The references of the historical layout: the optional private
+/// decision-engine key (`secrets/jev`) and its read-only projection for the
+/// Compose stack (`mounted-secrets/jev`).
+pub(crate) fn describe_historical(context: &mut Context, target: &Target) {
     let sources = target.path.join("secrets");
     let projections = target.path.join("mounted-secrets");
     let engine_key = fs_facts::exists(&sources.join("jev"));
-    for (role, name, optional) in [
-        (ReferenceRole::Runner, "runner", false),
-        (ReferenceRole::Viewer, "viewer", false),
-        (ReferenceRole::DecisionEngine, "jev", true),
-    ] {
-        references::private_file(
-            context,
-            Declared {
-                path: &sources.join(name),
-                owner: RawOwner::installation(),
-                role,
-                input: target.name,
-                init_target: init_applies.then_some(target.display.as_str()),
-            },
-            optional,
-        );
-    }
-    for (name, optional) in [("runner", false), ("viewer", false), ("jev", !engine_key)] {
-        references::facts_only(
-            context,
-            Declared {
-                path: &projections.join(name),
-                owner: RawOwner::installation(),
-                role: ReferenceRole::Projection,
-                input: target.name,
-                init_target: None,
-            },
-            Consumer::ComposeProjection,
-            optional,
-        );
-    }
+    references::private_file(
+        context,
+        Declared {
+            path: &sources.join("jev"),
+            owner: RawOwner::installation(),
+            role: ReferenceRole::DecisionEngine,
+            input: target.name,
+        },
+        true,
+    );
+    references::facts_only(
+        context,
+        Declared {
+            path: &projections.join("jev"),
+            owner: RawOwner::installation(),
+            role: ReferenceRole::Projection,
+            input: target.name,
+        },
+        Consumer::ComposeProjection,
+        !engine_key,
+    );
     let scope = Scope::Input { input: target.name };
     context.report(Draft::new(
         FindingCode::DataLocationNotPersisted,

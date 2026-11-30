@@ -772,10 +772,12 @@ pub fn inspect_registry(path: &Path, max_events: u64) -> RegistryInspection {
             refuse(FindingCode::RegistryTenantIdDuplicate, None);
         }
         let mut owned_mysql = false;
+        let mut non_owned_mysql = false;
         let data = match storage_for_gateway(tenant.data.as_deref(), tenant.storage.as_ref()) {
             Ok(SelectedTenantStorage::Sqlite(path)) => resolve(path),
             Ok(SelectedTenantStorage::MySql(profile)) => {
                 owned_mysql = profile.owned_source.is_some();
+                non_owned_mysql = !owned_mysql;
                 // Same private references the gateway opens at startup.
                 for reference in [Some(&profile.password_file), Some(&profile.ca_file)]
                     .into_iter()
@@ -814,14 +816,18 @@ pub fn inspect_registry(path: &Path, max_events: u64) -> RegistryInspection {
         let viewer_token_file = tenant.viewer_token_file.as_deref().and_then(resolve);
         match (
             owned_mysql,
+            non_owned_mysql,
             &tenant.runner_token_file,
             &tenant.viewer_token_file,
         ) {
             // `load`: an owned MySQL tenant has no runner/viewer credential.
-            (true, None, None) => {}
-            (true, _, _) => refuse(FindingCode::RegistryMySqlOwnedTechnicalCredential, None),
-            // `load`: "Référence de fichier vide" or a missing reference.
-            (false, _, _) => {
+            (true, _, None, None) => {}
+            (true, _, _, _) => refuse(FindingCode::RegistryMySqlOwnedTechnicalCredential, None),
+            // V1 owned SQLite tenants (native OIDC or `human-sources initialize-native`)
+            // declare neither runner nor viewer technical token files.
+            (false, false, None, None) => {}
+            // `load`: "Référence de fichier vide" or a missing/partial technical-token pair.
+            (false, _, _, _) => {
                 if runner_token_file.is_none() || viewer_token_file.is_none() {
                     refuse(FindingCode::RegistryReferenceEmpty, None);
                 }

@@ -276,8 +276,8 @@
         "consumer": null,
         "assumes": []
       },
-      "message": "The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace and providers read a historical config directory. The default verify-audit path also reads that layout; an explicit viewer file can select a prepared tenant for its online audit check.",
-      "action": "Use a separate historical config directory for those legacy commands. For a prepared tenant, agentsandbox verify-audit --viewer-token-file FILE --gateway URL reads the explicit viewer file. The gateway reads the installation through its registry and its OIDC file.",
+      "message": "The commands init, up, down, run, worker-status, worker-resume, worker-stop, export-workspace and providers read a historical config directory. Online audit checks with verify-audit authenticate with a nominative operator credential file rather than reading this layout directly.",
+      "action": "Use a separate historical config directory for those legacy commands. For an online tenant audit check, run agentsandbox verify-audit --credential-file FILE --gateway URL with a nominative operator credential holding ReadTenantMetadata. The gateway reads the installation through its registry and its OIDC file.",
       "requires": null,
       "subjects": null,
       "details": null
@@ -779,7 +779,7 @@
         "consumer": null,
         "assumes": []
       },
-      "message": "This diagnostic never opens SQLite connections to tenant stores or authentication audits: schema, tenant binding, audit format and integrity are not examined here. The gateway validates its stores when it starts. For a tenant local-chain check, agentsandbox verify-audit --viewer-token-file FILE --gateway URL reads an explicit viewer file; it does not establish independent rollback continuity.",
+      "message": "This diagnostic never opens SQLite connections to tenant stores or authentication audits: schema, tenant binding, audit format and integrity are not examined here. The gateway validates its stores when it starts. For a tenant local-chain check, agentsandbox verify-audit --credential-file FILE --gateway URL authenticates with a nominative operator credential holding ReadTenantMetadata; it does not establish independent rollback continuity.",
       "action": "For tenant audit evidence, use the signed-checkpoint guide as a separate explicit operation. A gateway local-chain check and independently anchored rollback verification are different operations.",
       "requires": null,
       "subjects": null,

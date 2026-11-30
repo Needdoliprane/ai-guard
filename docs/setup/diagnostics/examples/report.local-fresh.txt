@@ -3,18 +3,18 @@ mode       offline; nothing written; no file named as a credential was read; no 
 read       no file content
 inspected  config directory "<config>" (from --config-dir)
 inspected  provider profiles "<config>/providers.json" (default; in the config directory)
-result     OK - 0 error, 0 unknown, 0 warning; 9 not checked, 13 not available
+result     OK - 0 error, 0 unknown, 0 warning; 8 not checked, 13 not available
 
 LAYOUT
   config directory "<config>"  historical config dir
   [info] layout.historical_config_dir
-          This directory has the historical layout created by agentsandbox init: private key
-          sources, their read-only projections, sessions and pending operations.
+          This directory has the historical layout created by agentsandbox init: private control
+          directories (secrets, mounted-secrets, sessions and pending) and optional decision-engine
+          projections.
           scope    input config_dir
           basis    observed
           action   No action is needed. The commands init, up, down, run, worker-status,
-                   worker-resume, worker-stop, export-workspace, verify-audit and providers read
-                   this layout.
+                   worker-resume, worker-stop, export-workspace and providers read this layout.
 
 TOPOLOGY
   tenant model  single local; 1 tenant
@@ -25,23 +25,6 @@ TOPOLOGY
           applies  agentsandbox gateway
           action   No action is needed. For several tenants, start the gateway with a tenant
                    registry.
-
-IDENTITY
-  technical key references  2 present, 0 absent, 0 unknown
-
-CREDENTIAL REFERENCES
-  runner of installation  "<config>/secrets/runner"
-          present; regular file; mode 0600; owned by the inspecting account; single link; private
-          rule satisfied; reader private file reader; content not read
-  viewer of installation  "<config>/secrets/viewer"
-          present; regular file; mode 0600; owned by the inspecting account; single link; private
-          rule satisfied; reader private file reader; content not read
-  projection of installation  "<config>/mounted-secrets/runner"
-          present; regular file; mode 0444; owned by the inspecting account; single link; private
-          rule not evaluated; reader compose projection; content not read
-  projection of installation  "<config>/mounted-secrets/viewer"
-          present; regular file; mode 0444; owned by the inspecting account; single link; private
-          rule not evaluated; reader compose projection; content not read
 
 PROVIDERS
   profile file  "<config>/providers.json"  absent
@@ -78,13 +61,6 @@ NOT CHECKED
           basis    observed
           requires  --oidc-config FILE or --installation-dir DIR
           action   Pass --oidc-config FILE or --installation-dir DIR to inspect an OIDC file.
-  [not_checked] reference.content_not_checked
-          This tool opens no file that the inspected files name as a key file, a token file or a
-          credential file. Whether each file holds a well-formed and distinct value is not checked.
-          scope    host
-          basis    observed
-          requires  the consuming command checks the content when it starts
-          action   The consuming command validates the content when it starts.
   [not_checked] inference.decision_engine_selection_not_persisted
           The decision engine is selected by gateway options and variables that are not stored in
           the installation: the selection is not checked. For a backend that calls an engine, the
@@ -155,8 +131,9 @@ NOT AVAILABLE IN THIS BUILD
   [not_available] data.offline_inspection_not_available
           This diagnostic never opens SQLite connections to tenant stores or authentication audits:
           schema, tenant binding, audit format and integrity are not examined here. The online
-          command agentsandbox verify-audit --config-dir DIR --gateway URL asks the running gateway
-          for its local hash-chain check and reads the viewer file.
+          command agentsandbox verify-audit --credential-file FILE --gateway URL asks the running
+          gateway for its local hash-chain check using a nominative operator credential holding
+          ReadTenantMetadata.
           scope    input config_dir
           basis    observed
           action   For tenant audit evidence, use the signed-checkpoint guide as a separate explicit

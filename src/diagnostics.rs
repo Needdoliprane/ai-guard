@@ -928,13 +928,9 @@ impl<'a> Inspection<'a> {
                     .filter(|kind| *kind != LayoutKind::Absent);
                 config_directory = Some((target, kind));
             }
-            let init_applies = outcome
-                .layout
-                .as_ref()
-                .is_some_and(|layout| layout.kind == LayoutKind::HistoricalConfigDir);
             layouts.extend(outcome.layout);
             if outcome.historical {
-                layout::describe_historical(&mut context, target, init_applies);
+                layout::describe_historical(&mut context, target);
                 historical = true;
             }
             if let Some(installation) = outcome.installation {
