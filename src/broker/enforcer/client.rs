@@ -3532,34 +3532,52 @@ async fn record_health_and_slots(client: &Client, value: EnforcerStatusV1) -> En
         let slots = client.slots.lock().map_err(|_| EnforcerError::Unhealthy)?;
         slots
             .values()
-            .filter(|slot| slot.acknowledged.load(Ordering::SeqCst) && !slot.latch.revoked())
+            .filter(|slot| slot.acknowledged.load(Ordering::SeqCst) && !slot.latch.is_closed())
             .cloned()
             .collect()
     };
     for chunk in retained.chunks(MAX_SLOT_QUERY) {
-        let arm_ids = chunk
-            .iter()
-            .map(|slot| slot.registration.arm.operation_id.clone())
-            .collect();
-        let Response::Slots { values } = client
-            .request(Request::Slots { arm_ids }, IO_TIMEOUT)
-            .await?
-        else {
-            return Err(EnforcerError::Unhealthy);
-        };
-        if values.len() != chunk.len() {
-            return Err(EnforcerError::Conflict);
-        }
-        for (slot, value) in chunk.iter().zip(values) {
-            if value.registration_hash != slot.digest
-                || value.arm_id != slot.registration.arm.operation_id
+        let mut active_chunk: Vec<Arc<LocalSlot>> = chunk.to_vec();
+        loop {
+            active_chunk.retain(|slot| !slot.latch.is_closed());
+            if active_chunk.is_empty() {
+                break;
+            }
+            let arm_ids = active_chunk
+                .iter()
+                .map(|slot| slot.registration.arm.operation_id.clone())
+                .collect();
+            let values = match client
+                .request(Request::Slots { arm_ids }, IO_TIMEOUT)
+                .await?
             {
+                Response::Slots { values } => values,
+                Response::Error {
+                    code: EnforcerError::Conflict,
+                } if active_chunk.iter().any(|slot| slot.latch.is_closed()) => {
+                    // A slot in this snapshot was locally latched closed (revoked or
+                    // terminal-retired) and removed from the guardian while this
+                    // Slots query was in flight; re-query only still-open slots.
+                    continue;
+                }
+                _ => return Err(EnforcerError::Unhealthy),
+            };
+            if values.len() != active_chunk.len() {
                 return Err(EnforcerError::Conflict);
             }
-            if value.phase != SlotPhaseV1::Ready {
-                slot.stop.send_replace(true);
+            for (slot, value) in active_chunk.iter().zip(values) {
+                if value.registration_hash != slot.digest
+                    || value.arm_id != slot.registration.arm.operation_id
+                {
+                    return Err(EnforcerError::Conflict);
+                }
+                if value.phase != SlotPhaseV1::Ready {
+                    slot.stop.send_replace(true);
+                }
+                *slot.status.lock().map_err(|_| EnforcerError::Unhealthy)? =
+                    (value, Instant::now());
             }
-            *slot.status.lock().map_err(|_| EnforcerError::Unhealthy)? = (value, Instant::now());
+            break;
         }
     }
     Ok(())

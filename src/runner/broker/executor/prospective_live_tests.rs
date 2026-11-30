@@ -1087,14 +1087,14 @@ async fn run_pending_worker_claim_case(scenario: PendingClaimScenario) -> Result
             execution.arm_and_claim_bound(&authority, owned.clone(), None)
         })
         .await;
+        let first_err = first
+            .err()
+            .context("injected claim transport/429 failure must fail the first attempt")?;
+        let arm_posts = posts.arm.load(Ordering::SeqCst);
+        let claim_posts = posts.claim.load(Ordering::SeqCst);
         ensure!(
-            first.is_err(),
-            "injected claim transport/429 failure must fail the first attempt"
-        );
-        ensure!(
-            posts.arm.load(Ordering::SeqCst) == arm_base + 1
-                && posts.claim.load(Ordering::SeqCst) == claim_base + 1,
-            "first attempt must issue exactly one Arm and one WorkerClaim"
+            arm_posts == arm_base + 1 && claim_posts == claim_base + 1,
+            "first attempt must issue exactly one Arm and one WorkerClaim (arm_posts={arm_posts}, arm_base={arm_base}, claim_posts={claim_posts}, claim_base={claim_base}, err={first_err:#})"
         );
         let (_, draft) = execution.load().await?;
         let pending_claims: Vec<_> = draft
@@ -1529,6 +1529,9 @@ async fn observed_terminal_helper_and_worker_retire_local_slots_with_final() -> 
                 && !full.has_local_slot(&helper_arm.operation_id)?,
             "ObservedTerminal retirement must free both native and local slots for the helper"
         );
+        full.require_admission_ready()
+            .await
+            .context("EnforcerFullClientV3 must remain healthy after ObservedTerminal retirement")?;
         let (after_helper_retire, _) = execution.load().await?;
         let helper_retirements = after_helper_retire
             .broker_checkpoint_v5()
@@ -1801,6 +1804,9 @@ async fn pending_observed_terminal_retry_submits_and_finalizes_without_leaking_s
                 && !full.has_local_slot(&helper_arm.operation_id)?,
             "Pending ObservedTerminal retry must not silently leak the enforcer slot"
         );
+        full.require_admission_ready()
+            .await
+            .context("EnforcerFullClientV3 must remain healthy after Pending ObservedTerminal retry")?;
         ensure!(
             full.query_retirement(pending.identity()).await?.is_some(),
             "guardian must hold durable Final receipt after Pending ObservedTerminal retry"
@@ -1951,6 +1957,9 @@ async fn observed_terminal_retries_cleanly_after_guardian_latch_without_pending(
                 && !full.has_local_slot(&helper_arm.operation_id)?,
             "deterministic retirement_id retry must cleanly free the enforcer slot"
         );
+        full.require_admission_ready()
+            .await
+            .context("EnforcerFullClientV3 must remain healthy after latched ObservedTerminal retry")?;
         let (after_retry, _) = execution.load().await?;
         let retirements = after_retry
             .broker_checkpoint_v5()
