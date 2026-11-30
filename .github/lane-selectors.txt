@@ -1,0 +1,74 @@
+# Wave 3-C (Final Legacy Deletion D-3 + D-4) + Store15 validate_schema_for fix
+
+# 1. Store15 validate_schema_for (runner_review_bindings index arm), fresh_tenant, format-14 refusal & review_binding
+lib audit::review_startup::tests::native_startup_refuses_format14_preflight_and_open_without_modifying_storage
+lib audit::review_startup::tests::startup_requires_current_real_incarnation_before_retention_and_scoped_access
+lib audit::review_startup::tests::startup_refuses_foreign_source_and_tenant_without_poisoning_exact_owner
+lib audit::fresh_tenant::tests::native_store15_reopens_twice_through_owned_startup
+lib audit::fresh_tenant::native_activation::tests::a_quiescent_native_store15_is_activated_once_per_startup_incarnation
+lib audit::fresh_tenant::native_activation::tests::a_quiescent_native_store16_is_activated_once_per_startup_incarnation
+lib audit::fresh_tenant::tests::store16_open::the_catalog_admits_a_native_store16_and_the_legacy_opener_still_refuses_it
+lib audit::fresh_tenant::tests::store16_open::a_native_store16_serves_the_human_summary
+lib audit::review_binding::sqlite_projection_refuses_a_different_event_sequence_for_the_same_snapshot
+lib audit::review_binding::review_binding_replay_requires_the_anchored_scope_and_known_marker
+
+# 2. Native Auth5 startup & converted Auth4->Auth5 fail-closed refusal
+lib audit::authentication::source_authority_migration::tests::v5_replay_rejects_marker_projection_and_floor_divergence
+lib audit::authentication::source_authority_migration::tests::v5_requires_exact_source_epoch_and_current_incarnation
+lib audit::authentication::source_authority_migration::tests::v5_rejects_raw_generation_as_sqlite_user_version
+lib audit::authentication::source_authority_migration::tests::fresh_genesis::exclusive_auth5_genesis_reopens_under_the_exact_owner
+lib audit::authentication::source_authority_migration::tests::frame::auth5_manifest_substituted_inside_the_comparison_is_refused_on_both_paths
+lib human_authority::startup::tests::native_authentication::fresh_store15_and_auth5_share_the_owner_across_native_reopen
+lib human_authority::startup::tests::native_authentication::owned_startup_refuses_v4_authentication_ledger_without_writing
+lib human_authority::startup::tests::native_authentication::owned_startup_refuses_converted_auth4_to_auth5_ledger_without_writing
+
+# 3. Ported Store15 supervision, egress, owned policy, admin reads & workers
+lib audit::control::supervision::scoped_tests::owned_format15_post_claim_backup_preserves_durable_facts
+lib audit::control::supervision::scoped_tests::owned_format15_readopted_post_claim_replays_without_emission
+lib audit::control::supervision::scoped_tests::owned_format15_readopted_pre_claim_refuses_start
+lib api::human_sources::journal_tests::owned_admin_reads::owned_worker_summary_format15_counts_only_durable_worker_facts
+lib api::human_sources::journal_tests::owned_admin_reads::owned_usage_format15_keeps_terminal_facts_and_audits_the_read
+lib api::human_sources::journal_tests::owned_admin_reads::owned_grant_format15_reads_and_replays_one_durable_admin_change_through_dashboard
+lib api::human_sources::journal_tests::owned_workers::owned_workers_format15_returns_registered_metadata_and_durable_receipt
+lib api::human_sources::owned_policy_tests::owned_policy_replace_reaches_real_e1_after_nominative_identity
+lib api::human_sources::owned_policy_tests::native_store16_owned_gateway_serves_nominative_integrity_and_egress_policy
+lib api::human_sources::owned_policy_inspection_tests::inspection_never_publishes_unhealthy_busy_or_stale_observations
+lib api::human_sources::tests::identity_announces_actual_owned_read_profiles_and_omits_them_on_legacy
+lib audit::egress::policy_prefix_tests::source16_policy_and_session_revisions_use_only_the_prefix_before_the_refusal
+
+# 4. Native session_prepare / owned_session_tests & control::session_control
+lib audit::owned_session_tests::owned_store15_session_prepare_is_durable_idempotent_and_fenced
+lib audit::owned_session_tests::owned_store15_session_launch_is_durable_idempotent_and_fenced
+lib audit::owned_session_tests::owned_store15_session_message_is_durable_idempotent_and_fenced
+lib control::session_control::tests::launch_target_selection_requires_a_canonical_id_and_revision
+
+# 5. Identity closed read profiles (no FederationRead / federation_registry) & human_admin_api
+lib identity::access::read_profile_tests::read_profiles_are_closed_and_preserve_historical_values
+lib identity::operations::tests::availability_follows_the_source_profile_and_the_store_marker
+lib identity::operations::tests::session_launch_is_served_on_marked_owned_sources_only
+human_admin_api each_context_announces_what_its_mode_and_capabilities_allow
+human_admin_api availability_names_what_this_build_and_store_serve
+human_admin_api the_administration_summary_counts_the_tenant_registries_once
+
+# 6. Broker Full3 / D7 / run-1 #5 / enforcer prospective, recovery, jobs, profile & executor
+lib broker::enforcer::server::prospective::tests::native_prearm_s1_is_reserved_before_ack_and_counts_idle
+lib broker::enforcer::server::prospective::tests::bind_keeps_actual_thread_runtime_key_and_failure_custody
+lib broker::enforcer::server::prospective::tests::recovery_gate_commits_stop_cohort_and_refuses_original_ports
+lib broker::enforcer::client::legacy::tests::native_s1_reservation_precedes_arm_and_status_shutdown_count_it
+lib broker::enforcer::client::legacy::tests::lost_real_restrictive_bind_reply_cannot_become_original_via_register
+lib broker::enforcer::client::legacy::reservation_motif_tests::nominal_negotiated_reservation_succeeds_without_motif
+lib broker::enforcer::client::legacy::reservation_motif_tests::motif_wire_is_closed_and_historical_decoders_reject_unknown_frames
+lib broker::enforcer::recovery::tests::recovery_stops_role_rejects_all_full_dispatches
+lib broker::enforcer::recovery::recovery_v3::tests::full3_is_refused_on_its_own_connection_without_a_stop_grant
+lib broker::enforcer::recovery::recovery_v3::full_core_invariance_tests::full_request_and_reply_core_hashes_do_not_change_when_proof_is_assigned
+lib broker::service::profile::tests::owned_execution_profiles_carry_no_runner_key_and_only_native_sources
+lib broker::service::jobs::tests::local_error_is_visible_without_fabricating_a_durable_terminal
+lib runner::broker::executor::journal::tests::cancelled_recovery_tests::full3_running_observation_replay_publishes_only_after_the_exact_terminal_ack
+lib runner::broker::executor::journal::tests::cancelled_recovery_tests::fixture::full3_worker_claim_and_stop_survive_journal_reopen
+broker_enforcer explicit_recovery_cli_uses_existing_auth_and_keeps_full_closed
+broker_enforcer public_client_reconnects_to_the_genuinely_fresh_legacy_enforcer_and_shuts_it_down
+
+# 7. Gateway config V4 fail-closed refusal & CLI omission of deleted legacy subcommands
+bin:agentsandbox gateway_config::capacity_tests::v4_configuration_refuses_v3_ledger_without_mutating_it
+bin:agentsandbox tests::v1_omits_legacy_database_conversion_commands
+bin:agentsandbox tests::v1_human_sources_offers_no_source_adoption
