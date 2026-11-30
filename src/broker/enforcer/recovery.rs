@@ -290,6 +290,7 @@ struct RetainedRestore {
     request: RestoreRequiredStopV1,
     owner: StopOwner,
     binding: Option<Full3RegistrationBindingV1>,
+    observed_terminal: bool,
 }
 type RetainedBatch = Vec<EnforcerResult<RetainedRestore>>;
 #[derive(Default)]
@@ -397,6 +398,7 @@ fn retained_restore(
         request,
         owner,
         binding: target.full3_registration_binding().cloned(),
+        observed_terminal: target.observed_terminal(),
     })
 }
 
@@ -1760,6 +1762,16 @@ struct StopCache {
     retry_cursor: Option<String>,
     entries: BTreeMap<String, PendingRestore>,
 }
+impl StopCache {
+    fn has_pending_live(&self) -> bool {
+        self.entries.values().any(|entry| {
+            !entry.retained.observed_terminal
+                && self
+                    .epoch
+                    .is_none_or(|epoch| entry.acknowledged != Some((epoch, entry.revision)))
+        })
+    }
+}
 struct PendingRestore {
     retained: RetainedRestore,
     revision: u64,
@@ -2422,10 +2434,14 @@ impl EnforcerStopClient {
                 .request
                 .cancel_generation
                 .max(retained.request.cancel_generation);
+            let observed_terminal =
+                previous.retained.observed_terminal || retained.observed_terminal;
             if order != std::cmp::Ordering::Greater {
                 retained = previous.retained.clone();
             }
             retained.request.cancel_generation = generation;
+            retained.observed_terminal = observed_terminal;
+            previous.retained.observed_terminal = observed_terminal;
             if previous.retained.request.semantic_bytes()? != retained.request.semantic_bytes()? {
                 previous.revision = previous
                     .revision
@@ -2455,25 +2471,47 @@ impl EnforcerStopClient {
         }
         Ok(key)
     }
-    fn retain_batch(&self, prepared: RetainedBatch) -> (Vec<String>, RestoreBatchResult) {
+    fn retain_batch(
+        &self,
+        prepared: RetainedBatch,
+    ) -> (Vec<String>, Vec<String>, RestoreBatchResult) {
         let mut outcome = RestoreBatchResult::default();
-        let mut keys = Vec::new();
+        let mut live_keys = Vec::new();
+        let mut terminal_keys = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         {
             let Ok(mut cache) = self.0.cache.lock() else {
-                return (keys, RestoreBatchResult::failed(EnforcerError::Unhealthy));
+                return (
+                    live_keys,
+                    terminal_keys,
+                    RestoreBatchResult::failed(EnforcerError::Unhealthy),
+                );
             };
             // Memory-only publication of the whole known set. The monitor
             // cannot claim A before B/C have also been considered and retained.
             for target in prepared {
-                match target
+                let result = target
                     .and_then(|target| {
                         self.0.affinity.check_retained(&target)?;
                         Ok(target)
                     })
-                    .and_then(|target| Self::retain_in(&mut cache, self.0.max_slots, target))
-                {
-                    Ok(key) if seen.insert(key.clone()) => keys.push(key),
+                    .and_then(|target| {
+                        let observed_terminal = target.observed_terminal;
+                        let key = Self::retain_in(&mut cache, self.0.max_slots, target)?;
+                        let observed_terminal = cache
+                            .entries
+                            .get(&key)
+                            .map_or(observed_terminal, |entry| entry.retained.observed_terminal);
+                        Ok((key, observed_terminal))
+                    });
+                match result {
+                    Ok((key, observed_terminal)) if seen.insert(key.clone()) => {
+                        if observed_terminal {
+                            terminal_keys.push(key);
+                        } else {
+                            live_keys.push(key);
+                        }
+                    }
                     Ok(_) => {}
                     Err(error) => {
                         outcome.failure.get_or_insert(error);
@@ -2482,7 +2520,14 @@ impl EnforcerStopClient {
             }
         }
         self.0.changed.notify_one();
-        (keys, outcome)
+        (live_keys, terminal_keys, outcome)
+    }
+    fn has_pending_live(&self) -> bool {
+        self.0
+            .cache
+            .lock()
+            .map(|cache| cache.has_pending_live())
+            .unwrap_or(true)
     }
     fn claim(&self, key: &str) -> EnforcerResult<Claim> {
         let mut cache = self.0.cache.lock().map_err(|_| EnforcerError::Unhealthy)?;
@@ -2492,6 +2537,13 @@ impl EnforcerStopClient {
             .is_some_and(|epoch| entry.acknowledged == Some((epoch, entry.revision)))
         {
             return Ok(Claim::Acknowledged);
+        }
+        // Never allow an observed_terminal target to steal a bounded enforcer
+        // slot while any live/unobserved target in the cache is still pending
+        // acknowledgement for the current epoch (including across epoch resets,
+        // transient live failures, or concurrent foreground batches).
+        if entry.retained.observed_terminal && cache.has_pending_live() {
+            return Ok(Claim::Busy);
         }
         if cache.epoch.is_none() || entry.in_flight.is_some() || entry.retry_at > Instant::now() {
             return Ok(Claim::Busy);
@@ -2608,11 +2660,11 @@ impl EnforcerStopClient {
         receiver
     }
     async fn restore_prepared_batch(&self, prepared: RetainedBatch) -> RestoreBatchResult {
-        let (keys, mut outcome) = self.retain_batch(prepared);
+        let (live_keys, terminal_keys, mut outcome) = self.retain_batch(prepared);
         if outcome.failure.is_some() {
             self.mark_recovery_incomplete().await;
         }
-        if keys.is_empty() {
+        if live_keys.is_empty() && terminal_keys.is_empty() {
             return outcome;
         }
         // Authenticate the current announcement before reusing any cached ACK.
@@ -2621,19 +2673,51 @@ impl EnforcerStopClient {
             outcome.failure.get_or_insert(error);
             return outcome;
         }
-        let mut waiters = tokio::task::JoinSet::new();
-        let confirmation_keys = keys.clone();
-        for key in keys {
-            if waiters.len() >= MAX_PENDING_ATTEMPTS
-                && let Some(result) = waiters.join_next().await
-            {
+        let confirmation_keys: Vec<String> = live_keys
+            .iter()
+            .chain(terminal_keys.iter())
+            .cloned()
+            .collect();
+        // Run live/unobserved targets to completion BEFORE any unretired
+        // observed_terminal target so bounded enforcer slots always prioritize
+        // live running workers and their Cancel delivery.
+        if !live_keys.is_empty() {
+            let mut waiters = tokio::task::JoinSet::new();
+            for key in live_keys {
+                if waiters.len() >= MAX_PENDING_ATTEMPTS
+                    && let Some(result) = waiters.join_next().await
+                {
+                    outcome.record(result.unwrap_or(Err(EnforcerError::Unavailable)));
+                }
+                let client = self.clone();
+                waiters.spawn(async move { client.wait_retained_key(key).await });
+            }
+            while let Some(result) = waiters.join_next().await {
                 outcome.record(result.unwrap_or(Err(EnforcerError::Unavailable)));
             }
-            let client = self.clone();
-            waiters.spawn(async move { client.wait_retained_key(key).await });
         }
-        while let Some(result) = waiters.join_next().await {
-            outcome.record(result.unwrap_or(Err(EnforcerError::Unavailable)));
+        if !terminal_keys.is_empty() {
+            if self.has_pending_live() {
+                // Live targets remain unacknowledged in the cache (e.g. a
+                // transient live failure or concurrent live restore). Keep all
+                // terminal targets retained in cache.entries for monitor_recovery
+                // without stalling REGISTER_TIMEOUT behind claim()'s live guard.
+                outcome.failure.get_or_insert(EnforcerError::Unavailable);
+            } else {
+                let mut waiters = tokio::task::JoinSet::new();
+                for key in terminal_keys {
+                    if waiters.len() >= MAX_PENDING_ATTEMPTS
+                        && let Some(result) = waiters.join_next().await
+                    {
+                        outcome.record(result.unwrap_or(Err(EnforcerError::Unavailable)));
+                    }
+                    let client = self.clone();
+                    waiters.spawn(async move { client.wait_retained_key(key).await });
+                }
+                while let Some(result) = waiters.join_next().await {
+                    outcome.record(result.unwrap_or(Err(EnforcerError::Unavailable)));
+                }
+            }
         }
         // Take one current-epoch view for the result as well: E2 may have been
         // observed after one waiter returned its valid but now historical ACK.
@@ -2719,6 +2803,23 @@ impl EnforcerStopClient {
         generation: u64,
         pending_only: Option<bool>,
     ) -> (usize, bool) {
+        self.restore_report_job_pass_liveness(
+            report,
+            job_index,
+            generation,
+            pending_only,
+            RestoreLiveness::All,
+        )
+        .await
+    }
+    pub(crate) async fn restore_report_job_pass_liveness(
+        &self,
+        report: Arc<StopRecoveryReportV1>,
+        job_index: usize,
+        generation: u64,
+        pending_only: Option<bool>,
+        liveness: RestoreLiveness,
+    ) -> (usize, bool) {
         let source_incomplete = report.incomplete();
         if source_incomplete {
             self.mark_recovery_incomplete().await;
@@ -2741,6 +2842,7 @@ impl EnforcerStopClient {
                                     Some(RetirementEntryV1::Pending(_))
                                 )
                         })
+                        && liveness.matches(target.observed_terminal())
                 })
                 .map(|(index, target)| {
                     let cancel = target
@@ -2816,6 +2918,23 @@ impl EnforcerStopClient {
             Some(error) => Err(error),
             None if source_incomplete => Err(EnforcerError::Unavailable),
             None => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestoreLiveness {
+    All,
+    LiveOnly,
+    ObservedTerminalOnly,
+}
+
+impl RestoreLiveness {
+    pub(crate) fn matches(self, observed_terminal: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::LiveOnly => !observed_terminal,
+            Self::ObservedTerminalOnly => observed_terminal,
         }
     }
 }
@@ -2966,12 +3085,15 @@ async fn monitor_recovery(weak: std::sync::Weak<StopClient>) {
             .lock()
             .ok()
             .map(|mut cache| {
+                let now = Instant::now();
+                let pending_live = cache.has_pending_live();
                 let mut eligible = cache
                     .entries
                     .iter()
                     .filter(|(_, entry)| {
-                        entry.in_flight.is_none()
-                            && entry.retry_at <= Instant::now()
+                        (!pending_live || !entry.retained.observed_terminal)
+                            && entry.in_flight.is_none()
+                            && entry.retry_at <= now
                             && cache.epoch.is_some_and(|epoch| {
                                 entry.acknowledged != Some((epoch, entry.revision))
                             })

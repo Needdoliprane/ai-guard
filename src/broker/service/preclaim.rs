@@ -652,6 +652,27 @@ impl PreclaimControlV1 {
         })
     }
 
+    /// Confirm this exact live process already won Claim arbitration for this
+    /// Arm, epoch, and active generation before retrying an unacknowledged
+    /// pending claim RPC. Rejects unclaimed, abandoned, stopped, or cancelled Arms.
+    pub(crate) fn verify_claim_reserved(
+        &self,
+        arm: Uuid,
+        epoch: Uuid,
+        generation: u64,
+    ) -> Result<(), BrokerErrorCodeV1> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
+        let entry = self.active_arm(&mut state, arm, epoch, generation)?;
+        if entry.phase != PreclaimStateV1::ClaimReserved {
+            return Err(BrokerErrorCodeV1::Conflict);
+        }
+        self.current(generation)
+    }
+
     /// Reserves immediate inhibition, without IO or a durable-audit claim.
     /// The exact request and event remain cached even if every handle drops.
     pub(crate) fn request(
@@ -1845,5 +1866,48 @@ mod tests {
             invalid_value[field] = invalid;
             assert!(serde_json::from_value::<AbandonBeforeClaimV1>(invalid_value).is_err());
         }
+    }
+
+    #[test]
+    fn preclaim_verify_claim_reserved_accepts_only_live_claimed_arm() {
+        let cancel = CancelGeneration::new();
+        let control = PreclaimControlV1::new(cancel.clone());
+        let input = request();
+        control
+            .announce_registration(
+                input.operation_id,
+                input.arm_id,
+                input.expected_epoch,
+                input.generation,
+            )
+            .unwrap();
+        assert_eq!(
+            control.verify_claim_reserved(input.arm_id, input.expected_epoch, input.generation),
+            Err(BrokerErrorCodeV1::Conflict)
+        );
+        control
+            .mark_original_unclaimed(input.arm_id, input.expected_epoch, input.generation)
+            .unwrap();
+        assert_eq!(
+            control.verify_claim_reserved(input.arm_id, input.expected_epoch, input.generation),
+            Err(BrokerErrorCodeV1::Conflict)
+        );
+        let reservation = control
+            .choose_claim(input.arm_id, input.expected_epoch, input.generation)
+            .unwrap();
+        reservation.consume().unwrap();
+        assert_eq!(
+            control.verify_claim_reserved(input.arm_id, input.expected_epoch, input.generation),
+            Ok(())
+        );
+        assert_eq!(
+            control.verify_claim_reserved(input.arm_id, Uuid::new_v4(), input.generation),
+            Err(BrokerErrorCodeV1::Conflict)
+        );
+        cancel.invalidate();
+        assert_eq!(
+            control.verify_claim_reserved(input.arm_id, input.expected_epoch, input.generation),
+            Err(BrokerErrorCodeV1::Interrupted)
+        );
     }
 }

@@ -1388,3 +1388,88 @@ async fn explicit_full3_refuses_a_live_legacy_role_without_fallback_or_rekey() {
         .unwrap()
         .unwrap();
 }
+
+#[test]
+fn original_gate_and_latch_keep_unused_and_observed_terminal_separate() {
+    let unused_id = Uuid::new_v4();
+    let terminal_id = Uuid::new_v4();
+    let other_id = Uuid::new_v4();
+
+    // Prepared + stop-reserved actors can authorize and close via ObservedTerminal,
+    // while UnusedPrepareRevoked revoke/close remain strictly rejected.
+    let mut gate = OriginalGate::new(true);
+    gate.prepare().unwrap();
+    gate.reserve_stop().unwrap();
+    assert_eq!(gate.revoke(unused_id), Err(EnforcerError::AlreadyPrepared));
+    let nonce = gate.authorize_terminal_retirement(terminal_id).unwrap();
+    assert_eq!(
+        gate.authorize_terminal_retirement(terminal_id).unwrap(),
+        nonce,
+        "authorizing the same terminal retirement id must be idempotent"
+    );
+    assert_eq!(
+        gate.authorize_terminal_retirement(other_id),
+        Err(EnforcerError::Conflict)
+    );
+    assert_eq!(gate.prepare(), Err(EnforcerError::Conflict));
+    assert_eq!(gate.close(terminal_id, nonce), Err(EnforcerError::Conflict));
+    assert_eq!(
+        gate.close_terminal(terminal_id, Uuid::new_v4()),
+        Err(EnforcerError::Conflict)
+    );
+    gate.close_terminal(terminal_id, nonce).unwrap();
+    assert!(gate.is_closing());
+    assert_eq!(
+        gate.close_terminal(terminal_id, nonce),
+        Err(EnforcerError::Conflict)
+    );
+
+    // A restored (non-original) actor can also retire via ObservedTerminal,
+    // never via UnusedPrepareRevoked.
+    let mut restored = OriginalGate::new(false);
+    restored.restore();
+    assert_eq!(restored.revoke(unused_id), Err(EnforcerError::Unauthorized));
+    let restored_nonce = restored.authorize_terminal_retirement(terminal_id).unwrap();
+    restored
+        .close_terminal(terminal_id, restored_nonce)
+        .unwrap();
+    assert!(restored.is_closing());
+
+    // UnusedPrepareRevoked cannot cross into close_terminal.
+    let mut unused_gate = OriginalGate::new(true);
+    let revoke_nonce = unused_gate.revoke(unused_id).unwrap();
+    assert_eq!(
+        unused_gate.authorize_terminal_retirement(terminal_id),
+        Err(EnforcerError::Conflict)
+    );
+    assert_eq!(
+        unused_gate.close_terminal(unused_id, revoke_nonce),
+        Err(EnforcerError::Conflict)
+    );
+    unused_gate.close(unused_id, revoke_nonce).unwrap();
+    assert!(unused_gate.is_closing());
+
+    // SlotLatch separates claim-reserved/terminal_retired from unused revoke.
+    let claimed_latch = SlotLatch::default();
+    assert!(!claimed_latch.is_closed());
+    claimed_latch.reserve_claim().unwrap();
+    assert!(claimed_latch.claim_reserved());
+    assert!(!claimed_latch.is_closed());
+    claimed_latch.mark_terminal_retired().unwrap();
+    assert!(claimed_latch.terminal_retired());
+    assert!(claimed_latch.is_closed());
+    assert!(!claimed_latch.revoked());
+    claimed_latch.mark_terminal_retired().unwrap();
+    assert_eq!(claimed_latch.reserve_claim(), Err(EnforcerError::Conflict));
+    assert_eq!(claimed_latch.revoke(), Err(EnforcerError::Conflict));
+
+    let revoked_latch = SlotLatch::default();
+    assert!(!revoked_latch.is_closed());
+    revoked_latch.revoke().unwrap();
+    assert!(revoked_latch.revoked());
+    assert!(revoked_latch.is_closed());
+    assert_eq!(
+        revoked_latch.mark_terminal_retired(),
+        Err(EnforcerError::Conflict)
+    );
+}

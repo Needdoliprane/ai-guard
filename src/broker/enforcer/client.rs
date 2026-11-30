@@ -220,6 +220,17 @@ pub(crate) struct UnusedPrepareRevoked {
     retirement_id: Uuid,
     actor_nonce: Uuid,
     revocation_nonce: Uuid,
+    reason: RetirementReasonV1,
+}
+
+/// Opaque single-use native witness authorizing retirement of a slot whose
+/// Arm has reached a gateway-acknowledged terminal observation.
+pub(crate) struct ObservedTerminalWitness(UnusedPrepareRevoked);
+
+impl ObservedTerminalWitness {
+    pub(crate) fn into_proof(self) -> UnusedPrepareRevoked {
+        self.0
+    }
 }
 
 pub(crate) struct ClaimReservation {
@@ -250,6 +261,9 @@ impl UnusedPrepareRevoked {
     }
     pub(crate) fn revocation_nonce(&self) -> Uuid {
         self.revocation_nonce
+    }
+    pub(crate) fn reason(&self) -> RetirementReasonV1 {
+        self.reason
     }
 }
 
@@ -902,6 +916,53 @@ impl EnforcerFullClientV3 {
             .register_current(registration, generation, true)
             .await
     }
+    /// Reattach to an already-live original Full3 slot in this same epoch whose
+    /// claim reservation was latched before a transient claim RPC failure.
+    /// Never turns an ObserveOnly, restarted, cancelled, prepared, or unclaimed
+    /// slot back into an original start permit.
+    pub(crate) async fn reattach_pending_claim_slot(
+        &self,
+        registration: RegistrationV1,
+        generation: CancelGeneration,
+        binding: &Full3RegistrationBindingV1,
+    ) -> EnforcerResult<EnforcedSlot> {
+        self.validate_registration_binding(&registration, binding)?;
+        let expected = generation.current();
+        if expected == u64::MAX {
+            return Err(EnforcerError::NotReady);
+        }
+        let digest = registration.digest()?;
+        {
+            let slots = self
+                .0
+                .0
+                .slots
+                .lock()
+                .map_err(|_| EnforcerError::Unhealthy)?;
+            let local = slots
+                .get(registration.arm_id())
+                .ok_or(EnforcerError::Conflict)?;
+            if local.digest != digest
+                || !Arc::ptr_eq(&local.generation.0, &generation.0)
+                || !local.acknowledged.load(Ordering::SeqCst)
+                || !local.latch.claim_reserved()
+                || local.retained_cancel.load(Ordering::SeqCst)
+                || *local.stop.borrow()
+            {
+                return Err(EnforcerError::Conflict);
+            }
+            let (status, _) = &*local.status.lock().map_err(|_| EnforcerError::Unhealthy)?;
+            if status.prepared_once
+                || status.generation != expected
+                || status.phase != SlotPhaseV1::Ready
+            {
+                return Err(EnforcerError::NotReady);
+            }
+        }
+        self.0
+            .register_current(registration, generation, false)
+            .await
+    }
     pub(crate) async fn cancel_retained_bound(
         &self,
         registration: RegistrationV1,
@@ -1026,7 +1087,9 @@ impl EnforcerFullClientV3 {
     {
         owner.reserve_attempt()?;
         self.verify_installation(owner.identity().scope().installation_id())?;
-        if *owner.identity().original_epoch() != self.epoch() {
+        if *owner.identity().original_epoch() != self.epoch()
+            || *owner.identity().reason() != RetirementReasonV1::UnusedPrepareRevoked
+        {
             return Err(EnforcerError::Conflict);
         }
         let reply = self
@@ -1084,6 +1147,127 @@ impl EnforcerFullClientV3 {
         }
         Ok(verified)
     }
+    /// Authorize closing a live Full3 slot after its Arm has a durable
+    /// gateway-acknowledged terminal observation. Permanently latches the local
+    /// slot against any further start/revoke before issuing the native RPC.
+    pub(crate) async fn authorize_terminal_retirement(
+        &self,
+        arm_id: &str,
+        retirement_id: Uuid,
+    ) -> EnforcerResult<ObservedTerminalWitness> {
+        if !valid_uuid(arm_id) || retirement_id.is_nil() {
+            return Err(EnforcerError::InvalidInput);
+        }
+        let full = self.full()?;
+        let local = self
+            .0
+            .0
+            .slots
+            .lock()
+            .map_err(|_| EnforcerError::Unhealthy)?
+            .get(arm_id)
+            .cloned()
+            .ok_or(EnforcerError::Conflict)?;
+        let (actor_nonce, binding_hash, binding_epoch) = full
+            .registrations
+            .lock()
+            .map_err(|_| EnforcerError::Unhealthy)?
+            .get(arm_id)
+            .map(|registration| {
+                (
+                    registration.actor_nonce,
+                    registration.binding.registration_hash().as_str().to_owned(),
+                    registration.binding.original_epoch(),
+                )
+            })
+            .ok_or(EnforcerError::NotReady)?;
+        if binding_epoch != self.epoch() || binding_hash != local.digest {
+            return Err(EnforcerError::Conflict);
+        }
+        let live_status = self.0.slot_status(arm_id).await?;
+        if live_status.arm_id != local.registration.arm.operation_id
+            || live_status.registration_hash != local.digest
+        {
+            return Err(EnforcerError::Conflict);
+        }
+        let generation = live_status.generation;
+        local.latch.mark_terminal_retired()?;
+        local.stop.send_replace(true);
+        let response = self
+            .0
+            .0
+            .full_request(
+                full,
+                FullCommand::AuthorizeTerminalRetirement {
+                    arm_id: local.registration.arm.operation_id.clone(),
+                    registration_hash: full_data(RetirementDigestV1::parse(&local.digest))?,
+                    generation,
+                    actor_nonce,
+                    retirement_id,
+                },
+                IO_TIMEOUT,
+            )
+            .await?;
+        match response {
+            FullReply::Revoked { revocation_nonce } => {
+                Ok(ObservedTerminalWitness(UnusedPrepareRevoked {
+                    registration: local.registration.clone(),
+                    ledger: full.ledger.clone(),
+                    epoch: self.epoch(),
+                    generation,
+                    retirement_id,
+                    actor_nonce,
+                    revocation_nonce,
+                    reason: RetirementReasonV1::ObservedTerminal,
+                }))
+            }
+            FullReply::Error { code } => Err(code),
+            _ => Err(EnforcerError::Unauthorized),
+        }
+    }
+
+    /// Submit an audited `ObservedTerminal` retirement to the guardian, joining
+    /// the native stop actor thread and releasing its bounded enforcer slot.
+    pub(crate) async fn retire_observed_terminal(
+        &self,
+        authorized: crate::broker::writer::AuthorizedRetirement,
+    ) -> EnforcerResult<VerifiedRetirementReceipt> {
+        self.verify_installation(authorized.identity().scope().installation_id())?;
+        if *authorized.identity().original_epoch() != self.epoch()
+            || *authorized.identity().reason() != RetirementReasonV1::ObservedTerminal
+        {
+            return Err(EnforcerError::Conflict);
+        }
+        let (identity, evidence, audit_ack) = full_data(authorized.into_observed_terminal_parts())?;
+        let expected_evidence = evidence.clone();
+        let expected_ack = audit_ack.clone();
+        let reply = self
+            .0
+            .0
+            .full_request(
+                self.full()?,
+                FullCommand::RetireTerminal {
+                    identity: Box::new(identity.clone()),
+                    evidence,
+                    audit_ack,
+                },
+                REGISTER_TIMEOUT,
+            )
+            .await?;
+        let verified = self
+            .verify_retirement(&identity, reply)?
+            .ok_or(EnforcerError::Conflict)?;
+        if full_data(verified.accepted.evidence().digest())?
+            != full_data(expected_evidence.digest())?
+            || serde_json::to_vec(verified.accepted.audit_ack())
+                .map_err(|_| EnforcerError::InvalidInput)?
+                != serde_json::to_vec(&expected_ack).map_err(|_| EnforcerError::InvalidInput)?
+        {
+            return Err(EnforcerError::Unauthorized);
+        }
+        Ok(verified)
+    }
+
     pub(crate) fn retire_local_slot(
         &self,
         verified: &VerifiedRetirementReceipt,
@@ -1105,18 +1289,25 @@ impl EnforcerFullClientV3 {
             .slots
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?;
-        if let Some(slot) = slots.get(&verified.identity.arm().operation_id)
-            && (!slot.latch.revoked()
-                || slot.digest != verified.identity.registration_hash().as_str())
-        {
-            return Err(EnforcerError::Conflict);
+        if let Some(slot) = slots.get(&verified.identity.arm().operation_id) {
+            let latch_ok = match verified.identity.reason() {
+                RetirementReasonV1::UnusedPrepareRevoked => slot.latch.revoked(),
+                RetirementReasonV1::ObservedTerminal => slot.latch.terminal_retired(),
+            };
+            if !latch_ok || slot.digest != verified.identity.registration_hash().as_str() {
+                return Err(EnforcerError::Conflict);
+            }
         }
         slots.remove(&verified.identity.arm().operation_id);
         // The verified native retirement receipt includes the original's
         // actual join. This existing semantic exit can also release the
         // matching prospective payload; a status/Drop cannot reach this port.
-        self.full()?
-            .prospective
+        let full = self.full()?;
+        full.prospective
+            .lock()
+            .map_err(|_| EnforcerError::Unhealthy)?
+            .remove(&verified.identity.arm().operation_id);
+        full.registrations
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?
             .remove(&verified.identity.arm().operation_id);
@@ -1378,6 +1569,7 @@ impl EnforcedSlot {
                 retirement_id,
                 actor_nonce,
                 revocation_nonce,
+                reason: RetirementReasonV1::UnusedPrepareRevoked,
             }),
             FullReply::Error { code } => Err(code),
             _ => Err(EnforcerError::Unauthorized),
@@ -2645,6 +2837,31 @@ impl EnforcedSlot {
         }
         self.check_ready_for_claim(expected_generation)
     }
+    /// Verify this exact live slot already holds a claim reservation for
+    /// `pending_arm` at `expected_generation` and remains ready before retrying
+    /// an unacknowledged pending claim RPC.
+    pub(crate) fn verify_pending_claim_reservation(
+        &self,
+        pending_arm: &ArmV1,
+        expected_generation: u64,
+    ) -> EnforcerResult<()> {
+        if self.local.registration.arm.operation_id != pending_arm.operation_id
+            || self.local.generation.current() != expected_generation
+            || !self.local.latch.claim_reserved()
+            || self
+                .local
+                .registration
+                .arm
+                .input_hash()
+                .map_err(|_| EnforcerError::InvalidInput)?
+                != pending_arm
+                    .input_hash()
+                    .map_err(|_| EnforcerError::InvalidInput)?
+        {
+            return Err(EnforcerError::Conflict);
+        }
+        self.check_ready_for_claim(expected_generation)
+    }
     /// Call immediately before requesting a central start claim. A registration
     /// handle can also represent a retained ObserveOnly/quarantined target.
     pub fn check_ready_for_claim(&self, expected_generation: u64) -> EnforcerResult<()> {
@@ -2660,7 +2877,7 @@ impl EnforcedSlot {
         let failure = |reason, sample: Option<&HostClockSampleV1>| {
             EnforcerStageFailure::from_arm(arm, EnforcerStage::BeforeClaim, reason, sample)
         };
-        if self.local.latch.revoked() {
+        if self.local.latch.is_closed() {
             return Err(failure(EnforcerFailureReason::StopSignalled, None));
         }
         self.client
@@ -2715,7 +2932,7 @@ impl EnforcedSlot {
         let failure = |reason, sample: Option<&HostClockSampleV1>| {
             EnforcerStageFailure::from_arm(arm, EnforcerStage::Prepare, reason, sample)
         };
-        if self.local.latch.revoked() {
+        if self.local.latch.is_closed() {
             return Err(failure(EnforcerFailureReason::StopSignalled, None));
         }
         if permission.arm_id() != arm.operation_id
@@ -3102,7 +3319,7 @@ impl SpawnGuard {
         let failure = |reason, sample: Option<&HostClockSampleV1>| {
             EnforcerStageFailure::from_arm(arm, EnforcerStage::BeforeSpawn, reason, sample)
         };
-        if self.local.latch.revoked() {
+        if self.local.latch.is_closed() {
             return Err(failure(EnforcerFailureReason::StopSignalled, None).into());
         }
         self.client
@@ -3315,34 +3532,52 @@ async fn record_health_and_slots(client: &Client, value: EnforcerStatusV1) -> En
         let slots = client.slots.lock().map_err(|_| EnforcerError::Unhealthy)?;
         slots
             .values()
-            .filter(|slot| slot.acknowledged.load(Ordering::SeqCst) && !slot.latch.revoked())
+            .filter(|slot| slot.acknowledged.load(Ordering::SeqCst) && !slot.latch.is_closed())
             .cloned()
             .collect()
     };
     for chunk in retained.chunks(MAX_SLOT_QUERY) {
-        let arm_ids = chunk
-            .iter()
-            .map(|slot| slot.registration.arm.operation_id.clone())
-            .collect();
-        let Response::Slots { values } = client
-            .request(Request::Slots { arm_ids }, IO_TIMEOUT)
-            .await?
-        else {
-            return Err(EnforcerError::Unhealthy);
-        };
-        if values.len() != chunk.len() {
-            return Err(EnforcerError::Conflict);
-        }
-        for (slot, value) in chunk.iter().zip(values) {
-            if value.registration_hash != slot.digest
-                || value.arm_id != slot.registration.arm.operation_id
+        let mut active_chunk: Vec<Arc<LocalSlot>> = chunk.to_vec();
+        loop {
+            active_chunk.retain(|slot| !slot.latch.is_closed());
+            if active_chunk.is_empty() {
+                break;
+            }
+            let arm_ids = active_chunk
+                .iter()
+                .map(|slot| slot.registration.arm.operation_id.clone())
+                .collect();
+            let values = match client
+                .request(Request::Slots { arm_ids }, IO_TIMEOUT)
+                .await?
             {
+                Response::Slots { values } => values,
+                Response::Error {
+                    code: EnforcerError::Conflict,
+                } if active_chunk.iter().any(|slot| slot.latch.is_closed()) => {
+                    // A slot in this snapshot was locally latched closed (revoked or
+                    // terminal-retired) and removed from the guardian while this
+                    // Slots query was in flight; re-query only still-open slots.
+                    continue;
+                }
+                _ => return Err(EnforcerError::Unhealthy),
+            };
+            if values.len() != active_chunk.len() {
                 return Err(EnforcerError::Conflict);
             }
-            if value.phase != SlotPhaseV1::Ready {
-                slot.stop.send_replace(true);
+            for (slot, value) in active_chunk.iter().zip(values) {
+                if value.registration_hash != slot.digest
+                    || value.arm_id != slot.registration.arm.operation_id
+                {
+                    return Err(EnforcerError::Conflict);
+                }
+                if value.phase != SlotPhaseV1::Ready {
+                    slot.stop.send_replace(true);
+                }
+                *slot.status.lock().map_err(|_| EnforcerError::Unhealthy)? =
+                    (value, Instant::now());
             }
-            *slot.status.lock().map_err(|_| EnforcerError::Unhealthy)? = (value, Instant::now());
+            break;
         }
     }
     Ok(())

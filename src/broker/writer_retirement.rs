@@ -2,8 +2,10 @@
 //! after confirming the durable Pending and its exact intention audit ACK.
 //! This is deliberately neither a durable record nor a deserializable token.
 use super::super::{
-    enforcer::retirement::UnusedPrepareRevoked,
-    retirement::{RetirementAuditAckV1, RetirementEvidenceV1, RetirementIdentityV1},
+    enforcer::retirement::{ObservedTerminalWitness, UnusedPrepareRevoked},
+    retirement::{
+        RetirementAuditAckV1, RetirementEvidenceV1, RetirementIdentityV1, RetirementReasonV1,
+    },
 };
 pub(crate) use super::retirement_owners::RetirementContinuation;
 use super::retirement_owners::{Owner, OwnerKey, OwnerPhase, OwnerRecovery, Work};
@@ -115,6 +117,34 @@ impl AuthorizedRetirement {
             .map_err(|_| JournalError::Corrupt)
     }
 
+    pub(crate) fn into_observed_terminal_parts(
+        self,
+    ) -> JournalResult<(
+        RetirementIdentityV1,
+        RetirementEvidenceV1,
+        RetirementAuditAckV1,
+    )> {
+        if *self.identity.reason() != RetirementReasonV1::ObservedTerminal {
+            return Err(JournalError::Conflict);
+        }
+        let Self {
+            _unused,
+            origin: _origin,
+            identity,
+            evidence,
+            audit_ack,
+        } = self;
+        let original = _unused
+            .into_inner()
+            .map_err(|_| JournalError::Corrupt)?
+            .ok_or(JournalError::Conflict)?;
+        if original.reason() != RetirementReasonV1::ObservedTerminal {
+            return Err(JournalError::Conflict);
+        }
+        drop(original);
+        Ok((identity, evidence, audit_ack))
+    }
+
     #[cfg(test)]
     pub(crate) fn into_parts(
         self,
@@ -163,6 +193,17 @@ struct BeginUnusedRetirementData {
 }
 impl BeginUnusedRetirement {
     pub(crate) fn new(
+        operation_id: Uuid,
+        expected: RevisionRefV1,
+        unused: UnusedPrepareRevoked,
+    ) -> JournalResult<Self> {
+        if unused.reason() != RetirementReasonV1::UnusedPrepareRevoked {
+            return Err(JournalError::Conflict);
+        }
+        Self::from_proof(operation_id, expected, unused)
+    }
+
+    fn from_proof(
         operation_id: Uuid,
         expected: RevisionRefV1,
         unused: UnusedPrepareRevoked,
@@ -277,6 +318,32 @@ pub(super) fn process_begin(
     }
 }
 
+pub(super) fn process_begin_observed_terminal(
+    backend: &Backend,
+    operation_id: Uuid,
+    witness: ObservedTerminalWitness,
+    intention_id: Uuid,
+    final_id: Uuid,
+) -> JournalResult<(PendingRetirementV1, Event)> {
+    if operation_id.is_nil() || intention_id.is_nil() || final_id.is_nil() {
+        return Err(JournalError::InvalidInput);
+    }
+    let proof = witness.into_proof();
+    if proof.reason() != RetirementReasonV1::ObservedTerminal {
+        return Err(JournalError::Conflict);
+    }
+    let journal = backend.full()?;
+    let job = journal
+        .load(operation_id)?
+        .ok_or(JournalError::InvalidInput)?;
+    let expected = job.head().clone();
+    match journal.begin_unused_retirement(operation_id, expected, &proof, intention_id, final_id) {
+        Ok((pending, intention, _receipt)) => Ok((pending, intention)),
+        Err(RetirementMutationError::ColdReserved) => Err(JournalError::Busy),
+        Err(RetirementMutationError::Journal(error)) => Err(error),
+    }
+}
+
 fn authorized_ack(
     journal: &Journal,
     pending: &PendingUnusedRetirement,
@@ -330,6 +397,78 @@ pub(super) fn process_authorize(
             })
         }
     }
+}
+
+pub(super) fn process_authorize_pending_observed_terminal(
+    backend: &Backend,
+    operation_id: Uuid,
+    witness: ObservedTerminalWitness,
+) -> JournalResult<AuthorizedRetirement> {
+    if operation_id.is_nil() {
+        return Err(JournalError::InvalidInput);
+    }
+    let proof = witness.into_proof();
+    if proof.reason() != RetirementReasonV1::ObservedTerminal {
+        return Err(JournalError::Conflict);
+    }
+    let journal = backend.full()?;
+    let job = journal
+        .load(operation_id)?
+        .ok_or(JournalError::InvalidInput)?;
+    let current = job.broker_checkpoint_v5().ok_or(JournalError::Conflict)?;
+    let entry = current
+        .retirements()
+        .iter()
+        .find(|entry| *entry.request().identity().retirement_id() == proof.retirement_id())
+        .ok_or(JournalError::Conflict)?;
+    if entry.finalized().is_some() {
+        return Err(JournalError::Conflict);
+    }
+    let identity = entry.request().identity();
+    let evidence = entry.request().evidence();
+    let registration_hash = proof
+        .registration()
+        .digest()
+        .map_err(|_| JournalError::Conflict)?;
+    if *identity.reason() != RetirementReasonV1::ObservedTerminal
+        || *identity.job_operation_id() != operation_id
+        || identity.arm().operation_id != proof.registration().arm_id()
+        || identity.registration_hash().as_str() != registration_hash
+        || *identity.original_epoch() != proof.epoch()
+        || *identity.generation() != proof.generation()
+        || *evidence.original_actor_nonce() != proof.actor_nonce()
+        || *evidence.prepare_revocation_nonce() != proof.revocation_nonce()
+    {
+        return Err(JournalError::Conflict);
+    }
+    let binding_matches = current.bindings().iter().any(|binding| {
+        binding.arm_id().to_string() == identity.arm().operation_id
+            && binding.registration_hash().as_str() == registration_hash
+            && binding.original_epoch() == proof.epoch()
+            && binding.ledger().matches(proof.ledger()).unwrap_or(false)
+    });
+    if !binding_matches {
+        return Err(JournalError::Conflict);
+    }
+    crate::broker::retirement_checkpoint::ensure_acknowledged_terminal(
+        current.outbox(),
+        identity.arm(),
+        identity.arm_receipt(),
+    )?;
+    let ack = audit_ack(current.outbox(), entry.request())?;
+    let receipt = job
+        .outbox_receipt(entry.request().intention_event_id(), Some(*ack.audit_seq()))
+        .ok_or(JournalError::Conflict)?;
+    if receipt.input_hash() != ack.input_hash().as_str() || receipt.event_id() != *ack.event_id() {
+        return Err(JournalError::Conflict);
+    }
+    Ok(AuthorizedRetirement {
+        identity: identity.clone(),
+        evidence: evidence.clone(),
+        audit_ack: ack,
+        _unused: Mutex::new(Some(proof)),
+        origin: journal.clone(),
+    })
 }
 
 pub(super) fn process_final(
@@ -404,6 +543,7 @@ impl RetainedInput for BeginUnusedRetirement {
                 input.unused.generation(),
                 input.unused.actor_nonce(),
                 input.unused.revocation_nonce(),
+                input.unused.reason(),
                 input.intention_id,
                 input.final_id,
             ))?,
@@ -564,6 +704,23 @@ impl WriterClient {
             })
             .await
     }
+    pub(crate) async fn begin_observed_terminal_retirement(
+        &self,
+        operation_id: Uuid,
+        witness: ObservedTerminalWitness,
+    ) -> JournalResult<(PendingRetirementV1, Event)> {
+        let intention_id = Uuid::new_v4();
+        let final_id = Uuid::new_v4();
+        self.0
+            .call(move |reply| Command::BeginObservedTerminal {
+                operation_id,
+                witness: Box::new(witness),
+                intention_id,
+                final_id,
+                reply,
+            })
+            .await
+    }
     pub(crate) async fn authorize_unused_retirement(
         &self,
         input: PendingUnusedRetirement,
@@ -571,6 +728,19 @@ impl WriterClient {
         self.0
             .retained_retirement(input, |owner, reply| Command::AuthorizeUnusedRetirement {
                 owner,
+                reply,
+            })
+            .await
+    }
+    pub(crate) async fn authorize_pending_observed_terminal(
+        &self,
+        operation_id: Uuid,
+        witness: ObservedTerminalWitness,
+    ) -> JournalResult<AuthorizedRetirement> {
+        self.0
+            .call(move |reply| Command::AuthorizePendingObservedTerminal {
+                operation_id,
+                witness: Box::new(witness),
                 reply,
             })
             .await

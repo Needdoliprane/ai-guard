@@ -148,6 +148,7 @@ async fn legacy_terminal_read_confirms_only_the_existing_stop_latch() -> anyhow:
                         request,
                         owner: StopOwner::Cancel(Arc::clone(&stop)),
                         binding: None,
+                        observed_terminal: false,
                     },
                     revision: 1,
                     acknowledged: Some((epoch, 1)),

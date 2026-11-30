@@ -54,7 +54,10 @@ enum NativeCase17 {
     Running,
     Retained(Box<NativeWork17>),
 }
-static NATIVE_CASES17: std::sync::Mutex<[NativeCase17; 4]> = std::sync::Mutex::new([
+static NATIVE_CASES17: std::sync::Mutex<[NativeCase17; 7]> = std::sync::Mutex::new([
+    NativeCase17::Vacant,
+    NativeCase17::Vacant,
+    NativeCase17::Vacant,
     NativeCase17::Vacant,
     NativeCase17::Vacant,
     NativeCase17::Vacant,
@@ -471,6 +474,7 @@ async fn observe17(slots: u32, owners: u32, cancel_projection: bool) -> Observat
         (2, 0, false) => 1,
         (1, 2, true) => 2,
         (1, 1, false) => 3,
+        (1, 0, false) => 4,
         _ => panic!("unknown D7 parent case"),
     };
     let mut native = NativeGuard17::new(index);
@@ -706,4 +710,303 @@ async fn d7_reserved_catchup_attempts_surplus_without_active_coverage_ack() {
         observed.recovery_attempt_failures > 0,
         "unavailable runtime must remain unknown: {observed:?}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn d7_single_job_liveness_priority_gives_bounded_slot_to_live_arm_over_completed_arm() {
+    // Fixture::with_manual_arm_count(2) has Arm 0 = gateway-acked terminal Import
+    // (observed_terminal=true) and Arm 1 = LIVE ImportVerification (observed_terminal=false).
+    // With max_slots=1 and owners=0, liveness priority MUST give the single slot
+    // and Cancel delivery to the LIVE Arm (index 1) rather than the completed Arm (index 0).
+    let observed = observe17(1, 0, false).await;
+    assert_eq!(observed.native_slot_count, 1);
+    assert_eq!(observed.owned_active, 1);
+    assert_eq!(observed.reported_confirmations, Some(1));
+    assert_eq!(observed.arms.len(), 2);
+    assert!(
+        observed.arms[1].cancel_observed && !observed.arms[1].query_conflict,
+        "live Arm (index 1) must win the single bounded recovery slot and receive Cancel: {observed:?}"
+    );
+    assert!(
+        observed.arms[0].query_conflict && !observed.arms[0].cancel_observed,
+        "already-completed Arm (index 0) must yield to the live Arm under max_slots=1: {observed:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn d7_multi_job_liveness_priority_restores_live_job_ahead_of_completed_jobs() {
+    assert!(
+        EnforcerStopClient::take_created_clients_for_test().is_extinct(),
+        "D7 multi-job test thread already has an unrelated live STOP client"
+    );
+    let mut native = NativeGuard17::new(5);
+    let (fixture, completed_ops) = Fixture::with_liveness_priority_jobs();
+    let live_op = fixture.operation;
+    let registry = Arc::clone(&fixture.service.registry);
+    let root_path = fixture.service.root.path().to_path_buf();
+    let profile = registry.data.profiles[0].clone();
+    assert!(
+        completed_ops[0] < completed_ops[1] && completed_ops[1] < live_op,
+        "completed job UUIDs must sort strictly before the live job UUID"
+    );
+    native.work().journal_path = Some(fixture._temp.path().into());
+    let live_cancel = Uuid::new_v4();
+    let projection = fixture
+        .writer
+        .stops()
+        .append_cancel(CancelInputV1::new(live_op, live_cancel).unwrap())
+        .await
+        .expect("append Cancel to live job");
+    assert_eq!(projection.stops().len(), 1);
+    assert!(!projection.stops()[0].observed_terminal());
+    drop(projection);
+
+    let (temporary, report, _) =
+        close_guarded_report17(ObservationFixture(Some(fixture)), &mut native).await;
+    assert!(!report.incomplete());
+    assert_eq!(report.jobs().len(), 3);
+    // StopRecoveryReaderV1::scan() MUST prioritize the live job ahead of the
+    // two lower-UUID completed jobs.
+    assert_eq!(report.jobs()[0].operation_id(), live_op);
+    assert!(report.jobs()[0].has_live_stops());
+    assert_eq!(report.jobs()[0].stops().len(), 1);
+    assert!(!report.jobs()[0].stops()[0].observed_terminal());
+    assert_eq!(report.jobs()[1].operation_id(), completed_ops[0]);
+    assert!(!report.jobs()[1].has_live_stops());
+    assert!(report.jobs()[1].stops()[0].observed_terminal());
+    assert_eq!(report.jobs()[2].operation_id(), completed_ops[1]);
+    assert!(!report.jobs()[2].has_live_stops());
+    assert!(report.jobs()[2].stops()[0].observed_terminal());
+
+    let live_target = &report.jobs()[0].stops()[0];
+    let (_, live_hash) = recovery_registration(report.scope(), live_target);
+    let live_arm = live_target.arm().operation_id.clone();
+    let completed_targets: Vec<(String, String)> = report.jobs()[1..]
+        .iter()
+        .map(|job| {
+            let target = &job.stops()[0];
+            let (_, hash) = recovery_registration(report.scope(), target);
+            (target.arm().operation_id.clone(), hash)
+        })
+        .collect();
+
+    let (role_tmp, root) = recovery_role_fixture();
+    let role_temp = RetainedTemp17(Some(role_tmp));
+    // Strictly 1 slot and 0 overflow owners for 3 total unretired Arms (2 completed + 1 live).
+    native.spawn_child(&root, 1, 0);
+    native.observe_endpoint(&root).await;
+    let client = client17(&root, 1, 0).await;
+    let client_owners = EnforcerStopClient::take_created_clients_for_test();
+
+    // Exercise the REAL production Service::restore_profile_targets two-stage
+    // multi-job barrier (LiveOnly across all jobs before ObservedTerminalOnly).
+    let recovery_jobs = Arc::new(ProfileJobs::new());
+    let recovery_service = Service {
+        full_owners: FullOwners::new(1).unwrap(),
+        cold_owners: retained_audit::ColdOwners::new(1).unwrap(),
+        registry,
+        root: Directory::open_existing(&root_path).unwrap(),
+        material: Arc::new(Material {
+            literals: Vec::new(),
+            files: Vec::new(),
+            parents: Vec::new(),
+            exclusions: FsExclusions::new(),
+            complete: true,
+        }),
+        profiles: BTreeMap::from([(profile.id.clone(), Arc::clone(&recovery_jobs))]),
+        enforcer: None,
+        stop_enforcer: Some(client.clone()),
+        blocking: Arc::new(Semaphore::new(1)),
+        preparation: Arc::new(Semaphore::new(1)),
+        execution: Arc::new(Semaphore::new(1)),
+        stopping: Arc::new(AtomicBool::new(false)),
+        fenced: Arc::new(AtomicBool::new(false)),
+    };
+    let (restored, partial) = tokio::time::timeout(
+        Duration::from_secs(20),
+        recovery_service.restore_profile_targets(
+            &profile,
+            &report,
+            super::super::super::RestorePass::All,
+        ),
+    )
+    .await
+    .expect("D7 Service::restore_profile_targets timed out")
+    .expect("D7 Service::restore_profile_targets failed");
+    assert_eq!(
+        restored, 1,
+        "Service::restore_profile_targets must restore the live job into the sole slot"
+    );
+    assert!(
+        partial,
+        "overflowing 2 completed jobs against max_slots=1 must remain explicitly partial"
+    );
+
+    let delivered =
+        wait_for_cancel_without_business_retry(&client, &live_arm, &live_hash, live_cancel).await;
+    let live_slot = client
+        .query_stop(&live_arm, &live_hash)
+        .await
+        .expect("live job stop actor must occupy the bounded slot");
+    assert!(
+        delivered && live_slot.cancel_command_id() == Some(live_cancel),
+        "live job must receive Cancel delivery without starvation by completed jobs"
+    );
+    for (arm_id, hash) in &completed_targets {
+        assert_eq!(
+            client.query_stop(arm_id, hash).await.err(),
+            Some(EnforcerError::Conflict),
+            "completed job Arm {arm_id} must not displace the live job from the single slot"
+        );
+    }
+
+    let status = client.status().await.unwrap();
+    assert_eq!(status.slot_count(), 1);
+    drop(recovery_service);
+    drop(client);
+    let expires = std::time::Instant::now() + Duration::from_secs(5);
+    while !client_owners.is_extinct() && std::time::Instant::now() < expires {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(client_owners.is_extinct());
+    native.close_child_observed().await;
+    drop(report);
+    temporary.observed();
+    drop(root);
+    role_temp.observed();
+    native.complete();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn d7_claim_blocks_observed_terminal_while_live_unacknowledged_across_epoch_restart() {
+    assert!(
+        EnforcerStopClient::take_created_clients_for_test().is_extinct(),
+        "D7 epoch-restart test thread already has an unrelated live STOP client"
+    );
+    let mut native = NativeGuard17::new(6);
+    let fixture = ObservationFixture(Some(Fixture::with_manual_arm_count(2)));
+    native.work().journal_path = Some(fixture.fixture()._temp.path().into());
+    let command = Uuid::new_v4();
+    let (fixture, projection) = setup_guarded17(fixture, command, &mut native).await;
+    drop(projection);
+    let (temporary, report, _) = close_guarded_report17(fixture, &mut native).await;
+    assert_eq!(report.jobs().len(), 1);
+    assert_eq!(report.jobs()[0].stops().len(), 2);
+    assert!(report.jobs()[0].stops()[0].observed_terminal());
+    assert!(!report.jobs()[0].stops()[1].observed_terminal());
+
+    let term_target = &report.jobs()[0].stops()[0];
+    let (_, term_hash) = recovery_registration(report.scope(), term_target);
+    let term_arm = term_target.arm().operation_id.clone();
+    let live_target = &report.jobs()[0].stops()[1];
+    let (_, live_hash) = recovery_registration(report.scope(), live_target);
+    let live_arm = live_target.arm().operation_id.clone();
+
+    let (role_tmp, root) = recovery_role_fixture();
+    let role_temp = RetainedTemp17(Some(role_tmp));
+    // Epoch 1: max_slots=1, owners=0. Retain both Arm 0 (terminal) and Arm 1 (live).
+    native.spawn_child(&root, 1, 0);
+    native.observe_endpoint(&root).await;
+    let epoch1 = crate::broker::discovery::load_endpoint(&root)
+        .unwrap()
+        .expect("epoch 1 endpoint")
+        .epoch();
+    let client = client17(&root, 1, 0).await;
+    let client_owners = EnforcerStopClient::take_created_clients_for_test();
+    let (restored1, partial1) = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.restore_report_job_pass_liveness(
+            Arc::clone(&report),
+            0,
+            0,
+            None,
+            crate::broker::enforcer::RestoreLiveness::All,
+        ),
+    )
+    .await
+    .expect("epoch 1 restore timed out");
+    assert_eq!(restored1, 1);
+    assert!(partial1);
+    assert!(
+        wait_for_cancel_without_business_retry(&client, &live_arm, &live_hash, command).await,
+        "live Arm must hold slot 1 in epoch 1"
+    );
+
+    // Crash Epoch 1 enforcer and start a fresh Epoch 2 enforcer (still max_slots=1, owners=0).
+    native.close_child_observed().await;
+    native.work().observed_exit = None;
+    native.spawn_child(&root, 1, 0);
+    let expires = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(ep) = crate::broker::discovery::load_endpoint(&root).unwrap()
+            && ep.epoch() != epoch1
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < expires,
+            "epoch 2 endpoint never published"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Immediately drive an ObservedTerminalOnly foreground batch against Epoch 2
+    // BEFORE the live Arm is re-acknowledged for Epoch 2. EnforcerStopClient::claim
+    // MUST block the terminal Arm while live is pending so the live Arm always wins
+    // the sole slot on Epoch 2 without stalling or being displaced.
+    let (term_restored, term_partial) = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.restore_report_job_pass_liveness(
+            Arc::clone(&report),
+            0,
+            0,
+            None,
+            crate::broker::enforcer::RestoreLiveness::ObservedTerminalOnly,
+        ),
+    )
+    .await
+    .expect("ObservedTerminalOnly must return promptly when live is pending");
+    assert_eq!(
+        term_restored, 0,
+        "terminal Arm must not steal the sole slot on Epoch 2 while live Arm is unacknowledged"
+    );
+    assert!(term_partial);
+
+    // Live Arm wins Epoch 2 (via monitor_recovery or explicit LiveOnly) and gets Cancel.
+    let (live_restored2, live_partial2) = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.restore_report_job_pass_liveness(
+            Arc::clone(&report),
+            0,
+            0,
+            None,
+            crate::broker::enforcer::RestoreLiveness::LiveOnly,
+        ),
+    )
+    .await
+    .expect("Epoch 2 LiveOnly restore timed out");
+    assert_eq!(live_restored2, 1);
+    assert!(!live_partial2);
+    assert!(
+        wait_for_cancel_without_business_retry(&client, &live_arm, &live_hash, command).await,
+        "live Arm must reclaim slot 1 and receive Cancel in Epoch 2"
+    );
+    assert_eq!(
+        client.query_stop(&term_arm, &term_hash).await.err(),
+        Some(EnforcerError::Conflict),
+        "terminal Arm must not occupy Epoch 2's sole slot ahead of live Arm"
+    );
+
+    drop(client);
+    let expires = std::time::Instant::now() + Duration::from_secs(5);
+    while !client_owners.is_extinct() && std::time::Instant::now() < expires {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(client_owners.is_extinct());
+    native.close_child_observed().await;
+    drop(report);
+    temporary.observed();
+    drop(root);
+    role_temp.observed();
+    native.complete();
 }

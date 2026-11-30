@@ -112,6 +112,7 @@ pub struct RecoveredStopV1 {
     birth_index: usize,
     full3_binding: Option<crate::broker::retirement_checkpoint::Full3RegistrationBindingV1>,
     retirement: Option<crate::broker::retirement_checkpoint::RetirementEntryV1>,
+    observed_terminal: bool,
 }
 
 /// Verified V5 facts from the startup reader or a retained STOP projection. The claim
@@ -2563,6 +2564,12 @@ impl RecoveredJobV1 {
     pub fn stops(&self) -> &[RecoveredStopV1] {
         &self.stops
     }
+    /// True when at least one unretired stop target has NOT been durably
+    /// acknowledged as terminal by the gateway. Recovery prioritizes jobs with
+    /// live/unobserved stops ahead of completed-only jobs under bounded slots.
+    pub fn has_live_stops(&self) -> bool {
+        self.stops.iter().any(|stop| !stop.observed_terminal)
+    }
 }
 impl RecoveredStopV1 {
     pub(crate) fn full3_registration_binding(
@@ -2577,6 +2584,11 @@ impl RecoveredStopV1 {
     }
     pub(crate) fn birth_index(&self) -> usize {
         self.birth_index
+    }
+    /// True only when this verified checkpoint proves both a gateway-acknowledged
+    /// claim and a gateway-acknowledged terminal exit for this Arm.
+    pub fn observed_terminal(&self) -> bool {
+        self.observed_terminal
     }
     pub fn arm(&self) -> &ArmV1 {
         &self.arm
@@ -2807,6 +2819,19 @@ impl StopRecoveryReaderV1 {
             // No projection survives a lost shared anchor or lease.
             report.jobs.clear();
             report.issue(None, StopRecoveryPhaseV1::SharedScope, error);
+        } else {
+            // Prioritize jobs with live/unobserved stop targets ahead of jobs
+            // whose only remaining unretired targets are already gateway-acked
+            // terminals, preserving deterministic operation-id order per tier.
+            report.jobs.sort_by_key(|job| {
+                if job.has_live_stops() {
+                    0_u8
+                } else if !job.stops().is_empty() {
+                    1
+                } else {
+                    2
+                }
+            });
         }
         report
     }
@@ -3264,6 +3289,13 @@ impl RecoveryRead<'_> {
                             .find(|entry| entry.arm_id().to_string() == request.operation_id)
                     })
                     .cloned();
+                let observed_terminal =
+                    crate::broker::retirement_checkpoint::is_arm_acknowledged_terminal(
+                        value.supervision(),
+                        confirmed.payload.runner().broker_context().worker,
+                        request,
+                        &response.receipt,
+                    )?;
                 stops.push(RecoveredStopV1 {
                     arm: request.clone(),
                     receipt: response.receipt.clone(),
@@ -3273,6 +3305,7 @@ impl RecoveryRead<'_> {
                     birth_index: index,
                     full3_binding,
                     retirement,
+                    observed_terminal,
                 });
             }
         }

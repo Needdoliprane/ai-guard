@@ -6,6 +6,7 @@ use crate::broker::{
 };
 
 const RETIREMENT_QUEUE_BACKOFF: Duration = Duration::from_millis(5);
+const TERMINAL_RETIREMENT_BUDGET: Duration = Duration::from_secs(30);
 
 /// NotQueued still owns the original value. Unknown has crossed the queue's
 /// ownership boundary and must never be retried as if no work was submitted.
@@ -140,7 +141,9 @@ impl Execution<'_> {
             let pending = entry.request();
             match kind {
                 "broker.abandon-before-claim.requested" => {
-                    *pending.identity().retirement_id() == event.event_id()
+                    *pending.identity().reason()
+                        == crate::broker::retirement::RetirementReasonV1::UnusedPrepareRevoked
+                        && *pending.identity().retirement_id() == event.event_id()
                 }
                 "broker.retirement.pending" => {
                     pending.intention_event_id() == event.event_id()
@@ -475,6 +478,16 @@ impl Execution<'_> {
             .complete_retirement_submission(&request, &owner, &replay)?;
         // F and its exact final event are already durable. Use only the narrow
         // metadata port here; the autonomous service pump owns later retries.
+        self.deliver_pending_retirement_events().await;
+        let retirement = crate::runtime::AbandonedBeforeClaim::new(
+            self.operation,
+            request.arm_id,
+            final_receipt.head().clone(),
+        )?;
+        Ok(PrearmedStartDirective::AbandonedBeforeClaim(retirement))
+    }
+
+    async fn deliver_pending_retirement_events(&self) {
         let delivery: Result<()> = async {
             let stops = self.executor.writer.stops();
             let mut acknowledgements = Vec::new();
@@ -499,12 +512,295 @@ impl Execution<'_> {
                 "ai-guard: retirement Final is durable; final audit delivery remains pending"
             );
         }
-        let retirement = crate::runtime::AbandonedBeforeClaim::new(
+    }
+
+    fn terminal_retirement_remaining(deadline: tokio::time::Instant) -> Result<Duration> {
+        deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .context("terminal retirement budget has elapsed")
+    }
+
+    /// Deterministic retirement id per `(installation, control_namespace, operation, arm_id, epoch)`
+    /// so retries after a transient failure before `Pending` commit always reuse the exact same
+    /// guardian latch idempotently instead of colliding with `Conflict`.
+    pub(super) fn observed_terminal_retirement_id(
+        scope: &crate::broker::journal::JournalScopeV1,
+        operation: Uuid,
+        arm_id: Uuid,
+        epoch: Uuid,
+    ) -> Uuid {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"ai-guard:observed-terminal-retirement-id:v1\0");
+        hasher.update(scope.installation_id().as_bytes());
+        hasher.update(scope.control_namespace_uuid().as_bytes());
+        hasher.update(operation.as_bytes());
+        hasher.update(arm_id.as_bytes());
+        hasher.update(epoch.as_bytes());
+        let digest = hasher.finalize();
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        // Set RFC 4122 version 5 + variant bits so the id is canonical and non-nil.
+        bytes[6] = (bytes[6] & 0x0f) | 0x50;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Uuid::from_bytes(bytes)
+    }
+
+    async fn acknowledge_observed_terminal_intention(
+        &self,
+        pending: &crate::broker::retirement_checkpoint::PendingRetirementV1,
+        checkpoint: &crate::broker::retirement_checkpoint::BrokerCheckpointV5,
+        intention: Option<&crate::model::Event>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        if pending.audit_ack().is_some() {
+            return Ok(());
+        }
+        let event_id = pending.intention_event_id();
+        let event = match intention {
+            Some(event) => serde_json::to_value(event)?,
+            None => {
+                let entry = checkpoint
+                    .outbox()
+                    .events()
+                    .iter()
+                    .find(|event| event.event_id() == event_id)
+                    .context("pending terminal retirement intention event missing from outbox")?;
+                serde_json::to_value(entry.event())?
+            }
+        };
+        let remaining = Self::terminal_retirement_remaining(deadline)?;
+        let audit_seq = tokio::time::timeout(remaining, self.control.post_control_event(event))
+            .await
+            .context("terminal retirement intention audit timed out")??;
+        let remaining = Self::terminal_retirement_remaining(deadline)?;
+        tokio::time::timeout(
+            remaining,
+            self.executor
+                .writer
+                .acknowledge_event(self.operation, event_id, audit_seq),
+        )
+        .await
+        .context("terminal retirement intention ACK timed out")??;
+        Ok(())
+    }
+
+    async fn finalize_and_retire_observed_terminal(
+        &self,
+        full: &crate::broker::enforcer::EnforcerFullClientV3,
+        arm_uuid: Uuid,
+        verified: crate::broker::enforcer::retirement::VerifiedRetirementReceipt,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let guardian_receipt_hash = verified.receipt().digest()?;
+        let identity = verified.identity().clone();
+        let retirement_id = *identity.retirement_id();
+        let stops = self.executor.writer.stops();
+        let _ = retry_retained(
+            verified,
+            |input| stops.finalize_retirement(input),
+            || Self::terminal_retirement_remaining(deadline),
+            || stops.recover_final_retirement(self.operation, arm_uuid, retirement_id),
+            |continuation| stops.retry_final_retirement(continuation),
+        )
+        .await
+        .map_err(|failure| match failure {
+            RetryFailure::Owned { error, .. } => error,
+            RetryFailure::Unknown(error) => anyhow::Error::new(error),
+        })?;
+        let replay = full
+            .query_retirement(&identity)
+            .await?
+            .context("guardian final receipt is unavailable")?;
+        ensure!(
+            replay.receipt().digest()? == guardian_receipt_hash,
+            "guardian final receipt changed"
+        );
+        full.retire_local_slot(&replay)?;
+        self.deliver_pending_retirement_events().await;
+        Ok(())
+    }
+
+    async fn submit_and_finalize_pending_observed_terminal(
+        &self,
+        full: &crate::broker::enforcer::EnforcerFullClientV3,
+        arm_id: &str,
+        arm_uuid: Uuid,
+        pending: &crate::broker::retirement_checkpoint::PendingRetirementV1,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let verified = if let Some(verified) = full.query_retirement(pending.identity()).await? {
+            verified
+        } else {
+            let retirement_id = *pending.identity().retirement_id();
+            let witness = full
+                .authorize_terminal_retirement(arm_id, retirement_id)
+                .await?;
+            let authorized = self
+                .executor
+                .writer
+                .authorize_pending_observed_terminal(self.operation, witness)
+                .await?;
+            full.retire_observed_terminal(authorized).await?
+        };
+        self.finalize_and_retire_observed_terminal(full, arm_uuid, verified, deadline)
+            .await
+    }
+
+    /// Retire a Full3 enforcer slot after the gateway has durably acknowledged
+    /// that its Arm's container exited. Never retires an unverified or still-live Arm.
+    pub(super) async fn retire_observed_terminal_arm(&self, arm_id: &str) -> Result<()> {
+        let Some(full) = self.executor.enforcer.full3() else {
+            return Ok(());
+        };
+        let arm_uuid = Uuid::parse_str(arm_id)?;
+        ensure!(!arm_uuid.is_nil(), "invalid retirement arm id");
+        let (job, _) = self.load().await?;
+        let Some(checkpoint) = job.broker_checkpoint_v5() else {
+            return Ok(());
+        };
+        let Some(binding) = checkpoint
+            .bindings()
+            .iter()
+            .find(|entry| entry.arm_id() == arm_uuid)
+        else {
+            return Ok(());
+        };
+        if binding.original_epoch() != full.epoch() {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now()
+            .checked_add(TERMINAL_RETIREMENT_BUDGET)
+            .context("terminal retirement deadline overflow")?;
+        if let Some(existing) = checkpoint
+            .retirements()
+            .iter()
+            .find(|entry| entry.request().identity().arm().operation_id == arm_id)
+        {
+            if *existing.request().identity().reason()
+                != crate::broker::retirement::RetirementReasonV1::ObservedTerminal
+            {
+                return Ok(());
+            }
+            if let Some(finalized) = existing.finalized() {
+                if full.has_local_slot(arm_id)? {
+                    let expected_hash = finalized.receipt().digest()?;
+                    if let Some(replay) =
+                        full.query_retirement(existing.request().identity()).await?
+                    {
+                        ensure!(
+                            replay.receipt().digest()? == expected_hash,
+                            "guardian final receipt changed"
+                        );
+                        full.retire_local_slot(&replay)?;
+                    }
+                }
+                self.deliver_pending_retirement_events().await;
+                return Ok(());
+            }
+            self.acknowledge_observed_terminal_intention(
+                existing.request(),
+                checkpoint,
+                None,
+                deadline,
+            )
+            .await?;
+            return self
+                .submit_and_finalize_pending_observed_terminal(
+                    full,
+                    arm_id,
+                    arm_uuid,
+                    existing.request(),
+                    deadline,
+                )
+                .await;
+        }
+        if !full.has_local_slot(arm_id)? {
+            return Ok(());
+        }
+        let Ok((arm, receipt)) =
+            crate::broker::retirement_checkpoint::acknowledged_arm(checkpoint.outbox(), arm_id)
+        else {
+            return Ok(());
+        };
+        if crate::broker::retirement_checkpoint::ensure_acknowledged_terminal(
+            checkpoint.outbox(),
+            arm,
+            receipt,
+        )
+        .is_err()
+        {
+            return Ok(());
+        }
+        let retirement_id = Self::observed_terminal_retirement_id(
+            job.scope(),
             self.operation,
-            request.arm_id,
-            final_receipt.head().clone(),
-        )?;
-        Ok(PrearmedStartDirective::AbandonedBeforeClaim(retirement))
+            arm_uuid,
+            full.epoch(),
+        );
+        let (pending, intention) = loop {
+            let witness = full
+                .authorize_terminal_retirement(arm_id, retirement_id)
+                .await?;
+            match self
+                .executor
+                .writer
+                .begin_observed_terminal_retirement(self.operation, witness)
+                .await
+            {
+                Ok(pair) => break pair,
+                Err(crate::broker::journal::JournalError::Busy) => {
+                    let remaining = Self::terminal_retirement_remaining(deadline)?;
+                    tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
+                }
+                Err(error) => return Err(anyhow::Error::new(error)),
+            }
+        };
+        self.acknowledge_observed_terminal_intention(
+            &pending,
+            checkpoint,
+            Some(&intention),
+            deadline,
+        )
+        .await?;
+        self.submit_and_finalize_pending_observed_terminal(
+            full, arm_id, arm_uuid, &pending, deadline,
+        )
+        .await
+    }
+
+    pub(super) async fn retire_observed_terminal_worker(&self) -> Result<()> {
+        if self.executor.enforcer.full3().is_none() {
+            return Ok(());
+        }
+        let (_, draft) = self.load().await?;
+        let Ok(worker) = draft.worker() else {
+            return Ok(());
+        };
+        if worker.state != WorkerStateV1::Terminal || worker.quota_held {
+            return Ok(());
+        }
+        let Some(arm_id) = draft
+            .operations
+            .iter()
+            .find_map(|operation| match operation {
+                Operation::Arm {
+                    request,
+                    response: Some(_),
+                    ..
+                } if matches!(request.subject, ArmSubjectV1::Worker)
+                    && request.worker_id == worker.worker_id
+                    && request.attempt_id == worker.attempt.attempt_id =>
+                {
+                    Some(request.operation_id.clone())
+                }
+                _ => None,
+            })
+        else {
+            return Ok(());
+        };
+        self.retire_observed_terminal_arm(&arm_id).await
     }
 }
 

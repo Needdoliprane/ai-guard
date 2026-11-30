@@ -137,6 +137,20 @@ impl Fixture {
     fn with_manual_arm_and_identity(manual: bool, identity: Option<(&str, Uuid)>) -> Self {
         Self::with_manual_arm_count_and_identity(usize::from(manual), identity)
     }
+    fn with_liveness_priority_jobs() -> (Self, [Uuid; 2]) {
+        let completed_ops = [
+            Uuid::from_u128(0x00000000000040008000000000000001),
+            Uuid::from_u128(0x00000000000040008000000000000002),
+        ];
+        let fixture = Self::with_manual_binding_and_arm_count_and_identity_and_completed(
+            true,
+            1,
+            None,
+            &completed_ops,
+        );
+        (fixture, completed_ops)
+    }
+
     fn with_manual_arm_count(arm_count: usize) -> Self {
         Self::with_manual_arm_count_and_identity(arm_count, None)
     }
@@ -153,6 +167,19 @@ impl Fixture {
         manual: bool,
         arm_count: usize,
         identity: Option<(&str, Uuid)>,
+    ) -> Self {
+        Self::with_manual_binding_and_arm_count_and_identity_and_completed(
+            manual,
+            arm_count,
+            identity,
+            &[],
+        )
+    }
+    fn with_manual_binding_and_arm_count_and_identity_and_completed(
+        manual: bool,
+        arm_count: usize,
+        identity: Option<(&str, Uuid)>,
+        extra_completed_ops: &[Uuid],
     ) -> Self {
         assert!(
             arm_count <= 2,
@@ -307,6 +334,59 @@ impl Fixture {
                 accepted.binding_manifest(),
                 arm_count,
             );
+            if !extra_completed_ops.is_empty() {
+                let source_path = manual_source.as_deref().unwrap();
+                for &completed_op in extra_completed_ops {
+                    let session = Uuid::new_v4();
+                    let mut job_plan = self::plan(completed_op);
+                    job_plan["session"] = json!(session);
+                    job_plan["options"]["gateway"] = json!(gateway);
+                    job_plan["options"]["secret_env_file"] = json!(source_path);
+                    job_plan["options"]["profile"] = json!("observe");
+                    job_plan["options"]["network"] = json!("bridge");
+                    job_plan["request"]["profile"] = json!("observe");
+                    job_plan["request"]["request_id"] = json!(Uuid::new_v4().to_string());
+                    job_plan["request"]["sandbox_id"] = json!(session.to_string());
+                    job_plan["request"]["agent_id"] = json!(format!("generic-{session}"));
+                    job_plan["request"]["session_id"] = json!(session.to_string());
+                    job_plan["request"]["correlation_id"] = json!(Uuid::new_v4().to_string());
+                    job_plan["request"]["trace_id"] = json!(Uuid::new_v4().to_string());
+                    let job_intent =
+                        ExecutionIntentV1::from_plan_bytes(&serde_json::to_vec(&job_plan).unwrap())
+                            .unwrap();
+                    let job_source = PrivateFile::open(source_path, 64 * 1024).unwrap();
+                    let job_ticket = match journal
+                        .reserve(
+                            completed_op,
+                            br#"{"liveness_priority_completed_test":true}"#,
+                        )
+                        .unwrap()
+                    {
+                        ReserveResult::New(ticket) => ticket,
+                        other => panic!("fresh real journal reservation required: {other:?}"),
+                    };
+                    let job_accepted = journal
+                        .accept(
+                            job_ticket,
+                            &job_intent,
+                            BindingInputs::Manual {
+                                source: &job_source,
+                            },
+                            &CheckpointPayloadV1::initial(&job_intent).unwrap(),
+                        )
+                        .unwrap();
+                    prepare_manual_arm_mode(
+                        &journal,
+                        store,
+                        &job_intent,
+                        job_plan,
+                        job_accepted.head(),
+                        job_accepted.binding_manifest(),
+                        1,
+                        true,
+                    );
+                }
+            }
         }
         let manual_blob = accepted
             .binding_source()
@@ -390,10 +470,33 @@ fn prepare_manual_arm(
     journal: &Journal,
     store: &Store,
     intent: &ExecutionIntentV1,
+    plan: Value,
+    initial_head: &RevisionRefV1,
+    binding: &crate::broker::journal::BindingManifestV1,
+    arm_count: usize,
+) {
+    prepare_manual_arm_mode(
+        journal,
+        store,
+        intent,
+        plan,
+        initial_head,
+        binding,
+        arm_count,
+        arm_count == 2,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_manual_arm_mode(
+    journal: &Journal,
+    store: &Store,
+    intent: &ExecutionIntentV1,
     mut plan: Value,
     initial_head: &RevisionRefV1,
     binding: &crate::broker::journal::BindingManifestV1,
     arm_count: usize,
+    terminal_first_arm: bool,
 ) {
     let request: DecisionRequest = serde_json::from_value(plan["request"].clone()).unwrap();
     let namespace = journal.scope().control_namespace_uuid();
@@ -614,11 +717,10 @@ fn prepare_manual_arm(
         response: Some(armed.clone()),
     };
     append(&mut head, &runner, &helpers, &operations);
-    if arm_count == 2 {
-        // Import is unique per parent attempt. The second proven target is an
-        // ImportVerification helper, authorized by the first helper's actual
-        // Store claim/terminal receipts. Runtime observations remain explicit
-        // fixture data; no executable runtime or engine is made available.
+    if terminal_first_arm {
+        // Import is unique per parent attempt. Optionally record its real Store
+        // claim/terminal receipts so recovery observes it as `observed_terminal`,
+        // and when `arm_count == 2`, follow with a live ImportVerification Arm.
         let claim = HelperStartClaimV1 {
             version: 1,
             operation_id: Uuid::new_v4().to_string(),
@@ -674,72 +776,74 @@ fn prepare_manual_arm(
         };
         append(&mut head, &runner, &helpers, &operations);
 
-        let verify_id = Uuid::new_v4();
-        let verify =
-            helper_execution_policy_v1(&worker, HelperPurposeV1::ImportVerification, verify_id)
-                .unwrap();
-        let verify_permission = HelperPermissionV1::ImportVerification {
-            import_helper_id: helper_id.to_string(),
-            import_arm: armed.receipt.clone(),
-            import_terminal: terminal,
-            manifest_digest: worker.launch.workspace_manifest_digest.clone(),
-        };
-        let helper_index = helpers.len();
-        helpers.push(
-            HelperPreparationV1::new(verify.clone(), verify_permission.clone(), None).unwrap(),
-        );
-        append(&mut head, &runner, &helpers, &operations);
-        let inspection = RuntimeInspectionV1 {
-            authority_id: verify.authority_id.clone(),
-            runtime_kind: verify.runtime_kind,
-            container_id: format!("{:064x}", verify_id.as_u128()),
-            stable_name: verify.stable_name.clone(),
-            volume_name: verify.volume_name.clone(),
-            image_id: verify.image_id.clone(),
-            spec_hash: verify.spec_hash().unwrap(),
-            cpu_millis: verify.cpu_millis,
-            memory_bytes: verify.memory_bytes,
-            pids_limit: verify.pids_limit,
-            network: verify.network,
-            security_preset: verify.security_preset,
-            restart_policy: verify.restart_policy,
-        };
-        let verify_arm = ArmV1 {
-            operation_id: Uuid::new_v4().to_string(),
-            subject: ArmSubjectV1::Helper {
-                helper_id: verify_id.to_string(),
-                purpose: HelperPurposeV1::ImportVerification,
-                policy_version: 1,
-                permission: Box::new(verify_permission.clone()),
-            },
-            inspection: inspection.clone(),
-            ..arm
-        };
-        let owned: OwnedContainerSnapshot = serde_json::from_value(json!({
-            "handle":{"authority_fingerprint":authority.fingerprint(),"session":intent.session(),"operation":verify_id,"id":inspection.container_id,"name":inspection.stable_name,"configuration_fingerprint_version":verify_arm.configuration_fingerprint_version},
-            "observation":{"id":inspection.container_id,"name":inspection.stable_name,"image_id":inspection.image_id,"restart_count":0,
-            "process":{"status":"running","running":true,"started_at":"2026-10-30T12:00:00Z","finished_at":null,"exit_code":null,"oom_killed":false},
-            "allocation":{"cpu":{"quota":u64::from(inspection.cpu_millis)*100,"period":100000},"memory_bytes":inspection.memory_bytes,"pids_limit":inspection.pids_limit},
-            "configuration_fingerprint":fingerprint,"configuration_fingerprint_version":verify_arm.configuration_fingerprint_version,"observed_at":"2026-10-30T12:00:00Z","diagnostics":[]}
-        })).unwrap();
-        helpers[helper_index] =
-            HelperPreparationV1::new(verify, verify_permission, Some(owned.clone())).unwrap();
-        let index = operations.len();
-        operations.push(SupervisionOperationV1::Arm {
-            parent: worker.clone(),
-            owned: owned.clone(),
-            request: verify_arm.clone(),
-            response: None,
-        });
-        append(&mut head, &runner, &helpers, &operations);
-        let armed = store.arm_execution(&verify_arm).unwrap();
-        operations[index] = SupervisionOperationV1::Arm {
-            parent: worker,
-            owned,
-            request: verify_arm,
-            response: Some(armed),
-        };
-        append(&mut head, &runner, &helpers, &operations);
+        if arm_count == 2 {
+            let verify_id = Uuid::new_v4();
+            let verify =
+                helper_execution_policy_v1(&worker, HelperPurposeV1::ImportVerification, verify_id)
+                    .unwrap();
+            let verify_permission = HelperPermissionV1::ImportVerification {
+                import_helper_id: helper_id.to_string(),
+                import_arm: armed.receipt.clone(),
+                import_terminal: terminal,
+                manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+            };
+            let helper_index = helpers.len();
+            helpers.push(
+                HelperPreparationV1::new(verify.clone(), verify_permission.clone(), None).unwrap(),
+            );
+            append(&mut head, &runner, &helpers, &operations);
+            let inspection = RuntimeInspectionV1 {
+                authority_id: verify.authority_id.clone(),
+                runtime_kind: verify.runtime_kind,
+                container_id: format!("{:064x}", verify_id.as_u128()),
+                stable_name: verify.stable_name.clone(),
+                volume_name: verify.volume_name.clone(),
+                image_id: verify.image_id.clone(),
+                spec_hash: verify.spec_hash().unwrap(),
+                cpu_millis: verify.cpu_millis,
+                memory_bytes: verify.memory_bytes,
+                pids_limit: verify.pids_limit,
+                network: verify.network,
+                security_preset: verify.security_preset,
+                restart_policy: verify.restart_policy,
+            };
+            let verify_arm = ArmV1 {
+                operation_id: Uuid::new_v4().to_string(),
+                subject: ArmSubjectV1::Helper {
+                    helper_id: verify_id.to_string(),
+                    purpose: HelperPurposeV1::ImportVerification,
+                    policy_version: 1,
+                    permission: Box::new(verify_permission.clone()),
+                },
+                inspection: inspection.clone(),
+                ..arm
+            };
+            let owned: OwnedContainerSnapshot = serde_json::from_value(json!({
+                "handle":{"authority_fingerprint":authority.fingerprint(),"session":intent.session(),"operation":verify_id,"id":inspection.container_id,"name":inspection.stable_name,"configuration_fingerprint_version":verify_arm.configuration_fingerprint_version},
+                "observation":{"id":inspection.container_id,"name":inspection.stable_name,"image_id":inspection.image_id,"restart_count":0,
+                "process":{"status":"running","running":true,"started_at":"2026-10-30T12:00:00Z","finished_at":null,"exit_code":null,"oom_killed":false},
+                "allocation":{"cpu":{"quota":u64::from(inspection.cpu_millis)*100,"period":100000},"memory_bytes":inspection.memory_bytes,"pids_limit":inspection.pids_limit},
+                "configuration_fingerprint":fingerprint,"configuration_fingerprint_version":verify_arm.configuration_fingerprint_version,"observed_at":"2026-10-30T12:00:00Z","diagnostics":[]}
+            })).unwrap();
+            helpers[helper_index] =
+                HelperPreparationV1::new(verify, verify_permission, Some(owned.clone())).unwrap();
+            let index = operations.len();
+            operations.push(SupervisionOperationV1::Arm {
+                parent: worker.clone(),
+                owned: owned.clone(),
+                request: verify_arm.clone(),
+                response: None,
+            });
+            append(&mut head, &runner, &helpers, &operations);
+            let armed = store.arm_execution(&verify_arm).unwrap();
+            operations[index] = SupervisionOperationV1::Arm {
+                parent: worker,
+                owned,
+                request: verify_arm,
+                response: Some(armed),
+            };
+            append(&mut head, &runner, &helpers, &operations);
+        }
     }
     assert_eq!(
         journal.load(intent.operation_id()).unwrap().unwrap().head(),

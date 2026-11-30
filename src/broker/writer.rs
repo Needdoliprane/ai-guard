@@ -317,9 +317,21 @@ enum Command {
         owner: Arc<retirement_owners::Owner<BeginUnusedRetirement, PendingUnusedRetirement>>,
         reply: Reply<()>,
     },
+    BeginObservedTerminal {
+        operation_id: Uuid,
+        witness: Box<super::enforcer::retirement::ObservedTerminalWitness>,
+        intention_id: Uuid,
+        final_id: Uuid,
+        reply: Reply<(super::retirement_checkpoint::PendingRetirementV1, Event)>,
+    },
     AuthorizeUnusedRetirement {
         owner: Arc<retirement_owners::Owner<PendingUnusedRetirement, AuthorizedRetirement>>,
         reply: Reply<()>,
+    },
+    AuthorizePendingObservedTerminal {
+        operation_id: Uuid,
+        witness: Box<super::enforcer::retirement::ObservedTerminalWitness>,
+        reply: Reply<AuthorizedRetirement>,
     },
     BindFull3 {
         operation_id: Uuid,
@@ -2120,8 +2132,50 @@ fn serve_backend(
                     Some(_sent),
                 );
             }
+            Command::BeginObservedTerminal {
+                operation_id,
+                witness,
+                intention_id,
+                final_id,
+                reply,
+            } => {
+                let result = retirement::process_begin_observed_terminal(
+                    &backend,
+                    operation_id,
+                    *witness,
+                    intention_id,
+                    final_id,
+                );
+                let _ = respond(
+                    &backend,
+                    &status,
+                    reply,
+                    result,
+                    status_cache::Update::Clear,
+                    true,
+                );
+            }
             Command::AuthorizeUnusedRetirement { owner, reply } => {
                 let result = owner.process(|input| retirement::process_authorize(&backend, input));
+                let _ = respond(
+                    &backend,
+                    &status,
+                    reply,
+                    result,
+                    status_cache::Update::None,
+                    false,
+                );
+            }
+            Command::AuthorizePendingObservedTerminal {
+                operation_id,
+                witness,
+                reply,
+            } => {
+                let result = retirement::process_authorize_pending_observed_terminal(
+                    &backend,
+                    operation_id,
+                    *witness,
+                );
                 let _ = respond(
                     &backend,
                     &status,

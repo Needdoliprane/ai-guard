@@ -191,6 +191,7 @@ impl Execution<'_> {
                 && !acknowledged.quota_held,
             "worker terminal is not centrally acknowledged"
         );
-        Box::pin(self.post_worker_result()).await
+        Box::pin(self.post_worker_result()).await?;
+        Box::pin(self.retire_observed_terminal_worker()).await
     }
 }

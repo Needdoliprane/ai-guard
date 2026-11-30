@@ -165,6 +165,7 @@ macro_rules! hashed {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RetirementReasonV1 {
     UnusedPrepareRevoked,
+    ObservedTerminal,
 }
 
 record!(RetirementIdentityV1, 1, prod, test, {
@@ -177,7 +178,7 @@ record!(RetirementIdentityV1, 1, prod, test, {
     #[serde(deserialize_with = "strict_uuid")] original_epoch: Uuid,
     generation: u64,
     #[serde(deserialize_with = "strict_uuid")] retirement_id: Uuid,
-    reason: RetirementReasonV1 => none,
+    reason: RetirementReasonV1,
 });
 hashed!(
     RetirementIdentityV1,
