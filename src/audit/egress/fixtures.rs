@@ -1021,7 +1021,7 @@ impl Fixture {
         crate::identity::ResourceGrantV1 {
             version: 1,
             tenant_id: "A".into(),
-            organization_scope: "organization-A".into(),
+            organization_scope: self.membership.organization_scope.clone(),
             resource: crate::identity::ResourceRefV1 {
                 kind: crate::identity::ResourceKindV1::Session,
                 resource_id: id.clone(),

@@ -155,9 +155,9 @@ fn actual_checked_e1_stale_discovery_refuses_before_a_policy_operation() {
         let epoch = f.owner.try_write_epoch().unwrap();
         context(&f, &epoch)
     };
-    f.create_session(&EgressPolicySelectorV1::Session(
-        uuid::Uuid::new_v4().to_string(),
-    ));
+    let selector = EgressPolicySelectorV1::Session(uuid::Uuid::new_v4().to_string());
+    f.create_session(&selector);
+    f.end_session(&selector);
     let before = f.rows(0);
     let epoch = f.owner.try_write_epoch().unwrap();
     let error = f.stores[0]
