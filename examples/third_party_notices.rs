@@ -320,12 +320,13 @@ fn problems(krates: &[Krate], policy: &Policy) -> Vec<String> {
     found
 }
 
-type LicenseTextReader = dyn Fn(&Path, Option<&str>) -> Result<Vec<(String, String)>, String>;
+type LicenseTextReader<'a> =
+    dyn Fn(&Path, Option<&str>) -> Result<Vec<(String, String)>, String> + 'a;
 
 /// Crates reachable from the root through normal dependencies, with their licence information.
 /// `texts` reads the licence files of a package directory; it is a parameter so that tests can
 /// feed a fixture instead of a registry checkout.
-fn crates_from(meta: &Value, texts: &LicenseTextReader) -> Result<Vec<Krate>, String> {
+fn crates_from(meta: &Value, texts: &LicenseTextReader<'_>) -> Result<Vec<Krate>, String> {
     let packages = meta["packages"]
         .as_array()
         .ok_or("metadata has no packages")?;
