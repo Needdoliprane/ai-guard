@@ -33,7 +33,6 @@ pub(crate) struct IdentityMarkerReceiptV1 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdentityMarkersFailure {
     AlreadyInstalled,
-    Conflict,
 }
 
 impl std::fmt::Display for IdentityMarkersFailure {
@@ -42,7 +41,6 @@ impl std::fmt::Display for IdentityMarkersFailure {
             Self::AlreadyInstalled => {
                 "every in-place identity marker is already installed on this store; nothing was changed"
             }
-            Self::Conflict => "in-place identity marker migration was removed in V1",
         })
     }
 }

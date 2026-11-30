@@ -1,5 +1,6 @@
-//! Private reopening capabilities for maintenance and owner startup. Neither
-//! wrapper publishes a business Store before its actual incarnation is retained.
+//! Private reopening capability for owner startup. No wrapper publishes a
+//! business Store before its actual incarnation is retained; offline SQLite
+//! migrations and SQLite format 14 were removed in V1.
 use super::review_authority::{self as authority, AuthorityReceiptV1, ReviewAuthorityFailure};
 use super::*;
 use crate::control::Source16EgressLimitsV1;
@@ -24,16 +25,8 @@ fn require(value: bool) -> anyhow::Result<()> {
     }
 }
 
-pub(super) fn verify_store_contents(
-    db: &Connection,
-    tenant: &str,
-    in_place: bool,
-) -> anyhow::Result<()> {
-    if in_place {
-        validate_in_place_identity_schema(db)?;
-    } else {
-        validate_schema(db, false)?;
-    }
+pub(super) fn verify_store_contents(db: &Connection, tenant: &str) -> anyhow::Result<()> {
+    validate_schema(db, false)?;
     Store::validate_metadata(db, tenant)?;
     // A canonical Source16 kind also reaches the older control record parser.
     // Preserve its historical diagnostics for all other control records.
@@ -45,19 +38,13 @@ pub(super) fn verify_store_contents(
     require(integrity?.valid)
 }
 
-enum OpeningAuthority<'a> {
-    Maintenance(&'a HumanMaintenanceSourceToken),
-    Startup {
-        source: &'a OwnedSourceToken,
-        require_native: bool,
-    },
+struct OpeningAuthority<'a> {
+    source: &'a OwnedSourceToken,
+    require_native: bool,
 }
 impl OpeningAuthority<'_> {
     fn check(&self) -> anyhow::Result<()> {
-        match self {
-            Self::Maintenance(token) => token.check().map_err(Into::into),
-            Self::Startup { source, .. } => source.revalidate_authority().map_err(Into::into),
-        }
+        self.source.revalidate_authority().map_err(Into::into)
     }
 
     fn descriptor_fields(
@@ -68,26 +55,13 @@ impl OpeningAuthority<'_> {
         Option<&str>,
         &SourceStorageBindingV1,
     ) {
-        match self {
-            Self::Maintenance(token) => {
-                let d = token.descriptor();
-                (
-                    d.kind,
-                    d.required_format,
-                    d.tenant_id.as_deref(),
-                    &d.storage_binding,
-                )
-            }
-            Self::Startup { source, .. } => {
-                let d = source.descriptor();
-                (
-                    d.kind,
-                    d.required_format,
-                    d.tenant_id.as_deref(),
-                    &d.storage_binding,
-                )
-            }
-        }
+        let d = self.source.descriptor();
+        (
+            d.kind,
+            d.required_format,
+            d.tenant_id.as_deref(),
+            &d.storage_binding,
+        )
     }
 
     /// Return the descriptor's format after verifying the retained physical binding.
@@ -121,6 +95,9 @@ impl OpeningAuthority<'_> {
         tenant: &str,
     ) -> anyhow::Result<()> {
         let required_format = self.bound_descriptor_format(backing, db, tenant)?;
+        if self.require_native && required_format == 14 {
+            return Err(format14_removed_error());
+        }
         if !matches!(required_format, 14 | 15) {
             return Err(ReviewAuthorityFailure::Required.into());
         }
@@ -130,35 +107,17 @@ impl OpeningAuthority<'_> {
     fn verify(&self, backing: &StoreStorage, db: &Connection, tenant: &str) -> anyhow::Result<()> {
         self.physical(backing, db, tenant)?;
         let format: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        require(match self {
-            Self::Maintenance(token) => match token.descriptor().required_format {
-                14 => matches!(format, 13 | 14),
-                15 => matches!(format, 14 | 15),
-                _ => false,
-            },
-            Self::Startup { source, .. } => {
-                matches!(format, 14 | 15)
-                    && u32::try_from(format).ok() == Some(source.descriptor().required_format)
-            }
-        })?;
-        let in_place_anchor = match self {
-            Self::Maintenance(token) => token.in_place_anchor()?,
-            Self::Startup { .. } => None,
-        };
-        verify_store_contents(db, tenant, in_place_anchor.is_some())?;
-        match self {
-            Self::Maintenance(_) => {
-                return Err(offline_migration_removed_error());
-            }
-            Self::Startup {
-                source,
-                require_native,
-            } => {
-                verified_startup_snapshot(db, backing, tenant, source, *require_native)?;
-                // An existing incarnation may belong to a previous process.
-                // Only retain(), under WRITE, requires this owner's incarnation.
-            }
+        if self.require_native && format == 14 {
+            return Err(format14_removed_error());
         }
+        require(
+            matches!(format, 14 | 15)
+                && u32::try_from(format).ok() == Some(self.source.descriptor().required_format),
+        )?;
+        verify_store_contents(db, tenant)?;
+        verified_startup_snapshot(db, backing, tenant, self.source, self.require_native)?;
+        // An existing incarnation may belong to a previous process.
+        // Only retain(), under WRITE, requires this owner's incarnation.
         self.physical(backing, db, tenant)
     }
 }
@@ -330,13 +289,10 @@ fn probe_review<T>(
     observe: impl FnOnce(&Transaction<'_>, Option<&authority::AuthoritySnapshot>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     if let Some(limits) = native16_limits {
-        let OpeningAuthority::Startup {
-            source,
-            require_native: true,
-        } = authority
-        else {
+        if !authority.require_native {
             return Err(ReviewAuthorityFailure::Required.into());
-        };
+        }
+        let source = authority.source;
         let cold = ColdNative16Main::observe(backing, source, tenant)?;
         let result = (|| {
             let probe = Connection::open_with_flags(
@@ -418,7 +374,7 @@ fn verify_native16_snapshot(
     limits: Source16EgressLimitsV1,
     for_incarnation_write: bool,
 ) -> anyhow::Result<authority::AuthoritySnapshot> {
-    let authority = OpeningAuthority::Startup {
+    let authority = OpeningAuthority {
         source,
         require_native: true,
     };
@@ -478,6 +434,9 @@ fn open_review(
     anyhow::ensure!(max_events <= i64::MAX as u64, "invalid audit capacity");
     authority.check()?;
     let (kind, format, ..) = authority.descriptor_fields();
+    if authority.require_native && format == 14 {
+        return Err(format14_removed_error());
+    }
     Store::validate_review_startup_profile(kind, format, None)?;
     let (backing, _initialization) = StoreStorage::open_existing(path)?;
     probe_review(&backing, tenant, &authority, None, |_, _| Ok(()))?;
@@ -761,7 +720,7 @@ fn require_current_incarnation(db: &Connection, source: &OwnedSourceToken) -> an
 
 impl ReviewStoreStartup {
     fn authority(&self) -> OpeningAuthority<'_> {
-        OpeningAuthority::Startup {
+        OpeningAuthority {
             source: &self.source,
             require_native: self.require_native,
         }
@@ -1056,30 +1015,7 @@ impl ReviewStoreStartup {
 }
 
 impl Store {
-    /// Confirm the committed E1 genesis on the exact maintenance source.
-    /// Reuse the read-write maintenance opener and its Immediate transaction.
-    /// Opening may change SQLite journal state or recover or create sidecars.
-    /// Confirmation does not install the schema or append an audit event.
-    // Closed Review startup egress confirmation target; production wiring pending.
-    #[allow(dead_code)]
-    pub(crate) fn confirm_egress_format15(
-        token: &HumanMaintenanceSourceToken,
-        redactor: Redactor,
-        max_events: u64,
-        backup_path: &Path,
-        limits: &egress::EgressStoreLimitsV1,
-    ) -> anyhow::Result<AuthorityReceiptV1> {
-        Self::confirm_egress_format15_with(
-            token,
-            redactor,
-            max_events,
-            backup_path,
-            limits,
-            |_, receipt| Ok(receipt),
-        )
-    }
-
-    /// Observe the proven backup and replayed genesis while the new writer is held.
+    /// Unconstructible fail-closed shim; offline egress migration was removed in V1.
     pub(crate) fn confirm_egress_format15_with<T>(
         _token: &HumanMaintenanceSourceToken,
         _redactor: Redactor,
@@ -1185,7 +1121,7 @@ impl Store {
             Option<&authority::AuthoritySnapshot>,
         ) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let authority = OpeningAuthority::Startup {
+        let authority = OpeningAuthority {
             source,
             require_native: true,
         };
@@ -1227,9 +1163,6 @@ impl Store {
         source: &OwnedSourceToken,
         require_native: bool,
     ) -> anyhow::Result<ReviewStoreStartup> {
-        if require_native && source.descriptor().required_format == 14 {
-            return Err(format14_removed_error());
-        }
         Self::open_review_startup_with_preparation(
             path,
             tenant_id,
@@ -1250,10 +1183,14 @@ impl Store {
         require_native: bool,
         preparation: Option<&OwnedStartupPreparation>,
     ) -> anyhow::Result<ReviewStoreStartup> {
-        let authority = OpeningAuthority::Startup {
+        let authority = OpeningAuthority {
             source,
             require_native,
         };
+        authority.check()?;
+        if require_native && source.descriptor().required_format == 14 {
+            return Err(format14_removed_error());
+        }
         let Some(preparation) = preparation else {
             let store = open_review(path, tenant_id, redactor, max_events, authority)?;
             source.revalidate_authority()?;

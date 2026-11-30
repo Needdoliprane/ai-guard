@@ -1043,63 +1043,6 @@ impl Store {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-#[test]
-fn sqlite_projection_refuses_a_different_event_sequence_for_the_same_snapshot() -> anyhow::Result<()>
-{
-    let db = Connection::open_in_memory()?;
-    db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE events(seq INTEGER PRIMARY KEY);")?;
-    for (_, _, sql) in SCHEMA {
-        db.execute_batch(sql)?;
-    }
-    db.execute("INSERT INTO events(seq) VALUES(1),(2)", [])?;
-
-    let command = crate::control::review_binding::tests::provision();
-    let change = BindingChangeV1::Provision { command };
-    let snapshot = transition(None, &change)?;
-    let record = BindingRecordV1 {
-        version: 1,
-        authority_source_id: "11000000-0000-4000-8000-000000000020".into(),
-        owner_incarnation: "11000000-0000-4000-8000-000000000021".into(),
-        input_hash: change.input_hash()?,
-        previous_revision: change.expected_revision(),
-        change,
-        snapshot,
-    };
-    let mut event = Event::new(record.change.kind());
-    event.id = record.change.operation_id().into();
-    event.source = "gateway".into();
-    event.provenance = "observed".into();
-    event.coverage = "native".into();
-    event.data = serde_json::to_value(&record)?;
-    let stored = StoredEvent {
-        seq: 2,
-        received_at: event.timestamp.clone(),
-        prev_hash: "a".repeat(64),
-        hash: "b".repeat(64),
-        event,
-    };
-    let mut projection = Projection::default();
-    projection.observe(&stored, &record.snapshot.binding.tenant_id)?;
-    write_snapshot(&db, &record.snapshot, stored.seq, None)?;
-    verify_rows(&db, &projection)?;
-
-    // The foreign key still refers to an existing event. All other columns match.
-    assert_eq!(
-        db.execute("UPDATE runner_review_bindings SET last_event_seq=1", [])?,
-        1
-    );
-    let error = verify_rows(&db, &projection).expect_err("the last event must match the replay");
-    assert_eq!(
-        error.downcast_ref::<ReviewBindingFailureV1>(),
-        Some(&ReviewBindingFailureV1::Integrity)
-    );
-    Ok(())
-}
-
 /// Validate the owned review authority and binding histories together with
 /// their shared source, namespace, and tenant. Exact SQLite DDL and inherited
 /// catalog replays remain the parent's responsibility.
@@ -1182,6 +1125,63 @@ fn validate_binding_source_history(
             _ => return Err(ReviewAuthorityFailure::Mismatch.into()),
         }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+#[test]
+fn sqlite_projection_refuses_a_different_event_sequence_for_the_same_snapshot() -> anyhow::Result<()>
+{
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE events(seq INTEGER PRIMARY KEY);")?;
+    for (_, _, sql) in SCHEMA {
+        db.execute_batch(sql)?;
+    }
+    db.execute("INSERT INTO events(seq) VALUES(1),(2)", [])?;
+
+    let command = crate::control::review_binding::tests::provision();
+    let change = BindingChangeV1::Provision { command };
+    let snapshot = transition(None, &change)?;
+    let record = BindingRecordV1 {
+        version: 1,
+        authority_source_id: "11000000-0000-4000-8000-000000000020".into(),
+        owner_incarnation: "11000000-0000-4000-8000-000000000021".into(),
+        input_hash: change.input_hash()?,
+        previous_revision: change.expected_revision(),
+        change,
+        snapshot,
+    };
+    let mut event = Event::new(record.change.kind());
+    event.id = record.change.operation_id().into();
+    event.source = "gateway".into();
+    event.provenance = "observed".into();
+    event.coverage = "native".into();
+    event.data = serde_json::to_value(&record)?;
+    let stored = StoredEvent {
+        seq: 2,
+        received_at: event.timestamp.clone(),
+        prev_hash: "a".repeat(64),
+        hash: "b".repeat(64),
+        event,
+    };
+    let mut projection = Projection::default();
+    projection.observe(&stored, &record.snapshot.binding.tenant_id)?;
+    write_snapshot(&db, &record.snapshot, stored.seq, None)?;
+    verify_rows(&db, &projection)?;
+
+    // The foreign key still refers to an existing event. All other columns match.
+    assert_eq!(
+        db.execute("UPDATE runner_review_bindings SET last_event_seq=1", [])?,
+        1
+    );
+    let error = verify_rows(&db, &projection).expect_err("the last event must match the replay");
+    assert_eq!(
+        error.downcast_ref::<ReviewBindingFailureV1>(),
+        Some(&ReviewBindingFailureV1::Integrity)
+    );
     Ok(())
 }
 

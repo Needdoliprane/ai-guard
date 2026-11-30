@@ -250,6 +250,8 @@ pub mod retention;
 pub mod signed_checkpoint;
 mod storage;
 use storage::{InitializationGuard, StoreStorage};
+#[cfg(all(test, unix))]
+mod owned_session_tests;
 #[cfg(test)]
 mod resource_tests;
 

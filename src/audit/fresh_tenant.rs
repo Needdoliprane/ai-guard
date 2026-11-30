@@ -509,7 +509,7 @@ impl Store {
         egress::initialize_fresh(self, &tx, &origin, &clock)?;
         match profile {
             FreshTenantProfile::Store15 => {
-                review_startup::verify_store_contents(&tx, &self.tenant_id, false)?;
+                review_startup::verify_store_contents(&tx, &self.tenant_id)?;
             }
             FreshTenantProfile::Store16(limits) => {
                 validate_native16_catalog(&tx)?;
