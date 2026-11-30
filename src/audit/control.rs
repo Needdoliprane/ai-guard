@@ -308,12 +308,13 @@ pub(super) fn validate_checked(
     if let Some(access) = source_access
         && access.source().descriptor().required_format == 16
     {
-        let (seq, hash): (i64, String) = tx.query_row(
-            "SELECT genesis_seq,genesis_hash FROM egress_flow_meta WHERE singleton=1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let genesis = AuthorityReceiptV1 { seq, hash };
+        let (creation, first) =
+            fresh_tenant::read_creation(tx)?.context("missing native format16 creation record")?;
+        let fresh_tenant::FreshTenantProfile::Store16(limits) = creation.profile else {
+            anyhow::bail!("format16 differs from the initial tenant profile");
+        };
+        let genesis = fresh_tenant::flow_genesis::verify_prefix(tx, &first, limits)?;
+        control16_catalog::suffix::verify_inactive_activity(tx, &genesis, limits)?;
         return verify_native16_projection_rows(tx, &genesis);
     }
     validate(tx)

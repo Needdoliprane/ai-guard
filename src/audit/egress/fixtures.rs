@@ -328,6 +328,18 @@ impl Fixture {
             PrincipalRefV1,
         };
         let base = BaseFixture::new(&["A", "B"]);
+        for (index, store) in base.stores.iter().enumerate() {
+            if !store.human_rights_installed().unwrap() {
+                store
+                    .migrate_human_rights_v2(
+                        &base
+                            .root
+                            .path()
+                            .join(format!("fixture-before-rights-{index}.sqlite")),
+                    )
+                    .unwrap();
+            }
+        }
         let anchors = base.migrate_all();
         migrate15(&base, &limits);
         let owner = base.owner(&anchors, "active15.json", 15);
@@ -2643,8 +2655,8 @@ impl Store {
         let bundle =
             HumanOwnedStartupBundle::open(owned_control_startup_request(&base, &closure, manifest))
                 .unwrap();
-        let operator_a_token = "aig_h1_synthetic_operator_a_000000000000000000000000".to_owned();
-        let operator_b_token = "aig_h1_synthetic_operator_b_000000000000000000000000".to_owned();
+        let operator_a_token = crate::identity::generate_local_credential().unwrap();
+        let operator_b_token = crate::identity::generate_local_credential().unwrap();
         let operator_a_membership = provision_fixture_operator(
             &bundle,
             0,

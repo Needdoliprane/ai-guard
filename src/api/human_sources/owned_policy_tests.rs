@@ -409,7 +409,7 @@ async fn owned_policy_replace_reaches_real_e1_after_nominative_identity() {
     assert_eq!(value["event_seq"], sequence);
     assert_eq!(value["event_hash"], hash);
     assert_eq!(kind, "control.egress_policy.replaced");
-    assert_eq!(actor_kind, "operator");
+    assert_eq!(actor_kind, "nominative_operator");
     let held: (i64, i64) = db
         .query_row(
             "SELECT events,bytes FROM egress_policy_reservations WHERE scope_kind='tenant' AND scope_id=''",
@@ -719,10 +719,8 @@ async fn revoked_operator_membership_cannot_mutate_egress_policy() {
     membership.revision += 1;
     {
         let epoch = owned.owner.try_write_epoch().unwrap();
-        state.tenants[a]
-            .store
-            .sqlite()
-            .unwrap()
+        let store = state.tenants[a].store.sqlite().unwrap();
+        store
             .mutate_identity_scoped(
                 &epoch,
                 &owned.sources[a],
@@ -740,6 +738,9 @@ async fn revoked_operator_membership_cannot_mutate_egress_policy() {
                 },
             )
             .unwrap();
+        let access = crate::audit::HumanSourceAccess::write(&epoch, &owned.sources[a]).unwrap();
+        let next = store.modern_discovery_generation(&access).unwrap();
+        owned.discovery_generations[a].store(Arc::new(next));
     }
     let before = policy_snapshot(&state);
     // Old context is now revoked (403) because authorization_revision advanced.
@@ -873,11 +874,18 @@ async fn native_store16_owned_gateway_serves_nominative_integrity_and_egress_pol
         .to_owned();
 
     let open_store16_gateway = || -> GatewayState {
-        let dir = Directory::open_existing(&root).unwrap();
+        let manifest_dir =
+            Directory::open_existing(installation.manifest.parent().unwrap()).unwrap();
+        let registry_dir =
+            Directory::open_existing(installation.registry.parent().unwrap()).unwrap();
         let manifest_name = installation.manifest.file_name().unwrap().to_str().unwrap();
         let registry_name = installation.registry.file_name().unwrap().to_str().unwrap();
-        let manifest = dir.read_private_file(manifest_name, 65_536).unwrap();
-        let registry = dir.read_private_file(registry_name, 65_536).unwrap();
+        let manifest = manifest_dir
+            .read_private_file(manifest_name, 65_536)
+            .unwrap();
+        let registry = registry_dir
+            .read_private_file(registry_name, 65_536)
+            .unwrap();
         let closure: HumanAuthorityClosureV1 = serde_json::from_slice(manifest.bytes()).unwrap();
         assert_eq!(closure.sources.len(), 1);
         assert_eq!(closure.sources[0].required_format, 16);
@@ -1105,4 +1113,213 @@ async fn native_store16_owned_gateway_serves_nominative_integrity_and_egress_pol
     .unwrap();
     assert_eq!(integrity["valid"], true);
     policy_drain(&reopened).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_store16_tampered_e2_table_or_event_refuses_checked_transaction() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    for inject_event in [false, true] {
+        let temp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root = temp.path().join("store16-tamper");
+        let limits = Source16EgressLimitsV1 {
+            max_open_flows: 4,
+            max_retained_flows: 16,
+        };
+        let mut capabilities: std::collections::BTreeSet<_> =
+            HumanCapabilityV1::DEFAULT_INITIAL_OPERATOR.into();
+        capabilities.insert(HumanCapabilityV1::ApproveEgress);
+        let installation = initialize_fresh_owned_sqlite_with_profile(
+            &root,
+            "A",
+            10_000,
+            FreshTenantProfile::Store16(limits),
+            Some(InitialOwnedOperator {
+                name: "Store16 Operator",
+                organization: "store16-org",
+                capabilities,
+            }),
+            |registry, _rev| Ok(registry.digest().to_owned()),
+        )
+        .unwrap();
+        let operator = std::fs::read_to_string(
+            &installation
+                .initial_operator
+                .as_ref()
+                .unwrap()
+                .credential_file,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let manifest_dir =
+            Directory::open_existing(installation.manifest.parent().unwrap()).unwrap();
+        let registry_dir =
+            Directory::open_existing(installation.registry.parent().unwrap()).unwrap();
+        let manifest = manifest_dir
+            .read_private_file(
+                installation.manifest.file_name().unwrap().to_str().unwrap(),
+                65_536,
+            )
+            .unwrap();
+        let registry = registry_dir
+            .read_private_file(
+                installation.registry.file_name().unwrap().to_str().unwrap(),
+                65_536,
+            )
+            .unwrap();
+        let closure: HumanAuthorityClosureV1 = serde_json::from_slice(manifest.bytes()).unwrap();
+        let source_id = closure.sources[0].source_id;
+        let configuration = HumanSourcesConfigurationV1::new(
+            closure.sources.clone(),
+            closure.configuration.clone(),
+            vec![(HumanConfigurationFileKindV1::ControlConfiguration, registry)],
+        )
+        .unwrap();
+        let capacity = AuditCapacityPolicyV1::resolved(10_000);
+        let request = HumanOwnedStartupRequest {
+            manifest,
+            configuration,
+            sources: BTreeMap::from([(
+                source_id,
+                HumanOwnedSourceOptions::TenantStore {
+                    redactor: Redactor::new(vec![]),
+                    max_events: 10_000,
+                    workload: WorkloadAuditPolicyV1::resolved(10_000, &capacity),
+                    capacity,
+                    retention: Default::default(),
+                },
+            )]),
+        };
+        let bundle = HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+            request,
+            &BTreeMap::from([(source_id, limits)]),
+        )
+        .unwrap();
+        let state = GatewayState::for_owned_human_sources(
+            bundle,
+            Policy::default(),
+            None,
+            Redactor::new(vec![]),
+        )
+        .unwrap();
+        let (admin_ctx, _) = resolve_contexts(&state, &operator, "A").await;
+
+        // Positive control before external tamper.
+        let resp = gateway_router(state.clone())
+            .oneshot(
+                axum::http::Request::get(INTEGRITY)
+                    .header("authorization", format!("Bearer {operator}"))
+                    .header("x-aiguard-context", &admin_ctx)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+
+        // External SQLite connection tampers with the live Store16 so data_version advances.
+        let mut ext = rusqlite::Connection::open_with_flags(
+            root.join("events.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        let tx = ext.transaction().unwrap();
+        if !inject_event {
+            // Case A: inject an unbacked row into one of the 9 non-meta E2 projection tables.
+            tx.execute(
+                "INSERT INTO egress_native_clock_floors(
+                    source_id,broker_id,incarnation_id,worker_id,attempt_id,arm_id,
+                    boot_id,method,continuous_ns,event_seq
+                 ) SELECT 's','b','i','w','a','r','boot','monotonic','1',MAX(seq) FROM events",
+                [],
+            )
+            .unwrap();
+        } else {
+            // Case B: append a hash-chained post-genesis E2 event with valid floor and quota.
+            let (prev_seq, prev_hash, prev_floor): (i64, String, String) = tx
+                .query_row(
+                    "SELECT e.seq,e.hash,f.max_received_at
+                     FROM events e JOIN audit_time_floors f ON f.event_seq=e.seq
+                     ORDER BY e.seq DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            let next_seq = prev_seq + 1;
+            let mut event = crate::model::Event::new("control.egress_context.refused");
+            event.timestamp = prev_floor.clone();
+            let payload = serde_json::to_string(&event).unwrap();
+            let mut hasher = Sha256::new();
+            hasher.update(b"agentsandbox:audit:v1\0");
+            hasher.update(next_seq.to_be_bytes());
+            for part in [prev_floor.as_str(), prev_hash.as_str(), payload.as_str()] {
+                hasher.update(part.as_bytes());
+                hasher.update([0]);
+            }
+            let hash = hex::encode(hasher.finalize());
+            tx.execute(
+                "INSERT INTO events(seq,received_at,prev_hash,hash,payload,id,kind,agent_id,sandbox_id,project_id,decision)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,NULL,NULL,NULL)",
+                rusqlite::params![
+                    next_seq,
+                    prev_floor,
+                    prev_hash,
+                    hash,
+                    payload,
+                    event.id,
+                    event.kind
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO audit_time_floors(event_seq,max_received_at) VALUES(?1,?2)",
+                rusqlite::params![next_seq, prev_floor],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE quota SET bytes=bytes+?1 WHERE id=1",
+                [payload.len() as i64],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(ext);
+
+        // Next checked Store16 transaction must fail closed (503) and latch the store unhealthy.
+        let resp = gateway_router(state.clone())
+            .oneshot(
+                axum::http::Request::get(INTEGRITY)
+                    .header("authorization", format!("Bearer {operator}"))
+                    .header("x-aiguard-context", &admin_ctx)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            503,
+            "tampered Store16 (inject_event={inject_event}) must refuse checked reads"
+        );
+        assert!(
+            !state.tenants[0].store.sqlite().unwrap().healthy(),
+            "tampered Store16 (inject_event={inject_event}) must latch unhealthy"
+        );
+        let (status, _) = policy_call(
+            &state,
+            "POST",
+            INSPECT,
+            &operator,
+            Some(&admin_ctx),
+            json!({"version": 1, "selector": {"kind": "tenant"}}),
+        )
+        .await;
+        assert_eq!(status, 503);
+        policy_drain(&state).await;
+    }
 }

@@ -304,6 +304,14 @@ const SOURCE16_EGRESS_PREFIXES: [&str; 3] = [
     "control.egress_context.",
 ];
 
+fn is_reserved_source16_egress_kind(kind: &str) -> bool {
+    SOURCE16_EGRESS_PREFIXES.iter().any(|prefix| {
+        kind.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            || kind.eq_ignore_ascii_case(prefix.trim_end_matches('.'))
+    })
+}
+
 #[derive(Debug)]
 struct ReservedSource16Event;
 
@@ -2033,20 +2041,42 @@ impl Store {
             admission.check_event(tx, &event)?;
         }
         let schema = if physical_schema == 16 {
-            // Outside creation, only the verified startup CAS can finance an incarnation.
+            // Outside startup CAS incarnation and initial native genesis
+            // creation, only a retained owned Store16 with verified native
+            // backing, durable incarnation, inactive E2, and a non-E2 event
+            // kind may append on the inherited Store15 path.
             if !matches!(&class, capacity::Class::OwnedIncarnation(_)) {
-                anyhow::ensure!(
-                    self.backing.created_here()
-                        && tx.query_row(
-                            "SELECT NOT (EXISTS(SELECT 1 FROM egress_flow_meta)
-                        OR EXISTS(SELECT 1 FROM egress_channel_meta)
-                        OR EXISTS(SELECT 1 FROM egress_flow_reservations)
-                        OR EXISTS(SELECT 1 FROM egress_channel_reservations))",
-                            [],
-                            |row| row.get::<_, bool>(0),
-                        )?,
-                    "format16 append requires an unserved native genesis"
-                );
+                let unserved_genesis = self.backing.created_here()
+                    && tx.query_row(
+                        "SELECT NOT (EXISTS(SELECT 1 FROM egress_flow_meta)
+                    OR EXISTS(SELECT 1 FROM egress_channel_meta)
+                    OR EXISTS(SELECT 1 FROM egress_flow_reservations)
+                    OR EXISTS(SELECT 1 FROM egress_channel_reservations))",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                if !unserved_genesis {
+                    anyhow::ensure!(
+                        self.review_authority.is_some(),
+                        "format16 append requires an unserved native genesis"
+                    );
+                    anyhow::ensure!(
+                        !is_reserved_source16_egress_kind(&event.kind),
+                        ReservedSource16Event
+                    );
+                    let (creation, first) = fresh_tenant::read_creation(tx)?
+                        .context("missing native format16 creation record")?;
+                    let fresh_tenant::FreshTenantProfile::Store16(limits) = creation.profile else {
+                        anyhow::bail!("format16 differs from the initial tenant profile");
+                    };
+                    fresh_tenant::verify_backing(tx, &self.backing)?;
+                    let genesis = fresh_tenant::flow_genesis::verify_prefix(tx, &first, limits)?;
+                    anyhow::ensure!(
+                        review_authority::replay(tx)?.incarnation_revision() > 0,
+                        "served format16 append requires a durable owned incarnation"
+                    );
+                    control16_catalog::suffix::verify_inactive_activity(tx, &genesis, limits)?;
+                }
             }
             fresh_tenant::inherited_format(tx)?
         } else {

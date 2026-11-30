@@ -129,6 +129,22 @@ pub(in crate::audit) fn verify_owned_incarnation_suffix(
     )
 }
 
+/// Enforce the inactive-E2 invariant (no post-genesis E2 events and all nine
+/// non-meta E2 projection tables empty), preserving E1 validation precedence
+/// when rejected E2 activity is present.
+pub(in crate::audit) fn verify_inactive_activity(
+    tx: &Transaction<'_>,
+    genesis: &AuthorityReceiptV1,
+    limits: Source16EgressLimitsV1,
+) -> anyhow::Result<()> {
+    if let Err(refusal) = verify_activity(tx, genesis, limits) {
+        // Keep the E1 validation and its refusal precedence for rejected E2 histories.
+        egress::validate(tx)?;
+        return Err(refusal);
+    }
+    Ok(())
+}
+
 fn verify_inactive_with(
     tx: &Transaction<'_>,
     limits: Source16EgressLimitsV1,
@@ -136,11 +152,7 @@ fn verify_inactive_with(
     inherited: impl FnOnce(&Transaction<'_>, &AuthorityReceiptV1) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let genesis = verified_audit_prefix_with(tx, limits, source_first)?;
-    if let Err(refusal) = verify_activity(tx, &genesis, limits) {
-        // Keep the E1 validation and its refusal precedence for rejected E2 histories.
-        egress::validate(tx)?;
-        return Err(refusal);
-    }
+    verify_inactive_activity(tx, &genesis, limits)?;
     // The inherited replay includes E1. The catalogue and chain were verified above.
     inherited(tx, &genesis)
 }

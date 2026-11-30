@@ -515,7 +515,15 @@ fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<Verified
     })?;
     if let Some(owned) = &state.owned_human {
         if !crate::identity::local_credential_format(token) {
-            return Err(super::human_sources::unavailable());
+            if owned.owner.closure().configuration.oidc.is_some() {
+                return Err(super::human_sources::unavailable());
+            }
+            return Err(failure(
+                StatusCode::UNAUTHORIZED,
+                "credential_invalid",
+                "The credential is not a local human credential.",
+                "authenticate",
+            ));
         }
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let source = owned.source(&digest)?.ok_or_else(|| {

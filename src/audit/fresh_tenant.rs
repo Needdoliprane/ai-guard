@@ -53,7 +53,7 @@ pub(super) struct TenantCreationV1 {
     tenant_id: String,
     storage_binding_digest: String,
     #[serde(default, skip_serializing_if = "FreshTenantProfile::is_store15")]
-    profile: FreshTenantProfile,
+    pub(in crate::audit) profile: FreshTenantProfile,
 }
 
 impl TenantCreationV1 {
@@ -134,7 +134,7 @@ impl FreshTenantOrigin {
     }
 }
 
-fn read_creation(
+pub(in crate::audit) fn read_creation(
     db: &Connection,
 ) -> anyhow::Result<Option<(TenantCreationV1, AuthorityReceiptV1)>> {
     let (_, first) = super::control::verified_genesis(db)?;

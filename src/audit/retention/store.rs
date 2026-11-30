@@ -195,12 +195,12 @@ impl OwnedAuditIntegrity {
     pub(crate) fn checked_retention(&self) -> anyhow::Result<(&str, &RetentionLedgerV1)> {
         crate::tenancy::validate_tenant_id(&self.tenant_id)?;
         crate::control::hash(&self.integrity.head_hash).context("invalid owned audit head hash")?;
-        anyhow::ensure!(
-            uuid::Uuid::parse_str(&self.read_receipt.request_id).is_ok()
-                && !self.read_receipt.audit_event_id.is_empty()
-                && !self.read_receipt.received_at.is_empty(),
-            "owned audit integrity report has an invalid read receipt"
-        );
+        crate::broker_registry::registry_uuid(&self.read_receipt.request_id)
+            .context("owned audit integrity report has an invalid read receipt request_id")?;
+        crate::broker_registry::registry_uuid(&self.read_receipt.audit_event_id)
+            .context("owned audit integrity report has an invalid read receipt audit_event_id")?;
+        parse_time(&self.read_receipt.received_at)
+            .context("owned audit integrity report has an invalid read receipt received_at")?;
         let reclaimed = u64::try_from(self.retention.reclaimed_events)?;
         let stored = u64::try_from(self.stored_events)?;
         anyhow::ensure!(
