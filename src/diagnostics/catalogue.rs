@@ -668,7 +668,7 @@ catalogue! {
         axis: Tenants, status: Error, basis: Inferred,
         consumer: "agentsandbox gateway",
         message: "A tenant entry has a missing or empty store reference or key file reference.",
-        action: "Write the references of each listed tenant: its store and, except for an owned MySQL tenant, its two key files.",
+        action: "Write the references of each listed tenant: its store and, when using legacy technical tokens instead of owned nominative identities, both non-empty key files.",
         commands: &[product(&["gateway"], &[])],
     }
     RegistryStorageInvalid = "registry.storage_invalid" {

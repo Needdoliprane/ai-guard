@@ -1,10 +1,10 @@
 // Closed validator for the native owned broker registry wire profile (`human_broker_registry_owned_v1`).
 // Validates every field, instant and checkpoint before exposing rows; never infers runtime facts.
-import { HumanContractError, authorizationVersion, brokerAuthorityId, brokerRevision, brokerUuid, object, opaque, pageLimit } from "./human-model.ts";
+import { HumanContractError, OWNED_BROKER_PROFILE, authorizationVersion, brokerAuthorityId, brokerRevision, brokerUuid, object, opaque, pageLimit } from "./human-model.ts";
 import type { HumanBroker, HumanBrokerPage, HumanOwnedBrokerCheckpoint } from "./human-model.ts";
 import { formatDate } from "./format.ts";
 
-export const OWNED_BROKER_PROFILE = "human_broker_registry_owned_v1" as const;
+export { OWNED_BROKER_PROFILE };
 export const OWNED_BROKER_PAGE_BYTES = 256 * 1024;
 const cursorPattern = /^[0-9a-f]{1082}$/;
 function requireContract(condition: unknown): asserts condition { if (!condition) throw new HumanContractError(); }

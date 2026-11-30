@@ -966,7 +966,7 @@ One code has one status, one axis and one basis. Some codes have a second messag
 | `registry.empty` | `error` | `tenants` | `inferred` | The registry declares no tenant. |
 | `registry.tenant_id_invalid` | `error` | `tenants` | `observed` | A tenant identifier is refused by the product validator. |
 | `registry.tenant_id_duplicate` | `error` | `tenants` | `inferred` | A tenant identifier appears more than once. |
-| `registry.reference_empty` | `error` | `tenants` | `inferred` | A tenant has a missing or empty store or key file reference. An owned MySQL tenant has no key file reference. |
+| `registry.reference_empty` | `error` | `tenants` | `inferred` | A tenant has a missing or empty store or key file reference. Owned tenants (SQLite and MySQL) omit both key file references; partial or empty key file references are refused. |
 | `registry.storage_invalid` | `error` | `tenants` | `observed` | A tenant must declare exactly one storage selector: `data` or a valid `storage` profile. Correct the registry supplied with `--tenants-file`. |
 | `registry.mysql_unavailable` | `error` | `tenants` | `observed` | This gateway cannot serve the declared MySQL profile. Keep the destination in the registry supplied with `--tenants-file` and use a gateway that supports the profile. |
 | `registry.mysql_owned_unavailable` | `error` | `tenants` | `observed` | The tenant selects a MySQL owned source and this gateway was built without MySQL storage. Keep the configured source and use a gateway built with MySQL storage. |

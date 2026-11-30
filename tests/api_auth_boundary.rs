@@ -395,21 +395,64 @@ struct GatewayChild {
 }
 
 async fn start_gateway_child(directory: &tempfile::TempDir) -> GatewayChild {
-    let runner = "r".repeat(48);
-    let viewer = "v".repeat(48);
-    let runner_file = directory.path().join("runner-token");
-    let viewer_file = directory.path().join("viewer-token");
-    std::fs::write(&runner_file, runner).unwrap();
-    std::fs::write(&viewer_file, viewer).unwrap();
-    let database = directory.path().join("gateway.sqlite");
+    let installation_dir = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("installation");
+    let init = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
+            .env_clear()
+            .args([
+                "human-sources",
+                "initialize-native",
+                "--tenant-id",
+                "tenant-a",
+                "--initial-operator-name",
+                "Fixture Operator",
+                "--initial-operator-organization",
+                "fixture",
+                "--output-dir",
+            ])
+            .arg(&installation_dir)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("native initialization timed out")
+    .unwrap();
+    assert!(
+        init.status.success(),
+        "native initialization failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let installation: serde_json::Value = serde_json::from_slice(&init.stdout).unwrap();
+    let tenants_file = installation["tenants_file"].as_str().unwrap();
+    let manifest = installation["human_sources_manifest"].as_str().unwrap();
+    let revision = installation["human_control_config_revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
     let policy = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json");
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-        .args(["gateway", "--listen", "127.0.0.1:0", "--data"])
-        .arg(database)
-        .arg("--runner-token-file")
-        .arg(runner_file)
-        .arg("--viewer-token-file")
-        .arg(viewer_file)
+        .env_clear()
+        .args([
+            "gateway",
+            "--listen",
+            "127.0.0.1:0",
+            "--human-source-mode",
+            "owned_sources",
+            "--jev-backend",
+            "rust-rules",
+            "--tenants-file",
+            tenants_file,
+            "--human-sources-manifest",
+            manifest,
+            "--human-control-config-revision",
+            &revision,
+        ])
         .arg("--policy")
         .arg(policy)
         .stdin(std::process::Stdio::null())
@@ -420,7 +463,7 @@ async fn start_gateway_child(directory: &tempfile::TempDir) -> GatewayChild {
         .unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(5), stderr.read_line(&mut line))
+    let read = tokio::time::timeout(Duration::from_secs(15), stderr.read_line(&mut line))
         .await
         .expect("gateway child startup timed out")
         .unwrap();
@@ -450,7 +493,7 @@ async fn real_tcp_missing_bearer_gets_401_before_client_sends_declared_body() {
             .unwrap();
     socket
         .write_all(
-            b"POST /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n",
+            b"POST /api/v1/human/owned/admin/grants HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();

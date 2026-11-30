@@ -213,3 +213,36 @@ test("owned: le refus et le retrait du droit workers ne laissent aucune ancienne
     assert.ok(!calls.some((path) => path.startsWith("/api/v1/human/federation/")));
   } finally { detailHeld.resolve(); errorBodyHeld.resolve(); store?.close(); client.close(); }
 });
+
+test("owned: un profil broker_registry indisponible n’émet aucune requête et expose un état indisponible explicite", async () => {
+  const calls = [];
+  const unavailableFrame = () => {
+    const value = frame();
+    value.read_profiles = { broker_registry: "unavailable", worker_registry: "unavailable" };
+    value.contexts[0].operations = value.contexts[0].operations.map((entry) =>
+      entry.operation === "brokers_read" ? { ...entry, availability: "profile_unavailable" } : entry);
+    return value;
+  };
+  let store;
+  const client = new HumanApiClient("private-human-bearer-123456789", { onAuthentication: () => store?.close(), onContextInvalidated: () => store?.close() },
+    async (path) => {
+      calls.push(path);
+      if (path.endsWith("/identity")) return Response.json(unavailableFrame());
+      if (path.startsWith("/api/v1/human/resources?")) return Response.json(resourcesPage([sessionResource(1)]));
+      throw new Error(`unexpected ${path}`);
+    });
+  try {
+    await client.identity(); const context = client.selectContext(contextId);
+    const access = supervisionAccess(context);
+    assert.equal(access.brokers, false); assert.equal(access.brokersUnavailable, true);
+    assert.equal(access.workers, false); assert.equal(access.workersUnavailable, true);
+    assert.equal(access.any, true);
+    await assert.rejects(client.brokers(), (e) => e.code === "read_profile_unavailable");
+    store = new SupervisionStore(client, context, clock(), () => {});
+    await store.open();
+    assert.deepEqual(calls, ["/api/v1/human/identity", resourcesRoute]);
+    assert.equal(store.state.brokers.phase, "unavailable"); assert.equal(store.state.brokers.value, null);
+    assert.equal(store.state.workers.phase, "unavailable"); assert.equal(store.state.workers.value, null);
+    assert.equal(store.state.autoPaused, "not_granted");
+  } finally { store?.close(); client.close(); }
+});

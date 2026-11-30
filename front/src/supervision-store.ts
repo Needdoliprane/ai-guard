@@ -62,6 +62,8 @@ export function sessionAnnouncement(read: SessionRead | null): string | null {
 const source = <T>(granted: boolean): Source<T> => ({ phase: granted ? "idle" : "not_granted", value: null, loadedAt: null, stale: false, busy: false, error: null });
 const workerSource = (access: SupervisionAccess): Source<WorkerWindow> => ({ ...source<WorkerWindow>(access.workers),
   ...(access.workersUnavailable ? { phase: "unavailable" as const } : {}) });
+const brokerSource = (access: SupervisionAccess): Source<BrokerWindow> => ({ ...source<BrokerWindow>(access.brokers),
+  ...(access.brokersUnavailable ? { phase: "unavailable" as const } : {}) });
 const contextCodes = ["context_required", "context_invalid", "context_expired", "context_revoked"];
 
 export function sourceError(error: unknown): SourceError {
@@ -105,7 +107,7 @@ export class SupervisionStore {
     this.#reads = reads; this.#clock = clock; this.#onChange = onChange; this.#onAccessDoubt = onAccessDoubt;
     const access = supervisionAccess(context);
     this.#separateOwnedRegistries = access.workers && access.brokers;
-    this.#state = { access, workers: workerSource(access), brokers: source(access.brokers), resources: source(access.resources),
+    this.#state = { access, workers: workerSource(access), brokers: brokerSource(access), resources: source(access.resources),
       session: null, cadence: CADENCES[0], autoPaused: access.workers || access.brokers ? "" : "not_granted", closed: false };
   }
   /** Live state. Callers read it and never mutate it. */
@@ -184,7 +186,7 @@ export class SupervisionStore {
   #publishFleet(fleet: Fleet) {
     const now = this.#clock.now();
     const ready = <T>(target: Source<T>, value: T | null) => {
-      if (target.phase === "not_granted" || value === null) return;
+      if (target.phase === "not_granted" || target.phase === "unavailable" || value === null) return;
       target.phase = "ready"; target.value = value; target.loadedAt = now; target.stale = false; target.error = null;
     };
     ready(this.#state.workers, fleet.workers); ready(this.#state.brokers, fleet.brokers);

@@ -525,52 +525,6 @@ fn provider_check(
     })
 }
 
-fn require_successful_run(summary: &runner::RunSummary) -> Result<()> {
-    if summary.cleanup.state == runner::CleanupState::Unconfirmed {
-        bail!(
-            "worker result recorded (exit {}); cleanup unconfirmed for container {}",
-            summary.exit_code,
-            summary.cleanup.container
-        );
-    }
-    if let Some(reason) = &summary.transport_stop_reason {
-        bail!("worker terminal result recorded after transport stop: {reason}");
-    }
-    if summary.exit_code != 0 || summary.timed_out {
-        bail!(
-            "worker command failed (exit {}, timeout {})",
-            summary.exit_code,
-            summary.timed_out
-        );
-    }
-    if let Some(error) = &summary.postprocessing_error {
-        bail!("worker result recorded; postprocessing failed: {error}");
-    }
-    Ok(())
-}
-
-fn require_successful_resume(result: &serde_json::Value) -> Result<()> {
-    let summary = if let Some(worker) = result.get("worker") {
-        let state: crate::control::WorkerStateV1 = serde_json::from_value(worker["state"].clone())
-            .context("resume returned no valid durable worker state")?;
-        anyhow::ensure!(
-            state != crate::control::WorkerStateV1::InDoubt,
-            "worker remains in doubt; reservation and runtime evidence were retained"
-        );
-        // Reconciliation can succeed without a recoverable command result.
-        // Such output stays unknown; an existing result still controls CLI failure.
-        match result.get("result").filter(|value| !value.is_null()) {
-            Some(value) => value,
-            None => return Ok(()),
-        }
-    } else {
-        result // A recovered first start returns the same summary as `run`.
-    };
-    let summary: runner::RunSummary = serde_json::from_value(summary.clone())
-        .context("resume returned an invalid command result")?;
-    require_successful_run(&summary)
-}
-
 /// Both participants must authenticate the same named operator on the pinned Store.
 async fn wait_for_operator_access(
     gateway: &str,
@@ -999,12 +953,7 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             config_dir,
             gateway,
         } => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &runner::worker_status(session, &config_dir, &gateway).await?
-                )?
-            );
+            let _ = runner::worker_status(session, &config_dir, &gateway).await?;
         }
         OperatorCommand::WorkerResume {
             interactive,
@@ -1015,7 +964,7 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             gateway,
             wait_seconds,
         } => {
-            let result = runner::resume_worker_with_mode(
+            let _ = runner::resume_worker_with_mode(
                 session,
                 &config_dir,
                 &gateway,
@@ -1025,8 +974,6 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 interactive,
             )
             .await?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
-            require_successful_resume(&result)?;
         }
         OperatorCommand::WorkerStop {
             runtime_program,
@@ -1035,7 +982,7 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             config_dir,
             gateway,
         } => {
-            let result = runner::stop_worker_with_program(
+            let _ = runner::stop_worker_with_program(
                 session,
                 &config_dir,
                 &gateway,
@@ -1043,10 +990,6 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 adopt_runtime_program,
             )
             .await?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
-            if result["worker"]["state"] == "in_doubt" {
-                bail!("stop is not proven terminal; reservation remains held");
-            }
         }
         OperatorCommand::ExportWorkspace {
             runtime_program,
@@ -1056,16 +999,15 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             config_dir,
             gateway,
         } => {
-            let count = runner::export_workspace_with_program(
+            let _ = runner::export_workspace_with_program(
                 session,
-                output.clone(),
+                output,
                 &config_dir,
                 &gateway,
                 runtime_program.as_deref(),
                 adopt_runtime_program,
             )
             .await?;
-            println!("Exported {count} verified files into {}", output.display());
         }
         OperatorCommand::VerifyAudit {
             config_dir: _,

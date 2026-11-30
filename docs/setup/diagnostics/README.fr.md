@@ -966,7 +966,7 @@ Un code a un seul statut, un seul axe et une seule base. Certains codes ont un s
 | `registry.empty` | `error` | `tenants` | `inferred` | Le registre ne déclare aucun tenant. |
 | `registry.tenant_id_invalid` | `error` | `tenants` | `observed` | Un identifiant de tenant est refusé par le validateur du produit. |
 | `registry.tenant_id_duplicate` | `error` | `tenants` | `inferred` | Un identifiant de tenant apparaît plus d'une fois. |
-| `registry.reference_empty` | `error` | `tenants` | `inferred` | Un tenant a une référence de base ou de fichier de clé absente ou vide. Un tenant MySQL owned n’a pas de référence de fichier de clé. |
+| `registry.reference_empty` | `error` | `tenants` | `inferred` | Un tenant a une référence de base ou de fichier de clé absente ou vide. Les tenants owned (SQLite et MySQL) omettent les deux références de fichiers de clé ; une paire partielle ou vide est refusée. |
 | `registry.storage_invalid` | `error` | `tenants` | `observed` | Un tenant doit déclarer un seul sélecteur de stockage, `data` ou un profil `storage` valide. Corriger le registre fourni avec `--tenants-file`. |
 | `registry.mysql_unavailable` | `error` | `tenants` | `observed` | Ce gateway ne peut pas servir le profil MySQL déclaré. Conserver la destination dans le registre fourni avec `--tenants-file` et utiliser un gateway qui prend en charge le profil. |
 | `registry.mysql_owned_unavailable` | `error` | `tenants` | `observed` | Le tenant sélectionne une source MySQL owned et ce gateway a été compilé sans stockage MySQL. Conserver la source configurée et utiliser un gateway compilé avec le stockage MySQL. |

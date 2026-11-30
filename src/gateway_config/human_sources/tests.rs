@@ -574,6 +574,13 @@ fn public_digest_sorts_tenants_excludes_credentials_and_paths_and_binds_effectiv
 }
 
 #[cfg(feature = "mysql-storage")]
+fn owned_tenant(id: &str) -> ConfiguredTenant {
+    let mut configured = tenant(id);
+    configured.technical = None;
+    configured
+}
+
+#[cfg(feature = "mysql-storage")]
 fn owned_mysql_tenant(id: &str) -> ConfiguredTenant {
     use agentsandbox::diagnostics::gateway_files::{
         MySqlOwnedSchemaVersion, MySqlOwnedSourceFiles,
@@ -623,7 +630,7 @@ fn owned_mysql_selection_refusals_are_named_before_any_file_is_opened() {
         .expect("the selection must be refused")
     };
     let mysql = [owned_mysql_tenant("tenant-b")];
-    let mixed = [tenant("tenant-a"), owned_mysql_tenant("tenant-b")];
+    let mixed = [owned_tenant("tenant-a"), owned_mysql_tenant("tenant-b")];
 
     for tenants in [&mysql[..], &mixed[..]] {
         let refusal = resolve(tenants, Some(missing));

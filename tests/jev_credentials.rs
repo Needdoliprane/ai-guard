@@ -28,8 +28,8 @@ struct GatewayFixture {
     databases: Vec<PathBuf>,
 }
 
-fn gateway_fixture(registry: bool, reused_role: Option<&str>) -> GatewayFixture {
-    let mut fixture = gateway_control_fixture(registry, reused_role);
+fn gateway_fixture(reused_role: Option<&str>) -> GatewayFixture {
+    let mut fixture = gateway_control_fixture(reused_role);
     add_typesafe_options(&mut fixture.command, fixture.provider.local_addr().unwrap());
     fixture
 }
@@ -45,18 +45,14 @@ fn add_typesafe_options(command: &mut Command, address: SocketAddr) {
     ]);
 }
 
-fn gateway_control_fixture(registry: bool, reused_role: Option<&str>) -> GatewayFixture {
+fn gateway_control_fixture(reused_role: Option<&str>) -> GatewayFixture {
     let directory = support::private_tempdir();
     let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     provider.set_nonblocking(true).unwrap();
     let mut credentials = Vec::new();
     let mut tenants = Vec::new();
     let mut databases = Vec::new();
-    for tenant in if registry {
-        &['a', 'b'][..]
-    } else {
-        &['a'][..]
-    } {
+    for tenant in ['a', 'b'] {
         for role in ["runner", "viewer"] {
             let value = format!("fixture-tenant-{tenant}-{role}-{}", "x".repeat(40));
             std::fs::write(directory.path().join(format!("{tenant}-{role}")), &value).unwrap();
@@ -71,8 +67,7 @@ fn gateway_control_fixture(registry: bool, reused_role: Option<&str>) -> Gateway
         }));
     }
     let key = if let Some(role) = reused_role {
-        let tenant = if registry { 'b' } else { 'a' };
-        std::fs::read_to_string(directory.path().join(format!("{tenant}-{role}"))).unwrap()
+        std::fs::read_to_string(directory.path().join(format!("b-{role}"))).unwrap()
     } else {
         format!("fixture-jev-distinct-{}", "j".repeat(40))
     };
@@ -89,23 +84,12 @@ fn gateway_control_fixture(registry: bool, reused_role: Option<&str>) -> Gateway
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if registry {
-        std::fs::write(
-            directory.path().join("tenants.json"),
-            json!({"version": 1, "tenants": tenants}).to_string(),
-        )
-        .unwrap();
-        command.args(["--tenants-file", "tenants.json"]);
-    } else {
-        command.args([
-            "--data",
-            "a.sqlite",
-            "--runner-token-file",
-            "a-runner",
-            "--viewer-token-file",
-            "a-viewer",
-        ]);
-    }
+    std::fs::write(
+        directory.path().join("tenants.json"),
+        json!({"version": 1, "tenants": tenants}).to_string(),
+    )
+    .unwrap();
+    command.args(["--tenants-file", "tenants.json"]);
     GatewayFixture {
         _directory: directory,
         provider,
@@ -128,8 +112,8 @@ fn assert_no_provider_contact(provider: &std::net::TcpListener) {
     );
 }
 
-async fn assert_reuse_rejected(registry: bool, role: &str) {
-    let mut fixture = gateway_fixture(registry, Some(role));
+async fn assert_reuse_rejected(role: &str) {
+    let mut fixture = gateway_fixture(Some(role));
     let mut child = fixture.command.spawn().unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut diagnostic = String::new();
@@ -159,34 +143,24 @@ async fn assert_reuse_rejected(registry: bool, role: &str) {
 }
 
 #[tokio::test]
-async fn standalone_gateway_refuses_jev_runner_reuse_before_serving() {
-    assert_reuse_rejected(false, "runner").await;
-}
-
-#[tokio::test]
-async fn standalone_gateway_refuses_jev_viewer_reuse_before_serving() {
-    assert_reuse_rejected(false, "viewer").await;
-}
-
-#[tokio::test]
 async fn registry_gateway_refuses_jev_runner_reuse_from_the_second_tenant() {
-    assert_reuse_rejected(true, "runner").await;
+    assert_reuse_rejected("runner").await;
 }
 
 #[tokio::test]
 async fn registry_gateway_refuses_jev_viewer_reuse_from_the_second_tenant() {
-    assert_reuse_rejected(true, "viewer").await;
+    assert_reuse_rejected("viewer").await;
 }
 
 #[tokio::test]
 async fn distinct_jev_key_allows_gateway_startup_without_contacting_the_provider() {
-    assert_gateway_starts_without_provider_contact(gateway_fixture(true, None)).await;
+    assert_gateway_starts_without_provider_contact(gateway_fixture(None)).await;
 }
 
 #[tokio::test]
 async fn explicit_local_jev_rejects_typesafe_options_before_database_or_provider_contact() {
     let local_fixture = || {
-        let mut fixture = gateway_control_fixture(true, None);
+        let mut fixture = gateway_control_fixture(None);
         let address = fixture.provider.local_addr().unwrap();
         fixture.command.args([
             "--jev-backend",

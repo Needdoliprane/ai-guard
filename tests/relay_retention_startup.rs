@@ -221,56 +221,6 @@ async fn exit_of(mut command: Command) -> (std::process::ExitStatus, String) {
 }
 
 #[tokio::test]
-async fn local_policy_file_reaches_the_store_the_startup_line_and_the_diagnostic_route() {
-    let files = support::private_tempdir();
-    let root = files.path();
-    let data = relay_ready_store(root, "local");
-    let (runner, viewer) = credentials(root, "local", 'r', 'v');
-    let policy = RelayRetentionPolicyV1 {
-        release_on_ack: true,
-        ..tightened()
-    };
-    let policy_file = root.join("relay-retention.json");
-    private_write(&policy_file, serde_json::to_vec(&policy).unwrap());
-    let local = |root: &Path| {
-        let mut command = gateway(root);
-        command
-            .arg("--data")
-            .arg(&data)
-            .arg("--runner-token-file")
-            .arg(&runner)
-            .arg("--viewer-token-file")
-            .arg(&viewer);
-        command
-    };
-
-    let mut command = local(root);
-    command.arg("--relay-retention-file").arg(&policy_file);
-    let mut running = start(command, 1).await;
-    assert_reported(&running, "local", "private_policy_file", &policy);
-    for token in ['r', 'v'] {
-        assert_eq!(
-            served_policy(&running, &token.to_string().repeat(48)).await,
-            (json!(policy), json!(policy.fingerprint().unwrap())),
-            "the served store does not apply the policy of --relay-retention-file"
-        );
-    }
-    running.child.kill().await.unwrap();
-    drop(running);
-
-    // The policy is a startup input, not durable state: without the option
-    // the same store is served under the shipped policy, and says so.
-    let shipped = RelayRetentionPolicyV1::default();
-    let mut running = start(local(root), 1).await;
-    assert_reported(&running, "local", "derived_defaults", &shipped);
-    assert_eq!(
-        served_policy(&running, &"r".repeat(48)).await,
-        (json!(shipped), json!(shipped.fingerprint().unwrap()))
-    );
-    running.child.kill().await.unwrap();
-}
-
-#[tokio::test]
 async fn registry_policy_is_applied_to_its_own_tenant_only() {
     let files = support::private_tempdir();
     let root = files.path();
@@ -314,20 +264,17 @@ async fn registry_policy_is_applied_to_its_own_tenant_only() {
 #[tokio::test]
 async fn refused_retention_configuration_stops_the_gateway_before_any_store_exists() {
     let files = support::private_tempdir();
-    let root = files.path();
-    let (runner, viewer) = credentials(root, "local", 'r', 'v');
+    let root = files.path().canonicalize().unwrap();
     let data = root.join("never-created.sqlite");
-    let local = |policy_file: &Path| {
-        let mut command = gateway(root);
+    let missing_manifest = root.join("missing-manifest.json");
+    let owned = |registry_file: &Path| {
+        let mut command = gateway(&root);
         command
-            .arg("--data")
-            .arg(&data)
-            .arg("--runner-token-file")
-            .arg(&runner)
-            .arg("--viewer-token-file")
-            .arg(&viewer)
-            .arg("--relay-retention-file")
-            .arg(policy_file);
+            .args(["--human-source-mode", "owned_sources", "--tenants-file"])
+            .arg(registry_file)
+            .arg("--human-sources-manifest")
+            .arg(&missing_manifest)
+            .args(["--human-control-config-revision", "1"]);
         command
     };
 
@@ -335,9 +282,20 @@ async fn refused_retention_configuration_stops_the_gateway_before_any_store_exis
     let mut unfair = tightened();
     unfair.sender.messages = 513;
     assert!(unfair.validate().is_err());
-    let unfair_file = root.join("unfair.json");
-    private_write(&unfair_file, serde_json::to_vec(&unfair).unwrap());
-    let (status, stderr) = exit_of(local(&unfair_file)).await;
+    let unfair_registry = root.join("unfair-tenants.json");
+    private_write(
+        &unfair_registry,
+        json!({
+            "version": 1,
+            "tenants": [{
+                "tenant_id": "local",
+                "data": data,
+                "relay_retention_policy": unfair,
+            }]
+        })
+        .to_string(),
+    );
+    let (status, stderr) = exit_of(owned(&unfair_registry)).await;
     assert!(!status.success(), "an unfair policy started the gateway");
     assert!(
         stderr.contains("two full sender shares"),
@@ -345,23 +303,46 @@ async fn refused_retention_configuration_stops_the_gateway_before_any_store_exis
     );
     assert!(!data.exists(), "an invalid policy created the database");
 
-    // A policy file readable by others is not a private operator file.
-    let exposed_file = root.join("exposed.json");
-    std::fs::write(&exposed_file, serde_json::to_vec(&tightened()).unwrap()).unwrap();
-    std::fs::set_permissions(&exposed_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let (status, _) = exit_of(local(&exposed_file)).await;
+    // A tenant registry file readable by others is not a private operator file.
+    let exposed_registry = root.join("exposed-tenants.json");
+    std::fs::write(
+        &exposed_registry,
+        json!({
+            "version": 1,
+            "tenants": [{
+                "tenant_id": "local",
+                "data": data,
+                "relay_retention_policy": tightened(),
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&exposed_registry, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (status, _) = exit_of(owned(&exposed_registry)).await;
     assert!(
         !status.success(),
-        "a policy file readable by others was accepted"
+        "a registry file readable by others was accepted"
     );
     assert!(!data.exists());
 
     // A closed contract: an unknown field is refused, not ignored.
     let mut unknown = serde_json::to_value(tightened()).unwrap();
     unknown["burst"] = json!(1);
-    let unknown_file = root.join("unknown.json");
-    private_write(&unknown_file, unknown.to_string());
-    let (status, _) = exit_of(local(&unknown_file)).await;
+    let unknown_registry = root.join("unknown-tenants.json");
+    private_write(
+        &unknown_registry,
+        json!({
+            "version": 1,
+            "tenants": [{
+                "tenant_id": "local",
+                "data": data,
+                "relay_retention_policy": unknown,
+            }]
+        })
+        .to_string(),
+    );
+    let (status, _) = exit_of(owned(&unknown_registry)).await;
     assert!(!status.success(), "an unknown retention field was ignored");
     assert!(!data.exists());
 
@@ -369,7 +350,7 @@ async fn refused_retention_configuration_stops_the_gateway_before_any_store_exis
     let valid_file = root.join("valid.json");
     private_write(&valid_file, serde_json::to_vec(&tightened()).unwrap());
     let registry = root.join("tenants.json");
-    let mut command = gateway(root);
+    let mut command = gateway(&root);
     command
         .arg("--relay-retention-file")
         .arg(&valid_file)
@@ -386,7 +367,7 @@ async fn refused_retention_configuration_stops_the_gateway_before_any_store_exis
     // tenant database behind.
     let mut tenants = Vec::new();
     for (tenant, runner, viewer) in [("tenant-a", 'a', 'b'), ("tenant-b", 'c', 'd')] {
-        let (runner_file, viewer_file) = credentials(root, tenant, runner, viewer);
+        let (runner_file, viewer_file) = credentials(&root, tenant, runner, viewer);
         tenants.push(json!({
             "tenant_id":tenant,
             "data":root.join(format!("{tenant}.sqlite")),
@@ -400,7 +381,7 @@ async fn refused_retention_configuration_stops_the_gateway_before_any_store_exis
         &registry,
         json!({"version":1,"tenants":tenants}).to_string(),
     );
-    let mut command = gateway(root);
+    let mut command = gateway(&root);
     command.arg("--tenants-file").arg(&registry);
     let (status, stderr) = exit_of(command).await;
     assert!(

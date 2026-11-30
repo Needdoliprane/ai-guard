@@ -93,20 +93,14 @@ const NAMESPACE: &str = "d6ec83ba-9bfc-4e54-8aa8-18353c7b8401";
 // The engine fixture does not run a gateway. Give these Compose lifecycle
 // cases a previously recorded host binding and an independent named bearer.
 fn published_local_config(scenario: &Operator, project: &str) {
-    use sha2::{Digest, Sha256};
     use std::os::unix::fs::OpenOptionsExt;
     scenario.initialize_config();
     let native = scenario.config.join("native-local");
     fs::create_dir(&native).unwrap();
     fs::set_permissions(&native, fs::Permissions::from_mode(0o700)).unwrap();
-    let key_hash = |role| {
-        let key = fs::read_to_string(scenario.config.join("secrets").join(role)).unwrap();
-        hex::encode(Sha256::digest(key.trim().as_bytes()))
-    };
     let install = "c96866a0-2f92-4834-b699-d0cb71da325f";
     let request = serde_json::json!({"version":1,"project":project,"installation_id":install,
-        "operator_name":"Fixture Operator","organization":"fixture","runner_digest":key_hash("runner"),
-        "viewer_digest":key_hash("viewer")});
+        "operator_name":"Fixture Operator","organization":"fixture"});
     let source = serde_json::json!({"source_id":"c8c03e92-0763-49be-b430-3326bb74c739",
         "kind":"tenant_store","installation_id":install,"durable_namespace_id":NAMESPACE,
         "tenant_id":"local","required_format":15,"storage_binding":{"parent_path":"/data/installation",

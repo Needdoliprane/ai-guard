@@ -367,9 +367,9 @@ async fn gateway_ca_errors_precede_credential_opens_and_do_not_create_audit() {
     let ca = temp.path().join("invalid.pem");
     std::fs::write(&ca, b"not a certificate").unwrap();
     let audit = temp.path().join("never-created.sqlite");
-    let runner = temp.path().join("runner-fifo");
-    let encoded = std::ffi::CString::new(runner.as_os_str().as_encoded_bytes()).unwrap();
-    // Opening this fixture as a normal credential would fail or block. The
+    let tenants = temp.path().join("tenants-fifo");
+    let encoded = std::ffi::CString::new(tenants.as_os_str().as_encoded_bytes()).unwrap();
+    // Opening this fixture as a normal tenant registry would fail or block. The
     // separate bounded process also checks no audit file was initialized.
     assert_eq!(unsafe { libc::mkfifo(encoded.as_ptr(), 0o600) }, 0);
     for backend in ["typesafe", "local-openai", "rust-rules"] {
@@ -385,17 +385,18 @@ async fn gateway_ca_errors_precede_credential_opens_and_do_not_create_audit() {
                 "gateway",
                 "--listen",
                 "127.0.0.1:0",
+                "--human-source-mode",
+                "owned_sources",
                 "--jev-backend",
                 backend,
                 "--jev-ca-file",
             ])
             .arg(&ca)
-            .arg("--runner-token-file")
-            .arg(&runner)
-            .arg("--viewer-token-file")
-            .arg(temp.path().join("missing-viewer"))
-            .arg("--data")
-            .arg(&audit);
+            .arg("--tenants-file")
+            .arg(&tenants)
+            .arg("--human-sources-manifest")
+            .arg(temp.path().join("missing-manifest"))
+            .args(["--human-control-config-revision", "1"]);
         if backend == "typesafe" {
             command
                 .args([
@@ -440,7 +441,7 @@ async fn gateway_ca_errors_precede_credential_opens_and_do_not_create_audit() {
             } else {
                 "Jev configuration is invalid"
             }),
-            "expected preflight error, not unknown CLI option or credential failure"
+            "expected preflight error, not unknown CLI option or registry failure: {diagnostic}"
         );
         assert!(!audit.exists());
     }

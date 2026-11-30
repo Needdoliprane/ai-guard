@@ -41,9 +41,10 @@ export interface HumanIdentity {
   /** Required owned source wire profiles, independent of the permissions of each context. */
   read_profiles: HumanReadProfiles;
 }
-export const OWNED_WORKER_PROFILE = "human_worker_registry_owned_v1";
+export const OWNED_BROKER_PROFILE = "human_broker_registry_owned_v1" as const;
+export const OWNED_WORKER_PROFILE = "human_worker_registry_owned_v1" as const;
 export interface HumanReadProfiles {
-  broker_registry: "human_broker_registry_owned_v1";
+  broker_registry: "unavailable" | typeof OWNED_BROKER_PROFILE;
   worker_registry: "unavailable" | typeof OWNED_WORKER_PROFILE;
 }
 export interface ResourceRef { kind: ResourceKind; resource_id: string }
@@ -168,7 +169,7 @@ export function parseHumanIdentity(value: unknown): HumanIdentity {
   const wire = value.read_profiles;
   closed(wire, ["broker_registry", "worker_registry"]);
   const { broker_registry, worker_registry } = wire;
-  requireContract(broker_registry === "human_broker_registry_owned_v1" &&
+  requireContract((broker_registry === "unavailable" || broker_registry === OWNED_BROKER_PROFILE) &&
     (worker_registry === "unavailable" || worker_registry === OWNED_WORKER_PROFILE));
   const profiles: HumanReadProfiles = { broker_registry, worker_registry };
   const seen = new Set<string>();
@@ -185,10 +186,12 @@ export function parseHumanIdentity(value: unknown): HumanIdentity {
       authorization_version: item.authorization_version, expires_at: item.expires_at, capabilities: item.capabilities as Capability[],
       operations: operations(item.operations, mode) };
   });
-  // Worker registry availability agrees with the declared owned profile in every context.
+  // Broker and worker registry availability agrees with the declared owned profiles in every context.
+  const brokerAvailability = profiles.broker_registry === OWNED_BROKER_PROFILE ? "available" : "profile_unavailable";
   const workerAvailability = profiles.worker_registry === OWNED_WORKER_PROFILE ? "available" : "profile_unavailable";
   requireContract(contexts.every((context) => context.operations.every((entry) =>
-    entry.operation !== "workers_read" || entry.availability === workerAvailability)));
+    (entry.operation !== "brokers_read" || entry.availability === brokerAvailability) &&
+    (entry.operation !== "workers_read" || entry.availability === workerAvailability))));
   const authenticatedPrincipal = principal(value.principal);
   requireContract((value.authentication.method === "local_credential" && authenticatedPrincipal.kind === "human_local") ||
     (value.authentication.method === "oidc_access_token" && authenticatedPrincipal.kind === "human_oidc" && timestamp(value.authentication.expires_at)));

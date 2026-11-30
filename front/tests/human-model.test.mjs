@@ -191,3 +191,42 @@ test("la capacité broker reste explicite et ne donne aucune autre capacité", (
   const supplied = brokerIdentity(); supplied.contexts[0].capabilities.push("invented_capability");
   assert.throws(() => parseHumanIdentity(supplied), /Contrat/);
 });
+
+test("le profil broker_registry indisponible est accepté en cohérence avec brokers_read et refuse toute contradiction", () => {
+  const unavailableOps = context.operations.map((entry) =>
+    entry.operation === "brokers_read" || entry.operation === "workers_read"
+      ? { ...entry, availability: "profile_unavailable" }
+      : entry);
+  const unavailableIdentity = {
+    version: 1,
+    principal,
+    display_name: "Alice",
+    authentication: { method: "local_credential", credential_id: uuid, expires_at: null },
+    contexts: [{ ...context, operations: unavailableOps }],
+    contexts_complete: true,
+    read_profiles: { broker_registry: "unavailable", worker_registry: "unavailable" },
+  };
+  const parsed = parseHumanIdentity(unavailableIdentity);
+  assert.deepEqual(parsed.read_profiles, { broker_registry: "unavailable", worker_registry: "unavailable" });
+  assert.equal(parsed.contexts[0].operations.find((entry) => entry.operation === "brokers_read").availability, "profile_unavailable");
+
+  // Contradiction: broker_registry unavailable while brokers_read stays available.
+  assert.throws(() => parseHumanIdentity({
+    ...unavailableIdentity,
+    contexts: [{ ...context, operations: unavailableOps.map((entry) =>
+      entry.operation === "brokers_read" ? { ...entry, availability: "available" } : entry) }],
+  }), /Contrat/);
+
+  // Contradiction: broker_registry owned_v1 while brokers_read is profile_unavailable.
+  assert.throws(() => parseHumanIdentity({
+    ...unavailableIdentity,
+    read_profiles: { broker_registry: "human_broker_registry_owned_v1", worker_registry: "unavailable" },
+  }), /Contrat/);
+
+  // Unknown values stay refused fail-closed.
+  for (const bad of ["legacy", "available", "", null])
+    assert.throws(() => parseHumanIdentity({
+      ...unavailableIdentity,
+      read_profiles: { broker_registry: bad, worker_registry: "unavailable" },
+    }), /Contrat/);
+});

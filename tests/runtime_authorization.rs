@@ -250,8 +250,9 @@ async fn known_runner_credential_in_command_is_refused_before_transmission() {
 #[tokio::test]
 async fn provider_secrets_in_identity_and_control_secrets_in_injection_never_reach_http() {
     use agentsandbox::{
+        broker::journal::BindingInputs,
         operations::initialize_config,
-        runner::{RunOptions, read_token},
+        runner::{RunOptions, broker::prepare_broker_submission, control_secrets},
         runtime::{NetworkMode, RuntimeKind},
     };
     use std::{
@@ -261,16 +262,25 @@ async fn provider_secrets_in_identity_and_control_secrets_in_injection_never_rea
     };
     for control_injection in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let config = temp.path().join("config");
+        let config = temp.path().canonicalize().unwrap().join("config");
         initialize_config(&config).unwrap();
-        let project = temp.path().join("project");
+        let jev_secret = config.join("secrets/jev");
+        let synthetic_jev = format!("fixture-jev-control-secret-{}", "j".repeat(32));
+        fs::write(&jev_secret, format!("{synthetic_jev}\n")).unwrap();
+        fs::set_permissions(&jev_secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let known_control = control_secrets(&config).unwrap();
+        assert!(
+            known_control.contains(&synthetic_jev),
+            "control_secrets must include the private secrets/jev token"
+        );
+        let project = temp.path().canonicalize().unwrap().join("project");
         fs::create_dir(&project).unwrap();
         let value = if control_injection {
-            read_token(&config.join("secrets/runner")).unwrap()
+            synthetic_jev.clone()
         } else {
             "provider-private-fixture-value".into()
         };
-        let source = temp.path().join("provider.env");
+        let source = temp.path().canonicalize().unwrap().join("provider.env");
         fs::write(&source, format!("OPENAI_API_KEY={value}\n")).unwrap();
         fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -290,10 +300,10 @@ async fn provider_secrets_in_identity_and_control_secrets_in_injection_never_rea
         } else {
             vec!["/usr/bin/echo".into(), value]
         };
-        let result = agentsandbox::runner::run(RunOptions {
+        let options = RunOptions {
             project,
             config_dir: config,
-            gateway: url,
+            gateway: url.clone(),
             runtime: RuntimeKind::Docker,
             runtime_program: None,
             runtime_endpoint: Some("unix:///fixture.sock".into()),
@@ -314,9 +324,36 @@ async fn provider_secrets_in_identity_and_control_secrets_in_injection_never_rea
             prompt: None,
             model: None,
             argv,
-        })
-        .await;
-        assert!(result.is_err());
+        };
+        let prepared = prepare_broker_submission(options, uuid::Uuid::new_v4(), &known_control);
+        if control_injection {
+            assert!(
+                prepared.is_err(),
+                "control secret in secret_env_file must be refused at broker preparation"
+            );
+        } else {
+            let prepared = prepared.expect("distinct provider env prepares for broker handoff");
+            let mut secrets = known_control;
+            if let BindingInputs::Manual { source } = prepared.binding_inputs() {
+                for line in std::str::from_utf8(source.bytes()).unwrap().lines() {
+                    if let Some((_, secret)) = line.trim().split_once('=') {
+                        secrets.push(secret.to_owned());
+                    }
+                }
+            }
+            let decision_request: DecisionRequest = serde_json::from_value(
+                serde_json::to_value(prepared.intent().initial_request()).unwrap(),
+            )
+            .unwrap();
+            let client = AuditClient::new(&url, "fixture-broker-token-32-characters-long")
+                .unwrap()
+                .with_secrets(secrets);
+            let result = client.authorize(&decision_request, None).await;
+            assert!(
+                result.is_err(),
+                "provider secret in command argv must be refused before HTTP transmission"
+            );
+        }
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
