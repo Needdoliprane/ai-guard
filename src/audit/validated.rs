@@ -13,9 +13,10 @@
 //! Store's connection mutex; the atomics only keep the Store type shareable.
 use super::{Store, audit_head};
 use rusqlite::Connection;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 pub(super) struct ValidatedSnapshot {
+    valid: AtomicBool,
     data_version: AtomicI64,
     total_changes: AtomicU64,
 }
@@ -23,9 +24,16 @@ pub(super) struct ValidatedSnapshot {
 impl ValidatedSnapshot {
     pub(super) fn new(data_version: i64, total_changes: u64) -> Self {
         Self {
+            valid: AtomicBool::new(true),
             data_version: AtomicI64::new(data_version),
             total_changes: AtomicU64::new(total_changes),
         }
+    }
+
+    /// Discard the cached snapshot so the next checked access or recovery MUST
+    /// execute a full schema, metadata, hash-chain and control revalidation.
+    pub(super) fn invalidate(&self) {
+        self.valid.store(false, Ordering::Release);
     }
 
     /// The single predicate: this connection still observes the validated
@@ -38,7 +46,8 @@ impl ValidatedSnapshot {
     /// The same predicate on counters that the caller has just read in its
     /// own snapshot.
     pub(super) fn matches_values(&self, data_version: i64, total_changes: u64) -> bool {
-        data_version == self.data_version.load(Ordering::Acquire)
+        self.valid.load(Ordering::Acquire)
+            && data_version == self.data_version.load(Ordering::Acquire)
             && total_changes == self.total_changes.load(Ordering::Acquire)
     }
 
@@ -48,6 +57,7 @@ impl ValidatedSnapshot {
     pub(super) fn publish(&self, data_version: i64, total_changes: u64) {
         self.data_version.store(data_version, Ordering::Release);
         self.total_changes.store(total_changes, Ordering::Release);
+        self.valid.store(true, Ordering::Release);
     }
 
     /// After a known checked COMMIT, or a check whose snapshot raced a commit
@@ -133,10 +143,26 @@ impl<'a> RollbackWitness<'a> {
         }
         Ok(())
     }
+    /// Roll back a failed transaction and discard the cached validation marker
+    /// so recovery MUST run full schema, metadata, hash-chain and control
+    /// checks. Returns `true` only when the connection is verified back in
+    /// autocommit mode at the exact `begin_head` observed before DML.
+    pub(super) fn roll_back_discarding_validation(&mut self) -> bool {
+        self.origin.validated.invalidate();
+        let Some(begin_head) = self.begin_head.take() else {
+            return false;
+        };
+        if !self.connection.is_autocommit() && self.connection.execute_batch("ROLLBACK").is_err() {
+            return false;
+        }
+        self.connection.is_autocommit() && audit_head(self.connection).ok() == Some(begin_head)
+    }
 }
 
 impl Drop for RollbackWitness<'_> {
     fn drop(&mut self) {
-        let _ = self.roll_back();
+        if self.roll_back().is_err() || !self.connection.is_autocommit() {
+            self.origin.invalidate_on_rollback_failure();
+        }
     }
 }

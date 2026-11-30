@@ -290,16 +290,27 @@ async fn active_owners_preserve_both_slot_partitions_and_principal_four_without_
         request(&fixture.state, json!({"kind":"login"}), None)
             .await
             .0,
-        StatusCode::TOO_MANY_REQUESTS
+        StatusCode::OK
     );
+    assert_eq!(
+        anonymous_slots(&oidc.registry.lock().unwrap()),
+        ANONYMOUS_START_SLOTS
+    );
+    assert_eq!(native_owners(&oidc.registry.lock().unwrap()).count(), 32);
     finish(&fixture, &readers[0], pending[0]).await;
     assert_eq!(native_owners(&oidc.registry.lock().unwrap()).count(), 31);
     assert_eq!(
         request(&fixture.state, json!({"kind":"login"}), None)
             .await
             .0,
-        StatusCode::TOO_MANY_REQUESTS
+        StatusCode::OK
     );
+    assert_eq!(
+        anonymous_slots(&oidc.registry.lock().unwrap()),
+        ANONYMOUS_START_SLOTS,
+        "anonymous eviction must keep the anonymous partition capped without borrowing freed native slots"
+    );
+    assert_eq!(native_owners(&oidc.registry.lock().unwrap()).count(), 31);
     let (status, reply) = begin(&fixture, &outside).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(native_owners(&oidc.registry.lock().unwrap()).count(), 32);

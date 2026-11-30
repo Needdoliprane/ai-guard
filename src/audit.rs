@@ -396,6 +396,7 @@ struct SupervisionOrigin {
     positive_bindings: arc_swap::ArcSwap<metadata::PositiveBindings>,
     invalidated: AtomicBool,
     suspended: AtomicBool,
+    full_revalidation_required: AtomicBool,
 }
 
 // This capability is deliberately outside SQLite and is never serialized.
@@ -1334,6 +1335,7 @@ impl Store {
             }),
             invalidated: AtomicBool::new(!initial_valid),
             suspended: AtomicBool::new(false),
+            full_revalidation_required: AtomicBool::new(false),
         });
         Self {
             tenant_id: tenant_id.into(),
@@ -1439,10 +1441,27 @@ impl Store {
         })
     }
     fn invalidate_storage(&self, lease: &mut SupervisionLease) {
+        self.validated.invalidate();
         self.unhealthy.store(true, Ordering::Release);
         lease.invalidate();
         self.supervision_lease
             .invalidated
+            .store(true, Ordering::Release);
+    }
+    pub(super) fn invalidate_on_rollback_failure(&self) {
+        self.validated.invalidate();
+        self.unhealthy.store(true, Ordering::Release);
+        self.supervision_lease
+            .invalidated
+            .store(true, Ordering::Release);
+    }
+    fn suspend_for_disk_full(&self) {
+        self.validated.invalidate();
+        self.supervision_lease
+            .full_revalidation_required
+            .store(true, Ordering::Release);
+        self.supervision_lease
+            .suspended
             .store(true, Ordering::Release);
     }
     /// Test-only: the permanent integrity latch a storage failure sets.
@@ -1467,6 +1486,11 @@ impl Store {
             self.supervision_lease
                 .suspended
                 .store(true, Ordering::Release);
+        } else if storage::disk_full(error) {
+            // Transient disk-space exhaustion (SQLITE_FULL / ENOSPC) suspends
+            // the origin and discards the cached snapshot so recovery MUST run
+            // full schema, metadata, hash-chain and control revalidation.
+            self.suspend_for_disk_full();
         } else {
             self.invalidate_storage(lease);
         }
@@ -1520,9 +1544,13 @@ impl Store {
         Self::validate_metadata(&tx, &self.tenant_id)?;
         // A transient resource failure leaves the contents as last validated
         // unless another connection or an unchecked change of this one has
-        // touched them; only then does recovery, which may run under an
-        // owned epoch, check the whole chain and every projection again.
-        if !self.validated.matches(&tx)? {
+        // touched them, OR disk-full suspension required full revalidation;
+        // in either case recovery checks the whole chain and every projection.
+        let require_full = self
+            .supervision_lease
+            .full_revalidation_required
+            .load(Ordering::Acquire);
+        if require_full || !self.validated.matches(&tx)? {
             anyhow::ensure!(Self::check_integrity(&tx)?.valid, "audit integrity failure");
             control::validate_after_chain(&tx)?;
         }
@@ -1556,6 +1584,9 @@ impl Store {
         } else {
             self.validated.publish_changes(checked_changes);
         }
+        self.supervision_lease
+            .full_revalidation_required
+            .store(false, Ordering::Release);
         self.supervision_lease
             .suspended
             .store(false, Ordering::Release);
@@ -1918,7 +1949,15 @@ impl Store {
         ) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                record_failure(&mut tx.lease, &error);
+                if storage::disk_full(&error) {
+                    if tx.witness.roll_back_discarding_validation() {
+                        record_failure(&mut tx.lease, &error);
+                    } else {
+                        self.invalidate_storage(&mut tx.lease);
+                    }
+                } else {
+                    record_failure(&mut tx.lease, &error);
+                }
                 return Err(error);
             }
         };
@@ -1936,8 +1975,10 @@ impl Store {
             mut witness,
             ..
         } = tx;
+        let mut committed = false;
         let result = (|| {
             transaction.commit()?;
+            committed = true;
             witness.committed();
             // Publish only our checked changes, before any fallible check: a
             // later refusal or suspension then recovers without a full check.
@@ -1970,7 +2011,21 @@ impl Store {
         })();
         drop(capacity);
         if let Err(error) = &result {
-            record_failure(&mut lease, error);
+            if !committed && storage::disk_full(error) {
+                // Only transition to recoverable suspension when the failed
+                // commit is provably rolled back to begin_head and the cached
+                // validation snapshot is discarded.
+                if witness.roll_back_discarding_validation() {
+                    record_failure(&mut lease, error);
+                } else {
+                    self.invalidate_storage(&mut lease);
+                }
+            } else if !committed {
+                let _ = witness.roll_back_discarding_validation();
+                record_failure(&mut lease, error);
+            } else {
+                record_failure(&mut lease, error);
+            }
         }
         result
     }
@@ -2304,7 +2359,11 @@ impl Store {
             Ok(())
         })();
         if let Err(error) = mutation {
-            self.unhealthy.store(true, Ordering::Release);
+            if storage::disk_full(&error) {
+                self.suspend_for_disk_full();
+            } else {
+                self.unhealthy.store(true, Ordering::Release);
+            }
             return Err(error);
         }
         Ok(StoredEvent {

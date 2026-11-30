@@ -290,6 +290,75 @@ async fn read_request(body: Body, timeout: Duration) -> Result<Vec<u8>, BodyFail
     }
 }
 
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Match RFC 3986 / WHATWG dot segments `.` and `..`, including case-insensitive
+/// percent-encoded dots (`%2e` / `%2E`).
+fn is_dot_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let mut dots = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'.' {
+            dots += 1;
+            index += 1;
+        } else if index + 2 < bytes.len()
+            && bytes[index] == b'%'
+            && bytes[index + 1] == b'2'
+            && matches!(bytes[index + 2], b'e' | b'E')
+        {
+            dots += 1;
+            index += 3;
+        } else {
+            return false;
+        }
+        if dots > 2 {
+            return false;
+        }
+    }
+    dots == 1 || dots == 2
+}
+
+/// Fail-closed ingress path check before WHATWG URL normalization (`Url::set_path`)
+/// or upstream routing. Rejects `.`, `..`, `%2e`/`%2E` dot segments, backslashes,
+/// `%5c`/`%5C`, `%2f`/`%2F`, malformed percent escapes, and control bytes.
+pub(crate) fn valid_ingress_path(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.iter().any(|&b| b == b'\\' || b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return false;
+            }
+            let (Some(hi), Some(lo)) = (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2]))
+            else {
+                return false;
+            };
+            let decoded = (hi << 4) | lo;
+            if matches!(decoded, b'/' | b'\\' | 0x00..=0x1f | 0x7f) {
+                return false;
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    !path.split('/').any(is_dot_segment)
+}
+
 async fn forward(State(state): State<Ingress>, request: Request) -> Response {
     if request.uri().to_string().len() > MAX_URI {
         return failure(StatusCode::URI_TOO_LONG, "URI trop longue.");
@@ -299,7 +368,7 @@ async fn forward(State(state): State<Ingress>, request: Request) -> Response {
     }
     if request.uri().scheme().is_some()
         || request.uri().authority().is_some()
-        || !request.uri().path().starts_with('/')
+        || !valid_ingress_path(request.uri().path())
     {
         return failure(StatusCode::BAD_REQUEST, "Cible de requête invalide.");
     }
@@ -341,6 +410,9 @@ async fn forward(State(state): State<Ingress>, request: Request) -> Response {
     // headers, absolute request targets and redirects cannot choose another one.
     let mut destination = state.origin.clone();
     destination.set_path(request.uri().path());
+    if destination.origin() != state.origin.origin() || destination.path() != request.uri().path() {
+        return failure(StatusCode::BAD_REQUEST, "Cible de requête invalide.");
+    }
     destination.set_query(request.uri().query());
     let method = request.method().clone();
     // Bound the complete request before contacting the backend. In particular,
@@ -932,5 +1004,167 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(forwarded_path, "/control/api/v1/control/protocol");
+    }
+
+    #[test]
+    fn valid_ingress_path_rejects_traversal_backslash_and_encoded_separators_while_accepting_normalized_paths()
+     {
+        for rejected in [
+            "",
+            "relative/path",
+            "/.",
+            "/..",
+            "/api/./v1",
+            "/api/../v1",
+            "/api/v1/.",
+            "/api/v1/..",
+            "/%2e",
+            "/%2E",
+            "/api/%2e/v1",
+            "/api/%2E/v1",
+            "/api/%2e%2e/v1",
+            "/api/%2E%2E/v1",
+            "/api/%2e%2E/v1",
+            "/api/%2E%2e/v1",
+            "/api/.%2e/v1",
+            "/api/.%2E/v1",
+            "/api/%2e./v1",
+            "/api/%2E./v1",
+            "/\\",
+            "/api\\..\\v1",
+            "/api\\v1",
+            "/api/%5c/v1",
+            "/api/%5C/v1",
+            "/api/%5c../v1",
+            "/api/%2f/v1",
+            "/api/%2F/v1",
+            "/api/%2e%2f..",
+            "/api/%00/v1",
+            "/api/%2",
+            "/api/%zz",
+        ] {
+            assert!(
+                !valid_ingress_path(rejected),
+                "path must be rejected fail-closed: {rejected:?}"
+            );
+        }
+
+        for accepted in [
+            "/",
+            "/healthz",
+            "/api/v1/status",
+            "/api/v1/human/identity",
+            "/api/v1/human/events/evt-1234",
+            "/api/v1/workers/worker-1.2/transitions",
+            "/assets/index-abc123.js",
+            "/favicon.svg",
+            "/api/v1/human/events/a%20b",
+            "/api/v1/human/events/foo..bar",
+        ] {
+            assert!(
+                valid_ingress_path(accepted),
+                "valid normalized path must pass untouched: {accepted:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ingress_rejects_traversal_and_encoded_dot_segments_with_400_and_zero_upstream_calls() {
+        use tower::ServiceExt;
+        let public_calls = Arc::new(AtomicUsize::new(0));
+        let public_counter = public_calls.clone();
+        let public_upstream = serve(Router::new().fallback(any(move |request: Request| {
+            let counter = public_counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                request.uri().path().to_string()
+            }
+        })))
+        .await;
+        let control_calls = Arc::new(AtomicUsize::new(0));
+        let control_counter = control_calls.clone();
+        let control_upstream = serve(Router::new().fallback(any(move |request: Request| {
+            let counter = control_counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                request.uri().path().to_string()
+            }
+        })))
+        .await;
+        let router =
+            ingress_router_with_control(&public_upstream.url, &control_upstream.url).unwrap();
+
+        for rejected in [
+            "/.",
+            "/..",
+            "/api/./v1",
+            "/api/../v1/human/identity",
+            "/api/v1/..",
+            "/%2e",
+            "/%2E",
+            "/api/%2e/v1",
+            "/api/%2E/v1",
+            "/api/%2e%2e/control/api/v1/control/protocol",
+            "/api/%2E%2E/v1",
+            "/api/.%2e/v1",
+            "/api/%2e./v1",
+            "/api/%5c/v1",
+            "/api/%5C../v1",
+            "/api/%2f/v1",
+            "/api/%2F../v1",
+            "/control/%2e%2e/api/v1/human/identity",
+            "/control/api/v1/../control/protocol",
+            "/control/api/%5c/control/protocol",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(rejected)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "traversal target must fail closed with 400: {rejected}"
+            );
+        }
+        assert_eq!(
+            public_calls.load(Ordering::SeqCst),
+            0,
+            "zero rejected requests may reach public upstream"
+        );
+        assert_eq!(
+            control_calls.load(Ordering::SeqCst),
+            0,
+            "zero rejected requests may reach control upstream"
+        );
+
+        for valid in [
+            "/healthz",
+            "/api/v1/human/identity",
+            "/assets/app.v1.js",
+            "/api/v1/human/events/foo..bar",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(Request::builder().uri(valid).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "valid path must pass untouched: {valid}"
+            );
+            let forwarded = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(forwarded, valid);
+        }
+        assert_eq!(public_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(control_calls.load(Ordering::SeqCst), 0);
     }
 }

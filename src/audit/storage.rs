@@ -36,6 +36,25 @@ pub(super) fn descriptor_shortage(error: &anyhow::Error) -> bool {
     error.is::<DescriptorShortage>()
 }
 
+/// Typed disk-space exhaustion (`SQLITE_FULL` or OS `ENOSPC`). Never matches
+/// formatted error text, generic I/O faults (`EIO`), or corruption codes.
+pub(super) fn disk_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|sqlite| {
+                matches!(
+                    sqlite,
+                    rusqlite::Error::SqliteFailure(code, _)
+                        if code.code == rusqlite::ErrorCode::DiskFull
+                )
+            })
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.raw_os_error() == Some(libc::ENOSPC))
+    })
+}
+
 pub(super) struct StoreStorage {
     parent: Directory,
     name: OsString,
