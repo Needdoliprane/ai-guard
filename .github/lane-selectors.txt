@@ -1,0 +1,63 @@
+# Wave 3-A: G05/E3 Downstream + G04 OIDC Initiator Admission + run-2 D2 + Native R5 Relay + MySQL Owned Human Routes
+# Format: <target> <exact selector>
+
+# Deliverable 1 & 6: OwnedBrokerExecutionOperationV1 routes, D5 InitialDecision, run-2 D2 AbandonBeforeStart & Operator Settle, Native R5 Relay
+lib broker_registry::owned_execution::tests::every_member_round_trips_through_its_exact_canonical_route_only
+lib broker_registry::owned_execution::tests::identifiers_admit_only_one_canonical_spelling
+lib broker_registry::owned_execution::tests::execution_routes_never_overlap_presence_or_legacy_runner_routes
+lib broker_registry::owned_execution::tests::reads_are_the_only_non_mutating_members
+lib broker_registry::owned_execution::tests::error_codes_fix_status_retry_profile_and_closed_prose_together
+lib broker_registry::owned_reservation::tests::request_hash_engages_the_subject_and_refuses_a_broker_claimed_approval
+lib api::owned_executions::tests::members_refuse_missing_unknown_and_technical_credentials_before_the_body
+lib api::owned_executions::tests::non_canonical_targets_and_wrong_methods_never_reach_authentication
+lib api::owned_executions::tests::the_public_router_never_serves_an_execution_member_without_the_gate
+lib api::owned_executions::tests::enrolled_owned_brokers_are_admitted_and_every_member_validates_strictly
+lib api::owned_executions::tests::launch_material_reaches_only_the_designated_broker_of_the_engaged_revision
+lib api::owned_executions::tests::the_launch_inbox_lists_only_open_launches_of_the_authenticated_broker
+lib api::owned_executions::tests::a_launch_closes_when_its_target_grant_deadline_or_initiator_no_longer_admits_it
+lib api::owned_executions::tests::a_revoked_grant_reads_no_launch_while_the_other_tenant_still_does
+lib api::owned_executions::tests::a_replaced_incarnation_serves_launches_only_to_its_new_binding
+lib api::owned_executions::tests::a_broker_designated_after_a_launch_learns_nothing_of_it
+lib api::owned_executions::tests::a_launch_closes_for_every_way_its_initiator_loses_the_right
+lib api::owned_executions::tests::the_provider_activity_member_refuses_before_any_effect
+lib api::owned_executions::tests::provider_activity_takes_the_tenant_ingestion_budget_before_the_store
+lib api::owned_executions::tests::owned_execution_full_v1_lifecycle_initial_decision_reserve_arm_claim_observe_and_events
+lib api::owned_executions::tests::run2_d2_broker_abandon_before_start_and_operator_settle_close_unclaimed_and_block_claimed
+lib api::owned_executions::tests::owned_native_r5_relay_grant_worker_exchange_retention_revoke_and_isolation
+
+# Deliverable 2: SessionLaunchTemplateV1.egress (`admits()`) + owned_launch_material_in + E1 egress policy binding/drift
+lib control::session_execution::tests::a_template_produces_exactly_one_launch_per_session_and_workspace_digest
+lib control::session_execution::tests::the_first_native_slice_admits_only_the_derivable_batch_subset
+lib control::session_execution::tests::the_initial_decision_request_is_derived_from_the_material_only
+lib control::session_execution::tests::launch_template_with_broker_proxy_egress_validates_observe_and_enforces_admits
+lib audit::broker_registry::owned_reservation::tests::owned_reservation_binds_launch_material_and_egress_policy_and_fails_closed_on_drift
+
+# Deliverable 3: Format15|Format16 widening + native control16 E3 opening + Store16 invariants
+lib audit::broker_registry::owned_reservation::tests::native_store15_reservation_replays_its_receipt_and_refuses_other_subjects
+lib audit::broker_registry::owned_reservation::tests::native_store15_reservation_refuses_ungranted_runtimes_and_closed_sessions
+lib audit::broker_registry::owned_reservation::tests::native_store15_forged_decision_receipts_are_refused_unchanged
+lib audit::broker_registry::owned_reservation::tests::reservation_result_verification_refuses_every_mismatch
+lib audit::broker_registry::owned_reservation::tests::native_store16_admits_reservation_claim_and_owned_egress_channel_open_preserving_invariants
+
+# Deliverable 4: Live session_stopped recheck + InDoubt non-promotion guard + D2 Store settlement invariants
+lib audit::broker_registry::owned_reservation::tests::session_stopped_refuses_reservation_prepare_arm_create_claim_and_egress_open
+lib audit::broker_registry::owned_reservation::tests::indoubt_owned_worker_cannot_be_promoted_to_active_or_claimed
+lib audit::control::supervision::owned_claim_tests::native_store15_claim_rereads_the_reservation_receipt_after_reopen
+lib audit::control::supervision::owned_claim_tests::native_store15_revoked_session_closes_the_first_claim
+lib audit::control::supervision::owned_claim_tests::native_store15_withdrawn_initiator_closes_the_first_claim
+lib audit::control::supervision::owned_claim_tests::native_store15_owned_transition_refusals_leave_the_head_unchanged
+lib audit::control::supervision::owned_claim_tests::native_store15_settlement_refuses_other_brokers_claimed_and_settled_workers
+lib audit::control::supervision::owned_claim_tests::native_store15_operator_settles_a_revoked_brokers_worker
+lib audit::control::supervision::owned_claim_tests::native_store15_operator_settlement_is_refused_once_a_start_exists
+
+# Deliverable 5: OidcGateway::initiator_session_admits + G05 OIDC initiator admission
+lib audit::broker_registry::owned_reservation::tests::oidc_initiators_are_refused_at_reservation_and_first_claim
+lib audit::broker_registry::owned_reservation::tests::oidc_initiator_admitted_with_live_check_and_refused_on_logout_or_restart
+lib api::oidc::gateway::admission_tests::owned_admission_tests::oidc_initiator_session_admits_checks_live_session_ceiling_and_fails_closed_on_logout_expiry_and_restart
+
+# Deliverable 6: MySQL owned projection/read-audit parity + owned route matrix & relay guards
+lib audit::identity::projection::tests::projection_owned_mysql_human_auth_profile_acl_events_and_read_audit_verification
+lib mysql_storage::owned_authority::tests::an_owned_mysql_history_allows_only_the_reserved_kinds_it_verifies
+lib api::human_sources::tests::modern_route_matrix_closes_before_body_extractors_and_store
+lib api::human_sources::tests::every_existing_control_alias_and_head_closes_before_body_and_store
+lib audit::relay::scoped_tests::owned_relay_revoke_validates_source_before_lookup_and_leaves_unknown_grant_unwritten
