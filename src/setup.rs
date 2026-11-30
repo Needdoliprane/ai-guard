@@ -27,7 +27,8 @@ mod installation;
 mod native;
 #[cfg(test)]
 pub(crate) use native::{
-    open_owned_gateway_fixture, open_owned_maintenance_fixture, prepare_owned_gateway_fixture,
+    open_activated_owned_gateway_fixture, open_owned_gateway_fixture,
+    open_owned_maintenance_fixture, prepare_owned_gateway_fixture,
 };
 mod storage;
 #[cfg(test)]

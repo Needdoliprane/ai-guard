@@ -17,10 +17,10 @@
 //! no credential, no provider resolution and no egress. Every other
 //! combination is refused until its own slice qualifies it.
 use super::{
-    LaunchSpecV1, NetworkV1, RestartPolicyV1, RuntimeKindV1, SecurityPresetV1, bounded,
-    content_hash, hash, invalid, uuid,
+    DecisionReceiptV1, EgressLaunchV1, LaunchSpecV1, NetworkV1, RestartPolicyV1, RuntimeKindV1,
+    SecurityPresetV1, bounded, content_hash, hash, invalid, uuid,
 };
-use crate::model::{CommandSpec, DecisionRequest};
+use crate::model::{CommandSpec, Decision, DecisionRequest, Event};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -56,6 +56,11 @@ pub struct SessionLaunchTemplateV1 {
     pub workspace_import_policy_version: u32,
     pub provider: String,
     pub capture_output: bool,
+    /// Optional mediated broker-proxy egress axis of the launch template.
+    /// Absent on offline templates so historical template commitments are
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<EgressLaunchV1>,
 }
 
 impl SessionLaunchTemplateV1 {
@@ -92,22 +97,29 @@ impl SessionLaunchTemplateV1 {
             credential_binding_id: None,
             credential_names: Vec::new(),
             provider_resolution: None,
-            egress: None,
+            egress: self.egress.clone(),
         };
         spec.validate()?;
         spec.validate_supervised()?;
         Ok(spec)
     }
 
-    /// Closed first-slice subset, then the shared launch validator.
+    /// Closed native subset, then the shared launch validator.
     pub fn validate(&self) -> anyhow::Result<()> {
+        let profile_admitted = match &self.egress {
+            None => ["strict", "review"].contains(&self.profile.as_str()),
+            Some(egress) => {
+                egress.validate()?;
+                self.profile == "observe"
+            }
+        };
         invalid(
             self.version == 1
                 && self.provider == "generic"
                 && self.network == NetworkV1::None
                 && self.security_preset.requires_no_engine_logs()
                 && !self.security_preset.is_interactive()
-                && ["strict", "review"].contains(&self.profile.as_str())
+                && profile_admitted
                 && !self.command.argv.is_empty()
                 && self.command.argv.len() <= MAX_COMMAND_ARGS
                 && self
@@ -287,6 +299,70 @@ pub struct OwnedLaunchInboxPageV1 {
     pub next_after_seq: Option<i64>,
 }
 
+/// Request of the owned `InitialDecision` member: commits to the exact
+/// `OwnedLaunchMaterialV1::material_hash` the broker read; the gateway derives
+/// the policy `DecisionRequest` strictly from durable launch material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedInitialDecisionRequestV1 {
+    pub version: u32,
+    pub material_hash: String,
+}
+
+impl OwnedInitialDecisionRequestV1 {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        invalid(self.version == 1)?;
+        hash(&self.material_hash)
+    }
+}
+
+/// Durable receipt of the owned `InitialDecision` member (D5/H5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedInitialDecisionResultV1 {
+    pub version: u32,
+    pub launch_operation_id: Uuid,
+    pub material_hash: String,
+    pub request: DecisionRequest,
+    pub decision: Decision,
+    pub receipt: DecisionReceiptV1,
+    pub replayed: bool,
+}
+
+/// Request of the owned `ExecutionEvents` member: one broker-observed event
+/// from the closed allowed event kind set, strictly bound to the routed worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedExecutionEventRequestV1 {
+    pub version: u32,
+    pub worker_id: String,
+    pub attempt_id: String,
+    pub event: Event,
+}
+
+impl OwnedExecutionEventRequestV1 {
+    pub fn validate(&self, routed_worker_id: &str) -> anyhow::Result<()> {
+        invalid(self.version == 1 && self.worker_id == routed_worker_id)?;
+        uuid(&self.worker_id)?;
+        uuid(&self.attempt_id)?;
+        uuid(&self.event.id)?;
+        self.event.validate()
+    }
+}
+
+/// Durable receipt of the owned `ExecutionEvents` member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedExecutionEventResultV1 {
+    pub version: u32,
+    pub worker_id: String,
+    pub attempt_id: String,
+    pub event_id: String,
+    pub audit_seq: i64,
+    pub audit_hash: String,
+    pub replayed: bool,
+}
+
 /// Valid material of the closed first-slice template (`/bin/true`, strict,
 /// Docker, 60 s, no capture) for the tests of the broker and runner seams.
 #[cfg(test)]
@@ -333,6 +409,7 @@ pub(crate) fn test_material(
                 workspace_import_policy_version: 1,
                 provider: "generic".into(),
                 capture_output: false,
+                egress: None,
             },
         },
     }

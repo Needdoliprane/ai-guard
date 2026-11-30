@@ -35,6 +35,8 @@ fn request() -> OwnedSupervisedReservationRequestV1 {
             intent_hash: "ab".repeat(32),
             admission,
         },
+        launch_operation_id: None,
+        launch_material_hash: None,
     }
 }
 
@@ -62,7 +64,19 @@ fn request_hash_engages_the_subject_and_refuses_a_broker_claimed_approval() {
     let mut profile = request.clone();
     profile.profile = "broker_supervision_owned_v2".into();
     assert_eq!(profile.validate(), Err(Code::ProtocolMismatch));
-    let mut format = request;
-    format.subject.source_format = 16;
-    assert_eq!(format.validate(), Err(Code::MigrationRequired));
+    // Format15 and Format16 are admitted; Format14 is refused by reservation
+    // policy and Format17 is unknown.
+    assert!(!admits_sqlite_reservation(OwnedSourceFormatV2::Format14));
+    assert!(admits_sqlite_reservation(OwnedSourceFormatV2::Format15));
+    assert!(admits_sqlite_reservation(OwnedSourceFormatV2::Format16));
+    let mut format16 = request.clone();
+    format16.subject.source_format = 16;
+    assert_eq!(format16.validate(), Ok(()));
+    let mut format17 = request.clone();
+    format17.subject.source_format = 17;
+    assert_eq!(format17.validate(), Err(Code::MigrationRequired));
+    // Launch binding fields must be paired.
+    let mut half_bound = request;
+    half_bound.launch_operation_id = Some(Uuid::new_v4());
+    assert_eq!(half_bound.validate(), Err(Code::InvalidRequest));
 }

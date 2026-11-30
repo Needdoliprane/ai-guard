@@ -16,6 +16,8 @@ use super::owned_supervision::{OwnedProof, classify};
 use crate::{
     audit::{
         CheckedTransaction, HumanSourceAccess, OwnedBrokerWindow, OwnedRetainedSourceFacts, Store,
+        control::supervision::owned_admission::{self, OidcInitiatorAdmits},
+        decision_codec,
     },
     broker_registry::{
         BrokerIdentityV1, BrokerRuntimeKindV1, BrokerV1,
@@ -23,21 +25,29 @@ use crate::{
         owned_supervision::OwnedChecked,
     },
     control::{
-        RuntimeKindV1,
+        DecisionPhaseV1, DecisionReceiptV1, RuntimeKindV1,
         session_control::{
-            ProvisionSessionLaunchTargetV1, SessionLaunchReceiptV1, SessionLaunchTargetRecordV1,
-            SessionPrepareReceiptV1,
+            OidcInitiatorSessionV1, ProvisionSessionLaunchTargetV1, SessionLaunchReceiptV1,
+            SessionLaunchTargetRecordV1, SessionPrepareReceiptV1,
         },
         session_execution::{
-            OwnedLaunchInboxEntryV1, OwnedLaunchInboxPageV1, OwnedLaunchInboxRequestV1,
-            OwnedLaunchMaterialV1, SessionExecutionTargetV1,
+            OwnedInitialDecisionRequestV1, OwnedInitialDecisionResultV1, OwnedLaunchInboxEntryV1,
+            OwnedLaunchInboxPageV1, OwnedLaunchInboxRequestV1, OwnedLaunchMaterialV1,
+            SessionExecutionTargetV1,
         },
         session_stop::{OwnedStopInboxEntryV1, OwnedStopInboxPageV1, OwnedStopInboxRequestV1},
     },
-    identity::{ContextModeV1, HumanAccountV1, HumanCapabilityV1, MembershipV1},
+    identity::{ContextModeV1, HumanAccountV1, HumanCapabilityV1, MembershipV1, PrincipalRefV1},
+    model::{Decision, DecisionRequest},
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
 use uuid::Uuid;
+
+/// Origin metadata field recorded on every `security.decision` event produced
+/// by the owned `InitialDecision` member (D5/H5).
+pub(in crate::audit) const OWNED_INITIAL_DECISION_ORIGIN: &str = "owned_initial_decision";
+const OWNED_INITIAL_DECISION_EVENT_DOMAIN: &[u8] = b"ai-guard:owned-initial-decision:v1";
 
 /// Outcome of an execution entry: the outer result is the shared owned proof
 /// and transaction, the inner one the closed execution refusal.
@@ -104,6 +114,8 @@ struct LaunchInitiator {
     membership_id: String,
     organization_scope: String,
     session_id: String,
+    #[serde(default)]
+    initiator_session: Option<OidcInitiatorSessionV1>,
 }
 
 /// Read back the launch's own audit event and the initiator it names.
@@ -130,13 +142,16 @@ fn launch_initiator(db: &Connection, launch: &RetainedLaunch) -> anyhow::Result<
 /// Whether the initiator still holds the right it launched with: an active
 /// account, the same active membership in the same organization of this
 /// tenant, `launch_session` in that personal context, and a place among the
-/// current target's launchers. No token ceiling exists here, since no human
-/// request is involved; the membership itself is the authority.
+/// current target's launchers. For an OIDC initiator (`HumanOidc`), the live
+/// gateway admission predicate (`oidc`) must also confirm that the launch's
+/// OIDC session is still admitted in memory with `LaunchSession` inside its
+/// capability ceiling; without it, OIDC launches fail closed.
 fn initiator_current(
     tx: &CheckedTransaction<'_>,
     tenant: &str,
     initiator: &LaunchInitiator,
     record: &SessionLaunchTargetRecordV1,
+    oidc: Option<OidcInitiatorAdmits<'_>>,
 ) -> anyhow::Result<bool> {
     use crate::audit::identity::json_row;
     crate::audit::identity::require_identity_read(tx)?;
@@ -159,6 +174,30 @@ fn initiator_current(
         || member.organization_scope != initiator.organization_scope
     {
         return Ok(false);
+    }
+    match &account.principal {
+        PrincipalRefV1::HumanLocal { .. } => {
+            if initiator.initiator_session.is_some() {
+                return Ok(false);
+            }
+        }
+        PrincipalRefV1::HumanOidc { .. } => {
+            let Some(session) = initiator.initiator_session.as_ref() else {
+                return Ok(false);
+            };
+            if session.validate().is_err()
+                || !oidc.is_some_and(|admits| {
+                    admits(
+                        &account.principal,
+                        session,
+                        HumanCapabilityV1::LaunchSession,
+                    )
+                })
+            {
+                return Ok(false);
+            }
+        }
+        _ => return Ok(false),
     }
     let Ok(context) = crate::identity::authorize_context(
         &account.principal,
@@ -196,6 +235,7 @@ fn designated(
     tenant: &str,
     launch: &RetainedLaunch,
     broker: &BrokerV1,
+    oidc: Option<OidcInitiatorAdmits<'_>>,
 ) -> anyhow::Result<Result<SessionExecutionTargetV1, ExecutionCode>> {
     let receipt = &launch.receipt;
     let row: Option<(i64, bool, String)> = tx
@@ -251,7 +291,7 @@ fn designated(
         return Ok(Err(ExecutionCode::Forbidden));
     }
     let initiator = launch_initiator(tx, launch)?;
-    if !initiator_current(tx, tenant, &initiator, &record)? {
+    if !initiator_current(tx, tenant, &initiator, &record, oidc)? {
         return Ok(Err(ExecutionCode::LaunchClosed));
     }
     Ok(Ok(execution))
@@ -389,6 +429,7 @@ impl Store {
         facts: &OwnedRetainedSourceFacts,
         identity: &BrokerIdentityV1,
         launch_operation_id: Uuid,
+        oidc: Option<OidcInitiatorAdmits<'_>>,
     ) -> OwnedExecutionOutcome<OwnedLaunchMaterialV1> {
         if launch_operation_id.is_nil() {
             return Ok(Err(ExecutionCode::InvalidRequest));
@@ -401,6 +442,7 @@ impl Store {
                 facts,
                 identity,
                 launch_operation_id,
+                oidc,
             )? {
                 Ok(material) => material,
                 Err(code) => return Ok(Err(code)),
@@ -413,7 +455,8 @@ impl Store {
     /// The same material inside an owned transaction already open by its
     /// caller, with the same refusals: the core of `owned_launch_material`,
     /// for a member that verifies the launch in its own transaction (the
-    /// supervised reservation of G05). It publishes nothing.
+    /// initial decision and supervised reservation of G05). It publishes
+    /// nothing.
     pub(in crate::audit) fn owned_launch_material_in(
         &self,
         tx: &CheckedTransaction<'_>,
@@ -421,6 +464,7 @@ impl Store {
         facts: &OwnedRetainedSourceFacts,
         identity: &BrokerIdentityV1,
         launch_operation_id: Uuid,
+        oidc: Option<OidcInitiatorAdmits<'_>>,
     ) -> OwnedExecutionOutcome<OwnedLaunchMaterialV1> {
         if launch_operation_id.is_nil() {
             return Ok(Err(ExecutionCode::InvalidRequest));
@@ -436,7 +480,7 @@ impl Store {
         };
         launch.verify(tx, &operation).map_err(fail)?;
         let execution =
-            match designated(tx, &self.tenant_id, &launch, &current.broker).map_err(fail)? {
+            match designated(tx, &self.tenant_id, &launch, &current.broker, oidc).map_err(fail)? {
                 Ok(execution) => execution,
                 Err(code) => return Ok(Err(code)),
             };
@@ -471,6 +515,7 @@ impl Store {
         facts: &OwnedRetainedSourceFacts,
         identity: &BrokerIdentityV1,
         request: &OwnedLaunchInboxRequestV1,
+        oidc: Option<OidcInitiatorAdmits<'_>>,
     ) -> OwnedExecutionOutcome<OwnedLaunchInboxPageV1> {
         if request.validate().is_err() {
             return Ok(Err(ExecutionCode::InvalidRequest));
@@ -490,7 +535,7 @@ impl Store {
             for (operation, launch) in scanned {
                 last = Some(launch.event_seq);
                 launch.verify(tx, &operation).map_err(fail)?;
-                let designated = designated(tx, &self.tenant_id, &launch, &current.broker)
+                let designated = designated(tx, &self.tenant_id, &launch, &current.broker, oidc)
                     .map_err(fail)?
                     .is_ok();
                 if !designated || launch.expired(clock.at()).map_err(fail)? {
@@ -513,6 +558,316 @@ impl Store {
             };
             self.owned_public(&page)?;
             Ok(Ok(page))
+        })
+    }
+}
+
+/// Phase-1 result of the owned `InitialDecision` member (D5/H5).
+#[derive(serde::Serialize)]
+pub(crate) enum OwnedInitialDecisionPlan {
+    /// Exact replay of an already committed owned initial decision for this
+    /// launch and material hash.
+    Replayed(OwnedInitialDecisionResultV1),
+    /// No decision has been recorded yet; the caller must run the gateway's
+    /// policy/Jev evaluator asynchronously outside SQLite and commit via
+    /// [`Store::owned_commit_initial_decision`].
+    Evaluate {
+        request: DecisionRequest,
+        request_hash: String,
+        material_hash: String,
+    },
+}
+
+/// Look up a committed native launch operation for `session_id`, if the
+/// preparation tables are installed and a launch exists for that session.
+pub(in crate::audit) fn launch_operation_for_session(
+    db: &Connection,
+    session_id: &str,
+) -> anyhow::Result<Option<Uuid>> {
+    if !crate::audit::session_prepare::installed(db)? {
+        return Ok(None);
+    }
+    let op: Option<String> = db
+        .query_row(
+            "SELECT operation_id FROM session_launches WHERE session_id=?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    op.map(|value| Ok(Uuid::parse_str(&value)?)).transpose()
+}
+
+fn owned_initial_decision_origin(
+    material: &OwnedLaunchMaterialV1,
+    material_hash: &str,
+    broker_id: &str,
+    incarnation_id: &str,
+) -> Value {
+    json!({
+        "version": 1,
+        "launch_operation_id": material.launch_operation_id.to_string(),
+        "launch_audit_seq": material.launch_audit_seq,
+        "launch_audit_hash": material.launch_audit_hash,
+        "material_hash": material_hash,
+        "broker_id": broker_id,
+        "incarnation_id": incarnation_id,
+    })
+}
+
+fn verify_owned_initial_decision_replay(
+    stored: &crate::model::StoredEvent,
+    material: &OwnedLaunchMaterialV1,
+    material_hash: &str,
+    broker_id: &str,
+    incarnation_id: &str,
+    request: &DecisionRequest,
+    request_hash: &str,
+) -> Result<OwnedInitialDecisionResultV1, ExecutionCode> {
+    let expected_origin =
+        owned_initial_decision_origin(material, material_hash, broker_id, incarnation_id);
+    let Some(actual_origin) = stored.event.data.get(OWNED_INITIAL_DECISION_ORIGIN) else {
+        return Err(ExecutionCode::OperationConflict);
+    };
+    if actual_origin != &expected_origin {
+        return Err(ExecutionCode::OperationConflict);
+    }
+    let Some(decision) = stored.event.decision.clone() else {
+        return Err(ExecutionCode::OperationConflict);
+    };
+    Ok(OwnedInitialDecisionResultV1 {
+        version: 1,
+        launch_operation_id: material.launch_operation_id,
+        material_hash: material_hash.to_owned(),
+        request: request.clone(),
+        decision,
+        receipt: DecisionReceiptV1 {
+            version: 1,
+            request_id: request.request_id.clone(),
+            request_hash: request_hash.to_owned(),
+            phase: DecisionPhaseV1::Initial,
+            audit_seq: stored.seq,
+            audit_hash: stored.hash.clone(),
+        },
+        replayed: true,
+    })
+}
+
+impl Store {
+    /// Phase 1 of the owned `InitialDecision` member (D5/H5): validates broker
+    /// proof, `Format15 | Format16`, live `owned_launch_material_in` (including
+    /// `session_stopped` and OIDC initiator admission), and exact `material_hash`.
+    /// Derives `DecisionRequest` strictly from durable launch material. Returns
+    /// either an exact verified replay or the derived request to evaluate
+    /// asynchronously outside SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn owned_prepare_initial_decision(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        launch_operation_id: Uuid,
+        input: &OwnedInitialDecisionRequestV1,
+        oidc: Option<OidcInitiatorAdmits<'_>>,
+    ) -> OwnedExecutionOutcome<OwnedInitialDecisionPlan> {
+        if launch_operation_id.is_nil() || input.validate().is_err() {
+            return Ok(Err(ExecutionCode::InvalidRequest));
+        }
+        let proof = OwnedProof::Windowed(window, identity);
+        self.owned_business(access, &proof, false, |tx, clock| {
+            let fail = |error: anyhow::Error| classify(self, &error);
+            let current = self.owned_current(tx, clock, facts, identity)?;
+            let version: i64 = tx
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(|error| fail(error.into()))?;
+            if !owned_admission::admits_owned_rail(version) {
+                return Ok(Err(ExecutionCode::FormatNotAdmitted));
+            }
+            let material = match self.owned_launch_material_in(
+                tx,
+                clock,
+                facts,
+                identity,
+                launch_operation_id,
+                oidc,
+            )? {
+                Ok(material) => material,
+                Err(code) => return Ok(Err(code)),
+            };
+            let material_hash = material.material_hash().map_err(fail)?;
+            if material_hash != input.material_hash {
+                return Ok(Err(ExecutionCode::InvalidRequest));
+            }
+            let request = material.decision_request().map_err(fail)?;
+            let request_hash = match decision_codec::validate_request(&request, &self.redactor) {
+                Ok(hash) => hash,
+                Err(_) => return Ok(Err(ExecutionCode::InvalidRequest)),
+            };
+            let existing = match Store::lookup_decision(tx, &request, &request_hash) {
+                Ok(existing) => existing,
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<decision_codec::DecisionFailure>(),
+                        Some(
+                            decision_codec::DecisionFailure::Conflict
+                                | decision_codec::DecisionFailure::AmbiguousHistory
+                        )
+                    ) =>
+                {
+                    return Ok(Err(ExecutionCode::OperationConflict));
+                }
+                Err(error) => return Err(fail(error)),
+            };
+            if let Some(stored) = existing {
+                let replayed = match verify_owned_initial_decision_replay(
+                    &stored,
+                    &material,
+                    &material_hash,
+                    &current.identity.subject.broker_id,
+                    &current.identity.subject.incarnation_id,
+                    &request,
+                    &request_hash,
+                ) {
+                    Ok(replayed) => replayed,
+                    Err(code) => return Ok(Err(code)),
+                };
+                self.owned_public(&replayed)?;
+                return Ok(Ok(OwnedInitialDecisionPlan::Replayed(replayed)));
+            }
+            if !tx.lease.active {
+                return Ok(Err(ExecutionCode::SupervisionInactive));
+            }
+            Ok(Ok(OwnedInitialDecisionPlan::Evaluate {
+                request,
+                request_hash,
+                material_hash,
+            }))
+        })
+    }
+
+    /// Phase 3 of the owned `InitialDecision` member (D5/H5): re-verifies the
+    /// live broker proof, launch material, `material_hash`, `request_hash`,
+    /// `session_stopped` and OIDC initiator admission inside one checked
+    /// `Business` write transaction, then durably appends the owned
+    /// `security.decision` event bound to `(launch_operation_id, material_hash,
+    /// broker_id, incarnation_id)`. Handles concurrent duplicate replay cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn owned_commit_initial_decision(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        window: &OwnedBrokerWindow<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        launch_operation_id: Uuid,
+        input: &OwnedInitialDecisionRequestV1,
+        expected_request_hash: &str,
+        decision: Decision,
+        jev: Value,
+        oidc: Option<OidcInitiatorAdmits<'_>>,
+    ) -> OwnedExecutionOutcome<OwnedInitialDecisionResultV1> {
+        if launch_operation_id.is_nil() || input.validate().is_err() {
+            return Ok(Err(ExecutionCode::InvalidRequest));
+        }
+        let proof = OwnedProof::Windowed(window, identity);
+        self.owned_business(access, &proof, true, |tx, clock| {
+            let fail = |error: anyhow::Error| classify(self, &error);
+            let current = self.owned_current(tx, clock, facts, identity)?;
+            let version: i64 = tx
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(|error| fail(error.into()))?;
+            if !owned_admission::admits_owned_rail(version) {
+                return Ok(Err(ExecutionCode::FormatNotAdmitted));
+            }
+            let material = match self.owned_launch_material_in(
+                tx,
+                clock,
+                facts,
+                identity,
+                launch_operation_id,
+                oidc,
+            )? {
+                Ok(material) => material,
+                Err(code) => return Ok(Err(code)),
+            };
+            let material_hash = material.material_hash().map_err(fail)?;
+            if material_hash != input.material_hash {
+                return Ok(Err(ExecutionCode::InvalidRequest));
+            }
+            let request = material.decision_request().map_err(fail)?;
+            let request_hash = match decision_codec::validate_request(&request, &self.redactor) {
+                Ok(hash) => hash,
+                Err(_) => return Ok(Err(ExecutionCode::InvalidRequest)),
+            };
+            if request_hash != expected_request_hash {
+                return Ok(Err(ExecutionCode::OperationConflict));
+            }
+            let existing = match Store::lookup_decision(tx, &request, &request_hash) {
+                Ok(existing) => existing,
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<decision_codec::DecisionFailure>(),
+                        Some(
+                            decision_codec::DecisionFailure::Conflict
+                                | decision_codec::DecisionFailure::AmbiguousHistory
+                        )
+                    ) =>
+                {
+                    return Ok(Err(ExecutionCode::OperationConflict));
+                }
+                Err(error) => return Err(fail(error)),
+            };
+            let broker_id = current.identity.subject.broker_id.as_str();
+            let incarnation_id = current.identity.subject.incarnation_id.as_str();
+            if let Some(stored) = existing {
+                let replayed = match verify_owned_initial_decision_replay(
+                    &stored,
+                    &material,
+                    &material_hash,
+                    broker_id,
+                    incarnation_id,
+                    &request,
+                    &request_hash,
+                ) {
+                    Ok(replayed) => replayed,
+                    Err(code) => return Ok(Err(code)),
+                };
+                self.owned_public(&replayed)?;
+                return Ok(Ok(replayed));
+            }
+            if !tx.lease.active {
+                return Ok(Err(ExecutionCode::SupervisionInactive));
+            }
+            let mut event =
+                decision_codec::build_event(&request, &request_hash, decision.clone(), jev)
+                    .map_err(fail)?;
+            event.id = crate::model::bound_event_id(
+                OWNED_INITIAL_DECISION_EVENT_DOMAIN,
+                launch_operation_id,
+            );
+            event.data[OWNED_INITIAL_DECISION_ORIGIN] =
+                owned_initial_decision_origin(&material, &material_hash, broker_id, incarnation_id);
+            let (event, payload) = self.prepare_event(event).map_err(fail)?;
+            let stored = self
+                .append_in_transaction(tx, event, payload)
+                .map_err(fail)?;
+            let result = OwnedInitialDecisionResultV1 {
+                version: 1,
+                launch_operation_id,
+                material_hash,
+                request: request.clone(),
+                decision,
+                receipt: DecisionReceiptV1 {
+                    version: 1,
+                    request_id: request.request_id,
+                    request_hash,
+                    phase: DecisionPhaseV1::Initial,
+                    audit_seq: stored.seq,
+                    audit_hash: stored.hash,
+                },
+                replayed: false,
+            };
+            self.owned_public(&result)?;
+            Ok(Ok(result))
         })
     }
 }

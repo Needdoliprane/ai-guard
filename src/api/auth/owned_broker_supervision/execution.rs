@@ -79,6 +79,24 @@ pub(in crate::api) struct OwnedBrokerExecutionWork {
 }
 
 impl OwnedBrokerExecutionWork {
+    /// Gateway state retained for the life of this accepted execution work.
+    pub(in crate::api) fn state(&self) -> &GatewayState {
+        &self.identity.state
+    }
+
+    /// Request screening dictionary (gateway secrets + this broker's bearer).
+    pub(in crate::api) fn redactor(&self) -> &Redactor {
+        &self.identity.redactor
+    }
+
+    /// Charge the tenant's control write quota before a fresh mutating step.
+    pub(in crate::api) fn charge_write_quota(&self) -> Result<(), ExecutionCode> {
+        self.identity
+            .tenant
+            .write_quota()
+            .map_err(|_| ExecutionCode::ExecutionUnavailable)
+    }
+
     /// Target chosen by the transport gate's exact route classification.
     pub(in crate::api) fn target(&self) -> OwnedExecutionTargetV1 {
         self.target

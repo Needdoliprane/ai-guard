@@ -1115,12 +1115,6 @@ async fn every_existing_control_alias_and_head_closes_before_body_and_store() {
         ("POST", "/api/v1/brokers/heartbeat"),
         ("POST", "/api/v1/brokers/checkpoints"),
         ("GET", "/api/v1/brokers/checkpoints/self"),
-        ("POST", "/api/v1/relay/messages"),
-        ("GET", "/api/v1/relay/messages"),
-        (
-            "POST",
-            "/api/v1/relay/messages/00000000-0000-4000-8000-000000000001/ack",
-        ),
     ];
     for (method, path) in routes {
         for (router, prefix) in [(&dedicated, ""), (&nested, "/control")] {
@@ -1144,6 +1138,36 @@ async fn every_existing_control_alias_and_head_closes_before_body_and_store() {
                     "{method} {prefix}{path}"
                 );
             }
+        }
+    }
+    // Native R5 worker relay routes are wired on the owned control transport:
+    // anonymous requests fail with 401 before polling the body or touching any
+    // Store; HEAD stays closed with 503.
+    let owned_worker_relay = [
+        ("POST", "/api/v1/relay/messages", StatusCode::UNAUTHORIZED),
+        ("GET", "/api/v1/relay/messages", StatusCode::UNAUTHORIZED),
+        (
+            "HEAD",
+            "/api/v1/relay/messages",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "POST",
+            "/api/v1/relay/messages/00000000-0000-4000-8000-000000000001/ack",
+            StatusCode::UNAUTHORIZED,
+        ),
+    ];
+    for (method, path, expected) in owned_worker_relay {
+        for (router, prefix) in [(&dedicated, ""), (&nested, "/control")] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(format!("{prefix}{path}"))
+                .body(Body::from_stream(futures_util::stream::pending::<
+                    Result<axum::body::Bytes, std::io::Error>,
+                >()))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{method} {prefix}{path}");
         }
     }
     assert!(observed_a.try_recv().is_err());

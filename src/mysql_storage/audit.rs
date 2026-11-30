@@ -13,12 +13,15 @@ use super::{
 use crate::{
     audit::{
         AuditCapacityFailureV1, AuditCapacityPolicyV1, AuditCapacityV1, AuthorityReceiptV1,
-        EventQuery, Integrity, MAX_EVENT_BATCH, RETIREMENT_RESUME_EVENT_KIND,
+        EventQuery, HumanDiscoveryStale, HumanEventFilterV1, HumanEventPollV1,
+        HumanProfileSnapshotV1, HumanStorePageV1, Integrity, MAX_EVENT_BATCH,
+        RETIREMENT_RESUME_EVENT_KIND,
         capacity_policy::{PHYSICAL_BYTES, ReservedWrite},
         control_delivery_kind,
         decision_codec::{self, DecisionFailure},
         entities,
         event_codec::{digest, prepare_event},
+        human::{HumanReadAuditV1, safe_source},
         overview,
         owned_mysql_authority::{self, OwnedAuthoritySnapshotV1, OwnedIncarnationInputV1},
         retirement_resume_record, supervision_admission, supervision_genesis,
@@ -34,7 +37,12 @@ use crate::{
         MutationResultV1, QuotaPolicyV1, QuotaUsageV1, SupervisedAdmissionV1, WorkerMutationV1,
         WorkerV1, invalid, uuid,
     },
-    identity::IdentityFailureV1,
+    identity::{
+        AuthorizedScopeV1, ContextModeV1, HUMAN_MAX_PAGE_BYTES, HUMAN_MAX_PAGE_ITEMS,
+        HUMAN_PAGE_ENVELOPE_RESERVE, HumanEventContentV1, HumanEventItemV1, HumanEventMetadataV1,
+        HumanReadReceiptV1, HumanReadViewV1, HumanResourceItemV1, IdentityFailureV1,
+        PrincipalRefV1, VerifiedLocalCredentialV1,
+    },
     model::{Decision, DecisionRequest, Event, Outcome, StoredEvent},
     policy::Policy,
     redaction::Redactor,
@@ -799,6 +807,8 @@ pub(crate) fn classify_owned_failure(
                     | WorkloadFailureV1::InvalidRequest
             )
         )
+        || cause.is::<IdentityFailureV1>()
+        || cause.is::<HumanDiscoveryStale>()
         || cause.downcast_ref::<AuditCapacityFailureV1>()
             == Some(&AuditCapacityFailureV1::OrdinaryWriteBudgetExhausted);
     if business {
@@ -867,6 +877,33 @@ enum Mutation<'a> {
         input: OwnedIncarnationInputV1,
         expected_revision: u64,
     },
+    OwnedHumanProfile {
+        expected_revision: u64,
+        principal: &'a PrincipalRefV1,
+        transient: &'a Redactor,
+        request_id: &'a mut String,
+        out: &'a mut Option<HumanProfileSnapshotV1>,
+    },
+    OwnedHumanResources {
+        expected_revision: u64,
+        scope: &'a AuthorizedScopeV1,
+        after: &'a str,
+        limit: usize,
+        transient: &'a Redactor,
+        request_id: &'a mut String,
+        out: &'a mut Option<(Vec<HumanResourceItemV1>, String, bool)>,
+    },
+    OwnedHumanEvents {
+        expected_revision: u64,
+        scope: &'a AuthorizedScopeV1,
+        filter: &'a HumanEventFilterV1,
+        after: i64,
+        upper: Option<i64>,
+        limit: usize,
+        transient: &'a Redactor,
+        request_id: &'a mut String,
+        out: &'a mut Option<(Vec<HumanEventItemV1>, i64, i64, bool)>,
+    },
 }
 
 enum AppendKind<'a> {
@@ -884,6 +921,39 @@ enum AppendKind<'a> {
     RevokeWorkload(Box<workload::Revocation>),
     /// The authority before this incarnation; the event itself extends it.
     OwnedIncarnation(Box<OwnedAuthoritySnapshotV1>),
+    /// Audited `control.identity.access` event for owned MySQL human reads.
+    HumanRead,
+}
+
+fn build_human_read_event(
+    projection: &crate::audit::identity::projection::Projection,
+    principal: &PrincipalRefV1,
+    scope: Option<&AuthorizedScopeV1>,
+    action: &str,
+    result_count: usize,
+    transient: &Redactor,
+) -> Result<(String, Event)> {
+    let request_id = Uuid::new_v4().to_string();
+    let record = HumanReadAuditV1 {
+        version: 1,
+        request_id: request_id.clone(),
+        principal: principal.clone(),
+        membership_id: scope.map(|s| s.membership_id().to_owned()),
+        mode: scope.map(AuthorizedScopeV1::mode),
+        membership_revision: scope.map(AuthorizedScopeV1::membership_revision),
+        authorization_revision: projection.revision(),
+        action: action.into(),
+        result_count,
+    };
+    projection.verify_read_audit(&record)?;
+    let mut event = Event::new("control.identity.access");
+    event.data = serde_json::to_value(&record)?;
+    let raw = serde_json::to_value(&event)?;
+    ensure!(
+        transient.value(&raw) == raw,
+        "human read audit identity requires redaction"
+    );
+    Ok((request_id, event))
 }
 
 struct PreparedWrite {
@@ -2365,6 +2435,223 @@ impl MysqlAuditStore {
             .revision())
     }
 
+    /// Collect local human credential digests (`workload = false`) and
+    /// historical workload digests (`workload = true`) together with the
+    /// current identity authorization revision from one verified owned snapshot.
+    pub(crate) async fn owned_visit_candidates(&self) -> Result<(u64, Vec<([u8; 32], bool)>)> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned human candidates require an owned MySQL source"
+        );
+        let (prefix, _, _) = self.read_verified(None, None).await?;
+        let mut entries = Vec::new();
+        let revision = if let Some(identity) = &prefix.identity {
+            identity.projection().visit_local_digests(|digest| {
+                entries.push((digest, false));
+                Ok(())
+            })?;
+            identity.projection().revision()
+        } else {
+            0
+        };
+        if let Some(workload) = &prefix.workload {
+            workload.visit_historical_digests(|digest| {
+                entries.push((digest, true));
+                Ok(())
+            })?;
+        }
+        Ok((revision, entries))
+    }
+
+    /// Authenticate one local human credential digest on an owned MySQL source,
+    /// failing closed with `HumanDiscoveryStale` if the identity revision drifted.
+    pub(crate) async fn owned_authenticate_local_digest(
+        &self,
+        expected_revision: u64,
+        digest: &[u8; 32],
+    ) -> Result<Option<VerifiedLocalCredentialV1>> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned local authentication requires an owned MySQL source"
+        );
+        let (prefix, _, _) = self.read_verified(None, None).await?;
+        let Some(identity) = &prefix.identity else {
+            return Ok(None);
+        };
+        ensure!(
+            identity.projection().revision() == expected_revision,
+            HumanDiscoveryStale
+        );
+        identity
+            .projection()
+            .authenticate_local_digest(digest, Utc::now())
+    }
+
+    /// Authorize one human context selection on an owned MySQL source.
+    pub(crate) async fn owned_authorize_human_context(
+        &self,
+        expected_revision: u64,
+        principal: &PrincipalRefV1,
+        membership_id: &str,
+        revision: u64,
+        mode: ContextModeV1,
+    ) -> Result<AuthorizedScopeV1> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned context authorization requires an owned MySQL source"
+        );
+        let (prefix, _, _) = self.read_verified(None, None).await?;
+        let identity = prefix
+            .identity
+            .as_ref()
+            .ok_or(IdentityFailureV1::ContextRevoked)?;
+        ensure!(
+            identity.projection().revision() == expected_revision,
+            HumanDiscoveryStale
+        );
+        identity.projection().authorize_human_context(
+            principal,
+            &self.tenant,
+            membership_id,
+            revision,
+            mode,
+        )
+    }
+
+    /// Read the authenticated human's profile snapshot on an owned MySQL source,
+    /// appending a real `control.identity.access` (`identity`) audit event when
+    /// the account is active.
+    pub(crate) async fn owned_human_profile(
+        &self,
+        expected_revision: u64,
+        principal: &PrincipalRefV1,
+        transient: &Redactor,
+    ) -> Result<HumanProfileSnapshotV1> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned human profile requires an owned MySQL source"
+        );
+        let mut request_id = String::new();
+        let mut out = None;
+        self.write(Mutation::OwnedHumanProfile {
+            expected_revision,
+            principal,
+            transient,
+            request_id: &mut request_id,
+            out: &mut out,
+        })
+        .await?;
+        out.context("owned MySQL human profile snapshot missing")
+    }
+
+    /// List authorized active resources on an owned MySQL source, appending a
+    /// real `control.identity.access` (`resources`) audit event and returning
+    /// its durable `HumanReadReceiptV1`.
+    pub(crate) async fn owned_human_resources(
+        &self,
+        expected_revision: u64,
+        scope: &AuthorizedScopeV1,
+        after: &str,
+        limit: usize,
+        transient: &Redactor,
+    ) -> Result<HumanStorePageV1<HumanResourceItemV1>> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned human resources require an owned MySQL source"
+        );
+        crate::audit::human::validate_resource_page(after, limit)?;
+        let mut request_id = String::new();
+        let mut out = None;
+        let (stored, _) = self
+            .write(Mutation::OwnedHumanResources {
+                expected_revision,
+                scope,
+                after,
+                limit,
+                transient,
+                request_id: &mut request_id,
+                out: &mut out,
+            })
+            .await?;
+        let stored = stored.context("owned MySQL human resources read receipt missing")?;
+        let (items, after_resource, has_more) =
+            out.context("owned MySQL human resources page missing")?;
+        Ok(HumanStorePageV1 {
+            items,
+            after_resource,
+            after_event: 0,
+            upper_event: 0,
+            has_more,
+            receipt: HumanReadReceiptV1 {
+                request_id,
+                audit_event_id: stored.event.id,
+                received_at: stored.received_at,
+            },
+        })
+    }
+
+    /// Read authorized audit events (metadata view) on an owned MySQL source,
+    /// appending a real `control.identity.access` (`events`/`event`) audit event
+    /// and returning its durable `HumanReadReceiptV1`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn owned_human_events(
+        &self,
+        expected_revision: u64,
+        scope: &AuthorizedScopeV1,
+        filter: &HumanEventFilterV1,
+        after: i64,
+        upper: Option<i64>,
+        limit: usize,
+        transient: &Redactor,
+    ) -> Result<HumanEventPollV1> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned human events require an owned MySQL source"
+        );
+        ensure!(
+            (1..=HUMAN_MAX_PAGE_ITEMS).contains(&limit)
+                && after >= 0
+                && !filter.export
+                && !filter.stream
+                && filter.view == HumanReadViewV1::Metadata,
+            "invalid owned MySQL human event page"
+        );
+        let mut request_id = String::new();
+        let mut out = None;
+        let (stored, _) = self
+            .write(Mutation::OwnedHumanEvents {
+                expected_revision,
+                scope,
+                filter,
+                after,
+                upper,
+                limit,
+                transient,
+                request_id: &mut request_id,
+                out: &mut out,
+            })
+            .await?;
+        let stored = stored.context("owned MySQL human events read receipt missing")?;
+        let (items, after_event, upper_event, has_more) =
+            out.context("owned MySQL human events page missing")?;
+        Ok(HumanEventPollV1 {
+            after_event,
+            archived_through_seq: None,
+            page: Some(HumanStorePageV1 {
+                items,
+                after_resource: String::new(),
+                after_event,
+                upper_event,
+                has_more,
+                receipt: HumanReadReceiptV1 {
+                    request_id,
+                    audit_event_id: stored.event.id,
+                    received_at: stored.received_at,
+                },
+            }),
+        })
+    }
+
     /// Revoke a binding for a caller already authorized by trusted control.
     pub async fn revoke_workload_binding(
         &self,
@@ -2831,12 +3118,206 @@ impl MysqlAuditStore {
                 *workload_clock = Some(clock);
                 planned
             }
+            Mutation::OwnedHumanProfile {
+                expected_revision,
+                principal,
+                transient,
+                request_id,
+                out,
+            } => {
+                let Some(identity) = &prefix.identity else {
+                    *out = Some(HumanProfileSnapshotV1 {
+                        account: None,
+                        memberships: vec![],
+                        authorization_revision: None,
+                        human_rights_marker: false,
+                    });
+                    return Ok(PreparedWrite {
+                        stored: None,
+                        head,
+                        replayed: false,
+                    });
+                };
+                let projection = identity.projection();
+                ensure!(
+                    projection.revision() == expected_revision,
+                    HumanDiscoveryStale
+                );
+                let snapshot = projection.human_profile_snapshot(principal)?;
+                let has_account = snapshot.account.is_some();
+                *out = Some(snapshot);
+                if !has_account {
+                    return Ok(PreparedWrite {
+                        stored: None,
+                        head,
+                        replayed: false,
+                    });
+                }
+                let (req_id, event) =
+                    build_human_read_event(projection, principal, None, "identity", 1, transient)?;
+                *request_id = req_id;
+                (event, AppendKind::HumanRead)
+            }
+            Mutation::OwnedHumanResources {
+                expected_revision,
+                scope,
+                after,
+                limit,
+                transient,
+                request_id,
+                out,
+            } => {
+                let identity = prefix
+                    .identity
+                    .as_ref()
+                    .ok_or(IdentityFailureV1::ContextRevoked)?;
+                let projection = identity.projection();
+                ensure!(
+                    projection.revision() == expected_revision,
+                    HumanDiscoveryStale
+                );
+                let (current, items, position, has_more) = projection.human_resources_page(
+                    scope,
+                    &self.tenant,
+                    after,
+                    limit,
+                    transient,
+                )?;
+                let (req_id, event) = build_human_read_event(
+                    projection,
+                    current.principal(),
+                    Some(&current),
+                    "resources",
+                    items.len(),
+                    transient,
+                )?;
+                *request_id = req_id;
+                *out = Some((items, position, has_more));
+                (event, AppendKind::HumanRead)
+            }
+            Mutation::OwnedHumanEvents {
+                expected_revision,
+                scope,
+                filter,
+                after,
+                upper,
+                limit,
+                transient,
+                request_id,
+                out,
+            } => {
+                let identity = prefix
+                    .identity
+                    .as_ref()
+                    .ok_or(IdentityFailureV1::ContextRevoked)?;
+                let projection = identity.projection();
+                ensure!(
+                    projection.revision() == expected_revision,
+                    HumanDiscoveryStale
+                );
+                let current = projection.revalidate_scope(scope, &self.tenant)?;
+                projection.check_event_filter(&current, filter)?;
+                let upper = upper.unwrap_or(head.seq);
+                ensure!(upper >= after, IdentityFailureV1::InvalidRequest);
+                let rows: Vec<Row> = if let Some(event_id) = &filter.event_id {
+                    tx.exec(
+                        "SELECT seq,event_id,received_at,prev_hash,hash,payload \
+                         FROM ai_guard_audit_event \
+                         WHERE seq>? AND seq<=? AND event_id=? ORDER BY seq ASC LIMIT 2",
+                        (after, upper, event_id.as_str()),
+                    )
+                    .await
+                    .map_err(driver_error)?
+                } else {
+                    tx.exec(
+                        "SELECT seq,event_id,received_at,prev_hash,hash,payload \
+                         FROM ai_guard_audit_event \
+                         WHERE seq>? AND seq<=? ORDER BY seq ASC",
+                        (after, upper),
+                    )
+                    .await
+                    .map_err(driver_error)?
+                };
+                let mut items = Vec::new();
+                let mut position = after;
+                let mut bytes = 0usize;
+                let mut has_more = false;
+                for row in rows {
+                    let stored = decode_event(row)?.stored;
+                    let Some(resource) =
+                        projection.authorized_event_resource(&current, &stored.event, filter)?
+                    else {
+                        continue;
+                    };
+                    if items.len() == limit {
+                        has_more = true;
+                        break;
+                    }
+                    let event = stored.event;
+                    let mut item = HumanEventItemV1 {
+                        metadata: HumanEventMetadataV1 {
+                            id: event.id,
+                            timestamp: event.timestamp,
+                            received_at: stored.received_at,
+                            kind: event.kind,
+                            source: safe_source(&event.source),
+                            provenance: event.provenance,
+                            coverage: event.coverage,
+                            resource,
+                            decision: event.decision.as_ref().map(|d| d.outcome.clone()),
+                        },
+                        content: None,
+                    };
+                    if filter.view == HumanReadViewV1::Content {
+                        item.content = Some(HumanEventContentV1 {
+                            command: event.command,
+                            decision: event.decision,
+                            result: event.result,
+                            data: event.data,
+                        });
+                    }
+                    let item: HumanEventItemV1 =
+                        serde_json::from_value(transient.value(&serde_json::to_value(&item)?))?;
+                    let size = serde_json::to_vec(&item)?.len();
+                    if bytes.checked_add(size).is_none_or(|total| {
+                        total > HUMAN_MAX_PAGE_BYTES - HUMAN_PAGE_ENVELOPE_RESERVE
+                    }) {
+                        ensure!(
+                            !items.is_empty(),
+                            "authorized event exceeds page byte limit"
+                        );
+                        has_more = true;
+                        break;
+                    }
+                    bytes += size;
+                    items.push(item);
+                    position = stored.seq;
+                }
+                let action = if filter.event_id.is_some() {
+                    "event"
+                } else {
+                    "events"
+                };
+                let (req_id, event) = build_human_read_event(
+                    projection,
+                    current.principal(),
+                    Some(&current),
+                    action,
+                    items.len(),
+                    transient,
+                )?;
+                let after_event = if has_more { position } else { upper };
+                *request_id = req_id;
+                *out = Some((items, after_event, upper, has_more));
+                (event, AppendKind::HumanRead)
+            }
         };
         let original = matches!(
             &kind,
             AppendKind::IssueWorkload(_)
                 | AppendKind::RevokeWorkload(_)
                 | AppendKind::OwnedIncarnation(_)
+                | AppendKind::HumanRead
         )
         .then(|| serde_json::to_value(&event))
         .transpose()?;
@@ -2844,10 +3325,13 @@ impl MysqlAuditStore {
             .map_err(|_| anyhow!("invalid MySQL audit event"))?;
         if let Some(original) = original {
             let unchanged = serde_json::to_value(&event)? == original;
-            if matches!(&kind, AppendKind::OwnedIncarnation(_)) {
+            if matches!(
+                &kind,
+                AppendKind::OwnedIncarnation(_) | AppendKind::HumanRead
+            ) {
                 ensure!(
                     unchanged,
-                    "MySQL Review incarnation would change under redaction"
+                    "MySQL owned control event would change under redaction"
                 );
             } else {
                 workload_valid(unchanged)?;
@@ -2890,6 +3374,13 @@ impl MysqlAuditStore {
                 ensure!(
                     owned_mysql_authority::is_incarnation(&event.kind),
                     "MySQL Review incarnation kind changed during preparation"
+                );
+                (None, ReservedWrite::Control)
+            }
+            AppendKind::HumanRead => {
+                ensure!(
+                    event.kind == "control.identity.access",
+                    "MySQL human read audit kind changed during preparation"
                 );
                 (None, ReservedWrite::Control)
             }

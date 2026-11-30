@@ -133,6 +133,81 @@ impl OwnedHumanGateway {
         Ok(value)
     }
 
+    /// Source-indexed resolution of a worker bearer digest in the complete
+    /// startup index for native R5 worker relay routes. Absence is `Ok(None)`;
+    /// a local human credential is forbidden; ambiguity or stale coverage fails
+    /// closed with `identity_unavailable`.
+    pub(in crate::api) fn worker_source(&self, digest: &[u8; 32]) -> ApiResult<Option<usize>> {
+        self.check()?;
+        match self.candidates.entries.get(digest).map(Vec::as_slice) {
+            None => Ok(None),
+            Some([Candidate::Workload(source)]) if *source < self.sources.len() => {
+                Ok(Some(*source))
+            }
+            Some([Candidate::Local(_)]) => Err(super::workload::forbidden()),
+            Some(_) => Err(unavailable()),
+        }
+    }
+
+    /// Authenticate a workload bearer on its single retained SQLite source
+    /// inside a verified read epoch and discovery-generation window.
+    pub(in crate::api) fn authenticate_worker(
+        &self,
+        index: usize,
+        store: &Store,
+        token: &str,
+    ) -> ApiResult<Option<crate::workload::AuthenticatedWorkload>> {
+        self.read(index, store, |access| {
+            store.authenticate_workload_token_scoped(access, token)
+        })
+    }
+
+    /// Run one scoped worker relay Store operation on the worker's single
+    /// retained SQLite source under a verified read epoch and discovery window.
+    pub(in crate::api) fn worker_relay<T>(
+        &self,
+        index: usize,
+        store: &Store,
+        work: impl FnOnce(&HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> ApiResult<T> {
+        self.check()?;
+        let source = self.sources.get(index).ok_or_else(unavailable)?;
+        let epoch = self.owner.try_read_epoch().map_err(|error| {
+            if matches!(
+                error,
+                HumanAuthorityFailure::OwnerInvalid
+                    | HumanAuthorityFailure::StorageBindingMismatch
+                    | HumanAuthorityFailure::ConfigurationMismatch
+            ) {
+                self.coverage.store(INVALID, Ordering::Release);
+            }
+            epoch_failure(error)
+        })?;
+        let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
+        let expected = self.discovery_generation(index).ok_or_else(unavailable)?;
+        if store
+            .modern_discovery_generation(&access)
+            .map_err(|error| super::relay::store_failure_for_owned(store, error))?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(unavailable());
+        }
+        let result =
+            work(&access).map_err(|error| super::relay::store_failure_for_owned(store, error))?;
+        if store
+            .modern_discovery_generation(&access)
+            .map_err(|error| super::relay::store_failure_for_owned(store, error))?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(unavailable());
+        }
+        epoch.check().map_err(|_| unavailable())?;
+        self.check()?;
+        Ok(result)
+    }
+
     /// Owned human broker registry page through the exact `read` protocol and
     /// its human read vocabulary; the Store projection appends the read audit
     /// before any page, including an empty one.

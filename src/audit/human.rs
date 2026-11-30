@@ -6,7 +6,7 @@ mod recent;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct HumanReadAuditV1 {
+pub(crate) struct HumanReadAuditV1 {
     pub version: u32,
     pub request_id: String,
     pub principal: PrincipalRefV1,
@@ -91,7 +91,7 @@ fn require_view(scope: &AuthorizedScopeV1, filter: &HumanEventFilterV1) -> anyho
     Ok(())
 }
 
-pub(super) fn validate_resource_page(after: &str, limit: usize) -> anyhow::Result<()> {
+pub(crate) fn validate_resource_page(after: &str, limit: usize) -> anyhow::Result<()> {
     anyhow::ensure!(
         (1..=HUMAN_MAX_PAGE_ITEMS).contains(&limit) && after.len() <= 64,
         "invalid human resource page"
@@ -99,7 +99,7 @@ pub(super) fn validate_resource_page(after: &str, limit: usize) -> anyhow::Resul
     Ok(())
 }
 
-pub(super) fn validate_read(record: &HumanReadAuditV1) -> anyhow::Result<()> {
+pub(crate) fn validate_read(record: &HumanReadAuditV1) -> anyhow::Result<()> {
     anyhow::ensure!(
         record.version == 1
             && record.principal.is_human()
@@ -819,7 +819,7 @@ fn mask<T: Serialize + serde::de::DeserializeOwned>(
         transient.value(&serde_json::to_value(value)?),
     )?)
 }
-fn safe_source(source: &str) -> String {
+pub(crate) fn safe_source(source: &str) -> String {
     if !source.is_empty()
         && source.len() <= 32
         && source.bytes().all(|b| {

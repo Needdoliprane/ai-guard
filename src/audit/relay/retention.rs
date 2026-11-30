@@ -408,6 +408,23 @@ impl Store {
         self.relay_retention_status_with_access(Some(access), limit)
     }
 
+    pub(in crate::audit) fn relay_retention_status_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        clock: &AuthorizedControlTimeV1,
+        limit: u32,
+    ) -> anyhow::Result<RelayRetentionStatusV1> {
+        valid((1..=MAX_RETENTION_STATUS_ITEMS).contains(&limit))?;
+        require_relay(tx)?;
+        let status = Retained::load(tx)?.status(&self.relay_retention_policy, clock.at(), limit)?;
+        let value = serde_json::to_value(&status)?;
+        anyhow::ensure!(
+            self.redactor.value_unclipped(&value) == value,
+            "relay retention status requires redaction"
+        );
+        Ok(status)
+    }
+
     fn relay_retention_status_with_access(
         &self,
         access: Option<&HumanSourceAccess<'_>>,
@@ -427,13 +444,7 @@ impl Store {
         require_relay(&tx)?;
         // Expiry is classified at an instant checked against durable evidence.
         let clock = capture_control_time(&tx)?;
-        let status =
-            Retained::load(&tx)?.status(&self.relay_retention_policy, clock.at(), limit)?;
-        let value = serde_json::to_value(&status)?;
-        anyhow::ensure!(
-            self.redactor.value_unclipped(&value) == value,
-            "relay retention status requires redaction"
-        );
+        let status = self.relay_retention_status_in(&tx, &clock, limit)?;
         self.commit_authorized(tx, &clock)?;
         Ok(status)
     }

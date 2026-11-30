@@ -2043,6 +2043,34 @@ fn require_execution_step(
     conflict(!matches!(transition, WorkerTransitionV1::StartClaim { .. }))
 }
 
+/// Owned-rail non-promotion guard: once a worker enters `InDoubt`, it MUST
+/// NEVER be promoted back to `Preparing`, `Created`, or `Running`, or silently
+/// cleared without explicit durable settlement (`owned_settle_unclaimed` /
+/// `owned_operator_settle`) or an already-started worker's verified durable
+/// terminal exit observation (`WorkerStateV1::Terminal` with an allocation).
+fn enforce_owned_indoubt_guard(
+    worker: &WorkerV1,
+    mutation: &WorkerMutationV1,
+) -> anyhow::Result<()> {
+    if worker.state != WorkerStateV1::InDoubt {
+        return Ok(());
+    }
+    match &mutation.transition {
+        WorkerTransitionV1::Prepare
+        | WorkerTransitionV1::CreateIssued
+        | WorkerTransitionV1::Created { .. }
+        | WorkerTransitionV1::StartClaim { .. }
+        | WorkerTransitionV1::CancelReserved
+        | WorkerTransitionV1::CleanupResult { .. } => Err(ControlFailure::Conflict.into()),
+        WorkerTransitionV1::Observe { .. } => {
+            let mut probe = worker.clone();
+            apply_worker_transition(&mut probe, mutation)?;
+            conflict(probe.state != WorkerStateV1::Running)
+        }
+        WorkerTransitionV1::Unknown { .. } | WorkerTransitionV1::Stop => Ok(()),
+    }
+}
+
 impl Store {
     /// Owned rail only (G05/E3): one worker transition in the owned entry's
     /// checked transaction, which the caller commits, for the worker whose
@@ -2051,13 +2079,15 @@ impl Store {
     /// creating transition (Prepare, CreateIssued) requires the live execution
     /// authority and a still-current attribution at `now`; `Created` is the
     /// observation of a durable CreateIssued; the start claim stays exclusive
-    /// to the armed claim. An exact replay returns the original receipt.
+    /// to the armed claim. An `InDoubt` worker is never promoted back to an
+    /// active/running state. An exact replay returns the original receipt.
     pub(in crate::audit) fn mutate_owned_worker_in(
         &self,
         tx: &CheckedTransaction<'_>,
         mutation: &WorkerMutationV1,
         attribution: &crate::broker_registry::owned_reservation::OwnedReservationAttributionV1,
         now: chrono::DateTime<chrono::Utc>,
+        oidc: Option<supervision::owned_admission::OidcInitiatorAdmits<'_>>,
     ) -> anyhow::Result<MutationResultV1> {
         let input_hash = worker_transition::validate_input(mutation, &self.redactor)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -2069,6 +2099,7 @@ impl Store {
             return worker_transition::replay(mutation, &input_hash, &record, &stored);
         }
         let worker = load_worker(tx, &mutation.worker_id)?.ok_or(ControlFailure::NotFound)?;
+        enforce_owned_indoubt_guard(&worker, mutation)?;
         // `Created` follows a durable CreateIssued (the transition requires
         // it): it observes the creation the authority issued, so it creates
         // nothing and is recorded after a restart too.
@@ -2079,8 +2110,14 @@ impl Store {
             &mutation.transition,
             WorkerTransitionV1::Prepare | WorkerTransitionV1::CreateIssued
         ) {
-            supervision::owned_admission::require_current(tx, &self.tenant_id, attribution, now)
-                .map_err(supervision::owned_admission::closed_as_conflict)?;
+            supervision::owned_admission::require_current(
+                tx,
+                &self.tenant_id,
+                attribution,
+                now,
+                oidc,
+            )
+            .map_err(supervision::owned_admission::closed_as_conflict)?;
         }
         if matches!(&mutation.transition, WorkerTransitionV1::CreateIssued) {
             supervision::can_create(tx, &worker)?;

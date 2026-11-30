@@ -87,6 +87,10 @@ pub(super) struct OwnedHumanGateway {
         std::sync::Mutex<crate::audit::read_test_observer::OwnedAdmissionObservation>,
     pub(super) owner: OwnedHumanSources,
     pub(super) sources: Vec<OwnedSourceToken>,
+    #[cfg(feature = "mysql-storage")]
+    mysql_sources: HashMap<usize, crate::human_authority::OwnedMysqlSourceToken>,
+    #[cfg(feature = "mysql-storage")]
+    mysql_revisions: HashMap<usize, u64>,
     discovery_generations: Vec<arc_swap::ArcSwap<HumanDiscoveryGeneration>>,
     candidates: CandidateIndex,
     authentication: Option<(Arc<AuthenticationAudit>, OwnedSourceToken)>,
@@ -523,6 +527,167 @@ impl OwnedHumanGateway {
         Ok(result)
     }
 
+    #[cfg(feature = "mysql-storage")]
+    fn mysql_read<T>(
+        &self,
+        index: usize,
+        work: impl FnOnce(u64) -> anyhow::Result<T>,
+    ) -> ApiResult<T> {
+        self.check()?;
+        let token = self.mysql_sources.get(&index).ok_or_else(unavailable)?;
+        let expected_revision = *self.mysql_revisions.get(&index).ok_or_else(unavailable)?;
+        let epoch = self.owner.try_read_epoch().map_err(|error| {
+            if matches!(
+                error,
+                crate::human_authority::HumanAuthorityFailure::OwnerInvalid
+                    | crate::human_authority::HumanAuthorityFailure::StorageBindingMismatch
+                    | crate::human_authority::HumanAuthorityFailure::ConfigurationMismatch
+            ) {
+                self.coverage.store(INVALID, Ordering::Release);
+            }
+            epoch_failure(error)
+        })?;
+        epoch
+            .validate_mysql_source(token)
+            .map_err(|_| unavailable())?;
+        let result = match work(expected_revision) {
+            Ok(value) => value,
+            Err(error) if error.is::<HumanDiscoveryStale>() => {
+                self.require_rebuild();
+                return Err(unavailable());
+            }
+            Err(error) => return Err(human::store_failure(error)),
+        };
+        epoch.check().map_err(|_| unavailable())?;
+        self.check()?;
+        Ok(result)
+    }
+
+    /// Authenticate a local human digest on either SQLite or MySQL owned sources.
+    pub(super) fn authenticate_tenant(
+        &self,
+        index: usize,
+        store: &TenantStore,
+        digest: &[u8; 32],
+        wait_for_busy: bool,
+    ) -> ApiResult<Option<VerifiedLocalCredentialV1>> {
+        match store {
+            TenantStore::Sqlite(store) => {
+                if wait_for_busy {
+                    self.authenticate_for_writer(index, store, digest)
+                } else {
+                    self.authenticate(index, store, digest)
+                }
+            }
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(mysql) => self.mysql_read(index, |revision| {
+                mysql.owned_authenticate_local_digest(revision, digest)
+            }),
+        }
+    }
+
+    /// Read a human profile snapshot on either SQLite or MySQL owned sources.
+    pub(super) fn profile_tenant(
+        &self,
+        index: usize,
+        store: &TenantStore,
+        principal: &PrincipalRefV1,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::HumanProfileSnapshotV1> {
+        match store {
+            TenantStore::Sqlite(store) => self.profile(index, store, principal, redactor),
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(mysql) => self.mysql_read(index, |revision| {
+                mysql.owned_human_profile(revision, principal, redactor)
+            }),
+        }
+    }
+
+    /// Authorize one selected human context on either SQLite or MySQL owned sources.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn authorize_tenant(
+        &self,
+        index: usize,
+        store: &TenantStore,
+        principal: &PrincipalRefV1,
+        membership_id: &str,
+        revision: u64,
+        mode: ContextModeV1,
+        wait_for_busy: bool,
+    ) -> ApiResult<AuthorizedScopeV1> {
+        match store {
+            TenantStore::Sqlite(store) => {
+                if wait_for_busy {
+                    self.authorize_for_writer(
+                        index,
+                        store,
+                        principal,
+                        membership_id,
+                        revision,
+                        mode,
+                    )
+                } else {
+                    self.authorize(index, store, principal, membership_id, revision, mode)
+                }
+            }
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(mysql) => self.mysql_read(index, |expected| {
+                mysql.owned_authorize_human_context(
+                    expected,
+                    principal,
+                    membership_id,
+                    revision,
+                    mode,
+                )
+            }),
+        }
+    }
+
+    /// List authorized resources on either SQLite or MySQL owned sources.
+    pub(super) fn resources_tenant(
+        &self,
+        index: usize,
+        store: &TenantStore,
+        scope: &AuthorizedScopeV1,
+        after: &str,
+        limit: usize,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::HumanStorePageV1<HumanResourceItemV1>> {
+        match store {
+            TenantStore::Sqlite(store) => {
+                self.resources(index, store, scope, after, limit, redactor)
+            }
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(mysql) => self.mysql_read(index, |expected| {
+                mysql.owned_human_resources(expected, scope, after, limit, redactor)
+            }),
+        }
+    }
+
+    /// Read authorized metadata events on either SQLite or MySQL owned sources.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn events_tenant(
+        &self,
+        index: usize,
+        store: &TenantStore,
+        scope: &AuthorizedScopeV1,
+        filter: &crate::audit::HumanEventFilterV1,
+        after: i64,
+        upper: Option<i64>,
+        limit: usize,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::HumanEventPollV1> {
+        match store {
+            TenantStore::Sqlite(store) => {
+                self.events(index, store, scope, filter, after, upper, limit, redactor)
+            }
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(mysql) => self.mysql_read(index, |expected| {
+                mysql.owned_human_events(expected, scope, filter, after, upper, limit, redactor)
+            }),
+        }
+    }
+
     /// Bounded retry for a writer's own read-only authentication/authorization
     /// step when a concurrent stream poll or page read briefly holds the owner
     /// gate or `Store.db` mutex. Never retries durable, integrity, stale
@@ -957,6 +1122,107 @@ impl OwnedHumanGateway {
         })
     }
 
+    /// Nominative operator settlement of a never-claimed owned worker whose
+    /// attributed incarnation is retired (revoked or replaced by a later grant).
+    /// Runs under the source's exclusive write epoch and verifies the discovery
+    /// generation before and after the transaction so stale/revoked identity
+    /// fails closed.
+    pub(super) fn operator_settle(
+        &self,
+        index: usize,
+        store: &Store,
+        operator: &PrincipalRefV1,
+        request: &crate::broker_registry::owned_reservation::OwnedSettlementRequestV1,
+    ) -> ApiResult<crate::control::MutationResultV1> {
+        use crate::broker_registry::owned_reservation::OwnedReservationRefusalV1 as Refusal;
+        self.check()?;
+        let source = self.sources.get(index).ok_or_else(unavailable)?;
+        let generation = self
+            .discovery_generations
+            .get(index)
+            .ok_or_else(unavailable)?;
+        let facts = crate::audit::OwnedRetainedSourceFacts::from_token(source)
+            .map_err(|_| unavailable())?;
+        let epoch = writer_epoch(&self.owner).map_err(epoch_failure)?;
+        self.check()?;
+        let access = HumanSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
+        let expected = **generation.load();
+        if store
+            .modern_discovery_generation(&access)
+            .map_err(human::store_failure)?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(unavailable());
+        }
+        let outcome = store
+            .owned_operator_settle(
+                &access,
+                &facts,
+                operator,
+                HumanCapabilityV1::SettleExecution,
+                request,
+            )
+            .map_err(|code| {
+                use crate::broker_registry::owned_supervision::OwnedSupervisionErrorCodeV2 as C;
+                match code {
+                    C::InvalidRequest => human::failure(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_settlement_request",
+                        "The operator settlement request is invalid.",
+                        "retry",
+                    ),
+                    C::Forbidden => human::failure(
+                        StatusCode::FORBIDDEN,
+                        "permission_denied",
+                        "This operator context does not permit settling this worker.",
+                        "review_permissions",
+                    ),
+                    _ => unavailable(),
+                }
+            })?;
+        let result = outcome.map_err(|refusal| match refusal {
+            Refusal::Forbidden => human::failure(
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "This operator does not hold SettleExecution for this tenant.",
+                "review_permissions",
+            ),
+            Refusal::InvalidRequest => human::failure(
+                StatusCode::BAD_REQUEST,
+                "invalid_settlement_request",
+                "The operator settlement request or evidence is invalid for this worker.",
+                "retry",
+            ),
+            Refusal::OperationConflict => human::failure(
+                StatusCode::CONFLICT,
+                "operation_conflict",
+                "This operation identifier already belongs to different durable content.",
+                "retry",
+            ),
+            Refusal::StateConflict | Refusal::LaunchClosed | Refusal::IdentityMismatch => {
+                human::failure(
+                    StatusCode::CONFLICT,
+                    "settlement_conflict",
+                    "The worker cannot be settled by an operator in its current state or incarnation.",
+                    "refresh",
+                )
+            }
+            Refusal::FormatNotAdmitted | Refusal::SupervisionInactive => unavailable(),
+        })?;
+        if store
+            .modern_discovery_generation(&access)
+            .map_err(human::store_failure)?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(unavailable());
+        }
+        epoch.validate_source(source).map_err(|_| unavailable())?;
+        self.check()?;
+        Ok(result)
+    }
+
     /// Publish a committed delegated identity change on the proof's own retained
     /// source before releasing its write epoch. Replays keep the current generation.
     fn change_delegated_identity<R>(
@@ -1303,15 +1569,18 @@ impl GatewayState {
         #[cfg(feature = "mysql-storage")]
         let mut mysql_tenants = Vec::new();
         #[cfg(feature = "mysql-storage")]
+        let mut mysql_tokens = Vec::new();
+        #[cfg(feature = "mysql-storage")]
         for descriptor in bundle.owner.closure().mysql_sources.clone() {
             anyhow::ensure!(
                 ids.insert(descriptor.tenant_id.clone()),
                 "duplicate human tenant"
             );
-            let (_token, tenant) = bundle
+            let (token, tenant) = bundle
                 .mysql_stores
                 .remove(&descriptor.source_id)
                 .ok_or_else(|| anyhow::anyhow!("retained human store absent"))?;
+            mysql_tokens.push(token);
             mysql_tenants.push((descriptor.tenant_id, TenantStore::Mysql(tenant)));
         }
         #[cfg(feature = "mysql-storage")]
@@ -1372,6 +1641,34 @@ impl GatewayState {
             discovery_generations.push(arc_swap::ArcSwap::from_pointee(revision));
             epoch.check()?;
         }
+        #[cfg(feature = "mysql-storage")]
+        let mut mysql_sources = HashMap::new();
+        #[cfg(feature = "mysql-storage")]
+        let mut mysql_revisions = HashMap::new();
+        #[cfg(feature = "mysql-storage")]
+        for (offset, token) in mysql_tokens.into_iter().enumerate() {
+            let index = sqlite_count + offset;
+            let epoch = bundle.owner.try_read_epoch()?;
+            epoch.validate_mysql_source(&token)?;
+            let mysql = tenants[index]
+                .store
+                .mysql()
+                .ok_or_else(|| anyhow::anyhow!("retained MySQL store absent"))?;
+            let (revision, entries) = mysql.owned_visit_candidates()?;
+            for (digest, workload) in entries {
+                candidates.insert(
+                    digest,
+                    if workload {
+                        Candidate::Workload(index)
+                    } else {
+                        Candidate::Local(index)
+                    },
+                )?;
+            }
+            mysql_sources.insert(index, token);
+            mysql_revisions.insert(index, revision);
+            epoch.check()?;
+        }
         let oidc_selected = bundle.owner.closure().configuration.oidc.is_some();
         anyhow::ensure!(
             oidc_selected == bundle.authentication.is_some(),
@@ -1411,6 +1708,10 @@ impl GatewayState {
             admission_observation: Default::default(),
             owner: bundle.owner.clone(),
             sources,
+            #[cfg(feature = "mysql-storage")]
+            mysql_sources,
+            #[cfg(feature = "mysql-storage")]
+            mysql_revisions,
             discovery_generations,
             candidates,
             authentication,
@@ -1640,6 +1941,10 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
         &["POST"],
     ),
     ("/api/v1/owned/brokers/launch-inbox", &["POST"]),
+    ("/api/v1/owned/brokers/relay-grants", &["POST"]),
+    ("/api/v1/owned/brokers/relay-prunes", &["POST"]),
+    ("/api/v1/owned/brokers/relay-retention", &["GET", "HEAD"]),
+    ("/api/v1/owned/brokers/relay-revokes", &["POST"]),
     ("/api/v1/owned/brokers/stop-inbox", &["POST"]),
     (
         "/api/v1/owned/brokers/launches/{operation_id}",
@@ -1659,6 +1964,10 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     (
         "/api/v1/owned/brokers/workers/{id}/arms/{arm_id}",
         &["GET", "HEAD"],
+    ),
+    (
+        "/api/v1/owned/brokers/workers/{id}/egress-channel-openings",
+        &["POST"],
     ),
     ("/api/v1/owned/brokers/workers/{id}/events", &["POST"]),
     (
@@ -1681,6 +1990,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
         "/api/v1/owned/brokers/workers/{id}/provider-activity",
         &["POST"],
     ),
+    ("/api/v1/owned/brokers/workers/{id}/settlements", &["POST"]),
     ("/api/v1/owned/brokers/workers/{id}/transitions", &["POST"]),
     ("/api/v1/quota", &["GET", "HEAD"]),
     ("/api/v1/relay/channels/admissions", &["POST"]),
@@ -1772,6 +2082,7 @@ pub(super) async fn route_gate(
         || super::control_transport::owned_broker_request(&request)
         || super::control_transport::owned_kubernetes_session_request(&request)
         || super::control_transport::owned_execution_request(&request)
+        || super::control_transport::owned_worker_relay_request(&request)
         || request.method() == "POST"
             && request.uri().query().is_none()
             && matches!(

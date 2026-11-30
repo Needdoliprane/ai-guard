@@ -98,6 +98,9 @@ pub(crate) enum FollowUp {
     /// The catalogue also commits a launch with a deadline of a few seconds,
     /// and the fixture waits until it has passed; no maintenance follows.
     ExpiringLaunch,
+    /// Like `LocalSessions`, plus a `SettleExecution` administrator and extra
+    /// open tenant-A launches for full V1 lifecycle / D2 / native R5 tests.
+    ExecutionLifecycle,
 }
 
 /// Launches of tenant A designating broker A whose initiator, a local human,
@@ -138,6 +141,11 @@ pub(crate) struct LocalSessions {
     /// `stop_session` in tenant B, without access to tenant A.
     pub(crate) b_stopper: LocalHuman,
     pub(crate) b_launch: SessionLaunchReceiptV1,
+    /// `settle_execution` + administration metadata on tenant A (only populated
+    /// for `FollowUp::ExecutionLifecycle`).
+    pub(crate) a_settler: Option<LocalHuman>,
+    /// Additional open tenant-A launches (only populated for `FollowUp::ExecutionLifecycle`).
+    pub(crate) extra_a_launches: Vec<SessionLaunchReceiptV1>,
 }
 
 pub(crate) struct NativeBrokerFixture {
@@ -186,6 +194,7 @@ pub(crate) fn fixture_template() -> SessionLaunchTemplateV1 {
         workspace_import_policy_version: 1,
         provider: "generic".into(),
         capture_output: false,
+        egress: None,
     }
 }
 
@@ -639,20 +648,54 @@ fn catalogue(
     Option<InitiatorVariants>,
 )> {
     let (bundle, _technical) = crate::setup::open_owned_maintenance_fixture(root)?;
-    let a = Catalogue {
+    let a_seed = Catalogue {
         bundle: &bundle,
         tenant: TENANT_A,
         principal: operator(issuer, &format!("{TENANT_A}-operator"))?,
     };
+    let b_seed = Catalogue {
+        bundle: &bundle,
+        tenant: TENANT_B,
+        principal: operator(issuer, &format!("{TENANT_B}-operator"))?,
+    };
+    // Provision nominative local launchers so these non-OIDC fixture launches
+    // carry real HumanLocal attribution (HumanOidc launches without a live
+    // admitted OIDC session fail closed under G04/G05).
+    let a_local = a_seed.provision_local(
+        "tenant A operator",
+        &[
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::ReadMetadata,
+        ],
+    )?;
+    let a_second_local = a_seed.provision_local(
+        "tenant A second operator",
+        &[
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::ReadMetadata,
+        ],
+    )?;
+    let b_local = b_seed.provision_local(
+        "tenant B operator",
+        &[
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::ReadMetadata,
+        ],
+    )?;
+    let a = Catalogue {
+        bundle: &bundle,
+        tenant: TENANT_A,
+        principal: a_local.principal,
+    };
     let a_second = Catalogue {
         bundle: &bundle,
         tenant: TENANT_A,
-        principal: operator(issuer, &format!("{TENANT_A}-operator-2"))?,
+        principal: a_second_local.principal,
     };
     let b = Catalogue {
         bundle: &bundle,
         tenant: TENANT_B,
-        principal: operator(issuer, &format!("{TENANT_B}-operator"))?,
+        principal: b_local.principal,
     };
     let mut targets = BTreeMap::new();
     for role in ["open", "reprovisioned", "catalogue", "other"] {
@@ -700,7 +743,10 @@ fn catalogue(
     a.provision(redesignated, 1, Some(execution(broker_a, "local-a")))?;
     let a_redesignated = a.launch(redesignated, 1)?;
     a.provision(redesignated, 2, Some(execution(broker_a2, "local-a2")))?;
-    let local = if follow_up == FollowUp::LocalSessions {
+    let local = if matches!(
+        follow_up,
+        FollowUp::LocalSessions | FollowUp::ExecutionLifecycle
+    ) {
         use HumanCapabilityV1::{LaunchSession, ReadMetadata, StopSession};
         let local_session = |catalogue: &Catalogue<'_>,
                              launcher: &LocalHuman,
@@ -729,7 +775,27 @@ fn catalogue(
                 HumanCapabilityV1::ReadTenantMetadata,
             ],
         )?;
+        let a_settler = if follow_up == FollowUp::ExecutionLifecycle {
+            Some(a.provision_local(
+                "tenant A settler",
+                &[
+                    HumanCapabilityV1::SettleExecution,
+                    ReadMetadata,
+                    HumanCapabilityV1::ReadTenantMetadata,
+                ],
+            )?)
+        } else {
+            None
+        };
         let a_launch = local_session(&a, &a_launcher, broker_a, "local-a")?;
+        let extra_a_launches = if follow_up == FollowUp::ExecutionLifecycle {
+            vec![
+                local_session(&a, &a_launcher, broker_a, "local-a")?,
+                local_session(&a, &a_launcher, broker_a, "local-a")?,
+            ]
+        } else {
+            Vec::new()
+        };
         Catalogue {
             bundle: &bundle,
             tenant: TENANT_A,
@@ -756,6 +822,8 @@ fn catalogue(
             b_launcher,
             b_stopper,
             b_launch,
+            a_settler,
+            extra_a_launches,
         })
     } else {
         None
@@ -918,6 +986,56 @@ impl NativeBrokerFixture {
     }
 
     pub(crate) fn with(follow_up: FollowUp) -> anyhow::Result<Self> {
+        Self::build(follow_up, false)
+    }
+
+    pub(crate) fn with_activated(follow_up: FollowUp) -> anyhow::Result<Self> {
+        Self::build(follow_up, true)
+    }
+
+    /// Drain and drop the live owned gateway (releasing every POSIX flock),
+    /// execute one offline maintenance pass on the retained union, and reopen
+    /// the gateway with a freshly rebuilt CandidateIndex.
+    pub(crate) async fn reopen_after_maintenance(
+        self,
+        work: impl FnOnce(&HumanOwnedStartupBundle) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let Self {
+            _files,
+            root,
+            state,
+            broker_a,
+            broker_b,
+            broker_a_replaced,
+            broker_a2,
+            launches,
+            local,
+            initiators,
+        } = self;
+        if let Some(retirement) = state.human_retirement() {
+            retirement.drain().await?;
+        }
+        drop(state);
+        {
+            let (bundle, _technical) = crate::setup::open_owned_maintenance_fixture(&root)?;
+            work(&bundle)?;
+        }
+        let state = crate::setup::open_activated_owned_gateway_fixture(&root)?;
+        Ok(Self {
+            _files,
+            root,
+            state,
+            broker_a,
+            broker_b,
+            broker_a_replaced,
+            broker_a2,
+            launches,
+            local,
+            initiators,
+        })
+    }
+
+    fn build(follow_up: FollowUp, activate: bool) -> anyhow::Result<Self> {
         let files = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(std::env::temp_dir().canonicalize()?)?;
@@ -966,6 +1084,7 @@ impl NativeBrokerFixture {
                 | FollowUp::LocalSessions
                 | FollowUp::InitiatorVariants
                 | FollowUp::ExpiringLaunch
+                | FollowUp::ExecutionLifecycle
         ) {
             None
         } else {
@@ -1008,7 +1127,11 @@ impl NativeBrokerFixture {
                 }
             }
         };
-        let state = crate::setup::open_owned_gateway_fixture(&root)?;
+        let state = if activate {
+            crate::setup::open_activated_owned_gateway_fixture(&root)?
+        } else {
+            crate::setup::open_owned_gateway_fixture(&root)?
+        };
         // The expiring launch is closed before its test reads it.
         if let Some(expiring) = &launches.a_expiring {
             let deadline = chrono::DateTime::parse_from_rfc3339(&expiring.conversation.expires_at)?

@@ -272,7 +272,7 @@ async fn send_complete(
 }
 
 #[tokio::test]
-async fn enrolled_owned_brokers_are_admitted_and_every_unwired_member_refuses_closed()
+async fn enrolled_owned_brokers_are_admitted_and_every_member_validates_strictly()
 -> anyhow::Result<()> {
     let fixture = super::fixture::NativeBrokerFixture::new()?;
     for (broker, tenant) in [
@@ -297,28 +297,32 @@ async fn enrolled_owned_brokers_are_admitted_and_every_unwired_member_refuses_cl
                     | Operation::StopInbox
                     | Operation::ProviderActivity
             ) {
-                // Wired members: their own tests below.
+                // Dedicated tests below cover these with populated requests.
                 continue;
             }
             let method = target.operation().method();
             let path = target.path();
             let (status, body) = send_complete(&router, method, &path, &broker.bearer).await;
-            assert_eq!(
-                status,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{method} {path}: {body}"
-            );
-            assert_execution_refusal(
-                &body,
-                Code::OperationNotAvailable,
-                &format!("{method} {path}"),
-            );
+            if target.operation() == Operation::RelayRetention {
+                assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+                assert_eq!(body["tenant"]["retained"]["messages"], 0);
+                continue;
+            }
+            let (expected_status, expected_code) = if target.operation() == Operation::ArmRead {
+                // ArmRead is a bodyless GET for a synthetic non-existent worker.
+                (StatusCode::BAD_REQUEST, Code::InvalidRequest)
+            } else {
+                // Every POST member rejects empty `{}` strictly before any write.
+                (StatusCode::BAD_REQUEST, Code::InvalidRequest)
+            };
+            assert_eq!(status, expected_status, "{method} {path}: {body}");
+            assert_execution_refusal(&body, expected_code, &format!("{method} {path}"));
         }
     }
     assert_eq!(
         fixture.audit_heads()?,
         heads,
-        "an unwired member appends nothing to either tenant's audit chain"
+        "strict request validation appends nothing to either tenant's audit chain"
     );
     // The presence profile still admits the same binding for its own scope.
     let presence = axum::http::Request::get("/api/v1/owned/brokers/identity")
@@ -1049,5 +1053,1273 @@ async fn provider_activity_takes_the_tenant_ingestion_budget_before_the_store() 
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     assert_execution_refusal(&answer, Code::ExecutionUnavailable, "an exhausted budget");
     assert_eq!(fixture.audit_heads()?, heads);
+    Ok(())
+}
+
+async fn broker_subject(
+    router: &Router,
+    bearer: &str,
+) -> anyhow::Result<crate::broker_registry::owned_reservation::OwnedReservationSubjectV1> {
+    let (status, body) = exchange(
+        router,
+        "GET",
+        "/api/v1/owned/brokers/identity",
+        bearer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "broker identity: {body}");
+    let view: crate::broker_registry::owned_supervision::OwnedBrokerIdentityViewV2 =
+        serde_json::from_value(body)?;
+    Ok(
+        crate::broker_registry::owned_reservation::OwnedReservationSubjectV1::from_engaged(
+            &view.subject,
+        ),
+    )
+}
+
+async fn broker_authority(router: &Router, bearer: &str) -> anyhow::Result<String> {
+    let (status, body) = exchange(router, "GET", "/api/v1/owned/brokers/self", bearer, None).await;
+    assert_eq!(status, StatusCode::OK, "broker self: {body}");
+    Ok(body["broker"]["authorities"][0]["authority_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("broker authority_id missing: {body}"))?
+        .to_owned())
+}
+
+async fn reserve_launch_via_http(
+    router: &Router,
+    bearer: &str,
+    launch_op: uuid::Uuid,
+) -> anyhow::Result<(
+    crate::broker_registry::owned_reservation::OwnedSupervisedReservationResultV1,
+    String,
+)> {
+    use crate::broker_registry::owned_reservation::{
+        OWNED_RESERVATION_PROFILE_V1, OWNED_RESERVATION_VERSION_V1,
+        OwnedSupervisedReservationRequestV1, OwnedSupervisedReservationResultV1,
+    };
+    use crate::control::{
+        AdmissionV1, SupervisedAdmissionV1, SupervisionProtocolV1,
+        session_execution::{
+            OwnedInitialDecisionRequestV1, OwnedInitialDecisionResultV1, OwnedLaunchMaterialV1,
+        },
+    };
+    let (status, body) = exchange(router, "GET", &material_path(launch_op), bearer, None).await;
+    assert_eq!(status, StatusCode::OK, "launch material: {body}");
+    let material: OwnedLaunchMaterialV1 = serde_json::from_value(body)?;
+    let material_hash = material.material_hash()?;
+
+    let dec_path = Target::launch(Operation::InitialDecision, launch_op)
+        .unwrap()
+        .path();
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &dec_path,
+        bearer,
+        Some(serde_json::to_value(OwnedInitialDecisionRequestV1 {
+            version: 1,
+            material_hash: material_hash.clone(),
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "initial decision: {body}");
+    let decision: OwnedInitialDecisionResultV1 = serde_json::from_value(body)?;
+
+    let subject = broker_subject(router, bearer).await?;
+    let authority_id = broker_authority(router, bearer).await?;
+    let launch_spec = material.execution.template.launch_spec(
+        material.session_id,
+        uuid::Uuid::parse_str(&authority_id)?,
+        &"b".repeat(64),
+    )?;
+    let compact = uuid::Uuid::new_v4().simple().to_string();
+    let intent_hash = format!("{compact}{compact}");
+    let req = OwnedSupervisedReservationRequestV1 {
+        version: OWNED_RESERVATION_VERSION_V1,
+        profile: OWNED_RESERVATION_PROFILE_V1.into(),
+        subject,
+        admission: SupervisedAdmissionV1 {
+            version: 1,
+            protocol: SupervisionProtocolV1::BrokerSupervisionV1,
+            intent_hash: intent_hash.clone(),
+            admission: AdmissionV1 {
+                version: 1,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                decision_request: material.decision_request()?,
+                receipt: decision.receipt,
+                launch: launch_spec,
+            },
+        },
+        launch_operation_id: Some(launch_op),
+        launch_material_hash: Some(material_hash),
+    };
+    let res_path = Target::broker(Operation::SupervisedReservation)
+        .unwrap()
+        .path();
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &res_path,
+        bearer,
+        Some(serde_json::to_value(&req)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "supervised reservation: {body}");
+    let reserved: OwnedSupervisedReservationResultV1 = serde_json::from_value(body)?;
+    reserved.verify_for(&req).unwrap();
+    Ok((reserved, intent_hash))
+}
+
+async fn advance_to_running_via_http(
+    router: &Router,
+    bearer: &str,
+    reserved: &crate::broker_registry::owned_reservation::OwnedSupervisedReservationResultV1,
+    intent_hash: &str,
+) -> anyhow::Result<crate::control::WorkerV1> {
+    use crate::control::{
+        ArmResultV1, ArmSubjectV1, ArmV1, ArmedStartClaimV1, ClaimDispositionV1,
+        HelperClaimResultV1, HelperObservationV1, HelperPermissionV1, HelperPurposeV1,
+        HelperStartClaimV1, HostClockMethodV1, HostClockSampleV1, ImportVerificationReportV1,
+        MutationReceiptV1, MutationResultV1, RuntimeInspectionV1, RuntimeObservationV1,
+        RuntimeStatusV1, WorkerMutationV1, WorkerStateV1, WorkerTransitionV1, WorkerV1,
+        helper_execution_policy_v1,
+    };
+    let clock_at = |ns: u128| HostClockSampleV1 {
+        version: 1,
+        method: HostClockMethodV1::DarwinMachContinuousV1,
+        boot_id: "11111111-1111-4111-8111-111111111111".into(),
+        continuous_ns_decimal: ns.to_string(),
+        observed_utc: Some((chrono::Utc::now() - chrono::Duration::seconds(2)).to_rfc3339()),
+    };
+    let mut worker: WorkerV1 = reserved
+        .admission
+        .worker
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("reserved worker absent"))?;
+    let worker_uuid = uuid::Uuid::parse_str(&worker.worker_id)?;
+    let trans_path = Target::worker(Operation::WorkerTransition, worker_uuid)
+        .unwrap()
+        .path();
+    let arm_path = Target::worker(Operation::Arm, worker_uuid).unwrap().path();
+    let hclaim_path = Target::worker(Operation::HelperClaim, worker_uuid)
+        .unwrap()
+        .path();
+    let hobs_path = Target::worker(Operation::HelperObservation, worker_uuid)
+        .unwrap()
+        .path();
+    let wclaim_path = Target::worker(Operation::WorkerClaim, worker_uuid)
+        .unwrap()
+        .path();
+
+    // 1. Prepare
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &trans_path,
+        bearer,
+        Some(serde_json::to_value(WorkerMutationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            worker_id: worker.worker_id.clone(),
+            attempt_id: worker.attempt.attempt_id.clone(),
+            expected_revision: worker.revision,
+            transition: WorkerTransitionV1::Prepare,
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "prepare: {body}");
+    worker = serde_json::from_value::<MutationResultV1>(body)?.worker;
+
+    // 2. Import helper: Arm -> ArmRead -> HelperClaim -> HelperObservation
+    let import_id = uuid::Uuid::new_v4();
+    let import_policy = helper_execution_policy_v1(&worker, HelperPurposeV1::Import, import_id)?;
+    let import_arm = ArmV1 {
+        version: 1,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        intent_hash: intent_hash.into(),
+        subject: ArmSubjectV1::Helper {
+            helper_id: import_id.to_string(),
+            purpose: HelperPurposeV1::Import,
+            policy_version: 1,
+            permission: Box::new(HelperPermissionV1::Admission {
+                receipt: reserved.admission.receipt.clone(),
+            }),
+        },
+        inspection: RuntimeInspectionV1 {
+            authority_id: import_policy.authority_id.clone(),
+            runtime_kind: import_policy.runtime_kind,
+            container_id: format!("{:064x}", import_id.as_u128()),
+            stable_name: import_policy.stable_name.clone(),
+            volume_name: import_policy.volume_name.clone(),
+            image_id: import_policy.image_id.clone(),
+            spec_hash: import_policy.spec_hash()?,
+            cpu_millis: import_policy.cpu_millis,
+            memory_bytes: import_policy.memory_bytes,
+            pids_limit: import_policy.pids_limit,
+            network: import_policy.network,
+            security_preset: import_policy.security_preset,
+            restart_policy: import_policy.restart_policy,
+        },
+        authority_binding_hash: "aa".repeat(32),
+        configuration_fingerprint_version: 2,
+        configuration_fingerprint: "cc".repeat(32),
+        clock: clock_at(100_000_000_000),
+        timeout_seconds: 120,
+        deadline_ns_decimal: (100_000_000_000_u128 + 120 * 1_000_000_000).to_string(),
+    };
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &arm_path,
+        bearer,
+        Some(serde_json::to_value(&import_arm)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "import arm: {body}");
+    let import_armed: ArmResultV1 = serde_json::from_value(body)?;
+    let arm_read_path = Target::worker_arm(
+        worker_uuid,
+        uuid::Uuid::parse_str(&import_armed.receipt.arm_id)?,
+    )
+    .unwrap()
+    .path();
+    let (status, body) = exchange(router, "GET", &arm_read_path, bearer, None).await;
+    assert_eq!(status, StatusCode::OK, "arm read: {body}");
+    let reread: ArmResultV1 = serde_json::from_value(body)?;
+    assert_eq!(reread.receipt.arm_id, import_armed.receipt.arm_id);
+
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &hclaim_path,
+        bearer,
+        Some(serde_json::to_value(HelperStartClaimV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            helper_id: import_id.to_string(),
+            emitter_id: uuid::Uuid::new_v4().to_string(),
+            arm_receipt: import_armed.receipt.clone(),
+            clock_check: clock_at(100_000_000_001),
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "import claim: {body}");
+    assert_eq!(
+        serde_json::from_value::<HelperClaimResultV1>(body)?.disposition,
+        ClaimDispositionV1::EmitOnce
+    );
+
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &hobs_path,
+        bearer,
+        Some(serde_json::to_value(HelperObservationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            helper_id: import_id.to_string(),
+            arm_receipt: import_armed.receipt.clone(),
+            observation: RuntimeObservationV1 {
+                inspection: import_arm.inspection.clone(),
+                observed_at: "2026-10-30T12:00:02Z".into(),
+                status: RuntimeStatusV1::Exited,
+                running: Some(false),
+                started_at: Some("2026-10-30T12:00:00Z".into()),
+                finished_at: Some("2026-10-30T12:00:01Z".into()),
+                exit_code: Some(0),
+                oom_killed: Some(false),
+                restart_count: Some(0),
+            },
+            verification: None,
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "import observe: {body}");
+    let import_terminal: MutationReceiptV1 = serde_json::from_value(body)?;
+
+    // 3. ImportVerification helper
+    let verify_id = uuid::Uuid::new_v4();
+    let verify_policy =
+        helper_execution_policy_v1(&worker, HelperPurposeV1::ImportVerification, verify_id)?;
+    let verify_arm = ArmV1 {
+        version: 1,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        intent_hash: intent_hash.into(),
+        subject: ArmSubjectV1::Helper {
+            helper_id: verify_id.to_string(),
+            purpose: HelperPurposeV1::ImportVerification,
+            policy_version: 1,
+            permission: Box::new(HelperPermissionV1::ImportVerification {
+                import_helper_id: import_id.to_string(),
+                import_arm: import_armed.receipt,
+                import_terminal,
+                manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+            }),
+        },
+        inspection: RuntimeInspectionV1 {
+            authority_id: verify_policy.authority_id.clone(),
+            runtime_kind: verify_policy.runtime_kind,
+            container_id: format!("{:064x}", verify_id.as_u128()),
+            stable_name: verify_policy.stable_name.clone(),
+            volume_name: verify_policy.volume_name.clone(),
+            image_id: verify_policy.image_id.clone(),
+            spec_hash: verify_policy.spec_hash()?,
+            cpu_millis: verify_policy.cpu_millis,
+            memory_bytes: verify_policy.memory_bytes,
+            pids_limit: verify_policy.pids_limit,
+            network: verify_policy.network,
+            security_preset: verify_policy.security_preset,
+            restart_policy: verify_policy.restart_policy,
+        },
+        authority_binding_hash: "aa".repeat(32),
+        configuration_fingerprint_version: 2,
+        configuration_fingerprint: "cc".repeat(32),
+        clock: clock_at(100_000_000_002),
+        timeout_seconds: 120,
+        deadline_ns_decimal: (100_000_000_002_u128 + 120 * 1_000_000_000).to_string(),
+    };
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &arm_path,
+        bearer,
+        Some(serde_json::to_value(&verify_arm)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "verify arm: {body}");
+    let verify_armed: ArmResultV1 = serde_json::from_value(body)?;
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &hclaim_path,
+        bearer,
+        Some(serde_json::to_value(HelperStartClaimV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            helper_id: verify_id.to_string(),
+            emitter_id: uuid::Uuid::new_v4().to_string(),
+            arm_receipt: verify_armed.receipt.clone(),
+            clock_check: clock_at(100_000_000_003),
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "verify claim: {body}");
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &hobs_path,
+        bearer,
+        Some(serde_json::to_value(HelperObservationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            helper_id: verify_id.to_string(),
+            arm_receipt: verify_armed.receipt,
+            observation: RuntimeObservationV1 {
+                inspection: verify_arm.inspection.clone(),
+                observed_at: "2026-10-30T12:00:02Z".into(),
+                status: RuntimeStatusV1::Exited,
+                running: Some(false),
+                started_at: Some("2026-10-30T12:00:00Z".into()),
+                finished_at: Some("2026-10-30T12:00:01Z".into()),
+                exit_code: Some(0),
+                oom_killed: Some(false),
+                restart_count: Some(0),
+            },
+            verification: Some(ImportVerificationReportV1 {
+                import_helper_id: import_id.to_string(),
+                expected_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+                observed_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+            }),
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "verify observe: {body}");
+
+    // 4. CreateIssued -> Created -> Worker Arm -> WorkerClaim -> Observe(Running)
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &trans_path,
+        bearer,
+        Some(serde_json::to_value(WorkerMutationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            worker_id: worker.worker_id.clone(),
+            attempt_id: worker.attempt.attempt_id.clone(),
+            expected_revision: worker.revision,
+            transition: WorkerTransitionV1::CreateIssued,
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create issued: {body}");
+    worker = serde_json::from_value::<MutationResultV1>(body)?.worker;
+
+    let worker_inspection = RuntimeInspectionV1 {
+        authority_id: worker.launch.authority_id.clone(),
+        runtime_kind: worker.launch.runtime_kind,
+        container_id: format!("{:064x}", uuid::Uuid::new_v4().as_u128()),
+        stable_name: worker.attempt.stable_name.clone(),
+        volume_name: worker.attempt.volume_name.clone(),
+        image_id: worker.launch.image_id.clone(),
+        spec_hash: worker.spec_hash.clone(),
+        cpu_millis: worker.launch.cpu_millis,
+        memory_bytes: worker.launch.memory_bytes,
+        pids_limit: worker.launch.pids_limit,
+        network: worker.launch.network,
+        security_preset: worker.launch.security_preset,
+        restart_policy: worker.launch.restart_policy,
+    };
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &trans_path,
+        bearer,
+        Some(serde_json::to_value(WorkerMutationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            worker_id: worker.worker_id.clone(),
+            attempt_id: worker.attempt.attempt_id.clone(),
+            expected_revision: worker.revision,
+            transition: WorkerTransitionV1::Created {
+                inspection: worker_inspection.clone(),
+            },
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "created: {body}");
+    worker = serde_json::from_value::<MutationResultV1>(body)?.worker;
+
+    let worker_arm = ArmV1 {
+        version: 1,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        intent_hash: intent_hash.into(),
+        subject: ArmSubjectV1::Worker,
+        inspection: worker_inspection.clone(),
+        authority_binding_hash: "aa".repeat(32),
+        configuration_fingerprint_version: 2,
+        configuration_fingerprint: "bb".repeat(32),
+        clock: clock_at(100_000_000_010),
+        timeout_seconds: worker.launch.timeout_seconds,
+        deadline_ns_decimal: (100_000_000_010_u128
+            + u128::from(worker.launch.timeout_seconds) * 1_000_000_000)
+            .to_string(),
+    };
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &arm_path,
+        bearer,
+        Some(serde_json::to_value(&worker_arm)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "worker arm: {body}");
+    let worker_armed: ArmResultV1 = serde_json::from_value(body)?;
+
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &wclaim_path,
+        bearer,
+        Some(serde_json::to_value(ArmedStartClaimV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            worker_id: worker.worker_id.clone(),
+            attempt_id: worker.attempt.attempt_id.clone(),
+            expected_revision: worker.revision,
+            emitter_id: uuid::Uuid::new_v4().to_string(),
+            arm_receipt: worker_armed.receipt,
+            clock_check: clock_at(100_000_000_011),
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "worker claim: {body}");
+    let claimed: MutationResultV1 = serde_json::from_value(body)?;
+    assert_eq!(claimed.disposition, Some(ClaimDispositionV1::EmitOnce));
+    worker = claimed.worker;
+
+    let (status, body) = exchange(
+        router,
+        "POST",
+        &trans_path,
+        bearer,
+        Some(serde_json::to_value(WorkerMutationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            worker_id: worker.worker_id.clone(),
+            attempt_id: worker.attempt.attempt_id.clone(),
+            expected_revision: worker.revision,
+            transition: WorkerTransitionV1::Observe {
+                observation: RuntimeObservationV1 {
+                    inspection: worker_inspection,
+                    observed_at: "2026-10-30T12:00:03Z".into(),
+                    status: RuntimeStatusV1::Running,
+                    running: Some(true),
+                    started_at: Some("2026-10-30T12:00:02Z".into()),
+                    finished_at: None,
+                    exit_code: None,
+                    oom_killed: Some(false),
+                    restart_count: Some(0),
+                },
+            },
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "observe running: {body}");
+    worker = serde_json::from_value::<MutationResultV1>(body)?.worker;
+    assert_eq!(worker.state, WorkerStateV1::Running);
+    Ok(worker)
+}
+
+async fn human_context_for(
+    human_router: &Router,
+    bearer: &str,
+    mode: &str,
+) -> anyhow::Result<String> {
+    let request = axum::http::Request::get("/api/v1/human/identity")
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .body(Body::empty())?;
+    let response = human_router.clone().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 131_072).await?;
+    let body: Value = serde_json::from_slice(&bytes)?;
+    body["contexts"]
+        .as_array()
+        .and_then(|contexts| {
+            contexts
+                .iter()
+                .find(|c| c["mode"] == mode)
+                .and_then(|c| c["id"].as_str())
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| anyhow::anyhow!("missing human context mode {mode}: {body}"))
+}
+
+/// Deliverable 1: Complete `OwnedBrokerExecutionOperationV1` V1 HTTP lifecycle
+/// (`LaunchInbox` -> `LaunchMaterial` -> `InitialDecision` fresh/replay/mismatch
+/// -> `SupervisedReservation` fresh/replay/missing-binding refusal -> `Prepare`
+/// -> `Arm` / `ArmRead` / `HelperClaim` / `HelperObservation` -> `CreateIssued`
+/// -> `Created` -> `WorkerClaim` -> `Observe(Running)` -> `ExecutionEvents`
+/// closed kind admission & arbitrary/control kind refusal -> `Observe(Exited)`).
+#[tokio::test]
+async fn owned_execution_full_v1_lifecycle_initial_decision_reserve_arm_claim_observe_and_events()
+-> anyhow::Result<()> {
+    use crate::control::{
+        MutationResultV1, RuntimeObservationV1, RuntimeStatusV1, WorkerMutationV1, WorkerStateV1,
+        WorkerTransitionV1,
+        session_execution::{
+            OwnedExecutionEventRequestV1, OwnedExecutionEventResultV1,
+            OwnedInitialDecisionRequestV1, OwnedInitialDecisionResultV1, OwnedLaunchMaterialV1,
+        },
+    };
+    let fixture =
+        super::fixture::NativeBrokerFixture::with_activated(super::fixture::FollowUp::None)?;
+    let router = super::super::control_transport::router(fixture.state.clone());
+    let bearer = &fixture.broker_a.bearer;
+    let launch_op = fixture.launches.a_open.operation_id;
+
+    // 1. InitialDecision refuses mismatched material_hash, succeeds fresh, and replays idempotently.
+    let (status, body) = exchange(&router, "GET", &material_path(launch_op), bearer, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let material: OwnedLaunchMaterialV1 = serde_json::from_value(body)?;
+    let material_hash = material.material_hash()?;
+    let dec_path = Target::launch(Operation::InitialDecision, launch_op)
+        .unwrap()
+        .path();
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &dec_path,
+        bearer,
+        Some(serde_json::to_value(OwnedInitialDecisionRequestV1 {
+            version: 1,
+            material_hash: "0".repeat(64),
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_execution_refusal(&body, Code::InvalidRequest, "mismatched decision hash");
+
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &dec_path,
+        bearer,
+        Some(serde_json::to_value(OwnedInitialDecisionRequestV1 {
+            version: 1,
+            material_hash: material_hash.clone(),
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let dec_fresh: OwnedInitialDecisionResultV1 = serde_json::from_value(body)?;
+    assert!(!dec_fresh.replayed);
+
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &dec_path,
+        bearer,
+        Some(serde_json::to_value(OwnedInitialDecisionRequestV1 {
+            version: 1,
+            material_hash,
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let dec_replayed: OwnedInitialDecisionResultV1 = serde_json::from_value(body)?;
+    assert!(dec_replayed.replayed);
+    assert_eq!(dec_replayed.receipt.audit_seq, dec_fresh.receipt.audit_seq);
+    assert_eq!(
+        dec_replayed.receipt.audit_hash,
+        dec_fresh.receipt.audit_hash
+    );
+
+    // 2. Reserve + advance through the complete V1 lifecycle to Running.
+    let (reserved, intent_hash) = reserve_launch_via_http(&router, bearer, launch_op).await?;
+    let worker = advance_to_running_via_http(&router, bearer, &reserved, &intent_hash).await?;
+    let worker_uuid = uuid::Uuid::parse_str(&worker.worker_id)?;
+
+    // 3. ExecutionEvents admits closed kind `broker.batch.result` (fresh + replay)
+    //    and refuses arbitrary or reserved control kinds.
+    let ev_path = Target::worker(Operation::ExecutionEvents, worker_uuid)
+        .unwrap()
+        .path();
+    let op_id = uuid::Uuid::new_v4();
+    let mut allowed = crate::model::Event::new("broker.batch.result");
+    allowed.id = op_id.to_string();
+    allowed.session_id = Some(worker.launch.session_id.clone());
+    allowed.sandbox_id = Some(worker.worker_id.clone());
+    allowed.data = json!({"status": "ok"});
+    let ev_req = OwnedExecutionEventRequestV1 {
+        version: 1,
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        event: allowed,
+    };
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &ev_path,
+        bearer,
+        Some(serde_json::to_value(&ev_req)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "execution event fresh: {body}");
+    let ev_fresh: OwnedExecutionEventResultV1 = serde_json::from_value(body)?;
+    assert!(!ev_fresh.replayed);
+
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &ev_path,
+        bearer,
+        Some(serde_json::to_value(&ev_req)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "execution event replay: {body}");
+    let ev_replay: OwnedExecutionEventResultV1 = serde_json::from_value(body)?;
+    assert!(ev_replay.replayed);
+    assert_eq!(ev_replay.audit_seq, ev_fresh.audit_seq);
+
+    for bad_kind in ["control.identity.mutation", "agent.arbitrary.custom"] {
+        let mut bad = crate::model::Event::new(bad_kind);
+        bad.id = uuid::Uuid::new_v4().to_string();
+        bad.session_id = Some(worker.launch.session_id.clone());
+        bad.sandbox_id = Some(worker.worker_id.clone());
+        let (status, body) = exchange(
+            &router,
+            "POST",
+            &ev_path,
+            bearer,
+            Some(serde_json::to_value(OwnedExecutionEventRequestV1 {
+                version: 1,
+                worker_id: worker.worker_id.clone(),
+                attempt_id: worker.attempt.attempt_id.clone(),
+                event: bad,
+            })?),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_kind}: {body}");
+        assert_execution_refusal(&body, Code::InvalidRequest, bad_kind);
+    }
+
+    // 4. Observe terminal exit releases quota.
+    let trans_path = Target::worker(Operation::WorkerTransition, worker_uuid)
+        .unwrap()
+        .path();
+    let (status, body) = exchange(
+        &router,
+        "POST",
+        &trans_path,
+        bearer,
+        Some(serde_json::to_value(WorkerMutationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            worker_id: worker.worker_id.clone(),
+            attempt_id: worker.attempt.attempt_id.clone(),
+            expected_revision: worker.revision,
+            transition: WorkerTransitionV1::Observe {
+                observation: RuntimeObservationV1 {
+                    inspection: worker.attempt.created_inspection.clone().unwrap(),
+                    observed_at: "2026-10-30T12:00:05Z".into(),
+                    status: RuntimeStatusV1::Exited,
+                    running: Some(false),
+                    started_at: Some("2026-10-30T12:00:02Z".into()),
+                    finished_at: Some("2026-10-30T12:00:04Z".into()),
+                    exit_code: Some(0),
+                    oom_killed: Some(false),
+                    restart_count: Some(0),
+                },
+            },
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "observe exit: {body}");
+    let terminal: MutationResultV1 = serde_json::from_value(body)?;
+    assert_eq!(terminal.worker.state, WorkerStateV1::Terminal);
+    assert!(!terminal.worker.quota_held);
+    Ok(())
+}
+
+/// Deliverable 1 / `run-2 D2`: Broker `AbandonBeforeStart` settles unclaimed
+/// workers and refuses foreign brokers and claimed workers; nominative operator
+/// settle (`POST /api/v1/human/owned/admin/workers/{id}/settle`) enforces live
+/// `Administration` mode + `SettleExecution`, refuses active brokers and claimed
+/// workers, and settles orphaned unclaimed workers after broker revocation.
+#[tokio::test]
+async fn run2_d2_broker_abandon_before_start_and_operator_settle_close_unclaimed_and_block_claimed()
+-> anyhow::Result<()> {
+    use crate::broker_registry::owned_reservation::{
+        OWNED_SETTLEMENT_VERSION_V1, OwnedSettlementEvidenceV1, OwnedSettlementProvenanceV1,
+        OwnedSettlementRequestV1,
+    };
+    use crate::control::{MutationResultV1, WorkerMutationV1, WorkerStateV1, WorkerTransitionV1};
+
+    let fixture = super::fixture::NativeBrokerFixture::with_activated(
+        super::fixture::FollowUp::ExecutionLifecycle,
+    )?;
+    let local = fixture.local.as_ref().expect("ExecutionLifecycle local");
+    let settler_bearer = local.a_settler.as_ref().unwrap().bearer.clone();
+    let admin_bearer = local.a_administrator.bearer.clone();
+    let l1 = local.a_launch.operation_id;
+    let l2 = local.extra_a_launches[0].operation_id;
+    let l3 = local.extra_a_launches[1].operation_id;
+    let broker_a_id = fixture.broker_a.broker_id;
+    let broker_a_bearer = fixture.broker_a.bearer.clone();
+    let broker_b_bearer = fixture.broker_b.bearer.clone();
+
+    let control = super::super::control_transport::router(fixture.state.clone());
+    let human = super::super::gateway_router(fixture.state.clone());
+
+    // Reserve W1 (for broker abandon), W2 (claimed/running), W3 (preparing for operator settle).
+    let (res1, _) = reserve_launch_via_http(&control, &broker_a_bearer, l1).await?;
+    let w1 = res1.admission.worker.clone().unwrap();
+    let (res2, intent2) = reserve_launch_via_http(&control, &broker_a_bearer, l2).await?;
+    let w2 = advance_to_running_via_http(&control, &broker_a_bearer, &res2, &intent2).await?;
+    let (res3, _) = reserve_launch_via_http(&control, &broker_a_bearer, l3).await?;
+    let w3_initial = res3.admission.worker.clone().unwrap();
+    let w3_uuid = uuid::Uuid::parse_str(&w3_initial.worker_id)?;
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &Target::worker(Operation::WorkerTransition, w3_uuid)
+            .unwrap()
+            .path(),
+        &broker_a_bearer,
+        Some(serde_json::to_value(WorkerMutationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            worker_id: w3_initial.worker_id.clone(),
+            attempt_id: w3_initial.attempt.attempt_id.clone(),
+            expected_revision: w3_initial.revision,
+            transition: WorkerTransitionV1::Prepare,
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "w3 prepare: {body}");
+    let w3 = serde_json::from_value::<MutationResultV1>(body)?.worker;
+
+    let settle_req = |w: &crate::control::WorkerV1| OwnedSettlementRequestV1 {
+        version: OWNED_SETTLEMENT_VERSION_V1,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        worker_id: w.worker_id.clone(),
+        attempt_id: w.attempt.attempt_id.clone(),
+        expected_revision: w.revision,
+        evidence: OwnedSettlementEvidenceV1::Absent,
+        provenance: OwnedSettlementProvenanceV1::Declared,
+        observed_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    };
+
+    // 1. Broker AbandonBeforeStart: foreign broker refused; owner succeeds & replays; claimed refused.
+    let w1_settle_path = Target::worker(
+        Operation::AbandonBeforeStart,
+        uuid::Uuid::parse_str(&w1.worker_id)?,
+    )
+    .unwrap()
+    .path();
+    let w1_req = settle_req(&w1);
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &w1_settle_path,
+        &broker_b_bearer,
+        Some(serde_json::to_value(&w1_req)?),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "foreign broker abandon: {body}"
+    );
+    assert_execution_refusal(&body, Code::Forbidden, "foreign broker abandon");
+
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &w1_settle_path,
+        &broker_a_bearer,
+        Some(serde_json::to_value(&w1_req)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "owner broker abandon: {body}");
+    let w1_settled: MutationResultV1 = serde_json::from_value(body)?;
+    assert_eq!(w1_settled.receipt.operation_id, w1_req.operation_id);
+    assert!(matches!(
+        w1_settled.worker.state,
+        WorkerStateV1::Cancelled | WorkerStateV1::Terminal
+    ));
+    assert!(!w1_settled.worker.quota_held);
+
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &w1_settle_path,
+        &broker_a_bearer,
+        Some(serde_json::to_value(&w1_req)?),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "owner broker abandon replay: {body}"
+    );
+    let w1_replayed: MutationResultV1 = serde_json::from_value(body)?;
+    assert_eq!(w1_replayed.receipt, w1_settled.receipt);
+    assert_eq!(w1_replayed.worker.revision, w1_settled.worker.revision);
+
+    let w2_settle_path = Target::worker(
+        Operation::AbandonBeforeStart,
+        uuid::Uuid::parse_str(&w2.worker_id)?,
+    )
+    .unwrap()
+    .path();
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &w2_settle_path,
+        &broker_a_bearer,
+        Some(serde_json::to_value(settle_req(&w2))?),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "claimed abandon refused: {body}"
+    );
+    assert_execution_refusal(&body, Code::StateConflict, "claimed abandon refused");
+
+    // 2. Nominative operator settle while broker A is still active -> 409 conflict.
+    let operator_post = |router: Router, bearer: String, ctx: String, wid: String, body: Value| async move {
+        let req =
+            axum::http::Request::post(format!("/api/v1/human/owned/admin/workers/{wid}/settle"))
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header("x-aiguard-context", ctx)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 131_072)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        )
+    };
+    let settler_admin_ctx = human_context_for(&human, &settler_bearer, "administration").await?;
+    let w3_req = settle_req(&w3);
+    let (status, body) = operator_post(
+        human.clone(),
+        settler_bearer.clone(),
+        settler_admin_ctx,
+        w3.worker_id.clone(),
+        serde_json::to_value(&w3_req)?,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "active broker blocks operator settle: {body}"
+    );
+
+    // 3. Revoke broker A offline and reopen the gateway.
+    drop(control);
+    drop(human);
+    let fixture = fixture
+        .reopen_after_maintenance(|bundle| {
+            let source_id = bundle
+                .owner
+                .closure()
+                .sources
+                .iter()
+                .find(|s| s.tenant_id.as_deref() == Some(super::fixture::TENANT_A))
+                .unwrap()
+                .source_id;
+            let token = bundle.owner.source_token(source_id)?;
+            let store = &bundle.stores[&source_id];
+            let epoch = bundle.owner.try_write_epoch()?;
+            store.owned_broker_revoke(
+                &epoch,
+                &token,
+                &crate::broker_registry::BrokerRevocationV1 {
+                    version: 1,
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    broker_id: broker_a_id.to_string(),
+                    expected_revision: 1,
+                },
+            )?;
+            Ok(())
+        })
+        .await?;
+    let human = super::super::gateway_router(fixture.state.clone());
+
+    // Admin without SettleExecution -> 403.
+    let admin_ctx = human_context_for(&human, &admin_bearer, "administration").await?;
+    let (status, body) = operator_post(
+        human.clone(),
+        admin_bearer,
+        admin_ctx,
+        w3.worker_id.clone(),
+        serde_json::to_value(&w3_req)?,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "missing SettleExecution: {body}"
+    );
+
+    // Settler in Personal mode -> 403.
+    let settler_personal_ctx = human_context_for(&human, &settler_bearer, "personal").await?;
+    let (status, body) = operator_post(
+        human.clone(),
+        settler_bearer.clone(),
+        settler_personal_ctx,
+        w3.worker_id.clone(),
+        serde_json::to_value(&w3_req)?,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "personal mode refused: {body}"
+    );
+
+    // Settler in Administration mode after broker revocation -> 200 OK + durable quota release + replay!
+    let settler_admin_ctx = human_context_for(&human, &settler_bearer, "administration").await?;
+    let (status, body) = operator_post(
+        human.clone(),
+        settler_bearer.clone(),
+        settler_admin_ctx.clone(),
+        w3.worker_id.clone(),
+        serde_json::to_value(&w3_req)?,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "operator settle succeeds: {body}");
+    let w3_settled: MutationResultV1 = serde_json::from_value(body)?;
+    assert_eq!(w3_settled.receipt.operation_id, w3_req.operation_id);
+    assert!(matches!(
+        w3_settled.worker.state,
+        WorkerStateV1::Cancelled | WorkerStateV1::Terminal
+    ));
+    assert!(!w3_settled.worker.quota_held);
+
+    let (status, body) = operator_post(
+        human.clone(),
+        settler_bearer.clone(),
+        settler_admin_ctx.clone(),
+        w3.worker_id.clone(),
+        serde_json::to_value(&w3_req)?,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "operator settle replay: {body}");
+    let w3_replayed: MutationResultV1 = serde_json::from_value(body)?;
+    assert_eq!(w3_replayed.receipt, w3_settled.receipt);
+    assert_eq!(w3_replayed.worker.revision, w3_settled.worker.revision);
+
+    // Even after broker revocation, a claimed worker (W2) can NEVER be settled as unclaimed.
+    let (status, body) = operator_post(
+        human,
+        settler_bearer,
+        settler_admin_ctx,
+        w2.worker_id.clone(),
+        serde_json::to_value(settle_req(&w2))?,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "claimed worker never operator-settled: {body}"
+    );
+    Ok(())
+}
+
+/// Deliverable 6 (Native R5 Relay): End-to-end owned broker relay grant/revoke/retention
+/// (`POST /api/v1/owned/brokers/relay-grants`, `relay-revokes`, `GET relay-retention`)
+/// paired with worker-side `control_transport` relay (`POST/GET /api/v1/relay/messages`,
+/// `POST /api/v1/relay/messages/{id}/ack`), enforcing broker attribution, worker-only
+/// relay authentication, and public-router closure.
+#[tokio::test]
+async fn owned_native_r5_relay_grant_worker_exchange_retention_revoke_and_isolation()
+-> anyhow::Result<()> {
+    use crate::relay::{
+        RelayAckV1, RelayEndpointV1, RelayGrantV1, RelayInboxV1, RelayReceiptV1,
+        RelayRetentionStatusV1, RelayRevokeV1, RelaySendV1,
+    };
+    use crate::workload::{WorkloadBindingIssueV1, WorkloadSubjectV1};
+    use sha2::{Digest, Sha256};
+
+    let fixture = super::fixture::NativeBrokerFixture::with_activated(
+        super::fixture::FollowUp::ExecutionLifecycle,
+    )?;
+    let local = fixture.local.as_ref().expect("ExecutionLifecycle local");
+    let l1 = local.a_launch.operation_id;
+    let l2 = local.extra_a_launches[0].operation_id;
+    let broker_a_bearer = fixture.broker_a.bearer.clone();
+    let broker_b_bearer = fixture.broker_b.bearer.clone();
+
+    let control = super::super::control_transport::router(fixture.state.clone());
+    let (res1, intent1) = reserve_launch_via_http(&control, &broker_a_bearer, l1).await?;
+    let w1 = advance_to_running_via_http(&control, &broker_a_bearer, &res1, &intent1).await?;
+    let (res2, intent2) = reserve_launch_via_http(&control, &broker_a_bearer, l2).await?;
+    let w2 = advance_to_running_via_http(&control, &broker_a_bearer, &res2, &intent2).await?;
+    drop(control);
+
+    // Issue worker workload bindings during maintenance so the reopened owned
+    // gateway's CandidateIndex registers both workers cleanly.
+    let w1_bearer = format!("aigw1_{}", "1".repeat(64));
+    let w2_bearer = format!("aigw1_{}", "2".repeat(64));
+    let w1_clone = w1.clone();
+    let w2_clone = w2.clone();
+    let w1_token_for_issue = w1_bearer.clone();
+    let w2_token_for_issue = w2_bearer.clone();
+    let fixture = fixture
+        .reopen_after_maintenance(move |bundle| {
+            let source_id = bundle
+                .owner
+                .closure()
+                .sources
+                .iter()
+                .find(|s| s.tenant_id.as_deref() == Some(super::fixture::TENANT_A))
+                .unwrap()
+                .source_id;
+            let token = bundle.owner.source_token(source_id)?;
+            let store = &bundle.stores[&source_id];
+            for (w, secret) in [
+                (&w1_clone, w1_token_for_issue.as_str()),
+                (&w2_clone, w2_token_for_issue.as_str()),
+            ] {
+                let epoch = bundle.owner.try_write_epoch()?;
+                let access = crate::audit::HumanSourceAccess::write(&epoch, &token)?;
+                store.issue_workload_binding_scoped(
+                    &access,
+                    &WorkloadBindingIssueV1 {
+                        version: 1,
+                        operation_id: uuid::Uuid::new_v4().to_string(),
+                        credential_id: uuid::Uuid::new_v4().to_string(),
+                        expected_revision: 0,
+                        subject: WorkloadSubjectV1::Worker {
+                            worker_id: w.worker_id.clone(),
+                            attempt_id: w.attempt.attempt_id.clone(),
+                            generation: 1,
+                        },
+                        sha256_digest: hex::encode(Sha256::digest(secret.as_bytes())),
+                        expires_at: "2100-01-01T00:00:00.000Z".into(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+
+    // Public router MUST still close /api/v1/relay/messages with 503.
+    let public = super::super::gateway_router(fixture.state.clone());
+    let (status, _) = exchange(&public, "GET", "/api/v1/relay/messages", &w2_bearer, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let control = super::super::control_transport::router(fixture.state.clone());
+    let grant_id = uuid::Uuid::new_v4().to_string();
+    let grant = RelayGrantV1 {
+        version: 1,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        grant_id: grant_id.clone(),
+        source: RelayEndpointV1 {
+            worker_id: w1.worker_id.clone(),
+            attempt_id: w1.attempt.attempt_id.clone(),
+            generation: 1,
+        },
+        destination: RelayEndpointV1 {
+            worker_id: w2.worker_id.clone(),
+            attempt_id: w2.attempt.attempt_id.clone(),
+            generation: 1,
+        },
+        channel: "handoff".into(),
+        expires_at: (chrono::Utc::now() + chrono::Duration::minutes(10))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    };
+    let grant_path = Target::broker(Operation::RelayGrant).unwrap().path();
+    let revoke_path = Target::broker(Operation::RelayRevoke).unwrap().path();
+    let retention_path = Target::broker(Operation::RelayRetention).unwrap().path();
+
+    // Foreign broker B cannot grant relay on tenant A's workers.
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &grant_path,
+        &broker_b_bearer,
+        Some(serde_json::to_value(&grant)?),
+    )
+    .await;
+    assert!(
+        matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
+        "foreign broker relay grant refused: {status} {body}"
+    );
+
+    // Owner broker A grants relay W1 -> W2 (fresh + idempotent replay).
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &grant_path,
+        &broker_a_bearer,
+        Some(serde_json::to_value(&grant)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "relay grant: {body}");
+    let grant_receipt: RelayReceiptV1 = serde_json::from_value(body)?;
+    assert!(!grant_receipt.replayed);
+
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &grant_path,
+        &broker_a_bearer,
+        Some(serde_json::to_value(&grant)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "relay grant replay: {body}");
+    assert!(serde_json::from_value::<RelayReceiptV1>(body)?.replayed);
+
+    // A broker bearer MUST NOT authenticate on worker relay routes.
+    let msg_id = uuid::Uuid::new_v4().to_string();
+    let send_body = RelaySendV1 {
+        version: 1,
+        operation_id: msg_id.clone(),
+        grant_id: grant_id.clone(),
+        ttl_seconds: 300,
+        body: "hello-from-w1".into(),
+    };
+    let (status, _) = exchange(
+        &control,
+        "POST",
+        "/api/v1/relay/messages",
+        &broker_a_bearer,
+        Some(serde_json::to_value(&send_body)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Worker W1 sends -> Worker W2 reads inbox -> Worker W2 acks.
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        "/api/v1/relay/messages",
+        &w1_bearer,
+        Some(serde_json::to_value(&send_body)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "worker send: {body}");
+    let send_receipt: RelayReceiptV1 = serde_json::from_value(body)?;
+    assert_eq!(send_receipt.resource_id, msg_id);
+
+    let (status, body) =
+        exchange(&control, "GET", "/api/v1/relay/messages", &w2_bearer, None).await;
+    assert_eq!(status, StatusCode::OK, "worker inbox: {body}");
+    let inbox: RelayInboxV1 = serde_json::from_value(body)?;
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(inbox.items[0].body, "hello-from-w1");
+
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &format!("/api/v1/relay/messages/{msg_id}/ack"),
+        &w2_bearer,
+        Some(serde_json::to_value(RelayAckV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            message_id: msg_id.clone(),
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "worker ack: {body}");
+
+    // Broker A observes retention diagnostics (1 retained, 1 acknowledged).
+    let (status, body) = exchange(&control, "GET", &retention_path, &broker_a_bearer, None).await;
+    assert_eq!(status, StatusCode::OK, "relay retention: {body}");
+    let retention: RelayRetentionStatusV1 = serde_json::from_value(body)?;
+    assert_eq!(retention.tenant.retained.messages, 1);
+    assert_eq!(retention.tenant.acknowledged.messages, 1);
+
+    // Broker A revokes grant -> subsequent W1 send is refused with 403.
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &revoke_path,
+        &broker_a_bearer,
+        Some(serde_json::to_value(RelayRevokeV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            grant_id: grant_id.clone(),
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "relay revoke: {body}");
+
+    let (status, _) = exchange(
+        &control,
+        "POST",
+        "/api/v1/relay/messages",
+        &w1_bearer,
+        Some(serde_json::to_value(RelaySendV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            grant_id,
+            ttl_seconds: 300,
+            body: "after-revoke".into(),
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     Ok(())
 }

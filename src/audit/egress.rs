@@ -22,7 +22,9 @@ mod inspection;
 mod replay;
 pub(super) use inspection::require_inspection_format;
 use replay::*;
-pub(super) use replay::{emission_policy_receipts_at, marker, validate};
+pub(super) use replay::{
+    current_egress_policy_admits, emission_policy_receipts_at, marker, validate,
+};
 mod mutation;
 pub(super) use mutation::TerminalReservation;
 

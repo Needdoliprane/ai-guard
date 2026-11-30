@@ -32,6 +32,7 @@ fn template() -> SessionLaunchTemplateV1 {
         workspace_import_policy_version: 1,
         provider: "generic".into(),
         capture_output: false,
+        egress: None,
     }
 }
 
@@ -294,4 +295,42 @@ fn a_version_1_target_record_keeps_its_exact_bytes_and_input_hash() {
     let mut with_execution = command.target.clone();
     with_execution.execution = Some(execution());
     assert!(with_execution.validate().is_err());
+}
+
+#[test]
+fn launch_template_with_broker_proxy_egress_validates_observe_and_enforces_admits() {
+    let mut t = template();
+    t.profile = "observe".into();
+    t.egress = Some(crate::control::EgressLaunchV1::broker_proxy(8443).unwrap());
+    t.validate().unwrap();
+    let spec = t
+        .launch_spec(id(SESSION), id(TARGET), &"b".repeat(64))
+        .unwrap();
+    assert_eq!(spec.egress, t.egress);
+    assert_eq!(spec.profile, "observe");
+    assert!(t.admits(&spec).unwrap());
+
+    // Any egress drift, removal, port change, or profile mismatch fails closed.
+    let mut no_egress = spec.clone();
+    no_egress.egress = None;
+    assert!(!t.admits(&no_egress).unwrap());
+
+    let mut wrong_port = spec.clone();
+    wrong_port.egress = Some(crate::control::EgressLaunchV1::broker_proxy(9443).unwrap());
+    assert!(!t.admits(&wrong_port).unwrap());
+
+    let mut wrong_profile = spec.clone();
+    wrong_profile.profile = "strict".into();
+    assert!(!t.admits(&wrong_profile).unwrap());
+
+    // Conversely, a template without egress never admits a launch requesting egress.
+    assert!(!template().admits(&spec).unwrap());
+
+    // Mediated egress requires profile="observe" and NetworkV1::None.
+    let mut bad_profile = t.clone();
+    bad_profile.profile = "strict".into();
+    assert!(bad_profile.validate().is_err());
+    let mut bad_net = t.clone();
+    bad_net.network = NetworkV1::Bridge;
+    assert!(bad_net.validate().is_err());
 }

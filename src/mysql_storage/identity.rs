@@ -16,6 +16,7 @@ use super::{audit::decode_row, driver_error};
 
 const GENESIS: &str = "control.identity.genesis";
 const MUTATION: &str = "control.identity.mutation";
+const ACCESS: &str = "control.identity.access";
 const CREDENTIALS_TABLE: &str = "identity_credentials";
 const CREDENTIAL_DIGEST_COLUMN: usize = 2;
 
@@ -83,6 +84,10 @@ pub(super) struct Verified {
 }
 
 impl Verified {
+    pub(super) fn projection(&self) -> &Projection {
+        &self.projection
+    }
+
     pub(super) fn has_local_credential_binding(&self, digest: &[u8; 32]) -> bool {
         self.projection.has_local_credential_binding(digest)
     }
@@ -186,6 +191,16 @@ impl Replay {
                 if let IdentityChangeV1::ResourceGrant { grant, .. } = record.mutation.change {
                     self.resource_references.push((stored.seq, grant.resource));
                 }
+            }
+            ACCESS => {
+                ensure!(
+                    self.seen_genesis,
+                    "MySQL identity access precedes its capability"
+                );
+                let record: crate::audit::human::HumanReadAuditV1 =
+                    serde_json::from_value(event.data.clone())
+                        .map_err(|_| anyhow::anyhow!("invalid MySQL identity access payload"))?;
+                self.projection.verify_read_audit(&record)?;
             }
             _ => anyhow::bail!("unsupported MySQL identity event kind"),
         }

@@ -120,6 +120,17 @@ fn store_failure(
         unavailable(error)
     }
 }
+
+pub(super) fn store_failure_for_owned(
+    store: &Store,
+    error: anyhow::Error,
+) -> (StatusCode, Json<Value>) {
+    if store.healthy() {
+        failure(error)
+    } else {
+        unavailable(error)
+    }
+}
 async fn grant(
     RunnerIdentity(tenant): RunnerIdentity,
     body: Result<Json<RelayGrantV1>, JsonRejection>,
@@ -170,34 +181,56 @@ async fn send(
     body: Result<Json<RelaySendV1>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<RelayReceiptV1>)> {
     let input = parse_json(body)?;
+    let owned_input = input.clone();
     worker
-        .blocking(move |tenant, identity, redactor| {
-            // The untrusted Read gate and durable relay/workload budgets apply.
-            // Do not spend the runner's shared mutation-frequency allowance.
-            // The current bearer is known only at the HTTP boundary. Reject it
-            // before entering the Store; never create a new sibling DB/redactor.
-            if redactor.text(&input.body) != input.body {
-                return Err(failure(RelayFailure::InvalidRequest.into()));
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(&input.body)
-                && redactor.value_unclipped(&value) != value
-            {
-                return Err(failure(RelayFailure::InvalidRequest.into()));
-            }
-            let receipt = tenant
-                .store
-                .sqlite_api()?
-                .relay_send(&identity, &input)
-                .map_err(|error| store_failure(&tenant.store, error))?;
-            Ok((
-                if receipt.replayed {
-                    StatusCode::OK
-                } else {
-                    StatusCode::CREATED
-                },
-                Json(receipt),
-            ))
-        })
+        .blocking_relay(
+            move |store, access, identity, redactor| {
+                if redactor.text(&owned_input.body) != owned_input.body {
+                    return Err(RelayFailure::InvalidRequest.into());
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(&owned_input.body)
+                    && redactor.value_unclipped(&value) != value
+                {
+                    return Err(RelayFailure::InvalidRequest.into());
+                }
+                let receipt = store.relay_send_scoped(access, &identity, &owned_input)?;
+                Ok((
+                    if receipt.replayed {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::CREATED
+                    },
+                    Json(receipt),
+                ))
+            },
+            move |tenant, identity, redactor| {
+                // The untrusted Read gate and durable relay/workload budgets apply.
+                // Do not spend the runner's shared mutation-frequency allowance.
+                // The current bearer is known only at the HTTP boundary. Reject it
+                // before entering the Store; never create a new sibling DB/redactor.
+                if redactor.text(&input.body) != input.body {
+                    return Err(failure(RelayFailure::InvalidRequest.into()));
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(&input.body)
+                    && redactor.value_unclipped(&value) != value
+                {
+                    return Err(failure(RelayFailure::InvalidRequest.into()));
+                }
+                let receipt = tenant
+                    .store
+                    .sqlite_api()?
+                    .relay_send(&identity, &input)
+                    .map_err(|error| store_failure(&tenant.store, error))?;
+                Ok((
+                    if receipt.replayed {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::CREATED
+                    },
+                    Json(receipt),
+                ))
+            },
+        )
         .await
 }
 #[derive(Deserialize)]
@@ -211,16 +244,25 @@ async fn inbox(
     query: Result<Query<InboxQuery>, QueryRejection>,
 ) -> ApiResult<Json<RelayInboxV1>> {
     let Query(query) = query.map_err(|_| workload::invalid())?;
+    let after = query.after;
+    let limit = query.limit.unwrap_or(32);
     worker
-        .blocking(move |tenant, identity, _| {
-            Ok(Json(
-                tenant
-                    .store
-                    .sqlite_api()?
-                    .relay_inbox(&identity, query.after, query.limit.unwrap_or(32))
-                    .map_err(|error| store_failure(&tenant.store, error))?,
-            ))
-        })
+        .blocking_relay(
+            move |store, access, identity, _| {
+                Ok(Json(
+                    store.relay_inbox_scoped(access, &identity, after, limit)?,
+                ))
+            },
+            move |tenant, identity, _| {
+                Ok(Json(
+                    tenant
+                        .store
+                        .sqlite_api()?
+                        .relay_inbox(&identity, after, limit)
+                        .map_err(|error| store_failure(&tenant.store, error))?,
+                ))
+            },
+        )
         .await
 }
 async fn ack(
@@ -230,16 +272,26 @@ async fn ack(
 ) -> ApiResult<Json<RelayReceiptV1>> {
     let input = parse_json(body)?;
     match_path(&id, &input.message_id)?;
+    let owned_input = input.clone();
     worker
-        .blocking(move |tenant, identity, _| {
-            Ok(Json(
-                tenant
-                    .store
-                    .sqlite_api()?
-                    .relay_ack(&identity, &input)
-                    .map_err(|error| store_failure(&tenant.store, error))?,
-            ))
-        })
+        .blocking_relay(
+            move |store, access, identity, _| {
+                Ok(Json(store.relay_ack_scoped(
+                    access,
+                    &identity,
+                    &owned_input,
+                )?))
+            },
+            move |tenant, identity, _| {
+                Ok(Json(
+                    tenant
+                        .store
+                        .sqlite_api()?
+                        .relay_ack(&identity, &input)
+                        .map_err(|error| store_failure(&tenant.store, error))?,
+                ))
+            },
+        )
         .await
 }
 async fn prune(

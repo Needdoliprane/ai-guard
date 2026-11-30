@@ -610,6 +610,37 @@ impl OidcGateway {
         })
     }
 
+    /// Whether the OIDC initiator session recorded on a committed launch is
+    /// still admitted in this gateway process: present in memory, matching
+    /// principal, generation, current mapping revision, not rotating, fresh
+    /// (unexpired, within max age and idle bounds), and carrying `required`
+    /// in its mapped capability ceiling. Pure memory check — fails closed on
+    /// logout, revocation, expiry, rotation or gateway restart. Zero token
+    /// persistence into workers.
+    pub(crate) fn initiator_session_admits(
+        &self,
+        principal: &PrincipalRefV1,
+        session: &crate::control::session_control::OidcInitiatorSessionV1,
+        required: HumanCapabilityV1,
+    ) -> bool {
+        if session.validate().is_err() {
+            return false;
+        }
+        self.registry.lock().is_ok_and(|registry| {
+            registry
+                .sessions
+                .get(&session.authentication_id.to_string())
+                .is_some_and(|admitted| {
+                    admitted.proof.principal == *principal
+                        && admitted.proof.generation == session.generation
+                        && admitted.proof.mapping_revision == self.config.mapping.revision
+                        && !admitted.rotating
+                        && session_fresh(admitted)
+                        && admitted.proof.ceiling.contains(&required)
+                })
+        })
+    }
+
     /// Scope candidates only. Each tenant still supplies its current account,
     /// membership, organization, rights, resource ACL and durable read receipt.
     pub(super) fn owned_identity_candidates(

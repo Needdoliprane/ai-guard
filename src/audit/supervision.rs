@@ -1230,12 +1230,15 @@ struct Persisted {
 }
 /// How a first-start claim is presented.
 #[derive(Clone, Copy)]
-enum ClaimPresenter {
+enum ClaimPresenter<'a> {
     /// An entry without broker proof: no owned worker is claimable through it.
     Unproved,
     /// The owned entry, whose broker proof engaged the attributed broker and
     /// incarnation in this transaction at this control time.
-    Broker(chrono::DateTime<chrono::Utc>),
+    Broker(
+        chrono::DateTime<chrono::Utc>,
+        Option<owned_admission::OidcInitiatorAdmits<'a>>,
+    ),
 }
 fn claim_result(saved: &Persisted) -> anyhow::Result<MutationResultV1> {
     let worker = saved
@@ -1712,14 +1715,180 @@ impl Store {
         access: &HumanSourceAccess<'_>,
         request: &ArmedStartClaimV1,
         now: chrono::DateTime<chrono::Utc>,
+        oidc: Option<owned_admission::OidcInitiatorAdmits<'_>>,
     ) -> anyhow::Result<MutationResultV1> {
         let saved = self.persist_supervision_in(
             tx,
             Some(access),
             Input::WorkerClaim(Box::new(request.clone())),
-            |tx| self.claim_record(tx, request, ClaimPresenter::Broker(now)),
+            |tx| self.claim_record(tx, request, ClaimPresenter::Broker(now, oidc)),
         )?;
         claim_result(&saved)
+    }
+
+    /// Arm an owned worker inside the owned broker's checked transaction.
+    /// Rejects `InDoubt` workers (non-promotion guard) and enforces live
+    /// `require_current` (broker grant, binding, `session_stopped`, OIDC
+    /// initiator admission, launch target and egress policy non-drift).
+    pub(in crate::audit) fn arm_execution_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: &HumanSourceAccess<'_>,
+        request: &ArmV1,
+        attribution: &OwnedReservationAttributionV1,
+        now: chrono::DateTime<chrono::Utc>,
+        oidc: Option<owned_admission::OidcInitiatorAdmits<'_>>,
+    ) -> anyhow::Result<ArmResultV1> {
+        let saved = self.persist_supervision_in(
+            tx,
+            Some(access),
+            Input::Arm(Box::new(request.clone())),
+            |tx| {
+                let worker =
+                    load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
+                conflict(worker.state != WorkerStateV1::InDoubt)?;
+                owned_admission::require_current(tx, &self.tenant_id, attribution, now, oidc)
+                    .map_err(owned_admission::closed_as_conflict)?;
+                Ok(None)
+            },
+        )?;
+        let Input::Arm(arm) = &saved.record.input else {
+            return Err(ControlFailure::InvalidRequest.into());
+        };
+        Ok(ArmResultV1 {
+            replayed: saved.replayed,
+            arm: arm.as_ref().clone(),
+            receipt: arm_receipt(arm, &saved.namespace, &saved.stored)?,
+        })
+    }
+
+    /// Read one execution arm inside the owned broker's checked transaction.
+    pub(in crate::audit) fn execution_arm_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: &HumanSourceAccess<'_>,
+        worker_id: &str,
+        arm_id: &str,
+    ) -> anyhow::Result<Option<ArmResultV1>> {
+        uuid(arm_id)?;
+        require_v3(tx, Some(access))?;
+        Ok(arm_entry(tx, arm_id)?
+            .filter(|entry| !entry.legacy_named && entry.request.worker_id == worker_id)
+            .map(|entry| ArmResultV1 {
+                replayed: true,
+                arm: entry.request,
+                receipt: entry.receipt,
+            }))
+    }
+
+    /// Claim an owned helper start inside the owned broker's checked
+    /// transaction. Pre-start helper purposes (`Import`, `ImportVerification`)
+    /// require a non-`InDoubt` worker and live `require_current`.
+    pub(in crate::audit) fn claim_helper_start_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: &HumanSourceAccess<'_>,
+        request: &HelperStartClaimV1,
+        attribution: &OwnedReservationAttributionV1,
+        now: chrono::DateTime<chrono::Utc>,
+        oidc: Option<owned_admission::OidcInitiatorAdmits<'_>>,
+    ) -> anyhow::Result<HelperClaimResultV1> {
+        let saved = self.persist_supervision_in(
+            tx,
+            Some(access),
+            Input::HelperClaim(Box::new(request.clone())),
+            |tx| {
+                let worker = load_worker(tx, &request.arm_receipt.worker_id)?
+                    .ok_or(ControlFailure::NotFound)?;
+                conflict(worker.state != WorkerStateV1::InDoubt)?;
+                let arm = arm_entry(tx, &request.arm_receipt.arm_id)?
+                    .filter(|entry| {
+                        !entry.legacy_named
+                            && entry.request.worker_id == request.arm_receipt.worker_id
+                    })
+                    .ok_or(ControlFailure::NotFound)?;
+                if matches!(
+                    arm.request.subject,
+                    ArmSubjectV1::Helper {
+                        purpose: HelperPurposeV1::Import | HelperPurposeV1::ImportVerification,
+                        ..
+                    }
+                ) {
+                    owned_admission::require_current(tx, &self.tenant_id, attribution, now, oidc)
+                        .map_err(owned_admission::closed_as_conflict)?;
+                }
+                Ok(None)
+            },
+        )?;
+        Ok(HelperClaimResultV1 {
+            receipt: receipt_for(&saved.stored, &saved.record)?,
+            disposition: if saved.replayed {
+                ClaimDispositionV1::AlreadyConsumed
+            } else {
+                ClaimDispositionV1::EmitOnce
+            },
+        })
+    }
+
+    /// Record an owned helper observation inside the owned broker's checked
+    /// transaction. Allowed after restart while reconciling observations.
+    pub(in crate::audit) fn observe_helper_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: &HumanSourceAccess<'_>,
+        request: &HelperObservationV1,
+    ) -> anyhow::Result<MutationReceiptV1> {
+        let saved = self.persist_supervision_in(
+            tx,
+            Some(access),
+            Input::HelperObservation(Box::new(request.clone())),
+            |_| Ok(None),
+        )?;
+        receipt_for(&saved.stored, &saved.record)
+    }
+
+    /// Record an owned helper cleanup inside the owned broker's checked
+    /// transaction. Allowed after restart while reconciling cleanup.
+    pub(in crate::audit) fn record_helper_cleanup_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: &HumanSourceAccess<'_>,
+        request: &HelperCleanupV1,
+    ) -> anyhow::Result<MutationReceiptV1> {
+        let saved = self.persist_supervision_in(
+            tx,
+            Some(access),
+            Input::HelperCleanup(Box::new(request.clone())),
+            |_| Ok(None),
+        )?;
+        receipt_for(&saved.stored, &saved.record)
+    }
+
+    /// Request an owned export inside the owned broker's checked transaction.
+    /// Rejects `InDoubt` workers and enforces live `require_current`.
+    pub(in crate::audit) fn request_export_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        access: &HumanSourceAccess<'_>,
+        request: &ExportRequestV1,
+        attribution: &OwnedReservationAttributionV1,
+        now: chrono::DateTime<chrono::Utc>,
+        oidc: Option<owned_admission::OidcInitiatorAdmits<'_>>,
+    ) -> anyhow::Result<MutationReceiptV1> {
+        let saved = self.persist_supervision_in(
+            tx,
+            Some(access),
+            Input::Export(Box::new(request.clone())),
+            |tx| {
+                let worker =
+                    load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
+                conflict(worker.state != WorkerStateV1::InDoubt)?;
+                owned_admission::require_current(tx, &self.tenant_id, attribution, now, oidc)
+                    .map_err(owned_admission::closed_as_conflict)?;
+                Ok(None)
+            },
+        )?;
+        receipt_for(&saved.stored, &saved.record)
     }
     /// The claimed worker mutation. On an owned source format only a worker
     /// of the owned rail is claimable, so no other rail gains a scoped claim,
@@ -1730,7 +1899,7 @@ impl Store {
         &self,
         tx: &Transaction<'_>,
         request: &ArmedStartClaimV1,
-        presenter: ClaimPresenter,
+        presenter: ClaimPresenter<'_>,
     ) -> anyhow::Result<Option<ControlRecord>> {
         let mut worker = load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
         conflict(
@@ -1738,9 +1907,9 @@ impl Store {
                 && worker.revision == request.expected_revision,
         )?;
         match (owned_admission::worker_attribution(tx, &worker)?, presenter) {
-            (Some((_, record)), ClaimPresenter::Broker(now)) => {
+            (Some((_, record)), ClaimPresenter::Broker(now, oidc)) => {
                 let (_, _, attribution) = record.owned_admission()?;
-                owned_admission::require_current(tx, &self.tenant_id, attribution, now)
+                owned_admission::require_current(tx, &self.tenant_id, attribution, now, oidc)
                     .map_err(owned_admission::closed_as_conflict)?;
             }
             (Some(_), ClaimPresenter::Unproved) => {

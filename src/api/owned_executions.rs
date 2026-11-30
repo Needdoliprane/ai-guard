@@ -8,25 +8,59 @@
 //! target. Without them it refuses before any body, Store or audit work, like
 //! every other owned target the public router does not admit.
 //!
-//! Refusals are the closed execution envelope only. The launch and STOP
-//! inboxes, the launch material and the provider activity are wired; a member
-//! whose Store operation is not wired in this build answers
-//! `operation_not_available`: it never falls back to a presence route, a
-//! legacy runner route or another member, and it releases no quota, starts
-//! nothing and records nothing.
+//! Refusals are the closed execution envelope only. Every member revalidates
+//! broker identity, source format (`Format15 | Format16`), live attribution,
+//! `session_stopped`, and live OIDC initiator session admission inside its
+//! checked Store transaction.
 use super::*;
 use super::{
     auth::owned_broker_supervision::execution::OwnedBrokerExecutionWork,
     control_transport::OwnedExecutionRoute,
 };
 use crate::{
-    broker_registry::owned_execution::{
-        OwnedBrokerExecutionOperationV1 as Operation, OwnedExecutionChecked,
-        OwnedExecutionErrorCodeV1 as Code,
+    audit::OwnedInitialDecisionPlan,
+    broker_registry::{
+        owned_execution::{
+            OwnedBrokerExecutionOperationV1 as Operation, OwnedExecutionChecked,
+            OwnedExecutionErrorCodeV1 as Code,
+        },
+        owned_reservation::{
+            OwnedReservationRefusalV1 as Refusal, OwnedSettlementRequestV1,
+            OwnedSupervisedReservationRequestV1,
+        },
     },
-    control::session_execution::OwnedLaunchInboxRequestV1,
+    control::{
+        ArmV1, ArmedStartClaimV1, ExportRequestV1, HelperCleanupV1, HelperObservationV1,
+        HelperStartClaimV1, QuotaPolicyV1, WorkerMutationV1,
+        egress_decision::{EgressChannelOpeningRequestV1, deserialize_object},
+        session_execution::{
+            OwnedExecutionEventRequestV1, OwnedInitialDecisionRequestV1, OwnedLaunchInboxRequestV1,
+        },
+    },
     provider_activity::wire::OwnedProviderActivityRequestV1,
+    relay::{RelayGrantV1, RelayPruneV1, RelayRevokeV1},
 };
+
+/// Map a closed reservation/execution-step refusal into the closed execution
+/// profile error code.
+fn reservation_refusal(refusal: Refusal) -> Code {
+    match refusal {
+        Refusal::IdentityMismatch => Code::IdentityMismatch,
+        Refusal::OperationConflict => Code::OperationConflict,
+        Refusal::StateConflict => Code::StateConflict,
+        Refusal::LaunchClosed => Code::LaunchClosed,
+        Refusal::Forbidden => Code::Forbidden,
+        Refusal::SupervisionInactive => Code::SupervisionInactive,
+        Refusal::FormatNotAdmitted => Code::FormatNotAdmitted,
+        Refusal::InvalidRequest => Code::InvalidRequest,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct EgressOpeningJson(
+    #[serde(deserialize_with = "deserialize_object")] EgressChannelOpeningRequestV1,
+);
 
 pub(super) fn routes() -> Router<GatewayState> {
     Operation::ALL
@@ -86,8 +120,7 @@ fn json_content(headers: &axum::http::HeaderMap) -> bool {
     )
 }
 
-/// Dispatch of the wired members. A member whose owner has not connected its
-/// checked Store operation in this build answers `operation_not_available`.
+/// Dispatch of every closed member of `OwnedBrokerExecutionOperationV1`.
 async fn operate(
     route: Operation,
     work: Arc<OwnedBrokerExecutionWork>,
@@ -99,6 +132,7 @@ async fn operate(
     let bytes = axum::body::to_bytes(body, route.request_limit())
         .await
         .map_err(|_| Code::InvalidRequest)?;
+    let oidc = work.state().oidc.clone();
     match route {
         Operation::LaunchInbox => {
             if !json_body {
@@ -108,7 +142,16 @@ async fn operate(
                 serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
             let page = work
                 .run(move |store, access, window, facts, broker| {
-                    store.owned_launch_inbox(access, window, facts, broker, &request)
+                    let check =
+                        |principal: &crate::identity::PrincipalRefV1,
+                         session: &crate::control::session_control::OidcInitiatorSessionV1,
+                         cap: crate::identity::HumanCapabilityV1| {
+                            oidc.as_ref().is_some_and(|g| {
+                                g.initiator_session_admits(principal, session, cap)
+                            })
+                        };
+                    let check = oidc.as_ref().map(|_| &check as _);
+                    store.owned_launch_inbox(access, window, facts, broker, &request, check)
                 })
                 .await?;
             published(route, &page)
@@ -130,10 +173,365 @@ async fn operate(
             let launch = target.launch_operation_id().ok_or(Code::InvalidRequest)?;
             let material = work
                 .run(move |store, access, window, facts, broker| {
-                    store.owned_launch_material(access, window, facts, broker, launch)
+                    let check =
+                        |principal: &crate::identity::PrincipalRefV1,
+                         session: &crate::control::session_control::OidcInitiatorSessionV1,
+                         cap: crate::identity::HumanCapabilityV1| {
+                            oidc.as_ref().is_some_and(|g| {
+                                g.initiator_session_admits(principal, session, cap)
+                            })
+                        };
+                    let check = oidc.as_ref().map(|_| &check as _);
+                    store.owned_launch_material(access, window, facts, broker, launch, check)
                 })
                 .await?;
             published(route, &material)
+        }
+        Operation::InitialDecision => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let launch = target.launch_operation_id().ok_or(Code::InvalidRequest)?;
+            let request: OwnedInitialDecisionRequestV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            request.validate().map_err(|_| Code::InvalidRequest)?;
+            if !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            let phase1_req = request.clone();
+            let phase1_oidc = oidc.clone();
+            let plan = Arc::clone(&work)
+                .run(move |store, access, window, facts, broker| {
+                    let check =
+                        |principal: &crate::identity::PrincipalRefV1,
+                         session: &crate::control::session_control::OidcInitiatorSessionV1,
+                         cap: crate::identity::HumanCapabilityV1| {
+                            phase1_oidc.as_ref().is_some_and(|g| {
+                                g.initiator_session_admits(principal, session, cap)
+                            })
+                        };
+                    let check = phase1_oidc.as_ref().map(|_| &check as _);
+                    store.owned_prepare_initial_decision(
+                        access,
+                        window,
+                        facts,
+                        broker,
+                        launch,
+                        &phase1_req,
+                        check,
+                    )
+                })
+                .await?;
+            let result = match plan {
+                OwnedInitialDecisionPlan::Replayed(replayed) => replayed,
+                OwnedInitialDecisionPlan::Evaluate {
+                    request: decision_request,
+                    request_hash,
+                    ..
+                } => {
+                    work.charge_write_quota()?;
+                    let (decision, jev) =
+                        super::fresh_policy(work.state(), &decision_request).await;
+                    work.run(move |store, access, window, facts, broker| {
+                        let check =
+                            |principal: &crate::identity::PrincipalRefV1,
+                             session: &crate::control::session_control::OidcInitiatorSessionV1,
+                             cap: crate::identity::HumanCapabilityV1| {
+                                oidc.as_ref().is_some_and(|g| {
+                                    g.initiator_session_admits(principal, session, cap)
+                                })
+                            };
+                        let check = oidc.as_ref().map(|_| &check as _);
+                        store.owned_commit_initial_decision(
+                            access,
+                            window,
+                            facts,
+                            broker,
+                            launch,
+                            &request,
+                            &request_hash,
+                            decision,
+                            jev,
+                            check,
+                        )
+                    })
+                    .await?
+                }
+            };
+            published(route, &result)
+        }
+        Operation::SupervisedReservation => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let request: OwnedSupervisedReservationRequestV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            request.validate().map_err(Code::from_supervision)?;
+            // Over HTTP, a supervised reservation MUST explicitly commit to a
+            // launch operation and its material hash.
+            if request.launch_operation_id.is_none() || request.launch_material_hash.is_none() {
+                return Err(Code::InvalidRequest);
+            }
+            if !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let screen = work.redactor().clone();
+            let policy = Arc::clone(&work.state().policy);
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    let check =
+                        |principal: &crate::identity::PrincipalRefV1,
+                         session: &crate::control::session_control::OidcInitiatorSessionV1,
+                         cap: crate::identity::HumanCapabilityV1| {
+                            oidc.as_ref().is_some_and(|g| {
+                                g.initiator_session_admits(principal, session, cap)
+                            })
+                        };
+                    let check = oidc.as_ref().map(|_| &check as _);
+                    store
+                        .owned_supervised_reservation(
+                            access,
+                            window,
+                            facts,
+                            broker,
+                            &request,
+                            &screen,
+                            &policy,
+                            &QuotaPolicyV1::default(),
+                            check,
+                        )
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::WorkerTransition => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let mutation: WorkerMutationV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if mutation.worker_id != worker_id || !work.screens(&mutation) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    let check =
+                        |principal: &crate::identity::PrincipalRefV1,
+                         session: &crate::control::session_control::OidcInitiatorSessionV1,
+                         cap: crate::identity::HumanCapabilityV1| {
+                            oidc.as_ref().is_some_and(|g| {
+                                g.initiator_session_admits(principal, session, cap)
+                            })
+                        };
+                    let check = oidc.as_ref().map(|_| &check as _);
+                    store
+                        .owned_mutate_worker(access, window, facts, broker, &mutation, check)
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::Arm => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: ArmV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if request.worker_id != worker_id || !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    let check =
+                        |principal: &crate::identity::PrincipalRefV1,
+                         session: &crate::control::session_control::OidcInitiatorSessionV1,
+                         cap: crate::identity::HumanCapabilityV1| {
+                            oidc.as_ref().is_some_and(|g| {
+                                g.initiator_session_admits(principal, session, cap)
+                            })
+                        };
+                    let check = oidc.as_ref().map(|_| &check as _);
+                    store
+                        .owned_arm_execution(access, window, facts, broker, &request, check)
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::ArmRead => {
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let arm_id = target.arm_id().ok_or(Code::InvalidRequest)?.to_string();
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    store
+                        .owned_execution_arm(access, window, facts, broker, &worker_id, &arm_id)
+                        .map(|inner| match inner {
+                            Ok(Some(arm)) => Ok(arm),
+                            Ok(None) => Err(Code::NotFound),
+                            Err(refusal) => Err(reservation_refusal(refusal)),
+                        })
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::WorkerClaim => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: ArmedStartClaimV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if request.worker_id != worker_id
+                || request.arm_receipt.worker_id != worker_id
+                || !work.screens(&request)
+            {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    let check =
+                        |principal: &crate::identity::PrincipalRefV1,
+                         session: &crate::control::session_control::OidcInitiatorSessionV1,
+                         cap: crate::identity::HumanCapabilityV1| {
+                            oidc.as_ref().is_some_and(|g| {
+                                g.initiator_session_admits(principal, session, cap)
+                            })
+                        };
+                    let check = oidc.as_ref().map(|_| &check as _);
+                    store
+                        .owned_claim_armed_start(access, window, facts, broker, &request, check)
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::HelperClaim => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: HelperStartClaimV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if request.arm_receipt.worker_id != worker_id || !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    let check =
+                        |principal: &crate::identity::PrincipalRefV1,
+                         session: &crate::control::session_control::OidcInitiatorSessionV1,
+                         cap: crate::identity::HumanCapabilityV1| {
+                            oidc.as_ref().is_some_and(|g| {
+                                g.initiator_session_admits(principal, session, cap)
+                            })
+                        };
+                    let check = oidc.as_ref().map(|_| &check as _);
+                    store
+                        .owned_claim_helper_start(access, window, facts, broker, &request, check)
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::HelperObservation => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: HelperObservationV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if request.arm_receipt.worker_id != worker_id || !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    store
+                        .owned_observe_helper(access, window, facts, broker, &request)
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::HelperCleanup => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: HelperCleanupV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if request.arm_receipt.worker_id != worker_id || !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    store
+                        .owned_record_helper_cleanup(access, window, facts, broker, &request)
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::ExportRequest => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: ExportRequestV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if request.worker_id != worker_id || !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    let check =
+                        |principal: &crate::identity::PrincipalRefV1,
+                         session: &crate::control::session_control::OidcInitiatorSessionV1,
+                         cap: crate::identity::HumanCapabilityV1| {
+                            oidc.as_ref().is_some_and(|g| {
+                                g.initiator_session_admits(principal, session, cap)
+                            })
+                        };
+                    let check = oidc.as_ref().map(|_| &check as _);
+                    store
+                        .owned_request_export(access, window, facts, broker, &request, check)
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::ExecutionEvents => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: OwnedExecutionEventRequestV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            request
+                .validate(&worker_id)
+                .map_err(|_| Code::InvalidRequest)?;
+            if !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_ingestion(1)?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    store
+                        .owned_execution_event(access, window, facts, broker, &worker_id, &request)
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
         }
         Operation::ProviderActivity => {
             if !json_body {
@@ -162,17 +560,117 @@ async fn operate(
                 .await?;
             published(route, &result)
         }
-        Operation::InitialDecision
-        | Operation::SupervisedReservation
-        | Operation::WorkerTransition
-        | Operation::Arm
-        | Operation::ArmRead
-        | Operation::WorkerClaim
-        | Operation::HelperClaim
-        | Operation::HelperObservation
-        | Operation::HelperCleanup
-        | Operation::ExportRequest
-        | Operation::ExecutionEvents => Err(Code::OperationNotAvailable),
+        Operation::AbandonBeforeStart => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let request: OwnedSettlementRequestV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            request.validate().map_err(Code::from_supervision)?;
+            if request.worker_id != worker_id || !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    store
+                        .owned_settle_unclaimed(access, window, facts, broker, &request)
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::EgressChannelOpen => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let worker_id = target.worker_id().ok_or(Code::InvalidRequest)?.to_string();
+            let EgressOpeningJson(request) =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if request.binding.worker_id != worker_id || !work.screens(&request) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    let check =
+                        |principal: &crate::identity::PrincipalRefV1,
+                         session: &crate::control::session_control::OidcInitiatorSessionV1,
+                         cap: crate::identity::HumanCapabilityV1| {
+                            oidc.as_ref().is_some_and(|g| {
+                                g.initiator_session_admits(principal, session, cap)
+                            })
+                        };
+                    let check = oidc.as_ref().map(|_| &check as _);
+                    store
+                        .owned_open_egress_channel(
+                            access, window, facts, broker, &worker_id, &request, check,
+                        )
+                        .map(|inner| inner.map_err(reservation_refusal))
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::RelayGrant => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let input: RelayGrantV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if !work.screens(&input) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    store.owned_relay_grant(access, window, facts, broker, &input)
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::RelayRevoke => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let input: RelayRevokeV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if !work.screens(&input) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    store.owned_relay_revoke(access, window, facts, broker, &input)
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::RelayPrune => {
+            if !json_body {
+                return Err(Code::InvalidRequest);
+            }
+            let input: RelayPruneV1 =
+                serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
+            if !work.screens(&input) {
+                return Err(Code::InvalidRequest);
+            }
+            work.charge_write_quota()?;
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    store.owned_relay_prune(access, window, facts, broker, &input)
+                })
+                .await?;
+            published(route, &result)
+        }
+        Operation::RelayRetention => {
+            let result = work
+                .run(move |store, access, window, facts, broker| {
+                    store.owned_relay_retention(access, window, facts, broker, 32)
+                })
+                .await?;
+            published(route, &result)
+        }
     }
 }
 

@@ -574,6 +574,40 @@ pub(super) fn require_genesis_anchor_order(
             && genesis.previous_seq.checked_add(1) == Some(genesis_seq),
     )
 }
+/// Whether the current E1 egress policy projection on a Store15/Store16 source
+/// admits a mediated broker-proxy launch for `session_id` at `now`.
+/// Requires active, unexpired Tenant AND Session policies with the session
+/// policy still within the tenant ceiling. Returns `(tenant_digest, session_digest)`
+/// when admitted, or `None` when absent, revoked, expired, or drifted outside
+/// the tenant ceiling.
+pub(in crate::audit) fn current_egress_policy_admits(
+    db: &Connection,
+    session_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Option<(String, String)>> {
+    let at_ms = u64::try_from(now.timestamp_millis()).map_err(|_| EgressStoreFailure::Integrity)?;
+    let projection = replay(db)?;
+    let Some(tenant) = projection.heads.get(&EgressPolicySelectorV1::Tenant) else {
+        return Ok(None);
+    };
+    let selector = EgressPolicySelectorV1::session(session_id)?;
+    let Some(session) = projection.heads.get(&selector) else {
+        return Ok(None);
+    };
+    if tenant.state != EgressPolicyStateV1::Active
+        || session.state != EgressPolicyStateV1::Active
+        || !tenant.policy.active_at(at_ms)
+        || !session.policy.active_at(at_ms)
+        || session.policy.within(&tenant.policy).is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some((
+        tenant.policy.digest().to_owned(),
+        session.policy.digest().to_owned(),
+    )))
+}
+
 pub(in crate::audit) fn validate(db: &Connection) -> anyhow::Result<()> {
     let format = fresh_tenant::inherited_format(db)?;
     if format == 15 {

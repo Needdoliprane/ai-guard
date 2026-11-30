@@ -131,6 +131,22 @@ pub(super) fn owned_execution_request(request: &Request) -> bool {
             .is_some_and(|work| work.target() == target)
 }
 
+/// Produced only here after owned worker-relay authentication on the control
+/// transport. Never constructible from a client header or public router.
+#[derive(Clone, Copy)]
+pub(super) struct OwnedWorkerRelayRoute(());
+
+/// Whether `request` was admitted by the control transport gate for an owned
+/// native R5 worker relay route.
+pub(super) fn owned_worker_relay_request(request: &Request) -> bool {
+    request
+        .extensions()
+        .get::<OwnedWorkerRelayRoute>()
+        .is_some()
+        && crate::control_transport::control_route(request.method(), request.uri().path())
+            == Some(ControlRouteIdentity::WorkerRelay)
+}
+
 pub(super) struct ControlCapacity {
     runner: Arc<Semaphore>,
     presence: Arc<Semaphore>,
@@ -242,8 +258,14 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
             "Unknown control transport route.",
         );
     }
+    let owned_worker_relay = state.owned_human.is_some()
+        && control_route(request.method(), request.uri().path())
+            == Some(ControlRouteIdentity::WorkerRelay);
     if state.owned_human.is_some()
-        && !(owned_broker.is_some() || owned_session.is_some() || owned_execution.is_some())
+        && !(owned_broker.is_some()
+            || owned_session.is_some()
+            || owned_execution.is_some()
+            || owned_worker_relay)
     {
         let method = if request.method() == "HEAD" {
             &axum::http::Method::GET
@@ -383,6 +405,9 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
                     Ok(worker) => worker,
                     Err(rejection) => return rejection.into_response(),
                 };
+            if state.owned_human.is_some() {
+                parts.extensions.insert(OwnedWorkerRelayRoute(()));
+            }
             match worker.control_capacity() {
                 Ok(capacity) => capacity.worker_relay.clone(),
                 Err(rejection) => return rejection.into_response(),

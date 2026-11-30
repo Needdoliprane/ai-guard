@@ -162,8 +162,27 @@ pub(super) async fn request_guard(request: Request, next: Next) -> Response {
 }
 
 fn resolve_sync(state: &GatewayState, token: &str) -> ApiResult<(usize, AuthenticatedWorkload)> {
-    if state.owned_human.is_some() {
-        return Err(super::human_sources::unavailable());
+    if let Some(owned) = &state.owned_human {
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let source = owned.worker_source(&digest)?.ok_or_else(unauthorized)?;
+        let store = state
+            .tenants
+            .get(source)
+            .ok_or_else(ambiguous)?
+            .store
+            .sqlite_api()?;
+        let identity = state
+            .io_scope
+            .with_store(&state.tenants[source], store_io::Lane::Read, true, |_| {
+                owned.authenticate_worker(source, store, token)
+            })??
+            .ok_or_else(unauthorized)?;
+        // Only worker relay bindings authenticate through this seam on owned gateways;
+        // broker proofs must use the owned broker profiles exclusively.
+        if !matches!(identity, AuthenticatedWorkload::Worker(_)) {
+            return Err(forbidden());
+        }
+        return Ok((source, identity));
     }
     if !state.valid_credentials {
         return Err(ambiguous());
@@ -382,19 +401,38 @@ impl VerifiedWorker {
             .ok_or_else(ambiguous)
     }
 
-    pub(super) async fn blocking<T: Send + 'static>(
+    /// Scoped-aware worker relay execution: on an owned gateway, executes
+    /// inside a verified read epoch and discovery-generation window on the
+    /// worker's retained SQLite source; on legacy gateways, uses unscoped access.
+    pub(super) async fn blocking_relay<T: Send + 'static>(
         self,
-        operation: impl FnOnce(TenantState, WorkerRelayIdentity, Redactor) -> ApiResult<T>
+        owned_op: impl FnOnce(
+            &Store,
+            &crate::audit::HumanSourceAccess<'_>,
+            WorkerRelayIdentity,
+            Redactor,
+        ) -> anyhow::Result<T>
+        + Send
+        + 'static,
+        legacy_op: impl FnOnce(TenantState, WorkerRelayIdentity, Redactor) -> ApiResult<T>
         + Send
         + 'static,
     ) -> ApiResult<T> {
+        let source = self.0.source;
+        let owned = self.0.state.owned_human.clone();
         self.0
             .blocking(
                 store_io::Lane::Read,
                 move |tenant, identity, redactor| match identity {
-                    AuthenticatedWorkload::Worker(identity) => {
-                        operation(tenant, identity, redactor)
-                    }
+                    AuthenticatedWorkload::Worker(identity) => match owned {
+                        Some(owned) => {
+                            let store = tenant.store.sqlite_api()?;
+                            owned.worker_relay(source, store, |access| {
+                                owned_op(store, access, identity, redactor)
+                            })
+                        }
+                        None => legacy_op(tenant, identity, redactor),
+                    },
                     _ => Err(forbidden()),
                 },
             )
