@@ -196,7 +196,10 @@ async fn owned_dashboard_events_metadata_forwards_exact_get_without_identity_pro
             dashboard
                 .oneshot(
                     axum::http::Request::get(path)
-                        .header("authorization", format!("Bearer {}", Fixture::bearer("B")))
+                        .header(
+                            "authorization",
+                            format!("Bearer {}", NativeFixture::bearer("B")),
+                        )
                         .header("x-aiguard-context", context)
                         .body(Body::empty())
                         .unwrap(),

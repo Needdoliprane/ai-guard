@@ -998,6 +998,7 @@ impl LaunchFixture {
                     .expect("admit a tenant A session before provisioning"),
                 active: true,
                 launchers,
+                execution: None,
             },
         };
         let epoch = owned.owner.try_write_epoch()?;

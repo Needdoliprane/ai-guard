@@ -1174,6 +1174,7 @@ mod tests {
             closure_revision: 1,
             closure_digest: String::new(),
             sources: vec![descriptor],
+            mysql_sources: Vec::new(),
             configuration: HumanAuthorityConfigurationV1 {
                 control_config_revision: 1,
                 public_config_digest: "ab".repeat(32),

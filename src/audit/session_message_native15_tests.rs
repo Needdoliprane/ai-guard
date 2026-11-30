@@ -86,6 +86,7 @@ impl NativeStore15 {
             closure_revision: 1,
             closure_digest: String::new(),
             sources: vec![descriptor.clone()],
+            mysql_sources: Vec::new(),
             configuration: HumanAuthorityConfigurationV1 {
                 control_config_revision: 1,
                 public_config_digest: "ab".repeat(32),
@@ -234,6 +235,7 @@ impl NativeStore15 {
                     organization_scope: ORG_SCOPE.into(),
                     active: true,
                     launchers,
+                    execution: None,
                 },
             },
         )?;
