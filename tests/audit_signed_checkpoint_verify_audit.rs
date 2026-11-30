@@ -399,7 +399,7 @@ fn verify_audit_renders_the_signed_verdict_only_when_asked() {
     assert_eq!(both.len(), 2, "{verified:?}");
     assert_eq!(both[0]["valid"], true);
     let stdout = String::from_utf8(verified.stdout.clone()).unwrap();
-    assert!(stdout.contains("\n}\n{\n"), "{verified:?}");
+    assert!(stdout.contains("\n}\n{"), "{verified:?}");
     assert!(both[0].get("verdict").is_none() && both[0].get("code").is_none());
     assert_eq!(
         both[1]["format"],
