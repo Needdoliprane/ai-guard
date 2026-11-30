@@ -679,12 +679,7 @@ fn status_sync(State(state): State<GatewayState>, headers: HeaderMap) -> ApiResu
         if state.owned_human.is_none() {
             gateway::reap(oidc, &mut registry)?;
         }
-        let unverified_anonymous = registry.transactions.len()
-            + registry
-                .native
-                .values()
-                .filter(|intent| intent.previous.is_none() && intent.intention.is_none())
-                .count();
+        let unverified_anonymous = gateway::unverified_anonymous_count(&registry);
         if registry.transactions.len()
             + registry.deliveries.len()
             + registry.native.len()
@@ -946,13 +941,13 @@ fn cookie(value: &str, secure: bool, clear: bool) -> String {
     }
 }
 pub(super) fn valid_response_cookie(value: &HeaderValue, secure: bool) -> bool {
-    let prefix = if secure {
-        "__Host-aiguard_oidc="
-    } else {
-        "aiguard_oidc="
-    };
+    let expected_name = cookie_name(secure);
     value.to_str().is_ok_and(|value| {
-        let Some(raw) = value.strip_prefix(prefix).and_then(|v| v.split(';').next()) else {
+        let Some(raw) = value
+            .strip_prefix(expected_name)
+            .and_then(|v| v.strip_prefix('='))
+            .and_then(|v| v.split(';').next())
+        else {
             return false;
         };
         (raw.is_empty() || hex_digest(raw)) && value == cookie(raw, secure, raw.is_empty())

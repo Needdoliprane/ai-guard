@@ -836,3 +836,115 @@ fn sqlite_full_suspension_permanently_latches_on_tamper_corruption_or_untyped_te
         );
     }
 }
+
+fn supervised_fixture_with_event() -> (tempfile::TempDir, Store) {
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let store = Store::create_supervised_for_tenant(
+        &directory.path().join("audit.sqlite"),
+        "tenant-a",
+        Redactor::new(vec![]),
+        1000,
+        &directory.path().join("before-v3.sqlite"),
+    )
+    .unwrap();
+    let mut event = Event::new("fixture.supervised_read_seed");
+    event.agent_id = Some("agent-latch-check".into());
+    event.sandbox_id = Some("sandbox-latch-check".into());
+    store.append(event).unwrap();
+    assert!(store.lock_supervision_lease().unwrap().active);
+    assert!(!store.events(&EventQuery::default()).unwrap().is_empty());
+    assert!(!store.entities(false).unwrap().is_empty());
+    assert!(!store.entities(true).unwrap().is_empty());
+    assert!(store.overview().is_ok());
+    (directory, store)
+}
+
+#[test]
+fn rollback_failure_and_permanent_latch_block_reads_and_clear_lease_authority() {
+    // (1) Drop of CheckedTransaction when SQLite remains non-autocommit must
+    // atomically invalidate SupervisionLease (clearing lease.active) and block
+    // every verify_storage read (events/entities/overview) even with !suspended.
+    for explicit_rollback in [false, true] {
+        let (_directory, store) = supervised_fixture_with_event();
+        {
+            let mut db = store.db.lock().unwrap();
+            let mut tx = store.begin_checked(&mut db).unwrap();
+            assert!(tx.lease.active);
+            // Simulate an unrolled-back open transaction when the checked tx
+            // ends (witness no-op while SQLite remains outside autocommit).
+            tx.witness.committed();
+            assert!(!tx.connection.is_autocommit());
+            if explicit_rollback {
+                let _ = tx.rollback();
+            } else {
+                drop(tx);
+            }
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+        assert!(!store.permanently_healthy());
+        assert!(!store.healthy());
+        assert!(
+            !store.supervision_lease.suspended.load(Ordering::Acquire),
+            "rollback failure latches permanently without relying on suspension"
+        );
+        {
+            let lease = store.lock_supervision_lease().unwrap();
+            assert!(!lease.active, "rollback failure must clear lease.active");
+            assert!(!lease.pending_activation);
+            assert!(
+                lease.invalidated,
+                "rollback failure must set lease.invalidated"
+            );
+        }
+        assert!(store.events(&EventQuery::default()).is_err());
+        assert!(store.entities(false).is_err());
+        assert!(store.entities(true).is_err());
+        assert!(store.overview().is_err());
+        assert!(
+            store
+                .append(Event::new("fixture.blocked_after_rollback_failure"))
+                .is_err()
+        );
+    }
+
+    // (2) Even if only the Store permanent latch (`unhealthy`) is set while
+    // `!suspended` and `lease.invalidated == false`, every verify_storage read
+    // entry point (`events`, `entities`, `overview`) must fail closed on first
+    // call and clear `lease.active`.
+    for first_read in [
+        "events",
+        "entities_agents",
+        "entities_sandboxes",
+        "overview",
+    ] {
+        let (_directory, store) = supervised_fixture_with_event();
+        store.latch_integrity_failure_for_test();
+        assert!(!store.permanently_healthy());
+        assert!(!store.supervision_lease.suspended.load(Ordering::Acquire));
+        assert!(store.lock_supervision_lease().unwrap().active);
+
+        let err = match first_read {
+            "events" => store.events(&EventQuery::default()).unwrap_err(),
+            "entities_agents" => store.entities(false).unwrap_err(),
+            "entities_sandboxes" => store.entities(true).unwrap_err(),
+            "overview" => store.overview().unwrap_err(),
+            _ => unreachable!(),
+        };
+        assert!(
+            format!("{err:#}").contains("audit integrity failure is latched; recovery required"),
+            "{first_read}: expected latched refusal, got {err:#}"
+        );
+        {
+            let lease = store.lock_supervision_lease().unwrap();
+            assert!(!lease.active, "{first_read}: lease.active must be cleared");
+            assert!(lease.invalidated, "{first_read}: lease must be invalidated");
+        }
+        assert!(store.events(&EventQuery::default()).is_err());
+        assert!(store.entities(false).is_err());
+        assert!(store.entities(true).is_err());
+        assert!(store.overview().is_err());
+    }
+}

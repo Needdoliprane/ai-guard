@@ -529,6 +529,22 @@ impl VerifiedHuman {
         }
     }
 }
+fn identity_config_unavailable() -> (StatusCode, Json<Value>) {
+    failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "identity_unavailable",
+        "Identity configuration is unavailable.",
+        "contact_operator",
+    )
+}
+fn not_local_human_credential() -> (StatusCode, Json<Value>) {
+    failure(
+        StatusCode::UNAUTHORIZED,
+        "credential_invalid",
+        "The credential is not a local human credential.",
+        "authenticate",
+    )
+}
 impl VerifiedHuman {
     fn owned_bearer(parts: &Parts) -> OwnedBearer {
         if parts
@@ -546,12 +562,7 @@ impl VerifiedHuman {
             return Ok(());
         };
         if !state.valid_credentials {
-            return Err(failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "identity_unavailable",
-                "Identity configuration is unavailable.",
-                "contact_operator",
-            ));
+            return Err(identity_config_unavailable());
         }
         let Some(token) = super::oidc::human_bearer(headers) else {
             return Ok(());
@@ -561,12 +572,7 @@ impl VerifiedHuman {
         }
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if owned.source(&digest)?.is_none() {
-            return Err(failure(
-                StatusCode::UNAUTHORIZED,
-                "credential_invalid",
-                "The credential is not a local human credential.",
-                "authenticate",
-            ));
+            return Err(not_local_human_credential());
         }
         Ok(())
     }
@@ -645,12 +651,7 @@ fn authenticate_request(
     wait_for_busy: bool,
 ) -> ApiResult<VerifiedHuman> {
     if !state.valid_credentials {
-        return Err(failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "identity_unavailable",
-            "Identity configuration is unavailable.",
-            "contact_operator",
-        ));
+        return Err(identity_config_unavailable());
     }
     let token = super::oidc::human_bearer(headers).ok_or_else(|| {
         failure(
@@ -668,14 +669,9 @@ fn authenticate_request(
             return authenticate_oidc(state, token);
         }
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        let source = owned.source(&digest)?.ok_or_else(|| {
-            failure(
-                StatusCode::UNAUTHORIZED,
-                "credential_invalid",
-                "The credential is not a local human credential.",
-                "authenticate",
-            )
-        })?;
+        let source = owned
+            .source(&digest)?
+            .ok_or_else(not_local_human_credential)?;
         let usage = owned.admit()?;
         let store = state.tenants[source].store.sqlite_api()?;
         let credential = if wait_for_busy {

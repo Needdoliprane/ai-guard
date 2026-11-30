@@ -329,7 +329,7 @@ fn is_dot_segment(segment: &str) -> bool {
 /// Fail-closed ingress path check before WHATWG URL normalization (`Url::set_path`)
 /// or upstream routing. Rejects `.`, `..`, `%2e`/`%2E` dot segments, backslashes,
 /// `%5c`/`%5C`, `%2f`/`%2F`, malformed percent escapes, and control bytes.
-pub(crate) fn valid_ingress_path(path: &str) -> bool {
+fn valid_ingress_path(path: &str) -> bool {
     if !path.starts_with('/') {
         return false;
     }

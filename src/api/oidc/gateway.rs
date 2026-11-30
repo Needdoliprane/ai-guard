@@ -473,12 +473,23 @@ enum UnverifiedAnonymousKey {
     NativeLogin(Uuid),
 }
 
-fn unverified_anonymous_count(registry: &Registry) -> usize {
+pub(super) fn unverified_anonymous_count(registry: &Registry) -> usize {
     registry.transactions.len()
         + registry
             .native
             .values()
             .filter(|intent| intent.previous.is_none() && intent.intention.is_none())
+            .count()
+}
+
+fn pending_new_sessions(registry: &Registry) -> usize {
+    registry.sessions.len()
+        + registry.transactions.len()
+        + registry.exchanging.len()
+        + registry
+            .native
+            .values()
+            .filter(|intent| intent.previous.is_none())
             .count()
 }
 
@@ -533,14 +544,7 @@ fn reserve_anonymous(oidc: &OidcGateway, registry: &mut Registry) -> ApiResult<u
     let anonymous = anonymous_slots(registry);
     let native = native_owners(registry).count();
     let unverified_anonymous = unverified_anonymous_count(registry);
-    let new_sessions = registry.sessions.len()
-        + registry.transactions.len()
-        + registry.exchanging.len()
-        + registry
-            .native
-            .values()
-            .filter(|intent| intent.previous.is_none())
-            .count();
+    let new_sessions = pending_new_sessions(registry);
     let needed = (anonymous + 1)
         .saturating_sub(ANONYMOUS_START_SLOTS)
         .max((anonymous + native + 1).saturating_sub(VOLATILE_START_SLOTS))
@@ -563,14 +567,7 @@ fn reserve_anonymous(oidc: &OidcGateway, registry: &mut Registry) -> ApiResult<u
         }
     }
     let remaining_anonymous = anonymous_slots(registry);
-    let remaining_new_sessions = registry.sessions.len()
-        + registry.transactions.len()
-        + registry.exchanging.len()
-        + registry
-            .native
-            .values()
-            .filter(|intent| intent.previous.is_none())
-            .count();
+    let remaining_new_sessions = pending_new_sessions(registry);
     if remaining_anonymous >= ANONYMOUS_START_SLOTS
         || remaining_anonymous + native >= VOLATILE_START_SLOTS
         || remaining_new_sessions >= REGISTRY_SESSION_CAPACITY

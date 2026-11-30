@@ -158,11 +158,3 @@ impl<'a> RollbackWitness<'a> {
         self.connection.is_autocommit() && audit_head(self.connection).ok() == Some(begin_head)
     }
 }
-
-impl Drop for RollbackWitness<'_> {
-    fn drop(&mut self) {
-        if self.roll_back().is_err() || !self.connection.is_autocommit() {
-            self.origin.invalidate_on_rollback_failure();
-        }
-    }
-}
