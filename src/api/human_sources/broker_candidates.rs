@@ -77,7 +77,11 @@ impl OwnedHumanGateway {
     /// the ownership ambiguous until the operator resolves it and restarts.
     pub(in crate::api) fn broker_source(&self, digest: &[u8; 32]) -> OwnedChecked<usize> {
         self.owned_coverage()?;
-        match self.candidates.entries.get(digest).map(Vec::as_slice) {
+        let candidates = self
+            .candidates
+            .read()
+            .map_err(|_| Code::SupervisionUnavailable)?;
+        match candidates.entries.get(digest).map(Vec::as_slice) {
             None => Err(Code::AuthenticationRequired),
             Some([Candidate::Workload(source)]) if *source < self.sources.len() => Ok(*source),
             Some([Candidate::Local(_)]) => Err(Code::Forbidden),
@@ -139,7 +143,8 @@ impl OwnedHumanGateway {
     /// closed with `identity_unavailable`.
     pub(in crate::api) fn worker_source(&self, digest: &[u8; 32]) -> ApiResult<Option<usize>> {
         self.check()?;
-        match self.candidates.entries.get(digest).map(Vec::as_slice) {
+        let candidates = self.candidates.read().map_err(|_| unavailable())?;
+        match candidates.entries.get(digest).map(Vec::as_slice) {
             None => Ok(None),
             Some([Candidate::Workload(source)]) if *source < self.sources.len() => {
                 Ok(Some(*source))

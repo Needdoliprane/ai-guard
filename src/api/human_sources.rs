@@ -92,7 +92,7 @@ pub(super) struct OwnedHumanGateway {
     #[cfg(feature = "mysql-storage")]
     mysql_revisions: HashMap<usize, u64>,
     discovery_generations: Vec<arc_swap::ArcSwap<HumanDiscoveryGeneration>>,
-    candidates: CandidateIndex,
+    candidates: std::sync::RwLock<CandidateIndex>,
     authentication: Option<(Arc<AuthenticationAudit>, OwnedSourceToken)>,
     coverage: AtomicUsize,
     usages: AtomicUsize,
@@ -473,14 +473,17 @@ impl OwnedHumanGateway {
         Ok(())
     }
     pub(super) fn credential_collision(&self, digest: &[u8; 32]) -> bool {
-        self.candidates.entries.contains_key(digest)
+        match self.candidates.read() {
+            Ok(candidates) => candidates.entries.contains_key(digest),
+            // Fail closed on lock poison so a newly-minted credential can never collide.
+            Err(_) => true,
+        }
     }
 
     pub(super) fn source(&self, digest: &[u8; 32]) -> ApiResult<Option<usize>> {
         self.check()?;
-        self.candidates
-            .local_source(digest)
-            .map_err(|_| unavailable())
+        let candidates = self.candidates.read().map_err(|_| unavailable())?;
+        candidates.local_source(digest).map_err(|_| unavailable())
     }
 
     /// Test-only: publish the next generation of one source, as a concurrent
@@ -1156,6 +1159,71 @@ impl OwnedHumanGateway {
         }
     }
 
+    /// Test-only: issue one live worker workload binding (`WorkloadSubjectV1::Worker`)
+    /// on the retained SQLite source `index` under the exclusive write epoch,
+    /// updating the candidate index and discovery generation atomically before
+    /// releasing the write epoch so the live `SupervisionLease` stays active.
+    #[cfg(test)]
+    pub(in crate::api) fn issue_worker_binding_for_test(
+        &self,
+        index: usize,
+        store: &Store,
+        input: &crate::workload::WorkloadBindingIssueV1,
+    ) -> ApiResult<crate::workload::WorkloadBindingReceiptV1> {
+        if !matches!(
+            input.subject,
+            crate::workload::WorkloadSubjectV1::Worker { .. }
+        ) {
+            return Err(super::workload::invalid());
+        }
+        let digest_bytes =
+            hex::decode(&input.sha256_digest).map_err(|_| super::workload::invalid())?;
+        let digest: [u8; 32] = digest_bytes
+            .try_into()
+            .map_err(|_| super::workload::invalid())?;
+        self.check()?;
+        let source = self.sources.get(index).ok_or_else(unavailable)?;
+        let generation = self
+            .discovery_generations
+            .get(index)
+            .ok_or_else(unavailable)?;
+        let epoch = writer_epoch(&self.owner).map_err(epoch_failure)?;
+        self.check()?;
+        epoch.validate_source(source).map_err(|_| unavailable())?;
+        let access = HumanSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
+        let expected = **generation.load();
+        if store
+            .modern_discovery_generation(&access)
+            .map_err(human::store_failure)?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(unavailable());
+        }
+        {
+            let guard = self.candidates.read().map_err(|_| unavailable())?;
+            if guard.entries.contains_key(&digest) {
+                return Err(unavailable());
+            }
+        }
+        let receipt = store
+            .issue_workload_binding_scoped(&access, input)
+            .map_err(super::workload::failure)?;
+        let next = store
+            .modern_discovery_generation(&access)
+            .map_err(human::store_failure)?;
+        {
+            let mut guard = self.candidates.write().map_err(|_| unavailable())?;
+            guard
+                .insert(digest, Candidate::Workload(index))
+                .map_err(|_| unavailable())?;
+        }
+        generation.store(Arc::new(next));
+        epoch.validate_source(source).map_err(|_| unavailable())?;
+        self.check()?;
+        Ok(receipt)
+    }
+
     /// Nominative operator settlement of a never-claimed owned worker whose
     /// attributed incarnation is retired (revoked or replaced by a later grant).
     /// Runs under the source's exclusive write epoch and passes both the
@@ -1753,7 +1821,7 @@ impl GatewayState {
             #[cfg(feature = "mysql-storage")]
             mysql_revisions,
             discovery_generations,
-            candidates,
+            candidates: std::sync::RwLock::new(candidates),
             authentication,
             coverage: AtomicUsize::new(COMPLETE),
             usages: AtomicUsize::new(0),

@@ -1570,6 +1570,9 @@ impl Store {
                 if !admitted_format(&current) {
                     return Err(RelayStep::Refused(ExecutionCode::FormatNotAdmitted));
                 }
+                if !tx.lease.active {
+                    return Err(RelayStep::Refused(ExecutionCode::SupervisionInactive));
+                }
                 let engaged = &current.identity.subject;
                 let pair = (engaged.broker_id.as_str(), engaged.incarnation_id.as_str());
                 let src = owned_admission::presented_attribution(tx, &input.source.worker_id, pair)

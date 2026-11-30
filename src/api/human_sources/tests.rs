@@ -1241,7 +1241,13 @@ fn workload_discovery_retains_its_nonzero_source_index_without_neighbor_sql() {
         .collect::<Vec<_>>();
     let owned = state.owned_human.as_ref().unwrap();
     assert!(matches!(
-        owned.candidates.entries.get(&digest).map(Vec::as_slice),
+        owned
+            .candidates
+            .read()
+            .unwrap()
+            .entries
+            .get(&digest)
+            .map(Vec::as_slice),
         Some([Candidate::Workload(index)]) if *index == expected
     ));
     assert_eq!(owned.broker_source(&digest).unwrap(), expected);

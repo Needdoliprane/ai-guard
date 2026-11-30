@@ -1819,6 +1819,12 @@ async fn run2_d2_broker_abandon_before_start_and_operator_settle_close_unclaimed
     let l3 = local.extra_a_launches[1].operation_id;
     let broker_a_id = fixture.broker_a.broker_id;
     let broker_a_bearer = fixture.broker_a.bearer.clone();
+    let broker_a2_bearer = fixture
+        .broker_a2
+        .as_ref()
+        .expect("ExecutionLifecycle broker_a2")
+        .bearer
+        .clone();
     let broker_b_bearer = fixture.broker_b.bearer.clone();
 
     let control = super::super::control_transport::router(fixture.state.clone());
@@ -1852,25 +1858,29 @@ async fn run2_d2_broker_abandon_before_start_and_operator_settle_close_unclaimed
     assert_eq!(status, StatusCode::OK, "w3 prepare: {body}");
     let w3 = serde_json::from_value::<MutationResultV1>(body)?.worker;
 
-    let settle_req = |w: &crate::control::WorkerV1| OwnedSettlementRequestV1 {
-        version: OWNED_SETTLEMENT_VERSION_V1,
-        operation_id: uuid::Uuid::new_v4().to_string(),
-        worker_id: w.worker_id.clone(),
-        attempt_id: w.attempt.attempt_id.clone(),
-        expected_revision: w.revision,
-        evidence: OwnedSettlementEvidenceV1::Absent,
-        provenance: OwnedSettlementProvenanceV1::Declared,
-        observed_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    let settle_req = |w: &crate::control::WorkerV1, provenance: OwnedSettlementProvenanceV1| {
+        OwnedSettlementRequestV1 {
+            version: OWNED_SETTLEMENT_VERSION_V1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            worker_id: w.worker_id.clone(),
+            attempt_id: w.attempt.attempt_id.clone(),
+            expected_revision: w.revision,
+            evidence: OwnedSettlementEvidenceV1::Absent,
+            provenance,
+            observed_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        }
     };
 
-    // 1. Broker AbandonBeforeStart: foreign broker refused; owner succeeds & replays; claimed refused.
+    // 1. Broker AbandonBeforeStart: cross-tenant broker refused without existence
+    // oracle (400); intra-tenant foreign broker refused (403); owner succeeds &
+    // replays; claimed worker refused (409).
     let w1_settle_path = Target::worker(
         Operation::AbandonBeforeStart,
         uuid::Uuid::parse_str(&w1.worker_id)?,
     )
     .unwrap()
     .path();
-    let w1_req = settle_req(&w1);
+    let w1_req = settle_req(&w1, OwnedSettlementProvenanceV1::Observed);
     let (status, body) = exchange(
         &control,
         "POST",
@@ -1881,10 +1891,29 @@ async fn run2_d2_broker_abandon_before_start_and_operator_settle_close_unclaimed
     .await;
     assert_eq!(
         status,
-        StatusCode::FORBIDDEN,
-        "foreign broker abandon: {body}"
+        StatusCode::BAD_REQUEST,
+        "cross-tenant broker abandon: {body}"
     );
-    assert_execution_refusal(&body, Code::Forbidden, "foreign broker abandon");
+    assert_execution_refusal(&body, Code::InvalidRequest, "cross-tenant broker abandon");
+
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &w1_settle_path,
+        &broker_a2_bearer,
+        Some(serde_json::to_value(&w1_req)?),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "intra-tenant foreign broker abandon: {body}"
+    );
+    assert_execution_refusal(
+        &body,
+        Code::Forbidden,
+        "intra-tenant foreign broker abandon",
+    );
 
     let (status, body) = exchange(
         &control,
@@ -1931,7 +1960,10 @@ async fn run2_d2_broker_abandon_before_start_and_operator_settle_close_unclaimed
         "POST",
         &w2_settle_path,
         &broker_a_bearer,
-        Some(serde_json::to_value(settle_req(&w2))?),
+        Some(serde_json::to_value(settle_req(
+            &w2,
+            OwnedSettlementProvenanceV1::Observed,
+        ))?),
     )
     .await;
     assert_eq!(
@@ -1961,7 +1993,7 @@ async fn run2_d2_broker_abandon_before_start_and_operator_settle_close_unclaimed
         )
     };
     let settler_admin_ctx = human_context_for(&human, &settler_bearer, "administration").await?;
-    let w3_req = settle_req(&w3);
+    let w3_req = settle_req(&w3, OwnedSettlementProvenanceV1::Declared);
     let (status, body) = operator_post(
         human.clone(),
         settler_bearer.clone(),
@@ -2077,7 +2109,7 @@ async fn run2_d2_broker_abandon_before_start_and_operator_settle_close_unclaimed
         settler_bearer,
         settler_admin_ctx,
         w2.worker_id.clone(),
-        serde_json::to_value(settle_req(&w2))?,
+        serde_json::to_value(settle_req(&w2, OwnedSettlementProvenanceV1::Declared))?,
     )
     .await;
     assert_eq!(
@@ -2085,6 +2117,53 @@ async fn run2_d2_broker_abandon_before_start_and_operator_settle_close_unclaimed
         StatusCode::CONFLICT,
         "claimed worker never operator-settled: {body}"
     );
+    Ok(())
+}
+
+/// Bind one running worker's bearer credential on the live activated owned
+/// gateway under its exclusive write epoch so the `SupervisionLease` stays
+/// active (avoiding a non-quiescent gateway restart under G11 F).
+fn bind_live_worker_for_test(
+    state: &GatewayState,
+    tenant_id: &str,
+    worker: &crate::control::WorkerV1,
+    secret: &str,
+) -> anyhow::Result<()> {
+    use crate::workload::{WorkloadBindingIssueV1, WorkloadSubjectV1};
+    use sha2::{Digest, Sha256};
+
+    let index = state
+        .tenants
+        .iter()
+        .position(|t| t.tenant_id == tenant_id)
+        .ok_or_else(|| anyhow::anyhow!("missing tenant {tenant_id}"))?;
+    let store = state.tenants[index]
+        .store
+        .sqlite_api()
+        .map_err(|(status, body)| anyhow::anyhow!("sqlite store unavailable: {status} {body:?}"))?;
+    let owned = state
+        .owned_human
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing owned gateway"))?;
+    owned
+        .issue_worker_binding_for_test(
+            index,
+            store,
+            &WorkloadBindingIssueV1 {
+                version: 1,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                credential_id: uuid::Uuid::new_v4().to_string(),
+                expected_revision: 0,
+                subject: WorkloadSubjectV1::Worker {
+                    worker_id: worker.worker_id.clone(),
+                    attempt_id: worker.attempt.attempt_id.clone(),
+                    generation: 1,
+                },
+                sha256_digest: hex::encode(Sha256::digest(secret.as_bytes())),
+                expires_at: "2100-01-01T00:00:00.000Z".into(),
+            },
+        )
+        .map_err(|(status, body)| anyhow::anyhow!("bind worker failed: {status} {body:?}"))?;
     Ok(())
 }
 
@@ -2100,8 +2179,6 @@ async fn owned_native_r5_relay_grant_worker_exchange_retention_revoke_and_isolat
         RelayAckV1, RelayEndpointV1, RelayGrantV1, RelayInboxV1, RelayReceiptV1,
         RelayRetentionStatusV1, RelayRevokeV1, RelaySendV1,
     };
-    use crate::workload::{WorkloadBindingIssueV1, WorkloadSubjectV1};
-    use sha2::{Digest, Sha256};
 
     let fixture = super::fixture::NativeBrokerFixture::with_activated(
         super::fixture::FollowUp::ExecutionLifecycle,
@@ -2117,61 +2194,20 @@ async fn owned_native_r5_relay_grant_worker_exchange_retention_revoke_and_isolat
     let w1 = advance_to_running_via_http(&control, &broker_a_bearer, &res1, &intent1).await?;
     let (res2, intent2) = reserve_launch_via_http(&control, &broker_a_bearer, l2).await?;
     let w2 = advance_to_running_via_http(&control, &broker_a_bearer, &res2, &intent2).await?;
-    drop(control);
 
-    // Issue worker workload bindings during maintenance so the reopened owned
-    // gateway's CandidateIndex registers both workers cleanly.
+    // Issue worker workload bindings live on the active owned gateway so its
+    // SupervisionLease remains active while CandidateIndex & discovery_generation
+    // advance atomically under the exclusive write epoch.
     let w1_bearer = format!("aigw1_{}", "1".repeat(64));
     let w2_bearer = format!("aigw1_{}", "2".repeat(64));
-    let w1_clone = w1.clone();
-    let w2_clone = w2.clone();
-    let w1_token_for_issue = w1_bearer.clone();
-    let w2_token_for_issue = w2_bearer.clone();
-    let fixture = fixture
-        .reopen_after_maintenance(move |bundle| {
-            let source_id = bundle
-                .owner
-                .closure()
-                .sources
-                .iter()
-                .find(|s| s.tenant_id.as_deref() == Some(super::fixture::TENANT_A))
-                .unwrap()
-                .source_id;
-            let token = bundle.owner.source_token(source_id)?;
-            let store = &bundle.stores[&source_id];
-            for (w, secret) in [
-                (&w1_clone, w1_token_for_issue.as_str()),
-                (&w2_clone, w2_token_for_issue.as_str()),
-            ] {
-                let epoch = bundle.owner.try_write_epoch()?;
-                let access = crate::audit::HumanSourceAccess::write(&epoch, &token)?;
-                store.issue_workload_binding_scoped(
-                    &access,
-                    &WorkloadBindingIssueV1 {
-                        version: 1,
-                        operation_id: uuid::Uuid::new_v4().to_string(),
-                        credential_id: uuid::Uuid::new_v4().to_string(),
-                        expected_revision: 0,
-                        subject: WorkloadSubjectV1::Worker {
-                            worker_id: w.worker_id.clone(),
-                            attempt_id: w.attempt.attempt_id.clone(),
-                            generation: 1,
-                        },
-                        sha256_digest: hex::encode(Sha256::digest(secret.as_bytes())),
-                        expires_at: "2100-01-01T00:00:00.000Z".into(),
-                    },
-                )?;
-            }
-            Ok(())
-        })
-        .await?;
+    bind_live_worker_for_test(&fixture.state, super::fixture::TENANT_A, &w1, &w1_bearer)?;
+    bind_live_worker_for_test(&fixture.state, super::fixture::TENANT_A, &w2, &w2_bearer)?;
 
     // Public router MUST still close /api/v1/relay/messages with 503.
     let public = super::super::gateway_router(fixture.state.clone());
     let (status, _) = exchange(&public, "GET", "/api/v1/relay/messages", &w2_bearer, None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
-    let control = super::super::control_transport::router(fixture.state.clone());
     let grant_id = uuid::Uuid::new_v4().to_string();
     let grant = RelayGrantV1 {
         version: 1,
@@ -2261,7 +2297,7 @@ async fn owned_native_r5_relay_grant_worker_exchange_retention_revoke_and_isolat
         Some(serde_json::to_value(&send_body)?),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "worker send: {body}");
+    assert_eq!(status, StatusCode::CREATED, "worker send: {body}");
     let send_receipt: RelayReceiptV1 = serde_json::from_value(body)?;
     assert_eq!(send_receipt.resource_id, msg_id);
 
@@ -2513,12 +2549,18 @@ async fn owned_operator_settle_rejects_query_pre_body_authz_and_stale_generation
     );
 
     // 6. Stale discovery generation triggers 503 fail-closed BEFORE body poll.
+    let tenant_a_index = fixture
+        .state
+        .tenants
+        .iter()
+        .position(|t| t.tenant_id == super::fixture::TENANT_A)
+        .expect("tenant A index");
     fixture
         .state
         .owned_human
         .as_ref()
         .expect("owned gateway")
-        .force_stale_generation_for_test(0);
+        .force_stale_generation_for_test(tenant_a_index);
     assert_eq!(
         send_pending(
             &format!("/api/v1/human/owned/admin/workers/{WORKER}/settle"),
@@ -2547,8 +2589,6 @@ async fn owned_relay_retention_isolates_intra_tenant_brokers_senders_grants_and_
 -> anyhow::Result<()> {
     use crate::control::QuotaPolicyV1;
     use crate::relay::{RelayEndpointV1, RelayGrantV1, RelayRetentionStatusV1, RelaySendV1};
-    use crate::workload::{WorkloadBindingIssueV1, WorkloadSubjectV1};
-    use sha2::{Digest, Sha256};
 
     let mut fixture = super::fixture::NativeBrokerFixture::with_activated(
         super::fixture::FollowUp::ExecutionLifecycle,
@@ -2586,55 +2626,20 @@ async fn owned_relay_retention_isolates_intra_tenant_brokers_senders_grants_and_
     let a2_w1 = advance_to_running_via_http(&control, &broker_a2_bearer, &r3, &i3).await?;
     let (r4, i4) = reserve_launch_via_http(&control, &broker_a2_bearer, a2_l2).await?;
     let a2_w2 = advance_to_running_via_http(&control, &broker_a2_bearer, &r4, &i4).await?;
-    drop(control);
 
     let a1_w1_bearer = format!("aigw1_{}", "a".repeat(64));
     let a1_w2_bearer = format!("aigw1_{}", "b".repeat(64));
     let a2_w1_bearer = format!("aigw1_{}", "c".repeat(64));
     let a2_w2_bearer = format!("aigw1_{}", "d".repeat(64));
-    let workers_to_bind = vec![
-        (a1_w1.clone(), a1_w1_bearer.clone()),
-        (a1_w2.clone(), a1_w2_bearer.clone()),
-        (a2_w1.clone(), a2_w1_bearer.clone()),
-        (a2_w2.clone(), a2_w2_bearer.clone()),
-    ];
-    let fixture = fixture
-        .reopen_after_maintenance(move |bundle| {
-            let source_id = bundle
-                .owner
-                .closure()
-                .sources
-                .iter()
-                .find(|s| s.tenant_id.as_deref() == Some(super::fixture::TENANT_A))
-                .unwrap()
-                .source_id;
-            let token = bundle.owner.source_token(source_id)?;
-            let store = &bundle.stores[&source_id];
-            for (w, secret) in &workers_to_bind {
-                let epoch = bundle.owner.try_write_epoch()?;
-                let access = crate::audit::HumanSourceAccess::write(&epoch, &token)?;
-                store.issue_workload_binding_scoped(
-                    &access,
-                    &WorkloadBindingIssueV1 {
-                        version: 1,
-                        operation_id: uuid::Uuid::new_v4().to_string(),
-                        credential_id: uuid::Uuid::new_v4().to_string(),
-                        expected_revision: 0,
-                        subject: WorkloadSubjectV1::Worker {
-                            worker_id: w.worker_id.clone(),
-                            attempt_id: w.attempt.attempt_id.clone(),
-                            generation: 1,
-                        },
-                        sha256_digest: hex::encode(Sha256::digest(secret.as_bytes())),
-                        expires_at: "2100-01-01T00:00:00.000Z".into(),
-                    },
-                )?;
-            }
-            Ok(())
-        })
-        .await?;
+    for (worker, secret) in [
+        (&a1_w1, a1_w1_bearer.as_str()),
+        (&a1_w2, a1_w2_bearer.as_str()),
+        (&a2_w1, a2_w1_bearer.as_str()),
+        (&a2_w2, a2_w2_bearer.as_str()),
+    ] {
+        bind_live_worker_for_test(&fixture.state, super::fixture::TENANT_A, worker, secret)?;
+    }
 
-    let control = super::super::control_transport::router(fixture.state.clone());
     let grant_path = Target::broker(Operation::RelayGrant).unwrap().path();
     let retention_path = Target::broker(Operation::RelayRetention).unwrap().path();
     let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10))
@@ -2693,7 +2698,7 @@ async fn owned_relay_retention_isolates_intra_tenant_brokers_senders_grants_and_
             })?),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "send {text}: {body}");
+        assert_eq!(status, StatusCode::CREATED, "send {text}: {body}");
     }
 
     // Broker A1 sees ONLY its own sender/grant/channel; NEVER Broker A2's.
