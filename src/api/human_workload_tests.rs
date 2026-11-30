@@ -1,7 +1,6 @@
 //! Class-collision regressions with real Stores and admitted proof lifecycles.
 //! The controlled local issuer is software test evidence, not IdP qualification.
 use super::*;
-use crate as test_product;
 use crate::api::read_execution_tests::{human_get, identity_change, local_identity_state};
 use crate::workload::{WorkloadBindingIssueV1, WorkloadSubjectV1};
 use axum::http::Request;
@@ -9,10 +8,6 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tower::ServiceExt;
 use uuid::Uuid;
-
-#[allow(dead_code)]
-#[path = "../../tests/support/oidc_fixture.rs"]
-mod controlled;
 
 fn migrate(state: &GatewayState, directory: &std::path::Path) {
     for tenant in state.tenants.iter() {
@@ -116,9 +111,9 @@ async fn admitted_oidc_proof_rechecks_workload_collision_on_authentication_and_r
     };
     let (directory, state, _) = local_identity_state();
     migrate(&state, directory.path());
-    let issuer = controlled::ControlledIssuer::new().await;
+    let issuer = super::oidc::ControlledOidcIssuer::new().await;
     let principal = PrincipalRefV1::HumanOidc {
-        issuer: issuer.issuer.clone(),
+        issuer: issuer.issuer().to_string(),
         subject: "collision-reader".into(),
     };
     state.tenants[0]
@@ -166,7 +161,7 @@ async fn admitted_oidc_proof_rechecks_workload_collision_on_authentication_and_r
                 max_serialized_bytes: 4 * 1024 * 1024,
                 approved_clients: ["web-public", "cli-public"]
                     .map(|client_id| ApprovedAuthenticationClientV1 {
-                        issuer: issuer.issuer.clone(),
+                        issuer: issuer.issuer().to_string(),
                         client_id: client_id.into(),
                     })
                     .to_vec(),

@@ -92,7 +92,7 @@ pub(super) async fn execute(
         &request,
         &observation,
         &output_dir,
-        &revalidate_token,
+        revalidate_token,
     )?;
     revalidate_token()?;
     report.revalidate()?;

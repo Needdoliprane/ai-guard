@@ -49,6 +49,7 @@ impl Directory {
     }
 
     /// Test the retained ancestry, counting the same directory as contained.
+    #[cfg(test)]
     pub(crate) fn is_within_directory(&self, ancestor: &Self) -> Result<bool> {
         self.revalidate()?;
         let (device, inode) = ancestor.physical_identity()?;

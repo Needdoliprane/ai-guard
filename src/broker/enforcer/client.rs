@@ -260,7 +260,7 @@ impl UnusedPrepareRevoked {
     }
 }
 
-pub(crate) struct VerifiedRetirementReceipt {
+struct VerifiedRetirementReceiptInner {
     identity: RetirementIdentityV1,
     receipt: RetiredReceiptV1,
     head: LedgerHeadV1,
@@ -269,26 +269,29 @@ pub(crate) struct VerifiedRetirementReceipt {
     // actual local-slot removal below can seal the same retained owner here.
     local_completion: Option<Arc<crate::broker::service::preclaim::RetirementSubmission>>,
 }
+
+pub(crate) struct VerifiedRetirementReceipt(Box<VerifiedRetirementReceiptInner>);
 impl VerifiedRetirementReceipt {
     pub(crate) fn completes_retained_submission(
         &self,
         owner: &Arc<crate::broker::service::preclaim::RetirementSubmission>,
     ) -> bool {
-        self.local_completion
+        self.0
+            .local_completion
             .as_ref()
             .is_some_and(|completed| Arc::ptr_eq(completed, owner))
     }
     pub(crate) fn identity(&self) -> &RetirementIdentityV1 {
-        &self.identity
+        &self.0.identity
     }
     pub(crate) fn receipt(&self) -> &RetiredReceiptV1 {
-        &self.receipt
+        &self.0.receipt
     }
     pub(crate) fn head(&self) -> &LedgerHeadV1 {
-        &self.head
+        &self.0.head
     }
     pub(crate) fn accepted(&self) -> &ClosingAcceptanceV1 {
-        &self.accepted
+        &self.0.accepted
     }
     // Closed enforcer client decomposition; production wiring pending.
     #[allow(dead_code)]
@@ -300,7 +303,8 @@ impl VerifiedRetirementReceipt {
         LedgerHeadV1,
         ClosingAcceptanceV1,
     ) {
-        (self.identity, self.receipt, self.head, self.accepted)
+        let inner = *self.0;
+        (inner.identity, inner.receipt, inner.head, inner.accepted)
     }
 }
 
@@ -1053,9 +1057,9 @@ impl EnforcerFullClientV3 {
         let verified = self
             .verify_retirement(&identity, reply)?
             .ok_or(EnforcerError::Conflict)?;
-        if full_data(verified.accepted.evidence().digest())?
+        if full_data(verified.accepted().evidence().digest())?
             != full_data(expected_evidence.digest())?
-            || serde_json::to_vec(verified.accepted.audit_ack())
+            || serde_json::to_vec(verified.accepted().audit_ack())
                 .map_err(|_| EnforcerError::InvalidInput)?
                 != serde_json::to_vec(&expected_ack).map_err(|_| EnforcerError::InvalidInput)?
         {
@@ -1109,10 +1113,10 @@ impl EnforcerFullClientV3 {
         verified: &VerifiedRetirementReceipt,
     ) -> EnforcerResult<()> {
         if !owner.is_submitted()?
-            || full_data(verified.identity.digest())? != full_data(owner.identity().digest())?
-            || full_data(verified.accepted.evidence().digest())?
+            || full_data(verified.identity().digest())? != full_data(owner.identity().digest())?
+            || full_data(verified.accepted().evidence().digest())?
                 != full_data(owner.evidence().digest())?
-            || serde_json::to_vec(verified.accepted.audit_ack())
+            || serde_json::to_vec(verified.accepted().audit_ack())
                 .map_err(|_| EnforcerError::InvalidInput)?
                 != serde_json::to_vec(owner.audit_ack()).map_err(|_| EnforcerError::InvalidInput)?
         {
@@ -1246,9 +1250,9 @@ impl EnforcerFullClientV3 {
         let verified = self
             .verify_retirement(&identity, reply)?
             .ok_or(EnforcerError::Conflict)?;
-        if full_data(verified.accepted.evidence().digest())?
+        if full_data(verified.accepted().evidence().digest())?
             != full_data(expected_evidence.digest())?
-            || serde_json::to_vec(verified.accepted.audit_ack())
+            || serde_json::to_vec(verified.accepted().audit_ack())
                 .map_err(|_| EnforcerError::InvalidInput)?
                 != serde_json::to_vec(&expected_ack).map_err(|_| EnforcerError::InvalidInput)?
         {
@@ -1261,8 +1265,8 @@ impl EnforcerFullClientV3 {
         &self,
         verified: &VerifiedRetirementReceipt,
     ) -> EnforcerResult<()> {
-        if verified.identity.original_epoch() != &self.epoch()
-            || !full_data(verified.receipt.ledger().matches(&self.full()?.ledger))?
+        if verified.identity().original_epoch() != &self.epoch()
+            || !full_data(verified.receipt().ledger().matches(&self.full()?.ledger))?
         {
             return Err(EnforcerError::Conflict);
         }
@@ -1278,16 +1282,16 @@ impl EnforcerFullClientV3 {
             .slots
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?;
-        if let Some(slot) = slots.get(&verified.identity.arm().operation_id) {
-            let latch_ok = match verified.identity.reason() {
+        if let Some(slot) = slots.get(&verified.identity().arm().operation_id) {
+            let latch_ok = match verified.identity().reason() {
                 RetirementReasonV1::UnusedPrepareRevoked => slot.latch.revoked(),
                 RetirementReasonV1::ObservedTerminal => slot.latch.terminal_retired(),
             };
-            if !latch_ok || slot.digest != verified.identity.registration_hash().as_str() {
+            if !latch_ok || slot.digest != verified.identity().registration_hash().as_str() {
                 return Err(EnforcerError::Conflict);
             }
         }
-        slots.remove(&verified.identity.arm().operation_id);
+        slots.remove(&verified.identity().arm().operation_id);
         // The verified native retirement receipt includes the original's
         // actual join. This existing semantic exit can also release the
         // matching prospective payload; a status/Drop cannot reach this port.
@@ -1295,11 +1299,11 @@ impl EnforcerFullClientV3 {
         full.prospective
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?
-            .remove(&verified.identity.arm().operation_id);
+            .remove(&verified.identity().arm().operation_id);
         full.registrations
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?
-            .remove(&verified.identity.arm().operation_id);
+            .remove(&verified.identity().arm().operation_id);
         Ok(())
     }
 
@@ -1338,7 +1342,7 @@ impl EnforcerFullClientV3 {
             || serde_json::to_vec(pending.audit_ack().ok_or(EnforcerError::Conflict)?)
                 .map_err(|_| EnforcerError::InvalidInput)?
                 != serde_json::to_vec(owner.audit_ack()).map_err(|_| EnforcerError::InvalidInput)?
-            || full_data(finalized.receipt().digest())? != full_data(verified.receipt.digest())?
+            || full_data(finalized.receipt().digest())? != full_data(verified.receipt().digest())?
         {
             return Err(EnforcerError::Conflict);
         }
@@ -1367,7 +1371,7 @@ impl EnforcerFullClientV3 {
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?
             .remove(arm_id);
-        verified.local_completion = Some(Arc::clone(owner));
+        verified.0.local_completion = Some(Arc::clone(owner));
         Ok(())
     }
     /// Process-local retention observation for reconciliation scheduling only.
@@ -1485,13 +1489,15 @@ impl EnforcerFullClientV3 {
         {
             return Err(EnforcerError::Unauthorized);
         }
-        Ok(Some(VerifiedRetirementReceipt {
-            identity: identity.clone(),
-            receipt: *receipt,
-            head,
-            accepted: *accepted,
-            local_completion: None,
-        }))
+        Ok(Some(VerifiedRetirementReceipt(Box::new(
+            VerifiedRetirementReceiptInner {
+                identity: identity.clone(),
+                receipt: *receipt,
+                head,
+                accepted: *accepted,
+                local_completion: None,
+            },
+        ))))
     }
 }
 

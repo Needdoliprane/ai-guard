@@ -34,7 +34,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UnixListener, UnixStream},
     process::{Child, Command},
     sync::{Mutex, oneshot},
@@ -136,7 +135,6 @@ fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 fn diagnostic(path: &Path) -> Result<Stdio> {
     Ok(Stdio::from(
         std::fs::OpenOptions::new()
-            .write(true)
             .create(true)
             .append(true)
             .mode(0o600)
@@ -172,11 +170,10 @@ mod owned_darwin;
 
 #[path = "broker_relay_runtime.rs"]
 mod runtime;
+pub use runtime::contradictory_create_flags_are_refused_before_fixture_mutation;
 use runtime::{Engine, EngineFailure, engine_connection};
-pub use runtime::{
-    RelayAttempt, contradictory_create_flags_are_refused_before_fixture_mutation, exchange,
-    relay_attempt, worker_terminal,
-};
+
+pub type RelayEffects = (Vec<(String, bool)>, Vec<String>);
 
 pub struct Fixture {
     pub root: PathBuf,
@@ -594,12 +591,11 @@ impl Fixture {
     pub async fn wait_endpoint(&self, job: Uuid) -> Result<RelayEndpointV1> {
         timeout(Duration::from_secs(25), async {
             loop {
-                if let Ok(status) = self.status("a", job).await {
-                    if status.phase == Some(RelayAttachmentPhaseV1::AwaitingIssuedWorkload) {
-                        if let Some(endpoint) = status.endpoint {
-                            return Ok(endpoint);
-                        }
-                    }
+                if let Ok(status) = self.status("a", job).await
+                    && status.phase == Some(RelayAttachmentPhaseV1::AwaitingIssuedWorkload)
+                    && let Some(endpoint) = status.endpoint
+                {
+                    return Ok(endpoint);
                 }
                 sleep(Duration::from_millis(20)).await;
             }
@@ -707,7 +703,7 @@ impl Fixture {
         db.busy_timeout(Duration::from_secs(2))?;
         Ok(db)
     }
-    pub fn relay_effects(&self) -> Result<(Vec<(String, bool)>, Vec<String>)> {
+    pub fn relay_effects(&self) -> Result<RelayEffects> {
         let db = self.readonly_a()?;
         let mut query =
             db.prepare("SELECT message_id,acknowledged FROM relay_messages ORDER BY message_id")?;
@@ -848,17 +844,16 @@ impl Fixture {
             loop {
                 for entry in std::fs::read_dir(root.path())? {
                     let entry = entry?;
-                    if entry.file_type()?.is_dir() {
-                        if let Ok(discovered) =
+                    if entry.file_type()?.is_dir()
+                        && let Ok(discovered) =
                             helper::discover(&root, &entry.file_name().to_string_lossy())
-                        {
-                            let stream = discovered.connect_checked(&root).await?;
-                            return Ok::<_, anyhow::Error>((
-                                stream,
-                                discovered.channel_id().into(),
-                                discovered.epoch(),
-                            ));
-                        }
+                    {
+                        let stream = discovered.connect_checked(&root).await?;
+                        return Ok::<_, anyhow::Error>((
+                            stream,
+                            discovered.channel_id().into(),
+                            discovered.epoch(),
+                        ));
                     }
                 }
                 sleep(Duration::from_millis(10)).await;

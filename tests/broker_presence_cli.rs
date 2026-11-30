@@ -562,10 +562,10 @@ async fn wait_for_heartbeat(
 ) -> Option<u64> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(Some(view)) = store.broker(broker_id) {
-            if let Some(receipt) = view.broker.last_heartbeat {
-                return Some(receipt.sequence);
-            }
+        if let Ok(Some(view)) = store.broker(broker_id)
+            && let Some(receipt) = view.broker.last_heartbeat
+        {
+            return Some(receipt.sequence);
         }
         if child.try_wait().ok().flatten().is_some() {
             return None;
@@ -788,7 +788,7 @@ async fn exercise_real_broker_presence(temporary_refusals: usize) {
     let same_pending_recovered = {
         let posts = faults.posts.lock().unwrap();
         temporary_refusals == 0
-            || (posts.len() >= temporary_refusals + 1
+            || (posts.len() > temporary_refusals
                 && posts[..=temporary_refusals]
                     .iter()
                     .all(|post| post == &posts[0]))
@@ -1214,39 +1214,37 @@ async fn recovery_serve_answers_authenticated_rpc_without_opening_missing_presen
     let mut recovery_forced_cleanup = false;
     let mut recovery_stdout = None;
     let mut recovery_stderr = None;
-    if should_start_recovery {
-        if let Ok(mut recovery) = recovery_command(&root, &registry).spawn() {
-            let stdout = tokio::spawn(drain_bounded(recovery.stdout.take().unwrap()));
-            let stderr = tokio::spawn(drain_bounded(recovery.stderr.take().unwrap()));
-            recovery_reply =
-                wait_for_recovery_reply(&broker_root, &mut recovery, Duration::from_secs(90)).await;
-            let already_exited = recovery.try_wait().ok().flatten();
-            recovery_signal = if already_exited.is_some() {
-                -1
-            } else if let Some(pid) = recovery.id() {
-                // SAFETY: signal only the still-running, directly spawned recovery child.
-                unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }
-            } else {
-                -1
-            };
-            recovery_exit = match already_exited {
-                Some(status) => Some(status),
-                None => wait_child(&mut recovery, Duration::from_secs(45)).await,
-            };
-            if recovery_exit.is_none() {
-                recovery_forced_cleanup = true;
-                let _ = recovery.start_kill();
-                recovery_exit = wait_child(&mut recovery, Duration::from_secs(5)).await;
-            }
-            recovery_stdout = Some(stdout.await.unwrap_or(DrainedOutput {
-                retained: Vec::new(),
-                contains_secret: false,
-            }));
-            recovery_stderr = Some(stderr.await.unwrap_or(DrainedOutput {
-                retained: Vec::new(),
-                contains_secret: false,
-            }));
+    if should_start_recovery && let Ok(mut recovery) = recovery_command(&root, &registry).spawn() {
+        let stdout = tokio::spawn(drain_bounded(recovery.stdout.take().unwrap()));
+        let stderr = tokio::spawn(drain_bounded(recovery.stderr.take().unwrap()));
+        recovery_reply =
+            wait_for_recovery_reply(&broker_root, &mut recovery, Duration::from_secs(90)).await;
+        let already_exited = recovery.try_wait().ok().flatten();
+        recovery_signal = if already_exited.is_some() {
+            -1
+        } else if let Some(pid) = recovery.id() {
+            // SAFETY: signal only the still-running, directly spawned recovery child.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }
+        } else {
+            -1
+        };
+        recovery_exit = match already_exited {
+            Some(status) => Some(status),
+            None => wait_child(&mut recovery, Duration::from_secs(45)).await,
+        };
+        if recovery_exit.is_none() {
+            recovery_forced_cleanup = true;
+            let _ = recovery.start_kill();
+            recovery_exit = wait_child(&mut recovery, Duration::from_secs(5)).await;
         }
+        recovery_stdout = Some(stdout.await.unwrap_or(DrainedOutput {
+            retained: Vec::new(),
+            contains_secret: false,
+        }));
+        recovery_stderr = Some(stderr.await.unwrap_or(DrainedOutput {
+            retained: Vec::new(),
+            contains_secret: false,
+        }));
     }
 
     let recovery_helper_kill_reaped = if let Some(helper) = recovery_helper.as_mut() {

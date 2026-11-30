@@ -2,20 +2,8 @@
 //! claim-backup checks remain on the legacy control fixture until slice 2.
 use super::*;
 use crate::human_authority::{HumanAuthorityFailure, native_fixture::NativeFixture};
-use crate::{
-    policy::Policy,
-    relay::RelayEndpointV1,
-    workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
-};
+use crate::test_support::relay_admission_fixture as seed;
 use uuid::Uuid;
-
-const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-
-#[path = "../../../tests/support/relay_admission_fixture.rs"]
-#[allow(dead_code)]
-mod seed;
 
 #[test]
 fn owned_format15_post_claim_backup_preserves_durable_facts() {
@@ -340,7 +328,6 @@ fn expired_supervision_access_refuses_before_any_durable_change() {
     );
     assert_eq!(audit_head(&store.db.lock().unwrap()).unwrap(), head);
     assert!(store.permanently_healthy());
-    drop(access);
     drop(epoch);
     bundle.owner().begin_close();
     assert!(matches!(

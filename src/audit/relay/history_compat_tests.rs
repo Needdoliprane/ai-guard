@@ -6,8 +6,7 @@ use crate::redaction::Redactor;
 use rusqlite::{Connection, OpenFlags, types::Value};
 use std::path::{Path, PathBuf};
 
-#[path = "../../../tests/support/mod.rs"]
-mod support;
+use crate::test_support::support;
 
 fn fixture() -> (tempfile::TempDir, PathBuf, Store) {
     let directory = support::private_tempdir();

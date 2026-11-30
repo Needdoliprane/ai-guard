@@ -367,18 +367,29 @@ async fn chromium_reads_bounded_supervision_window_without_cross_tenant_data() {
     .expect("Chromium supervision recipe exceeded its deadline")
     .expect("could not run the Chromium supervision driver");
     let report: Value = serde_json::from_slice(&result.stdout).unwrap_or(Value::Null);
-    let status = match report["status"].as_str() {
-        Some(status @ ("PASS" | "FAIL" | "BLOCKED")) => status,
-        _ => "UNKNOWN",
-    };
-    let stage = match report["stage"].as_str() {
-        Some(
-            stage @ ("configuration" | "chromium" | "login_a" | "first_page_a" | "next_page_a"
-            | "filter_a" | "logout_a" | "login_b" | "first_page_b" | "logout_b"
-            | "complete"),
-        ) => stage,
-        _ => "unknown",
-    };
+    let status = report["status"]
+        .as_str()
+        .filter(|status| matches!(*status, "PASS" | "FAIL" | "BLOCKED"))
+        .unwrap_or("UNKNOWN");
+    let stage = report["stage"]
+        .as_str()
+        .filter(|stage| {
+            matches!(
+                *stage,
+                "configuration"
+                    | "chromium"
+                    | "login_a"
+                    | "first_page_a"
+                    | "next_page_a"
+                    | "filter_a"
+                    | "logout_a"
+                    | "login_b"
+                    | "first_page_b"
+                    | "logout_b"
+                    | "complete"
+            )
+        })
+        .unwrap_or("unknown");
     println!("synthetic_registry_scale status={status} stage={stage}");
     if let Some(diagnostic) = report["diagnostic"].as_str().filter(|code| {
         [

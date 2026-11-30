@@ -61,7 +61,7 @@ fn archive_home() -> tempfile::TempDir {
 }
 
 fn activity(index: usize) -> Event {
-    let mut event = Event::new(if index % 3 == 0 {
+    let mut event = Event::new(if index.is_multiple_of(3) {
         "agent.started"
     } else {
         "command.requested"
@@ -1151,7 +1151,8 @@ fn partial_reclaim_stays_bounded_without_full_store_recheck_on_a_large_native_st
     );
 
     let archive = homes.path().join("partial-segment-1");
-    let epoch_mark: Arc<Mutex<Option<(Instant, f64, [u64; 3])>>> = Arc::new(Mutex::new(None));
+    type EpochMark = (Instant, f64, [u64; 3]);
+    let epoch_mark: Arc<Mutex<Option<EpochMark>>> = Arc::new(Mutex::new(None));
     let mark = Arc::clone(&epoch_mark);
     act_at(TestPoint::BetweenEpochs, move |_, _| {
         *mark.lock().unwrap() = Some((

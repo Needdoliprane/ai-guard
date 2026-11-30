@@ -545,7 +545,15 @@ async fn operate(
                     with_oidc_admits(oidc.as_deref(), |check| {
                         store
                             .owned_open_egress_channel(
-                                access, window, facts, broker, &worker_id, &request, check,
+                                access,
+                                window,
+                                facts,
+                                broker,
+                                crate::audit::OwnedEgressChannelOpen {
+                                    worker_id: &worker_id,
+                                    request: &request,
+                                    oidc: check,
+                                },
                             )
                             .map(|inner| inner.map_err(reservation_refusal))
                     })

@@ -306,7 +306,7 @@ async fn control_caps_bind_request_scope_policy_origin_and_both_deadlines() {
         &s.state,
         headers(RUNNER),
         move |auth, other, store| {
-            let head = store.head()?;
+            let _head = store.head()?;
             assert_ne!(auth.request_auth_id(), other.request_auth_id());
             let cap = before_effect(store.authorize_kubernetes_session_control_recovery(
                 auth,

@@ -22,7 +22,7 @@ enum HelperPreparationPhase {
 
 enum ArmClaimState {
     None,
-    Pending(Operation),
+    Pending(Box<Operation>),
     Acknowledged,
 }
 
@@ -42,7 +42,7 @@ fn arm_claim_state(operations: &[Operation], arm_id: &str) -> Result<ArmClaimSta
     Ok(match matched {
         None => ArmClaimState::None,
         Some(op) if super::journal::acknowledged(op) => ArmClaimState::Acknowledged,
-        Some(op) => ArmClaimState::Pending(op.clone()),
+        Some(op) => ArmClaimState::Pending(Box::new(op.clone())),
     })
 }
 
@@ -495,7 +495,7 @@ impl Execution<'_> {
         // Later mutations still reload and use the writer's strict CAS.
         let pending_claim = match existing_claim {
             ArmClaimState::Acknowledged => return Ok(PrearmedStartDirective::ObserveOnly),
-            ArmClaimState::Pending(pending_claim) => Some(pending_claim),
+            ArmClaimState::Pending(pending_claim) => Some(*pending_claim),
             ArmClaimState::None => None,
         };
         self.generation_current()

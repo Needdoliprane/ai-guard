@@ -750,10 +750,11 @@ async fn explicit_replay_after_reopen_preserves_unknown_when_current_attempt_is_
     drop(io);
     let reopened = Outbox::open(&root, &context.scope, &context.secrets).unwrap();
     assert!(!reopened.unresolved(&context.binding).unwrap());
-    let inputs = fixture.inputs.lock().unwrap();
-    assert_eq!(inputs.len(), 3);
-    assert!(inputs.iter().all(|input| input == &inputs[0]));
-    drop(inputs);
+    {
+        let inputs = fixture.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 3);
+        assert!(inputs.iter().all(|input| input == &inputs[0]));
+    }
     server.finish().await;
 }
 

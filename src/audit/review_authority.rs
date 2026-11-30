@@ -441,6 +441,7 @@ pub(super) fn replay(db: &Connection) -> anyhow::Result<AuthoritySnapshot> {
     verify_projection(db, &snapshot)?;
     Ok(snapshot)
 }
+#[cfg(test)]
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     let format: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if format < 14 {
@@ -816,6 +817,7 @@ impl RetainedReviewAuthority {
     pub(crate) fn source_token(&self) -> &OwnedSourceToken {
         &self.source
     }
+    #[cfg(test)]
     fn revalidate(
         &self,
         store: &Store,
@@ -913,6 +915,7 @@ impl Store {
     // The same retained connection is available after Transaction::commit has
     // consumed the transaction. This performs the identical physical/marker/
     // incarnation check without manufacturing a postcommit Transaction.
+    #[cfg(test)]
     pub(super) fn revalidate_review_source_on_connection(
         &self,
         db: &Connection,

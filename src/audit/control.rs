@@ -3,9 +3,11 @@ use super::worker_transition::{
     self, ObservationClass, allocation_source, apply_worker_transition, classify_observation,
 };
 use super::*;
+#[cfg(test)]
 use crate::control::egress_flow::{IdV1, SourceFactsV1, ValidateV1};
 use crate::control::*;
 
+#[cfg(test)]
 #[path = "control16_catalog/suffix/channel_origin.rs"]
 pub(in crate::audit) mod channel_origin;
 #[cfg(all(test, unix))]
@@ -953,6 +955,7 @@ fn replay_native16_projections(
 
 /// A reader of inherited worker snapshots for a single checked SQLite read
 /// transaction. A later phase must supply its own historical Arm and channel.
+#[cfg(test)]
 pub(in crate::audit) struct Native16WorkerHistory<'view, 'db> {
     tx: &'view Transaction<'db>,
     genesis_seq: i64,
@@ -962,6 +965,7 @@ pub(in crate::audit) struct Native16WorkerHistory<'view, 'db> {
     namespace: IdV1,
 }
 
+#[cfg(test)]
 impl<'view, 'db> Native16WorkerHistory<'view, 'db> {
     pub(in crate::audit) fn verify(
         tx: &'view Transaction<'db>,

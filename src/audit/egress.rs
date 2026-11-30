@@ -21,10 +21,10 @@ pub(super) use genesis::initialize_fresh;
 mod inspection;
 mod replay;
 pub(super) use inspection::require_inspection_format;
+#[cfg(test)]
+pub(super) use replay::emission_policy_receipts_at;
 use replay::*;
-pub(super) use replay::{
-    current_egress_policy_admits, emission_policy_receipts_at, marker, validate,
-};
+pub(super) use replay::{current_egress_policy_admits, marker, validate};
 mod mutation;
 pub(super) use mutation::TerminalReservation;
 

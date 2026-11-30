@@ -480,7 +480,6 @@ fn owned_workload_and_registry_refuse_expired_epoch_without_mutation() {
     );
     assert_eq!(snapshot(store), before);
     assert!(store.healthy());
-    drop(expired_access);
     drop(epoch);
     access(&bundle, "A", |store, access| {
         store

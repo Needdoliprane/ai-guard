@@ -12,6 +12,7 @@
 //! calls the same Store entry. Runtime facts are synthetic; no engine,
 //! provider or external network is used.
 use super::*;
+use crate::test_support::relay_admission_fixture as relay_fixture;
 use crate::{
     audit::{HumanEventFilterV1, OwnedBrokerBindingStepV1, egress::EgressStoreFailure},
     broker_registry::{BrokerAuthorityV1, BrokerGrantMutationV1, BrokerRuntimeKindV1},
@@ -22,7 +23,6 @@ use crate::{
         ContextModeV1, HumanCapabilityV1, HumanReadViewV1, IdentityChangeV1, IdentityMutationV1,
         LegacyControlRoleV1, PrincipalRefV1, ResourceGrantV1, ResourceKindV1, ResourceRefV1,
     },
-    model::{CommandSpec, DecisionRequest},
     policy::{self, Policy},
     provider_activity::{
         ActivityChannel, ActivityClient, ActivityCollector, ActivityContext, ActivityLimits,
@@ -31,22 +31,12 @@ use crate::{
         wire::{OwnedProviderActivityEventV1, OwnedProviderActivityRequestV1},
     },
     redaction::Redactor,
-    relay::RelayEndpointV1,
     workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
 };
-use anyhow::Context as _;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
+use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 use uuid::Uuid;
-
-#[path = "../../../tests/support/relay_admission_fixture.rs"]
-#[allow(dead_code)]
-mod relay_fixture;
-
-const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const BROKER_A: &str = "synthetic-owned-activity-broker-a-bearer-00000000000";
 const BROKER_A2: &str = "synthetic-owned-activity-broker-a2-bearer-0000000000";
 const BROKER_B: &str = "synthetic-owned-activity-broker-b-bearer-00000000000";

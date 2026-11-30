@@ -135,7 +135,7 @@ fn egress_decision_a_live_grant_allows_only_its_session_destination_and_bounds_v
     let live = grant(SESSION, "docs.example.test:443", 1_300_000);
     let decided = decide(
         &public,
-        &[live.clone()],
+        std::slice::from_ref(&live),
         WorkerFacts::Eligible,
         SESSION,
         &target,
@@ -225,7 +225,7 @@ fn egress_decision_renewal_closes_revoked_expired_or_no_longer_allowed_flows() {
     let live = grant(SESSION, "docs.example.test:443", 1_300_000);
     let by_grant = decide(
         &public,
-        &[live.clone()],
+        std::slice::from_ref(&live),
         WorkerFacts::Eligible,
         SESSION,
         &target,

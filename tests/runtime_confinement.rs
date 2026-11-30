@@ -360,7 +360,7 @@ async fn confinement_case(
     let import = ContainerSpec::new(
         session,
         ContainerPurpose::Import,
-        &image,
+        image,
         [
             "/bin/tar",
             "--extract",
@@ -387,7 +387,7 @@ async fn confinement_case(
     let probe = ContainerSpec::new(
         session,
         ContainerPurpose::Run,
-        &image,
+        image,
         vec!["/bin/cat".into(), "/proc/self/status".into()],
         NetworkMode::None,
     )?;
@@ -438,7 +438,7 @@ async fn confinement_case(
     let rejected_probe = ContainerSpec::new(
         session,
         ContainerPurpose::Run,
-        &image,
+        image,
         vec!["/bin/sleep".into(), "60".into()],
         NetworkMode::None,
     )?;
@@ -489,9 +489,9 @@ async fn confinement_case(
     );
     eprintln!("PASS rejected on_started check returns an error and removes only its container");
     let limits = execute(
-        &runtime,
+        runtime,
         session,
-        &image,
+        image,
         &[
             "/bin/cat",
             "/sys/fs/cgroup/memory.max",
@@ -511,9 +511,9 @@ async fn confinement_case(
     );
     eprintln!("PASS cgroup v2 memory/pid/cpu allocation limits");
     let readonly = execute(
-        &runtime,
+        runtime,
         session,
-        &image,
+        image,
         &["/usr/bin/touch", "/readonly-probe"],
         Duration::from_secs(20),
     )
@@ -521,9 +521,9 @@ async fn confinement_case(
     assert_ne!(readonly.state.exit_code, 0);
     assert!(String::from_utf8(readonly.stderr.bytes)?.contains("Read-only file system"));
     let secrets = execute(
-        &runtime,
+        runtime,
         session,
-        &image,
+        image,
         &["/bin/ls", "-ld", "/run/secrets"],
         Duration::from_secs(20),
     )
@@ -532,9 +532,9 @@ async fn confinement_case(
     // A network-less namespace may still contain unconfigured kernel tunnel
     // devices. Routes and failed connection attempts are the relevant effects.
     let routes = execute(
-        &runtime,
+        runtime,
         session,
-        &image,
+        image,
         &["/bin/cat", "/proc/net/route"],
         Duration::from_secs(20),
     )
@@ -542,9 +542,9 @@ async fn confinement_case(
     assert_eq!(routes.state.exit_code, 0);
     assert_eq!(String::from_utf8(routes.stdout.bytes)?.lines().count(), 1);
     let ipv6_routes = execute(
-        &runtime,
+        runtime,
         session,
-        &image,
+        image,
         &["/bin/cat", "/proc/net/ipv6_route"],
         Duration::from_secs(20),
     )
@@ -556,9 +556,9 @@ async fn confinement_case(
             .all(|line| { line.split_whitespace().last() == Some("lo") })
     );
     let network = execute(
-        &runtime,
+        runtime,
         session,
-        &image,
+        image,
         &[
             "/usr/bin/curl",
             "--noproxy",
@@ -577,9 +577,9 @@ async fn confinement_case(
         "PASS readonly root, /run/secrets ENOENT, absent egress routes and failed connection"
     );
     let changed = execute(
-        &runtime,
+        runtime,
         session,
-        &image,
+        image,
         &["/usr/bin/touch", "/workspace/generated.txt"],
         Duration::from_secs(20),
     )
@@ -589,7 +589,7 @@ async fn confinement_case(
     let timeout_spec = ContainerSpec::new(
         session,
         ContainerPurpose::Run,
-        &image,
+        image,
         vec!["/bin/sleep".into(), "60".into()],
         NetworkMode::None,
     )?;
@@ -622,7 +622,7 @@ async fn confinement_case(
     let export = ContainerSpec::new(
         session,
         ContainerPurpose::Export,
-        &image,
+        image,
         [
             "/bin/tar",
             "--create",

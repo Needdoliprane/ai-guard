@@ -97,8 +97,7 @@ fn a_profile_that_does_not_reproduce_the_template_prepares_nothing() {
     let operation = Uuid::new_v4();
     let refusal = |options, operation, material: &OwnedLaunchMaterialV1| {
         let error = prepare_native_launch_submission(options, operation, material, &[])
-            .err()
-            .expect("the native launch was prepared");
+            .expect_err("the native launch was prepared");
         format!("{error:#}")
     };
     const TEMPLATE: &str = "the broker profile does not reproduce the native launch template";
@@ -141,8 +140,7 @@ fn a_profile_that_does_not_reproduce_the_template_prepares_nothing() {
         "{:#}",
         invalid
             .decision_request()
-            .err()
-            .expect("an invalid material derives a decision request")
+            .expect_err("an invalid material derives a decision request")
     );
     assert_eq!(
         refusal(

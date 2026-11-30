@@ -507,7 +507,10 @@ async fn verify_usage_page(
     let reserved = admitted
         .worker
         .context("usage fixture admission was refused")?;
-    assert_eq!(store.worker_usage_page(None, 100).await?, [first.clone()]);
+    assert_eq!(
+        store.worker_usage_page(None, 100).await?,
+        std::slice::from_ref(&first)
+    );
 
     let prepared = mutate(store, &reserved, WorkerTransitionV1::Prepare)
         .await?
@@ -577,11 +580,11 @@ async fn verify_usage_page(
     assert_eq!(store.worker_usage_page(None, 100).await?, expected);
     assert_eq!(
         store.worker_usage_page(Some(absent), 1).await?,
-        [first.clone()]
+        std::slice::from_ref(first)
     );
     assert_eq!(
         store.worker_usage_page(Some(&first.attempt_id), 1).await?,
-        [second.clone()]
+        std::slice::from_ref(second)
     );
     assert!(
         store

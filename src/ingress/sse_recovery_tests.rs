@@ -428,9 +428,10 @@ async fn context(client: &reqwest::Client, origin: &str, reader: &mut Reader) ->
         .into();
     Ok(())
 }
+type StreamOwnerEntry = (watch::Receiver<(u64, bool)>, JoinHandle<()>);
 #[derive(Default)]
 struct StreamOwners {
-    entries: Vec<(watch::Receiver<(u64, bool)>, JoinHandle<()>)>,
+    entries: Vec<StreamOwnerEntry>,
 }
 impl StreamOwners {
     fn push(&mut self, mut response: reqwest::Response) {

@@ -228,7 +228,7 @@ pub fn provision_native_local_reader(
         output.require_absent_child("completed")
     };
     check_unpublished()?;
-    let bundle = startup.open_for_local_reader(&check_unpublished)?;
+    let bundle = startup.open_for_local_reader(check_unpublished)?;
     let store = bundle
         .stores
         .get(&source.source_id())

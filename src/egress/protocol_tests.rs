@@ -108,8 +108,10 @@ fn egress_protocol_requires_explicit_capability_and_current_handshake() {
         Err(EgressProtocolError::Capability)
     );
     assert!(absent.is_closed());
-    let mut unknown = EgressCapabilityV1::default();
-    unknown.version = 2;
+    let unknown = EgressCapabilityV1 {
+        version: 2,
+        ..EgressCapabilityV1::default()
+    };
     assert!(
         EgressChannelState::new(0)
             .accept_capability(Some(&unknown), 0)

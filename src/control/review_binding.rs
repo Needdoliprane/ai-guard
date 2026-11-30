@@ -8,7 +8,6 @@ use std::fmt;
 pub enum ReviewBindingFailureV1 {
     InvalidRequest,
     Conflict,
-    PermissionDenied,
     MigrationRequired,
     NotFound,
     Integrity,
@@ -18,9 +17,6 @@ impl fmt::Display for ReviewBindingFailureV1 {
         f.write_str(match self {
             Self::InvalidRequest => "invalid Review runner binding",
             Self::Conflict => "Review runner binding conflicts with durable content or state",
-            Self::PermissionDenied => {
-                "Review runner binding authority is absent or outside its scope"
-            }
             Self::MigrationRequired => {
                 "Review runner binding requires the guarded modern tenant format"
             }

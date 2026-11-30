@@ -1058,7 +1058,7 @@ async fn retirement_reconcile_with_guarded_producer(
         let retirement = Uuid::new_v4();
         let client = AuditClient::new(&origin, RUNNER)?;
         phases.enter("closed.signal.enqueue_http_ack");
-        audit_abandonment(&writer, &client, &intent, retirement, arm, full.epoch()).await?;
+        audit_abandonment(writer, &client, &intent, retirement, arm, full.epoch()).await?;
         phases.enter("closed.writer.load");
         let current = writer
             .load(operation)
@@ -1295,18 +1295,18 @@ async fn retirement_reconcile_with_guarded_producer(
                 &service, &job, &stops, &full, operation, arm, &mut verified_guard,
             ).await?;
         } else if matches!(full_owner_boundary, FullOwnerBoundary::FinalBeforePump) {
-            full_owner_held_while_pump_audits(
-                &service,
+            full_owner_held_while_pump_audits(FullOwnerPumpCase {
+                service: &service,
                 profile,
-                &jobs,
-                &job,
-                &store,
-                &stops,
-                &full,
+                jobs: &jobs,
+                job: &job,
+                store: &store,
+                stops: &stops,
+                full: &full,
                 operation,
                 arm,
-                &mut verified_guard,
-            )
+                original: &mut verified_guard,
+            })
             .await?;
         } else if registry_closed {
             Arc::clone(&service)
@@ -1662,9 +1662,10 @@ async fn full_owner_first_final_during_shutdown(
     );
     let replay = observe_input.await?;
     match stops.finalize_retirement(replay).await {
-        Err(crate::broker::writer::RetirementFailure::NotQueued { error, input })
-            if error == crate::broker::journal::JournalError::Io =>
-        {
+        Err(crate::broker::writer::RetirementFailure::NotQueued {
+            error: crate::broker::journal::JournalError::Io,
+            input,
+        }) => {
             anyhow::ensure!(
                 canonical(input.identity())?
                     == canonical(before.retirements()[0].request().identity())?,
@@ -1692,20 +1693,34 @@ async fn full_owner_first_final_during_shutdown(
     Ok(())
 }
 
-// This is the real Full owner registry + real RunningJob + native Q/Final,
-// not a BatchExecutor/runtime test. DeferredRun's capture is a separate canary.
-async fn full_owner_held_while_pump_audits(
-    service: &Arc<Service>,
+struct FullOwnerPumpCase<'a> {
+    service: &'a Arc<Service>,
     profile: ControlProfileV1,
-    jobs: &Arc<ProfileJobs>,
-    job: &Arc<Job>,
-    store: &Store,
-    stops: &StopWriterClient,
-    full: &EnforcerFullClientV3,
+    jobs: &'a Arc<ProfileJobs>,
+    job: &'a Arc<Job>,
+    store: &'a Store,
+    stops: &'a StopWriterClient,
+    full: &'a EnforcerFullClientV3,
     operation: Uuid,
     arm: Uuid,
-    original: &mut Option<crate::broker::enforcer::retirement::VerifiedRetirementReceipt>,
-) -> Result<()> {
+    original: &'a mut Option<crate::broker::enforcer::retirement::VerifiedRetirementReceipt>,
+}
+
+// This is the real Full owner registry + real RunningJob + native Q/Final,
+// not a BatchExecutor/runtime test. DeferredRun's capture is a separate canary.
+async fn full_owner_held_while_pump_audits(case: FullOwnerPumpCase<'_>) -> Result<()> {
+    let FullOwnerPumpCase {
+        service,
+        profile,
+        jobs,
+        job,
+        store,
+        stops,
+        full,
+        operation,
+        arm,
+        original,
+    } = case;
     anyhow::ensure!(
         final_rows(store)?.is_empty(),
         "fresh fixture has no Final audit"
@@ -1967,18 +1982,21 @@ async fn startup_actual_report_case(
             .retain_verified(verified)
             .map_err(|_| anyhow!("startup did not retain the real verified receipt"))?;
         if matches!(exercise, StartupExercise::Service) {
-            return Box::pin(startup_service_reconcile_case(
-                &_root.path().canonicalize()?,
-                &_store_root.path().canonicalize()?,
-                &scope,
-                &intent,
-                &store,
-                &full,
-                startup_jobs,
+            let root = _root.path().canonicalize()?;
+            let filesystem_roots = _store_root.path().canonicalize()?;
+            return Box::pin(startup_service_reconcile_case(StartupReconcileCase {
+                root: &root,
+                filesystem_roots: &filesystem_roots,
+                scope: &scope,
+                intent: &intent,
+                store: &store,
+                full: &full,
+                jobs: startup_jobs,
                 owner,
-                before.revision(),
-                &q_hash,
-            )).await;
+                pending_revision: before.revision(),
+                q_hash: &q_hash,
+            }))
+            .await;
         }
         let (notification, waiter) = oneshot::channel();
         let (entered, observed) = oneshot::channel();
@@ -2157,18 +2175,32 @@ async fn startup_actual_report_case(
     outcome.unwrap();
 }
 
-async fn startup_service_reconcile_case(
-    root: &Path,
-    filesystem_roots: &Path,
-    scope: &JournalScopeV1,
-    intent: &ExecutionIntentV1,
-    store: &Store,
-    full: &EnforcerFullClientV3,
+struct StartupReconcileCase<'a> {
+    root: &'a Path,
+    filesystem_roots: &'a Path,
+    scope: &'a JournalScopeV1,
+    intent: &'a ExecutionIntentV1,
+    store: &'a Store,
+    full: &'a EnforcerFullClientV3,
     jobs: Arc<ProfileJobs>,
     owner: Arc<super::super::retirement_startup::StartupOwner>,
     pending_revision: u64,
-    q_hash: &str,
-) -> Result<()> {
+    q_hash: &'a str,
+}
+
+async fn startup_service_reconcile_case(case: StartupReconcileCase<'_>) -> Result<()> {
+    let StartupReconcileCase {
+        root,
+        filesystem_roots,
+        scope,
+        intent,
+        store,
+        full,
+        jobs,
+        owner,
+        pending_revision,
+        q_hash,
+    } = case;
     let operation = intent.operation_id();
     let identity = owner.retained_receipt_for_test();
     anyhow::ensure!(

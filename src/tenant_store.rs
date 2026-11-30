@@ -106,7 +106,10 @@ impl TenantStore {
     /// transaction on MySQL. SQLite keeps its existing authorization seam.
     pub fn append_guarded(&self, event: Event, guard: Option<[u8; 32]>) -> Result<StoredEvent> {
         match self {
-            Self::Sqlite(store) => store.append(event),
+            Self::Sqlite(store) => {
+                let _ = guard;
+                store.append(event)
+            }
             #[cfg(feature = "mysql-storage")]
             Self::Mysql(store) => store.append_guarded(event, guard),
         }
@@ -331,6 +334,8 @@ mod mysql {
     };
     use tokio::runtime::Handle;
 
+    type OwnedVisitCandidates = (u64, Vec<([u8; 32], bool)>);
+
     #[derive(Default)]
     struct ControlVerification {
         failures: u64,
@@ -544,7 +549,7 @@ mod mysql {
         pub fn overview(&self) -> Result<Value> {
             self.block_verifying_audit(self.store.overview())
         }
-        pub(crate) fn owned_visit_candidates(&self) -> Result<(u64, Vec<([u8; 32], bool)>)> {
+        pub(crate) fn owned_visit_candidates(&self) -> Result<OwnedVisitCandidates> {
             self.block_verifying_audit(self.store.owned_visit_candidates())
         }
         pub(crate) fn owned_authenticate_local_digest(

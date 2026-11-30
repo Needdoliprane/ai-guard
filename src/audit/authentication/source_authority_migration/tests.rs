@@ -301,7 +301,6 @@ fn v5_requires_exact_source_epoch_and_current_incarnation() {
         f.audit.verify_owned(&access).is_ok(),
         "foreign access must not latch the healthy source"
     );
-    drop(access);
     drop(reader);
     let epoch = f.owner.try_write_epoch().unwrap();
     let b = binding();
@@ -816,7 +815,6 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
         .unwrap();
     let access = AuthenticationSourceAccess::write(&epoch, &fixture.source).unwrap();
     let before = fixture.audit.verify_owned(&access).unwrap();
-    drop(access);
     drop(fixture.audit);
 
     let startup = AuthenticationAudit::open_review_startup(
@@ -837,7 +835,6 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
     let audit = startup.retain(&epoch, &fixture.source).unwrap();
     let access = AuthenticationSourceAccess::write(&epoch, &fixture.source).unwrap();
     assert_eq!(audit.verify_owned(&access).unwrap(), before);
-    drop(access);
     audit
         .append_typed_owned(
             &epoch,
@@ -857,7 +854,6 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
         before.records + 1
     );
     assert_eq!(audit.format_version_owned(&access).unwrap(), 5);
-    drop(access);
     drop(epoch);
     drop(audit);
 

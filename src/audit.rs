@@ -199,17 +199,6 @@ mod human_workers;
 pub(crate) mod identity;
 mod kubernetes_admission;
 pub(crate) mod kubernetes_session;
-/// Temporary 4-line stub solely for Wave 3-A's untouched
-/// `src/audit/kubernetes_session/mutations.rs:244`; legacy session preparation
-/// was deleted in V1 and no session is ever legacy-fenced.
-pub(crate) mod legacy_session_prepare {
-    pub(super) fn session_is_fenced(
-        _db: &rusqlite::Connection,
-        _session: uuid::Uuid,
-    ) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-}
 mod metadata;
 pub(crate) mod owned_session_stop;
 mod review_access;
@@ -218,6 +207,7 @@ mod review_binding;
 mod review_startup;
 pub(crate) mod session_message;
 pub(crate) mod session_prepare;
+pub(crate) use broker_registry::OwnedEgressChannelOpen;
 pub(crate) use kubernetes_admission::{
     ConfirmedKubernetesCreateResult, FreshKubernetesCreateClaimCommit,
     KubernetesCreateAuthorization, PreparedRecovery,
@@ -584,7 +574,6 @@ fn schema_objects(
     version: i64,
     retention: bool,
     prepare: bool,
-    historical_prepare: Option<session_prepare::catalog::HistoricalCatalog>,
 ) -> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> {
     // Format14 inherits the complete, closed13 profile. Its extensions are
     // explicit; no future version can inherit it by a range comparison.
@@ -604,15 +593,9 @@ fn schema_objects(
         // The retention ledger exists exactly when its chain marker does.
         .chain(retention::ledger::SCHEMA.iter().filter(move |_| retention))
         // The preparation tables exist exactly when their chain marker does.
-        .chain(session_prepare::SCHEMA.iter().filter(move |(_, name, _)| {
-            prepare && session_prepare::catalog::includes_prepare_table(historical_prepare, name)
-        }))
+        .chain(session_prepare::SCHEMA.iter().filter(move |_| prepare))
         // The conversation/message tables share the same capability marker.
-        .chain(
-            session_message::SCHEMA
-                .iter()
-                .filter(move |_| prepare && historical_prepare.is_none()),
-        )
+        .chain(session_message::SCHEMA.iter().filter(move |_| prepare))
 }
 
 fn inherited_schema_objects(
@@ -732,20 +715,11 @@ fn validate_schema(db: &Connection, allow_initialization: bool) -> anyhow::Resul
             allow_initialization,
         }
     };
-    validate_schema_for(db, admission).map(|(empty, _)| empty)
-}
-
-/// The in-place identity writer and its backup can inspect a known historical
-/// catalog. Normal service startup and other migrations use the current one.
-fn validate_in_place_identity_schema(
-    db: &Connection,
-) -> anyhow::Result<Option<session_prepare::catalog::HistoricalCatalog>> {
-    validate_schema_for(db, CatalogAdmission::HistoricalIdentity).map(|(_, historical)| historical)
+    validate_schema_for(db, admission)
 }
 
 enum CatalogAdmission {
     Ordinary { allow_initialization: bool },
-    HistoricalIdentity,
     Native16,
 }
 
@@ -768,10 +742,7 @@ fn validate_checked_schema(
     Ok(())
 }
 
-fn validate_schema_for(
-    db: &Connection,
-    admission: CatalogAdmission,
-) -> anyhow::Result<(bool, Option<session_prepare::catalog::HistoricalCatalog>)> {
+fn validate_schema_for(db: &Connection, admission: CatalogAdmission) -> anyhow::Result<bool> {
     let actual_version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if actual_version == 0
         && matches!(
@@ -787,9 +758,8 @@ fn validate_schema_for(
             |row| row.get(0),
         )?;
         anyhow::ensure!(empty, "unversioned audit schema is not empty");
-        return Ok((true, None));
+        return Ok(true);
     }
-    let allow_historical_prepare = matches!(admission, CatalogAdmission::HistoricalIdentity);
     let native16 = matches!(admission, CatalogAdmission::Native16);
     let (version, extension, extension_indexes) = if native16 {
         anyhow::ensure!(actual_version == 16, "expected audit schema version 16");
@@ -841,15 +811,6 @@ fn validate_schema_for(
             "native tenant session preparation marker is missing"
         );
     }
-    let historical_prepare = if prepare && allow_historical_prepare {
-        session_prepare::catalog::historical_shape(|table| {
-            objects
-                .iter()
-                .any(|(kind, name, _, _)| kind == "table" && name == table)
-        })
-    } else {
-        None
-    };
     let inherited = if matches!(version, 14 | 15) {
         13
     } else {
@@ -926,18 +887,12 @@ fn validate_schema_for(
         .chain(
             session_prepare::AUTO_INDEX_COUNTS
                 .iter()
-                .filter(move |(table, _)| {
-                    prepare
-                        && session_prepare::catalog::includes_prepare_table(
-                            historical_prepare,
-                            table,
-                        )
-                }),
+                .filter(move |_| prepare),
         )
         .chain(
             session_message::AUTO_INDEX_COUNTS
                 .iter()
-                .filter(move |_| prepare && historical_prepare.is_none()),
+                .filter(move |_| prepare),
         )
         .chain(effect_indexes.iter())
         .chain(extension_indexes.iter())
@@ -946,10 +901,8 @@ fn validate_schema_for(
             (1..=*count).map(move |ordinal| (format!("sqlite_autoindex_{table}_{ordinal}"), *table))
         })
         .collect::<Vec<_>>();
-    let inherited_objects = || {
-        schema_objects(version, retention, prepare, historical_prepare)
-            .chain(effect_capability.iter())
-    };
+    let inherited_objects =
+        || schema_objects(version, retention, prepare).chain(effect_capability.iter());
     let normalize_inherited: fn(&str) -> String = if native16 {
         normalized_native16_inherited_schema
     } else {
@@ -1053,13 +1006,13 @@ fn validate_schema_for(
     human_brokers::validate_capability(db, version)?;
     human_workers::validate_capability(db, version)?;
     human_rights::validate_capability(db, version)?;
-    session_prepare::validate_capability(db, version, historical_prepare)?;
+    session_prepare::validate_capability(db, version)?;
     // Old profiles, including audit-only1, must never contain a future
     // reserved egress family. Exact15's complete replay runs under control.
     if version != 15 {
         egress::validate(db)?;
     }
-    Ok((false, historical_prepare))
+    Ok(false)
 }
 
 fn row_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredEvent> {

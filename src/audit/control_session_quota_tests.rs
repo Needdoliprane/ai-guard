@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     audit::kubernetes_admission_state_tests::Fixture,
-    control::{kubernetes_session::*, *},
+    control::kubernetes_session::*,
     provider::{
         AuthMode, ChoiceSource, ClientKind, ClientTransport, ProviderChoiceProvenanceV1,
         ProviderResolutionV1,

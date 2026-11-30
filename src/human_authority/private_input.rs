@@ -210,7 +210,7 @@ mod tests {
         ] {
             assert!(decode_closed::<Closed>(bytes, 128, 2).is_err());
         }
-        assert!(decode_closed::<Closed>(&vec![b' '; 129], 128, 2).is_err());
+        assert!(decode_closed::<Closed>(&[b' '; 129], 128, 2).is_err());
         let aliases=br#"{"source_profiles":{"abcdef00-0000-4000-8000-000000000001":{},"ABCDEF00-0000-4000-8000-000000000001":{}}}"#;
         assert!(decode_closed::<serde_json::Value>(aliases, 1024, 515).is_err());
     }

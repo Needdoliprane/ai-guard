@@ -171,15 +171,6 @@ impl PrearmedStartControl {
             native_release,
         }
     }
-    /// Keep the original job generation through the final check and the
-    /// actual local spawn. The guard must not re-enter this generation gate.
-    pub(crate) fn with_generation_fence(
-        self,
-        generation: &CancelGeneration,
-        expected: u64,
-    ) -> Self {
-        self.with_generation_fence_diagnosis(generation, expected, None)
-    }
 
     /// Preserve the enforcer's typed refusal and the precedence of published STOP.
     pub(crate) fn with_generation_fence_diagnosis(
@@ -489,25 +480,9 @@ impl ContainerSpec {
         );
         Ok(())
     }
-    pub(crate) fn is_read_only_workspace(&self) -> bool {
-        self.read_only_workspace
-    }
-    pub(crate) fn has_managed_names(&self, name: &str, volume: &str) -> bool {
-        self.managed_names
-            .as_ref()
-            .is_some_and(|saved| saved.0 == name && saved.1 == volume)
-    }
-    pub(crate) fn has_no_runtime_credentials_or_egress(&self) -> bool {
-        self.secret_env_file.is_none()
-            && self.egress_proxy_port.is_none()
-            && self.held_bootstrap.is_none()
-            && self.terminal_secrets.0.is_empty()
-    }
-    pub(crate) fn security_preset(&self) -> crate::control::SecurityPresetV1 {
-        self.security_preset
-    }
     /// Restrict a named ImportVerification helper to reading its retained
     /// workspace volume. This does not grant permission to create or start it.
+    #[cfg(test)]
     pub(crate) fn with_read_only_workspace_volume(mut self) -> Result<Self> {
         ensure!(
             matches!(self.purpose, ContainerPurpose::ImportVerification)

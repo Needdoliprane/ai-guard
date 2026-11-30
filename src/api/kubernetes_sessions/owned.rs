@@ -63,7 +63,7 @@ struct Admitted {
 /// complete target: this nested handler sees the path without its `/api/v1`
 /// prefix and never classifies it again. A request without them never
 /// reaches a session entry.
-async fn admit(operation: Operation, request: Request) -> Result<Admitted, Response> {
+async fn admit(operation: Operation, request: Request) -> Result<Admitted, Box<Response>> {
     let (parts, body) = request.into_parts();
     let work = parts
         .extensions
@@ -78,19 +78,19 @@ async fn admit(operation: Operation, request: Request) -> Result<Admitted, Respo
         parts.uri.path(),
     );
     let (Some(work), Admission::Admitted { reservation_id }) = (work, admission) else {
-        return Err(human_sources::unavailable().into_response());
+        return Err(Box::new(human_sources::unavailable().into_response()));
     };
     if parts.headers.get_all(header::ORIGIN).iter().count() > 1
         || parts.headers.get_all("sec-fetch-site").iter().count() > 1
     {
-        return Err(refusal(Code::Forbidden).into_response());
+        return Err(Box::new(refusal(Code::Forbidden).into_response()));
     }
     let body = to_bytes(body, operation.request_limit())
         .await
-        .map_err(|_| invalid().into_response())?
+        .map_err(|_| Box::new(invalid().into_response()))?
         .to_vec();
     if operation.request_limit() == 0 && !body.is_empty() {
-        return Err(invalid().into_response());
+        return Err(Box::new(invalid().into_response()));
     }
     Ok(Admitted {
         work,
@@ -149,16 +149,18 @@ fn admission(
 fn input<T: DeserializeOwned + Serialize>(
     admitted: &Admitted,
     headers_json: bool,
-) -> Result<T, Response> {
+) -> Result<T, Box<Response>> {
     if !headers_json {
-        return Err(invalid().into_response());
+        return Err(Box::new(invalid().into_response()));
     }
-    let value =
-        crate::json::decode_unique(&admitted.body, 64).map_err(|_| invalid().into_response())?;
-    let parsed: T = serde_json::from_value(value).map_err(|_| invalid().into_response())?;
-    let screened = serde_json::to_value(&parsed).map_err(|_| invalid().into_response())?;
+    let value = crate::json::decode_unique(&admitted.body, 64)
+        .map_err(|_| Box::new(invalid().into_response()))?;
+    let parsed: T =
+        serde_json::from_value(value).map_err(|_| Box::new(invalid().into_response()))?;
+    let screened =
+        serde_json::to_value(&parsed).map_err(|_| Box::new(invalid().into_response()))?;
     if admitted.work.redactor().value_unclipped(&screened) != screened {
-        return Err(invalid().into_response());
+        return Err(Box::new(invalid().into_response()));
     }
     Ok(parsed)
 }
@@ -235,11 +237,11 @@ where
     }
 }
 
-fn reservation(admitted: &Admitted) -> Result<String, Response> {
+fn reservation(admitted: &Admitted) -> Result<String, Box<Response>> {
     admitted
         .reservation_id
         .clone()
-        .ok_or_else(|| invalid().into_response())
+        .ok_or_else(|| Box::new(invalid().into_response()))
 }
 
 fn policy_denied() -> anyhow::Error {
@@ -249,7 +251,7 @@ fn policy_denied() -> anyhow::Error {
 async fn protocol(request: Request) -> Response {
     let admitted = match admit(Operation::Protocol, request).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     serve(
         admitted,
@@ -273,11 +275,11 @@ async fn reserve(request: Request) -> Response {
     let json = json_content(&request);
     let admitted = match admit(Operation::Reserve, request).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let intent: KubernetesSessionReservationIntentV2 = match input(&admitted, json) {
         Ok(intent) => intent,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     serve(
         admitted,
@@ -303,11 +305,11 @@ async fn reserve(request: Request) -> Response {
 async fn observe(request: Request) -> Response {
     let admitted = match admit(Operation::Observe, request).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let id = match reservation(&admitted) {
         Ok(id) => id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     serve(
         admitted,
@@ -322,15 +324,15 @@ async fn confirm(request: Request) -> Response {
     let json = json_content(&request);
     let admitted = match admit(Operation::Confirm, request).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let id = match reservation(&admitted) {
         Ok(id) => id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let confirmation: SessionConfirmationRequestV2 = match input(&admitted, json) {
         Ok(confirmation) => confirmation,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if confirmation.validate().is_err() {
         return invalid().into_response();
@@ -360,15 +362,15 @@ async fn claim_effect(request: Request) -> Response {
     let json = json_content(&request);
     let admitted = match admit(Operation::ClaimEffect, request).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let id = match reservation(&admitted) {
         Ok(id) => id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let effect: KubernetesSessionEffectRequestV2 = match input(&admitted, json) {
         Ok(effect) => effect,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if effect.validate().is_err() || effect.reservation_id != id {
         return invalid().into_response();
@@ -397,11 +399,11 @@ async fn claim_effect(request: Request) -> Response {
 async fn effect_state(request: Request) -> Response {
     let admitted = match admit(Operation::EffectState, request).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let id = match reservation(&admitted) {
         Ok(id) => id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     serve(
         admitted,
@@ -416,15 +418,15 @@ async fn effect_result(request: Request) -> Response {
     let json = json_content(&request);
     let admitted = match admit(Operation::EffectResult, request).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let id = match reservation(&admitted) {
         Ok(id) => id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let result: KubernetesSessionEffectResultV2 = match input(&admitted, json) {
         Ok(result) => result,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if result.validate().is_err() || result.reservation_id != id {
         return invalid().into_response();
@@ -442,15 +444,15 @@ async fn terminal(request: Request) -> Response {
     let json = json_content(&request);
     let admitted = match admit(Operation::Terminal, request).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let id = match reservation(&admitted) {
         Ok(id) => id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let terminal: KubernetesSessionTerminalV2 = match input(&admitted, json) {
         Ok(terminal) => terminal,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if terminal.validate().is_err() || terminal.reservation_id != id {
         return invalid().into_response();
@@ -468,15 +470,15 @@ async fn settle(request: Request) -> Response {
     let json = json_content(&request);
     let admitted = match admit(Operation::Settle, request).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let id = match reservation(&admitted) {
         Ok(id) => id,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let settlement: KubernetesSessionSettlementV2 = match input(&admitted, json) {
         Ok(settlement) => settlement,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if settlement.validate().is_err() || settlement.reservation_id != id {
         return invalid().into_response();

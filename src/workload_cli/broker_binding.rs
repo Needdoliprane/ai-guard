@@ -25,74 +25,6 @@ pub(crate) struct RetainedWorkerBinding {
     endpoint: RelayEndpointV1,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    use uuid::Uuid;
-    #[test]
-    fn readonly_issued_origin_equates_root_slash_without_accepting_another_origin() {
-        let temporary = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
-            .unwrap();
-        let root = crate::control_fs::Directory::open_existing(temporary.path()).unwrap();
-        let scope = JournalScopeV1::new(
-            Uuid::from_u128(1),
-            "tenant-a",
-            "http://127.0.0.1:9",
-            Uuid::from_u128(2),
-            "fixture",
-        )
-        .unwrap();
-        let slash = JournalScopeV1::new(
-            Uuid::from_u128(1),
-            "tenant-a",
-            "http://127.0.0.1:9/",
-            Uuid::from_u128(2),
-            "fixture",
-        )
-        .unwrap();
-        let endpoint = RelayEndpointV1 {
-            worker_id: Uuid::from_u128(3).to_string(),
-            attempt_id: Uuid::from_u128(4).to_string(),
-            generation: 1,
-        };
-        let path = fixtures::issued_operation(&root, "issued", &scope, &endpoint);
-        let binding = RetainedWorkerBinding::open(&path, &scope).unwrap();
-        assert_eq!(binding.endpoint(), &endpoint);
-        binding.require_scope(&slash).unwrap();
-        let other = JournalScopeV1::new(
-            Uuid::from_u128(1),
-            "tenant-a",
-            "http://127.0.0.1:10",
-            Uuid::from_u128(2),
-            "fixture",
-        )
-        .unwrap();
-        assert!(matches!(
-            binding.require_scope(&other),
-            Err(Error::ScopeMismatch)
-        ));
-        for invalid in [
-            "http://127.0.0.1:9/path",
-            "http://127.0.0.1:9/?q=x",
-            "http://127.0.0.1:9/#x",
-            "http://user@127.0.0.1:9/",
-        ] {
-            assert!(
-                JournalScopeV1::new(
-                    Uuid::from_u128(1),
-                    "tenant-a",
-                    invalid,
-                    Uuid::from_u128(2),
-                    "fixture"
-                )
-                .is_err()
-            );
-        }
-    }
-}
 impl RetainedWorkerBinding {
     pub(crate) fn open(path: &Path, scope: &JournalScopeV1) -> Result<Self> {
         let normalized = crate::control_fs::absolute_path(path).map_err(|_| Error::UnsafeState)?;
@@ -205,5 +137,74 @@ impl RetainedWorkerBinding {
             gateway_trust,
         )
         .map_err(|_| Error::UnsafeState)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use uuid::Uuid;
+    #[test]
+    fn readonly_issued_origin_equates_root_slash_without_accepting_another_origin() {
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root = crate::control_fs::Directory::open_existing(temporary.path()).unwrap();
+        let scope = JournalScopeV1::new(
+            Uuid::from_u128(1),
+            "tenant-a",
+            "http://127.0.0.1:9",
+            Uuid::from_u128(2),
+            "fixture",
+        )
+        .unwrap();
+        let slash = JournalScopeV1::new(
+            Uuid::from_u128(1),
+            "tenant-a",
+            "http://127.0.0.1:9/",
+            Uuid::from_u128(2),
+            "fixture",
+        )
+        .unwrap();
+        let endpoint = RelayEndpointV1 {
+            worker_id: Uuid::from_u128(3).to_string(),
+            attempt_id: Uuid::from_u128(4).to_string(),
+            generation: 1,
+        };
+        let path = fixtures::issued_operation(&root, "issued", &scope, &endpoint);
+        let binding = RetainedWorkerBinding::open(&path, &scope).unwrap();
+        assert_eq!(binding.endpoint(), &endpoint);
+        binding.require_scope(&slash).unwrap();
+        let other = JournalScopeV1::new(
+            Uuid::from_u128(1),
+            "tenant-a",
+            "http://127.0.0.1:10",
+            Uuid::from_u128(2),
+            "fixture",
+        )
+        .unwrap();
+        assert!(matches!(
+            binding.require_scope(&other),
+            Err(Error::ScopeMismatch)
+        ));
+        for invalid in [
+            "http://127.0.0.1:9/path",
+            "http://127.0.0.1:9/?q=x",
+            "http://127.0.0.1:9/#x",
+            "http://user@127.0.0.1:9/",
+        ] {
+            assert!(
+                JournalScopeV1::new(
+                    Uuid::from_u128(1),
+                    "tenant-a",
+                    invalid,
+                    Uuid::from_u128(2),
+                    "fixture"
+                )
+                .is_err()
+            );
+        }
     }
 }

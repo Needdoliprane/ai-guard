@@ -39,6 +39,7 @@ pub(crate) struct OwnedKubernetesSessionTargetV2 {
 }
 
 impl OwnedKubernetesSessionOperationV2 {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 9] = [
         Self::Protocol,
         Self::Reserve,

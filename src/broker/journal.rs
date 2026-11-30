@@ -199,12 +199,12 @@ pub(in crate::broker) mod cost_measurement {
     static ACTIVE_TOKEN: AtomicU64 = AtomicU64::new(0);
     static MISSED_HOOKS: AtomicU64 = AtomicU64::new(0);
     fn add(counter: &AtomicU64, amount: u64) {
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             Some(value.saturating_add(amount))
         });
     }
     fn decrement(counter: &AtomicU64) {
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             Some(value.saturating_sub(1))
         });
     }
@@ -277,7 +277,7 @@ pub(in crate::broker) mod cost_measurement {
                 return Err(ProbeError::AlreadyActive);
             }
             let token = NEXT
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                     value.checked_add(1)
                 })
                 .map_err(|_| ProbeError::TokenExhausted)?;

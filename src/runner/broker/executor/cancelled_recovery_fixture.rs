@@ -288,12 +288,14 @@ impl RecoveryFixture {
                     &execution,
                     &worker,
                     &authority,
-                    accepted.intent_hash(),
-                    HelperPurposeV1::Import,
-                    HelperPermissionV1::Admission {
-                        receipt: admission_receipt,
+                    SeedHelperSpec {
+                        intent: accepted.intent_hash(),
+                        purpose: HelperPurposeV1::Import,
+                        permission: HelperPermissionV1::Admission {
+                            receipt: admission_receipt,
+                        },
+                        verification: None,
                     },
-                    None,
                     original.as_mut(),
                 )
             }))
@@ -304,19 +306,27 @@ impl RecoveryFixture {
                     &execution,
                     &worker,
                     &authority,
-                    accepted.intent_hash(),
-                    HelperPurposeV1::ImportVerification,
-                    HelperPermissionV1::ImportVerification {
-                        import_helper_id: import.to_string(),
-                        import_arm,
-                        import_terminal,
-                        manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+                    SeedHelperSpec {
+                        intent: accepted.intent_hash(),
+                        purpose: HelperPurposeV1::ImportVerification,
+                        permission: HelperPermissionV1::ImportVerification {
+                            import_helper_id: import.to_string(),
+                            import_arm,
+                            import_terminal,
+                            manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+                        },
+                        verification: Some(ImportVerificationReportV1 {
+                            import_helper_id: import.to_string(),
+                            expected_manifest_digest: worker
+                                .launch
+                                .workspace_manifest_digest
+                                .clone(),
+                            observed_manifest_digest: worker
+                                .launch
+                                .workspace_manifest_digest
+                                .clone(),
+                        }),
                     },
-                    Some(ImportVerificationReportV1 {
-                        import_helper_id: import.to_string(),
-                        expected_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
-                        observed_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
-                    }),
                     original.as_mut(),
                 )
             }))
@@ -1141,13 +1151,13 @@ impl RecoveryFixture {
         match self.base.journal().load(self.operation) {
             Ok(Some(job)) => {
                 journal_load = "present";
-                if let Ok(private) = serde_json::to_value(job.checkpoint()) {
-                    if let Some(managed) = private.get("managed").and_then(Value::as_object) {
-                        managed_output_event =
-                            managed.get("output_event").map(|event| !event.is_null());
-                        managed_output_acknowledged =
-                            managed.get("output_acknowledged").and_then(Value::as_bool);
-                    }
+                if let Ok(private) = serde_json::to_value(job.checkpoint())
+                    && let Some(managed) = private.get("managed").and_then(Value::as_object)
+                {
+                    managed_output_event =
+                        managed.get("output_event").map(|event| !event.is_null());
+                    managed_output_acknowledged =
+                        managed.get("output_acknowledged").and_then(Value::as_bool);
                 }
                 match job.broker_checkpoint_v4() {
                     Some(checkpoint) => {
@@ -1614,26 +1624,6 @@ impl RunningColdRecoverySeed {
 
     pub(crate) fn store(&self) -> &crate::audit::Store {
         &self.base.store
-    }
-
-    pub(crate) fn worker_get_count(&self) -> usize {
-        self.base.worker_gets.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn post_count(&self) -> usize {
-        self.base.posts.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn arm_transition_response_cut_for_test(&self) {
-        self.base
-            .drop_next_worker_transition_response
-            .store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn transition_response_cut_pending_for_test(&self) -> bool {
-        self.base
-            .drop_next_worker_transition_response
-            .load(Ordering::SeqCst)
     }
 }
 
@@ -2206,16 +2196,26 @@ impl OriginalSeed {
     }
 }
 
+struct SeedHelperSpec<'a> {
+    intent: &'a str,
+    purpose: HelperPurposeV1,
+    permission: HelperPermissionV1,
+    verification: Option<ImportVerificationReportV1>,
+}
+
 async fn seed_helper(
     execution: &Execution<'_>,
     worker: &WorkerV1,
     authority: &RuntimeAuthority,
-    intent: &str,
-    purpose: HelperPurposeV1,
-    permission: HelperPermissionV1,
-    verification: Option<ImportVerificationReportV1>,
+    spec: SeedHelperSpec<'_>,
     original: Option<&mut OriginalSeed>,
 ) -> Result<(Uuid, ArmReceiptV1, MutationReceiptV1)> {
+    let SeedHelperSpec {
+        intent,
+        purpose,
+        permission,
+        verification,
+    } = spec;
     let helper = Uuid::new_v4();
     let policy = helper_execution_policy_v1(worker, purpose, helper)?;
     execution

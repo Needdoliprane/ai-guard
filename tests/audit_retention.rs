@@ -95,7 +95,7 @@ fn code_of(error: &anyhow::Error) -> Option<&'static str> {
 }
 
 fn activity(store: &Store, index: usize) -> anyhow::Result<()> {
-    let mut event = Event::new(if index % 3 == 0 {
+    let mut event = Event::new(if index.is_multiple_of(3) {
         "agent.started"
     } else {
         "command.requested"
@@ -408,7 +408,9 @@ fn a_full_store_recovers_capacity_and_verifies_end_to_end() {
     assert_eq!(ledger.archived_through_seq, planned.plan.last_seq);
     assert_eq!(ledger.reclaimed_events, planned.plan.reclaimed_events);
 
-    let verified = store.verify_audit_archives(&[archive_1.clone()]).unwrap();
+    let verified = store
+        .verify_audit_archives(std::slice::from_ref(&archive_1))
+        .unwrap();
     assert_eq!(verified.verdict, "verified", "{:?}", verified.failure);
     assert_eq!(verified.segments_verified, 1);
     let missing = store.verify_audit_archives(&[]).unwrap();

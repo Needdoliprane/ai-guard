@@ -257,8 +257,7 @@ async fn changed_reservation_and_wrong_broker_cannot_overwrite_the_original() {
     let error = case
         .store
         .mutate_broker_grant(&grant)
-        .err()
-        .expect("authority reassignment must conflict");
+        .expect_err("authority reassignment must conflict");
     assert_eq!(
         error.downcast_ref::<crate::broker_registry::BrokerRegistryFailureV1>(),
         Some(&crate::broker_registry::BrokerRegistryFailureV1::Conflict)

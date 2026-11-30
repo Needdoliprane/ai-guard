@@ -127,7 +127,7 @@ impl NativeStore15 {
         let epoch = self.owner().try_read_epoch().unwrap();
         let access = HumanSourceAccess::read(&epoch, &self.source).unwrap();
         self.store()
-            .with_modern_read(&access, |tx| human_modern::discovery_generation(tx))
+            .with_modern_read(&access, human_modern::discovery_generation)
             .unwrap()
     }
 
@@ -245,8 +245,11 @@ impl NativeStore15 {
         let expected = self.discovery_generation();
         let epoch = self.owner().try_write_epoch()?;
         let (prepared, _) = self.store().modern_session_launch_prepare_guarded(
-            &epoch,
-            &self.source,
+            crate::audit::session_prepare::OwnedSessionWrite {
+                epoch: &epoch,
+                source: &self.source,
+                expected,
+            },
             scope,
             &SessionLaunchPrepareRequestV1 {
                 version: 1,
@@ -255,7 +258,6 @@ impl NativeStore15 {
                 expected_target_revision: 1,
                 expires_at: FUTURE_DEADLINE.into(),
             },
-            expected,
             initiator,
             &|| Ok(()),
         )?;
@@ -263,8 +265,11 @@ impl NativeStore15 {
         let expected = self.discovery_generation();
         let epoch = self.owner().try_write_epoch()?;
         let (launched, _) = self.store().modern_session_launch_guarded(
-            &epoch,
-            &self.source,
+            crate::audit::session_prepare::OwnedSessionWrite {
+                epoch: &epoch,
+                source: &self.source,
+                expected,
+            },
             scope,
             &SessionLaunchRequestV1 {
                 version: 1,
@@ -274,7 +279,6 @@ impl NativeStore15 {
                 preparation_operation_id: prepared.operation_id,
                 preparation_input_hash: prepared.input_hash,
             },
-            expected,
             initiator,
             &|| Ok(()),
         )?;
@@ -540,28 +544,29 @@ fn oidc_prepare_requires_not_after_deadline() -> anyhow::Result<()> {
     let refused = {
         let expected = native.discovery_generation();
         let epoch = native.owner().try_write_epoch()?;
-        native
-            .store()
-            .modern_session_launch_prepare_guarded(
-                &epoch,
-                &native.source,
-                &scope,
-                &SessionLaunchPrepareRequestV1 {
-                    version: 1,
-                    operation_id: Uuid::new_v4(),
-                    launch_target_id: target_id,
-                    expected_target_revision: 1,
-                    expires_at: FUTURE_DEADLINE.into(),
-                },
+        let Err(refused) = native.store().modern_session_launch_prepare_guarded(
+            crate::audit::session_prepare::OwnedSessionWrite {
+                epoch: &epoch,
+                source: &native.source,
                 expected,
-                &LaunchInitiator {
-                    oidc_session: Some(session),
-                    not_after: None,
-                },
-                &|| Ok(()),
-            )
-            .err()
-            .expect("OIDC prepare without not_after must be refused")
+            },
+            &scope,
+            &SessionLaunchPrepareRequestV1 {
+                version: 1,
+                operation_id: Uuid::new_v4(),
+                launch_target_id: target_id,
+                expected_target_revision: 1,
+                expires_at: FUTURE_DEADLINE.into(),
+            },
+            &LaunchInitiator {
+                oidc_session: Some(session),
+                not_after: None,
+            },
+            &|| Ok(()),
+        ) else {
+            panic!("OIDC prepare without not_after must be refused");
+        };
+        refused
     };
     assert_eq!(
         refused.downcast_ref::<IdentityFailureV1>(),
@@ -575,8 +580,11 @@ fn oidc_prepare_requires_not_after_deadline() -> anyhow::Result<()> {
         let expected = native.discovery_generation();
         let epoch = native.owner().try_write_epoch()?;
         native.store().modern_session_launch_prepare_guarded(
-            &epoch,
-            &native.source,
+            crate::audit::session_prepare::OwnedSessionWrite {
+                epoch: &epoch,
+                source: &native.source,
+                expected,
+            },
             &scope,
             &SessionLaunchPrepareRequestV1 {
                 version: 1,
@@ -585,7 +593,6 @@ fn oidc_prepare_requires_not_after_deadline() -> anyhow::Result<()> {
                 expected_target_revision: 1,
                 expires_at: FUTURE_DEADLINE.into(),
             },
-            expected,
             &LaunchInitiator {
                 oidc_session: Some(session),
                 not_after: Some(limit),

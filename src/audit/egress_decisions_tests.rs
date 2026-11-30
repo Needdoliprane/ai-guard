@@ -2,26 +2,17 @@
 //! Workers are driven to Running through the real typed transitions of the
 //! shared software fixture; their runtime facts stay synthetic.
 use super::*;
+use crate::test_support::relay_admission_fixture as software_workers;
 use crate::{
     control::{egress_decision::*, *},
-    model::{CommandSpec, DecisionRequest},
+    model::DecisionRequest,
     policy::{self, Policy},
     redaction::Redactor,
-    relay::RelayEndpointV1,
-    workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
 };
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::json;
 use std::path::Path;
 use uuid::Uuid;
 
-#[allow(dead_code)]
-#[path = "../../tests/support/relay_admission_fixture.rs"]
-mod software_workers;
-
-const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const NOW: i64 = 1_800_000_000_000;
 
 /// A real observe-profile admission launched with broker egress.

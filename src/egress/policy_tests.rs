@@ -284,7 +284,13 @@ fn policy_digest_is_canonical_and_binds_revision_validity_destinations_and_limit
             &[a.clone(), b.clone()],
             PolicyLimits::default(),
         ),
-        EgressPolicyV1::new(1, 100, 200, &[a.clone()], PolicyLimits::default()),
+        EgressPolicyV1::new(
+            1,
+            100,
+            200,
+            std::slice::from_ref(&a),
+            PolicyLimits::default(),
+        ),
         EgressPolicyV1::new(
             1,
             100,

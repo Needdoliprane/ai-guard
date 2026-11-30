@@ -1,15 +1,14 @@
 //! Store/HTTP/private-journal consumer regressions. Runtime facts are synthetic.
 //! The post-terminal helper is real; its verified-job/service wrapper is not qualified here.
 use super::*;
+use crate::test_support::relay_admission_fixture as store_fixture;
 use crate::{
     api::{GatewayState, TenantGateway, gateway_router},
     audit::Store,
     broker::{clock::ClockResult, relay_owner::journal::ChannelJournal},
     control::*,
-    model::{CommandSpec, DecisionRequest},
-    policy::{self, Policy},
+    policy::Policy,
     redaction::Redactor,
-    workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
 };
 use axum::{
     Router,
@@ -21,20 +20,12 @@ use axum::{
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::atomic::{AtomicBool, AtomicUsize},
 };
 use tokio::sync::oneshot;
-
-#[path = "../../../../../tests/support/relay_admission_fixture.rs"]
-mod store_fixture;
-
-const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 // Public fixture material only; no host credential or provider is read.
 const RUNNER: &str = "history-consumer-runner-public-fixture-0000000000000000";
 const VIEWER: &str = "history-consumer-viewer-public-fixture-0000000000000000";

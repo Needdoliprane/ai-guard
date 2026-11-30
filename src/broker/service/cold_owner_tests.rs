@@ -147,10 +147,10 @@ async fn retained_owner_submits_first_real_receipt_when_stopping_before_second_p
         let first = events
             .into_iter()
             .find(|stored| stored.event.id == first_id.to_string());
-        if service.stopping.load(Ordering::SeqCst) {
-            if let Some(event) = first {
-                break event;
-            }
+        if service.stopping.load(Ordering::SeqCst)
+            && let Some(event) = first
+        {
+            break event;
         }
         assert!(
             Instant::now() < deadline,

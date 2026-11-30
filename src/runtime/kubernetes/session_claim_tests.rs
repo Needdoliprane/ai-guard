@@ -215,7 +215,8 @@ async fn create_posts_the_exact_claim_once_and_a_validated_201_yields_its_uid() 
 
 #[tokio::test]
 async fn every_unproven_answer_keeps_ownership_unknown_without_a_second_post() {
-    let cases: Vec<(&str, Box<dyn Fn(&PeerRequest) -> PeerReply + Send>)> = vec![
+    type PeerReplyHandler = Box<dyn Fn(&PeerRequest) -> PeerReply + Send>;
+    let cases: Vec<(&str, PeerReplyHandler)> = vec![
         (
             "already exists",
             Box::new(|_: &PeerRequest| PeerReply::json(409, &json!({"kind":"Status","code":409}))),

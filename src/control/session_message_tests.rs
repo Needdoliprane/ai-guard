@@ -384,10 +384,10 @@ fn next_json(child: &mut StdioConversation) -> Value {
         let line = child
             .read_line(deadline)
             .expect("a frame within the deadline");
-        if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
-            if value.is_object() {
-                return value;
-            }
+        if let Ok(value) = serde_json::from_str::<Value>(line.trim())
+            && value.is_object()
+        {
+            return value;
         }
     }
 }

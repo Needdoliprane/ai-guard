@@ -49,7 +49,6 @@ pub(crate) enum SessionRunPhaseV2 {
     Import,
     Start,
     Running,
-    Ending,
 }
 
 /// How the run ended, by provenance.

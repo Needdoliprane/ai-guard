@@ -2,7 +2,7 @@
 //! admission/helper/arm/start transition still uses the real typed Store.
 use super::*;
 
-pub(super) fn decision_admission(store: &Store) -> AdmissionV1 {
+pub(crate) fn decision_admission(store: &Store) -> AdmissionV1 {
     let session_id = Uuid::new_v4().to_string();
     let request = DecisionRequest {
         request_id: Uuid::new_v4().to_string(),
@@ -70,7 +70,7 @@ pub(super) fn decision_admission(store: &Store) -> AdmissionV1 {
     }
 }
 
-pub(super) fn supervised_request(admission: AdmissionV1) -> SupervisedAdmissionV1 {
+pub(crate) fn supervised_request(admission: AdmissionV1) -> SupervisedAdmissionV1 {
     let compact = Uuid::new_v4().simple().to_string();
     SupervisedAdmissionV1 {
         version: 1,
@@ -80,7 +80,7 @@ pub(super) fn supervised_request(admission: AdmissionV1) -> SupervisedAdmissionV
     }
 }
 
-pub(super) fn admit_supervised(
+pub(crate) fn admit_supervised(
     store: &Store,
     request: &SupervisedAdmissionV1,
 ) -> AdmissionResultV1 {
@@ -96,7 +96,7 @@ pub(super) fn admit_supervised(
         .unwrap()
 }
 
-pub(super) fn mutation(worker: &WorkerV1, transition: WorkerTransitionV1) -> WorkerMutationV1 {
+pub(crate) fn mutation(worker: &WorkerV1, transition: WorkerTransitionV1) -> WorkerMutationV1 {
     WorkerMutationV1 {
         version: 1,
         operation_id: Uuid::new_v4().to_string(),
@@ -107,7 +107,7 @@ pub(super) fn mutation(worker: &WorkerV1, transition: WorkerTransitionV1) -> Wor
     }
 }
 
-pub(super) fn inspection(worker: &WorkerV1) -> RuntimeInspectionV1 {
+pub(crate) fn inspection(worker: &WorkerV1) -> RuntimeInspectionV1 {
     RuntimeInspectionV1 {
         authority_id: worker.launch.authority_id.clone(),
         runtime_kind: worker.launch.runtime_kind,
@@ -125,7 +125,7 @@ pub(super) fn inspection(worker: &WorkerV1) -> RuntimeInspectionV1 {
     }
 }
 
-pub(super) fn host_clock(ns: u128) -> HostClockSampleV1 {
+pub(crate) fn host_clock(ns: u128) -> HostClockSampleV1 {
     HostClockSampleV1 {
         version: 1,
         method: HostClockMethodV1::DarwinMachContinuousV1,
@@ -135,7 +135,7 @@ pub(super) fn host_clock(ns: u128) -> HostClockSampleV1 {
     }
 }
 
-pub(super) fn worker_arm(worker: &WorkerV1, intent_hash: &str) -> ArmV1 {
+pub(crate) fn worker_arm(worker: &WorkerV1, intent_hash: &str) -> ArmV1 {
     let inspection = worker.attempt.created_inspection.clone().unwrap();
     let start = 100_000_000_000_u128;
     let timeout = worker.launch.timeout_seconds;
@@ -157,7 +157,7 @@ pub(super) fn worker_arm(worker: &WorkerV1, intent_hash: &str) -> ArmV1 {
     }
 }
 
-pub(super) fn helper_arm(
+pub(crate) fn helper_arm(
     worker: &WorkerV1,
     intent_hash: &str,
     helper_id: Uuid,
@@ -209,7 +209,7 @@ pub(super) fn helper_arm(
     }
 }
 
-pub(super) fn helper_claim(
+pub(crate) fn helper_claim(
     _arm: &ArmV1,
     receipt: &ArmReceiptV1,
     helper_id: Uuid,
@@ -224,7 +224,7 @@ pub(super) fn helper_claim(
     }
 }
 
-pub(super) fn helper_observation(
+pub(crate) fn helper_observation(
     arm: &ArmV1,
     receipt: &ArmReceiptV1,
     helper_id: Uuid,
@@ -256,7 +256,7 @@ pub(super) fn helper_observation(
     }
 }
 
-pub(super) fn parent_observation(
+pub(crate) fn parent_observation(
     worker: &WorkerV1,
     status: RuntimeStatusV1,
     running: bool,
@@ -276,7 +276,7 @@ pub(super) fn parent_observation(
     }
 }
 
-pub(super) fn fresh(directory: &Path, tenant: &str, max_events: u64) -> Store {
+pub(crate) fn fresh(directory: &Path, tenant: &str, max_events: u64) -> Store {
     let path = directory.join(format!("{tenant}.sqlite"));
     let store = Store::create_supervised_for_tenant(
         &path,
@@ -298,14 +298,14 @@ pub(super) fn fresh(directory: &Path, tenant: &str, max_events: u64) -> Store {
     store
 }
 
-pub(super) fn endpoint(worker: &WorkerV1) -> RelayEndpointV1 {
+pub(crate) fn endpoint(worker: &WorkerV1) -> RelayEndpointV1 {
     RelayEndpointV1 {
         worker_id: worker.worker_id.clone(),
         attempt_id: worker.attempt.attempt_id.clone(),
         generation: 1,
     }
 }
-pub(super) fn bind(store: &Store, worker: &WorkerV1, token: &str) -> (String, u64) {
+pub(crate) fn bind(store: &Store, worker: &WorkerV1, token: &str) -> (String, u64) {
     let credential_id = Uuid::new_v4().to_string();
     let receipt = store
         .issue_workload_binding(&WorkloadBindingIssueV1 {
@@ -324,12 +324,12 @@ pub(super) fn bind(store: &Store, worker: &WorkerV1, token: &str) -> (String, u6
         .unwrap();
     (credential_id, receipt.revision)
 }
-pub(super) fn running_now(store: &Store) -> WorkerV1 {
+pub(crate) fn running_now(store: &Store) -> WorkerV1 {
     running_from(store, decision_admission(store))
 }
 
 /// Drive a caller-built admission through the real typed transitions to Running.
-pub(super) fn running_from(store: &Store, admission: AdmissionV1) -> WorkerV1 {
+pub(crate) fn running_from(store: &Store, admission: AdmissionV1) -> WorkerV1 {
     let (_, worker, now) = claimed_from(store, admission);
     let mut observation = parent_observation(&worker, RuntimeStatusV1::Running, true, None, None);
     observation.observed_at = now.to_rfc3339();
@@ -343,7 +343,7 @@ pub(super) fn running_from(store: &Store, admission: AdmissionV1) -> WorkerV1 {
         .worker
 }
 
-pub(super) fn claimed_from(
+pub(crate) fn claimed_from(
     store: &Store,
     admission: AdmissionV1,
 ) -> (ArmedStartClaimV1, WorkerV1, chrono::DateTime<chrono::Utc>) {
@@ -352,7 +352,7 @@ pub(super) fn claimed_from(
     (claim, result.worker, now)
 }
 
-pub(super) fn armed_from(
+pub(crate) fn armed_from(
     store: &Store,
     admission: AdmissionV1,
 ) -> (ArmedStartClaimV1, WorkerV1, chrono::DateTime<chrono::Utc>) {
@@ -450,7 +450,7 @@ pub(super) fn armed_from(
     (claim, worker, now)
 }
 
-pub(super) fn request(
+pub(crate) fn request(
     store: &Store,
     worker: &WorkerV1,
     credential: &str,

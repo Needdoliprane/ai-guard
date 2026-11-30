@@ -977,6 +977,7 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn open_review_startup_for_tenant(
         path: &Path,
         tenant_id: &str,

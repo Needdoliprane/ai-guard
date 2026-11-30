@@ -2,9 +2,8 @@
 //! Attached is a separate durable observation, never inferred from a receipt.
 //! None of these descriptive values constructs an IO or quiescence authority.
 pub use super::egress_flow::{
-    BindingFactsV1, BrokerFactsV1, CloseOutcomeV1, DigestV1, EgressContextV1, EgressFlowErrorV1,
-    EventRefV1, FEATURE_CONTRACT, IdV1, PolicyPairV1, QuiescenceDescriptionV1, ResolverProfileV1,
-    SourceFactsV1, UtcTimeV1, ValidateV1, commitment,
+    BindingFactsV1, BrokerFactsV1, DigestV1, EgressContextV1, EgressFlowErrorV1, EventRefV1, IdV1,
+    PolicyPairV1, ResolverProfileV1, SourceFactsV1, ValidateV1, commitment,
 };
 pub use crate::egress::protocol::EgressCapabilityV1;
 use serde::{Deserialize, Serialize};
@@ -12,7 +11,6 @@ pub const CHANNEL_WIRE_BYTES: usize = 4_096;
 pub const CHANNEL_EVENT_BYTES: usize = 16_384;
 pub const CHANNEL_FUTURE_SLOTS: u64 = 2;
 pub const CHANNEL_RESERVED_BYTES: u64 = 32_768;
-pub const CHANNEL_MAX_GRANT_MS: u64 = 5_000;
 pub type Result<T> = std::result::Result<T, EgressFlowErrorV1>;
 fn require(ok: bool) -> Result<()> {
     if ok {
@@ -243,57 +241,6 @@ impl ChannelObservationRequestV1 {
         )
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChannelCloseRequestV1 {
-    pub version: u32,
-    pub operation_id: IdV1,
-    pub exchange_id: IdV1,
-    pub claim_operation_id: IdV1,
-    pub context_digest: DigestV1,
-    pub claim: EventRefV1,
-    pub expected_phase_revision: u64,
-    pub outcome: CloseOutcomeV1,
-    pub evidence: QuiescenceDescriptionV1,
-}
-impl ValidateV1 for ChannelCloseRequestV1 {
-    fn validate(&self) -> Result<()> {
-        require(self.version == 1)?;
-        self.claim.validate()?;
-        counter(self.expected_phase_revision, false)?;
-        encode(self)?;
-        Ok(())
-    }
-}
-impl ChannelCloseRequestV1 {
-    pub fn input_hash(&self) -> Result<DigestV1> {
-        #[derive(Serialize)]
-        struct Business<'a> {
-            version: u32,
-            operation_id: &'a IdV1,
-            claim_operation_id: &'a IdV1,
-            context_digest: &'a DigestV1,
-            claim: &'a EventRefV1,
-            expected_phase_revision: u64,
-            outcome: CloseOutcomeV1,
-            evidence: &'a QuiescenceDescriptionV1,
-        }
-        self.validate()?;
-        commitment(
-            "ai-guard/e2/channel-close-input/v1",
-            &Business {
-                version: self.version,
-                operation_id: &self.operation_id,
-                claim_operation_id: &self.claim_operation_id,
-                context_digest: &self.context_digest,
-                claim: &self.claim,
-                expected_phase_revision: self.expected_phase_revision,
-                outcome: self.outcome,
-                evidence: &self.evidence,
-            },
-        )
-    }
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelSlotV1 {
@@ -307,9 +254,6 @@ impl ChannelSlotV1 {
             Self::Close => 2,
         }
     }
-    pub fn all() -> [Self; 2] {
-        [Self::Observation, Self::Close]
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -322,75 +266,7 @@ pub enum ChannelStateV1 {
     ClosedObserved,
     ClosedUnknown,
 }
-impl ChannelStateV1 {
-    pub fn closed(self) -> bool {
-        matches!(
-            self,
-            Self::ClosedNoExec | Self::ClosedObserved | Self::ClosedUnknown
-        )
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChannelReceiptV1 {
-    pub version: u32,
-    pub operation_id: IdV1,
-    pub input_hash: DigestV1,
-    pub context_digest: DigestV1,
-    pub event: EventRefV1,
-    pub observed_at: UtcTimeV1,
-    pub not_after: UtcTimeV1,
-    pub granted_duration_ms: u64,
-    pub binding: BindingFactsV1,
-    pub phase_revision: u64,
-    pub state: ChannelStateV1,
-}
-impl ValidateV1 for ChannelReceiptV1 {
-    fn validate(&self) -> Result<()> {
-        require(self.version == 1)?;
-        self.event.validate()?;
-        self.binding.validate()?;
-        counter(self.phase_revision, false)?;
-        require(
-            self.observed_at <= self.not_after && self.granted_duration_ms <= CHANNEL_MAX_GRANT_MS,
-        )
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChannelSnapshotV1 {
-    pub claim_operation_id: IdV1,
-    pub context_digest: DigestV1,
-    pub binding: BindingFactsV1,
-    pub phase_revision: u64,
-    pub state: ChannelStateV1,
-    pub latest_event: EventRefV1,
-    pub claim: EventRefV1,
-    pub observation: Option<EventRefV1>,
-    pub remaining_slots: Vec<ChannelSlotV1>,
-}
-impl ValidateV1 for ChannelSnapshotV1 {
-    fn validate(&self) -> Result<()> {
-        self.binding.validate()?;
-        self.latest_event.validate()?;
-        self.claim.validate()?;
-        counter(self.phase_revision, false)?;
-        if let Some(reference) = &self.observation {
-            reference.validate()?;
-        }
-        require(
-            self.binding.binding_id == self.claim_operation_id
-                && self.remaining_slots.len() <= 2
-                && self.remaining_slots.windows(2).all(|p| p[0] < p[1]),
-        )
-    }
-}
 
-wire!(
-    EgressBootstrapContextV1,
-    ChannelClaimRequestV1,
-    ChannelObservationRequestV1,
-    ChannelCloseRequestV1
-);
+wire!(ChannelClaimRequestV1);
 #[cfg(test)]
 mod tests;

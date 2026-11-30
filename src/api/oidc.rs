@@ -984,3 +984,34 @@ pub(super) fn valid_response_cookie(value: &HeaderValue, secure: bool) -> bool {
         (raw.is_empty() || hex_digest(raw)) && value == cookie(raw, secure, raw.is_empty())
     })
 }
+
+#[cfg(test)]
+pub(in crate::api) struct ControlledOidcIssuer(
+    gateway::admission_tests::controlled::ControlledIssuer,
+);
+
+#[cfg(test)]
+impl ControlledOidcIssuer {
+    pub(in crate::api) async fn new() -> Self {
+        Self(gateway::admission_tests::controlled::ControlledIssuer::new().await)
+    }
+
+    pub(in crate::api) fn issuer(&self) -> &str {
+        &self.0.issuer
+    }
+
+    pub(in crate::api) fn config(&self) -> OidcConfigV1 {
+        self.0.config()
+    }
+
+    pub(in crate::api) fn token(
+        &self,
+        client_id: &str,
+        subject: &str,
+        email: Option<&str>,
+        roles: &[&str],
+        jti: &str,
+    ) -> String {
+        self.0.token(client_id, subject, email, roles, jti)
+    }
+}

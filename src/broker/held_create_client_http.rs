@@ -167,10 +167,10 @@ impl HeldCreateControlClient {
             })();
             drop(capacity);
             #[cfg(test)]
-            if let Some(mut gate) = gate {
-                if let Some(finished) = gate.finished.take() {
-                    let _ = finished.send(());
-                }
+            if let Some(mut gate) = gate
+                && let Some(finished) = gate.finished.take()
+            {
+                let _ = finished.send(());
             }
             result
         })

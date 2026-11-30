@@ -668,9 +668,8 @@ fn owned_store15_session_prepare_is_durable_idempotent_and_fenced() {
     }
     let refused =
         Store::open_existing_for_tenant(&marker_without_tables, "A", Redactor::new(vec![]), 10_000);
-    match refused {
-        Ok(store) => assert!(!store.healthy()),
-        Err(_) => {}
+    if let Ok(store) = refused {
+        assert!(!store.healthy());
     }
 }
 
@@ -1346,7 +1345,7 @@ fn owned_store15_session_message_is_durable_idempotent_and_fenced() {
         &other_membership,
         ContextModeV1::Personal,
     );
-    let scope = personal_scope(&retained, &principal, &membership, ContextModeV1::Personal);
+    let _scope = personal_scope(&retained, &principal, &membership, ContextModeV1::Personal);
     let stolen = message_request(Uuid::new_v4(), session_id, 0, body);
     assert_eq!(
         identity_failure(&send_message(&retained, &other_scope, &stolen).unwrap_err()),

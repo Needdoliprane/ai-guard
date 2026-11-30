@@ -1630,17 +1630,26 @@ fn live_browser_failure(report: &Value) -> anyhow::Error {
     } else {
         "FAIL"
     };
-    let stage = match report["stage"].as_str() {
-        Some(
-            stage @ ("setup" | "launch" | "ready" | "peak" | "await_native" | "logout" | "cleanup"
-            | "network"),
-        ) => stage,
-        _ => "unknown",
-    };
-    let privacy = match report["capture_privacy"].as_str() {
-        Some(privacy @ ("sanitized_private_html_only" | "not_captured")) => privacy,
-        _ => "unknown",
-    };
+    let stage = report["stage"]
+        .as_str()
+        .filter(|stage| {
+            matches!(
+                *stage,
+                "setup"
+                    | "launch"
+                    | "ready"
+                    | "peak"
+                    | "await_native"
+                    | "logout"
+                    | "cleanup"
+                    | "network"
+            )
+        })
+        .unwrap_or("unknown");
+    let privacy = report["capture_privacy"]
+        .as_str()
+        .filter(|privacy| matches!(*privacy, "sanitized_private_html_only" | "not_captured"))
+        .unwrap_or("unknown");
     let cleanup_failed = report["cleanup_failed"] == true;
     let network_violation = report["network_violation"] == true;
     let diagnostics = if stage == "peak" {
@@ -1653,18 +1662,42 @@ fn live_browser_failure(report: &Value) -> anyhow::Error {
                     .zip(["A", "B"])
                     .filter(|(read, tenant)| read["tenant"].as_str() == Some(*tenant))
                     .map(|(read, tenant)| {
-                        let code = match read["code"].as_str() {
-                            Some(code @ ("registry_wait" | "registry_status" | "registry_shape"
-                                | "worker_binding" | "dom_timeout" | "dom_error" | "read_count"
-                                | "evaluation_ambiguous" | "matched")) => code,
-                            _ => "unexpected",
-                        };
-                        let dom_state = match read["dom_state"].as_str() {
-                            Some(state @ ("loading" | "stale" | "transient" | "status_hidden"
-                                | "evaluation_changed" | "evaluation_hidden" | "table_hidden"
-                                | "row_count" | "row_identity" | "row_visibility" | "ready")) => state,
-                            _ => "unseen",
-                        };
+                        let code = read["code"]
+                            .as_str()
+                            .filter(|code| {
+                                matches!(
+                                    *code,
+                                    "registry_wait"
+                                        | "registry_status"
+                                        | "registry_shape"
+                                        | "worker_binding"
+                                        | "dom_timeout"
+                                        | "dom_error"
+                                        | "read_count"
+                                        | "evaluation_ambiguous"
+                                        | "matched"
+                                )
+                            })
+                            .unwrap_or("unexpected");
+                        let dom_state = read["dom_state"]
+                            .as_str()
+                            .filter(|state| {
+                                matches!(
+                                    *state,
+                                    "loading"
+                                        | "stale"
+                                        | "transient"
+                                        | "status_hidden"
+                                        | "evaluation_changed"
+                                        | "evaluation_hidden"
+                                        | "table_hidden"
+                                        | "row_count"
+                                        | "row_identity"
+                                        | "row_visibility"
+                                        | "ready"
+                                )
+                            })
+                            .unwrap_or("unseen");
                         let http_status = read["http_status"].as_u64().filter(|value| (100..=599).contains(value));
                         let count = |field: &str| read[field].as_u64().filter(|value| *value <= 255);
                         json!({"tenant":tenant,"code":code,"dom_state":dom_state,"http_status":http_status,
@@ -1681,13 +1714,22 @@ fn live_browser_failure(report: &Value) -> anyhow::Error {
             .map(|checks| {
                 let codes: Vec<_> = checks
                     .iter()
-                    .map(|check| match check.as_str() {
-                        Some(
-                            code @ ("stream_not_open" | "logout_click" | "login_or_scope"
-                            | "stream_not_aborted" | "stream_reopened" | "browser_guard"
-                            | "verified"),
-                        ) => code,
-                        _ => "unexpected",
+                    .map(|check| {
+                        check
+                            .as_str()
+                            .filter(|code| {
+                                matches!(
+                                    *code,
+                                    "stream_not_open"
+                                        | "logout_click"
+                                        | "login_or_scope"
+                                        | "stream_not_aborted"
+                                        | "stream_reopened"
+                                        | "browser_guard"
+                                        | "verified"
+                                )
+                            })
+                            .unwrap_or("unexpected")
                     })
                     .collect();
                 format!("; logout_checks_ab={}", json!(codes))
@@ -2123,13 +2165,21 @@ impl DashboardCheck {
         };
         let report: Value =
             serde_json::from_slice(&output).context("invalid QA browser verdict")?;
-        let stage = match report["stage"].as_str() {
-            Some(
-                stage @ ("input" | "launch" | "viewer_a" | "viewer_b" | "complete" | "cleanup"
-                | "network"),
-            ) => stage,
-            _ => "unknown",
-        };
+        let stage = report["stage"]
+            .as_str()
+            .filter(|stage| {
+                matches!(
+                    *stage,
+                    "input"
+                        | "launch"
+                        | "viewer_a"
+                        | "viewer_b"
+                        | "complete"
+                        | "cleanup"
+                        | "network"
+                )
+            })
+            .unwrap_or("unknown");
         ensure!(
             exit.success()
                 && stage == "complete"
@@ -2846,8 +2896,10 @@ async fn parallel_worker_journey(stop_a1: bool) -> Result<()> {
         serde_json::to_vec(&json!({"version":1,"tenants":tenants}))?,
     )?;
     let policy_path = fixture.join("policy.json");
-    let mut policy = Policy::default();
-    policy.allowed_argv = jobs.iter().map(ParallelJob::argv).collect();
+    let policy = Policy {
+        allowed_argv: jobs.iter().map(ParallelJob::argv).collect(),
+        ..Policy::default()
+    };
     fs::write(&policy_path, serde_json::to_vec(&policy)?)?;
     let mut gateway = Gateway::start_tenants(&registry, &policy_path).await?;
     let viewers = [
@@ -3181,8 +3233,10 @@ async fn real_cli_live_dashboard_readiness_two_tenants() -> Result<()> {
         serde_json::to_vec(&json!({"version":1,"tenants":tenants}))?,
     )?;
     let policy_path = root.join("policy.json");
-    let mut policy = Policy::default();
-    policy.allowed_argv = jobs.iter().map(ParallelJob::argv).collect();
+    let policy = Policy {
+        allowed_argv: jobs.iter().map(ParallelJob::argv).collect(),
+        ..Policy::default()
+    };
     fs::write(&policy_path, serde_json::to_vec(&policy)?)?;
     let gateway = Gateway::start_tenants(&registry, &policy_path).await?;
     let outcome: Result<()> = async {

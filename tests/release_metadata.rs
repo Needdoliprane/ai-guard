@@ -498,7 +498,7 @@ fn incomplete_or_unknown_lock_content_is_refused_before_any_output() {
         let named: &str = if *file == "Cargo.toml" {
             "Cargo.toml declares package"
         } else {
-            *file
+            file
         };
         assert!(
             outcome.stderr.contains(named),

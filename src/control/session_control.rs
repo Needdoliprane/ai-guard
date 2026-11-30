@@ -123,10 +123,6 @@ pub struct SessionPrepareReceiptV1 {
     pub replayed: bool,
 }
 
-/// Retained solely so Wave 3-A's untouched `src/api/control_transport.rs`
-/// continues compiling cleanly without merge conflicts.
-pub(crate) const LEGACY_NAMED_ADMISSION_REQUEST_BYTES: usize = 65_536;
-
 /// The exact launch commit of one retained preparation. It names the launch
 /// operation (the idempotency key), the opaque target and its expected server
 /// revision, and the preparation it consumes by reference and exact fingerprint.

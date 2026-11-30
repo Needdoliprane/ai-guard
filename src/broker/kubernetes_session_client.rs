@@ -91,6 +91,7 @@ impl SessionControlClientV2 {
     /// Client of the owned native broker port: the same requests, responses
     /// and validations on `/control/api/v1/owned/brokers/kubernetes/`, for a
     /// native tenant Store (format 15 or 16).
+    #[cfg(test)]
     pub(crate) fn new_owned(
         scope: HeldCreateClientScope,
         token: PrivateFile,

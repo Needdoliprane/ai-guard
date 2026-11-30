@@ -71,7 +71,7 @@ impl Qualification {
         input: Option<fs::File>,
         duration: Duration,
         stdout_limit: usize,
-        mut on_started: F,
+        on_started: F,
     ) -> Result<ExecutionResult>
     where
         F: FnMut(ContainerObservation) -> Fut,
@@ -110,7 +110,7 @@ impl Qualification {
                         Ok(StartDirective::EmitOnce)
                     }
                 },
-                |state| on_started(state),
+                on_started,
             )
             .await;
         let created = owned.into_inner();

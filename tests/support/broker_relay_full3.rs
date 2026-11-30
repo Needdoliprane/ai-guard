@@ -156,10 +156,7 @@ use sha2::{Digest, Sha256};
 #[path = "broker_relay_runtime.rs"]
 mod runtime;
 use runtime::{Engine, EngineFailure, diagnostics, engine_connection_observed};
-pub use runtime::{
-    ImportCounts, contradictory_create_flags_are_refused_before_fixture_mutation, exchange,
-    worker_terminal,
-};
+pub use runtime::{ImportCounts, contradictory_create_flags_are_refused_before_fixture_mutation};
 
 // Diagnostic bounds are independent of the product's deadlines and readers.
 const OBSERVATION_JOBS: usize = 2;
@@ -167,6 +164,8 @@ const OBSERVATION_FRAMES: usize = 64;
 const OBSERVATION_METADATA: usize = 128;
 const OBSERVATION_PAYLOAD_BYTES: u64 = 1024 * 1024;
 const OBSERVATION_OUTPUT_BYTES: usize = 4 * 1024;
+
+pub type RelayEffects = (Vec<(String, bool)>, Vec<String>);
 
 #[derive(Clone)]
 struct ObservedJob {
@@ -421,7 +420,7 @@ impl TimeoutObservationTicket {
         }
         const PREFIX: &str = "full3_timeout_ticket ";
         match serde_json::to_string(&output) {
-            Ok(line) if PREFIX.len() + line.len() + 1 <= OBSERVATION_OUTPUT_BYTES => {
+            Ok(line) if PREFIX.len() + line.len() < OBSERVATION_OUTPUT_BYTES => {
                 eprintln!("{PREFIX}{line}");
             }
             // A complete closed-label record replaces, rather than slices, JSON.
@@ -761,8 +760,7 @@ impl RetainedFixtureEndpoint {
             "fixture announcement sequence out of bounds"
         );
         let announcements = Directory::open_existing(&role.path().join("announcements"))?;
-        let publication =
-            announcements.read_private_file(&format!("e-{sequence:04}.json"), 4096)?;
+        let publication = announcements.read_private_file(format!("e-{sequence:04}.json"), 4096)?;
         let record: Value = serde_json::from_slice(publication.bytes())?;
         ensure!(
             record["version"] == 1 && record["sequence"] == sequence,
@@ -836,15 +834,15 @@ impl FreshGuardianIdentity {
     fn capture(stream: &UnixStream, broker_pid: u32, program: &Path) -> Result<Self> {
         #[cfg(target_os = "macos")]
         {
-            return Ok(Self::Darwin(DarwinIdentity::capture(
+            Ok(Self::Darwin(DarwinIdentity::capture(
                 stream, broker_pid, program,
-            )?));
+            )?))
         }
         #[cfg(target_os = "linux")]
         {
-            return Ok(Self::Linux(LinuxIdentity::capture(
+            Ok(Self::Linux(LinuxIdentity::capture(
                 stream, broker_pid, program,
-            )?));
+            )?))
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -1816,7 +1814,7 @@ impl Fixture {
         db.busy_timeout(Duration::from_secs(2))?;
         Ok(db)
     }
-    pub fn relay_effects(&self) -> Result<(Vec<(String, bool)>, Vec<String>)> {
+    pub fn relay_effects(&self) -> Result<RelayEffects> {
         let db = self.readonly_a()?;
         let mut query =
             db.prepare("SELECT message_id,acknowledged FROM relay_messages ORDER BY message_id")?;
@@ -1898,17 +1896,16 @@ impl Fixture {
             loop {
                 for entry in std::fs::read_dir(root.path())? {
                     let entry = entry?;
-                    if entry.file_type()?.is_dir() {
-                        if let Ok(discovered) =
+                    if entry.file_type()?.is_dir()
+                        && let Ok(discovered) =
                             helper::discover(&root, &entry.file_name().to_string_lossy())
-                        {
-                            let stream = discovered.connect_checked(&root).await?;
-                            return Ok::<_, anyhow::Error>((
-                                stream,
-                                discovered.channel_id().into(),
-                                discovered.epoch(),
-                            ));
-                        }
+                    {
+                        let stream = discovered.connect_checked(&root).await?;
+                        return Ok::<_, anyhow::Error>((
+                            stream,
+                            discovered.channel_id().into(),
+                            discovered.epoch(),
+                        ));
                     }
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -2559,10 +2556,9 @@ impl Drop for Fixture {
         if !self.fresh_start_attempted
             && !self.legacy_start_attempted
             && let Some(child) = self.broker.as_mut()
+            && child.child.id().is_some()
         {
-            if child.child.id().is_some() {
-                let _ = child.child.start_kill();
-            }
+            let _ = child.child.start_kill();
         }
         let retained_custody_pending = self.fresh_start_attempted
             || self.legacy_start_attempted

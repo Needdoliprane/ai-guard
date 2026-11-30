@@ -2179,7 +2179,7 @@ impl Service {
         source: Option<Arc<AuthorizedSource>>,
     ) -> Result<AuthenticatedBatchContext, BrokerErrorCodeV1> {
         self.context_from(
-            ContextAuthority::Runner(verified),
+            ContextAuthority::Runner(Box::new(verified)),
             profile,
             job,
             generation,

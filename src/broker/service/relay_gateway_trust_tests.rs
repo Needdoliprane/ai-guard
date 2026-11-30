@@ -8,22 +8,19 @@ use crate::{
     audit::Store,
     broker::discovery::RoleLease,
     control::*,
-    model::{CommandSpec, DecisionRequest},
-    policy::{self, Policy},
+    policy::Policy,
     redaction::Redactor,
     relay::{
-        RelayAckV1, RelayEndpointV1, RelayGrantV1, RelaySendV1,
+        RelayAckV1, RelayGrantV1, RelaySendV1,
         channel::control::TenantRelayIo,
         client::{RelayClientError, RelayClientProfile, WorkerRelayClient},
     },
     runtime::kubernetes::admission::transport_tests::TlsMaterial,
     tls::{ServerIdentity, serve},
-    workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
 };
 use anyhow::Context;
 use clap::Parser;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
@@ -37,17 +34,10 @@ use tokio::{
     task::JoinHandle,
 };
 
-// Reuse the real typed Store transitions, including import, verification, Arm
-// and claim. Their runtime facts stay explicitly synthetic.
-#[allow(dead_code)]
-#[path = "../../../tests/support/relay_admission_fixture.rs"]
-mod software_workers;
+use crate::test_support::relay_admission_fixture as software_workers;
 
 const TENANT: &str = "tenant-relay-profile-tls";
 const TOKEN: &str = "public-relay-profile-tls-runner-fixture-000000000000";
-const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = fs::OpenOptions::new()

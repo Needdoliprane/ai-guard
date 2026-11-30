@@ -274,10 +274,8 @@ fn sqlite_witness_mismatch_refuses_before_any_bootstrap_entry() {
 fn orphan_bootstrap_substitution_activity_or_missing_binding_never_gets_adopted() {
     for case in 0..4 {
         let root = parent();
-        let (stage, preparation) = interrupted(
-            root.path(),
-            installation::AuthenticationFault::AfterBootstrap,
-        );
+        let (stage, preparation) =
+            interrupted(root.path(), installation::AuthenticationFault::Bootstrap);
         let path = stage.join("authentication.sqlite");
         let before = audit(&stage, &preparation).verify().unwrap();
         let retained_identity = storage::NativeIdentity::entry(

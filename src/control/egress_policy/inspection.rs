@@ -209,6 +209,7 @@ pub struct EgressPolicyInspectionV1 {
 }
 impl EgressPolicyInspectionV1 {
     /// The server supplies only metadata obtained from one checked transaction.
+    #[cfg(test)]
     pub(crate) fn observed(
         scope: EgressPolicyExpectedScopeV1,
         selector: EgressPolicySelectorV1,

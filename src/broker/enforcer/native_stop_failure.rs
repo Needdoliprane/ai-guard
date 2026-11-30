@@ -379,6 +379,23 @@ impl NativeStopFailures {
     }
 }
 
+impl std::fmt::Debug for NativeStopFailures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let causes = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        f.debug_struct("NativeStopFailures")
+            .field("first_retained", &causes.first.is_some())
+            .field("last_settled_retained", &causes.last_settled.is_some())
+            .field("pending_owner_retained", &causes.pending.is_some())
+            .field(
+                "last_observed_stop_retained",
+                &causes.last_observed_stop.is_some(),
+            )
+            .field("omitted_settled", &causes.omitted_settled)
+            .field("omissions_exact", &causes.omissions_exact)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,22 +491,5 @@ mod tests {
                 _proof: ReturnedProof::NoChild { .. }
             }
         ));
-    }
-}
-
-impl std::fmt::Debug for NativeStopFailures {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let causes = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        f.debug_struct("NativeStopFailures")
-            .field("first_retained", &causes.first.is_some())
-            .field("last_settled_retained", &causes.last_settled.is_some())
-            .field("pending_owner_retained", &causes.pending.is_some())
-            .field(
-                "last_observed_stop_retained",
-                &causes.last_observed_stop.is_some(),
-            )
-            .field("omitted_settled", &causes.omitted_settled)
-            .field("omissions_exact", &causes.omissions_exact)
-            .finish_non_exhaustive()
     }
 }

@@ -410,16 +410,14 @@ fn v2_scope_is_checked_before_replay_lookup_and_schema_boundaries() {
     );
     let error = store
         .observe_kubernetes_create_claim(&identity, &admission_cap, &request)
-        .err()
-        .expect("Admission capability cannot read historical claims");
+        .expect_err("Admission capability cannot read historical claims");
     assert_eq!(
         error.downcast_ref::<KubernetesCreateFailureV1>(),
         Some(&KubernetesCreateFailureV1::PermissionDenied)
     );
     let error = store
         .reserve_kubernetes_create(&identity, &legacy_cap, &intent)
-        .err()
-        .expect("a V1 capability cannot replay after schema9");
+        .expect_err("a V1 capability cannot replay after schema9");
     assert_eq!(
         error.downcast_ref::<KubernetesCreateFailureV1>(),
         Some(&KubernetesCreateFailureV1::MigrationRequired)
@@ -431,8 +429,7 @@ fn v2_scope_is_checked_before_replay_lookup_and_schema_boundaries() {
             .unwrap();
     let error = schema8
         .reserve_kubernetes_create(&identity, &admission_cap, &intent)
-        .err()
-        .expect("a V2 capability cannot be applied to schema8");
+        .expect_err("a V2 capability cannot be applied to schema8");
     assert_eq!(
         error.downcast_ref::<KubernetesCreateFailureV1>(),
         Some(&KubernetesCreateFailureV1::MigrationRequired)

@@ -76,9 +76,9 @@ enum AuthenticationOrigin {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AuthenticationFault {
-    AfterCreationBinding,
-    AfterBootstrap,
-    AfterOrigin,
+    CreationBinding,
+    Bootstrap,
+    Origin,
 }
 #[cfg(test)]
 thread_local! { pub(super) static AUTHENTICATION_FAULT: std::cell::Cell<Option<AuthenticationFault>> = const { std::cell::Cell::new(None) }; }
@@ -239,7 +239,7 @@ fn authentication_v2(
             .context("reserved authentication inode missing")?,
     );
     #[cfg(test)]
-    authentication_fault(AuthenticationFault::AfterCreationBinding)?;
+    authentication_fault(AuthenticationFault::CreationBinding)?;
     let audit = if existing.is_some() {
         AuthenticationAudit::open_existing(
             &path,
@@ -283,7 +283,7 @@ fn authentication_v2(
     );
     let bootstrap = audit.bootstrap_receipt_v4()?;
     #[cfg(test)]
-    authentication_fault(AuthenticationFault::AfterBootstrap)?;
+    authentication_fault(AuthenticationFault::Bootstrap)?;
     let origin = match existing {
         Some(origin) => {
             ensure!(
@@ -300,7 +300,7 @@ fn authentication_v2(
     };
     exact(directory, "authentication-origin.json", &bytes(&origin)?)?;
     #[cfg(test)]
-    authentication_fault(AuthenticationFault::AfterOrigin)?;
+    authentication_fault(AuthenticationFault::Origin)?;
     Ok((audit, origin))
 }
 
