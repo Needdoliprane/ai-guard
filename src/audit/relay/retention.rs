@@ -150,13 +150,27 @@ fn count(capacity: &mut RelayCapacityV1, body: &RetainedBody) {
 }
 
 impl Retained {
-    /// Diagnostic projection at `now`. Lists are truncated to `limit` rows and
-    /// their totals keep the truncation visible. No body is read or returned.
+    /// Diagnostic projection at `now` for unfiltered unit tests.
+    #[cfg(test)]
     pub(super) fn status(
         &self,
         policy: &RelayRetentionPolicyV1,
         now: DateTime<Utc>,
         limit: u32,
+    ) -> anyhow::Result<RelayRetentionStatusV1> {
+        self.status_filtered(policy, now, limit, |_| Ok(true))
+    }
+
+    /// Diagnostic projection at `now`, scoping `senders`, `grants`, and
+    /// `prunable` details strictly to rows admitted by `include_detail` so
+    /// intra-tenant owned brokers never observe another broker's worker IDs,
+    /// grant IDs, channel names, or message IDs.
+    pub(super) fn status_filtered(
+        &self,
+        policy: &RelayRetentionPolicyV1,
+        now: DateTime<Utc>,
+        limit: u32,
+        mut include_detail: impl FnMut(&RelayMessageMetadataV1) -> anyhow::Result<bool>,
     ) -> anyhow::Result<RelayRetentionStatusV1> {
         let limit = limit as usize;
         let mut tenant = Occupancy::default();
@@ -169,6 +183,9 @@ impl Retained {
             tenant.add(body, now);
             if message.acknowledged {
                 count(&mut acknowledged, body);
+            }
+            if !include_detail(message)? {
+                continue;
             }
             senders
                 .entry(&message.source.worker_id)
@@ -398,14 +415,36 @@ impl Store {
         self.relay_retention_status_with_access(None, limit)
     }
 
-    // Scoped authorization variant; production wiring pending.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn relay_retention_status_scoped(
         &self,
         access: &HumanSourceAccess<'_>,
         limit: u32,
     ) -> anyhow::Result<RelayRetentionStatusV1> {
         self.relay_retention_status_with_access(Some(access), limit)
+    }
+
+    pub(in crate::audit) fn relay_retention_status_filtered_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        clock: &AuthorizedControlTimeV1,
+        limit: u32,
+        include_detail: impl FnMut(&RelayMessageMetadataV1) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<RelayRetentionStatusV1> {
+        valid((1..=MAX_RETENTION_STATUS_ITEMS).contains(&limit))?;
+        require_relay(tx)?;
+        let status = Retained::load(tx)?.status_filtered(
+            &self.relay_retention_policy,
+            clock.at(),
+            limit,
+            include_detail,
+        )?;
+        let value = serde_json::to_value(&status)?;
+        anyhow::ensure!(
+            self.redactor.value_unclipped(&value) == value,
+            "relay retention status requires redaction"
+        );
+        Ok(status)
     }
 
     fn relay_retention_status_with_access(
@@ -427,13 +466,7 @@ impl Store {
         require_relay(&tx)?;
         // Expiry is classified at an instant checked against durable evidence.
         let clock = capture_control_time(&tx)?;
-        let status =
-            Retained::load(&tx)?.status(&self.relay_retention_policy, clock.at(), limit)?;
-        let value = serde_json::to_value(&status)?;
-        anyhow::ensure!(
-            self.redactor.value_unclipped(&value) == value,
-            "relay retention status requires redaction"
-        );
+        let status = self.relay_retention_status_filtered_in(&tx, &clock, limit, |_| Ok(true))?;
         self.commit_authorized(tx, &clock)?;
         Ok(status)
     }

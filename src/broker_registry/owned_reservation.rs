@@ -143,6 +143,14 @@ pub struct OwnedSupervisedReservationRequestV1 {
     pub profile: String,
     pub subject: OwnedReservationSubjectV1,
     pub admission: SupervisedAdmissionV1,
+    /// Committed native launch operation whose material authorizes this
+    /// reservation. Paired with `launch_material_hash`; required on the
+    /// owned HTTP execution route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_operation_id: Option<uuid::Uuid>,
+    /// Canonical `OwnedLaunchMaterialV1::material_hash` verified before start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_material_hash: Option<String>,
 }
 
 impl OwnedSupervisedReservationRequestV1 {
@@ -156,6 +164,16 @@ impl OwnedSupervisedReservationRequestV1 {
         self.admission
             .validate()
             .map_err(|_| Code::InvalidRequest)?;
+        check(
+            self.launch_operation_id.is_some() == self.launch_material_hash.is_some(),
+            Code::InvalidRequest,
+        )?;
+        if let Some(op_id) = self.launch_operation_id {
+            check(!op_id.is_nil(), Code::InvalidRequest)?;
+        }
+        if let Some(hash) = &self.launch_material_hash {
+            crate::control::hash(hash).map_err(|_| Code::InvalidRequest)?;
+        }
         let admission = &self.admission.admission;
         // The nil UUID is a valid wire UUID elsewhere; never here.
         for id in [
@@ -226,6 +244,20 @@ pub struct OwnedReservationAttributionV1 {
     pub attempt_id: Option<String>,
     pub request_hash: String,
     pub verified_at: String,
+    /// Committed native launch operation bound to this reservation, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_operation_id: Option<String>,
+    /// Canonical `OwnedLaunchMaterialV1::material_hash` bound at reservation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_material_hash: Option<String>,
+    /// Committed E1 tenant egress policy digest active at reservation time when
+    /// `launch.egress` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_tenant_policy_digest: Option<String>,
+    /// Committed E1 session egress policy digest active at reservation time when
+    /// `launch.egress` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_session_policy_digest: Option<String>,
 }
 
 impl OwnedReservationAttributionV1 {
@@ -238,7 +270,10 @@ impl OwnedReservationAttributionV1 {
                 && self.grant_revision > 0
                 && self.session_grant_revision > 0
                 && self.runtime_kind != BrokerRuntimeKindV1::Kubernetes
-                && self.worker_id.is_some() == self.attempt_id.is_some(),
+                && self.worker_id.is_some() == self.attempt_id.is_some()
+                && self.launch_operation_id.is_some() == self.launch_material_hash.is_some()
+                && self.egress_tenant_policy_digest.is_some()
+                    == self.egress_session_policy_digest.is_some(),
         )?;
         crate::tenancy::validate_tenant_id(&self.tenant_id)?;
         for id in [
@@ -254,8 +289,21 @@ impl OwnedReservationAttributionV1 {
         ] {
             registry_uuid(id)?;
         }
-        for id in self.worker_id.iter().chain(self.attempt_id.iter()) {
+        for id in self
+            .worker_id
+            .iter()
+            .chain(self.attempt_id.iter())
+            .chain(self.launch_operation_id.iter())
+        {
             registry_uuid(id)?;
+        }
+        for digest in self
+            .launch_material_hash
+            .iter()
+            .chain(self.egress_tenant_policy_digest.iter())
+            .chain(self.egress_session_policy_digest.iter())
+        {
+            crate::control::hash(digest)?;
         }
         for value in [
             self.binding_revision,
@@ -305,12 +353,15 @@ impl OwnedReservationAttributionV1 {
     }
 }
 
-/// The only owned source format on which this lot reserves, transitions,
-/// settles and claims an owned worker: SQLite 15. SQLite 14 leaves the
-/// product (decision of 29 November 2026) and is refused fail-closed; MySQL
-/// owned 14/15 is not implemented by this lot.
+/// The owned SQLite source formats on which this rail reserves, transitions,
+/// settles and claims an owned worker: SQLite 15 and native SQLite 16.
+/// SQLite 14 leaves the product (decision of 29 November 2026) and is refused
+/// fail-closed.
 pub fn admits_sqlite_reservation(format: OwnedSourceFormatV2) -> bool {
-    matches!(format, OwnedSourceFormatV2::Format15)
+    matches!(
+        format,
+        OwnedSourceFormatV2::Format15 | OwnedSourceFormatV2::Format16
+    )
 }
 
 /// What the presenter states about the runtime object of a never-claimed
@@ -451,7 +502,14 @@ impl OwnedSupervisedReservationResultV1 {
                 && self.attribution.decision_receipt_seq
                     == request.admission.admission.receipt.audit_seq
                 && self.attribution.decision_receipt_hash
-                    == request.admission.admission.receipt.audit_hash,
+                    == request.admission.admission.receipt.audit_hash
+                && request.launch_operation_id.is_none_or(|op| {
+                    self.attribution.launch_operation_id.as_deref() == Some(op.to_string().as_str())
+                        && self.attribution.launch_material_hash == request.launch_material_hash
+                })
+                && (request.admission.admission.launch.egress.is_some()
+                    || (self.attribution.egress_tenant_policy_digest.is_none()
+                        && self.attribution.egress_session_policy_digest.is_none())),
             Code::ProtocolMismatch,
         )?;
         match (&self.admission.worker, self.admission.refusal) {
@@ -459,7 +517,10 @@ impl OwnedSupervisedReservationResultV1 {
                 self.attribution.worker_id.as_deref() == Some(worker.worker_id.as_str())
                     && self.attribution.attempt_id.as_deref()
                         == Some(worker.attempt.attempt_id.as_str())
-                    && worker.admission_operation_id == request.operation_id(),
+                    && worker.admission_operation_id == request.operation_id()
+                    && (request.admission.admission.launch.egress.is_none()
+                        || (self.attribution.egress_tenant_policy_digest.is_some()
+                            && self.attribution.egress_session_policy_digest.is_some())),
                 Code::ProtocolMismatch,
             ),
             (None, Some(_)) => check(

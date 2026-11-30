@@ -154,6 +154,21 @@ impl Projection {
     }
 
     #[cfg(feature = "mysql-storage")]
+    pub(crate) fn visit_historical_digests(
+        &self,
+        mut visit: impl FnMut([u8; 32]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        for digest in self.digests.keys() {
+            let bytes = hex::decode(digest)?;
+            let digest: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid workload credential digest length"))?;
+            visit(digest)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "mysql-storage")]
     pub(crate) fn issue_index_insertions(
         &self,
         digest: &str,

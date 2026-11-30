@@ -544,6 +544,84 @@ mod mysql {
         pub fn overview(&self) -> Result<Value> {
             self.block_verifying_audit(self.store.overview())
         }
+        pub(crate) fn owned_visit_candidates(&self) -> Result<(u64, Vec<([u8; 32], bool)>)> {
+            self.block_verifying_audit(self.store.owned_visit_candidates())
+        }
+        pub(crate) fn owned_authenticate_local_digest(
+            &self,
+            expected_revision: u64,
+            digest: &[u8; 32],
+        ) -> Result<Option<crate::identity::VerifiedLocalCredentialV1>> {
+            self.block_verifying_audit(
+                self.store
+                    .owned_authenticate_local_digest(expected_revision, digest),
+            )
+        }
+        pub(crate) fn owned_authorize_human_context(
+            &self,
+            expected_revision: u64,
+            principal: &crate::identity::PrincipalRefV1,
+            membership_id: &str,
+            revision: u64,
+            mode: crate::identity::ContextModeV1,
+        ) -> Result<crate::identity::AuthorizedScopeV1> {
+            self.block_verifying_audit(self.store.owned_authorize_human_context(
+                expected_revision,
+                principal,
+                membership_id,
+                revision,
+                mode,
+            ))
+        }
+        pub(crate) fn owned_human_profile(
+            &self,
+            expected_revision: u64,
+            principal: &crate::identity::PrincipalRefV1,
+            transient: &Redactor,
+        ) -> Result<crate::audit::HumanProfileSnapshotV1> {
+            self.block_verifying_audit(self.store.owned_human_profile(
+                expected_revision,
+                principal,
+                transient,
+            ))
+        }
+        pub(crate) fn owned_human_resources(
+            &self,
+            expected_revision: u64,
+            scope: &crate::identity::AuthorizedScopeV1,
+            after: &str,
+            limit: usize,
+            transient: &Redactor,
+        ) -> Result<crate::audit::HumanStorePageV1<crate::identity::HumanResourceItemV1>> {
+            self.block_verifying_audit(self.store.owned_human_resources(
+                expected_revision,
+                scope,
+                after,
+                limit,
+                transient,
+            ))
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn owned_human_events(
+            &self,
+            expected_revision: u64,
+            scope: &crate::identity::AuthorizedScopeV1,
+            filter: &crate::audit::HumanEventFilterV1,
+            after: i64,
+            upper: Option<i64>,
+            limit: usize,
+            transient: &Redactor,
+        ) -> Result<crate::audit::HumanEventPollV1> {
+            self.block_verifying_audit(self.store.owned_human_events(
+                expected_revision,
+                scope,
+                filter,
+                after,
+                upper,
+                limit,
+                transient,
+            ))
+        }
     }
 
     #[cfg(test)]

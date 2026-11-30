@@ -1257,9 +1257,10 @@ pub struct BrokerIdentityMaintenance {
 }
 
 impl BrokerIdentityMaintenance {
-    /// Second consumer of the owned startup bundle, besides the gateway. The
-    /// technical digests are those of the configured runner/viewer tokens
-    /// (SHA-256 of their bytes): a new bearer must collide with none of them.
+    /// Second consumer of the owned startup bundle, besides the gateway. When
+    /// any legacy technical digests are supplied, a new bearer must collide
+    /// with none of them; native owned unions have zero technical credentials
+    /// and pass an empty list.
     pub fn open(
         bundle: HumanOwnedStartupBundle,
         technical_digests: Vec<[u8; 32]>,
@@ -1272,7 +1273,7 @@ impl BrokerIdentityMaintenance {
             .filter(|source| source.kind == HumanSourceKindV1::TenantStore)
             .count();
         check(
-            tenants > 0 && tenants == bundle.stores.len() && !technical_digests.is_empty(),
+            tenants > 0 && tenants == bundle.stores.len(),
             BrokerIdentityFailureV1::UnionMismatch,
         )?;
         Ok(Self {

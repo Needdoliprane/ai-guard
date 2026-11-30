@@ -594,3 +594,123 @@ pub(super) async fn change_grant(
     })
     .await
 }
+
+/// Bound of one operator settlement submission.
+pub(super) const OPERATOR_SETTLE_BODY_MAX_BYTES: usize = 8 * 1024;
+
+pub(super) fn invalid_settlement_request() -> (StatusCode, Json<Value>) {
+    failure(
+        StatusCode::BAD_REQUEST,
+        "invalid_settlement_request",
+        "The operator settlement request is invalid. Name one canonical worker and send a version 1 declared settlement request.",
+        "retry",
+    )
+}
+
+/// `POST /api/v1/human/owned/admin/workers/{id}/settle`: nominative operator
+/// settlement of a never-claimed owned worker whose attributed broker
+/// incarnation can no longer present (revoked or replaced by a later grant).
+/// Authenticates, validates `Administration` + `SettleExecution` context,
+/// local proof source, SQLite store, discovery generation/writer epoch, and
+/// canonical worker UUID BEFORE polling the request body; then revalidates
+/// credential, membership, and discovery generation inside the committing
+/// SQLite `Business` transaction (`run-2 D2`).
+pub(super) async fn owned_operator_settle(
+    State(state): State<GatewayState>,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    request: Request,
+) -> ApiResult<Json<crate::control::MutationResultV1>> {
+    use crate::broker_registry::owned_reservation::{
+        OwnedSettlementProvenanceV1, OwnedSettlementRequestV1,
+    };
+    if state.owned_human.is_none() {
+        return Err(super::super::human_sources::unavailable());
+    }
+    let (mut parts, body) = request.into_parts();
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
+    let HumanProofSource::Local(source) = proof.source else {
+        return Err(super::super::human_sources::unavailable());
+    };
+    let headers = parts.headers.clone();
+    // Pre-body authorization, SQLite profile, health, and discovery-generation
+    // preflight: 401/403/503 fail closed without polling the request body.
+    let preflight_selected = headers.clone();
+    let preflight_headers = headers.clone();
+    run_human_writer(
+        &state,
+        &proof,
+        Some(&preflight_selected),
+        move |state, proof| {
+            let (_, tenant, scope) =
+                selected_context_for_writer(&state, &proof, &preflight_headers)?;
+            if scope.mode() != ContextModeV1::Administration
+                || !scope.has_capability(HumanCapabilityV1::SettleExecution)
+            {
+                return Err(failure(
+                    StatusCode::FORBIDDEN,
+                    "permission_denied",
+                    "This context does not hold SettleExecution in Administration mode.",
+                    "review_permissions",
+                ));
+            }
+            let store = tenant.store.sqlite_api()?;
+            let owned = state
+                .owned_human
+                .as_ref()
+                .ok_or_else(super::super::human_sources::unavailable)?;
+            owned.verify_writer_generation(source, store)?;
+            Ok(())
+        },
+    )
+    .await?;
+    // Validate the canonical worker path parameter after authentication and
+    // authorization, and strictly before reading/deserializing the body.
+    let Path(worker_param) = path.map_err(|_| invalid_settlement_request())?;
+    let worker_id = crate::control::session_control::canonical_uuid(&worker_param)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(invalid_settlement_request)?
+        .to_string();
+    let (_, settlement) = delegated_change_body::<OwnedSettlementRequestV1>(
+        Request::from_parts(parts, body),
+        OPERATOR_SETTLE_BODY_MAX_BYTES,
+        invalid_settlement_request,
+    )
+    .await?;
+    if settlement.validate().is_err()
+        || settlement.worker_id != worker_id
+        || settlement.provenance != OwnedSettlementProvenanceV1::Declared
+    {
+        return Err(invalid_settlement_request());
+    }
+    let selected = headers.clone();
+    run_human_writer(&state, &proof, Some(&selected), move |state, proof| {
+        let (_, tenant, scope) = selected_context_for_writer(&state, &proof, &headers)?;
+        if scope.mode() != ContextModeV1::Administration
+            || !scope.has_capability(HumanCapabilityV1::SettleExecution)
+        {
+            return Err(failure(
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "This context does not hold SettleExecution in Administration mode.",
+                "review_permissions",
+            ));
+        }
+        let store = tenant.store.sqlite_api()?;
+        let owned = state
+            .owned_human
+            .as_ref()
+            .ok_or_else(super::super::human_sources::unavailable)?;
+        let result = owned.operator_settle(
+            source,
+            store,
+            &proof.credential.principal,
+            &proof.credential.credential_id,
+            &settlement,
+        )?;
+        reauthenticate_for_writer(&state, &proof)?;
+        unredacted(&proof, &result)?;
+        Ok(Json(result))
+    })
+    .await
+}

@@ -773,6 +773,20 @@ pub(crate) fn open_owned_gateway_fixture(path: &Path) -> Result<crate::api::Gate
     )
 }
 
+#[cfg(test)]
+pub(crate) fn open_activated_owned_gateway_fixture(
+    path: &Path,
+) -> Result<crate::api::GatewayState> {
+    let (bundle, redactor) = open_owned_fixture_bundle(path)?;
+    let _ = bundle.activate_native_execution()?;
+    crate::api::GatewayState::for_owned_human_sources(
+        bundle,
+        crate::policy::Policy::default(),
+        None,
+        redactor,
+    )
+}
+
 /// Open the same prepared test installation as the offline maintenance union.
 /// Technical runner/viewer credentials were removed in V1, so no technical digests exist.
 #[cfg(test)]

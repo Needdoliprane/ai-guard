@@ -411,6 +411,10 @@ pub(super) fn invalid_grant_request() -> (StatusCode, Json<Value>) {
     )
 }
 
+pub(super) fn invalid_settlement_request() -> (StatusCode, Json<Value>) {
+    admin::invalid_settlement_request()
+}
+
 /// Read the delegated membership request on either HTTP entry point. Keep the
 /// original bytes for the dashboard relay and let the gateway use the typed body.
 pub(super) async fn membership_change_body(
@@ -681,13 +685,9 @@ fn authenticate_request(
             .source(&digest)?
             .ok_or_else(not_local_human_credential)?;
         let usage = owned.admit()?;
-        let store = state.tenants[source].store.sqlite_api()?;
-        let credential = if wait_for_busy {
-            owned.authenticate_for_writer(source, store, &digest)?
-        } else {
-            owned.authenticate(source, store, &digest)?
-        }
-        .ok_or_else(super::human_sources::unavailable)?;
+        let credential = owned
+            .authenticate_tenant(source, &state.tenants[source].store, &digest, wait_for_busy)?
+            .ok_or_else(super::human_sources::unavailable)?;
         return Ok(VerifiedHuman {
             credential: HumanAuthenticationProof {
                 principal: credential.principal,
@@ -941,13 +941,14 @@ fn reauthenticate_with_wait(
                 return result;
             }
         };
-        let store = state.tenants[source].store.sqlite_api()?;
-        let verified = if wait_for_busy {
-            owned.authenticate_for_writer(source, store, &proof.digest)?
-        } else {
-            owned.authenticate(source, store, &proof.digest)?
-        }
-        .ok_or_else(super::human_sources::unavailable)?;
+        let verified = owned
+            .authenticate_tenant(
+                source,
+                &state.tenants[source].store,
+                &proof.digest,
+                wait_for_busy,
+            )?
+            .ok_or_else(super::human_sources::unavailable)?;
         if verified.principal != proof.credential.principal
             || verified.credential_id != proof.credential.credential_id
             || verified.revision != proof.credential.revision
@@ -1173,26 +1174,15 @@ fn selected_context_with_wait(
     let binding = &context.binding;
     let mut scope = if let Some(owned) = &state.owned_human {
         let source = owned_context_source(state, proof, &tenant)?;
-        let store = tenant.store.sqlite_api()?;
-        if wait_for_busy {
-            owned.authorize_for_writer(
-                source,
-                store,
-                &proof.credential.principal,
-                &binding.membership_id,
-                binding.membership_revision,
-                binding.mode,
-            )?
-        } else {
-            owned.authorize(
-                source,
-                store,
-                &proof.credential.principal,
-                &binding.membership_id,
-                binding.membership_revision,
-                binding.mode,
-            )?
-        }
+        owned.authorize_tenant(
+            source,
+            &tenant.store,
+            &proof.credential.principal,
+            &binding.membership_id,
+            binding.membership_revision,
+            binding.mode,
+            wait_for_busy,
+        )?
     } else {
         tenant
             .store
@@ -1776,6 +1766,12 @@ pub(super) fn routes() -> Router<GatewayState> {
                 owned_session_actions::SESSION_STOP_BODY_MAX_BYTES,
             )),
         )
+        .route(
+            "/human/owned/admin/workers/{id}/settle",
+            post(admin::owned_operator_settle).layer(axum::extract::DefaultBodyLimit::max(
+                admin::OPERATOR_SETTLE_BODY_MAX_BYTES,
+            )),
+        )
         .route("/human/brokers", get(brokers::brokers))
         .route("/human/owned/brokers", get(brokers_owned::brokers))
         .route("/human/workers", get(workers::workers))
@@ -1881,8 +1877,8 @@ fn identity_sync(
             // source, especially cumulative audit-budget refusals.
             state
                 .io_scope
-                .with_store(tenant, store_io::Lane::Read, true, |store| {
-                    owned.profile(index, store, &proof.credential.principal, &proof.redactor)
+                .with_tenant_store(tenant, store_io::Lane::Read, true, |store| {
+                    owned.profile_tenant(index, store, &proof.credential.principal, &proof.redactor)
                 })??
         } else {
             let snapshot = match state.io_scope.with_store(
@@ -2009,6 +2005,22 @@ fn identity_sync(
                     &member.capabilities,
                     facts,
                 );
+                #[cfg(feature = "mysql-storage")]
+                if state.owned_human.is_some() && tenant.store.mysql().is_some() {
+                    // Only the routes backed by real verified MySQL projections
+                    // and audited `control.identity.access` receipts are
+                    // advertised on owned MySQL tenants; SQLite-only families
+                    // stay explicitly ProfileUnavailable (never faked).
+                    for entry in &mut operations {
+                        if !matches!(
+                            entry.operation,
+                            HumanOperationV1::ResourcesRead | HumanOperationV1::EventsReadMetadata
+                        ) && entry.availability == OperationAvailabilityV1::Available
+                        {
+                            entry.availability = OperationAvailabilityV1::ProfileUnavailable;
+                        }
+                    }
+                }
                 if oidc_tenants.is_some() {
                     // Only the routes admitted by owned_oidc_route serve an
                     // OIDC proof; every other operation stays unavailable.
@@ -2083,9 +2095,26 @@ fn identity_sync(
             .owned_human
             .as_ref()
             .filter(|_| oidc_tenants.is_none())
-            .map(|_| HumanReadProfilesV1 {
-                broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
-                worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
+            .map(|_| {
+                let mysql_source = matches!(
+                    proof.source,
+                    HumanProofSource::Local(index)
+                        if state
+                            .tenants
+                            .get(index)
+                            .is_some_and(|tenant| tenant.store.sqlite().is_err())
+                );
+                if mysql_source {
+                    HumanReadProfilesV1 {
+                        broker_registry: HumanBrokerRegistryReadProfileV1::Unavailable,
+                        worker_registry: HumanWorkerRegistryReadProfileV1::Unavailable,
+                    }
+                } else {
+                    HumanReadProfilesV1 {
+                        broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
+                        worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
+                    }
+                }
             }),
     };
     if capacity_exhausted && identity.contexts.is_empty() {
@@ -2162,9 +2191,9 @@ fn resources_sync(
         .map_err(state_failure)?;
     let page = if let Some(owned) = &state.owned_human {
         let source = owned_context_source(&state, &proof, &tenant)?;
-        owned.resources(
+        owned.resources_tenant(
             source,
-            tenant.store.sqlite_api()?,
+            &tenant.store,
             &scope,
             &cursor.after_resource,
             key.limit,
@@ -2297,9 +2326,9 @@ fn event_page_sync(
         let HumanProofSource::Local(source) = proof.source else {
             return Err(super::human_sources::unavailable());
         };
-        owned.events(
+        owned.events_tenant(
             source,
-            tenant.store.sqlite_api()?,
+            &tenant.store,
             &scope,
             &filter,
             cursor.after_event,

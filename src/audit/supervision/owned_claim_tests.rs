@@ -250,6 +250,7 @@ fn assert_claim_rereads_the_reservation() {
         &worker.attempt.attempt_id,
         (&broker.0, &broker.1),
         now,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -269,6 +270,7 @@ fn assert_claim_rereads_the_reservation() {
         &worker.attempt.attempt_id,
         (&broker.0, &foreign),
         now,
+        None,
     )
     .err()
     .unwrap();
@@ -685,6 +687,7 @@ fn native_store15_owned_transition_refusals_leave_the_head_unchanged() {
                 &prepare(&second),
                 &reserved.attribution,
                 chrono::Utc::now(),
+                None,
             )
             .unwrap_err()
     });

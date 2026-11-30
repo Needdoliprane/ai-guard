@@ -293,6 +293,18 @@ fn message(db: &Connection, id: &str) -> anyhow::Result<Option<RelayMessageMetad
         id,
     )
 }
+pub(in crate::audit) fn relay_grant_endpoints(
+    db: &Connection,
+    grant_id: &str,
+) -> anyhow::Result<Option<(String, String)>> {
+    Ok(grant(db, grant_id)?.map(|value| (value.source.worker_id, value.destination.worker_id)))
+}
+pub(in crate::audit) fn relay_message_endpoints(
+    db: &Connection,
+    message_id: &str,
+) -> anyhow::Result<Option<(String, String)>> {
+    Ok(message(db, message_id)?.map(|value| (value.source.worker_id, value.destination.worker_id)))
+}
 fn active_grant_at(db: &Connection, grant: &Grant, now: DateTime<Utc>) -> anyhow::Result<()> {
     super::workload::validate_control_time_floor(db, now, None)?;
     forbidden(!grant.revoked && timestamp(&grant.expires_at)? > now)
@@ -565,14 +577,32 @@ impl Store {
     pub fn relay_grant(&self, input: &RelayGrantV1) -> anyhow::Result<RelayReceiptV1> {
         self.relay_grant_with_access(None, input)
     }
-    // Scoped authorization variant; production wiring pending.
-    #[allow(dead_code)]
-    pub(crate) fn relay_grant_scoped(
+    pub(in crate::audit) fn relay_grant_in(
         &self,
-        access: &HumanSourceAccess<'_>,
+        tx: &CheckedTransaction<'_>,
+        clock: &super::workload::AuthorizedControlTimeV1,
         input: &RelayGrantV1,
     ) -> anyhow::Result<RelayReceiptV1> {
-        self.relay_grant_with_access(Some(access), input)
+        request(input.version, &input.operation_id)?;
+        uuid(&input.grant_id)?;
+        input.source.validate()?;
+        input.destination.validate()?;
+        valid(
+            channel_valid(&input.channel) && input.source.worker_id != input.destination.worker_id,
+        )?;
+        let expires = timestamp(&input.expires_at)?;
+        let hash = input_hash("grant", input)?;
+        require_relay(tx)?;
+        let now = clock.at();
+        for endpoint in [&input.source, &input.destination] {
+            self.checked_worker_relay_endpoint(tx, endpoint, now)?;
+        }
+        if let Some(receipt) = replay(tx, &input.operation_id, &hash, "grant")? {
+            return Ok(receipt);
+        }
+        conflict(grant(tx, &input.grant_id)?.is_none())?;
+        let record = grant_record_at(input, expires, now, hash)?;
+        self.persist_relay(tx, &record, None, clock, Origin::Request)
     }
     fn relay_grant_with_access(
         &self,
@@ -586,8 +616,7 @@ impl Store {
         valid(
             channel_valid(&input.channel) && input.source.worker_id != input.destination.worker_id,
         )?;
-        let expires = timestamp(&input.expires_at)?;
-        let hash = input_hash("grant", input)?;
+        let _ = timestamp(&input.expires_at)?;
         let mut db = self
             .db
             .lock()
@@ -600,17 +629,7 @@ impl Store {
         };
         require_relay(&tx)?;
         let clock = super::workload::capture_control_time(&tx)?;
-        let now = clock.at();
-        for endpoint in [&input.source, &input.destination] {
-            self.checked_worker_relay_endpoint(&tx, endpoint, now)?;
-        }
-        if let Some(receipt) = replay(&tx, &input.operation_id, &hash, "grant")? {
-            self.commit_authorized(tx, &clock)?;
-            return Ok(receipt);
-        }
-        conflict(grant(&tx, &input.grant_id)?.is_none())?;
-        let record = grant_record_at(input, expires, now, hash)?;
-        let result = self.persist_relay(&tx, &record, None, &clock, Origin::Request)?;
+        let result = self.relay_grant_in(&tx, &clock, input)?;
         self.commit_authorized(tx, &clock)?;
         Ok(result)
     }
@@ -618,8 +637,7 @@ impl Store {
     pub fn relay_revoke(&self, input: &RelayRevokeV1) -> anyhow::Result<RelayReceiptV1> {
         self.relay_revoke_with_access(None, input)
     }
-    // Scoped authorization variant; production wiring pending.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn relay_revoke_scoped(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -627,31 +645,20 @@ impl Store {
     ) -> anyhow::Result<RelayReceiptV1> {
         self.relay_revoke_with_access(Some(access), input)
     }
-    fn relay_revoke_with_access(
+    pub(in crate::audit) fn relay_revoke_in(
         &self,
-        access: Option<&HumanSourceAccess<'_>>,
+        tx: &CheckedTransaction<'_>,
+        clock: &super::workload::AuthorizedControlTimeV1,
         input: &RelayRevokeV1,
     ) -> anyhow::Result<RelayReceiptV1> {
         request(input.version, &input.operation_id)?;
         uuid(&input.grant_id)?;
         let hash = input_hash("revoke_grant", input)?;
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
-        let tx = match access {
-            Some(access) => {
-                self.begin_checked_scoped(&mut db, access, StoreOperationClass::Business)?
-            }
-            None => self.begin_checked(&mut db)?,
-        };
-        require_relay(&tx)?;
-        let clock = super::workload::capture_control_time(&tx)?;
-        if let Some(receipt) = replay(&tx, &input.operation_id, &hash, "revoke_grant")? {
-            self.commit_authorized(tx, &clock)?;
+        require_relay(tx)?;
+        if let Some(receipt) = replay(tx, &input.operation_id, &hash, "revoke_grant")? {
             return Ok(receipt);
         }
-        let mut value = grant(&tx, &input.grant_id)?.ok_or(RelayFailure::NotFound)?;
+        let mut value = grant(tx, &input.grant_id)?.ok_or(RelayFailure::NotFound)?;
         value.revoked = true;
         let record = Record {
             version: 1,
@@ -661,7 +668,28 @@ impl Store {
             actor: None,
             resource: Resource::Grant(value),
         };
-        let result = self.persist_relay(&tx, &record, None, &clock, Origin::Request)?;
+        self.persist_relay(tx, &record, None, clock, Origin::Request)
+    }
+    fn relay_revoke_with_access(
+        &self,
+        access: Option<&HumanSourceAccess<'_>>,
+        input: &RelayRevokeV1,
+    ) -> anyhow::Result<RelayReceiptV1> {
+        request(input.version, &input.operation_id)?;
+        uuid(&input.grant_id)?;
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        let tx = match access {
+            Some(access) => {
+                self.begin_checked_scoped(&mut db, access, StoreOperationClass::Business)?
+            }
+            None => self.begin_checked(&mut db)?,
+        };
+        require_relay(&tx)?;
+        let clock = super::workload::capture_control_time(&tx)?;
+        let result = self.relay_revoke_in(&tx, &clock, input)?;
         self.commit_authorized(tx, &clock)?;
         Ok(result)
     }
@@ -673,8 +701,6 @@ impl Store {
     ) -> anyhow::Result<RelayReceiptV1> {
         self.relay_send_with_access(None, identity, input)
     }
-    // Scoped authorization variant; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn relay_send_scoped(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -839,8 +865,6 @@ impl Store {
     ) -> anyhow::Result<RelayInboxV1> {
         self.relay_inbox_with_access(None, identity, after, limit)
     }
-    // Scoped authorization variant; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn relay_inbox_scoped(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -973,8 +997,6 @@ impl Store {
     ) -> anyhow::Result<RelayReceiptV1> {
         self.relay_ack_with_access(None, identity, input)
     }
-    // Scoped authorization variant; production wiring pending.
-    #[allow(dead_code)]
     pub(crate) fn relay_ack_scoped(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -1043,41 +1065,21 @@ impl Store {
     pub fn relay_prune(&self, input: &RelayPruneV1) -> anyhow::Result<RelayReceiptV1> {
         self.relay_prune_with_access(None, input)
     }
-    // Scoped authorization variant; production wiring pending.
-    #[allow(dead_code)]
-    pub(crate) fn relay_prune_scoped(
+    pub(in crate::audit) fn relay_prune_in(
         &self,
-        access: &HumanSourceAccess<'_>,
-        input: &RelayPruneV1,
-    ) -> anyhow::Result<RelayReceiptV1> {
-        self.relay_prune_with_access(Some(access), input)
-    }
-    fn relay_prune_with_access(
-        &self,
-        access: Option<&HumanSourceAccess<'_>>,
+        tx: &CheckedTransaction<'_>,
+        clock: &super::workload::AuthorizedControlTimeV1,
         input: &RelayPruneV1,
     ) -> anyhow::Result<RelayReceiptV1> {
         request(input.version, &input.operation_id)?;
         uuid(&input.message_id)?;
         let hash = input_hash("prune", input)?;
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
-        let tx = match access {
-            Some(access) => {
-                self.begin_checked_scoped(&mut db, access, StoreOperationClass::Business)?
-            }
-            None => self.begin_checked(&mut db)?,
-        };
-        require_relay(&tx)?;
-        let clock = super::workload::capture_control_time(&tx)?;
-        if let Some(receipt) = replay(&tx, &input.operation_id, &hash, "prune")? {
-            self.commit_authorized(tx, &clock)?;
+        require_relay(tx)?;
+        if let Some(receipt) = replay(tx, &input.operation_id, &hash, "prune")? {
             return Ok(receipt);
         }
         let now = clock.at();
-        let mut value = message(&tx, &input.message_id)?.ok_or(RelayFailure::NotFound)?;
+        let mut value = message(tx, &input.message_id)?.ok_or(RelayFailure::NotFound)?;
         if timestamp(&value.expires_at)? > now {
             return Err(RelayFailure::Forbidden.into());
         }
@@ -1090,7 +1092,28 @@ impl Store {
             actor: None,
             resource: Resource::Message(value),
         };
-        let result = self.persist_relay(&tx, &record, None, &clock, Origin::Request)?;
+        self.persist_relay(tx, &record, None, clock, Origin::Request)
+    }
+    fn relay_prune_with_access(
+        &self,
+        access: Option<&HumanSourceAccess<'_>>,
+        input: &RelayPruneV1,
+    ) -> anyhow::Result<RelayReceiptV1> {
+        request(input.version, &input.operation_id)?;
+        uuid(&input.message_id)?;
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        let tx = match access {
+            Some(access) => {
+                self.begin_checked_scoped(&mut db, access, StoreOperationClass::Business)?
+            }
+            None => self.begin_checked(&mut db)?,
+        };
+        require_relay(&tx)?;
+        let clock = super::workload::capture_control_time(&tx)?;
+        let result = self.relay_prune_in(&tx, &clock, input)?;
         self.commit_authorized(tx, &clock)?;
         Ok(result)
     }

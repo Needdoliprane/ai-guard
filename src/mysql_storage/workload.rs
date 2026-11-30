@@ -90,6 +90,13 @@ impl Verified {
         self.projection.has_historical_digest(digest)
     }
 
+    pub(super) fn visit_historical_digests(
+        &self,
+        visit: impl FnMut([u8; 32]) -> Result<()>,
+    ) -> Result<()> {
+        self.projection.visit_historical_digests(visit)
+    }
+
     pub(super) fn historical_digest_owner(
         &self,
         digest: &[u8; 32],

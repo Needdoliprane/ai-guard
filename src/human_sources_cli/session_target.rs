@@ -326,6 +326,7 @@ mod tests {
                 workspace_import_policy_version: 1,
                 provider: "generic".into(),
                 capture_output: false,
+                egress: None,
             },
         });
         Ok(serde_json::to_value(ProvisionSessionLaunchTargetV1 {

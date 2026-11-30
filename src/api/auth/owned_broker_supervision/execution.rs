@@ -79,6 +79,29 @@ pub(in crate::api) struct OwnedBrokerExecutionWork {
 }
 
 impl OwnedBrokerExecutionWork {
+    /// Gateway state retained for the life of this accepted execution work.
+    pub(in crate::api) fn state(&self) -> &GatewayState {
+        &self.identity.state
+    }
+
+    /// Request screening dictionary (gateway secrets + this broker's bearer).
+    pub(in crate::api) fn redactor(&self) -> &Redactor {
+        &self.identity.redactor
+    }
+
+    /// Configured worker quota policy of the authenticated tenant.
+    pub(in crate::api) fn worker_quota(&self) -> &crate::control::QuotaPolicyV1 {
+        &self.identity.tenant.worker_quota
+    }
+
+    /// Charge the tenant's control write quota before a fresh mutating step.
+    pub(in crate::api) fn charge_write_quota(&self) -> Result<(), ExecutionCode> {
+        self.identity
+            .tenant
+            .write_quota()
+            .map_err(|_| ExecutionCode::ExecutionUnavailable)
+    }
+
     /// Target chosen by the transport gate's exact route classification.
     pub(in crate::api) fn target(&self) -> OwnedExecutionTargetV1 {
         self.target
@@ -121,6 +144,44 @@ impl OwnedBrokerExecutionWork {
             + 'static,
     {
         let mutating = self.target.operation().mutating();
+        self.run_mode(mutating, target).await
+    }
+
+    /// Runs a non-mutating phase of a multi-phase member (such as Phase 1
+    /// replay lookup / decision request preparation) on the read lane without
+    /// withholding refusals as if a mutation may have committed.
+    pub(in crate::api) async fn run_read<T, F>(
+        self: Arc<Self>,
+        target: F,
+    ) -> OwnedExecutionChecked<T>
+    where
+        T: Serialize + Send + 'static,
+        F: FnOnce(
+                &Store,
+                &HumanSourceAccess<'_>,
+                &OwnedBrokerWindow<'_>,
+                &OwnedRetainedSourceFacts,
+                &BrokerIdentityV1,
+            ) -> OwnedChecked<OwnedExecutionChecked<T>>
+            + Send
+            + 'static,
+    {
+        self.run_mode(false, target).await
+    }
+
+    async fn run_mode<T, F>(self: Arc<Self>, mutating: bool, target: F) -> OwnedExecutionChecked<T>
+    where
+        T: Serialize + Send + 'static,
+        F: FnOnce(
+                &Store,
+                &HumanSourceAccess<'_>,
+                &OwnedBrokerWindow<'_>,
+                &OwnedRetainedSourceFacts,
+                &BrokerIdentityV1,
+            ) -> OwnedChecked<OwnedExecutionChecked<T>>
+            + Send
+            + 'static,
+    {
         let owned = Arc::clone(&self.identity.owned);
         let shared = Arc::clone(&self.identity.state.io);
         let tenant = Arc::clone(&self.identity.tenant.io);

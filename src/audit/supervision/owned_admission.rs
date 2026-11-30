@@ -23,12 +23,21 @@ use crate::{
         },
         owned_supervision::OwnedSourceFormatV2,
     },
+    control::session_control::{OidcInitiatorSessionV1, SessionLaunchTargetRecordV1},
     identity::{
-        HumanAccountV1, HumanCapabilityV1, MembershipV1, ResourceGrantV1, ResourceKindV1,
-        ResourceRefV1,
+        HumanAccountV1, HumanCapabilityV1, MembershipV1, PrincipalRefV1, ResourceGrantV1,
+        ResourceKindV1, ResourceRefV1,
     },
     workload::WorkloadFailureV1,
 };
+
+/// Live process-local admission check for a persisted OIDC initiator session.
+/// Returns `true` only when the gateway currently holds that exact admitted
+/// OIDC session (not logged out, revoked, expired, rotating, or lost across
+/// restart) with `required` inside its mapped capability ceiling. `None` fails
+/// closed for every OIDC initiator.
+pub(crate) type OidcInitiatorAdmits<'a> =
+    &'a (dyn Fn(&PrincipalRefV1, &OidcInitiatorSessionV1, HumanCapabilityV1) -> bool + Sync);
 
 fn permission(ok: bool) -> anyhow::Result<()> {
     if ok {
@@ -93,13 +102,114 @@ pub(in crate::audit) fn owned_format(db: &Connection) -> anyhow::Result<bool> {
         .is_some())
 }
 
-/// The physical format admits the owned rail of this lot
-/// (`admits_sqlite_reservation`: SQLite 15 only, SQLite 14 refused).
+/// The physical format admits the owned rail (`admits_sqlite_reservation`:
+/// SQLite 15 and native SQLite 16; SQLite 14 refused).
 pub(in crate::audit) fn admits_owned_rail(format: i64) -> bool {
     u32::try_from(format)
         .ok()
         .and_then(OwnedSourceFormatV2::from_verified)
         .is_some_and(admits_sqlite_reservation)
+}
+
+/// Fail closed when the session has a durable human STOP.
+pub(in crate::audit) fn require_unstopped(db: &Connection, session_id: &str) -> anyhow::Result<()> {
+    let id = uuid::Uuid::parse_str(session_id)
+        .ok()
+        .filter(|id| !id.is_nil() && id.hyphenated().to_string() == session_id)
+        .ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
+    if crate::audit::owned_session_stop::session_stopped(db, id)? {
+        return Err(BrokerRegistryFailureV1::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+/// The committed OIDC initiator session recorded on the native launch event
+/// for `session_id`, if any. Returns `Ok(None)` when the preparation tables
+/// are absent or no launch event exists for `session_id`.
+fn launch_initiator_session(
+    db: &Connection,
+    session_id: &str,
+    expected_principal_key: &str,
+) -> anyhow::Result<Option<OidcInitiatorSessionV1>> {
+    if !crate::audit::session_prepare::installed(db)? {
+        return Ok(None);
+    }
+    let row: Option<(i64, String)> = db
+        .query_row(
+            "SELECT event_seq,event_hash FROM session_launches WHERE session_id=?1",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((event_seq, event_hash)) = row else {
+        return Ok(None);
+    };
+    let stored = db.query_row(
+        "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE seq=?1",
+        [event_seq],
+        crate::audit::row_event,
+    )?;
+    anyhow::ensure!(
+        stored.hash == event_hash
+            && stored.event.kind == crate::audit::session_prepare::LAUNCHED_KIND
+            && stored.event.session_id.as_deref() == Some(session_id)
+            && stored.event.data["session_id"].as_str() == Some(session_id),
+        "retained session launch differs from its audit event"
+    );
+    if stored.event.data["principal_key"].as_str() != Some(expected_principal_key) {
+        return Ok(None);
+    }
+    match stored.event.data.get("initiator_session") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => {
+            let session: OidcInitiatorSessionV1 = serde_json::from_value(value.clone())?;
+            session.validate()?;
+            Ok(Some(session))
+        }
+    }
+}
+
+/// When an owned reservation is bound to a committed native launch, verify
+/// that the engaged launch target revision is still current and active.
+fn require_launch_target_current(
+    db: &Connection,
+    tenant: &str,
+    launch_operation_id: &str,
+) -> anyhow::Result<()> {
+    if !crate::audit::session_prepare::installed(db)? {
+        return Err(BrokerRegistryFailureV1::PermissionDenied.into());
+    }
+    let receipt_json: Option<String> = db
+        .query_row(
+            "SELECT receipt_json FROM session_launches WHERE operation_id=?1",
+            [launch_operation_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(receipt_json) = receipt_json else {
+        return Err(BrokerRegistryFailureV1::PermissionDenied.into());
+    };
+    let receipt: crate::control::session_control::SessionLaunchReceiptV1 =
+        serde_json::from_str(&receipt_json)?;
+    let row: Option<(i64, bool, String)> = db
+        .query_row(
+            "SELECT revision,active,payload_json FROM session_launch_targets WHERE launch_target_id=?1",
+            [receipt.launch_target_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((revision, active, payload)) = row else {
+        return Err(BrokerRegistryFailureV1::PermissionDenied.into());
+    };
+    let record: SessionLaunchTargetRecordV1 = serde_json::from_str(&payload)?;
+    record.validate()?;
+    permission(
+        active
+            && record.active
+            && record.tenant_id == tenant
+            && u64::try_from(revision)? == receipt.target_revision
+            && record.revision == receipt.target_revision,
+    )
 }
 
 /// Open-time replay of one attribution: the tenant binding, the event's
@@ -185,20 +295,32 @@ pub(in crate::audit) fn current_session_grant(
 /// November 2026 on broker-driven effects): the owner of the nominative
 /// Session grant is an active account with an active membership of the
 /// tenant, in the grant's organization, that still holds `LaunchSession`.
-/// Only a local initiator is admitted for now: the current admitted OIDC
-/// session and its launch ceiling must be re-checked before any effect, and
-/// the identity lot does not expose that check yet. Any other owner is
-/// refused, so an SSO-initiated session cannot drive a reservation or claim.
+/// For an OIDC initiator (`HumanOidc`), the live gateway admission predicate
+/// (`oidc`) MUST also verify that the committed launch's OIDC session is
+/// still admitted in memory with `LaunchSession` inside its capability
+/// ceiling; without a live predicate (or after logout, expiry, revocation or
+/// gateway restart), OIDC initiators fail closed with `PermissionDenied`.
 pub(in crate::audit) fn require_initiator(
     db: &Connection,
     tenant: &str,
     grant: &ResourceGrantV1,
+    oidc: Option<OidcInitiatorAdmits<'_>>,
 ) -> anyhow::Result<()> {
-    permission(matches!(
-        grant.owner,
-        crate::identity::PrincipalRefV1::HumanLocal { .. }
-    ))?;
     let principal = grant.owner.key()?;
+    match &grant.owner {
+        PrincipalRefV1::HumanLocal { .. } => {}
+        PrincipalRefV1::HumanOidc { .. } => {
+            let admits = oidc.ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
+            let session = launch_initiator_session(db, &grant.resource.resource_id, &principal)?
+                .ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
+            permission(admits(
+                &grant.owner,
+                &session,
+                HumanCapabilityV1::LaunchSession,
+            ))?;
+        }
+        _ => return Err(BrokerRegistryFailureV1::PermissionDenied.into()),
+    }
     let account: Option<HumanAccountV1> = crate::audit::identity::json_row(
         db,
         "SELECT payload_json FROM identity_accounts WHERE principal_key=?1",
@@ -279,6 +401,7 @@ pub(in crate::audit) fn require_current(
     tenant: &str,
     attribution: &OwnedReservationAttributionV1,
     now: chrono::DateTime<chrono::Utc>,
+    oidc: Option<OidcInitiatorAdmits<'_>>,
 ) -> anyhow::Result<()> {
     // Every retained event precedes this check.
     let retained = i64::MAX;
@@ -300,9 +423,28 @@ pub(in crate::audit) fn require_current(
     closed(crate::audit::workload::validate_broker_identity_at(
         db, &identity, now, retained,
     ))?;
+    // A durable human STOP closes every subsequent reservation step, claim, or
+    // E3 opening immediately.
+    require_unstopped(db, &attribution.session_id)?;
     let grant = current_session_grant(db, tenant, &attribution.session_id)?
         .ok_or(BrokerRegistryFailureV1::PermissionDenied)?;
-    require_initiator(db, tenant, &grant)
+    require_initiator(db, tenant, &grant, oidc)?;
+    if let Some(launch_op) = &attribution.launch_operation_id {
+        require_launch_target_current(db, tenant, launch_op)?;
+    }
+    if let (Some(expected_tenant), Some(expected_session)) = (
+        &attribution.egress_tenant_policy_digest,
+        &attribution.egress_session_policy_digest,
+    ) {
+        let admitted =
+            crate::audit::egress::current_egress_policy_admits(db, &attribution.session_id, now)?;
+        permission(matches!(
+            admitted,
+            Some((ref current_tenant, ref current_session))
+                if current_tenant == expected_tenant && current_session == expected_session
+        ))?;
+    }
+    Ok(())
 }
 
 /// What a settlement presenter may settle. The attributed broker incarnation
@@ -538,7 +680,6 @@ pub(in crate::audit) fn execution_by_start_operation(
 /// to the exact reservation, whose attribution must name the authenticated
 /// broker and incarnation and still be current. A historical or foreign
 /// reservation never authorizes a fresh opening.
-#[allow(dead_code)]
 pub(in crate::audit) fn require_opening_authority(
     db: &Connection,
     tenant: &str,
@@ -546,6 +687,7 @@ pub(in crate::audit) fn require_opening_authority(
     attempt_id: &str,
     broker: (&str, &str),
     now: chrono::DateTime<chrono::Utc>,
+    oidc: Option<OidcInitiatorAdmits<'_>>,
 ) -> anyhow::Result<OwnedExecution> {
     let worker = load_worker(db, worker_id)?.ok_or(ControlFailure::NotFound)?;
     conflict(worker.attempt.attempt_id == attempt_id)?;
@@ -561,6 +703,6 @@ pub(in crate::audit) fn require_opening_authority(
             && attribution.incarnation_id == broker.1
             && attribution.attempt_id.as_deref() == Some(attempt_id),
     )?;
-    require_current(db, tenant, attribution, now)?;
+    require_current(db, tenant, attribution, now, oidc)?;
     Ok(execution)
 }

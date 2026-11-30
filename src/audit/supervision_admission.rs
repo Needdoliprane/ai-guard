@@ -152,7 +152,18 @@ impl Record {
                 && attribution.authority_id == launch.authority_id
                 && attribution.worker_id.as_deref() == worker.map(|w| w.worker_id.as_str())
                 && attribution.attempt_id.as_deref()
-                    == worker.map(|w| w.attempt.attempt_id.as_str()),
+                    == worker.map(|w| w.attempt.attempt_id.as_str())
+                && request.launch_operation_id.is_none_or(|op| {
+                    attribution.launch_operation_id.as_deref() == Some(op.to_string().as_str())
+                        && attribution.launch_material_hash == request.launch_material_hash
+                })
+                && (launch.egress.is_some()
+                    || (attribution.egress_tenant_policy_digest.is_none()
+                        && attribution.egress_session_policy_digest.is_none()))
+                && (worker.is_none()
+                    || launch.egress.is_none()
+                    || (attribution.egress_tenant_policy_digest.is_some()
+                        && attribution.egress_session_policy_digest.is_some())),
         )?;
         Ok((request, legacy, attribution))
     }

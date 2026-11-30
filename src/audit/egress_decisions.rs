@@ -551,6 +551,59 @@ impl Store {
         })
     }
 
+    /// Record or replay an owned E3 channel opening inside the caller's
+    /// checked transaction, which the caller commits. The caller has already
+    /// verified broker proof, format admission (`Format15 | Format16`), live
+    /// opening authority (`require_opening_authority`), and active E1 egress
+    /// policy for a fresh opening.
+    pub(in crate::audit) fn record_egress_channel_open_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        clock: &super::workload::AuthorizedControlTimeV1,
+        request: &EgressChannelOpeningRequestV1,
+    ) -> anyhow::Result<EgressChannelOpeningReceiptV1> {
+        anyhow::ensure!(request.version == 1, EgressJournalError::Invalid);
+        let observation = EgressObservationV1::ChannelOpened {
+            binding: request.binding.clone(),
+        };
+        let kind = observation_kind(&observation);
+        let data = serde_json::to_value(&observation)?;
+        if let Some(existing) = by_id(tx, &request.observation_id)? {
+            anyhow::ensure!(
+                existing.event.kind == kind && existing.event.data == data,
+                EgressJournalError::Conflict
+            );
+            return Ok(EgressChannelOpeningReceiptV1 {
+                version: 1,
+                observation_id: request.observation_id.clone(),
+                binding: request.binding.clone(),
+                disposition: EgressChannelOpeningDispositionV1::Replayed,
+                receipt: receipt(&existing),
+            });
+        }
+        anyhow::ensure!(
+            worker_facts(tx, &request.binding)? == WorkerFacts::Eligible,
+            EgressJournalError::Invalid
+        );
+        let mut ev = event(
+            kind,
+            &request.observation_id,
+            &request.binding.session_id,
+            &request.binding.worker_id,
+            data,
+        );
+        ev.timestamp = crate::broker_registry::format_time(clock.at());
+        let (ev, payload) = self.prepare_egress_event(ev)?;
+        let stored = self.append_authorized_in_transaction(tx, ev, payload, clock)?;
+        Ok(EgressChannelOpeningReceiptV1 {
+            version: 1,
+            observation_id: request.observation_id.clone(),
+            binding: request.binding.clone(),
+            disposition: EgressChannelOpeningDispositionV1::Fresh,
+            receipt: receipt(&stored),
+        })
+    }
+
     fn record_egress_observation(
         &self,
         version: u32,

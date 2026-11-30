@@ -71,6 +71,18 @@ pub enum OwnedBrokerExecutionOperationV1 {
     /// Bounded page of the human STOPs of launches designated to the
     /// authenticated broker, including launches already running.
     StopInbox,
+    /// Broker settlement of a never-claimed owned worker before start (`run-2 D2`).
+    AbandonBeforeStart,
+    /// Native owned E3 egress channel opening (`control16` / Store15 & Store16).
+    EgressChannelOpen,
+    /// Native R5 directed relay grant for workers attributed to this broker.
+    RelayGrant,
+    /// Native R5 relay grant revocation.
+    RelayRevoke,
+    /// Native R5 relay message prune.
+    RelayPrune,
+    /// Native R5 relay retention status read.
+    RelayRetention,
 }
 
 /// Identifiers carried by the exact route of each member.
@@ -83,7 +95,7 @@ pub enum OwnedExecutionRouteScopeV1 {
 }
 
 impl OwnedBrokerExecutionOperationV1 {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 21] = [
         Self::LaunchInbox,
         Self::LaunchMaterial,
         Self::InitialDecision,
@@ -99,11 +111,17 @@ impl OwnedBrokerExecutionOperationV1 {
         Self::ExecutionEvents,
         Self::ProviderActivity,
         Self::StopInbox,
+        Self::AbandonBeforeStart,
+        Self::EgressChannelOpen,
+        Self::RelayGrant,
+        Self::RelayRevoke,
+        Self::RelayPrune,
+        Self::RelayRetention,
     ];
 
     pub const fn method(self) -> &'static str {
         match self {
-            Self::LaunchMaterial | Self::ArmRead => "GET",
+            Self::LaunchMaterial | Self::ArmRead | Self::RelayRetention => "GET",
             Self::LaunchInbox
             | Self::StopInbox
             | Self::InitialDecision
@@ -116,15 +134,24 @@ impl OwnedBrokerExecutionOperationV1 {
             | Self::HelperCleanup
             | Self::ExportRequest
             | Self::ExecutionEvents
-            | Self::ProviderActivity => "POST",
+            | Self::ProviderActivity
+            | Self::AbandonBeforeStart
+            | Self::EgressChannelOpen
+            | Self::RelayGrant
+            | Self::RelayRevoke
+            | Self::RelayPrune => "POST",
         }
     }
 
     pub const fn scope(self) -> OwnedExecutionRouteScopeV1 {
         match self {
-            Self::LaunchInbox | Self::StopInbox | Self::SupervisedReservation => {
-                OwnedExecutionRouteScopeV1::Broker
-            }
+            Self::LaunchInbox
+            | Self::StopInbox
+            | Self::SupervisedReservation
+            | Self::RelayGrant
+            | Self::RelayRevoke
+            | Self::RelayPrune
+            | Self::RelayRetention => OwnedExecutionRouteScopeV1::Broker,
             Self::LaunchMaterial | Self::InitialDecision => OwnedExecutionRouteScopeV1::Launch,
             Self::ArmRead => OwnedExecutionRouteScopeV1::WorkerArm,
             Self::WorkerTransition
@@ -135,7 +162,9 @@ impl OwnedBrokerExecutionOperationV1 {
             | Self::HelperCleanup
             | Self::ExportRequest
             | Self::ExecutionEvents
-            | Self::ProviderActivity => OwnedExecutionRouteScopeV1::Worker,
+            | Self::ProviderActivity
+            | Self::AbandonBeforeStart
+            | Self::EgressChannelOpen => OwnedExecutionRouteScopeV1::Worker,
         }
     }
 
@@ -157,6 +186,12 @@ impl OwnedBrokerExecutionOperationV1 {
             Self::ExportRequest => "export-requests",
             Self::ExecutionEvents => "events",
             Self::ProviderActivity => "provider-activity",
+            Self::AbandonBeforeStart => "settlements",
+            Self::EgressChannelOpen => "egress-channel-openings",
+            Self::RelayGrant => "relay-grants",
+            Self::RelayRevoke => "relay-revokes",
+            Self::RelayPrune => "relay-prunes",
+            Self::RelayRetention => "relay-retention",
         }
     }
 
@@ -193,22 +228,29 @@ impl OwnedBrokerExecutionOperationV1 {
     pub const fn mutating(self) -> bool {
         !matches!(
             self,
-            Self::LaunchInbox | Self::StopInbox | Self::LaunchMaterial | Self::ArmRead
+            Self::LaunchInbox
+                | Self::StopInbox
+                | Self::LaunchMaterial
+                | Self::ArmRead
+                | Self::RelayRetention
         )
     }
 
-    /// Maximum request body; zero means a bodyless GET. Members whose typed
-    /// request is not yet wired keep the shared transport bound until their
-    /// slice fixes a tighter one.
+    /// Maximum request body; zero means a bodyless GET.
     pub const fn request_limit(self) -> usize {
         match self {
-            Self::LaunchMaterial | Self::ArmRead => 0,
+            Self::LaunchMaterial | Self::ArmRead | Self::RelayRetention => 0,
             Self::LaunchInbox | Self::StopInbox | Self::InitialDecision => SMALL_REQUEST_BYTES,
             Self::WorkerClaim
             | Self::HelperClaim
             | Self::HelperObservation
             | Self::HelperCleanup
-            | Self::ExportRequest => RECORD_BYTES,
+            | Self::ExportRequest
+            | Self::AbandonBeforeStart
+            | Self::EgressChannelOpen
+            | Self::RelayGrant
+            | Self::RelayRevoke
+            | Self::RelayPrune => RECORD_BYTES,
             Self::SupervisedReservation
             | Self::WorkerTransition
             | Self::Arm
@@ -223,16 +265,23 @@ impl OwnedBrokerExecutionOperationV1 {
             | Self::HelperCleanup
             | Self::ExportRequest
             | Self::ExecutionEvents
-            | Self::ProviderActivity => RECEIPT_RESPONSE_BYTES,
-            Self::LaunchInbox | Self::StopInbox | Self::InitialDecision | Self::HelperClaim => {
-                RECORD_BYTES
-            }
+            | Self::ProviderActivity
+            | Self::EgressChannelOpen
+            | Self::RelayGrant
+            | Self::RelayRevoke
+            | Self::RelayPrune => RECEIPT_RESPONSE_BYTES,
+            Self::LaunchInbox
+            | Self::StopInbox
+            | Self::InitialDecision
+            | Self::HelperClaim
+            | Self::RelayRetention => RECORD_BYTES,
             Self::LaunchMaterial
             | Self::SupervisedReservation
             | Self::WorkerTransition
             | Self::Arm
             | Self::ArmRead
-            | Self::WorkerClaim => MAX_OWNED_EXECUTION_RESPONSE_BYTES,
+            | Self::WorkerClaim
+            | Self::AbandonBeforeStart => MAX_OWNED_EXECUTION_RESPONSE_BYTES,
         }
     }
 }
@@ -355,6 +404,10 @@ impl OwnedExecutionTargetV1 {
             ["launch-inbox"] => Self::broker(Op::LaunchInbox),
             ["stop-inbox"] => Self::broker(Op::StopInbox),
             ["supervised-reservations"] => Self::broker(Op::SupervisedReservation),
+            ["relay-grants"] => Self::broker(Op::RelayGrant),
+            ["relay-revokes"] => Self::broker(Op::RelayRevoke),
+            ["relay-prunes"] => Self::broker(Op::RelayPrune),
+            ["relay-retention"] => Self::broker(Op::RelayRetention),
             ["launches", launch] => Self::launch(Op::LaunchMaterial, canonical(launch)?),
             ["launches", launch, "decision"] => {
                 Self::launch(Op::InitialDecision, canonical(launch)?)

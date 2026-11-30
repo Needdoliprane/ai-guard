@@ -460,6 +460,346 @@ pub(crate) enum ProjectionCell {
 
 pub(crate) type ProjectionRows = BTreeMap<&'static str, Vec<Vec<ProjectionCell>>>;
 
+#[cfg(any(feature = "mysql-storage", test))]
+impl Projection {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Visit every local human credential digest (active or revoked, so
+    /// candidate indexing matches SQLite and never shadows another class).
+    pub(crate) fn visit_local_digests(
+        &self,
+        mut visit: impl FnMut([u8; 32]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        for (credential, _) in self.credentials.values() {
+            let bytes = hex::decode(&credential.sha256_digest)?;
+            let digest: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid local credential digest length"))?;
+            visit(digest)?;
+        }
+        Ok(())
+    }
+
+    /// Authenticate a local human credential digest against this verified
+    /// projection at `now`, matching `Store::authenticate_local_digest_checked`.
+    pub(crate) fn authenticate_local_digest(
+        &self,
+        digest: &[u8; 32],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Option<crate::identity::VerifiedLocalCredentialV1>> {
+        let expected = hex::encode(digest);
+        let Some((binding, _)) = self
+            .credentials
+            .values()
+            .find(|(c, _)| c.sha256_digest == expected)
+        else {
+            return Ok(None);
+        };
+        binding.validate()?;
+        if !binding.active {
+            return Err(IdentityFailureV1::IdentityRevoked.into());
+        }
+        if let Some(expiry) = &binding.expires_at
+            && chrono::DateTime::parse_from_rfc3339(expiry)?.with_timezone(&chrono::Utc) <= now
+        {
+            return Err(IdentityFailureV1::CredentialExpired.into());
+        }
+        let account = self
+            .accounts
+            .get(&binding.principal.key()?)
+            .map(|(a, _)| a)
+            .ok_or(IdentityFailureV1::IdentityRevoked)?;
+        if !account.active {
+            return Err(IdentityFailureV1::IdentityRevoked.into());
+        }
+        Ok(Some(crate::identity::VerifiedLocalCredentialV1 {
+            principal: binding.principal.clone(),
+            credential_id: binding.credential_id.clone(),
+            revision: binding.revision,
+            expires_at: binding.expires_at.clone(),
+        }))
+    }
+
+    /// Build a human identity profile snapshot from this verified projection.
+    pub(crate) fn human_profile_snapshot(
+        &self,
+        principal: &PrincipalRefV1,
+    ) -> anyhow::Result<crate::audit::HumanProfileSnapshotV1> {
+        let key = principal.key()?;
+        let Some((account, _)) = self.accounts.get(&key).filter(|(a, _)| a.active) else {
+            return Ok(crate::audit::HumanProfileSnapshotV1 {
+                account: None,
+                memberships: vec![],
+                authorization_revision: Some(self.revision),
+                human_rights_marker: false,
+            });
+        };
+        let memberships: Vec<MembershipV1> = self
+            .memberships
+            .values()
+            .filter(|(m, _)| m.active && &m.principal == principal)
+            .map(|(m, _)| m.clone())
+            .collect();
+        anyhow::ensure!(
+            memberships.len() <= 256,
+            "human membership capacity exceeded"
+        );
+        Ok(crate::audit::HumanProfileSnapshotV1 {
+            account: Some(account.clone()),
+            memberships,
+            authorization_revision: Some(self.revision),
+            human_rights_marker: false,
+        })
+    }
+
+    /// Authorize one human context selection against this verified projection.
+    pub(crate) fn authorize_human_context(
+        &self,
+        principal: &PrincipalRefV1,
+        tenant_id: &str,
+        membership_id: &str,
+        expected_revision: u64,
+        mode: crate::identity::ContextModeV1,
+    ) -> anyhow::Result<crate::identity::AuthorizedScopeV1> {
+        let key = principal.key()?;
+        let account = self
+            .accounts
+            .get(&key)
+            .map(|(a, _)| a)
+            .ok_or(IdentityFailureV1::IdentityRevoked)?;
+        if !account.active {
+            return Err(IdentityFailureV1::IdentityRevoked.into());
+        }
+        let membership = self
+            .memberships
+            .get(membership_id)
+            .map(|(m, _)| m)
+            .ok_or(IdentityFailureV1::ContextRevoked)?;
+        invalid(membership.tenant_id == tenant_id)?;
+        let scope =
+            crate::identity::authorize_context(principal, membership, mode, expected_revision)?
+                .at_authorization_revision(self.revision);
+        Ok(scope)
+    }
+
+    /// Revalidate an already-authorized scope against this verified projection,
+    /// preserving any capability ceiling.
+    pub(crate) fn revalidate_scope(
+        &self,
+        scope: &crate::identity::AuthorizedScopeV1,
+        tenant_id: &str,
+    ) -> anyhow::Result<crate::identity::AuthorizedScopeV1> {
+        if scope.tenant_id() != tenant_id || self.revision != scope.authorization_revision() {
+            return Err(IdentityFailureV1::ContextRevoked.into());
+        }
+        let current = self.authorize_human_context(
+            scope.principal(),
+            tenant_id,
+            scope.membership_id(),
+            scope.membership_revision(),
+            scope.mode(),
+        )?;
+        Ok(scope.retain_ceiling_on_revalidation(current)?)
+    }
+
+    /// Verify a `control.identity.access` read audit event during projection replay.
+    pub(crate) fn verify_read_audit(
+        &self,
+        record: &crate::audit::human::HumanReadAuditV1,
+    ) -> anyhow::Result<()> {
+        crate::audit::human::validate_read(record)?;
+        invalid(!crate::audit::human_rights::read_action_requires_marker(
+            &record.action,
+        ))?;
+        invalid(record.authorization_revision == self.revision)?;
+        let account = self
+            .accounts
+            .get(&record.principal.key()?)
+            .ok_or(IdentityFailureV1::IdentityRevoked)?;
+        invalid(account.0.active)?;
+        if let Some(id) = record.membership_id.as_ref() {
+            let member = self
+                .memberships
+                .get(id)
+                .ok_or(IdentityFailureV1::ContextRevoked)?;
+            let scope = crate::identity::authorize_context(
+                &record.principal,
+                &member.0,
+                record.mode.ok_or(IdentityFailureV1::InvalidRequest)?,
+                record
+                    .membership_revision
+                    .ok_or(IdentityFailureV1::InvalidRequest)?,
+            )?;
+            invalid(crate::audit::human_rights::read_action_permitted(
+                &record.action,
+                &scope,
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Project an authorized, keyset-paginated, byte-bounded page of active
+    /// resources matching `Store::human_resources_checked`.
+    pub(crate) fn human_resources_page(
+        &self,
+        scope: &crate::identity::AuthorizedScopeV1,
+        tenant_id: &str,
+        after: &str,
+        limit: usize,
+        transient: &crate::redaction::Redactor,
+    ) -> anyhow::Result<(
+        crate::identity::AuthorizedScopeV1,
+        Vec<crate::identity::HumanResourceItemV1>,
+        String,
+        bool,
+    )> {
+        crate::audit::human::validate_resource_page(after, limit)?;
+        let current = self.revalidate_scope(scope, tenant_id)?;
+        let metadata_ok = current.has_capability(HumanCapabilityV1::ReadMetadata)
+            || (current.mode() == crate::identity::ContextModeV1::Administration
+                && current.has_capability(HumanCapabilityV1::ReadTenantMetadata));
+        if !metadata_ok {
+            return Err(IdentityFailureV1::PermissionDenied.into());
+        }
+        let mut items = Vec::new();
+        let mut position = after.to_owned();
+        let mut has_more = false;
+        let mut bytes = 2usize;
+        for (resource_key, (grant, _)) in &self.resources {
+            if !grant.active
+                || grant.organization_scope != current.organization_scope()
+                || resource_key.as_str() <= after
+                || !current.permits_resource(grant, ResourcePermissionV1::Metadata)
+            {
+                continue;
+            }
+            if items.len() == limit {
+                has_more = true;
+                break;
+            }
+            let item = crate::identity::HumanResourceItemV1 {
+                resource: grant.resource.clone(),
+                owner: grant.owner.clone(),
+                revision: grant.revision.to_string(),
+                permissions: crate::identity::HumanResourcePermissionsV1 {
+                    metadata: current.permits_resource(grant, ResourcePermissionV1::Metadata),
+                    content: current.permits_resource(grant, ResourcePermissionV1::Content),
+                    export: current.permits_resource(grant, ResourcePermissionV1::Export),
+                },
+            };
+            let item: crate::identity::HumanResourceItemV1 =
+                serde_json::from_value(transient.value(&serde_json::to_value(&item)?))?;
+            let size = serde_json::to_vec(&item)?
+                .len()
+                .checked_add(1)
+                .ok_or(IdentityFailureV1::InvalidRequest)?;
+            if bytes.checked_add(size).is_none_or(|total| {
+                total
+                    > crate::identity::HUMAN_MAX_PAGE_BYTES
+                        - crate::identity::HUMAN_PAGE_ENVELOPE_RESERVE
+            }) {
+                anyhow::ensure!(
+                    !items.is_empty(),
+                    "authorized resource exceeds page byte limit"
+                );
+                has_more = true;
+                break;
+            }
+            bytes += size;
+            items.push(item);
+            position = resource_key.clone();
+        }
+        Ok((current, items, position, has_more))
+    }
+
+    /// Check whether `event` maps to an active authorized resource under `scope`
+    /// and `filter`, matching SQLite `Store::human_events_checked`.
+    pub(crate) fn authorized_event_resource(
+        &self,
+        scope: &crate::identity::AuthorizedScopeV1,
+        event: &crate::model::Event,
+        filter: &crate::audit::HumanEventFilterV1,
+    ) -> anyhow::Result<Option<crate::identity::ResourceRefV1>> {
+        if crate::model::event_kind_in_namespace(&event.kind, "control.identity") {
+            return Ok(None);
+        }
+        let (kind, resource_id) = if let Some(session_id) = &event.session_id {
+            (ResourceKindV1::Session, session_id.clone())
+        } else if let Some(sandbox_id) = &event.sandbox_id {
+            (ResourceKindV1::Sandbox, sandbox_id.clone())
+        } else if let Some(agent_id) = &event.agent_id {
+            (ResourceKindV1::Agent, agent_id.clone())
+        } else if let Some(project_id) = &event.project_id {
+            (ResourceKindV1::Project, project_id.clone())
+        } else {
+            return Ok(None);
+        };
+        let candidate = crate::identity::ResourceRefV1 { kind, resource_id };
+        let Ok(key) = candidate.key() else {
+            return Ok(None);
+        };
+        let Some((grant, _)) = self.resources.get(&key) else {
+            return Ok(None);
+        };
+        if !grant.active || grant.organization_scope != scope.organization_scope() {
+            return Ok(None);
+        }
+        if let Some(required) = &filter.resource
+            && &grant.resource != required
+        {
+            return Ok(None);
+        }
+        if !scope.permits_resource(grant, ResourcePermissionV1::Metadata) {
+            return Ok(None);
+        }
+        if filter.view == crate::identity::HumanReadViewV1::Content
+            && !scope.permits_resource(grant, ResourcePermissionV1::Content)
+        {
+            return Ok(None);
+        }
+        if filter.export && !scope.permits_resource(grant, ResourcePermissionV1::Export) {
+            return Ok(None);
+        }
+        Ok(Some(grant.resource.clone()))
+    }
+
+    /// Check filter view capabilities and optional explicit resource filter.
+    pub(crate) fn check_event_filter(
+        &self,
+        scope: &crate::identity::AuthorizedScopeV1,
+        filter: &crate::audit::HumanEventFilterV1,
+    ) -> anyhow::Result<()> {
+        let metadata = scope.has_capability(HumanCapabilityV1::ReadMetadata)
+            || (scope.mode() == crate::identity::ContextModeV1::Administration
+                && scope.has_capability(HumanCapabilityV1::ReadTenantMetadata));
+        if !metadata
+            || (filter.view == crate::identity::HumanReadViewV1::Content
+                && !scope.has_capability(HumanCapabilityV1::ReadContent))
+            || (filter.export && !scope.has_capability(HumanCapabilityV1::Export))
+        {
+            return Err(IdentityFailureV1::PermissionDenied.into());
+        }
+        if let Some(resource) = &filter.resource {
+            resource.validate()?;
+            let grant = self
+                .resources
+                .get(&resource.key()?)
+                .map(|(g, _)| g)
+                .filter(|g| scope.permits_resource(g, ResourcePermissionV1::Metadata))
+                .ok_or(IdentityFailureV1::NotFound)?;
+            if (filter.view == crate::identity::HumanReadViewV1::Content
+                && !scope.permits_resource(grant, ResourcePermissionV1::Content))
+                || (filter.export && !scope.permits_resource(grant, ResourcePermissionV1::Export))
+            {
+                return Err(IdentityFailureV1::PermissionDenied.into());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Projection {
     #[cfg(feature = "mysql-storage")]
     pub(crate) fn has_local_credential_binding(&self, digest: &[u8; 32]) -> bool {
@@ -562,5 +902,303 @@ impl Projection {
                 .push(vec![text(id.clone()), text(hash.clone()), int(*seq)]);
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audit::{HumanEventFilterV1, human::HumanReadAuditV1},
+        identity::{ContextModeV1, HumanReadViewV1, ResourceRefV1, ResourceShareV1},
+        model::Event,
+        redaction::Redactor,
+    };
+    use chrono::{Duration, Utc};
+    use sha2::{Digest, Sha256};
+    use uuid::Uuid;
+
+    fn installer(installation: Uuid) -> PrincipalRefV1 {
+        PrincipalRefV1::trusted_control(installation, TrustedControlComponentV1::Installer)
+    }
+
+    fn apply_change(
+        proj: &mut Projection,
+        actor: &PrincipalRefV1,
+        seq: i64,
+        change: IdentityChangeV1,
+    ) {
+        proj.apply(
+            &IdentityMutationV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                actor: actor.clone(),
+                change,
+            },
+            "tenant-a",
+            seq,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn projection_owned_mysql_human_auth_profile_acl_events_and_read_audit_verification() {
+        let installation = Uuid::new_v4();
+        let actor = installer(installation);
+        let mut proj = Projection::default();
+        let alice = PrincipalRefV1::HumanLocal {
+            installation_id: installation.to_string(),
+            account_id: Uuid::new_v4().to_string(),
+        };
+        let bob = PrincipalRefV1::HumanLocal {
+            installation_id: installation.to_string(),
+            account_id: Uuid::new_v4().to_string(),
+        };
+        let mut seq = 1;
+        for (principal, name) in [(&alice, "Alice"), (&bob, "Bob")] {
+            seq += 1;
+            apply_change(
+                &mut proj,
+                &actor,
+                seq,
+                IdentityChangeV1::Account {
+                    expected_revision: 0,
+                    account: HumanAccountV1 {
+                        version: 1,
+                        principal: principal.clone(),
+                        display_name: name.into(),
+                        revision: 1,
+                        active: true,
+                    },
+                },
+            );
+        }
+        let active_digest: [u8; 32] = Sha256::digest(b"aigh1_active_token_fixture").into();
+        let revoked_digest: [u8; 32] = Sha256::digest(b"aigh1_revoked_token_fixture").into();
+        let expired_digest: [u8; 32] = Sha256::digest(b"aigh1_expired_token_fixture").into();
+        let now = Utc::now();
+        for (digest, active, expires_at) in [
+            (
+                active_digest,
+                true,
+                Some((now + Duration::hours(1)).to_rfc3339()),
+            ),
+            (revoked_digest, false, None),
+            (
+                expired_digest,
+                true,
+                Some((now - Duration::seconds(5)).to_rfc3339()),
+            ),
+        ] {
+            seq += 1;
+            apply_change(
+                &mut proj,
+                &actor,
+                seq,
+                IdentityChangeV1::Credential {
+                    expected_revision: 0,
+                    binding: LocalCredentialV1 {
+                        version: 1,
+                        credential_id: Uuid::new_v4().to_string(),
+                        principal: alice.clone(),
+                        sha256_digest: hex::encode(digest),
+                        revision: 1,
+                        active,
+                        expires_at,
+                    },
+                },
+            );
+        }
+        let alice_membership = Uuid::new_v4().to_string();
+        let bob_membership = Uuid::new_v4().to_string();
+        for (mid, principal) in [(&alice_membership, &alice), (&bob_membership, &bob)] {
+            seq += 1;
+            apply_change(
+                &mut proj,
+                &actor,
+                seq,
+                IdentityChangeV1::Membership {
+                    expected_revision: 0,
+                    membership: MembershipV1 {
+                        version: 1,
+                        membership_id: mid.clone(),
+                        principal: principal.clone(),
+                        tenant_id: "tenant-a".into(),
+                        organization_scope: "org-a".into(),
+                        revision: 1,
+                        active: true,
+                        capabilities: [HumanCapabilityV1::ReadMetadata].into_iter().collect(),
+                    },
+                },
+            );
+        }
+        let owned_session = Uuid::new_v4().to_string();
+        let shared_session = Uuid::new_v4().to_string();
+        let foreign_session = Uuid::new_v4().to_string();
+        for (sid, owner, shares) in [
+            (&owned_session, &alice, vec![]),
+            (
+                &shared_session,
+                &bob,
+                vec![ResourceShareV1 {
+                    principal: alice.clone(),
+                    permissions: [ResourcePermissionV1::Metadata].into_iter().collect(),
+                }],
+            ),
+            (&foreign_session, &bob, vec![]),
+        ] {
+            seq += 1;
+            apply_change(
+                &mut proj,
+                &actor,
+                seq,
+                IdentityChangeV1::ResourceGrant {
+                    expected_revision: 0,
+                    grant: ResourceGrantV1 {
+                        version: 1,
+                        tenant_id: "tenant-a".into(),
+                        organization_scope: "org-a".into(),
+                        resource: ResourceRefV1 {
+                            kind: ResourceKindV1::Session,
+                            resource_id: sid.clone(),
+                        },
+                        owner: owner.clone(),
+                        revision: 1,
+                        active: true,
+                        shares,
+                    },
+                },
+            );
+        }
+
+        // Candidate indexing visits all three digests (active, revoked, expired).
+        let mut seen = Vec::new();
+        proj.visit_local_digests(|d| {
+            seen.push(d);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 3);
+
+        // Local authentication enforces active + unexpired + active account.
+        let authed = proj
+            .authenticate_local_digest(&active_digest, now)
+            .unwrap()
+            .expect("active digest authenticates");
+        assert_eq!(authed.principal, alice);
+        assert!(matches!(
+            proj.authenticate_local_digest(&revoked_digest, now),
+            Err(error) if error.downcast_ref::<IdentityFailureV1>()
+                == Some(&IdentityFailureV1::IdentityRevoked)
+        ));
+        assert!(matches!(
+            proj.authenticate_local_digest(&expired_digest, now),
+            Err(error) if error.downcast_ref::<IdentityFailureV1>()
+                == Some(&IdentityFailureV1::CredentialExpired)
+        ));
+        assert!(
+            proj.authenticate_local_digest(&[0u8; 32], now)
+                .unwrap()
+                .is_none()
+        );
+
+        // Profile and context authorization.
+        let profile = proj.human_profile_snapshot(&alice).unwrap();
+        assert_eq!(profile.account.as_ref().unwrap().display_name, "Alice");
+        assert_eq!(profile.memberships.len(), 1);
+        assert_eq!(profile.authorization_revision, Some(proj.revision()));
+        assert!(!profile.human_rights_marker);
+
+        let scope = proj
+            .authorize_human_context(
+                &alice,
+                "tenant-a",
+                &alice_membership,
+                1,
+                ContextModeV1::Personal,
+            )
+            .unwrap();
+        assert!(proj.revalidate_scope(&scope, "tenant-b").is_err());
+
+        // Resource ACL & keyset pagination: Alice sees owned + shared, never Bob's unshared.
+        let redactor = Redactor::new(vec![]);
+        let (_, page1, cursor1, has_more1) = proj
+            .human_resources_page(&scope, "tenant-a", "", 1, &redactor)
+            .unwrap();
+        assert_eq!(page1.len(), 1);
+        assert!(has_more1);
+        let (_, page2, _, has_more2) = proj
+            .human_resources_page(&scope, "tenant-a", &cursor1, 5, &redactor)
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert!(!has_more2);
+        let visible: BTreeSet<String> = page1
+            .into_iter()
+            .chain(page2)
+            .map(|item| item.resource.resource_id)
+            .collect();
+        assert_eq!(
+            visible,
+            BTreeSet::from([owned_session.clone(), shared_session.clone()])
+        );
+        assert!(!visible.contains(&foreign_session));
+
+        // Event resource ACL excludes control.identity.* and unshared resources.
+        let filter = HumanEventFilterV1 {
+            view: HumanReadViewV1::Metadata,
+            resource: None,
+            event_id: None,
+            export: false,
+            stream: false,
+        };
+        proj.check_event_filter(&scope, &filter).unwrap();
+        let mut content_filter = filter.clone();
+        content_filter.view = HumanReadViewV1::Content;
+        assert!(proj.check_event_filter(&scope, &content_filter).is_err());
+        let mut owned_ev = Event::new("agent.message");
+        owned_ev.session_id = Some(owned_session.clone());
+        assert!(
+            proj.authorized_event_resource(&scope, &owned_ev, &filter)
+                .unwrap()
+                .is_some()
+        );
+
+        let mut foreign_ev = Event::new("agent.message");
+        foreign_ev.session_id = Some(foreign_session);
+        assert!(
+            proj.authorized_event_resource(&scope, &foreign_ev, &filter)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut identity_ev = Event::new("control.identity.access");
+        identity_ev.session_id = Some(owned_session);
+        assert!(
+            proj.authorized_event_resource(&scope, &identity_ev, &filter)
+                .unwrap()
+                .is_none()
+        );
+
+        // Read audit verification accepts valid MySQL reads and rejects wrong revision or marker-only actions.
+        let valid_audit = HumanReadAuditV1 {
+            version: 1,
+            request_id: Uuid::new_v4().to_string(),
+            principal: alice.clone(),
+            membership_id: Some(alice_membership.clone()),
+            mode: Some(ContextModeV1::Personal),
+            membership_revision: Some(1),
+            authorization_revision: proj.revision(),
+            action: "resources".into(),
+            result_count: 2,
+        };
+        proj.verify_read_audit(&valid_audit).unwrap();
+
+        let mut stale_audit = valid_audit.clone();
+        stale_audit.authorization_revision += 1;
+        assert!(proj.verify_read_audit(&stale_audit).is_err());
+
+        let mut marker_only_audit = valid_audit;
+        marker_only_audit.action = "summary".into();
+        assert!(proj.verify_read_audit(&marker_only_audit).is_err());
     }
 }

@@ -2700,3 +2700,155 @@ async fn an_unattributed_startup_debt_gates_nothing_and_is_settled() -> anyhow::
     );
     Ok(())
 }
+
+/// Deliverable 5 (G04/G05): `OidcGateway::initiator_session_admits` performs a
+/// pure in-memory check over live admitted sessions, enforcing exact principal,
+/// generation, capability ceiling, freshness, and failing closed immediately on
+/// expiry, explicit logout, or gateway restart (zero token persistence).
+#[tokio::test]
+async fn oidc_initiator_session_admits_checks_live_session_ceiling_and_fails_closed_on_logout_expiry_and_restart()
+-> anyhow::Result<()> {
+    use crate::control::session_control::OidcInitiatorSessionV1;
+    use crate::identity::{HumanCapabilityV1, PrincipalRefV1};
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare_with(&root, 16, false, |manifest, issuer| {
+        manifest["gateway"]["mapping"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "claim_path": ["roles"],
+                "equals": "launcher",
+                "capabilities": ["read_metadata", "launch_session"]
+            }));
+        manifest["tenants"][0]["identities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "principal": {
+                    "kind": "human_oidc",
+                    "issuer": issuer,
+                    "subject": "launcher"
+                },
+                "display_name": "Fixture Launcher",
+                "capabilities": ["read_metadata", "launch_session"]
+            }));
+    })?;
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    let launcher_principal = PrincipalRefV1::HumanOidc {
+        issuer: issuer.clone(),
+        subject: "launcher".into(),
+    };
+    let other_principal = PrincipalRefV1::HumanOidc {
+        issuer: issuer.clone(),
+        subject: "reader".into(),
+    };
+    let token =
+        controlled::signed_token(&issuer, &client, "launcher", None, &["launcher"], "l1", 300);
+    let admitted = admit_native_session(&public, &native, &token).await?;
+    let auth_id = Uuid::parse_str(admitted["authentication_id"].as_str().unwrap())?;
+    let session = OidcInitiatorSessionV1 {
+        authentication_id: auth_id,
+        generation: 1,
+    };
+
+    // Live admitted session with LaunchSession in ceiling is admitted.
+    assert!(oidc.initiator_session_admits(
+        &launcher_principal,
+        &session,
+        HumanCapabilityV1::LaunchSession,
+    ));
+    // Capability outside ceiling fails closed.
+    assert!(!oidc.initiator_session_admits(
+        &launcher_principal,
+        &session,
+        HumanCapabilityV1::SettleExecution,
+    ));
+    // Wrong principal or wrong generation fails closed.
+    assert!(!oidc.initiator_session_admits(
+        &other_principal,
+        &session,
+        HumanCapabilityV1::LaunchSession,
+    ));
+    assert!(!oidc.initiator_session_admits(
+        &launcher_principal,
+        &OidcInitiatorSessionV1 {
+            authentication_id: auth_id,
+            generation: 2,
+        },
+        HumanCapabilityV1::LaunchSession,
+    ));
+
+    // Expiry fails closed immediately.
+    let saved_expiry = {
+        let mut reg = oidc.registry.lock().unwrap();
+        let entry = reg.sessions.get_mut(&auth_id.to_string()).unwrap();
+        let prev = entry.proof.expires_at;
+        entry.proof.expires_at = 1;
+        prev
+    };
+    assert!(!oidc.initiator_session_admits(
+        &launcher_principal,
+        &session,
+        HumanCapabilityV1::LaunchSession,
+    ));
+    {
+        let mut reg = oidc.registry.lock().unwrap();
+        reg.sessions
+            .get_mut(&auth_id.to_string())
+            .unwrap()
+            .proof
+            .expires_at = saved_expiry;
+    }
+    assert!(oidc.initiator_session_admits(
+        &launcher_principal,
+        &session,
+        HumanCapabilityV1::LaunchSession,
+    ));
+
+    // Explicit logout fails closed immediately.
+    let (status, _) = call(
+        &native,
+        "/auth/oidc/logout",
+        Some(&token),
+        Some(json!({"version": 1, "authentication_id": auth_id, "generation": 1})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!oidc.initiator_session_admits(
+        &launcher_principal,
+        &session,
+        HumanCapabilityV1::LaunchSession,
+    ));
+
+    // Admit a fresh session, then simulate gateway restart: the reopened gateway
+    // has an empty in-memory session registry and fails closed immediately.
+    let token2 =
+        controlled::signed_token(&issuer, &client, "launcher", None, &["launcher"], "l2", 300);
+    let admitted2 = admit_native_session(&public, &native, &token2).await?;
+    let auth_id2 = Uuid::parse_str(admitted2["authentication_id"].as_str().unwrap())?;
+    let session2 = OidcInitiatorSessionV1 {
+        authentication_id: auth_id2,
+        generation: 1,
+    };
+    assert!(oidc.initiator_session_admits(
+        &launcher_principal,
+        &session2,
+        HumanCapabilityV1::LaunchSession,
+    ));
+    drop(public);
+    drop(native);
+    drop(oidc);
+    if let Some(retirement) = state.human_retirement() {
+        retirement.drain().await?;
+    }
+    drop(state);
+
+    let (_state2, oidc2, _public2, _native2) = owned_routers(&root).await?;
+    assert!(!oidc2.initiator_session_admits(
+        &launcher_principal,
+        &session2,
+        HumanCapabilityV1::LaunchSession,
+    ));
+    Ok(())
+}

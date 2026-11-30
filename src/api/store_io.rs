@@ -130,6 +130,19 @@ impl Scope {
         };
         Ok(operation(lease.store.sqlite_api()?))
     }
+    pub(super) fn with_tenant_store<T>(
+        &self,
+        tenant: &TenantState,
+        lane: Lane,
+        expensive: bool,
+        operation: impl FnOnce(&TenantStore) -> T,
+    ) -> ApiResult<T> {
+        let lease = match self.find(tenant, lane) {
+            Some(lease) => lease,
+            None => Self::acquire(tenant, lane, expensive)?,
+        };
+        Ok(operation(&lease.store))
+    }
 }
 pub(super) fn capacity() -> (StatusCode, Json<Value>) {
     (
