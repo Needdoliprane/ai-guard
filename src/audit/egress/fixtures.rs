@@ -383,6 +383,7 @@ impl Fixture {
             revision: 1,
             active: true,
             capabilities: [
+                HumanCapabilityV1::ReadMetadata,
                 HumanCapabilityV1::ReadContent,
                 HumanCapabilityV1::ReadTenantMetadata,
                 HumanCapabilityV1::ApproveEgress,
@@ -421,6 +422,7 @@ impl Fixture {
             revision: 1,
             active: true,
             capabilities: [
+                HumanCapabilityV1::ReadMetadata,
                 HumanCapabilityV1::ReadContent,
                 HumanCapabilityV1::ReadTenantMetadata,
                 HumanCapabilityV1::ApproveEgress,

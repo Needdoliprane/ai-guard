@@ -379,14 +379,14 @@ async fn initial_operator_authenticates_after_native_bootstrap_without_runner_au
         let refused = router
             .oneshot(get("synthetic-non-human-technical-token-value")?)
             .await?;
-        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
         let body = to_bytes(refused.into_body(), 4_096)
             .await
             .map_err(|_| anyhow::anyhow!("owned identity refusal body unavailable"))?;
         let refusal: Value = serde_json::from_slice(&body)
             .map_err(|_| anyhow::anyhow!("invalid owned identity refusal JSON"))?;
         assert!(
-            refusal["error"]["code"].as_str() == Some("identity_unavailable"),
+            refusal["error"]["code"].as_str() == Some("credential_invalid"),
             "unexpected owned identity refusal code"
         );
     }
