@@ -109,7 +109,7 @@ fn control_validation_replays_a_native_store16_and_refuses_an_unproven_projectio
         tx.execute("UPDATE events SET hash=?1 WHERE seq=1", ["0".repeat(64)])?,
         1
     );
-    let broken_chain = crate::audit::review_startup::verify_store_contents(&tx, "A", false)
+    let broken_chain = crate::audit::review_startup::verify_store_contents(&tx, "A")
         .err()
         .context("verify_store_contents admitted a broken Store16 chain")?;
     assert_eq!(
@@ -657,7 +657,7 @@ fn control_validation_and_live_store16_refuse_an_unproven_e2_projection_row() ->
             refused.downcast_ref(),
             Some(&SuffixFailure::ProjectionMismatch)
         );
-        let refused = crate::audit::review_startup::verify_store_contents(&tx, TENANT, false)
+        let refused = crate::audit::review_startup::verify_store_contents(&tx, TENANT)
             .err()
             .context("verify_store_contents admitted an unproven E2 projection row")?;
         assert_eq!(
@@ -756,7 +756,7 @@ fn control_validation_and_live_store16_refuse_a_post_genesis_e2_event() -> anyho
             refused.downcast_ref(),
             Some(&SuffixFailure::AttributedReplayRequired)
         );
-        let refused = crate::audit::review_startup::verify_store_contents(&tx, TENANT, false)
+        let refused = crate::audit::review_startup::verify_store_contents(&tx, TENANT)
             .err()
             .context("verify_store_contents admitted a post-genesis E2 event")?;
         assert_eq!(

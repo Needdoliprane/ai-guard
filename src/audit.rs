@@ -34,6 +34,7 @@ mod event_query;
 pub(crate) mod fresh_tenant;
 pub use event_query::EventQuery;
 pub(crate) use event_query::InvalidEventFilter;
+pub use fresh_tenant::FreshTenantProfile;
 pub(crate) mod overview;
 pub(crate) mod supervision_admission;
 pub(crate) mod supervision_genesis;
@@ -218,10 +219,6 @@ pub(crate) use review_authority::AuthorityReceiptV1;
 pub(crate) use review_authority::owned_mysql as owned_mysql_authority;
 #[cfg(all(test, feature = "mysql-storage"))]
 pub(crate) use review_binding::review_binding_fixture;
-#[cfg(feature = "mysql-storage")]
-pub(crate) use review_binding::{
-    MAX_REVIEW_BINDING_RECORD_BYTES, Projection as ReviewBindingProjection, ReviewBindingRow,
-};
 pub(crate) use review_startup::{
     LegacySessionPrepareAdoptionRefused, NativeContentsPreflight, ReviewSourceMigrationState,
     ReviewStoreMaintenance, ReviewStoreMaintenanceWriter, ReviewStoreStartup,
@@ -338,6 +335,14 @@ const SOURCE16_EGRESS_PREFIXES: [&str; 3] = [
     "control.egress_channel.",
     "control.egress_context.",
 ];
+
+fn is_reserved_source16_egress_kind(kind: &str) -> bool {
+    SOURCE16_EGRESS_PREFIXES.iter().any(|prefix| {
+        kind.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            || kind.eq_ignore_ascii_case(prefix.trim_end_matches('.'))
+    })
+}
 
 #[derive(Debug)]
 struct ReservedSource16Event;
@@ -739,6 +744,19 @@ fn validate_native16_catalog(db: &Connection) -> anyhow::Result<()> {
     validate_schema_for(db, CatalogAdmission::Native16).map(|_| ())
 }
 
+fn validate_checked_schema(
+    db: &Connection,
+    source_access: Option<&HumanSourceAccess<'_>>,
+) -> anyhow::Result<()> {
+    if let Some(access) = source_access
+        && access.source().descriptor().required_format == 16
+    {
+        return validate_native16_catalog(db);
+    }
+    validate_schema(db, false)?;
+    Ok(())
+}
+
 fn validate_schema_for(
     db: &Connection,
     admission: CatalogAdmission,
@@ -1001,12 +1019,6 @@ fn validate_schema_for(
                         "relay_messages_retained" | "relay_messages_rate" | "relay_messages_inbox"
                     ) {
                         "relay_messages"
-                    } else if matches!(
-                        name.as_str(),
-                        "runner_review_bindings_active_credential"
-                            | "runner_review_bindings_active_tenant"
-                    ) {
-                        "runner_review_bindings"
                     } else {
                         "events"
                     },
@@ -1519,7 +1531,7 @@ impl Store {
         review_access::validate_context(self, &tx, access, class)?;
         self.backing.verify(&tx)?;
         let before_snapshot: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
-        validate_schema(&tx, false)?;
+        validate_checked_schema(&tx, access)?;
         Self::validate_metadata(&tx, &self.tenant_id)?;
         // A transient resource failure leaves the contents as last validated
         // unless another connection or an unchecked change of this one has
@@ -1787,7 +1799,7 @@ impl Store {
         let verification = (|| -> anyhow::Result<(i64, String)> {
             // Schema checks also cover DDL/PRAGMA issued on this connection,
             // which need not advance either SQLite data_version or total_changes.
-            validate_schema(&tx, false)?;
+            validate_checked_schema(&tx, source_access)?;
             if changed {
                 Self::validate_metadata(&tx, &self.tenant_id)?;
                 anyhow::ensure!(Self::check_integrity(&tx)?.valid, "audit integrity failure");
@@ -2120,24 +2132,42 @@ impl Store {
             admission.check_event(tx, &event)?;
         }
         let schema = if physical_schema == 16 {
-            // Outside creation, only the verified startup CAS can finance an
-            // incarnation until the owned startup retains this source. Its
-            // later appends come from the scoped transactions of that source.
-            if !matches!(&class, capacity::Class::OwnedIncarnation(_))
-                && self.review_authority.is_none()
-            {
-                anyhow::ensure!(
-                    self.backing.created_here()
-                        && tx.query_row(
-                            "SELECT NOT (EXISTS(SELECT 1 FROM egress_flow_meta)
-                        OR EXISTS(SELECT 1 FROM egress_channel_meta)
-                        OR EXISTS(SELECT 1 FROM egress_flow_reservations)
-                        OR EXISTS(SELECT 1 FROM egress_channel_reservations))",
-                            [],
-                            |row| row.get::<_, bool>(0),
-                        )?,
-                    "format16 append requires an unserved native genesis"
-                );
+            // Outside startup CAS incarnation and initial native genesis
+            // creation, only a retained owned Store16 with verified native
+            // backing, durable incarnation, inactive E2, and a non-E2 event
+            // kind may append on the inherited Store15 path.
+            if !matches!(&class, capacity::Class::OwnedIncarnation(_)) {
+                let unserved_genesis = self.backing.created_here()
+                    && tx.query_row(
+                        "SELECT NOT (EXISTS(SELECT 1 FROM egress_flow_meta)
+                    OR EXISTS(SELECT 1 FROM egress_channel_meta)
+                    OR EXISTS(SELECT 1 FROM egress_flow_reservations)
+                    OR EXISTS(SELECT 1 FROM egress_channel_reservations))",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                if !unserved_genesis {
+                    anyhow::ensure!(
+                        self.review_authority.is_some(),
+                        "format16 append requires an unserved native genesis"
+                    );
+                    anyhow::ensure!(
+                        !is_reserved_source16_egress_kind(&event.kind),
+                        ReservedSource16Event
+                    );
+                    let (creation, first) = fresh_tenant::read_creation(tx)?
+                        .context("missing native format16 creation record")?;
+                    let fresh_tenant::FreshTenantProfile::Store16(limits) = creation.profile else {
+                        anyhow::bail!("format16 differs from the initial tenant profile");
+                    };
+                    fresh_tenant::verify_backing(tx, &self.backing)?;
+                    let genesis = fresh_tenant::flow_genesis::verify_prefix(tx, &first, limits)?;
+                    anyhow::ensure!(
+                        review_authority::replay(tx)?.incarnation_revision() > 0,
+                        "served format16 append requires a durable owned incarnation"
+                    );
+                    control16_catalog::suffix::verify_inactive_activity(tx, &genesis, limits)?;
+                }
             }
             fresh_tenant::inherited_format(tx)?
         } else {

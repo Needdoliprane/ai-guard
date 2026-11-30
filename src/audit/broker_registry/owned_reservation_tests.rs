@@ -89,18 +89,11 @@ impl NativeOwnedForTest {
                 .unwrap()
             })
             .collect();
-        let files = vec![
-            (
-                HumanConfigurationFileKindV1::ControlConfiguration,
-                root.persistent_create("control.json", b"synthetic control")
-                    .unwrap(),
-            ),
-            (
-                HumanConfigurationFileKindV1::TechnicalCredentials,
-                root.persistent_create("technical.json", b"synthetic technical configuration")
-                    .unwrap(),
-            ),
-        ];
+        let files = vec![(
+            HumanConfigurationFileKindV1::ControlConfiguration,
+            root.persistent_create("control.json", b"synthetic control")
+                .unwrap(),
+        )];
         let config_files = files
             .iter()
             .map(|(kind, file)| HumanConfigurationFileV1 {

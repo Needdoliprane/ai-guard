@@ -191,7 +191,7 @@ fn open_startup(
     tenant: &str,
     phases: &mut Phases,
 ) -> (OwnedHumanSources, OwnedSourceToken, ReviewStoreStartup) {
-    let (request, _, _) = fixture.owned_request();
+    let request = fixture.owned_request();
     let descriptor = fixture.source(tenant);
     let (source_id, path) = (descriptor.source_id, descriptor.storage_binding.path());
     let mut sources = request.sources;
@@ -278,7 +278,7 @@ fn owned_epochs_reuse_the_opening_validation_of_the_store() {
 #[test]
 fn a_union_preflight_proof_opens_only_its_own_source() {
     let fixture = NativeFixture::new_owned_local();
-    let (request, _, _) = fixture.owned_request();
+    let request = fixture.owned_request();
     let a = fixture.source("A");
     let Some(HumanOwnedSourceOptions::TenantStore {
         redactor,
@@ -325,7 +325,7 @@ fn a_union_preflight_proof_opens_only_its_own_source() {
 fn a_foreign_commit_between_preflight_and_open_is_refused() {
     let fixture = NativeFixture::new_owned_local();
     let stored = fixture.seed_events("A", vec![activity(0, 200)]);
-    let (request, _, _) = fixture.owned_request();
+    let request = fixture.owned_request();
     let a = fixture.source("A");
     let Some(HumanOwnedSourceOptions::TenantStore {
         redactor,
@@ -718,7 +718,7 @@ fn measure_owned_phases(fixture: &NativeFixture, at_cap: bool) -> Phases {
     phases.run("full_content_check", || {
         let db = started.store.db.lock().unwrap();
         let tx = Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Deferred)?;
-        super::review_startup::verify_store_contents(&tx, "A", false)
+        super::review_startup::verify_store_contents(&tx, "A")
     });
     // Reported only: an empty capacity cache rescans every retained event.
     // The opener pays it outside any epoch; a retention reset pays it in the
@@ -733,7 +733,7 @@ fn measure_owned_phases(fixture: &NativeFixture, at_cap: bool) -> Phases {
     drop(started);
     // The product opener of the whole union, both tenants, at this size.
     phases.run("union_startup", || {
-        HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0)
+        HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request())
     });
     phases
 }

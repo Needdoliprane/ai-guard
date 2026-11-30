@@ -242,7 +242,7 @@ async fn store15_startup_stale_cas_refuses_without_changing_revision_head_incarn
         OwnedHumanSources, native_fixture::NativeFixture, startup::HumanOwnedSourceOptions,
     };
     let fixture = NativeFixture::new_owned_local();
-    let (mut request, _, _) = fixture.owned_request();
+    let mut request = fixture.owned_request();
     let descriptor = request
         .configuration
         .sources
@@ -355,7 +355,7 @@ async fn auth5_startup_stale_cas_refuses_without_changing_revision_head_incarnat
         OwnedHumanSources, native_fixture::NativeFixture, startup::HumanOwnedSourceOptions,
     };
     let fixture = NativeFixture::new_owned();
-    let (mut request, _, _) = fixture.owned_request();
+    let mut request = fixture.owned_request();
     let descriptor = request
         .configuration
         .sources

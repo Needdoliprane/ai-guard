@@ -910,13 +910,6 @@ fn invalidate_mismatch<T>(source: &OwnedSourceToken, result: &anyhow::Result<T>)
     }
 }
 impl Store {
-    pub(crate) fn revalidate_review_binding_source_in_transaction(
-        &self,
-        tx: &Transaction<'_>,
-        source: &OwnedSourceToken,
-    ) -> anyhow::Result<()> {
-        self.revalidate_review_source_on_connection(tx, source)
-    }
     // The same retained connection is available after Transaction::commit has
     // consumed the transaction. This performs the identical physical/marker/
     // incarnation check without manufacturing a postcommit Transaction.

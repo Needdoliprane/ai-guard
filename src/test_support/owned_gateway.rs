@@ -2,11 +2,6 @@
 //! HTTP ledger acceptance tests (`api::kubernetes_sessions::owned`) and the
 //! owned driver tests of the runtime (`runtime::kubernetes::session_driver`).
 //!
-//! Removal debt (R19/R20, owned by legacy-removal): the fixture still passes
-//! the `runner.token` and `viewer.token` files written by the native
-//! bootstrap to `for_owned_human_sources`. Switch to the owned envelope as
-//! soon as it drops them; no new caller may rely on these tokens.
-//!
 //! A fresh native Store15 installation is created by the product's
 //! bootstrap, opened by the owned startup, activated (F), enrolled with one
 //! Kubernetes authority (B1) and served by the real gateway router on
@@ -89,8 +84,6 @@ pub(crate) async fn serve_for(
         None,
         |_, _| Ok("ab".repeat(32)),
     )?;
-    let runner = std::fs::read_to_string(output.join("runner.token"))?;
-    let viewer = std::fs::read_to_string(output.join("viewer.token"))?;
     let manifest = PrivateFile::open(&installed.manifest, 1_048_576)?;
     let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes())?;
     let files = closure
@@ -107,7 +100,7 @@ pub(crate) async fn serve_for(
     let descriptor = closure.sources[0].clone();
     let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
     let options = HumanOwnedSourceOptions::TenantStore {
-        redactor: Redactor::new(vec![runner.clone(), viewer.clone()]),
+        redactor: Redactor::new(vec![]),
         max_events: MAX_EVENTS,
         workload: WorkloadAuditPolicyV1::resolved(MAX_EVENTS, &capacity),
         capacity,
@@ -147,8 +140,6 @@ pub(crate) async fn serve_for(
     };
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        PrivateFile::open(&installed.envelope, 1_048_576)?,
-        vec![(TENANT.into(), runner, viewer)],
         crate::policy::Policy::default(),
         None,
         Redactor::new(vec![]),

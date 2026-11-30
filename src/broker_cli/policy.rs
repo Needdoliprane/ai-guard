@@ -7,6 +7,7 @@ mod tests;
 use agentsandbox::{
     control::egress_policy::{EgressPolicyReceiptV1, EgressPolicyStateV1},
     control_fs::{PrivateFile, absolute_path},
+    identity::HumanCapabilityV1,
     runner::AuditClient,
 };
 use anyhow::{Result, anyhow, ensure};
@@ -22,6 +23,8 @@ pub(super) enum PolicyCommand {
         gateway: String,
         #[arg(long)]
         token_file: PathBuf,
+        #[arg(long)]
+        context: Option<String>,
         #[arg(long, required_unless_present = "session", conflicts_with = "session")]
         tenant: bool,
         #[arg(long, required_unless_present = "tenant", conflicts_with = "tenant")]
@@ -44,12 +47,14 @@ pub(super) enum PolicyCommand {
         #[arg(long)]
         output_dir: PathBuf,
     },
-    /// Attempt the prepared request once after authenticated control preflight.
+    /// Attempt the prepared request once after authenticated nominative operator preflight.
     Apply {
         #[arg(long)]
         operation_dir: PathBuf,
         #[arg(long)]
         token_file: PathBuf,
+        #[arg(long)]
+        context: Option<String>,
     },
     /// Explicitly recover the same operation; never replace its scope or CAS.
     Resume {
@@ -57,6 +62,8 @@ pub(super) enum PolicyCommand {
         operation_dir: PathBuf,
         #[arg(long)]
         token_file: PathBuf,
+        #[arg(long)]
+        context: Option<String>,
     },
     /// Read local historical evidence, without contacting the control.
     Status {
@@ -70,10 +77,11 @@ pub(super) async fn execute(command: PolicyCommand) -> Result<()> {
         PolicyCommand::Inspect {
             gateway,
             token_file,
+            context,
             tenant,
             session,
             output_dir,
-        } => inspection::execute(gateway, token_file, tenant, session, output_dir).await,
+        } => inspection::execute(gateway, token_file, context, tenant, session, output_dir).await,
         PolicyCommand::Prepare {
             gateway,
             inspection_dir,
@@ -93,15 +101,22 @@ pub(super) async fn execute(command: PolicyCommand) -> Result<()> {
         PolicyCommand::Apply {
             operation_dir,
             token_file,
-        } => attempt(operation_dir, token_file, false).await,
+            context,
+        } => attempt(operation_dir, token_file, context, false).await,
         PolicyCommand::Resume {
             operation_dir,
             token_file,
-        } => attempt(operation_dir, token_file, true).await,
+            context,
+        } => attempt(operation_dir, token_file, context, true).await,
     }
 }
 
-async fn attempt(path: PathBuf, token_path: PathBuf, resume: bool) -> Result<()> {
+async fn attempt(
+    path: PathBuf,
+    token_path: PathBuf,
+    explicit_context: Option<String>,
+    resume: bool,
+) -> Result<()> {
     let mut loaded = Loaded::open(&path)?;
     if resume {
         loaded.recover_pending()?;
@@ -132,8 +147,8 @@ async fn attempt(path: PathBuf, token_path: PathBuf, resume: bool) -> Result<()>
     }
     let client = AuditClient::new(&loaded.metadata.gateway, credential)
         .map_err(|_| anyhow!("egress_policy_invalid_origin_or_token"))?;
-    let diagnostic = client
-        .control_supervision_identity()
+    let identity = client
+        .human_identity()
         .await
         .map_err(|_| anyhow!("egress_policy_preflight_unavailable"))?;
     token
@@ -141,25 +156,22 @@ async fn attempt(path: PathBuf, token_path: PathBuf, resume: bool) -> Result<()>
         .map_err(|_| anyhow!("egress_policy_token_changed"))?;
     loaded.revalidate()?;
     let scope = loaded.request.scope();
-    ensure!(diagnostic.role == "runner", "egress_policy_forbidden");
-    ensure!(
-        diagnostic.tenant_id.as_str() == scope.tenant_id()
-            && diagnostic.control_namespace_uuid.as_deref() == Some(scope.control_namespace_uuid()),
-        "egress_policy_scope_conflict"
-    );
-    ensure!(
-        diagnostic.schema_version == 15,
-        "egress_policy_migration_required"
-    );
-    // active is descriptive, never a substitute for the actual POST authority.
+    let context = AuditClient::select_admin_context(
+        &identity,
+        Some(scope.tenant_id()),
+        explicit_context.as_deref(),
+        &[HumanCapabilityV1::ApproveEgress],
+    )
+    .map_err(|_| anyhow!("egress_policy_forbidden"))?;
+    let context_id = context.id.clone();
     loaded.begin_attempt()?;
     token
         .revalidate()
         .map_err(|_| anyhow!("egress_policy_token_changed"))?;
     loaded.revalidate()?;
     let result = match &loaded.request {
-        Request::Replace(request) => client.egress_replace_policy(request).await,
-        Request::Revoke(request) => client.egress_revoke_policy(request).await,
+        Request::Replace(request) => client.egress_replace_policy(&context_id, request).await,
+        Request::Revoke(request) => client.egress_revoke_policy(&context_id, request).await,
     };
     // A refusal here may follow a remote commit: keep the durable unresolved intent.
     token

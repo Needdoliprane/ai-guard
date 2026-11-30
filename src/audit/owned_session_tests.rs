@@ -10,7 +10,6 @@ use crate::human_authority::{
     HumanConfigurationFileV1, HumanSourceDescriptorV1, HumanSourcesConfigurationV1,
     HumanStorageProfileV1, OwnedHumanSources, OwnedSourceToken, SourceStorageBindingV1,
 };
-use serde_json::json;
 use std::{ffi::OsStr, os::unix::fs::PermissionsExt};
 use uuid::Uuid;
 
@@ -85,42 +84,17 @@ impl NativeHarness {
         let control = config
             .persistent_create("control.json", b"synthetic configuration")
             .unwrap();
-        let envelope = json!({
-            "version": 1,
-            "installation_id": installation_id,
-            "closure_id": Uuid::from_u128(9000),
-            "closure_revision": 1,
-            "control_config_public_digest": "ac".repeat(32),
-            "entries": tenants.iter().enumerate().flat_map(|(i, tenant)| [
-                json!({"tenant_id": tenant, "role": "runner", "credential_id": Uuid::from_u128(100 + i as u128 * 2), "generation": 1, "token": format!("synthetic-{tenant}-runner")}),
-                json!({"tenant_id": tenant, "role": "viewer", "credential_id": Uuid::from_u128(101 + i as u128 * 2), "generation": 1, "token": format!("synthetic-{tenant}-viewer")}),
-            ]).collect::<Vec<_>>()
-        });
-        let credentials = config
-            .persistent_create("credentials.json", &serde_json::to_vec(&envelope).unwrap())
-            .unwrap();
         let configuration = HumanAuthorityConfigurationV1 {
             control_config_revision: 1,
             public_config_digest: "ac".repeat(32),
             oidc: None,
-            files: vec![
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                    storage_binding: binding(&config, "control.json"),
-                },
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                    storage_binding: binding(&config, "credentials.json"),
-                },
-            ],
+            files: vec![HumanConfigurationFileV1 {
+                kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                storage_binding: binding(&config, "control.json"),
+            }],
         };
-        let configuration_files = vec![
-            (HumanConfigurationFileKindV1::ControlConfiguration, control),
-            (
-                HumanConfigurationFileKindV1::TechnicalCredentials,
-                credentials,
-            ),
-        ];
+        let configuration_files =
+            vec![(HumanConfigurationFileKindV1::ControlConfiguration, control)];
         Self {
             _temporary: temporary,
             root,

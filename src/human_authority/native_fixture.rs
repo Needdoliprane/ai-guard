@@ -2,15 +2,12 @@
 //! by `Store::create_fresh_owned_tenant`; the optional authentication ledger is
 //! a fresh Auth5 source. The nominative account, its local credentials and its
 //! memberships are written through the scoped identity entry under a real write
-//! epoch of the actual owner. No conversion, adoption or historical format is
-//! used, and nothing here is reachable from a product build.
+//! epoch of the actual owner. No conversion, adoption, technical credentials
+//! envelope or historical format is used, and nothing here is reachable from a
+//! product build.
 //!
 //! Identity changes carry the declared installer of this installation
 //! (`TrustedControl` `Installer`), the only control actor a native Store admits.
-//! One current product requirement is confined to this file so that its
-//! removal stays mechanical: `GatewayState::for_owned_human_sources` still
-//! requires the runner/viewer technical envelope (written here with the
-//! production preparer); it leaves with the human-read capacities (R19, R20).
 use super::startup::{
     HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
     observe_human_storage_binding,
@@ -21,10 +18,6 @@ use super::{
     HumanSourcesConfigurationV1, HumanSourcesWriteEpoch, HumanStorageProfileV1, OwnedSourceToken,
 };
 use crate::{
-    api::{
-        EnvelopeExpectationsV1, TechnicalCredentialInput, TechnicalCredentialRoleV1,
-        prepare_envelope_configuration,
-    },
     audit::{
         AuditCapacityPolicyV1, HumanSourceAccess, Store, WorkloadAuditPolicyV1,
         authentication::{
@@ -221,17 +214,8 @@ pub(crate) fn thread_cpu_seconds() -> f64 {
     now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
 }
 
-fn technical_token(tenant: &str, role: &str) -> String {
-    format!("synthetic-{tenant}-{role}-credential-long-enough")
-}
-
 fn redactor() -> Redactor {
-    Redactor::new(
-        TENANTS
-            .into_iter()
-            .flat_map(|tenant| ["runner", "viewer"].map(|role| technical_token(tenant, role)))
-            .collect(),
-    )
+    Redactor::new(Vec::new())
 }
 
 fn child(parent: &Directory, name: &str) -> Directory {
@@ -362,50 +346,12 @@ impl NativeFixture {
         sources.sort_by_key(|source| source.source_id);
         let configuration = child(&root, "configuration");
         let public_config_digest = "ab".repeat(32);
-        let inputs: Vec<_> = TENANTS
-            .into_iter()
-            .flat_map(|tenant| {
-                [
-                    (TechnicalCredentialRoleV1::Runner, "runner"),
-                    (TechnicalCredentialRoleV1::Viewer, "viewer"),
-                ]
-                .map(|(role, name)| (tenant, role, technical_token(tenant, name)))
-            })
-            .collect();
-        let inputs: Vec<_> = inputs
-            .iter()
-            .map(|(tenant, role, token)| TechnicalCredentialInput {
-                tenant_id: tenant,
-                role: *role,
-                credential_id: Uuid::new_v4(),
-                generation: 1,
-                token,
-            })
-            .collect();
-        let expectations = EnvelopeExpectationsV1::from_configured_inputs(
-            installation,
-            closure_id,
-            1,
-            public_config_digest.clone(),
-            &TENANTS.map(String::from),
-            &inputs,
-        )
-        .unwrap();
-        let envelope = prepare_envelope_configuration(&expectations, &inputs).unwrap();
-        let mut files = vec![
-            (
-                HumanConfigurationFileKindV1::ControlConfiguration,
-                configuration
-                    .persistent_create("control.json", b"private synthetic resolved configuration")
-                    .unwrap(),
-            ),
-            (
-                HumanConfigurationFileKindV1::TechnicalCredentials,
-                configuration
-                    .persistent_create("technical-credentials.json", &envelope)
-                    .unwrap(),
-            ),
-        ];
+        let mut files = vec![(
+            HumanConfigurationFileKindV1::ControlConfiguration,
+            configuration
+                .persistent_create("control.json", b"private synthetic resolved configuration")
+                .unwrap(),
+        )];
         if oidc {
             files.push((
                 HumanConfigurationFileKindV1::OidcConfiguration,
@@ -545,32 +491,16 @@ impl NativeFixture {
 
     /// Open the native owned union through the production native opener.
     pub(crate) fn open(&self) -> NativeOpened {
-        let (request, _, _) = self.owned_request();
+        let request = self.owned_request();
         NativeOpened(HumanOwnedStartupBundle::open_native_sqlite(request).unwrap())
     }
 
-    pub(crate) fn owned_startup(
-        &self,
-    ) -> (
-        HumanOwnedStartupBundle,
-        PrivateFile,
-        Vec<(String, String, String)>,
-    ) {
-        let (request, credentials, tokens) = self.owned_request();
-        (
-            HumanOwnedStartupBundle::open_native_sqlite(request).unwrap(),
-            credentials,
-            tokens,
-        )
+    pub(crate) fn owned_startup(&self) -> HumanOwnedStartupBundle {
+        let request = self.owned_request();
+        HumanOwnedStartupBundle::open_native_sqlite(request).unwrap()
     }
 
-    pub(crate) fn owned_request(
-        &self,
-    ) -> (
-        HumanOwnedStartupRequest,
-        PrivateFile,
-        Vec<(String, String, String)>,
-    ) {
+    pub(crate) fn owned_request(&self) -> HumanOwnedStartupRequest {
         let sources = self
             .closure
             .sources
@@ -598,7 +528,7 @@ impl NativeFixture {
                 (source.source_id, options)
             })
             .collect();
-        let request = HumanOwnedStartupRequest {
+        HumanOwnedStartupRequest {
             manifest: self.manifest.clone(),
             configuration: HumanSourcesConfigurationV1::new(
                 self.closure.sources.clone(),
@@ -607,24 +537,6 @@ impl NativeFixture {
             )
             .unwrap(),
             sources,
-        };
-        let credentials = self
-            .files
-            .iter()
-            .find(|(kind, _)| *kind == HumanConfigurationFileKindV1::TechnicalCredentials)
-            .unwrap()
-            .1
-            .clone();
-        let tokens = TENANTS
-            .into_iter()
-            .map(|tenant| {
-                (
-                    tenant.to_owned(),
-                    technical_token(tenant, "runner"),
-                    technical_token(tenant, "viewer"),
-                )
-            })
-            .collect();
-        (request, credentials, tokens)
+        }
     }
 }

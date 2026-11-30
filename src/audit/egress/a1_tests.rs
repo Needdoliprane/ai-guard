@@ -35,7 +35,7 @@ fn actual_checked_e1_scope_precedes_fresh_and_retry_policy_lookup_without_neighb
             .egress_replace_policy_scoped(
                 &epoch,
                 &f.sources[0],
-                &f.credential,
+                &f.scope,
                 &wrong,
                 generation,
                 &request,
@@ -66,7 +66,7 @@ fn actual_checked_e1_nowait_mutex_and_sqlite_restore_713_before_real_recovery() 
             .egress_replace_policy_scoped(
                 &epoch,
                 &f.sources[0],
-                &f.credential,
+                &f.scope,
                 &scope,
                 generation,
                 &request,
@@ -89,7 +89,7 @@ fn actual_checked_e1_nowait_mutex_and_sqlite_restore_713_before_real_recovery() 
             .egress_replace_policy_scoped(
                 &epoch,
                 &f.sources[0],
-                &f.credential,
+                &f.scope,
                 &scope,
                 generation,
                 &request,
@@ -109,7 +109,7 @@ fn actual_checked_e1_nowait_mutex_and_sqlite_restore_713_before_real_recovery() 
         .egress_replace_policy_scoped(
             &epoch,
             &f.sources[0],
-            &f.credential,
+            &f.scope,
             &scope,
             generation,
             &request,
@@ -135,7 +135,7 @@ fn actual_checked_e1_sqlite_full_rolls_back_policy_reserve_and_restores_713() {
         .egress_replace_policy_scoped(
             &epoch,
             &f.sources[0],
-            &f.credential,
+            &f.scope,
             &scope,
             generation,
             &f.large_replace(),
@@ -167,7 +167,7 @@ fn actual_checked_e1_stale_discovery_refuses_before_a_policy_operation() {
         .egress_replace_policy_scoped(
             &epoch,
             &f.sources[0],
-            &f.credential,
+            &f.scope,
             &old.0,
             old.1,
             &f.replace(EgressPolicySelectorV1::Tenant, 0, 0, &["example.com:443"]),

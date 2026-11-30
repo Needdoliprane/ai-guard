@@ -16,9 +16,6 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 
-mod review_binding;
-pub use review_binding::provision_first_native_review_binding;
-
 /// A metadata snapshot for expected configuration only. It owns no lock or
 /// SQLite connection and cannot authenticate a source across this TOCTOU gap.
 /// acquire/startup must revalidate the real retained filesystem and source.
@@ -268,6 +265,8 @@ impl HumanOwnedStartupBundle {
     }
 
     /// Use the private tenant limits resolved for this exact source union.
+    /// Cold preflight runs over every Store16 source before opening any source
+    /// read-write; active E2 flow histories still require attributed replay.
     pub fn open_native_sqlite_with_limits(
         request: HumanOwnedStartupRequest,
         limits: &BTreeMap<Uuid, Source16EgressLimitsV1>,
@@ -295,7 +294,7 @@ impl HumanOwnedStartupBundle {
                     (source.kind, source.required_format, options),
                     (
                         HumanSourceKindV1::TenantStore,
-                        16,
+                        15 | 16,
                         Some(HumanOwnedSourceOptions::TenantStore { .. })
                     ) | (
                         HumanSourceKindV1::AuthenticationLedger,
@@ -491,6 +490,15 @@ impl OwnedStartupPreparation {
                     "native SQLite16 preflight requires the existing SQLite initialization lock"
                 );
             }
+        }
+        if !limits.is_empty()
+            && request
+                .configuration
+                .sources
+                .iter()
+                .any(|source| source.kind == HumanSourceKindV1::AuthenticationLedger)
+        {
+            return Err(NativeStore16StartupRefusal::AuthenticationPreflightUnavailable.into());
         }
         let published = check_setup_publication(&request, setup_stage)?;
         let owner = OwnedHumanSources::acquire(request.manifest, request.configuration)?;

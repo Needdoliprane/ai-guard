@@ -588,6 +588,63 @@ impl AuditClient {
         )
         .await
     }
+    pub async fn get_json_with_context(&self, path: &str, context_id: &str) -> Result<Value> {
+        anyhow::ensure!(
+            !context_id.is_empty() && !context_id.chars().any(char::is_whitespace),
+            "context identifier is required"
+        );
+        self.response(
+            self.http
+                .get(self.base.join(path)?)
+                .bearer_auth(&self.token)
+                .header("x-aiguard-context", context_id),
+        )
+        .await
+    }
+    pub async fn human_identity(&self) -> Result<crate::identity::HumanIdentityV1> {
+        let value = self.get_json("api/v1/human/identity").await?;
+        let identity: crate::identity::HumanIdentityV1 = serde_json::from_value(value)
+            .context("the gateway reported an invalid human identity")?;
+        anyhow::ensure!(
+            identity.version == 1,
+            "the gateway reported an unsupported human identity version"
+        );
+        Ok(identity)
+    }
+    pub fn select_admin_context<'a>(
+        identity: &'a crate::identity::HumanIdentityV1,
+        tenant_id: Option<&str>,
+        explicit_context: Option<&str>,
+        required_any: &[crate::identity::HumanCapabilityV1],
+    ) -> Result<&'a crate::identity::HumanContextV1> {
+        let matches: Vec<&crate::identity::HumanContextV1> = identity
+            .contexts
+            .iter()
+            .filter(|context| {
+                context.mode == crate::identity::ContextModeV1::Administration
+                    && tenant_id.is_none_or(|expected| context.tenant_id == expected)
+                    && required_any
+                        .iter()
+                        .any(|capability| context.capabilities.contains(capability))
+            })
+            .collect();
+        if let Some(explicit) = explicit_context {
+            matches
+                .into_iter()
+                .find(|context| context.id == explicit)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "selected administration context is absent or lacks the required capability"
+                    )
+                })
+        } else {
+            match matches.as_slice() {
+                [only] => Ok(*only),
+                [] => bail!("no authorized administration context holds the required capability"),
+                _ => bail!("multiple administration contexts match; specify --context explicitly"),
+            }
+        }
+    }
     pub async fn post_event(&self, event: Value) -> Result<i64> {
         self.post_event_to(
             self.base.join("api/events")?,

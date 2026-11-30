@@ -4,12 +4,22 @@ use std::fs;
 #[cfg(target_os = "macos")]
 #[test]
 fn init_refuses_extended_source_acl_before_refreshing_projections_without_removing_acl() {
-    use std::os::unix::fs::MetadataExt;
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let temporary = tempfile::tempdir().unwrap();
     let config = temporary.path().join("config");
     initialize_config(&config).unwrap();
-    let source = config.join("secrets/runner");
-    let projected = config.join("mounted-secrets/runner");
+    let source = config.join("secrets/jev");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&source)
+        .unwrap();
+    writeln!(file, "{}", "j".repeat(64)).unwrap();
+    drop(file);
+    initialize_config(&config).unwrap();
+    let projected = config.join("mounted-secrets/jev");
     let original = fs::read(&source).unwrap();
     let projected_identity = fs::metadata(&projected).unwrap().ino();
     let result = std::process::Command::new("/bin/chmod")
@@ -49,81 +59,60 @@ fn init_refuses_extended_source_acl_before_refreshing_projections_without_removi
 }
 
 #[test]
-fn init_generates_distinct_32_byte_keys_and_never_replaces_them() {
+fn init_creates_private_directories_and_zero_shared_runner_or_viewer_tokens() {
     let parent = tempfile::tempdir().unwrap();
     let config = parent.path().join("config");
     initialize_config(&config).unwrap();
-    let runner = fs::read_to_string(config.join("secrets/runner")).unwrap();
-    let viewer = fs::read_to_string(config.join("secrets/viewer")).unwrap();
-    assert_eq!(hex::decode(runner.trim()).unwrap().len(), 32);
-    assert_eq!(hex::decode(viewer.trim()).unwrap().len(), 32);
-    assert_ne!(runner, viewer);
+    for forbidden in [
+        "secrets/runner",
+        "secrets/viewer",
+        "mounted-secrets/runner",
+        "mounted-secrets/viewer",
+    ] {
+        assert!(
+            !config.join(forbidden).exists(),
+            "init must not create legacy technical credential file {forbidden}"
+        );
+    }
     initialize_config(&config).unwrap();
-    assert_eq!(
-        fs::read_to_string(config.join("secrets/runner")).unwrap(),
-        runner
-    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(config.join("secrets"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(config.join("secrets/runner"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn mount_projections_are_separate_readable_files_inside_a_private_directory() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let parent = tempfile::tempdir().unwrap();
-    let config = parent.path().join("config");
-    initialize_config(&config).unwrap();
-    assert_eq!(
-        fs::metadata(config.join("mounted-secrets"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
-    for role in ["runner", "viewer"] {
-        let source = config.join("secrets").join(role);
-        let projected = config.join("mounted-secrets").join(role);
-        assert_eq!(fs::read(&source).unwrap(), fs::read(&projected).unwrap());
-        let source_metadata = fs::metadata(source).unwrap();
-        let projected_metadata = fs::metadata(projected).unwrap();
-        assert_eq!(source_metadata.permissions().mode() & 0o777, 0o600);
-        assert_eq!(projected_metadata.permissions().mode() & 0o777, 0o444);
-        assert_ne!(source_metadata.ino(), projected_metadata.ino());
-        assert_eq!(projected_metadata.nlink(), 1);
+        for dir in ["secrets", "mounted-secrets", "sessions", "pending"] {
+            assert_eq!(
+                fs::metadata(config.join(dir)).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
     }
 }
 
 #[cfg(unix)]
 #[test]
 fn secret_projection_refresh_is_atomic_and_never_replaces_source_values() {
-    use std::io::Read;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let parent = tempfile::tempdir().unwrap();
     let config = parent.path().join("config");
     initialize_config(&config).unwrap();
-    let source = config.join("secrets/runner");
-    let projected = config.join("mounted-secrets/runner");
-    let previous = fs::read_to_string(&source).unwrap();
+    let source = config.join("secrets/jev");
+    let projected = config.join("mounted-secrets/jev");
+    let initial = format!("{}\n", "j".repeat(64));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&source)
+        .unwrap();
+    file.write_all(initial.as_bytes()).unwrap();
+    drop(file);
+    initialize_config(&config).unwrap();
+    let source_meta = fs::metadata(&source).unwrap();
+    let projected_meta = fs::metadata(&projected).unwrap();
+    assert_ne!(source_meta.ino(), projected_meta.ino());
+    assert_eq!(projected_meta.nlink(), 1);
+    assert_eq!(projected_meta.permissions().mode() & 0o777, 0o444);
+
     let mut old_mount = fs::File::open(&projected).unwrap();
     let replacement = format!("{}\n", "a".repeat(64));
     fs::write(&source, &replacement).unwrap();
@@ -131,7 +120,7 @@ fn secret_projection_refresh_is_atomic_and_never_replaces_source_values() {
     let mut still_mounted = String::new();
     old_mount.read_to_string(&mut still_mounted).unwrap();
     assert_eq!(
-        still_mounted, previous,
+        still_mounted, initial,
         "an existing bind must keep its old inode until recreation"
     );
     assert_eq!(fs::read_to_string(&projected).unwrap(), replacement);
@@ -190,60 +179,6 @@ fn optional_jev_is_projected_only_when_a_private_source_exists() {
 
 #[cfg(unix)]
 #[test]
-fn init_refuses_jev_control_key_reuse_without_refreshing_any_projection() {
-    use std::io::Write;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    for reused_role in ["runner", "viewer"] {
-        let parent = tempfile::tempdir().unwrap();
-        let config = parent.path().join("config");
-        initialize_config(&config).unwrap();
-        let jev_source = config.join("secrets/jev");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&jev_source)
-            .unwrap();
-        writeln!(file, "{}", "j".repeat(48)).unwrap();
-        drop(file);
-        initialize_config(&config).unwrap();
-        let reused = fs::read(config.join("secrets").join(reused_role)).unwrap();
-        fs::write(&jev_source, &reused).unwrap();
-
-        let existing: Vec<_> = ["secrets", "mounted-secrets"]
-            .into_iter()
-            .flat_map(|directory| {
-                ["runner", "viewer", "jev"]
-                    .into_iter()
-                    .map(move |role| (directory, role))
-            })
-            .map(|(directory, role)| {
-                let path = config.join(directory).join(role);
-                let bytes = fs::read(&path).unwrap();
-                let identity = fs::metadata(&path).unwrap().ino();
-                (path, bytes, identity)
-            })
-            .collect();
-
-        let result = initialize_config(&config);
-        assert!(result.is_err(), "Jev must not reuse a control credential");
-        let diagnostic = format!("{:#}", result.unwrap_err());
-        assert!(diagnostic.contains("Jev") && diagnostic.contains("distinct"));
-        for (path, bytes, identity) in existing {
-            assert!(fs::read(&path).unwrap() == bytes, "secret content changed");
-            assert_eq!(fs::metadata(&path).unwrap().ino(), identity);
-            let value = String::from_utf8(bytes).unwrap();
-            assert!(
-                !diagnostic.contains(value.trim()),
-                "credential in diagnostic"
-            );
-        }
-    }
-}
-
-#[cfg(unix)]
-#[test]
 fn public_projection_directory_and_linked_projection_are_rejected() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let parent = tempfile::tempdir().unwrap();
@@ -254,33 +189,12 @@ fn public_projection_directory_and_linked_projection_are_rejected() {
     fs::set_permissions(&mounted, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(initialize_config(&config).is_err());
     fs::set_permissions(&mounted, fs::Permissions::from_mode(0o700)).unwrap();
-    let projected = mounted.join("runner");
-    if projected.exists() {
-        fs::remove_file(&projected).unwrap();
-    }
+    let projected = mounted.join("jev");
     let victim = parent.path().join("keep.txt");
     fs::write(&victim, "must remain untouched").unwrap();
     symlink(&victim, &projected).unwrap();
     assert!(initialize_config(&config).is_err());
     assert_eq!(fs::read_to_string(victim).unwrap(), "must remain untouched");
-}
-
-#[cfg(unix)]
-#[test]
-fn legacy_readable_sources_are_hardened_without_rotation() {
-    use std::os::unix::fs::PermissionsExt;
-    let parent = tempfile::tempdir().unwrap();
-    let config = parent.path().join("config");
-    initialize_config(&config).unwrap();
-    let source = config.join("secrets/runner");
-    let original = fs::read(&source).unwrap();
-    fs::set_permissions(&source, fs::Permissions::from_mode(0o444)).unwrap();
-    initialize_config(&config).unwrap();
-    assert_eq!(fs::read(&source).unwrap(), original);
-    assert_eq!(
-        fs::metadata(&source).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
 }
 
 #[cfg(unix)]

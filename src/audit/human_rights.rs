@@ -47,13 +47,14 @@ pub(crate) fn read_action_requires_marker(action: &str) -> bool {
 
 /// Every marker-fenced read action: the administration views and the
 /// session-control reads, with the exact strings their lots record.
-pub(crate) const MARKER_READ_ACTIONS: [&str; 14] = [
+pub(crate) const MARKER_READ_ACTIONS: [&str; 15] = [
     "summary",
     "memberships",
     "grants",
     "quota",
     "usage",
     "configuration",
+    "integrity",
     "session_launch_options",
     "session_preparation",
     "session_launch_receipt",
@@ -88,6 +89,7 @@ pub(super) fn read_action_permitted(action: &str, scope: &AuthorizedScopeV1) -> 
         }
         "quota" | "usage" => administration && scope.has_capability(C::ReadWorkerRegistry),
         "configuration" => administration && scope.has_capability(C::ReadConfiguration),
+        "integrity" => administration && scope.has_capability(C::ReadTenantMetadata),
         _ => true,
     }
 }

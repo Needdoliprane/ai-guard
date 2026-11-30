@@ -207,9 +207,10 @@ pub(super) fn require_human_access(db: &Connection) -> anyhow::Result<()> {
     }
 }
 
-/// Format 14 is usable only through an actual, live checked transaction that
-/// retains its borrowed source authority through commit. A header alone and
-/// the Connection-only legacy guards never acquire that authority.
+/// Format 14, 15 and native Store16 are usable only through an actual, live
+/// checked transaction that retains its borrowed source authority through
+/// commit. A header alone and the Connection-only legacy guards never acquire
+/// that authority.
 pub(super) fn identity_read_format(tx: &CheckedTransaction<'_>) -> anyhow::Result<bool> {
     tx.require_business_access()?;
     // A native Store16 is read through its inherited Store15 catalog.

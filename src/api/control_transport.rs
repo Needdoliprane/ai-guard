@@ -9,18 +9,9 @@ use crate::{
         OwnedKubernetesSessionOperationV2, OwnedKubernetesSessionTargetV2,
     },
     control::session_control::LEGACY_NAMED_ADMISSION_REQUEST_BYTES,
-    control::{MutationResultV1, WorkerMutationV1},
-    control_transport::{
-        ControlRouteIdentity, SOURCE15_CLEANUP_ROUTE, control_query, control_route,
-        source15_cleanup_route,
-    },
+    control_transport::{ControlRouteIdentity, control_query, control_route},
 };
-use axum::{
-    body::HttpBody,
-    extract::{FromRequest, FromRequestParts},
-    http::Method,
-    routing::MethodRouter,
-};
+use axum::{body::HttpBody, extract::FromRequestParts};
 use tokio::sync::Semaphore;
 
 const RUNNER_OPERATIONS: usize = 16;
@@ -29,62 +20,12 @@ const BROKER_SESSION_OPERATIONS: usize = 4;
 const BROKER_EXECUTION_OPERATIONS: usize = 8;
 const WORKER_RELAY_OPERATIONS: usize = 8;
 const MAX_BODY: usize = 262_144;
-const MAX_SOURCE15_CLEANUP_BODY: usize = 8_192;
 const UPLOAD_TOTAL: Duration = Duration::from_secs(5);
 const UPLOAD_IDLE: Duration = Duration::from_secs(2);
 
-/// Constructor is private to this transport. Neither a wire field nor a
-/// client header can put this marker into request extensions.
-#[derive(Clone)]
-pub(super) struct ReservedProtocol(());
 /// Present only on requests admitted by the private control transport gate.
 #[derive(Clone, Copy)]
 pub(super) struct ControlTransportRequest(());
-#[derive(Clone)]
-pub(super) struct ReservedPolicy(());
-#[derive(Clone)]
-pub(super) struct ReservedPolicyInspection(());
-#[derive(Clone)]
-struct ReservedSource15Cleanup;
-
-pub(super) fn owned_policy_inspection_request(request: &Request) -> bool {
-    request.method() == axum::http::Method::POST
-        && request.uri().query().is_none()
-        && matches!(
-            request.uri().path(),
-            "/api/v1/egress/policies/inspect" | "/egress/policies/inspect"
-        )
-        && request
-            .extensions()
-            .get::<ReservedPolicyInspection>()
-            .is_some()
-        && request
-            .extensions()
-            .get::<Arc<auth::owned_control::OwnedPolicyInspection>>()
-            .is_some()
-}
-
-pub(super) fn owned_policy_request(request: &Request) -> bool {
-    request.method() == axum::http::Method::POST
-        && request.uri().query().is_none()
-        && request.extensions().get::<ReservedPolicy>().is_some()
-        && request
-            .extensions()
-            .get::<Arc<auth::owned_control::OwnedPolicyWriter>>()
-            .is_some()
-}
-
-pub(super) fn owned_protocol_request(request: &Request) -> bool {
-    // Nested routers may strip their prefix. Only this gate can produce the
-    // marker, after checking the complete exact reserved target below.
-    request.method() == axum::http::Method::GET
-        && request.uri().query().is_none()
-        && request.extensions().get::<ReservedProtocol>().is_some()
-        && request
-            .extensions()
-            .get::<Arc<auth::owned_control::OwnedProtocol>>()
-            .is_some()
-}
 
 /// Produced only here after owned authentication and presence admission.
 #[derive(Clone, Copy)]
@@ -209,60 +150,21 @@ impl ControlCapacity {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Mount {
-    PublicNest,
-    DedicatedListener,
-}
-
-impl Mount {
-    fn identity(self, method: &Method, path: &str) -> Option<ControlRouteIdentity> {
-        if source15_cleanup_route(method, path) {
-            return matches!(self, Self::DedicatedListener).then_some(ControlRouteIdentity::Runner);
-        }
-        control_route(method, path)
-    }
-}
-
 pub(super) fn nested_router(state: GatewayState) -> Router {
-    control_router(state, Mount::PublicNest)
+    control_router(state)
 }
 
 pub(super) fn router(state: GatewayState) -> Router {
-    control_router(state, Mount::DedicatedListener)
+    control_router(state)
 }
 
-fn control_router(state: GatewayState, mount: Mount) -> Router {
-    let cleanup = match mount {
-        Mount::DedicatedListener => post(publish_source15_cleanup),
-        // Axum skips the default fallback when nesting. Match this exact path
-        // so the gate can refuse it before upload, without a public handler.
-        Mount::PublicNest => MethodRouter::new(),
-    };
+fn control_router(state: GatewayState) -> Router {
     super::gateway_base_router(state.clone())
-        .route(SOURCE15_CLEANUP_ROUTE, cleanup)
-        .layer(middleware::from_fn_with_state((state.clone(), mount), gate))
+        .layer(middleware::from_fn_with_state(state.clone(), gate))
         .layer(middleware::from_fn_with_state(
             state,
             gateway_security_headers,
         ))
-}
-
-async fn publish_source15_cleanup(request: Request) -> ApiResult<Json<MutationResultV1>> {
-    let work = request
-        .extensions()
-        .get::<ReservedSource15Cleanup>()
-        .and_then(|_| {
-            request
-                .extensions()
-                .get::<Arc<auth::owned_control::OwnedProtocol>>()
-        })
-        .cloned()
-        .ok_or_else(human_sources::unavailable)?;
-    let Json(mutation) = Json::<WorkerMutationV1>::from_request(request, &())
-        .await
-        .map_err(|_| control_error(ControlFailure::InvalidRequest.into()))?;
-    work.publish_source15_cleanup(mutation).await.map(Json)
 }
 
 fn refused(status: StatusCode, code: &'static str, message: &'static str) -> Response {
@@ -321,11 +223,7 @@ async fn read_body(body: Body, max_body: usize) -> Result<Vec<u8>, Response> {
     }
 }
 
-async fn gate(
-    State((state, mount)): State<(GatewayState, Mount)>,
-    request: Request,
-    next: Next,
-) -> Response {
+async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -> Response {
     let owned_broker =
         OwnedBrokerOperationV2::classify(request.method().as_str(), request.uri().path());
     let owned_session_target = OwnedKubernetesSessionOperationV2::classify(
@@ -335,13 +233,8 @@ async fn gate(
     let owned_session = owned_session_target.as_ref().map(|target| target.operation);
     let owned_execution =
         OwnedExecutionTargetV1::classify(request.method().as_str(), request.uri().path());
-    let source15_cleanup = source15_cleanup_route(request.method(), request.uri().path());
-    if source15_cleanup && matches!(mount, Mount::PublicNest)
-        || state.owned_human.is_none()
-            && (owned_broker.is_some()
-                || owned_session.is_some()
-                || owned_execution.is_some()
-                || source15_cleanup)
+    if state.owned_human.is_none()
+        && (owned_broker.is_some() || owned_session.is_some() || owned_execution.is_some())
     {
         return refused(
             StatusCode::NOT_FOUND,
@@ -349,37 +242,20 @@ async fn gate(
             "Unknown control transport route.",
         );
     }
-    let inspection_route = crate::control_transport::owned_policy_inspection_route(
-        request.method(),
-        request.uri().path(),
-    );
-    let policy_route = inspection_route
-        || crate::control_transport::owned_policy_route(request.method(), request.uri().path());
-    if policy_route && state.owned_human.is_none() {
-        return super::egress_policy::failure(
-            crate::control::egress_policy::EgressPolicyAdminErrorV1::Unavailable,
-        )
-        .into_response();
-    }
     if state.owned_human.is_some()
-        && !(crate::control_transport::owned_protocol_route(request.method(), request.uri().path())
-            || source15_cleanup
-            || policy_route
-            || owned_broker.is_some()
-            || owned_session.is_some()
-            || owned_execution.is_some())
+        && !(owned_broker.is_some() || owned_session.is_some() || owned_execution.is_some())
     {
         let method = if request.method() == "HEAD" {
             &axum::http::Method::GET
         } else {
             request.method()
         };
-        if mount.identity(method, request.uri().path()).is_some() {
+        if control_route(method, request.uri().path()).is_some() {
             return super::human_sources::unavailable().into_response();
         }
         if [axum::http::Method::GET, axum::http::Method::POST]
             .iter()
-            .any(|method| mount.identity(method, request.uri().path()).is_some())
+            .any(|method| control_route(method, request.uri().path()).is_some())
         {
             return refused(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -411,18 +287,14 @@ async fn gate(
             "Invalid control request target.",
         );
     }
-    let Some(identity) = mount.identity(request.method(), request.uri().path()) else {
+    let Some(identity) = control_route(request.method(), request.uri().path()) else {
         return refused(
             StatusCode::NOT_FOUND,
             "unknown_control_route",
             "Unknown control transport route.",
         );
     };
-    let max_body = if policy_route {
-        crate::control::egress_policy::REQUEST_BYTES
-    } else if source15_cleanup {
-        MAX_SOURCE15_CLEANUP_BODY
-    } else if let Some(operation) = owned_broker {
+    let max_body = if let Some(operation) = owned_broker {
         operation.request_limit()
     } else if let Some(operation) = owned_session {
         operation.request_limit()
@@ -435,36 +307,17 @@ async fn gate(
     };
     let (mut parts, body) = request.into_parts();
     parts.extensions.insert(ControlTransportRequest(()));
-    let mut owned_identity = None;
-    let mut owned_policy_identity = None;
     let mut owned_broker_identity = None;
     let mut owned_session_identity = None;
     let mut owned_execution_identity = None;
     let semaphore = match identity {
         ControlRouteIdentity::Runner => {
-            if state.owned_human.is_some() && policy_route {
-                let identity =
-                    match auth::owned_control::authenticate_policy(&state, &parts.headers).await {
-                        Ok(identity) => identity,
-                        Err(rejection) => return rejection.into_response(),
-                    };
-                let capacity = identity.tenant().control_capacity.runner.clone();
-                owned_policy_identity = Some(identity);
-                capacity
-            } else if state.owned_human.is_some() {
-                let identity = match auth::owned_control::authenticate(&state, &parts.headers).await
-                {
-                    Ok(identity) => identity,
-                    Err(rejection) => return rejection.into_response(),
-                };
-                let capacity = identity.tenant().control_capacity.runner.clone();
-                owned_identity = Some(identity);
-                capacity
-            } else {
-                match RunnerIdentity::from_request_parts(&mut parts, &state).await {
-                    Ok(RunnerIdentity(tenant)) => tenant.control_capacity.runner.clone(),
-                    Err(rejection) => return rejection.into_response(),
-                }
+            if state.owned_human.is_some() {
+                return super::human_sources::unavailable().into_response();
+            }
+            match RunnerIdentity::from_request_parts(&mut parts, &state).await {
+                Ok(RunnerIdentity(tenant)) => tenant.control_capacity.runner.clone(),
+                Err(rejection) => return rejection.into_response(),
             }
         }
         ControlRouteIdentity::BrokerPresence if owned_broker.is_some() => {
@@ -546,37 +399,7 @@ async fn gate(
             );
         }
     };
-    let _operation = if let Some(identity) = owned_policy_identity {
-        if inspection_route {
-            parts.extensions.insert(ReservedPolicyInspection(()));
-            parts
-                .extensions
-                .insert(Arc::new(identity.accept_inspection(operation)));
-        } else {
-            let action = match parts.uri.path() {
-                "/api/v1/egress/policies/replace" => {
-                    auth::owned_control::PolicyWriteAction::Replace
-                }
-                "/api/v1/egress/policies/revoke" => auth::owned_control::PolicyWriteAction::Revoke,
-                _ => return super::human_sources::unavailable().into_response(),
-            };
-            parts.extensions.insert(ReservedPolicy(()));
-            parts
-                .extensions
-                .insert(Arc::new(identity.accept(operation, action)));
-        }
-        None
-    } else if let Some(identity) = owned_identity {
-        if source15_cleanup {
-            parts.extensions.insert(ReservedSource15Cleanup);
-        } else {
-            parts.extensions.insert(ReservedProtocol(()));
-        }
-        parts
-            .extensions
-            .insert(Arc::new(identity.accept(operation)));
-        None
-    } else if let (Some(route), Some(identity)) = (owned_broker, owned_broker_identity) {
+    let _operation = if let (Some(route), Some(identity)) = (owned_broker, owned_broker_identity) {
         parts.extensions.insert(OwnedBrokerRoute(route));
         parts
             .extensions

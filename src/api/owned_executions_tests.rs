@@ -146,8 +146,8 @@ async fn members_refuse_missing_unknown_and_technical_credentials_before_the_bod
             ),
             (
                 Some(technical.as_str()),
-                StatusCode::FORBIDDEN,
-                Code::Forbidden,
+                StatusCode::UNAUTHORIZED,
+                Code::AuthenticationRequired,
             ),
         ] {
             let context = format!("{method} {path} {:?}", bearer.map(str::len));

@@ -70,7 +70,7 @@ pub(in crate::audit) fn marker(event: &Event) -> anyhow::Result<()> {
 }
 
 pub(super) fn require15(db: &Connection) -> anyhow::Result<()> {
-    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 15 {
+    if fresh_tenant::inherited_format(db)? == 15 {
         Ok(())
     } else {
         Err(EgressStoreFailure::MigrationRequired.into())
@@ -465,37 +465,54 @@ impl Projection {
     }
 }
 
-/// A historical machine binding is descriptive evidence of the authenticated
-/// control actor; it never manufactures a live credential or human approval.
+/// Verify that the historical nominative operator held an active account and an
+/// active membership granting `ApproveEgress` on this tenant right before the
+/// recorded policy event. Descriptive evidence only; never manufactures a live
+/// credential or authority.
 fn verify_historical_actor(
     db: &Connection,
     before: i64,
-    actor: &MachineActor,
+    actor: &OperatorActor,
     tenant: &str,
 ) -> anyhow::Result<()> {
-    let mut history = BTreeMap::new();
-    let mut query = db.prepare("SELECT payload FROM events WHERE seq<?1 AND kind IN ('control.review_binding.provisioned','control.review_binding.revoked') ORDER BY seq")?;
+    use crate::identity::{HumanAccountV1, HumanCapabilityV1, IdentityChangeV1, MembershipV1};
+
+    let mut accounts: BTreeMap<String, HumanAccountV1> = BTreeMap::new();
+    let mut memberships: BTreeMap<String, MembershipV1> = BTreeMap::new();
+    let mut query = db.prepare(
+        "SELECT payload FROM events WHERE seq<?1 AND kind='control.identity.mutation' ORDER BY seq",
+    )?;
     for row in query.query_map([before], |r| r.get::<_, String>(0))? {
         let event: Event = serde_json::from_str(&row?)?;
-        let snapshot: crate::control::review_binding::ReviewBindingSnapshotV1 =
-            serde_json::from_value(event.data["snapshot"].clone())?;
-        snapshot.validate()?;
-        history.insert(snapshot.binding.binding_id.clone(), snapshot);
+        ensure(event.kind == "control.identity.mutation")?;
+        let record = identity::projection::Record::decode_replay(&event.data)?;
+        match record.mutation.change {
+            IdentityChangeV1::Account { account, .. } => {
+                accounts.insert(account.principal.key()?, account);
+            }
+            IdentityChangeV1::Membership { membership, .. } => {
+                memberships.insert(membership.membership_id.clone(), membership);
+            }
+            _ => {}
+        }
     }
-    ensure(history.values().filter(|s| s.binding.active).count() == 1)?;
-    let snapshot = history
-        .get(&actor.binding_id)
+    let account = accounts
+        .get(&actor.principal.key()?)
         .ok_or(EgressStoreFailure::Integrity)?;
-    snapshot.validate()?;
+    let membership = memberships
+        .get(&actor.membership_id)
+        .ok_or(EgressStoreFailure::Integrity)?;
     ensure(
-        snapshot.binding.active
-            && snapshot.policy.active
-            && snapshot.binding.tenant_id == tenant
-            && snapshot.binding.binding_id == actor.binding_id
-            && snapshot.binding.revision == actor.binding_revision
-            && snapshot.binding_digest == actor.binding_digest
-            && snapshot.binding.credential_id == actor.credential_id.to_string()
-            && snapshot.binding.credential_generation == actor.credential_generation,
+        account.active
+            && account.principal == actor.principal
+            && membership.active
+            && membership.principal == actor.principal
+            && membership.tenant_id == tenant
+            && membership.organization_scope == actor.organization_scope
+            && membership.revision == actor.membership_revision
+            && membership
+                .capabilities
+                .contains(&HumanCapabilityV1::ApproveEgress),
     )
 }
 

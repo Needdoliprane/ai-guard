@@ -10,7 +10,7 @@ agentsandbox human-sources initialize-native \
   --initial-operator-organization 'Example Organization'
 ```
 
-The command creates a Store15 and publishes a private tenant registry, closure manifest and technical credential envelope. The two initial-operator options together provision the tenant administrator: the [identity guide](README.md#initialize-a-named-operator-on-a-fresh-v1-sqlite-store) lists the default capabilities, and `--initial-operator-capabilities` records an exact, explicit set instead, the only bootstrap of the approval capabilities. The bootstrap is attributed to the declared `trusted_control` installer (`declared` attribution), never to a credential. For the human CLI, pass the path reported in `initial_operator.credential_file` to `--credential-file`.
+The command creates a Store15 and publishes a private tenant registry and closure manifest, with no shared technical `runner`/`viewer` token files or credential envelope. The two initial-operator options together provision the tenant administrator: the [identity guide](README.md#initialize-a-named-operator-on-a-fresh-v1-sqlite-store) lists the default capabilities, and `--initial-operator-capabilities` records an exact, explicit set instead, the only bootstrap of the approval capabilities. The bootstrap is attributed to the declared `trusted_control` installer (`declared` attribution), never to a credential. For the human CLI, pass the path reported in `initial_operator.credential_file` to `--credential-file`.
 
 Use the paths and control revision reported by the initializer to start or reopen the same installation. Keep the installation's data at those paths and use its actual HTTP binding, server TLS and decision settings.
 
@@ -18,9 +18,10 @@ Use the paths and control revision reported by the initializer to start or reope
 agentsandbox gateway --human-source-mode owned_sources \
   --tenants-file /absolute/private/control/tenants.json \
   --human-sources-manifest /absolute/private/control/closure/manifest.json \
-  --human-credentials-envelope /absolute/private/control/technical-credentials.json \
   --human-control-config-revision 1
 ```
+
+Passing `--human-credentials-envelope`, `--runner-token-file` or `--viewer-token-file` is refused fail-closed. Owned tenant registries (`tenants.json`) forbid `runner_token_file` and `viewer_token_file` for both SQLite (Store15/Store16) and MySQL tenants.
 
 The gateway resolves quotas and policies from the private registry, recalculates the public configuration digest and checks the physical bindings independently at startup. When the manifest selects OIDC, pass its existing `--oidc-config` and `--human-oidc-mapping-revision`. The positive OIDC closure revision is distinct from the string `mapping.revision`. If startup refuses the configuration or sources, preserve the files and known commits.
 
@@ -35,9 +36,9 @@ dashboard --shared-tenants --human-source-mode owned_sources
   --upstream http://gateway:8787 --front-dir /app/front
 ```
 
-Keep the installation's actual internal upstream and static directory. A viewer-file fallback conflicts with this profile. Gateway authorization remains authoritative even if presentation is misconfigured. For the dashboard API proxy routes, modern HEAD requests are refused before viewer verification or conversion to GET. The gateway health route retains GET/HEAD; it is separate from the control diagnostic.
+Keep the installation's actual internal upstream and static directory. Passing `--viewer-token-file` is refused fail-closed and there is no viewer-file fallback. Gateway authorization remains authoritative even if presentation is misconfigured. For the dashboard API proxy routes, modern HEAD requests are refused before verification or conversion to GET. The gateway health route retains GET/HEAD; it is separate from the control diagnostic.
 
-The admitted human credential is the already provisioned private local bearer. The first `human identity` GET is its connection check; no password/login endpoint is introduced. Use the existing [identity/resources commands](README.md#read-from-the-cli), passing `--credential-file` privately and a context actually returned by identity. The basic human reads include `GET /api/v1/human/identity`, `GET /api/v1/human/resources`, `GET /api/v1/human/events` and `GET /api/v1/human/events/recent`. Both event lists are metadata-only. The identity response describes the authenticating source; with other tenant sources, `contexts_complete=false` means their memberships remain unknown. Cross-source context selection is refused. A resource page carries its real durable `read_receipt`; a candidate digest never supplies identity, permission or a receipt.
+The admitted human credential is the already provisioned private local bearer. The first `human identity` GET is its connection check; no password/login endpoint is introduced. Use the existing [identity/resources commands](README.md#read-from-the-cli), passing `--credential-file` privately and a context actually returned by identity. The basic human reads include `GET /api/v1/human/identity`, `GET /api/v1/human/resources`, `GET /api/v1/human/events`, `GET /api/v1/human/events/recent` and `GET /api/v1/human/admin/integrity` (requiring an Administration context with `ReadTenantMetadata` on Store15 or Store16). Both event lists are metadata-only. The identity response describes the authenticating source; with other tenant sources, `contexts_complete=false` means their memberships remain unknown. Cross-source context selection is refused. A resource page carries its real durable `read_receipt`; a candidate digest never supplies identity, permission or a receipt.
 
 For the exact event detail, use `GET /api/v1/human/events/{id}?view=metadata` with the canonical lowercase, hyphenated event UUID and an offered `X-AiGuard-Context`. This read covers owned SQLite Stores 14 and 15. It uses the same authenticated source, authorization epoch and metadata permissions as the list, including access to the event's resource. A successful response contains one metadata item and a durable `read_receipt` for audit action `event`. With the gateway and dashboard on the same version, open **Métadonnées** (Metadata) for the authorized resource in **Ressources**, then **Détails** (Details) for the event in **Événements**.
 
@@ -65,17 +66,12 @@ A busy mutex or SQLite writer in sourceA does not trigger SQL queries in A while
 
 For the adopted human reads, runtime compares the own source's real identity authorization revision and workload-binding-history high watermark before and after the adopted operation. These markers cover identity mutations and workload-binding issue/rotation/revocation; ordinary read audits do not move them. A compared mismatch requires discovery rebuilding with admission closed. This is not a universal writer generation: identity/workload HTTP writers remain closed, and a raw neighboring storage mutation cannot be detected instantly without observing that neighbor.
 
-## Candidate A0: reserved technical control diagnostic
+## Nominative operator authority (removal of shared runner/viewer technical credentials)
 
-**A0 candidate contract, 13 November 2026: code and JSON Schema aligned; targeted software validation on `0114013`: 37 tests passed with no failures or ignored tests, and compilation and all-target checking passed.** These software results do not qualify runtime isolation or production deployment. The human-metadata validation already linked in this guide keeps its original source and scope; it is not A0 evidence. Existing startup commands and configuration files above are unchanged.
+Shared technical `runner` and `viewer` credentials, `technical-credentials.json` envelopes, `ReviewCredentialRegistry`, `owned_control`, `review_binding` and the legacy technical routes `/api/integrity`, `/api/v1/integrity` and `/control/api/v1/control/protocol` are removed on owned gateways. Trusted control acts through the owned broker binding (`broker_supervision_owned_v2`) and nominative operator identities:
 
-The candidate adopts only the existing exact GET `/control/api/v1/control/protocol` on the reserved transport, with no query or new startup flag. It requires a real technical `runner` entry in the retained `ReviewCredentialRegistry`, a unique technical candidate in the complete startup index and the real binding/source/namespace/generation. A named human bearer, a viewer, a workload credential, `HumanSourceAccess` or a DTO cannot supply that actor identity. Public GET `/api/v1/control/protocol`, HEAD on this diagnostic and known owned mutations remain closed; unknown paths/methods keep 404/405.
-
-The checked `Business` transaction verifies the binding before facts and revalidates it before commit on the selected Store. Credential, source and epoch are revalidated before publication. Accepted usage and operation/IO permits stay with the real work until it finishes, including after the HTTP future is abandoned; this behavior is covered by the targeted software validation. Own-source contention refuses without waiting; the previous SQLite timeout is restored, with no neighboring SQL or legacy fallback. A0 provisions no credential or binding and adds no operator command, service, SQLite format, audit record or receipt.
-
-The candidate Rust validator and JSON Schema agree on the existing `ControlProtocolV1` facts for formats 14/15 and, since 29 November 2026, for the native Store16 (16), served only through its owned scope; `active` remains the actual lease fact. A future 200 from `AuditClient::control_supervision_identity` would qualify neither broker lifecycle nor a connection permit. The broker 3–13 and relay 6–13 gates stay unchanged; 14–16 still encounter `IncompatibleControl` before broker effects. No worker, human launch or egress capability is opened.
-
-Coverage is the complete W0 startup index plus the selected source's own generation, not multiprocess coherence or a universal writer generation. Within the inspected A0 source boundary, owned HTTP writers remain closed. Candidate A1 below connects only policy-registry replace/revoke; internal identity/workload source/`WriteEpoch` writers still have no post-startup server caller. A future writer changing credentials, workloads or candidate coverage must close admission through `require_rebuild` **before the effect**, then reconstruct the complete union. A B read cannot infer a new A collision without a global invalidation producer; the real own binding is nevertheless checked on each diagnostic. See the [candidate API contract](../../api.md#owned-control-a0). These are limits to preserve before adopting any writer, not a new end-user procedure.
+- **Audit integrity**: `GET /api/v1/human/admin/integrity` with a nominative operator bearer and `X-AiGuard-Context` holding `Administration` + `ReadTenantMetadata` (Store15 and Store16).
+- **Egress policy inspection & mutations**: `POST /api/v1/egress/policies/{inspect,replace,revoke}` with a nominative operator bearer and `X-AiGuard-Context` holding `Administration` + `ApproveEgress` (mutations) or `ApproveEgress | ReadTenantMetadata` (inspection), on both Store15 and Store16.
 
 The server reserves a cleanup supervisor before fallible builders/binds. Shutdown and Drop close human/context admission, stop HTTP, observe real HTTP joins, and wait for accepted/queued blocking usages and epochs. A drain error reports failure, including any primary bind/serve error. An unestablished drain is never success; real remaining usage/epoch handles retain their owner and file descriptors. Runtime/process termination and host failure remain outside this in-process guarantee.
 
@@ -91,25 +87,25 @@ Use `broker policy inspect` to retain the actual scope and policy metadata, then
 
 ### Prerequisites these commands do not create
 
-Use an initialized owned installation with **actual Store15**, a retained complete source union, and a technical runner credential already present in its private registry **with an active binding to that exact source/tenant/namespace**. A named human bearer, viewer, workload token or SSO role is not this credential. These commands provision no account, credential, binding, Session or worker and perform no migration. Do not manufacture envelopes, receipts or SQLite rows, or use test fixtures as an installation procedure. Stop here and retain the installation files if these prerequisites are unavailable.
+Use an initialized owned installation with **actual Store15 or Store16**, a retained complete source union, and a **nominative operator credential** provisioned on that tenant with an active Administration membership holding `ApproveEgress` (for replace/revoke) or `ApproveEgress` / `ReadTenantMetadata` (for inspection). Shared technical `runner`/`viewer` tokens and workload tokens are refused. These commands provision no account, credential, Session or worker and perform no migration. Do not manufacture receipts or SQLite rows, or use test fixtures as an installation procedure. Stop here and retain the installation files if these prerequisites are unavailable.
 
-Keep the runner token and draft/full-envelope input files private (0600), outside the user workspace, frontend and public artifacts. Each output needs an existing private parent (0700) and a **new absent destination**. Keep report and operation directories separate; an operation cannot be prepared inside its report, including through a physical case/Unicode alias. Final names are at most 128 ASCII alphanumeric/dot/dash/underscore characters, excluding `.` and `..`. Paths and ancestors are checked without following arbitrary links; no file, permissions or existing directory is silently repaired.
+Keep the operator credential file and draft/full-envelope input files private (0600), outside the user workspace, frontend and public artifacts. Each output needs an existing private parent (0700) and a **new absent destination**. Keep report and operation directories separate; an operation cannot be prepared inside its report, including through a physical case/Unicode alias. Final names are at most 128 ASCII alphanumeric/dot/dash/underscore characters, excluding `.` and `..`. Paths and ancestors are checked without following arbitrary links; no file, permissions or existing directory is silently repaired.
 
-**Set the variables below to the installation's actual nonsecret origin and private paths before running a command.** `GATEWAY_ORIGIN` is HTTPS or HTTP loopback, with no URL credential, query, fragment or non-root path. `PRIVATE_RUNNER_TOKEN` names the private file, never its contents. `SESSION_ID`, when selected, is the actual canonical nonnil Session UUID. The credential determines the tenant; neither selector chooses another tenant.
+**Set the variables below to the installation's actual nonsecret origin and private paths before running a command.** `GATEWAY_ORIGIN` is HTTPS or HTTP loopback, with no URL credential, query, fragment or non-root path. `PRIVATE_OPERATOR_CREDENTIAL` names the private file, never its contents. `SESSION_ID`, when selected, is the actual canonical nonnil Session UUID. Pass `--context <CONTEXT_ID>` if the operator holds more than one matching Administration context.
 
 ### Inspect one policy selector
 
 Choose one of these alternatives, with a new `NEW_INSPECTION_DIR`:
 
 ```sh
-agentsandbox broker policy inspect --gateway "$GATEWAY_ORIGIN" --token-file "$PRIVATE_RUNNER_TOKEN" --tenant --output-dir "$NEW_INSPECTION_DIR"
+agentsandbox broker policy inspect --gateway "$GATEWAY_ORIGIN" --token-file "$PRIVATE_OPERATOR_CREDENTIAL" --tenant --output-dir "$NEW_INSPECTION_DIR"
 ```
 
 ```sh
-agentsandbox broker policy inspect --gateway "$GATEWAY_ORIGIN" --token-file "$PRIVATE_RUNNER_TOKEN" --session "$SESSION_ID" --output-dir "$NEW_INSPECTION_DIR"
+agentsandbox broker policy inspect --gateway "$GATEWAY_ORIGIN" --token-file "$PRIVATE_OPERATOR_CREDENTIAL" --session "$SESSION_ID" --output-dir "$NEW_INSPECTION_DIR"
 ```
 
-Exactly one of `--tenant` and `--session` is required. Inspection makes one explicit reserved metadata POST; it submits no replacement/revocation. It validates the response and revalidates the private token around the request and durable publication. Success prints only version, kind, observed_at, historical:true and coverage:policy_registry_metadata. It is not a full policy read or a current runtime view.
+Exactly one of `--tenant` and `--session` is required. Inspection resolves the operator's Administration context via `GET /api/v1/human/identity` and submits one explicit `POST /api/v1/egress/policies/inspect` with `X-AiGuard-Context`; it submits no replacement/revocation. It validates the response and revalidates the private credential around the request and durable publication. Success prints only version, kind, observed_at, historical:true and coverage:policy_registry_metadata. It is not a full policy read or a current runtime view.
 
 The private report has exactly four entries: `request.json` (canonical selector request), `metadata.json` (`version:1`, `kind:"policy_inspection"`, gateway and request/observation SHA-256), `current.json` (canonical observation), and `owner.lock`. Records are 0600 and the directory 0700. Its gateway is the validated canonical origin **without the single root-path slash**; reopening requires that exact form. Derived A1 operation metadata still uses its existing origin normalization. The report accepts no pending state or receipt and cannot be used as an apply/resume/status operation directory.
 
@@ -157,22 +153,22 @@ The draft accepts no `operation_id`, `scope`/`expected_scope`, `selector`, CAS, 
 ### Submit, read local history and explicitly resume
 
 ```sh
-agentsandbox broker policy apply --operation-dir "$NEW_OPERATION_DIR" --token-file "$PRIVATE_RUNNER_TOKEN"
+agentsandbox broker policy apply --operation-dir "$NEW_OPERATION_DIR" --token-file "$PRIVATE_OPERATOR_CREDENTIAL"
 agentsandbox broker policy status --operation-dir "$NEW_OPERATION_DIR"
-agentsandbox broker policy resume --operation-dir "$NEW_OPERATION_DIR" --token-file "$PRIVATE_RUNNER_TOKEN"
+agentsandbox broker policy resume --operation-dir "$NEW_OPERATION_DIR" --token-file "$PRIVATE_OPERATOR_CREDENTIAL"
 ```
 
-apply requires the initial prepared state. It holds the local lock, revalidates files/token, compares a real reserved diagnostic to the prepared scope, durably records intent and attempts the prepared action once. The final A1 transaction checks the authenticated scope and current CAS again, plus the ceiling for Session replacement. There is no hidden inspection, origin/scope/CAS override, automatic retry, new UUID, redirect/proxy or public/legacy fallback. SDK bounds remain 15 s/request and 3 s/connect.
+apply requires the initial prepared state. It holds the local lock, revalidates files/credential, resolves the operator's `ApproveEgress` Administration context for the prepared tenant, durably records intent and attempts the prepared action once via `POST /api/v1/egress/policies/{replace,revoke}`. The final A1 transaction checks the nominative principal, membership, `ApproveEgress` capability, scope and current CAS again, plus the ceiling for Session replacement. There is no hidden inspection, origin/scope/CAS override, automatic retry, new UUID, redirect/proxy or legacy fallback. SDK bounds remain 15 s/request and 3 s/connect.
 
-status is local historical evidence, not a server-head fetch. Its JSON retains operation_id, action, phase, attempts, last_error, receipt_present, pending_state and receipt summary, with historical:true and coverage:policy_registry_only. Phases are prepared, remote_outcome_unresolved and receipt_recorded; attempts counts local intents, not remote effects. It prints no token, actual scope, origin, DNS, private path or runtime_applied claim. An incomplete/unsafe record is an error, never empty history.
+status is local historical evidence, not a server-head fetch. Its JSON retains operation_id, action, phase, attempts, last_error, receipt_present, pending_state and receipt summary, with historical:true and coverage:policy_registry_only. Phases are prepared, remote_outcome_unresolved and receipt_recorded; attempts counts local intents, not remote effects. It prints no credential, actual scope, origin, DNS, private path or runtime_applied claim. An incomplete/unsafe record is an error, never empty history.
 
-resume preserves the exact UUID and request bytes. It may publish an already retained validated local pending transition; reopen/status never repair it implicitly. An existing canonical action-correlated receipt is revalidated/resynchronized and returned as history without another POST or new server observation. Otherwise resume performs a new reserved diagnostic and at most one same-operation POST. Accepted work may finish after observer loss; lost ACK, timeout, token change, transport/invalid-response error or local publication/output failure is not proof of rollback. Preserve every record, including partial/unresolved evidence.
+resume preserves the exact UUID and request bytes. It may publish an already retained validated local pending transition; reopen/status never repair it implicitly. An existing canonical action-correlated receipt is revalidated/resynchronized and returned as history without another POST or new server observation. Otherwise resume resolves the nominative operator context and performs at most one same-operation POST. Accepted work may finish after observer loss; lost ACK, timeout, credential change, transport/invalid-response error or local publication/output failure is not proof of rollback. Preserve every record, including partial/unresolved evidence.
 
 ### Refusals, stale observations and compatible full-envelope preparation
 
 | Refusal | Operator action |
 |---|---|
-| Missing/invalid credential, non-runner or wrong binding/source | Check the existing technical credential and owned installation. A human login/SSO role is not a substitute. |
+| Missing/invalid credential, missing `ApproveEgress` / `ReadTenantMetadata` or non-admin context | Check the nominative operator credential, active Administration membership and capabilities on the target tenant. |
 | `egress_policy_session_resource_unavailable`, `egress_policy_tenant_ceiling_unavailable`, `egress_policy_revoke_requires_active_head` | Review the retained observation and requested action. Preparation invents no resource, ceiling or head. |
 | `egress_policy_scope_conflict` / `egress_policy_conflict` (409 at final A1) | Retain report and operation unchanged. A stale observation is never repaired, refetched or retried automatically. |
 | `egress_policy_migration_required` | Preserve the source and use the V1 native Store15 setup for a new installation. |

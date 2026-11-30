@@ -51,6 +51,34 @@ fn page_limit(limit: Option<usize>) -> ApiResult<usize> {
     Ok(limit)
 }
 
+pub(super) async fn integrity(
+    proof: VerifiedHuman,
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<crate::audit::retention::OwnedAuditIntegrity>> {
+    let selected = headers.clone();
+    run_human(&state, &proof, Some(&selected), move |state, proof| {
+        let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+        let store = tenant.store.sqlite_api()?;
+        let body = match (&state.owned_human, &proof.source) {
+            (Some(owned), HumanProofSource::Local(source)) => {
+                owned.audit_integrity(*source, store, &scope, &proof.redactor)?
+            }
+            _ => return Err(super::super::human_sources::unavailable()),
+        };
+        publish_check(
+            &state,
+            &proof,
+            &headers,
+            &context.id,
+            &context.authorization_version,
+        )?;
+        unredacted(&proof, &body)?;
+        Ok(Json(body))
+    })
+    .await
+}
+
 pub(super) async fn quota(
     proof: VerifiedHuman,
     State(state): State<GatewayState>,

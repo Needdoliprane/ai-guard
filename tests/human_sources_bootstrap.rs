@@ -20,7 +20,7 @@ fn legacy_owned_activation_option_is_rejected_before_file_access() {
         assert!(help.status.success());
         let help = String::from_utf8(help.stdout).unwrap();
         assert!(help.contains("--human-sources-manifest"));
-        assert!(help.contains("--human-credentials-envelope"));
+        assert!(!help.contains("--human-credentials-envelope"));
         assert!(!help.contains("--human-sources-activation"));
 
         let refused = binary()
@@ -34,6 +34,16 @@ fn legacy_owned_activation_option_is_rejected_before_file_access() {
         assert!(
             diagnostic.contains("--human-sources-activation"),
             "{diagnostic}"
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+
+        let envelope_refused = binary()
+            .args(["--human-credentials-envelope", "technical-credentials.json"])
+            .output()
+            .unwrap();
+        assert!(
+            !envelope_refused.status.success(),
+            "removed --human-credentials-envelope must fail closed"
         );
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     }

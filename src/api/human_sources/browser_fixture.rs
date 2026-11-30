@@ -1,6 +1,7 @@
 //! Opt-in Linux browser QA over the real owned gateway and dashboard.
 //! No business runtime, external service, debug HTTP route or mock backend.
 #![cfg(test)]
+use super::journal_tests::owned_workers::reserve_workload_fixture_worker;
 use super::*;
 use crate::audit::identity::projection::Record as IdentityAuditRecord;
 use crate::control_fs::{Directory, PrivateFile};
@@ -856,11 +857,9 @@ async fn serve_owned_browser_fixture() -> Result<()> {
     let config = Config::load(opt_in)?;
     let deadline = started + Duration::from_secs(config.seconds) - CLOSE_RESERVE;
     let (fixture, seeded) = seed(mode)?;
-    let (bundle, credentials, tokens) = fixture.owned_startup();
+    let bundle = fixture.owned_startup();
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),

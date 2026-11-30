@@ -15,7 +15,7 @@ struct Journal {
     db: Connection,
     directory: tempfile::TempDir,
     installation: Uuid,
-    actor: MachineActor,
+    actor: OperatorActor,
 }
 
 impl Journal {
@@ -41,14 +41,16 @@ impl Journal {
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        let actor = MachineActor {
-            kind: MachineActorKind::MachineControl,
+        let actor = OperatorActor {
+            kind: OperatorActorKind::NominativeOperator,
             source_id: source.source_id,
-            credential_id: Uuid::new_v4(),
-            credential_generation: 1,
-            binding_id: Uuid::new_v4().to_string(),
-            binding_revision: 1,
-            binding_digest: "a".repeat(64),
+            principal: PrincipalRefV1::HumanLocal {
+                installation_id: installation.to_string(),
+                account_id: Uuid::new_v4().to_string(),
+            },
+            membership_id: Uuid::new_v4().to_string(),
+            membership_revision: 1,
+            organization_scope: "fixture".into(),
         };
         Ok(Self {
             db,

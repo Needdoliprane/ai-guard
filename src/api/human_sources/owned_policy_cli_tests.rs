@@ -33,9 +33,8 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command, sync::oneshot, task::JoinHandle};
 
-const RUNNER: &str = "synthetic-A-runner";
-const REPLACE: &str = "/control/api/v1/egress/policies/replace";
-const REVOKE: &str = "/control/api/v1/egress/policies/revoke";
+const REPLACE: &str = "/api/v1/egress/policies/replace";
+const REVOKE: &str = "/api/v1/egress/policies/revoke";
 const OUTPUT_CAP: usize = 8_192;
 
 struct Server {
@@ -217,6 +216,7 @@ pub(super) fn text(path: &Path) -> Result<&str> {
 
 fn output_json(
     output: &CliOutput,
+    token: &str,
     origin: &str,
     operation: uuid::Uuid,
     action: &str,
@@ -257,14 +257,14 @@ fn output_json(
         "CLI output correlation mismatch"
     );
     for forbidden in [
-        RUNNER,
+        token,
         origin,
         "example.com",
         "control_namespace_uuid",
         "runtime_applied",
         "replace-operation",
         "revoke-operation",
-        "runner-token",
+        "operator-token",
         "replace-input.json",
         "revoke-input.json",
     ] {
@@ -286,11 +286,10 @@ async fn actual_cli_preserves_operation_after_lost_receipt_then_revokes_without_
         .tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)?;
     let cli = ActualCli::from_qa(files.path())?;
     let mut fixture = Store::owned_control_fixture_for_test(15);
-    let (bundle, credentials, tokens) = fixture.take_startup();
+    let operator = fixture.operator_token().to_owned();
+    let bundle = fixture.take_startup();
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials.clone(),
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),
@@ -304,21 +303,6 @@ async fn actual_cli_preserves_operation_after_lost_receipt_then_revokes_without_
         .iter()
         .position(|tenant| tenant.tenant_id == "A")
         .context("missing synthetic tenantA")?;
-    let credential = crate::api::authenticate_review_runner_fixture(
-        credentials,
-        owned.owner.clone(),
-        state
-            .tenants
-            .iter()
-            .map(|tenant| {
-                (
-                    tenant.tenant_id.clone(),
-                    Arc::clone(tenant.store.sqlite().unwrap()),
-                )
-            })
-            .collect(),
-        RUNNER,
-    )?;
     let source = &owned.sources[index];
     let (namespace, _) = {
         let epoch = owned.owner.try_read_epoch()?;
@@ -326,10 +310,9 @@ async fn actual_cli_preserves_operation_after_lost_receipt_then_revokes_without_
             .store
             .sqlite()
             .unwrap()
-            .assert_owned_control_fixture_binding_for_test(&epoch, source, &credential, 15)
+            .assert_owned_egress_format_for_test(&epoch, source, 15)
     };
     let database = source.descriptor().storage_binding.path();
-    drop(credential);
     let retirement = state
         .human_retirement()
         .context("missing owned retirement")?;
@@ -412,8 +395,8 @@ async fn actual_cli_preserves_operation_after_lost_receipt_then_revokes_without_
     let revoke_prepared = files.path().join("revoke-operation");
     let input = files.path().join("replace-input.json");
     let revoke_input = files.path().join("revoke-input.json");
-    let token = files.path().join("runner-token");
-    private_input(&token, RUNNER.as_bytes())?;
+    let token = files.path().join("operator-token");
+    private_input(&token, operator.as_bytes())?;
     private_input(
         &input,
         &serde_json::to_vec(&json!({"version":1,"action":"replace","request":{
@@ -446,7 +429,7 @@ async fn actual_cli_preserves_operation_after_lost_receipt_then_revokes_without_
             ])
             .await?;
         ensure!(output.status.success(), "actual prepare failed");
-        let value = output_json(&output, &origin, operation, "replace")?;
+        let value = output_json(&output, &operator, &origin, operation, "replace")?;
         ensure!(
             value["phase"] == "prepared" && value["attempts"] == 0,
             "invalid prepared evidence"
@@ -473,7 +456,7 @@ async fn actual_cli_preserves_operation_after_lost_receipt_then_revokes_without_
             !output.status.success(),
             "lost receipt must not be reported as success"
         );
-        let value = output_json(&output, &origin, operation, "replace")?;
+        let value = output_json(&output, &operator, &origin, operation, "replace")?;
         ensure!(
             value["phase"] == "remote_outcome_unresolved"
                 && value["attempts"] == 1
@@ -512,7 +495,7 @@ async fn actual_cli_preserves_operation_after_lost_receipt_then_revokes_without_
             output.status.success(),
             "explicit same-operation recovery failed"
         );
-        let value = output_json(&output, &origin, operation, "replace")?;
+        let value = output_json(&output, &operator, &origin, operation, "replace")?;
         ensure!(
             value["phase"] == "receipt_recorded"
                 && value["attempts"] == 2
@@ -549,7 +532,7 @@ async fn actual_cli_preserves_operation_after_lost_receipt_then_revokes_without_
             ])
             .await?;
         ensure!(output.status.success(), "local status failed");
-        let value = output_json(&output, &origin, operation, "replace")?;
+        let value = output_json(&output, &operator, &origin, operation, "replace")?;
         ensure!(
             value["phase"] == "receipt_recorded" && value["attempts"] == 2,
             "status lost evidence"
@@ -573,7 +556,7 @@ async fn actual_cli_preserves_operation_after_lost_receipt_then_revokes_without_
             output.status.success() && posts.load(Ordering::Acquire) == 2,
             "retained valid receipt must prevent another POST"
         );
-        output_json(&output, &origin, operation, "replace")?;
+        output_json(&output, &operator, &origin, operation, "replace")?;
 
         let output = cli
             .run(&[
@@ -589,7 +572,7 @@ async fn actual_cli_preserves_operation_after_lost_receipt_then_revokes_without_
             ])
             .await?;
         ensure!(output.status.success(), "revoke prepare failed");
-        output_json(&output, &origin, revoke_operation, "revoke")?;
+        output_json(&output, &operator, &origin, revoke_operation, "revoke")?;
         let output = cli
             .run(&[
                 "broker",
@@ -605,7 +588,7 @@ async fn actual_cli_preserves_operation_after_lost_receipt_then_revokes_without_
             output.status.success() && posts.load(Ordering::Acquire) == 3,
             "revoke POST failed"
         );
-        let value = output_json(&output, &origin, revoke_operation, "revoke")?;
+        let value = output_json(&output, &operator, &origin, revoke_operation, "revoke")?;
         ensure!(
             value["phase"] == "receipt_recorded"
                 && value["attempts"] == 1

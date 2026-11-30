@@ -319,7 +319,7 @@ fn require_v3(
     db: &CheckedTransaction<'_>,
     access: Option<&HumanSourceAccess<'_>>,
 ) -> anyhow::Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = super::fresh_tenant::inherited_format(db)?;
     if [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&version) {
         Ok(())
     } else if access.is_some() && owned_supervision_format(db, version)? {

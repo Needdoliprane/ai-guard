@@ -60,17 +60,10 @@ impl Configuration {
         directory: &Directory,
         source: &HumanSourceDescriptorV1,
     ) -> anyhow::Result<Self> {
-        let files = vec![
-            (
-                HumanConfigurationFileKindV1::ControlConfiguration,
-                directory.persistent_create("control.json", b"synthetic control")?,
-            ),
-            (
-                HumanConfigurationFileKindV1::TechnicalCredentials,
-                directory
-                    .persistent_create("technical.json", b"synthetic technical configuration")?,
-            ),
-        ];
+        let files = vec![(
+            HumanConfigurationFileKindV1::ControlConfiguration,
+            directory.persistent_create("control.json", b"synthetic control")?,
+        )];
         let config_files = files
             .iter()
             .map(|(kind, file)| {

@@ -78,31 +78,17 @@ impl NativeIdentityFixture {
         let control = config
             .persistent_create("control.json", b"synthetic configuration")
             .unwrap();
-        let credentials = config
-            .persistent_create("credentials.json", b"synthetic reference")
-            .unwrap();
         let configuration = HumanAuthorityConfigurationV1 {
             control_config_revision: 1,
             public_config_digest: "ac".repeat(32),
             oidc: None,
-            files: vec![
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                    storage_binding: binding(&config, "control.json"),
-                },
-                HumanConfigurationFileV1 {
-                    kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                    storage_binding: binding(&config, "credentials.json"),
-                },
-            ],
+            files: vec![HumanConfigurationFileV1 {
+                kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                storage_binding: binding(&config, "control.json"),
+            }],
         };
-        let configuration_files = vec![
-            (HumanConfigurationFileKindV1::ControlConfiguration, control),
-            (
-                HumanConfigurationFileKindV1::TechnicalCredentials,
-                credentials,
-            ),
-        ];
+        let configuration_files =
+            vec![(HumanConfigurationFileKindV1::ControlConfiguration, control)];
         Self {
             _temporary: temporary,
             root,

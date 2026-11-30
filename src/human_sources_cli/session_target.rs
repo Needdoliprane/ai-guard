@@ -1,7 +1,7 @@
 //! `human-sources provision-session-target`: offline publication of one
 //! native session launch target (version 2, with its execution content) in
 //! the stopped owned union, opened exactly like the gateway.
-use super::broker_identity::{DEFAULT_MAX_EVENTS, ExplicitOwnedSourcesArgs, technical_tokens};
+use super::broker_identity::{DEFAULT_MAX_EVENTS, ExplicitOwnedSourcesArgs};
 use crate::gateway_config::{load_owned_sources, load_owned_tenants};
 use agentsandbox::{
     control::session_control::{ProvisionSessionLaunchTargetV1, SessionPrepareReceiptV1},
@@ -52,6 +52,10 @@ fn provision(args: ProvisionSessionTargetArgs) -> Result<SessionPrepareReceiptV1
     let command: ProvisionSessionLaunchTargetV1 = serde_json::from_slice(file.bytes())
         .map_err(|_| anyhow::anyhow!("invalid native session target file"))?;
     let sources = &args.sources;
+    ensure!(
+        sources.human_credentials_envelope.is_none(),
+        "technical_credentials_envelope_removed"
+    );
     let registry = sources
         .tenants_file
         .as_deref()
@@ -68,10 +72,6 @@ fn provision(args: ProvisionSessionTargetArgs) -> Result<SessionPrepareReceiptV1
             .human_sources_manifest
             .as_deref()
             .context("select the owned manifest")?,
-        sources
-            .human_credentials_envelope
-            .as_deref()
-            .context("select the technical credential envelope")?,
         registry,
         sources.oidc_config.as_deref(),
         &tenants,
@@ -80,7 +80,7 @@ fn provision(args: ProvisionSessionTargetArgs) -> Result<SessionPrepareReceiptV1
             .human_control_config_revision
             .context("select the control configuration revision")?,
         sources.human_oidc_mapping_revision,
-        Redactor::new(technical_tokens(&tenants)),
+        Redactor::new(vec![]),
     )?;
     // The exact bytes read above are the ones published.
     file.revalidate()
@@ -110,7 +110,6 @@ mod tests {
     use clap::Parser;
     use rusqlite::{Connection, OpenFlags, OptionalExtension};
     use serde_json::{Value, json};
-    use sha2::{Digest, Sha256};
     use std::{
         ffi::OsString,
         fs,
@@ -223,23 +222,17 @@ mod tests {
             private_directory(&plans)?;
             let installation = &self.installation;
             let tenants = load_owned_tenants(&installation.registry)?;
-            let tokens = super::technical_tokens(&tenants);
             let prepared = load_owned_sources(
                 &installation.manifest,
-                &installation.envelope,
                 &installation.registry,
                 None,
                 &tenants,
                 DEFAULT_MAX_EVENTS,
                 installation.control_revision,
                 None,
-                Redactor::new(tokens.clone()),
+                Redactor::new(vec![]),
             )?;
-            let digests: Vec<[u8; 32]> = tokens
-                .iter()
-                .map(|token| Sha256::digest(token.as_bytes()).into())
-                .collect();
-            let maintenance = BrokerIdentityMaintenance::open(prepared.bundle, digests)?;
+            let maintenance = BrokerIdentityMaintenance::open(prepared.bundle, Vec::new())?;
             Ok((maintenance, backup, plans))
         }
 
@@ -368,10 +361,6 @@ mod tests {
         words.push(installation.control_revision.to_string().into());
         for (option, path) in [
             ("--human-sources-manifest", installation.manifest.as_path()),
-            (
-                "--human-credentials-envelope",
-                installation.envelope.as_path(),
-            ),
             ("--tenants-file", installation.registry.as_path()),
             ("--target-file", target_file),
         ] {

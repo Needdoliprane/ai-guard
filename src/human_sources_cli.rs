@@ -5,8 +5,6 @@ mod broker_identity;
 #[cfg(unix)]
 mod fresh;
 #[cfg(unix)]
-mod review_binding;
-#[cfg(unix)]
 mod session_target;
 
 #[derive(Args)]
@@ -14,6 +12,7 @@ pub(crate) struct HumanSourcesArgs {
     #[command(subcommand)]
     pub command: HumanSourcesCommand,
 }
+
 #[derive(Subcommand)]
 pub(crate) enum HumanSourcesCommand {
     /// Execute the shipped offline local Compose initializer using its fixed private mounts.
@@ -28,9 +27,6 @@ pub(crate) enum HumanSourcesCommand {
     /// Enroll a named local content reader under the stopped native installation owner.
     #[cfg(unix)]
     ProvisionLocalReader(fresh::ProvisionLocalReaderArgs),
-    /// Record a first Review runner binding from an explicit private owner instruction.
-    #[cfg(unix)]
-    ProvisionReviewBinding(review_binding::ProvisionReviewBindingArgs),
     /// Offline owned broker identity (proposal): enroll, rotate, revoke, resume, status.
     BrokerIdentity(broker_identity::BrokerIdentityArgs),
     /// Publish one native session launch target with its execution content, offline.
@@ -44,8 +40,6 @@ pub(crate) async fn run(args: HumanSourcesArgs) -> Result<()> {
         HumanSourcesCommand::InitializeNative(args) => fresh::run(args),
         #[cfg(unix)]
         HumanSourcesCommand::ProvisionLocalReader(args) => fresh::provision_local_reader(args),
-        #[cfg(unix)]
-        HumanSourcesCommand::ProvisionReviewBinding(args) => review_binding::run(args),
         #[cfg(unix)]
         HumanSourcesCommand::InitializeLocalVolume => {
             let source = agentsandbox::operations::native_compose::prepare_local_volume(

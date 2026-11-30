@@ -9,7 +9,7 @@
 //! output or a log: the generated bearer exists only in the new private plan
 //! directory. Standard output is one closed JSON report; a refusal is one
 //! closed, secret-free line on standard error.
-use crate::gateway_config::{ConfiguredTenant, load_owned_sources, load_owned_tenants};
+use crate::gateway_config::{load_owned_sources, load_owned_tenants};
 use agentsandbox::{
     broker_registry::BrokerRuntimeKindV1,
     human_authority::{
@@ -25,7 +25,6 @@ use agentsandbox::{
 };
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use sha2::{Digest, Sha256};
 use std::{fmt, io::Write, path::PathBuf};
 use uuid::Uuid;
 
@@ -58,14 +57,13 @@ pub(super) struct ExplicitOwnedSourcesArgs {
     #[arg(
         long,
         requires_all = [
-            "human_credentials_envelope",
             "tenants_file",
             "human_control_config_revision",
         ]
     )]
     pub(super) human_sources_manifest: Option<PathBuf>,
-    /// Existing private technical credential envelope of that manifest.
-    #[arg(long, requires = "human_sources_manifest")]
+    /// Removed legacy technical credential envelope flag (explicitly refused).
+    #[arg(long, hide = true)]
     pub(super) human_credentials_envelope: Option<PathBuf>,
     /// Owned tenant registry of that manifest.
     #[arg(long, requires = "human_sources_manifest")]
@@ -82,11 +80,6 @@ pub(super) struct ExplicitOwnedSourcesArgs {
     /// Audit event bound of the explicit route (default 100000).
     #[arg(long, requires = "human_sources_manifest")]
     pub(super) max_events: Option<u64>,
-}
-
-/// Configured technical tokens used by the redaction dictionary and bearer checks.
-pub(super) fn technical_tokens(tenants: &[ConfiguredTenant]) -> Vec<String> {
-    crate::gateway_config::technical_secrets(tenants)
 }
 
 /// The owned union, opened like the gateway from explicit private files.
@@ -302,11 +295,13 @@ fn open_union(args: UnionArgs) -> Result<BrokerIdentityMaintenance, Refused> {
     if !args.confirm_control_stopped {
         return Err(Refused::Union("control_stop_attestation_required"));
     }
+    if args.explicit.human_credentials_envelope.is_some() {
+        return Err(Refused::Union("technical_credentials_envelope_removed"));
+    }
     let Some(manifest) = args.explicit.human_sources_manifest.as_deref() else {
         return Err(Refused::Union("owned_union_selection_required"));
     };
-    let (Some(envelope), Some(tenants_file), Some(revision)) = (
-        args.explicit.human_credentials_envelope.as_deref(),
+    let (Some(tenants_file), Some(revision)) = (
         args.explicit.tenants_file.as_deref(),
         args.explicit.human_control_config_revision,
     ) else {
@@ -314,24 +309,18 @@ fn open_union(args: UnionArgs) -> Result<BrokerIdentityMaintenance, Refused> {
     };
     let tenants = load_owned_tenants(tenants_file)
         .map_err(|_| Refused::Union("owned_union_tenants_refused"))?;
-    let tokens = technical_tokens(&tenants);
     let prepared = load_owned_sources(
         manifest,
-        envelope,
         tenants_file,
         args.explicit.oidc_config.as_deref(),
         &tenants,
         args.explicit.max_events.unwrap_or(DEFAULT_MAX_EVENTS),
         revision,
         args.explicit.human_oidc_mapping_revision,
-        Redactor::new(tokens.clone()),
+        Redactor::new(vec![]),
     )
     .map_err(|error| union_refusal(&error))?;
-    let digests: Vec<[u8; 32]> = tokens
-        .iter()
-        .map(|token| Sha256::digest(token.as_bytes()).into())
-        .collect();
-    BrokerIdentityMaintenance::open(prepared.bundle, digests).map_err(Refused::Maintenance)
+    BrokerIdentityMaintenance::open(prepared.bundle, Vec::new()).map_err(Refused::Maintenance)
 }
 
 fn backup(args: BackupArgs) -> BrokerIdentityBackupV1 {
@@ -475,8 +464,6 @@ mod native_cli_tests {
             "--confirm-control-stopped".into(),
             "--human-sources-manifest".into(),
             installation.manifest.as_os_str().to_owned(),
-            "--human-credentials-envelope".into(),
-            installation.envelope.as_os_str().to_owned(),
             "--tenants-file".into(),
             installation.registry.as_os_str().to_owned(),
             "--human-control-config-revision".into(),

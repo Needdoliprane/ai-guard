@@ -24,17 +24,10 @@ impl StartupTestUnion {
         oidc: Option<HumanOidcConfigurationV1>,
     ) -> Result<Self> {
         sources.sort_by_key(|source| source.source_id);
-        let mut files = vec![
-            (
-                HumanConfigurationFileKindV1::ControlConfiguration,
-                directory.persistent_create("control.json", b"synthetic control")?,
-            ),
-            (
-                HumanConfigurationFileKindV1::TechnicalCredentials,
-                directory
-                    .persistent_create("technical.json", b"synthetic technical configuration")?,
-            ),
-        ];
+        let mut files = vec![(
+            HumanConfigurationFileKindV1::ControlConfiguration,
+            directory.persistent_create("control.json", b"synthetic control")?,
+        )];
         if oidc.is_some() {
             files.push((
                 HumanConfigurationFileKindV1::OidcConfiguration,
@@ -580,7 +573,8 @@ fn native_store16_preflight_refuses_an_inherited_worker_projection_without_writi
     };
     let source = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
     let path = source.storage_binding.path();
-    let selected = BTreeMap::from([(source.source_id, limits)]);
+    let source_id = source.source_id;
+    let selected = BTreeMap::from([(source_id, limits)]);
     let union = StartupTestUnion::new(&directory, vec![source], None)?;
     let preflight = || -> Result<anyhow::Error> {
         HumanOwnedStartupBundle::open_native_sqlite_with_limits(union.request()?, &selected)
@@ -718,7 +712,7 @@ fn native_store16_and_auth5_refuse_before_either_source_is_opened_for_writing() 
 #[test]
 fn native_startup_refuses_an_adopted_store15_in_a_mixed_union() -> Result<()> {
     let mut adopted_fixture = Store::owned_control_fixture_for_test(15);
-    let (adopted, _, _) = adopted_fixture.take_startup();
+    let adopted = adopted_fixture.take_startup();
     let adopted_source = adopted.owner.closure().sources[0].clone();
     drop(adopted);
 
@@ -790,7 +784,7 @@ fn native_startup_preflights_the_last_store_before_preparing_the_first_writer() 
 #[test]
 fn exact_union_is_required_before_any_new_incarnation() {
     let fixture = NativeFixture::new_owned_local();
-    let (mut request, _, _) = fixture.owned_request();
+    let mut request = fixture.owned_request();
     let path = request.configuration.sources[0].storage_binding.path();
     let read_revision = || {
         rusqlite::Connection::open(&path)
@@ -818,7 +812,7 @@ fn exact_union_is_required_before_any_new_incarnation() {
 #[test]
 fn later_source_busy_cannot_append_an_incarnation_in_first_source() {
     let fixture = NativeFixture::new_owned_local();
-    let (request, _, _) = fixture.owned_request();
+    let request = fixture.owned_request();
     let first = request.configuration.sources[0].storage_binding.path();
     let second = request.configuration.sources[1].storage_binding.path();
     let first_db = rusqlite::Connection::open(first).unwrap();
@@ -847,7 +841,7 @@ fn later_source_busy_cannot_append_an_incarnation_in_first_source() {
 #[test]
 fn configured_auth_capacity_mismatch_refuses_before_first_incarnation() {
     let fixture = NativeFixture::new_owned();
-    let (mut request, _, _) = fixture.owned_request();
+    let mut request = fixture.owned_request();
     let first = request
         .configuration
         .sources
@@ -891,7 +885,7 @@ fn configured_auth_capacity_mismatch_refuses_before_first_incarnation() {
 #[tokio::test]
 async fn drain_error_does_not_release_owner_retained_by_a_real_epoch() {
     let fixture = NativeFixture::new_owned_local();
-    let (bundle, _, _) = fixture.owned_startup();
+    let bundle = fixture.owned_startup();
     let owner = bundle.owner.clone();
     let weak = Arc::downgrade(&owner.owner);
     let epoch = owner.try_read_epoch().unwrap();
@@ -921,7 +915,8 @@ fn native_store16_cold_value_budget_refuses_an_oversized_authority_projection() 
     };
     let source = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
     let path = source.storage_binding.path();
-    let selected = BTreeMap::from([(source.source_id, limits)]);
+    let source_id = source.source_id;
+    let selected = BTreeMap::from([(source_id, limits)]);
     let union = StartupTestUnion::new(&directory, vec![source], None)?;
     let open = || -> Result<anyhow::Error> {
         HumanOwnedStartupBundle::open_native_sqlite_with_limits(union.request()?, &selected)
@@ -1034,7 +1029,8 @@ fn native_store16_preflight_bounds_supervision_genesis_and_extra_arm() -> Result
     for extra_arm in [false, true] {
         let (_temporary, directory) = private_directory()?;
         let source = fresh_store16(&directory, "A", Uuid::new_v4(), limits)?;
-        let selected = BTreeMap::from([(source.source_id, limits)]);
+        let source_id = source.source_id;
+        let selected = BTreeMap::from([(source_id, limits)]);
         let path = source.storage_binding.path();
         let union = StartupTestUnion::new(&directory, vec![source], None)?;
         let preflight = || -> Result<anyhow::Error> {

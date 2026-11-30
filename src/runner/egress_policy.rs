@@ -1,4 +1,4 @@
-//! One-shot reserved policy administration; no public or legacy fallback.
+//! One-shot nominative policy administration; no technical runner credential or fallback.
 use super::AuditClient;
 use crate::control::egress_policy::{
     EgressPolicyAdminErrorV1 as E, EgressPolicyReceiptV1, EgressReplacePolicyRequestV1,
@@ -8,28 +8,38 @@ use crate::control::egress_policy::{
 impl AuditClient {
     pub async fn egress_replace_policy(
         &self,
+        context_id: &str,
         request: &EgressReplacePolicyRequestV1,
     ) -> Result<EgressPolicyReceiptV1, E> {
         let bytes = request.canonical_bytes()?;
         let receipt = self
-            .policy_post("/api/v1/egress/policies/replace", bytes)
+            .policy_post("api/v1/egress/policies/replace", context_id, bytes)
             .await?;
         receipt.validate_for_replace(request)?;
         Ok(receipt)
     }
     pub async fn egress_revoke_policy(
         &self,
+        context_id: &str,
         request: &EgressRevokePolicyRequestV1,
     ) -> Result<EgressPolicyReceiptV1, E> {
         let bytes = request.canonical_bytes()?;
         let receipt = self
-            .policy_post("/api/v1/egress/policies/revoke", bytes)
+            .policy_post("api/v1/egress/policies/revoke", context_id, bytes)
             .await?;
         receipt.validate_for_revoke(request)?;
         Ok(receipt)
     }
-    async fn policy_post(&self, path: &str, bytes: Vec<u8>) -> Result<EgressPolicyReceiptV1, E> {
-        if self.token.is_empty() {
+    async fn policy_post(
+        &self,
+        path: &str,
+        context_id: &str,
+        bytes: Vec<u8>,
+    ) -> Result<EgressPolicyReceiptV1, E> {
+        if self.token.is_empty()
+            || context_id.is_empty()
+            || context_id.chars().any(char::is_whitespace)
+        {
             return Err(E::InvalidRequest);
         }
         let value: serde_json::Value =
@@ -42,13 +52,12 @@ impl AuditClient {
         }
         self.validate_identity_payload(&value)
             .map_err(|_| E::InvalidRequest)?;
-        let url = self
-            .control_url(reqwest::Method::POST, path)
-            .map_err(|_| E::InvalidRequest)?;
+        let url = self.base.join(path).map_err(|_| E::InvalidRequest)?;
         let mut response = self
             .http
             .post(url)
             .bearer_auth(&self.token)
+            .header("x-aiguard-context", context_id)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::CACHE_CONTROL, "no-store")
             .body(bytes)
@@ -85,8 +94,6 @@ impl AuditClient {
 }
 
 fn policy_error(status: u16, body: &[u8]) -> E {
-    // Existing pre-body gates have historical response envelopes. Their status
-    // remains opaque, and no arbitrary remote message/chain reaches the caller.
     match status {
         401 => return E::Unauthenticated,
         403 => return E::Forbidden,

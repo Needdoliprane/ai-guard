@@ -79,14 +79,13 @@ pub struct OwnedSourceArgs {
     #[arg(
         long,
         requires_all = [
-            "human_credentials_envelope",
             "tenants_file",
             "human_control_config_revision",
         ]
     )]
     pub human_sources_manifest: Option<PathBuf>,
-    /// Existing private technical credential envelope of that manifest.
-    #[arg(long, requires = "human_sources_manifest")]
+    /// Removed legacy technical credential envelope flag (explicitly refused).
+    #[arg(long, hide = true)]
     pub human_credentials_envelope: Option<PathBuf>,
     /// Owned tenant registry of that manifest.
     #[arg(long, requires = "human_sources_manifest")]

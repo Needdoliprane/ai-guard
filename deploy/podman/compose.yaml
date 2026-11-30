@@ -15,10 +15,6 @@ services:
     tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
     volumes: ["audit_data:/data"]
     secrets:
-      - source: runner
-        target: /app/native-projections/runner
-      - source: viewer
-        target: /app/native-projections/viewer
       - source: native-request
         target: /app/native-projections/native-request
       - source: native-operator
@@ -28,7 +24,7 @@ services:
   gateway:
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
     pull_policy: never
-    command: ["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788", "--container-listen", "--human-source-mode", "owned_sources", "--tenants-file", "/data/installation/tenants.json", "--human-sources-manifest", "/data/installation/closure/manifest.json", "--human-credentials-envelope", "/data/installation/technical-credentials.json", "--human-control-config-revision", "1", "--require-native-compose-binding", "--policy", "/app/policies/default.json"]
+    command: ["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788", "--container-listen", "--human-source-mode", "owned_sources", "--tenants-file", "/data/installation/tenants.json", "--human-sources-manifest", "/data/installation/closure/manifest.json", "--human-control-config-revision", "1", "--require-native-compose-binding", "--policy", "/app/policies/default.json"]
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -105,10 +101,6 @@ networks:
 volumes:
   audit_data:
 secrets:
-  runner:
-    file: ${AGENTSANDBOX_CONFIG_DIR:?Run agentsandbox init first}/mounted-secrets/runner
-  viewer:
-    file: ${AGENTSANDBOX_CONFIG_DIR:?Run agentsandbox init first}/mounted-secrets/viewer
   native-request:
     file: ${AGENTSANDBOX_CONFIG_DIR:?Run agentsandbox init first}/mounted-secrets/native-request
   native-operator:

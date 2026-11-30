@@ -8,8 +8,7 @@
 //! policy setup helpers.
 use super::*;
 use crate::{
-    audit::HumanSourceAccess, control::review_binding::ReviewSessionPermissionV1,
-    control_fs::PrivateFile, human_authority::native_fixture::NativeFixture,
+    audit::HumanSourceAccess, human_authority::native_fixture::NativeFixture,
     identity::TrustedControlComponentV1,
 };
 use axum::{
@@ -151,62 +150,10 @@ fn installer_mutation(installation_id: Uuid, change: IdentityChangeV1) -> Identi
     }
 }
 
-fn provision_native_review_binding(
-    bundle: &HumanOwnedStartupBundle,
-    credentials: &PrivateFile,
-    owner: &PrincipalRefV1,
-) -> Result<()> {
-    let envelope: Value = serde_json::from_slice(credentials.bytes())
-        .context("synthetic technical credentials envelope invalid")?;
-    let credential_id = envelope["entries"]
-        .as_array()
-        .context("synthetic technical credentials entries absent")?
-        .iter()
-        .find(|entry| entry["tenant_id"] == TENANT && entry["role"] == "runner")
-        .and_then(|entry| entry["credential_id"].as_str())
-        .context("synthetic tenant runner credential_id absent")?;
-    let descriptor = bundle
-        .owner
-        .closure()
-        .sources
-        .iter()
-        .find(|source| source.tenant_id.as_deref() == Some(TENANT) && source.required_format == 15)
-        .context("synthetic native Store15 source absent")?;
-    let source = bundle.owner.source_token(descriptor.source_id)?;
-    let store = bundle
-        .stores
-        .get(&descriptor.source_id)
-        .context("synthetic native Store15 absent")?;
-    let mut command = crate::control::review_binding::tests::provision();
-    command.binding.tenant_id = TENANT.into();
-    command.policy.tenant_id = TENANT.into();
-    command.binding.credential_id = credential_id.into();
-    command.binding.control_namespace_uuid = descriptor.durable_namespace_id.to_string();
-    command.policy.control_namespace_uuid = command.binding.control_namespace_uuid.clone();
-    command.binding.closure_id = bundle.owner.closure().closure_id.to_string();
-    command.binding.closure_revision = bundle.owner.closure().closure_revision;
-    command.binding.closure_digest = bundle.owner.closure().closure_digest.clone();
-    command.binding.control_config_public_digest = bundle
-        .owner
-        .closure()
-        .configuration
-        .public_config_digest
-        .clone();
-    command.policy.organization_scope = "synthetic-org".into();
-    command.policy.owner = owner.clone();
-    command.policy.shares.clear();
-    command.policy.owner_permissions = vec![ReviewSessionPermissionV1::Content];
-    command.binding.session_binding_policy_digest = command.policy.digest()?;
-    let epoch = bundle.owner.try_write_epoch()?;
-    store.provision_review_binding(&epoch, &source, &command)?;
-    epoch.check()?;
-    Ok(())
-}
-
 fn provision_native_humans(
     bundle: &HumanOwnedStartupBundle,
     resource: &ResourceRefV1,
-) -> Result<(String, String)> {
+) -> Result<(String, String, String)> {
     let descriptor = bundle
         .owner
         .closure()
@@ -220,7 +167,9 @@ fn provision_native_humans(
         .stores
         .get(&descriptor.source_id)
         .context("synthetic native Store15 absent")?;
-    let provision = |display_name: &str| -> Result<(PrincipalRefV1, String)> {
+    let provision = |display_name: &str,
+                     capabilities: &[HumanCapabilityV1]|
+     -> Result<(PrincipalRefV1, String)> {
         let principal = PrincipalRefV1::HumanLocal {
             installation_id: installation.to_string(),
             account_id: Uuid::new_v4().to_string(),
@@ -273,9 +222,7 @@ fn provision_native_humans(
                                 organization_scope: ORGANIZATION.into(),
                                 revision: 1,
                                 active: true,
-                                capabilities: [HumanCapabilityV1::ReadMetadata]
-                                    .into_iter()
-                                    .collect(),
+                                capabilities: capabilities.iter().copied().collect(),
                             },
                         },
                     ),
@@ -285,8 +232,16 @@ fn provision_native_humans(
         epoch.check()?;
         Ok((principal, bearer))
     };
-    let (owner, owner_bearer) = provision(OWNER_NAME)?;
-    let (_, reader_bearer) = provision(READER_NAME)?;
+    let (owner, owner_bearer) = provision(OWNER_NAME, &[HumanCapabilityV1::ReadMetadata])?;
+    let (_, reader_bearer) = provision(READER_NAME, &[HumanCapabilityV1::ReadMetadata])?;
+    let (_, admin_bearer) = provision(
+        "Egress Admin",
+        &[
+            HumanCapabilityV1::ReadMetadata,
+            HumanCapabilityV1::ReadTenantMetadata,
+            HumanCapabilityV1::ApproveEgress,
+        ],
+    )?;
     let epoch = bundle.owner.try_write_epoch()?;
     store.mutate_identity_scoped(
         &epoch,
@@ -309,7 +264,7 @@ fn provision_native_humans(
         ),
     )?;
     epoch.check()?;
-    Ok((owner_bearer, reader_bearer))
+    Ok((owner_bearer, reader_bearer, admin_bearer))
 }
 
 /// Revokes one local credential out of band, through the existing scoped
@@ -369,6 +324,7 @@ struct Journal {
     router: Router,
     servers: Servers,
     client: AuditClient,
+    admin_context: String,
     receipts: Vec<EgressPolicyReceiptV1>,
     revoke: EgressRevokePolicyRequestV1,
     resource: ResourceRefV1,
@@ -391,9 +347,8 @@ async fn journal() -> Journal {
     event.provenance = "declared".into();
     event.coverage = "generic".into();
     fixture.seed_events(TENANT, vec![event]);
-    let (bundle, credentials, tokens) = fixture.owned_startup();
-    provision_native_review_binding(&bundle, &credentials, fixture.principal()).unwrap();
-    let (owner, reader) = provision_native_humans(&bundle, &resource).unwrap();
+    let bundle = fixture.owned_startup();
+    let (owner, reader, admin_bearer) = provision_native_humans(&bundle, &resource).unwrap();
     let descriptor = bundle
         .owner
         .closure()
@@ -405,15 +360,8 @@ async fn journal() -> Journal {
     let scope =
         EgressPolicyExpectedScopeV1::new(TENANT, &descriptor.durable_namespace_id.to_string())
             .unwrap();
-    let runner = tokens
-        .iter()
-        .find(|(tenant, _, _)| tenant == TENANT)
-        .map(|(_, runner, _)| runner.clone())
-        .unwrap();
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),
@@ -421,9 +369,19 @@ async fn journal() -> Journal {
     .unwrap();
     let mut servers = Servers::new(&state).unwrap();
     let gateway = servers.bind(gateway_router(state.clone())).await.unwrap();
-    let client = AuditClient::new(&format!("http://{gateway}"), &runner).unwrap();
+    let client = AuditClient::new(&format!("http://{gateway}"), &admin_bearer).unwrap();
+    let identity = client.human_identity().await.unwrap();
+    let admin_context = AuditClient::select_admin_context(
+        &identity,
+        Some(TENANT),
+        None,
+        &[HumanCapabilityV1::ApproveEgress],
+    )
+    .unwrap()
+    .id
+    .clone();
     let mut receipts = Vec::new();
-    let revoke = install_policies(&client, &scope, &resource, &mut receipts)
+    let revoke = install_policies(&client, &admin_context, &scope, &resource, &mut receipts)
         .await
         .unwrap();
     let connection = rusqlite::Connection::open_with_flags(
@@ -436,6 +394,7 @@ async fn journal() -> Journal {
         state,
         servers,
         client,
+        admin_context,
         receipts,
         revoke,
         resource,
@@ -546,7 +505,7 @@ async fn owned_stream_delivers_a_new_session_event_after_the_live_start_and_clos
 
     let revoked = journal
         .client
-        .egress_revoke_policy(&journal.revoke)
+        .egress_revoke_policy(&journal.admin_context, &journal.revoke)
         .await
         .unwrap();
     assert_eq!(revoked.state(), EgressPolicyStateV1::RevokeRequested);
@@ -659,7 +618,7 @@ async fn owned_stream_withholds_a_batch_read_before_an_identity_change() {
     });
     let revoked = journal
         .client
-        .egress_revoke_policy(&journal.revoke)
+        .egress_revoke_policy(&journal.admin_context, &journal.revoke)
         .await
         .unwrap();
     let paused = tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(30)))

@@ -20,7 +20,7 @@ AIGUARD_DASHBOARD="http://127.0.0.1:4000"
 "$AIGUARD_BIN" init --config-dir "$AIGUARD_CONFIG"
 ```
 
-`init` crée des credentials runner et viewer distincts et conserve ceux qui existent. Le répertoire de configuration doit être privé (`0700`), avec des sources de credentials privées (`0600`). La commande prépare aussi les projections en lecture seule des conteneurs ; ne pas élargir les permissions des sources pour les rendre lisibles par un conteneur. Exclure configuration, bases, plans de session et credentials de Git, des captures et des exports de workspace.
+`init` prépare le répertoire privé de configuration du contrôle (`0700`) et projette une éventuelle clé `jev` sans créer de jetons techniques partagés `runner` ou `viewer`. Conserver configuration, bases, plans de session et credentials opérateur nominatifs privés (`0600`) et hors de Git, des captures et des exports de workspace.
 
 Choisir un moteur pour cette installation :
 
@@ -329,7 +329,7 @@ Identité de contrôle runner, admission, décisions, lectures/écritures de con
 
 Ouvrir `AIGUARD_DASHBOARD` dans le navigateur. L'URL gateway sert au CLI et aux API ; `/healthz` indique la disponibilité du service, pas l'autorisation de lancer un worker ni l'authentification auprès d'un fournisseur IA.
 
-La création native inscrit le compte nominatif comme administrateur du tenant local, avec les capacités personnelles de session ; le [guide d’identité](../identity/README.fr.md#créer-un-opérateur-nominatif-sur-un-store-sqlite-v1-neuf) liste les capacités exactes par défaut. Dans le formulaire de connexion humaine du dashboard, saisir le credential de `$AIGUARD_CONFIG/native-local/credential` obtenu dans un éditeur privé. Conserver les clés techniques runner et viewer dans le contrôle. Le choix OIDC et les permissions des ressources sont documentés dans le [guide d’identité](../identity/README.fr.md).
+La création native inscrit le compte nominatif comme administrateur du tenant local, avec les capacités personnelles de session ; le [guide d’identité](../identity/README.fr.md#créer-un-opérateur-nominatif-sur-un-store-sqlite-v1-neuf) liste les capacités exactes par défaut. Dans le formulaire de connexion humaine du dashboard, saisir le credential de `$AIGUARD_CONFIG/native-local/credential` obtenu dans un éditeur privé. Aucune clé technique partagée `runner` ou `viewer` n'est créée ; passer `--viewer-token-file` provoque un refus explicite fail-closed. Le choix OIDC et les permissions des ressources sont documentés dans le [guide d’identité](../identity/README.fr.md).
 
 Le dashboard présente provenance des sessions, décisions, observations runtime et changements. Connexion périmée, couverture partielle, refus et résultat vide sont des états distincts. Utiliser la dernière observation et le périmètre affichés pour choisir entre actualisation, reconnexion et demande d'accès.
 
@@ -375,16 +375,16 @@ Dès que ces faits terminaux sont validés, l'échéance de travail est fermée 
 
 Le timeout configuré n'est ni un budget global de temps écoulé ni une garantie d'arrêt temps réel, même réglé à une seconde. Inspection, contrôles d'autorité, audit et drainage peuvent prendre plus longtemps, notamment si le poste ou le moteur est bloqué. Ce comportement batch ne couvre ni les sessions terminal interactives ni le transport du broker armé par un gardien indépendant, et ne rend pas sûre l'annulation externe d'une tâche ou la terminaison brutale du CLI.
 
-## Vérifier l'audit d'un tenant SetupV2
+## Vérifier l'audit avec un credential opérateur nominatif
 
-Dans le `tenants.json` de l'installation préparée, repérer le champ `viewer_token_file` du tenant autorisé. Utiliser le fichier privé correspondant tel qu'il est accessible depuis la machine qui exécute le CLI. Le gateway détermine le tenant à partir de ce credential.
+Utiliser un fichier privé de credential opérateur nominatif disposant d'un contexte d'administration actif muni de `ReadTenantMetadata` (par exemple `$AIGUARD_CONFIG/native-local/credential` pour une installation Compose locale). `verify-audit` s'authentifie sur `GET /api/v1/human/identity` puis interroge `GET /api/v1/human/admin/integrity` avec `X-AiGuard-Context` (pris en charge sur Store15 et Store16). L'option supprimée `--viewer-token-file` est refusée fail-closed.
 
 ```sh
-AIGUARD_VIEWER_FILE="/absolute/private/installation/tenants/<tenant>/viewer"
-"$AIGUARD_BIN" verify-audit --gateway "$AIGUARD_GATEWAY" --viewer-token-file "$AIGUARD_VIEWER_FILE"
+AIGUARD_CREDENTIAL_FILE="$AIGUARD_CONFIG/native-local/credential"
+"$AIGUARD_BIN" verify-audit --gateway "$AIGUARD_GATEWAY" --credential-file "$AIGUARD_CREDENTIAL_FILE"
 ```
 
-Omettre `--viewer-token-file` pour lire `<config-dir>/secrets/viewer`. Un fichier explicite illisible fait échouer la commande. Pour ajouter le rapport signé hors ligne, suivre le [guide des checkpoints](../audit-signatures/README.fr.md) et choisir la base, les checkpoints et l'ancre du même tenant.
+Fournir `--context <CONTEXT_ID>` si l'opérateur détient plusieurs contextes d'administration correspondants. Un fichier `--credential-file` absent ou illisible échoue fail-closed. Pour ajouter le rapport signé hors ligne, suivre le [guide des checkpoints](../audit-signatures/README.fr.md) et choisir la base, les checkpoints et l'ancre du même tenant.
 
 ## Examiner et exporter les changements
 

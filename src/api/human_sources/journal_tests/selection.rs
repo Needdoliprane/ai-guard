@@ -224,7 +224,7 @@ async fn owned_events_metadata_does_not_query_neighbor_while_neighbor_locked() {
 async fn owned_events_metadata_budget_exhaustion_is_429_without_publication() {
     let fixture = NativeFixture::new_owned();
     seed_event(&fixture, "B", "owned-budget-b", fixture.principal());
-    let (mut request, credentials, tokens) = fixture.owned_request();
+    let mut request = fixture.owned_request();
     for options in request.sources.values_mut() {
         if let crate::human_authority::startup::HumanOwnedSourceOptions::TenantStore {
             capacity,
@@ -240,8 +240,6 @@ async fn owned_events_metadata_budget_exhaustion_is_429_without_publication() {
             .unwrap();
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),

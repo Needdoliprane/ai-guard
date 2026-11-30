@@ -47,6 +47,7 @@ impl EgressStoreFailure {
         error: &anyhow::Error,
     ) -> crate::control::egress_policy::EgressPolicyAdminErrorV1 {
         use crate::control::egress_policy::EgressPolicyAdminErrorV1 as E;
+        use crate::identity::IdentityFailureV1 as I;
         if let Some(kind) = error.downcast_ref::<Self>() {
             return match kind {
                 Self::Invalid => E::InvalidRequest,
@@ -54,7 +55,25 @@ impl EgressStoreFailure {
                 Self::ScopeConflict => E::ScopeConflict,
                 Self::MigrationRequired => E::MigrationRequired,
                 Self::Capacity | Self::AuditReservationExhausted => E::Capacity,
-                Self::DiscoveryStale | Self::Integrity | Self::Permission => E::Unavailable,
+                Self::Permission => E::Forbidden,
+                Self::DiscoveryStale | Self::Integrity => E::Unavailable,
+            };
+        }
+        if let Some(identity) = error.downcast_ref::<I>() {
+            return match identity {
+                I::PermissionDenied | I::ContextRevoked => E::Forbidden,
+                I::AuthenticationRequired
+                | I::CredentialInvalid
+                | I::CredentialExpired
+                | I::IdentityRevoked => E::Unauthenticated,
+                I::MigrationRequired => E::MigrationRequired,
+                I::InvalidRequest => E::InvalidRequest,
+                I::Conflict => E::Conflict,
+                I::ProviderUnavailable
+                | I::IdentityUnavailable
+                | I::IncompatibleConfiguration
+                | I::AuditUnavailable
+                | I::NotFound => E::Unavailable,
             };
         }
         if error.downcast_ref::<review_access::ReviewAccessFailure>()
@@ -489,32 +508,36 @@ impl Change {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct MachineActor {
-    pub(super) kind: MachineActorKind,
+pub(super) struct OperatorActor {
+    pub(super) kind: OperatorActorKind,
     pub(super) source_id: uuid::Uuid,
-    pub(super) credential_id: uuid::Uuid,
-    pub(super) credential_generation: u64,
-    pub(super) binding_id: String,
-    pub(super) binding_revision: u64,
-    pub(super) binding_digest: String,
+    pub(super) principal: crate::identity::PrincipalRefV1,
+    pub(super) membership_id: String,
+    pub(super) membership_revision: u64,
+    pub(super) organization_scope: String,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum MachineActorKind {
-    MachineControl,
+pub(super) enum OperatorActorKind {
+    NominativeOperator,
 }
-impl MachineActor {
+impl OperatorActor {
     pub(super) fn validate(&self) -> anyhow::Result<()> {
-        valid(!self.source_id.is_nil() && !self.credential_id.is_nil())?;
-        canonical_id(&self.binding_id)?;
-        bounded_number(self.credential_generation, false)?;
-        bounded_number(self.binding_revision, false)?;
+        valid(!self.source_id.is_nil())?;
+        self.principal
+            .validate()
+            .map_err(|_| EgressStoreFailure::Invalid)?;
+        valid(matches!(
+            self.principal,
+            crate::identity::PrincipalRefV1::HumanLocal { .. }
+                | crate::identity::PrincipalRefV1::HumanOidc { .. }
+        ))?;
+        canonical_id(&self.membership_id)?;
+        bounded_number(self.membership_revision, false)?;
         valid(
-            self.binding_digest.len() == 64
-                && self
-                    .binding_digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            !self.organization_scope.trim().is_empty()
+                && self.organization_scope.len() <= 128
+                && !self.organization_scope.chars().any(char::is_control),
         )
     }
 }
@@ -553,7 +576,7 @@ impl Ceiling {
 pub(super) struct MutationRecord {
     pub(super) version: u32,
     pub(super) tenant_id: String,
-    pub(super) actor: MachineActor,
+    pub(super) actor: OperatorActor,
     pub(super) input_hash: String,
     pub(super) change: Change,
     pub(super) tenant_ceiling: Option<Ceiling>,
@@ -562,7 +585,7 @@ pub(super) struct MutationRecord {
 impl MutationRecord {
     pub(super) fn input_hash(
         tenant: &str,
-        actor: &MachineActor,
+        actor: &OperatorActor,
         change: &Change,
     ) -> anyhow::Result<String> {
         content_digest("ai-guard:egress-policy-input:v1", &(tenant, actor, change))

@@ -68,9 +68,6 @@ fn make_view(
     let config = parent
         .persistent_create("control.json", b"descriptive private configuration fixture")
         .unwrap();
-    let credentials = parent
-        .persistent_create("credentials.json", b"secret-canary-do-not-log")
-        .unwrap();
     ViewFixture {
         view: HumanMaintenanceViewV1 {
             sources,
@@ -78,25 +75,13 @@ fn make_view(
                 control_config_revision: revision,
                 public_config_digest: "ac".repeat(32),
                 oidc: None,
-                files: vec![
-                    HumanConfigurationFileV1 {
-                        kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                        storage_binding: binding(&parent, "control.json"),
-                    },
-                    HumanConfigurationFileV1 {
-                        kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                        storage_binding: binding(&parent, "credentials.json"),
-                    },
-                ],
+                files: vec![HumanConfigurationFileV1 {
+                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                    storage_binding: binding(&parent, "control.json"),
+                }],
             },
         },
-        files: vec![
-            (HumanConfigurationFileKindV1::ControlConfiguration, config),
-            (
-                HumanConfigurationFileKindV1::TechnicalCredentials,
-                credentials,
-            ),
-        ],
+        files: vec![(HumanConfigurationFileKindV1::ControlConfiguration, config)],
     }
 }
 

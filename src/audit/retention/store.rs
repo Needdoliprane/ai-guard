@@ -19,14 +19,15 @@ use super::{
     snapshot::{self, SnapshotFold},
 };
 use crate::{
-    api::AuthenticatedAuditViewer,
     audit::review_authority::ReviewAuthorityFailure,
     audit::{
         CheckedTransaction, HumanSourceAccess, Integrity, Store, StoreOperationClass, audit_head,
         capacity, control, fresh_tenant, validate_schema,
     },
     broker_registry::{format_time, parse_time},
+    identity::{AuthorizedScopeV1, ContextModeV1, HumanCapabilityV1, IdentityFailureV1},
     model::{Event, event_kind_in_namespace},
+    redaction::Redactor,
 };
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -183,12 +184,23 @@ pub(crate) struct OwnedAuditIntegrity {
     integrity: Integrity,
     stored_events: i64,
     retention: RetentionLedgerV1,
+    read_receipt: crate::identity::HumanReadReceiptV1,
 }
 
 impl OwnedAuditIntegrity {
-    pub(crate) fn checked_retention(self) -> anyhow::Result<(String, RetentionLedgerV1)> {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.integrity.valid
+    }
+
+    pub(crate) fn checked_retention(&self) -> anyhow::Result<(&str, &RetentionLedgerV1)> {
         crate::tenancy::validate_tenant_id(&self.tenant_id)?;
         crate::control::hash(&self.integrity.head_hash).context("invalid owned audit head hash")?;
+        crate::broker_registry::registry_uuid(&self.read_receipt.request_id)
+            .context("owned audit integrity report has an invalid read receipt request_id")?;
+        crate::broker_registry::registry_uuid(&self.read_receipt.audit_event_id)
+            .context("owned audit integrity report has an invalid read receipt audit_event_id")?;
+        parse_time(&self.read_receipt.received_at)
+            .context("owned audit integrity report has an invalid read receipt received_at")?;
         let reclaimed = u64::try_from(self.retention.reclaimed_events)?;
         let stored = u64::try_from(self.stored_events)?;
         anyhow::ensure!(
@@ -204,7 +216,7 @@ impl OwnedAuditIntegrity {
                 "the empty owned retention ledger reports an archived prefix"
             );
         }
-        Ok((self.tenant_id, self.retention))
+        Ok((&self.tenant_id, &self.retention))
     }
 }
 
@@ -1868,25 +1880,49 @@ impl Store {
         })
     }
 
-    /// Read the verified head and its retention accounting from the same owned snapshot.
+    /// Read the verified head and its retention accounting from the same owned
+    /// snapshot for a nominative administrator holding `ReadTenantMetadata`.
+    /// Admits both native Store15 and Store16.
     pub(crate) fn owned_audit_integrity(
         &self,
         access: &HumanSourceAccess<'_>,
-        viewer: &AuthenticatedAuditViewer<'_>,
+        scope: &AuthorizedScopeV1,
+        transient: &Redactor,
     ) -> anyhow::Result<OwnedAuditIntegrity> {
         let HumanSourceAccess::Read { source, .. } = access else {
             return Err(ReviewAuthorityFailure::Required.into());
         };
         let descriptor = source.descriptor();
         anyhow::ensure!(
-            descriptor.required_format == 15 && viewer.matches(self.tenant_id(), source),
+            matches!(descriptor.required_format, 15 | 16)
+                && descriptor.tenant_id.as_deref() == Some(self.tenant_id()),
             ReviewAuthorityFailure::Required
         );
         self.with_modern_read(access, |tx| {
-            // The checked transaction verifies the source, retained prefix and any
-            // changes since its last validated chain before exposing this head.
+            anyhow::ensure!(
+                fresh_tenant::inherited_format(tx)? == 15,
+                ReviewAuthorityFailure::Required
+            );
+            crate::audit::identity::require_human_read(tx)?;
+            let current =
+                crate::audit::identity::revalidate_scope_checked(tx, scope, self.tenant_id())?;
+            if current.mode() != ContextModeV1::Administration
+                || !current.has_capability(HumanCapabilityV1::ReadTenantMetadata)
+            {
+                return Err(IdentityFailureV1::PermissionDenied.into());
+            }
+            // Record the mandatory durable human read audit before observing the
+            // head so event_count, head_hash and stored_events remain coherent.
+            let read_receipt = self.record_human_read_checked(
+                tx,
+                current.principal(),
+                Some(&current),
+                "integrity",
+                1,
+                transient,
+            )?;
             let (head, head_hash) = audit_head(tx)?;
-            Ok(OwnedAuditIntegrity {
+            let report = OwnedAuditIntegrity {
                 tenant_id: self.tenant_id().to_owned(),
                 integrity: Integrity {
                     valid: true,
@@ -1896,7 +1932,15 @@ impl Store {
                 },
                 stored_events: ledger::stored_events(tx, head)?,
                 retention: ledger_of(tx)?,
-            })
+                read_receipt,
+            };
+            let redactor = self.redactor.union(transient);
+            let value = serde_json::to_value(&report)?;
+            anyhow::ensure!(
+                redactor.value(&value) == value,
+                "owned integrity report requires redaction"
+            );
+            Ok(report)
         })
     }
 

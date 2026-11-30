@@ -2,6 +2,7 @@
 
 use super::{FreshDirectory, InitialOwnedOperator, InitialOwnedOperatorFiles};
 use crate::{
+    audit::fresh_tenant::FreshTenantProfile,
     control_fs::{Directory, PrivateFile},
     human_authority::{
         HumanAuthorityClosureV1,
@@ -71,6 +72,7 @@ impl FreshDirectory {
         operator: InitialOwnedOperator<'_>,
         closure: &HumanAuthorityClosureV1,
         request: HumanOwnedStartupRequest,
+        profile: FreshTenantProfile,
     ) -> Result<PreparedInitialOperator> {
         self.0.require_absent_child("closure")?;
         let [source] = closure.sources.as_slice() else {
@@ -110,7 +112,15 @@ impl FreshDirectory {
         provision.persistent_sync()?;
         files.durable_bootstrap()?;
 
-        let bundle = HumanOwnedStartupBundle::open_native_sqlite(request)?;
+        let bundle = match profile {
+            FreshTenantProfile::Store15 => HumanOwnedStartupBundle::open_native_sqlite(request)?,
+            FreshTenantProfile::Store16(limits) => {
+                HumanOwnedStartupBundle::open_native_sqlite_with_limits(
+                    request,
+                    &std::collections::BTreeMap::from([(source.source_id, limits)]),
+                )?
+            }
+        };
         let token = bundle.owner.source_token(source.source_id)?;
         let epoch = bundle.owner.try_write_epoch()?;
         credential.persistent_revalidate()?;

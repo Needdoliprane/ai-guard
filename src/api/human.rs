@@ -492,9 +492,9 @@ fn cursor_unavailable() -> (StatusCode, Json<Value>) {
 #[derive(Clone)]
 pub(super) struct VerifiedHuman {
     credential: HumanAuthenticationProof,
-    source: HumanProofSource,
+    pub(super) source: HumanProofSource,
     digest: [u8; 32],
-    redactor: Redactor,
+    pub(super) redactor: Redactor,
     _owned_usage: Option<Arc<super::human_sources::HumanOwnedUsage>>,
 }
 #[derive(Clone)]
@@ -505,7 +505,7 @@ struct HumanAuthenticationProof {
     expires_at: Option<String>,
 }
 #[derive(Clone)]
-enum HumanProofSource {
+pub(super) enum HumanProofSource {
     Local(usize),
     Oidc(super::oidc::OidcHumanProof),
 }
@@ -541,7 +541,7 @@ impl VerifiedHuman {
             OwnedBearer::LocalOnly
         }
     }
-    async fn from_request_parts_for_writer(
+    pub(super) async fn from_request_parts_for_writer(
         parts: &mut Parts,
         state: &GatewayState,
     ) -> ApiResult<Self> {
@@ -632,7 +632,15 @@ fn authenticate_request(
     if let Some(owned) = &state.owned_human {
         if !crate::identity::local_credential_format(token) {
             if bearer != OwnedBearer::LocalOrAdmittedOidc {
-                return Err(super::human_sources::unavailable());
+                if owned.owner.closure().configuration.oidc.is_some() {
+                    return Err(super::human_sources::unavailable());
+                }
+                return Err(failure(
+                    StatusCode::UNAUTHORIZED,
+                    "credential_invalid",
+                    "The credential is not a local human credential.",
+                    "authenticate",
+                ));
             }
             return authenticate_oidc(state, token);
         }
@@ -826,7 +834,7 @@ pub(super) fn reject_control_collision(
 fn authenticate_oidc(state: &GatewayState, token: &str) -> ApiResult<VerifiedHuman> {
     let owned = state.owned_human.as_ref();
     let oidc = state.oidc.as_ref().ok_or_else(|| {
-        if owned.is_some() {
+        if owned.is_some_and(|gateway| gateway.owner.closure().configuration.oidc.is_some()) {
             human_sources::unavailable()
         } else {
             failure(
@@ -877,10 +885,13 @@ fn authenticate_oidc(state: &GatewayState, token: &str) -> ApiResult<VerifiedHum
     Ok(proof)
 }
 
-fn reauthenticate(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> {
+pub(super) fn reauthenticate(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> {
     reauthenticate_with_wait(state, proof, false)
 }
-fn reauthenticate_for_writer(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> {
+pub(super) fn reauthenticate_for_writer(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+) -> ApiResult<()> {
     reauthenticate_with_wait(state, proof, true)
 }
 fn reauthenticate_with_wait(
@@ -1020,7 +1031,7 @@ fn state_failure(error: StateFailure) -> (StatusCode, Json<Value>) {
         ),
     }
 }
-fn registered_context(
+pub(super) fn registered_context(
     state: &GatewayState,
     proof: &VerifiedHuman,
     headers: &HeaderMap,
@@ -1058,7 +1069,7 @@ fn registered_context(
     Ok((context, tenant))
 }
 /// The opaque context was already matched to this proof by the registry.
-fn owned_context_source(
+pub(super) fn owned_context_source(
     state: &GatewayState,
     proof: &VerifiedHuman,
     tenant: &TenantState,
@@ -1111,14 +1122,14 @@ fn session_still_authorized(
     Ok(())
 }
 
-fn selected_context(
+pub(super) fn selected_context(
     state: &GatewayState,
     proof: &VerifiedHuman,
     headers: &HeaderMap,
 ) -> ApiResult<(Arc<RegisteredContext>, TenantState, AuthorizedScopeV1)> {
     selected_context_with_wait(state, proof, headers, false)
 }
-fn selected_context_for_writer(
+pub(super) fn selected_context_for_writer(
     state: &GatewayState,
     proof: &VerifiedHuman,
     headers: &HeaderMap,
@@ -1859,6 +1870,7 @@ pub(super) fn routes() -> Router<GatewayState> {
         )
         .route("/human/owned/admin/grants", post(admin::change_owned_grant))
         .route("/human/admin/configuration", get(admin::configuration))
+        .route("/human/admin/integrity", get(admin::integrity))
         .route(RESOURCES_ROUTE, get(resources))
         .route("/human/events", get(events))
         .route("/human/events/recent", get(recent::recent))

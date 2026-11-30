@@ -181,11 +181,7 @@ impl HumanMaintenanceViewV1 {
         {
             return Err(HumanAuthorityFailure::InvalidManifest);
         }
-        let has_file_tenant_source = self
-            .sources
-            .iter()
-            .any(|source| source.kind == HumanSourceKindV1::TenantStore);
-        self.configuration.validate(has_file_tenant_source)?;
+        self.configuration.validate()?;
         let mut ids = BTreeSet::new();
         let mut namespaces = BTreeSet::new();
         let mut physical = BTreeSet::new();

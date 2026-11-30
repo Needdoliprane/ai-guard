@@ -6,7 +6,7 @@ use tower::ServiceExt;
 mod dashboard;
 mod owned_admin_reads;
 mod owned_brokers_live;
-mod owned_workers;
+pub(super) mod owned_workers;
 mod races;
 mod selection;
 
@@ -212,15 +212,13 @@ async fn owned_event_page_reports_the_archived_prefix() {
     assert_eq!(receipt.archive.last_seq, boundary.seq);
     assert!(receipt.reclaimed_events > 0);
 
-    let (bundle, credentials, tokens) = fixture.owned_startup();
+    let bundle = fixture.owned_startup();
     assert!(bundle.owner.closure().sources.iter().any(|source| {
         source.tenant_id.as_deref() == Some("B") && source.required_format == 15
     }));
     let router = gateway_router(
         GatewayState::for_owned_human_sources(
             bundle,
-            credentials,
-            tokens,
             Policy::default(),
             None,
             Redactor::new(vec![]),
@@ -309,11 +307,9 @@ async fn owned_events_metadata_returns_authorized_items_and_committed_scope_rece
     let visible = seed_event(&fixture, "B", "owned-visible-b", fixture.principal());
     let hidden = seed_event(&fixture, "B", "owned-hidden-b", &other);
     let foreign = seed_event(&fixture, "A", "owned-foreign-a", fixture.principal());
-    let (bundle, credentials, tokens) = fixture.owned_startup();
+    let bundle = fixture.owned_startup();
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),

@@ -154,7 +154,9 @@ impl OpeningAuthority<'_> {
         )?;
         match contents {
             Contents::Full => verify_store_contents(db, tenant)?,
-            Contents::CatalogOnly => validate_schema(db, false)?,
+            Contents::CatalogOnly => {
+                validate_schema(db, false)?;
+            }
         }
         verified_startup_snapshot(db, backing, tenant, self.source, self.require_native)?;
         // An existing incarnation may belong to a previous process.

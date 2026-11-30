@@ -68,17 +68,9 @@ async fn delegated_grant_private_post_requires_an_owned_gateway() {
 }
 
 fn state_from_fixture(fixture: &NativeFixture) -> GatewayState {
-    let (bundle, credentials, tokens) = fixture.owned_startup();
-    let state = GatewayState::for_owned_human_sources(
-        bundle,
-        credentials,
-        tokens,
-        Policy::default(),
-        None,
-        Redactor::new(vec![]),
-    )
-    .unwrap();
-    state
+    let bundle = fixture.owned_startup();
+    GatewayState::for_owned_human_sources(bundle, Policy::default(), None, Redactor::new(vec![]))
+        .unwrap()
 }
 
 #[tokio::test]
@@ -166,7 +158,7 @@ async fn same_incarnation_identity_or_workload_change_requires_rebuild_without_n
 #[tokio::test]
 async fn real_exhausted_owned_profile_budget_preserves_429_without_publishing_contexts() {
     let fixture = NativeFixture::new_owned();
-    let (mut request, credentials, tokens) = fixture.owned_request();
+    let mut request = fixture.owned_request();
     for options in request.sources.values_mut() {
         if let crate::human_authority::startup::HumanOwnedSourceOptions::TenantStore {
             capacity,
@@ -182,8 +174,6 @@ async fn real_exhausted_owned_profile_budget_preserves_429_without_publishing_co
             .unwrap();
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),
@@ -916,11 +906,9 @@ fn queued_blocking_usage_survives_waiter_abort_and_server_drop_before_epoch() {
 #[tokio::test]
 async fn no_oidc_selection_adopts_only_existing_disabled_status_and_profile() {
     let fixture = NativeFixture::new_owned_local();
-    let (bundle, credentials, tokens) = fixture.owned_startup();
+    let bundle = fixture.owned_startup();
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),
@@ -1150,14 +1138,11 @@ async fn every_existing_control_alias_and_head_closes_before_body_and_store() {
                     >()))
                     .unwrap();
                 let response = router.clone().oneshot(request).await.unwrap();
-                // The reserved GET reaches its credential gate without
-                // reading the body or either tenant store. HEAD stays closed.
-                let expected = if method == "GET" && *path == "/api/v1/control/protocol" {
-                    StatusCode::UNAUTHORIZED
-                } else {
-                    StatusCode::SERVICE_UNAVAILABLE
-                };
-                assert_eq!(response.status(), expected, "{method} {prefix}{path}");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{method} {prefix}{path}"
+                );
             }
         }
     }
@@ -1168,7 +1153,7 @@ async fn every_existing_control_alias_and_head_closes_before_body_and_store() {
 #[test]
 fn workload_discovery_retains_its_nonzero_source_index_without_neighbor_sql() {
     let fixture = NativeFixture::new_owned();
-    let (bundle, credentials, tokens) = fixture.owned_startup();
+    let bundle = fixture.owned_startup();
     let source_id = bundle
         .owner
         .closure()
@@ -1208,8 +1193,6 @@ fn workload_discovery_retains_its_nonzero_source_index_without_neighbor_sql() {
     // stale-generation fixture or a hand-filled candidate index.
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),
@@ -1233,7 +1216,6 @@ fn workload_discovery_retains_its_nonzero_source_index_without_neighbor_sql() {
     ));
     assert_eq!(owned.broker_source(&digest).unwrap(), expected);
     assert_eq!(owned.source(&digest).unwrap(), None);
-    assert!(!owned.technical_candidate(&digest).unwrap());
     assert!(
         observers
             .iter()

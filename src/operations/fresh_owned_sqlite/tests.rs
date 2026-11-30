@@ -17,13 +17,6 @@ fn limits(open: u32, retained: u32) -> Source16EgressLimitsV1 {
     }
 }
 
-fn token_files(fresh: &FreshDirectory) -> Result<(PrivateFile, PrivateFile)> {
-    Ok((
-        fresh.0.persistent_create("runner.token", b"")?,
-        fresh.0.persistent_create("viewer.token", b"")?,
-    ))
-}
-
 fn prepare(
     registered: &RegisteredFreshTenant<'_>,
     installation: Uuid,
@@ -38,19 +31,16 @@ fn prepare(
 }
 
 #[test]
-fn store15_registration_preserves_the_private_registry_encoding() -> Result<()> {
+fn store15_registration_omits_technical_credential_fields() -> Result<()> {
     let parent = private_parent()?;
     let output = parent.path().canonicalize()?.join("A");
     let fresh = FreshDirectory::create(&output, None)?;
-    let (runner, viewer) = token_files(&fresh)?;
-    let registered = fresh.register_tenant("A", FreshTenantProfile::Store15, &runner, &viewer)?;
+    let registered = fresh.register_tenant("A", FreshTenantProfile::Store15)?;
     let expected = json!({
         "version": 1,
         "tenants": [{
             "tenant_id": "A",
             "data": output.join("events.sqlite"),
-            "runner_token_file": runner.path(),
-            "viewer_token_file": viewer.path(),
         }],
     });
     assert_eq!(
@@ -68,13 +58,7 @@ fn store16_preparation_binds_each_tenants_registry_to_its_genesis() -> Result<()
     for (tenant_id, selected) in [("A", limits(3, 11)), ("B", limits(7, 23))] {
         let output = parent.path().canonicalize()?.join(tenant_id);
         let fresh = FreshDirectory::create(&output, None)?;
-        let (runner, viewer) = token_files(&fresh)?;
-        let registered = fresh.register_tenant(
-            tenant_id,
-            FreshTenantProfile::Store16(selected),
-            &runner,
-            &viewer,
-        )?;
+        let registered = fresh.register_tenant(tenant_id, FreshTenantProfile::Store16(selected))?;
         let descriptor = prepare(&registered, installation)?;
         let registry = fresh.0.read_private_file("tenants.json", 4096)?;
         let document: Value = serde_json::from_slice(registry.bytes())?;
@@ -133,25 +117,14 @@ fn invalid_or_changed_store16_limits_refuse_preparation_before_store_creation() 
     let parent = private_parent()?;
     let output = parent.path().canonicalize()?.join("A");
     let fresh = FreshDirectory::create(&output, None)?;
-    let (runner, viewer) = token_files(&fresh)?;
     assert!(
         fresh
-            .register_tenant(
-                "A",
-                FreshTenantProfile::Store16(limits(3, 2)),
-                &runner,
-                &viewer
-            )
+            .register_tenant("A", FreshTenantProfile::Store16(limits(3, 2)))
             .is_err()
     );
     assert!(!output.join("tenants.json").try_exists()?);
 
-    let registered = fresh.register_tenant(
-        "A",
-        FreshTenantProfile::Store16(limits(3, 11)),
-        &runner,
-        &viewer,
-    )?;
+    let registered = fresh.register_tenant("A", FreshTenantProfile::Store16(limits(3, 11)))?;
     let mut changed: Value = serde_json::from_slice(registered.file.bytes())?;
     changed["tenants"][0]["source16_egress_limits"] = serde_json::to_value(limits(7, 23))?;
     std::fs::write(registered.file.path(), serde_json::to_vec(&changed)?)?;
@@ -167,18 +140,48 @@ fn store16_preparation_preserves_an_occupied_destination() -> Result<()> {
     let output = parent.path().canonicalize()?.join("A");
     let fresh = FreshDirectory::create(&output, None)?;
     assert!(FreshDirectory::create(&output, None).is_err());
-    let (runner, viewer) = token_files(&fresh)?;
-    let registered = fresh.register_tenant(
-        "A",
-        FreshTenantProfile::Store16(limits(3, 11)),
-        &runner,
-        &viewer,
-    )?;
+    let registered = fresh.register_tenant("A", FreshTenantProfile::Store16(limits(3, 11)))?;
     let occupied = fresh
         .0
         .persistent_create("events.sqlite", b"occupied destination")?;
     assert!(prepare(&registered, Uuid::new_v4()).is_err());
     occupied.persistent_revalidate()?;
     assert!(!output.join("closure").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn native_bootstrap_creates_zero_technical_credential_files_for_store15_and_store16() -> Result<()>
+{
+    let parent = private_parent()?;
+    for (name, profile, expected_format) in [
+        ("store15", FreshTenantProfile::Store15, 15_u32),
+        ("store16", FreshTenantProfile::Store16(limits(2, 8)), 16_u32),
+    ] {
+        let output = parent.path().canonicalize()?.join(name);
+        let installed = initialize_fresh_owned_sqlite_with_profile(
+            &output,
+            "tenant-a",
+            10_000,
+            profile,
+            Some(InitialOwnedOperator::administrator("Operator", "org")),
+            |_, _| Ok("a".repeat(64)),
+        )?;
+        assert!(!output.join("runner.token").try_exists()?);
+        assert!(!output.join("viewer.token").try_exists()?);
+        assert!(!output.join("technical-credentials.json").try_exists()?);
+        let manifest = PrivateFile::open(&installed.manifest, 256 * 1024)?;
+        let closure = HumanAuthorityClosureV1::from_bytes(manifest.bytes())?;
+        assert_eq!(closure.sources[0].required_format, expected_format);
+        assert_eq!(closure.configuration.files.len(), 1);
+        assert_eq!(
+            closure.configuration.files[0].kind,
+            HumanConfigurationFileKindV1::ControlConfiguration
+        );
+        let registry: Value = serde_json::from_slice(&std::fs::read(&installed.registry)?)?;
+        assert!(registry["tenants"][0].get("runner_token_file").is_none());
+        assert!(registry["tenants"][0].get("viewer_token_file").is_none());
+        assert!(installed.initial_operator.is_some());
+    }
     Ok(())
 }

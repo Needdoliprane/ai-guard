@@ -163,6 +163,7 @@ fn provision_humans(
 
 async fn install_policies(
     client: &AuditClient,
+    context_id: &str,
     scope: &EgressPolicyExpectedScopeV1,
     resource: &ResourceRefV1,
     receipts: &mut Vec<EgressPolicyReceiptV1>,
@@ -188,7 +189,7 @@ async fn install_policies(
         policy.clone(),
         None,
     )?;
-    let receipt = client.egress_replace_policy(&tenant).await?;
+    let receipt = client.egress_replace_policy(context_id, &tenant).await?;
     let ceiling = EgressPolicyTenantCeilingV1::new(
         receipt.revision(),
         receipt.after_epoch(),
@@ -204,7 +205,7 @@ async fn install_policies(
         policy,
         Some(ceiling),
     )?;
-    let receipt = client.egress_replace_policy(&session).await?;
+    let receipt = client.egress_replace_policy(context_id, &session).await?;
     let revoke = EgressRevokePolicyRequestV1::new(
         Uuid::new_v4(),
         scope.clone(),
@@ -245,6 +246,7 @@ async fn control(
     deadline: Instant,
     servers: &Servers,
     client: &AuditClient,
+    context_id: &str,
     revoke: EgressRevokePolicyRequestV1,
     receipts: &mut Vec<EgressPolicyReceiptV1>,
 ) -> Result<u16> {
@@ -291,9 +293,10 @@ async fn control(
                 "egress fixture revocation was already requested"
             );
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let receipt = tokio::time::timeout(remaining, client.egress_revoke_policy(&revoke))
-                .await
-                .context("egress fixture revocation deadline exceeded")??;
+            let receipt =
+                tokio::time::timeout(remaining, client.egress_revoke_policy(context_id, &revoke))
+                    .await
+                    .context("egress fixture revocation deadline exceeded")??;
             ensure!(
                 receipt.state() == EgressPolicyStateV1::RevokeRequested,
                 "egress fixture did not record a revocation request"
@@ -340,7 +343,7 @@ fn verify_policy_receipts(path: &Path, receipts: &[EgressPolicyReceiptV1]) -> Re
         };
         let canonical = receipt.canonical_bytes()?;
         let exact: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM egress_policy_operations p JOIN events e ON e.seq=p.event_seq WHERE p.operation_id=?1 AND p.receipt_json=?2 AND e.id=?3 AND e.seq=?4 AND e.hash=?5 AND e.received_at=?6 AND e.kind=?7 AND json_extract(e.payload,'$.session_id') IS ?8 AND json_extract(e.payload,'$.data.actor.kind')='machine_control' AND json_extract(e.payload,'$.decision') IS NULL)",
+            "SELECT EXISTS(SELECT 1 FROM egress_policy_operations p JOIN events e ON e.seq=p.event_seq WHERE p.operation_id=?1 AND p.receipt_json=?2 AND e.id=?3 AND e.seq=?4 AND e.hash=?5 AND e.received_at=?6 AND e.kind=?7 AND json_extract(e.payload,'$.session_id') IS ?8 AND json_extract(e.payload,'$.data.actor.kind')='operator' AND json_extract(e.payload,'$.decision') IS NULL)",
             rusqlite::params![receipt.operation_id().to_string(), std::str::from_utf8(&canonical)?, receipt.event_id(), receipt.event_seq(), receipt.event_hash(), receipt.received_at(), kind, session],
             |row| row.get(0),
         )?;
@@ -392,7 +395,7 @@ async fn serve_owned_egress_browser_fixture() -> Result<()> {
             })
             .expect("record synthetic egress closure");
     });
-    let (bundle, credentials, tokens) = files.take_startup();
+    let bundle = files.take_startup();
     let (owner_bearer, reader_bearer) = provision_humans(&bundle, &resource)?;
     let descriptor = bundle
         .owner
@@ -404,15 +407,9 @@ async fn serve_owned_egress_browser_fixture() -> Result<()> {
     let database = descriptor.storage_binding.path();
     let scope =
         EgressPolicyExpectedScopeV1::new(TENANT, &descriptor.durable_namespace_id.to_string())?;
-    let runner = tokens
-        .iter()
-        .find(|(tenant, _, _)| tenant == TENANT)
-        .map(|(_, runner, _)| runner.clone())
-        .context("egress fixture runner absent")?;
+    let operator = files.operator_token().to_owned();
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),
@@ -423,9 +420,18 @@ async fn serve_owned_egress_browser_fixture() -> Result<()> {
         ensure!(Instant::now() < deadline, "egress fixture setup exhausted its budget");
         let gateway = servers.bind(gateway_router(state.clone())).await?;
         let origin = format!("http://{gateway}");
-        let client = AuditClient::new(&origin, &runner)?;
+        let client = AuditClient::new(&origin, &operator)?;
+        let identity = client.human_identity().await?;
+        let context_id = AuditClient::select_admin_context(
+            &identity,
+            Some(TENANT),
+            None,
+            &[HumanCapabilityV1::ApproveEgress],
+        )?
+        .id
+        .clone();
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let revoke = tokio::time::timeout(remaining, install_policies(&client, &scope, &resource, &mut policy_receipts)).await
+        let revoke = tokio::time::timeout(remaining, install_policies(&client, &context_id, &scope, &resource, &mut policy_receipts)).await
             .context("egress fixture policy installation deadline exceeded")??;
         let dashboard = servers.bind(dashboard_router_with_human_mode(&origin, None, config.dist.clone(), None, true)?).await?;
         publish(&config.root, "READY.json", &json!({
@@ -436,7 +442,7 @@ async fn serve_owned_egress_browser_fixture() -> Result<()> {
             "synthetic_closure_id":synthetic_closure_id.as_str(),
             "budget_seconds":config.seconds,"commands":"commands","acks":"acks","command_limit":COMMAND_LIMIT
         }))?;
-        control(&config, deadline, &servers, &client, revoke, &mut policy_receipts).await
+        control(&config, deadline, &servers, &client, &context_id, revoke, &mut policy_receipts).await
     }.await;
     let stopped = servers.close().await;
     drop(servers);
@@ -496,7 +502,7 @@ async fn owned_event_detail_format15_returns_metadata_and_commits_receipt() {
     let mut files = Store::owned_control_fixture_with_legacy_setup_for_test(15, |store| {
         store.append(event).unwrap();
     });
-    let (bundle, credentials, tokens) = files.take_startup();
+    let bundle = files.take_startup();
     let (bearer, _) = provision_humans(&bundle, &resource).unwrap();
     let database = bundle
         .owner
@@ -509,8 +515,6 @@ async fn owned_event_detail_format15_returns_metadata_and_commits_receipt() {
         .path();
     let state = GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         Policy::default(),
         None,
         Redactor::new(vec![]),

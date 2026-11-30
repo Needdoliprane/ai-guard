@@ -537,7 +537,7 @@ mod extended {
     #[tokio::test]
     async fn owned_recent_exhausted_real_read_budget_returns_429_without_page_or_extra_receipt() {
         let (fixture, _, _) = seeded(false);
-        let (mut request, credentials, tokens) = fixture.owned_request();
+        let mut request = fixture.owned_request();
         for options in request.sources.values_mut() {
             if let crate::human_authority::startup::HumanOwnedSourceOptions::TenantStore {
                 capacity,
@@ -553,8 +553,6 @@ mod extended {
                 .unwrap();
         let state = GatewayState::for_owned_human_sources(
             bundle,
-            credentials,
-            tokens,
             Policy::default(),
             None,
             Redactor::new(vec![]),

@@ -43,17 +43,10 @@ use std::{
 #[cfg(test)]
 mod audit_capacity_tests;
 mod auth;
-pub(crate) use auth::prepare_successor_technical_credentials_configuration;
+mod brokers;
 #[cfg(test)]
 #[path = "build_identity/http_tests.rs"]
 mod build_identity_http_tests;
-pub use auth::{
-    EnvelopeExpectationsV1, TechnicalCredentialIdentityV1, TechnicalCredentialInput,
-    TechnicalCredentialRoleV1, prepare_envelope_configuration,
-    validate_owned_technical_credentials_configuration,
-    validate_technical_credentials_configuration,
-};
-mod brokers;
 mod control_transport;
 mod egress;
 mod egress_policy;
@@ -83,16 +76,12 @@ mod store_io;
 mod supervision;
 mod workload;
 pub(crate) use auth::AuthenticatedControlRecoveryV2;
-pub(crate) use auth::AuthenticatedReviewRunnerCredential;
 pub use auth::GatewayControlRecoveryRetirementV2;
-#[cfg(test)]
-pub(crate) use auth::authenticate_review_runner_fixture;
 #[cfg(test)]
 pub(crate) use auth::with_authenticated_control_recovery_for_test;
 #[cfg(test)]
 pub(crate) use auth::with_control_recovery_auth_pair_for_test;
 use auth::{CredentialIndex, CredentialRole, ReadIdentity, RunnerIdentity, bearer};
-pub(crate) use human_sources::AuthenticatedAuditViewer;
 pub use oidc::{OidcClaimRuleV1, OidcClaimsMappingV1, OidcGateway, OidcGatewayConfigV1};
 
 type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
@@ -308,8 +297,6 @@ pub struct GatewayState {
     io_scope: Arc<store_io::Scope>,
     control_recovery_epoch: Arc<auth::ControlRecoveryAuthEpochV2>,
     owned_human: Option<Arc<human_sources::OwnedHumanGateway>>,
-    #[cfg(test)]
-    owned_control_hook: Arc<auth::owned_control::test_hook::Hook>,
 }
 impl GatewayState {
     #[cfg(test)]
@@ -588,8 +575,6 @@ impl GatewayState {
                     io_scope: Arc::default(),
                     control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
                     owned_human: None,
-                    #[cfg(test)]
-                    owned_control_hook: Arc::default(),
                 };
             }
         };
@@ -627,8 +612,6 @@ impl GatewayState {
             io_scope: Arc::default(),
             control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
             owned_human: None,
-            #[cfg(test)]
-            owned_control_hook: Arc::default(),
         }
     }
     pub fn for_tenants(
@@ -742,8 +725,6 @@ impl GatewayState {
             io_scope: Arc::default(),
             control_recovery_epoch: Arc::new(auth::ControlRecoveryAuthEpochV2::new()),
             owned_human: None,
-            #[cfg(test)]
-            owned_control_hook: Arc::default(),
         })
     }
     fn control_binding(
@@ -1024,11 +1005,6 @@ pub fn gateway_control_router(state: GatewayState) -> Router {
 }
 
 fn gateway_base_router(state: GatewayState) -> Router {
-    let integrity_route = if state.owned_human.is_some() {
-        get(human_sources::viewer_integrity)
-    } else {
-        get(integrity)
-    };
     let routes = Router::new()
         .route("/events", get(list_events).post(ingest))
         .route("/decide", post(decide))
@@ -1038,7 +1014,7 @@ fn gateway_base_router(state: GatewayState) -> Router {
         .route("/sandboxes", get(sandboxes))
         .route("/stream", get(stream))
         .route("/export", get(export))
-        .route("/integrity", integrity_route)
+        .route("/integrity", get(integrity))
         .route("/workers", get(workers))
         .route("/workers/reservations", post(reserve_worker))
         .route("/workers/operations/{id}", get(worker_operation))

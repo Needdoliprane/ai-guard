@@ -72,7 +72,7 @@ impl Store {
         &self,
         epoch: &HumanSourcesWriteEpoch,
         source: &OwnedSourceToken,
-        credential: &AuthenticatedReviewRunnerCredential,
+        scope: &crate::identity::AuthorizedScopeV1,
         expected_scope: &EgressPolicyExpectedScopeV1,
         generation: HumanDiscoveryGeneration,
         request: &EgressReplacePolicyV1,
@@ -80,7 +80,7 @@ impl Store {
         self.mutate_egress_policy(
             epoch,
             source,
-            credential,
+            scope,
             expected_scope,
             generation,
             request.change()?,
@@ -90,7 +90,7 @@ impl Store {
         &self,
         epoch: &HumanSourcesWriteEpoch,
         source: &OwnedSourceToken,
-        credential: &AuthenticatedReviewRunnerCredential,
+        scope: &crate::identity::AuthorizedScopeV1,
         expected_scope: &EgressPolicyExpectedScopeV1,
         generation: HumanDiscoveryGeneration,
         request: &EgressRevokePolicyV1,
@@ -98,7 +98,7 @@ impl Store {
         self.mutate_egress_policy(
             epoch,
             source,
-            credential,
+            scope,
             expected_scope,
             generation,
             request.change(),
@@ -108,11 +108,12 @@ impl Store {
         &self,
         epoch: &HumanSourcesWriteEpoch,
         source: &OwnedSourceToken,
-        credential: &AuthenticatedReviewRunnerCredential,
+        scope: &crate::identity::AuthorizedScopeV1,
         expected_scope: &EgressPolicyExpectedScopeV1,
         generation: HumanDiscoveryGeneration,
         change: Change,
     ) -> anyhow::Result<EgressPolicyReceiptV1> {
+        use crate::identity::{ContextModeV1, HumanCapabilityV1, IdentityFailureV1};
         change.validate()?;
         expected_scope
             .validate()
@@ -120,116 +121,136 @@ impl Store {
         epoch.validate_source(source)?;
         let access = HumanSourceAccess::write(epoch, source)?;
         self.with_scoped_nowait(&access, StoreOperationClass::IdentityAuthority, |db| {
-        let tx = self.begin_checked_with_access(db, Some(&access), StoreOperationClass::IdentityAuthority)?;
-        tx.require_identity_authority()?;
-        require15(&tx)?;
-        // Required origin/integrity guards above remain intact. This assertion
-        // precedes business policy replay, operation lookup, CAS and clock work.
-        check_policy_context(self, &tx, expected_scope, generation)?;
-        let verified = self.verify_review_binding_for_registration_in_transaction(
-            &tx, epoch, source, credential,
-        )?;
-        let clock = workload::capture_control_time(&tx)?;
-        let actor = MachineActor {
-            kind: MachineActorKind::MachineControl,
-            source_id: source.source_id(),
-            credential_id: credential.credential_id(),
-            credential_generation: credential.credential_generation(),
-            binding_id: verified.binding().binding_id.clone(),
-            binding_revision: verified.binding().revision,
-            binding_digest: verified.binding_digest().into(),
-        };
-        actor.validate()?;
-        let projection = replay(&tx)?;
-        let input_hash = MutationRecord::input_hash(self.tenant_id(), &actor, &change)?;
-        if let Some((action, hash, json, _)) = projection.operations.get(&change.id()) {
-            cas(action == change.action() && hash == &input_hash)?;
-            let receipt: EgressPolicyReceiptV1 = serde_json::from_str(json)?;
-            ensure(bounded_json(&receipt, RECEIPT_BYTES)? == *json)?;
-            verified.revalidate()?;
+            let tx = self.begin_checked_with_access(
+                db,
+                Some(&access),
+                StoreOperationClass::IdentityAuthority,
+            )?;
+            tx.require_identity_authority()?;
+            require15(&tx)?;
+            // Required origin/integrity guards above remain intact. This assertion
+            // precedes business policy replay, operation lookup, CAS and clock work.
+            check_policy_context(self, &tx, expected_scope, generation)?;
+            let current = identity::revalidate_scope_checked(&tx, scope, self.tenant_id())?;
+            if current.mode() != ContextModeV1::Administration
+                || !current.has_capability(HumanCapabilityV1::ApproveEgress)
+            {
+                return Err(IdentityFailureV1::PermissionDenied.into());
+            }
+            let clock = workload::capture_control_time(&tx)?;
+            let actor = OperatorActor {
+                kind: OperatorActorKind::NominativeOperator,
+                source_id: source.source_id(),
+                principal: current.principal().clone(),
+                membership_id: current.membership_id().to_owned(),
+                membership_revision: current.membership_revision(),
+                organization_scope: current.organization_scope().to_owned(),
+            };
+            actor.validate()?;
+            let projection = replay(&tx)?;
+            let input_hash = MutationRecord::input_hash(self.tenant_id(), &actor, &change)?;
+            if let Some((action, hash, json, _)) = projection.operations.get(&change.id()) {
+                cas(action == change.action() && hash == &input_hash)?;
+                let receipt: EgressPolicyReceiptV1 = serde_json::from_str(json)?;
+                ensure(bounded_json(&receipt, RECEIPT_BYTES)? == *json)?;
+                let rechecked = identity::revalidate_scope_checked(&tx, scope, self.tenant_id())?;
+                if rechecked.mode() != ContextModeV1::Administration
+                    || !rechecked.has_capability(HumanCapabilityV1::ApproveEgress)
+                {
+                    return Err(IdentityFailureV1::PermissionDenied.into());
+                }
+                epoch.validate_source(source)?;
+                check_policy_context(self, &tx, expected_scope, generation)?;
+                self.commit_authorized(tx, &clock)?;
+                epoch.validate_source(source)?;
+                return Ok(receipt);
+            }
+            let record = MutationRecord {
+                version: 1,
+                tenant_id: self.tenant_id().into(),
+                actor,
+                input_hash,
+                tenant_ceiling: projection.ceiling(&change)?,
+                after_epoch: change
+                    .expected()
+                    .1
+                    .checked_add(1)
+                    .ok_or(EgressStoreFailure::Capacity)?,
+                change,
+            };
+            let at = u64::try_from(clock.at().timestamp_millis())?;
+            let mut head = projection.preflight(&record, at)?;
+            if matches!(record.change, Change::Replace { .. }) {
+                require_session(&tx, record.change.selector(), None, self.tenant_id())?;
+            }
+            let mut event = Event::new(record.change.kind());
+            event.id = record.change.id().to_string();
+            event.timestamp = crate::broker_registry::format_time(clock.at());
+            event.coverage = "native".into();
+            event.session_id = match record.change.selector() {
+                EgressPolicySelectorV1::Tenant => None,
+                EgressPolicySelectorV1::Session(id) => Some(id.clone()),
+            };
+            event.data = serde_json::to_value(&record)?;
+            marker(&event)?;
+            let original = serde_json::to_value(&event)?;
+            let (event, payload) = self.prepare_event(event)?;
+            // Sensitive DNS metadata undergoes normal redaction; any collision
+            // refuses the whole mutation rather than corrupting a canonical policy.
+            ensure(serde_json::to_value(&event)? == original && payload.len() <= EVENT_BYTES)?;
+            marker(&event)?;
+            let (kind, id) = record.change.selector().sql();
+            let stored = match &record.change {
+                Change::Replace { .. } => {
+                    let old = projection.heads.get(record.change.selector());
+                    if old.is_none_or(|h| h.state != EgressPolicyStateV1::Active) {
+                        ensure(tx.execute("INSERT INTO egress_policy_reservations(scope_kind,scope_id,events,bytes) VALUES(?1,?2,1,98304)",params![kind,id])?==1)?;
+                    }
+                    self.append_authorized_in_transaction(&tx, event, payload, &clock)?
+                }
+                Change::Revoke { .. } => {
+                    let rechecked =
+                        identity::revalidate_scope_checked(&tx, scope, self.tenant_id())?;
+                    if rechecked.mode() != ContextModeV1::Administration
+                        || !rechecked.has_capability(HumanCapabilityV1::ApproveEgress)
+                    {
+                        return Err(IdentityFailureV1::PermissionDenied.into());
+                    }
+                    let old = projection
+                        .heads
+                        .get(record.change.selector())
+                        .ok_or(EgressStoreFailure::Conflict)?;
+                    let reservation = debit(&tx, &record.change, old)?;
+                    self.append_with_authorized_capacity_class_at(
+                        &tx,
+                        event,
+                        payload,
+                        capacity::Class::EgressTerminal(&reservation),
+                        &clock,
+                        chrono::Utc::now(),
+                    )?
+                }
+            };
+            head.event_seq = stored.seq;
+            if matches!(record.change, Change::Replace { .. }) {
+                ensure(tx.execute("INSERT INTO egress_policy_revisions(scope_kind,scope_id,revision,policy_json,policy_digest,event_seq) VALUES(?1,?2,?3,?4,?5,?6)",params![kind,id,i64::try_from(head.policy.revision())?,bounded_json(&head.policy,POLICY_BYTES)?,head.policy.digest(),stored.seq])?==1)?;
+            }
+            write_head(&tx, record.change.selector(), &head)?;
+            let receipt = EgressPolicyReceiptV1::from_event(&stored, &record, &head.policy);
+            let receipt_json = bounded_json(&receipt, RECEIPT_BYTES)?;
+            ensure(tx.execute("INSERT INTO egress_policy_operations(operation_id,action,input_hash,receipt_json,event_seq) VALUES(?1,?2,?3,?4,?5)",params![record.change.id().to_string(),record.change.action(),record.input_hash,receipt_json,stored.seq])?==1)?;
+            replay(&tx)?;
+            let rechecked = identity::revalidate_scope_checked(&tx, scope, self.tenant_id())?;
+            if rechecked.mode() != ContextModeV1::Administration
+                || !rechecked.has_capability(HumanCapabilityV1::ApproveEgress)
+            {
+                return Err(IdentityFailureV1::PermissionDenied.into());
+            }
             epoch.validate_source(source)?;
             check_policy_context(self, &tx, expected_scope, generation)?;
-            drop(verified);
             self.commit_authorized(tx, &clock)?;
             epoch.validate_source(source)?;
-            return Ok(receipt);
-        }
-        let record = MutationRecord {
-            version: 1,
-            tenant_id: self.tenant_id().into(),
-            actor,
-            input_hash,
-            tenant_ceiling: projection.ceiling(&change)?,
-            after_epoch: change
-                .expected()
-                .1
-                .checked_add(1)
-                .ok_or(EgressStoreFailure::Capacity)?,
-            change,
-        };
-        let at = u64::try_from(clock.at().timestamp_millis())?;
-        let mut head = projection.preflight(&record, at)?;
-        if matches!(record.change, Change::Replace { .. }) {
-            require_session(&tx, record.change.selector(), None, self.tenant_id())?;
-        }
-        let mut event = Event::new(record.change.kind());
-        event.id = record.change.id().to_string();
-        event.timestamp = crate::broker_registry::format_time(clock.at());
-        event.coverage = "native".into();
-        event.session_id = match record.change.selector() {
-            EgressPolicySelectorV1::Tenant => None,
-            EgressPolicySelectorV1::Session(id) => Some(id.clone()),
-        };
-        event.data = serde_json::to_value(&record)?;
-        marker(&event)?;
-        let original = serde_json::to_value(&event)?;
-        let (event, payload) = self.prepare_event(event)?;
-        // Sensitive DNS metadata undergoes normal redaction; any collision
-        // refuses the whole mutation rather than corrupting a canonical policy.
-        ensure(serde_json::to_value(&event)? == original && payload.len() <= EVENT_BYTES)?;
-        marker(&event)?;
-        let (kind, id) = record.change.selector().sql();
-        let stored = match &record.change {
-            Change::Replace { .. } => {
-                let old = projection.heads.get(record.change.selector());
-                if old.is_none_or(|h| h.state != EgressPolicyStateV1::Active) {
-                    ensure(tx.execute("INSERT INTO egress_policy_reservations(scope_kind,scope_id,events,bytes) VALUES(?1,?2,1,98304)",params![kind,id])?==1)?;
-                }
-                self.append_authorized_in_transaction(&tx, event, payload, &clock)?
-            }
-            Change::Revoke { .. } => {
-                verified.revalidate()?;
-                let old = projection
-                    .heads
-                    .get(record.change.selector())
-                    .ok_or(EgressStoreFailure::Conflict)?;
-                let reservation = debit(&tx, &record.change, old)?;
-                self.append_with_authorized_capacity_class_at(
-                    &tx,
-                    event,
-                    payload,
-                    capacity::Class::EgressTerminal(&reservation),
-                    &clock,
-                    chrono::Utc::now(),
-                )?
-            }
-        };
-        head.event_seq = stored.seq;
-        if matches!(record.change, Change::Replace { .. }) {
-            ensure(tx.execute("INSERT INTO egress_policy_revisions(scope_kind,scope_id,revision,policy_json,policy_digest,event_seq) VALUES(?1,?2,?3,?4,?5,?6)",params![kind,id,i64::try_from(head.policy.revision())?,bounded_json(&head.policy,POLICY_BYTES)?,head.policy.digest(),stored.seq])?==1)?;
-        }
-        write_head(&tx, record.change.selector(), &head)?;
-        let receipt = EgressPolicyReceiptV1::from_event(&stored, &record, &head.policy);
-        let receipt_json = bounded_json(&receipt, RECEIPT_BYTES)?;
-        ensure(tx.execute("INSERT INTO egress_policy_operations(operation_id,action,input_hash,receipt_json,event_seq) VALUES(?1,?2,?3,?4,?5)",params![record.change.id().to_string(),record.change.action(),record.input_hash,receipt_json,stored.seq])?==1)?;
-        replay(&tx)?;
-        verified.revalidate()?;
-        epoch.validate_source(source)?;
-        check_policy_context(self, &tx, expected_scope, generation)?;
-        drop(verified);
-        self.commit_authorized(tx, &clock)?;
-        epoch.validate_source(source)?;
-        Ok(receipt)
+            Ok(receipt)
         })
     }
 

@@ -57,23 +57,14 @@ async fn a_selected_opening_refuses_the_mysql_source_of_a_mixed_union() {
     let control = root
         .persistent_create("control.json", b"private config fixture")
         .unwrap();
-    let credentials = root
-        .persistent_create("credentials.json", b"private envelope fixture")
-        .unwrap();
     let configuration = HumanAuthorityConfigurationV1 {
         control_config_revision: 1,
         public_config_digest: "ef".repeat(32),
         oidc: None,
-        files: vec![
-            HumanConfigurationFileV1 {
-                kind: HumanConfigurationFileKindV1::ControlConfiguration,
-                storage_binding: binding(&root, "control.json"),
-            },
-            HumanConfigurationFileV1 {
-                kind: HumanConfigurationFileKindV1::TechnicalCredentials,
-                storage_binding: binding(&root, "credentials.json"),
-            },
-        ],
+        files: vec![HumanConfigurationFileV1 {
+            kind: HumanConfigurationFileKindV1::ControlConfiguration,
+            storage_binding: binding(&root, "control.json"),
+        }],
     };
     let mut closure = HumanAuthorityClosureV1 {
         version: 1,
@@ -147,13 +138,7 @@ async fn a_selected_opening_refuses_the_mysql_source_of_a_mixed_union() {
             vec![file_source],
             vec![mysql_source.clone()],
             configuration,
-            vec![
-                (HumanConfigurationFileKindV1::ControlConfiguration, control),
-                (
-                    HumanConfigurationFileKindV1::TechnicalCredentials,
-                    credentials,
-                ),
-            ],
+            vec![(HumanConfigurationFileKindV1::ControlConfiguration, control)],
         )
         .unwrap(),
         sources: options,

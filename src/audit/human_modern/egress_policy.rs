@@ -1,26 +1,29 @@
-//! Technical A0-style read: one actual owned15 checked transaction, no Event.
+//! Nominative owned egress policy metadata inspection: one actual owned
+//! checked transaction (Store15 or Store16), no mutation effect.
 use super::*;
-use crate::{
-    api::AuthenticatedReviewRunnerCredential,
-    control::egress_policy::{EgressPolicyInspectionRequestV1, EgressPolicyInspectionV1},
-};
+use crate::control::egress_policy::{EgressPolicyInspectionRequestV1, EgressPolicyInspectionV1};
 
 impl Store {
     pub(crate) fn modern_egress_policy_inspection(
         &self,
         access: &HumanSourceAccess<'_>,
-        credential: &AuthenticatedReviewRunnerCredential,
+        scope: &AuthorizedScopeV1,
         expected_generation: HumanDiscoveryGeneration,
         request: &EgressPolicyInspectionRequestV1,
     ) -> anyhow::Result<EgressPolicyInspectionV1> {
-        let HumanSourceAccess::Read { epoch, source } = access else {
+        let HumanSourceAccess::Read { .. } = access else {
             return Err(egress::EgressStoreFailure::Permission.into());
         };
         self.with_modern_read(access, |tx| {
             tx.require_business_access()?;
             egress::require_inspection_format(tx)?;
-            let binding =
-                self.verify_review_binding_in_transaction(tx, epoch, source, credential)?;
+            let current = identity::revalidate_scope_checked(tx, scope, self.tenant_id())?;
+            if current.mode() != ContextModeV1::Administration
+                || !(current.has_capability(HumanCapabilityV1::ApproveEgress)
+                    || current.has_capability(HumanCapabilityV1::ReadTenantMetadata))
+            {
+                return Err(IdentityFailureV1::PermissionDenied.into());
+            }
             if discovery_generation(tx)? != expected_generation {
                 return Err(egress::EgressStoreFailure::DiscoveryStale.into());
             }
@@ -28,7 +31,13 @@ impl Store {
             let observation = self.egress_policy_inspection_checked(tx, request, &clock)?;
             // These checks precede the true commit in with_modern_read. They
             // never grant mutation authority or advance a durable clock floor.
-            binding.revalidate()?;
+            let rechecked = identity::revalidate_scope_checked(tx, scope, self.tenant_id())?;
+            if rechecked.mode() != ContextModeV1::Administration
+                || !(rechecked.has_capability(HumanCapabilityV1::ApproveEgress)
+                    || rechecked.has_capability(HumanCapabilityV1::ReadTenantMetadata))
+            {
+                return Err(IdentityFailureV1::PermissionDenied.into());
+            }
             access.check(StoreOperationClass::Business)?;
             egress::require_inspection_format(tx)?;
             if discovery_generation(tx)? != expected_generation {
@@ -41,7 +50,6 @@ impl Store {
             );
             workload::validate_fresh_control_time(tx, &clock)?;
             tx.require_business_access()?;
-            drop(binding);
             Ok(observation)
         })
     }

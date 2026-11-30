@@ -19,9 +19,6 @@ impl LocalInstallation {
         project: &str,
         create: Option<(&str, &str)>,
     ) -> Result<Self> {
-        let secrets = config.open_existing_child("secrets")?;
-        let runner = parse_private_token_file(secrets.read_private_file("runner", 514)?.bytes())?;
-        let viewer = parse_private_token_file(secrets.read_private_file("viewer", 514)?.bytes())?;
         let directory = match config.persistent_child("native-local", false)? {
             Some(directory) => directory,
             None => {
@@ -33,8 +30,6 @@ impl LocalInstallation {
                     installation_id: Uuid::new_v4(),
                     operator_name: name.into(),
                     organization: organization.into(),
-                    runner_digest: digest(&runner),
-                    viewer_digest: digest(&viewer),
                 };
                 plan.validate()?;
                 let stage = config.exclusive_child(&format!(".native-{}", plan.installation_id))?;
@@ -67,7 +62,6 @@ impl LocalInstallation {
         );
         let plan: InstallationPlan = decode_closed(plan_file.bytes(), MAX_PLAN, 16)?;
         plan.validate()?;
-        plan.check_keys(&runner, &viewer)?;
         ensure!(
             plan.project == project,
             "this private configuration belongs to another Compose project"
@@ -81,10 +75,8 @@ impl LocalInstallation {
         let credential = directory.read_private_file("credential", 128)?;
         let operator = std::str::from_utf8(credential.bytes())?;
         ensure!(
-            crate::identity::local_credential_format(operator)
-                && operator != runner
-                && operator != viewer,
-            "invalid or reused retained local human credential"
+            crate::identity::local_credential_format(operator),
+            "invalid retained local human credential"
         );
         let expected = directory
             .persistent_read("source.json", MAX_BINDING as u64, &[])?

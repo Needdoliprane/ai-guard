@@ -3,7 +3,6 @@
 #![allow(dead_code)]
 use super::*;
 use crate::{
-    api::AuthenticatedReviewRunnerCredential,
     egress::{Authority, EgressPolicyV1, EgressTransport, PolicyLimits},
     human_authority::{HumanSourcesWriteEpoch, OwnedSourceToken},
 };

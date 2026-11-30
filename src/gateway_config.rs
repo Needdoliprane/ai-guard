@@ -36,17 +36,17 @@ pub struct TechnicalTokens {
     pub viewer_token: String,
 }
 
-/// An owned MySQL tenant declares a runner or viewer key file.
+/// An owned tenant (SQLite or MySQL) declares a runner or viewer key file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MysqlOwnedTechnicalCredentialRefused;
-impl std::fmt::Display for MysqlOwnedTechnicalCredentialRefused {
+pub struct OwnedTechnicalCredentialRefused;
+impl std::fmt::Display for OwnedTechnicalCredentialRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "An owned MySQL tenant has no runner/viewer credential. Remove runner_token_file and viewer_token_file from this tenant; its members sign in with their own nominative identities",
+            "An owned tenant has no runner/viewer credential. Remove runner_token_file and viewer_token_file from this tenant; operators sign in with nominative identities and brokers authenticate via owned broker bindings",
         )
     }
 }
-impl std::error::Error for MysqlOwnedTechnicalCredentialRefused {}
+impl std::error::Error for OwnedTechnicalCredentialRefused {}
 
 pub struct ConfiguredTenant {
     pub tenant_id: String,
@@ -848,12 +848,12 @@ fn load_registry_bytes(
             "Identifiant de tenant dupliqué"
         );
         let technical = match (
-            data.is_owned_mysql(),
+            owned_sources || data.is_owned_mysql(),
             tenant.runner_token_file,
             tenant.viewer_token_file,
         ) {
             (true, None, None) => None,
-            (true, _, _) => return Err(MysqlOwnedTechnicalCredentialRefused.into()),
+            (true, _, _) => return Err(OwnedTechnicalCredentialRefused.into()),
             (false, Some(runner), Some(viewer)) => {
                 let runner_token_file = resolve(runner)?;
                 let viewer_token_file = resolve(viewer)?;
@@ -2040,7 +2040,7 @@ mod tests {
         })
         .err()
         .expect("key files of an owned MySQL tenant must be refused");
-        assert!(refusal.is::<MysqlOwnedTechnicalCredentialRefused>());
+        assert!(refusal.is::<OwnedTechnicalCredentialRefused>());
         assert_eq!(
             codes(&registry),
             [FindingCode::RegistryMySqlOwnedTechnicalCredential]
@@ -2053,16 +2053,32 @@ mod tests {
             assert!(
                 load_registry_bytes(&registry, &bytes, true, |_| unreachable!())
                     .err()
-                    .is_some_and(|error| error.is::<MysqlOwnedTechnicalCredentialRefused>())
+                    .is_some_and(|error| error.is::<OwnedTechnicalCredentialRefused>())
             );
         }
 
-        // Every other tenant still requires both key files.
+        // Owned SQLite tenants also forbid runner/viewer key files and admit
+        // entries without them. Legacy mode (`owned_sources = false`) keeps its check.
         let value = json!({"version":1,"tenants":[{"tenant_id":"tenant-a","data":"a.sqlite"}]});
         std::fs::write(&registry, value.to_string()).unwrap();
         let bytes = std::fs::read(&registry).unwrap();
-        assert!(load_registry_bytes(&registry, &bytes, true, |_| unreachable!()).is_err());
-        assert_eq!(codes(&registry), [FindingCode::RegistryReferenceEmpty]);
+        let owned_sqlite =
+            load_registry_bytes(&registry, &bytes, true, |_| unreachable!()).unwrap();
+        assert_eq!(owned_sqlite.len(), 1);
+        assert!(owned_sqlite[0].technical.is_none());
+        assert!(load_registry_bytes(&registry, &bytes, false, |_| unreachable!()).is_err());
+
+        let sqlite_with_tokens = json!({"version":1,"tenants":[{
+            "tenant_id":"tenant-a","data":"a.sqlite",
+            "runner_token_file":"runner","viewer_token_file":"viewer"
+        }]});
+        std::fs::write(&registry, sqlite_with_tokens.to_string()).unwrap();
+        let bytes = std::fs::read(&registry).unwrap();
+        assert!(
+            load_registry_bytes(&registry, &bytes, true, |_| unreachable!())
+                .err()
+                .is_some_and(|error| error.is::<OwnedTechnicalCredentialRefused>())
+        );
     }
 
     #[cfg(feature = "mysql-storage")]

@@ -19,14 +19,14 @@ const BINDING_DOMAIN: &str = "ai-guard:fresh-tenant-storage:v1";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum FreshTenantProfile {
+pub enum FreshTenantProfile {
     #[default]
     Store15,
     Store16(Source16EgressLimitsV1),
 }
 
 impl FreshTenantProfile {
-    fn format(self) -> u32 {
+    pub(crate) fn format(self) -> u32 {
         match self {
             Self::Store15 => 15,
             Self::Store16(_) => 16,
@@ -53,7 +53,7 @@ pub(super) struct TenantCreationV1 {
     tenant_id: String,
     storage_binding_digest: String,
     #[serde(default, skip_serializing_if = "FreshTenantProfile::is_store15")]
-    profile: FreshTenantProfile,
+    pub(in crate::audit) profile: FreshTenantProfile,
 }
 
 impl TenantCreationV1 {
@@ -134,7 +134,7 @@ impl FreshTenantOrigin {
     }
 }
 
-fn read_creation(
+pub(in crate::audit) fn read_creation(
     db: &Connection,
 ) -> anyhow::Result<Option<(TenantCreationV1, AuthorityReceiptV1)>> {
     let (_, first) = super::control::verified_genesis(db)?;

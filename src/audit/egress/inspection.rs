@@ -79,7 +79,9 @@ impl Store {
         let namespace = crate::audit::control::supervision::namespace(tx)?;
         let scope = EgressPolicyExpectedScopeV1::new(self.tenant_id(), &namespace)
             .map_err(|_| EgressStoreFailure::Integrity)?;
-        let observation = EgressPolicyInspectionV1::observed(
+        let schema_version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let observation = EgressPolicyInspectionV1::observed_for_format(
+            schema_version,
             scope,
             selector.clone(),
             head,
@@ -109,7 +111,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn configured_metadata_redaction_refuses_the_whole_observation_without_a_write() {
         let mut files = Store::owned_control_fixture_for_test(15);
-        let (mut bundle, credentials, tokens) = files.take_startup();
+        let operator_token = files.operator_token().to_owned();
+        let mut bundle = files.take_startup();
         let source = bundle
             .owner
             .closure()
@@ -127,8 +130,6 @@ mod tests {
             .union(&Redactor::new(vec!["policy_registry_metadata".into()]));
         let state = crate::api::GatewayState::for_owned_human_sources(
             bundle,
-            credentials,
-            tokens,
             crate::policy::Policy::default(),
             None,
             Redactor::new(vec![]),
@@ -136,26 +137,34 @@ mod tests {
         .unwrap();
         let retirement = state.human_retirement().unwrap();
         let router = crate::api::gateway_router(state);
-        let request = |method: &'static str, path: &'static str, body: &'static str| {
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header(header::AUTHORIZATION, "Bearer synthetic-A-runner")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap()
-        };
-        let protocol = router
+        let identity_response = router
             .clone()
-            .oneshot(request("GET", "/control/api/v1/control/protocol", ""))
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/human/identity")
+                    .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        assert_eq!(
-            protocol.status(),
-            StatusCode::OK,
-            "real source/binding admission must be healthy"
-        );
-        drop(protocol);
+        assert_eq!(identity_response.status(), StatusCode::OK);
+        let identity: Value = serde_json::from_slice(
+            &to_bytes(identity_response.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let admin_context = identity["contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["tenant_id"] == "A" && c["mode"] == "administration")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let db = Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
         let counts = || {
@@ -171,11 +180,16 @@ mod tests {
             .pragma_query_value(None, "data_version", |row| row.get(0))
             .unwrap();
         let response = router
-            .oneshot(request(
-                "POST",
-                "/control/api/v1/egress/policies/inspect",
-                r#"{"version":1,"selector":{"kind":"tenant"}}"#,
-            ))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/egress/policies/inspect")
+                    .header(header::AUTHORIZATION, format!("Bearer {operator_token}"))
+                    .header("x-aiguard-context", &admin_context)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"version":1,"selector":{"kind":"tenant"}}"#))
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

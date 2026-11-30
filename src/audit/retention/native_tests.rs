@@ -737,11 +737,9 @@ enum OfflineCommand {
 
 /// The owned options are required by the parser; the test opener ignores
 /// them and opens the fixture's actual owned union instead.
-const OWNED_OPTIONS: [&str; 8] = [
+const OWNED_OPTIONS: [&str; 6] = [
     "--human-sources-manifest",
     "/unused/manifest.json",
-    "--human-credentials-envelope",
-    "/unused/technical-credentials.json",
     "--tenants-file",
     "/unused/tenants.json",
     "--human-control-config-revision",
@@ -750,7 +748,7 @@ const OWNED_OPTIONS: [&str; 8] = [
 
 fn offline(fixture: &NativeFixture, arguments: &[&str]) -> (i32, serde_json::Value, f64) {
     use clap::Parser;
-    let opener = |_: &super::cli::OwnedSourceArgs, _: u64| Ok(fixture.owned_request().0);
+    let opener = |_: &super::cli::OwnedSourceArgs, _: u64| Ok(fixture.owned_request());
     let mut argv = vec![
         "agentsandbox",
         arguments[0],
@@ -826,7 +824,7 @@ fn probe_owned_phases(fixture: &NativeFixture) -> Vec<(&'static str, f64)> {
     use crate::human_authority::startup::HumanOwnedStartupBundle;
     let started = std::time::Instant::now();
     let opened = HumanOwnedStartupBundle::open_native_sqlite_for_maintenance(
-        fixture.owned_request().0,
+        fixture.owned_request(),
         fixture.source("A").source_id,
     );
     let open = started.elapsed().as_secs_f64();
@@ -855,7 +853,7 @@ fn gateway_start_refused_during_a_backup(fixture: &NativeFixture, homes: &Path) 
     let opened = fixture.open();
     let refusal = std::sync::Arc::new(std::sync::Mutex::new(None));
     let observed = std::sync::Arc::clone(&refusal);
-    let request = std::sync::Mutex::new(Some(fixture.owned_request().0));
+    let request = std::sync::Mutex::new(Some(fixture.owned_request()));
     act_at(
         TestPoint::BetweenEpochs,
         move |_: &Store, _: &OwnedEpochs<'_>| {
@@ -1589,7 +1587,7 @@ fn a_tenant_at_its_absolute_cap_no_longer_blocks_the_maintenance_of_another() {
     let mut opened = 0;
     let blocked = loop {
         assert!(opened < 128, "B never reached its absolute cap");
-        match HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0) {
+        match HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request()) {
             Ok(_) => opened += 1,
             Err(error) => break error,
         }
@@ -1608,7 +1606,7 @@ fn a_tenant_at_its_absolute_cap_no_longer_blocks_the_maintenance_of_another() {
         "A {a_before} -> {a_after} after {opened} openings"
     );
     assert!(a_after < 128);
-    let still = HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0)
+    let still = HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request())
         .err()
         .expect("the whole union stays blocked by B");
     assert!(format!("{still:#}").contains("audit capacity"), "{still:#}");
@@ -1640,7 +1638,7 @@ fn a_tenant_at_its_absolute_cap_no_longer_blocks_the_maintenance_of_another() {
 
     // B itself cannot be opened even alone: its opening needs an incarnation.
     let alone = HumanOwnedStartupBundle::open_native_sqlite_for_maintenance(
-        fixture.owned_request().0,
+        fixture.owned_request(),
         fixture.source("B").source_id,
     )
     .err()

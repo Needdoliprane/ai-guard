@@ -38,7 +38,7 @@ impl Bundle for HumanOwnedStartupBundle {
 /// startup receipt or releases a retained old epoch.
 fn restart<O>(fixture: &NativeFixture, opened: O) -> HumanOwnedStartupBundle {
     drop(opened);
-    HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request().0).unwrap()
+    HumanOwnedStartupBundle::open_native_sqlite(fixture.owned_request()).unwrap()
 }
 
 const OLD: &str = "synthetic-owned-rotation-old-bearer-000000000000";
@@ -530,10 +530,8 @@ async fn reserved_reconciliation_authenticates_before_body_and_publishes_real_sc
         previous: None,
     };
     rotate(&bundle, &grant);
-    // Reopen with the exact gateway credentials and their redaction, as the
-    // gateway does before retaining the Stores.
     drop(bundle);
-    let (bundle, credentials, tokens) = fixture.owned_startup();
+    let bundle = fixture.owned_startup();
     let database = source(&bundle).descriptor().storage_binding.path();
     let events = || {
         rusqlite::Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -545,8 +543,6 @@ async fn reserved_reconciliation_authenticates_before_body_and_publishes_real_sc
     };
     let state = crate::api::GatewayState::for_owned_human_sources(
         bundle,
-        credentials,
-        tokens,
         crate::policy::Policy::default(),
         None,
         Redactor::new(vec![]),

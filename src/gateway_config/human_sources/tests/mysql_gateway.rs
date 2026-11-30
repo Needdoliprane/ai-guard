@@ -327,15 +327,10 @@ impl Installation {
         })
     }
 
-    fn resolve(
-        &self,
-        envelope: Option<&Path>,
-        oidc: Option<&Path>,
-    ) -> Result<ResolvedOwnedSources> {
+    fn resolve(&self, oidc: Option<&Path>) -> Result<ResolvedOwnedSources> {
         let tenants = load_owned_tenants(&self.registry)?;
         resolve_owned_gateway_sources(
             &self.manifest,
-            envelope,
             &self.registry,
             oidc,
             &tenants,
@@ -347,11 +342,9 @@ impl Installation {
     }
 
     fn open(&self) -> Result<GatewayState> {
-        let opened = self.resolve(None, None)?.open_owned_gateway(false)?;
-        GatewayState::for_owned_human_sources_with_mysql(
+        let opened = self.resolve(None)?.open_owned_gateway(false)?;
+        GatewayState::for_owned_human_sources(
             opened.bundle,
-            opened.credentials,
-            Vec::new(),
             Policy::default(),
             None,
             Redactor::new(Vec::new()),
@@ -450,7 +443,7 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
             d.storage_binding.port += 1
         })?;
         let refusal = mismatched
-            .resolve(None, None)
+            .resolve(None)
             .err()
             .context("a closure naming another port must be refused")?;
         ensure!(
@@ -459,21 +452,11 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
             "a registry and closure mismatch must be StorageBindingMismatch"
         );
         let installation = Installation::new(&config, &base, profile, ids, &anchor, false, |_| {})?;
-        let envelope = installation._root.path().join("envelope.json");
-        private_write(&envelope, b"{}")?;
+        let oidc = installation._root.path().join("oidc.json");
+        private_write(&oidc, b"{}")?;
         ensure!(
             installation
-                .resolve(Some(&envelope), None)
-                .err()
-                .is_some_and(
-                    |error| error.downcast_ref::<OwnedEnvelopeSelectionRefused>()
-                        == Some(&OwnedEnvelopeSelectionRefused::AbsentForMysqlOnlyUnion)
-                ),
-            "an envelope must be refused for a union of MySQL tenants only"
-        );
-        ensure!(
-            installation
-                .resolve(None, Some(&envelope))
+                .resolve(Some(&oidc))
                 .err()
                 .is_some_and(|error| error.is::<OwnedMysqlOidcUnavailable>()),
             "owned OIDC must be refused with a MySQL tenant"
@@ -482,9 +465,9 @@ async fn owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_
         ensure!(
             load_owned_tenants(&with_keys.registry)
                 .err()
-                .is_some_and(|error| error
-                    .is::<crate::gateway_config::MysqlOwnedTechnicalCredentialRefused>(
-                )),
+                .is_some_and(
+                    |error| error.is::<crate::gateway_config::OwnedTechnicalCredentialRefused>()
+                ),
             "runner/viewer key files must be refused for an owned MySQL tenant"
         );
         ensure!(
@@ -673,10 +656,9 @@ async fn owned_gateway_opens_a_mixed_union_of_a_sqlite_and_a_mysql_tenant() -> R
     };
     let before = sqlite_incarnations()?;
 
-    let redactor = Redactor::new(crate::gateway_config::technical_secrets(&tenants));
+    let redactor = Redactor::new(Vec::new());
     let opened = resolve_owned_gateway_sources(
         &manifest,
-        Some(&installation.envelope),
         &registry_path,
         None,
         &tenants,
@@ -686,27 +668,8 @@ async fn owned_gateway_opens_a_mixed_union_of_a_sqlite_and_a_mysql_tenant() -> R
         redactor.clone(),
     )?
     .open_owned_gateway(false)?;
-    let tokens = tenants
-        .iter()
-        .filter_map(|tenant| {
-            tenant.technical.as_ref().map(|technical| {
-                (
-                    tenant.tenant_id.clone(),
-                    technical.runner_token.clone(),
-                    technical.viewer_token.clone(),
-                )
-            })
-        })
-        .collect::<Vec<_>>();
-    ensure!(tokens.len() == 1 && opened.credentials.is_some());
-    let state = GatewayState::for_owned_human_sources_with_mysql(
-        opened.bundle,
-        opened.credentials,
-        tokens,
-        Policy::default(),
-        None,
-        redactor,
-    )?;
+    let state =
+        GatewayState::for_owned_human_sources(opened.bundle, Policy::default(), None, redactor)?;
     let (seq, kind) = head(&mut admin_conn, &profile.database).await?;
     ensure!(
         seq == 6 && kind == "control.review_authority.incarnation",
