@@ -111,8 +111,18 @@ async fn export_refuses_a_fifo_checkpoint_without_blocking_or_contacting_runtime
     let record = config.join("sessions").join(format!("{session}.json"));
     let name = std::ffi::CString::new(record.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let record_check = record.clone();
+    let open_result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            agentsandbox::control_fs::PrivateFile::open(&record_check, 4096)
+        }),
+    )
+    .await
+    .expect("private file opener blocked on FIFO")
+    .unwrap();
     assert!(
-        agentsandbox::control_fs::PrivateFile::open(&record, 4096).is_err(),
+        open_result.is_err(),
         "private file opener must reject a FIFO without blocking"
     );
     let output = tokio::time::timeout(

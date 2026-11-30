@@ -805,12 +805,17 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                 "gateway and dashboard ports must be distinct"
             );
             if !initialize_new {
-                let existing = crate::control_fs::Directory::open_existing(&crate::control_fs::absolute_path(&config_dir)?)
-                    .context("native configuration unavailable; choose an existing installation or explicitly initialize a new one")?;
-                let secrets = existing.open_existing_child("secrets")?;
-                for role in ["runner", "viewer"] {
-                    secrets.read_private_file(role, 514)?;
-                }
+                let existing = crate::control_fs::Directory::open_existing(
+                    &crate::control_fs::absolute_path(&config_dir)?,
+                )
+                .context(
+                    "native configuration unavailable; choose an existing installation or explicitly initialize a new one",
+                )?;
+                let native = existing.open_existing_child("native-local").context(
+                    "no native installation has been prepared for this configuration; use up --initialize-new --initial-operator-name NAME --initial-operator-organization ORGANIZATION on a new project and volume",
+                )?;
+                native.read_private_file("request.json", 4096)?;
+                native.read_private_file("credential", 128)?;
             }
             let create = if initialize_new {
                 Some((

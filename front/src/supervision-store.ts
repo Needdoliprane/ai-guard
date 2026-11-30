@@ -402,7 +402,7 @@ export class SupervisionStore {
     this.#generation++; this.#abort.abort(); this.#detailAbort.abort(); this.#detailRequest++;
     this.#cancelTimer(); this.#workerCursor = null; this.#resourceCursor = null;
     const access = this.#state.access;
-    this.#state = { access, workers: workerSource(access), brokers: source(access.brokers), resources: source(access.resources),
+    this.#state = { access, workers: workerSource(access), brokers: brokerSource(access), resources: source(access.resources),
       session: null, cadence: this.#state.cadence, autoPaused: "", closed: true };
   }
 }

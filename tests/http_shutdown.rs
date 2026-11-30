@@ -181,17 +181,40 @@ async fn start_dashboard(dir: &tempfile::TempDir, gateway: SocketAddr) -> Servic
     }
 }
 
+/// Retry transient HTTP 503 caused by zero-wait owned Store contention when
+/// an already-open SSE stream poll briefly holds the tenant SQLite lock.
+async fn send_owned_retry(
+    label: &str,
+    mut build: impl FnMut() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let response = tokio::time::timeout(Duration::from_secs(4), build().send())
+            .await
+            .map_err(|_| format!("{label} timed out"))?
+            .map_err(|error| format!("{label} failed: {error}"))?;
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            continue;
+        }
+        return Ok(response);
+    }
+}
+
 async fn resolve_admin_context(http: &reqwest::Client, address: SocketAddr, token: &str) -> String {
-    let response = tokio::time::timeout(
-        Duration::from_secs(4),
-        http.get(format!("http://{address}/api/v1/human/identity"))
-            .bearer_auth(token)
-            .send(),
-    )
+    let url = format!("http://{address}/api/v1/human/identity");
+    let response = send_owned_retry("human identity request", || {
+        http.get(&url).bearer_auth(token)
+    })
     .await
-    .expect("human identity request timed out")
-    .expect("human identity request failed");
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    .expect("human identity request");
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        let body = response.text().await.unwrap_or_default();
+        panic!("human identity on {address} returned {status}: {body}");
+    }
     let identity: Value = response.json().await.expect("human identity JSON");
     identity["contexts"]
         .as_array()
@@ -209,38 +232,39 @@ async fn open_sse(
     token: &str,
 ) -> (reqwest::Response, String) {
     let context = resolve_admin_context(http, address, token).await;
-    let recent = tokio::time::timeout(
-        Duration::from_secs(4),
-        http.get(format!(
-            "http://{address}/api/v1/human/events/recent?view=metadata&limit=10"
-        ))
-        .bearer_auth(token)
-        .header("x-aiguard-context", &context)
-        .send(),
-    )
+    let recent_url = format!("http://{address}/api/v1/human/events/recent?view=metadata&limit=10");
+    let recent = send_owned_retry("recent events request", || {
+        http.get(&recent_url)
+            .bearer_auth(token)
+            .header("x-aiguard-context", &context)
+    })
     .await
-    .expect("recent events request timed out")
-    .expect("recent events request failed");
-    assert_eq!(recent.status(), reqwest::StatusCode::OK);
+    .expect("recent events request");
+    let status = recent.status();
+    if status != reqwest::StatusCode::OK {
+        let body = recent.text().await.unwrap_or_default();
+        panic!("recent events on {address} returned {status}: {body}");
+    }
     let page: Value = recent.json().await.expect("recent events JSON");
     let live_cursor = page["live_cursor"]
         .as_str()
         .expect("recent events live_cursor")
         .to_owned();
 
-    let response = tokio::time::timeout(
-        Duration::from_secs(4),
-        http.get(format!(
-            "http://{address}/api/v1/human/stream?view=metadata&limit=10&cursor={live_cursor}"
-        ))
-        .bearer_auth(token)
-        .header("x-aiguard-context", &context)
-        .send(),
-    )
+    let stream_url =
+        format!("http://{address}/api/v1/human/stream?view=metadata&limit=10&cursor={live_cursor}");
+    let response = send_owned_retry("SSE request", || {
+        http.get(&stream_url)
+            .bearer_auth(token)
+            .header("x-aiguard-context", &context)
+    })
     .await
-    .expect("SSE response headers timed out")
-    .expect("SSE request failed");
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    .expect("SSE request");
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        let body = response.text().await.unwrap_or_default();
+        panic!("SSE stream on {address} returned {status}: {body}");
+    }
     assert!(
         response
             .headers()
@@ -277,21 +301,17 @@ async fn append_event(
     token: &str,
     context: &str,
 ) -> Result<u64, String> {
-    let response = tokio::time::timeout(
-        Duration::from_secs(3),
-        http.get(format!("http://{address}/api/v1/human/admin/integrity"))
+    let url = format!("http://{address}/api/v1/human/admin/integrity");
+    let response = send_owned_retry("integrity audit call", || {
+        http.get(&url)
             .bearer_auth(token)
             .header("x-aiguard-context", context)
-            .send(),
-    )
-    .await
-    .map_err(|_| "request timed out after 3s".to_owned())?
-    .map_err(|error| format!("request failed: {error}"))?;
+    })
+    .await?;
     if !response.status().is_success() {
-        return Err(format!(
-            "integrity audit call returned {}",
-            response.status()
-        ));
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!("integrity audit call returned {status}: {body}"));
     }
     let body: Value = response
         .json()

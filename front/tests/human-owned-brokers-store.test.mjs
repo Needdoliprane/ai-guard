@@ -244,5 +244,8 @@ test("owned: un profil broker_registry indisponible n’émet aucune requête et
     assert.equal(store.state.brokers.phase, "unavailable"); assert.equal(store.state.brokers.value, null);
     assert.equal(store.state.workers.phase, "unavailable"); assert.equal(store.state.workers.value, null);
     assert.equal(store.state.autoPaused, "not_granted");
+    store.close();
+    assert.equal(store.state.brokers.phase, "unavailable");
+    assert.equal(store.state.workers.phase, "unavailable");
   } finally { store?.close(); client.close(); }
 });

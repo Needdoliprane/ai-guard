@@ -305,7 +305,7 @@ async fn exhausted_unscoped_budget_preserves_healthy_b_when_first_tenant_read_is
                     })
                     .to_vec(),
             },
-            capacity_plan(2, 2, 8), // G13 = genesis/plan2 + unscoped2 + A2 + B8 (2 sessions x (2 records + 2 CLOSE_RECORDS)).
+            capacity_plan(2, 2, 8), // G14 = genesis/plan2 + unscoped2 + A2 + B8 (2 sessions x (2 records + 2 CLOSE_RECORDS)).
             Redactor::new(vec![]),
         )
         .unwrap(),

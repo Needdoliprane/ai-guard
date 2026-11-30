@@ -319,10 +319,15 @@ async fn refused_retention_configuration_stops_the_gateway_before_any_store_exis
     )
     .unwrap();
     std::fs::set_permissions(&exposed_registry, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let (status, _) = exit_of(owned(&exposed_registry)).await;
+    let (status, stderr) = exit_of(owned(&exposed_registry)).await;
     assert!(
         !status.success(),
         "a registry file readable by others was accepted"
+    );
+    assert!(
+        stderr.contains("Owned human tenant configuration invalid")
+            && !stderr.contains("Owned human startup refused"),
+        "expected refusal in load_owned_tenants before manifest open, got: {stderr}"
     );
     assert!(!data.exists());
 
@@ -342,8 +347,13 @@ async fn refused_retention_configuration_stops_the_gateway_before_any_store_exis
         })
         .to_string(),
     );
-    let (status, _) = exit_of(owned(&unknown_registry)).await;
+    let (status, stderr) = exit_of(owned(&unknown_registry)).await;
     assert!(!status.success(), "an unknown retention field was ignored");
+    assert!(
+        stderr.contains("Owned human tenant configuration invalid")
+            && !stderr.contains("Owned human startup refused"),
+        "expected refusal in load_owned_tenants before manifest open, got: {stderr}"
+    );
     assert!(!data.exists());
 
     // The local option and the registry are exclusive sources.

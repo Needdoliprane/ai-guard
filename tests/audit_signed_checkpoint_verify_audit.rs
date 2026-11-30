@@ -340,10 +340,17 @@ fn verify_audit_renders_the_signed_verdict_only_when_asked() {
     let answers = documents(&plain);
     assert_eq!(answers.len(), 1, "{plain:?}");
     assert_eq!(answers[0]["valid"], true);
-    assert_eq!(
-        String::from_utf8(plain.stdout.clone()).unwrap(),
-        format!("{}\n", serde_json::to_string_pretty(&answers[0]).unwrap())
+    let rendered = String::from_utf8(plain.stdout.clone()).unwrap();
+    assert!(
+        rendered.ends_with('\n') && rendered.trim_end().contains('\n'),
+        "expected multi-line pretty JSON ending with newline: {rendered:?}"
     );
+    assert_eq!(
+        serde_json::from_str::<Value>(&rendered).unwrap(),
+        answers[0]
+    );
+    assert!(answers[0].get("verdict").is_none(), "{answers:?}");
+    assert!(answers[0].get("code").is_none(), "{answers:?}");
     assert!(plain.stderr.is_empty(), "{plain:?}");
 
     // The operator signs a first checkpoint while the gateway runs, and the

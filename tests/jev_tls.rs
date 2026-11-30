@@ -366,7 +366,6 @@ async fn gateway_ca_errors_precede_credential_opens_and_do_not_create_audit() {
     let temp = support::private_tempdir();
     let ca = temp.path().join("invalid.pem");
     std::fs::write(&ca, b"not a certificate").unwrap();
-    let audit = temp.path().join("never-created.sqlite");
     let tenants = temp.path().join("tenants-fifo");
     let encoded = std::ffi::CString::new(tenants.as_os_str().as_encoded_bytes()).unwrap();
     // Opening this fixture as a normal tenant registry would fail or block. The
@@ -443,7 +442,15 @@ async fn gateway_ca_errors_precede_credential_opens_and_do_not_create_audit() {
             }),
             "expected preflight error, not unknown CLI option or registry failure: {diagnostic}"
         );
-        assert!(!audit.exists());
+        let sqlite_files: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("sqlite"))
+            .collect();
+        assert!(
+            sqlite_files.is_empty(),
+            "unexpected SQLite database files created: {sqlite_files:?}"
+        );
     }
 }
 
