@@ -97,6 +97,7 @@ struct BrowserTransaction {
     operation_id: Uuid,
     session_id: Uuid,
     created: Instant,
+    admission_order: u64,
 }
 struct NativeIntent {
     session_id: Uuid,
@@ -107,6 +108,7 @@ struct NativeIntent {
     action: Action,
     previous: Option<SessionBinding>,
     created: Instant,
+    admission_order: u64,
     native_close: Option<gateway::NativeCloseChoice>,
     // Preserve the same operation's accounting even if its Session disappears.
     registry_tenant: Option<RegistryTenantKey>,
@@ -147,6 +149,7 @@ struct Registry {
     exchanging: HashMap<[u8; 32], ExchangeMarker>,
     sessions: HashMap<String, Session>,
     native: HashMap<Uuid, NativeIntent>,
+    next_anonymous_order: u64,
     rate: Option<gateway::StartWindow>,
     tenant_limits: Option<RegistryTenantLimits>,
     /// Owned closes not yet recorded in Auth5: logouts, registered when access
@@ -330,6 +333,9 @@ impl OidcGateway {
             crate::oidc::OidcTransportModeV1::HttpsOnly => "https_only",
             crate::oidc::OidcTransportModeV1::IsolatedDemoHttp { .. } => "isolated_demo_http",
         }
+    }
+    pub(super) fn secure_cookie(&self) -> bool {
+        secure_cookie_origin(&self.config.web_origin)
     }
     pub fn new(
         config: OidcGatewayConfigV1,
@@ -673,16 +679,18 @@ fn status_sync(State(state): State<GatewayState>, headers: HeaderMap) -> ApiResu
         if state.owned_human.is_none() {
             gateway::reap(oidc, &mut registry)?;
         }
+        let unverified_anonymous = gateway::unverified_anonymous_count(&registry);
         if registry.transactions.len()
             + registry.deliveries.len()
             + registry.native.len()
             + registry.exchanging.len()
             >= 256
+            && unverified_anonymous == 0
         {
             return Err(capacity());
         }
         drop(registry);
-        correlation_cookie(&headers)?;
+        correlation_cookie(&headers, oidc.secure_cookie())?;
     }
     Ok(Json(body).into_response())
 }
@@ -858,7 +866,38 @@ pub(super) fn invalid_request() -> (StatusCode, Json<Value>) {
         "authenticate",
     )
 }
-pub(super) fn correlation_cookie(headers: &HeaderMap) -> ApiResult<Option<String>> {
+const LOOPBACK_HTTP_COOKIE_NAME: &str = "aiguard_oidc";
+const HOST_HTTPS_COOKIE_NAME: &str = "__Host-aiguard_oidc";
+
+/// Enforce `__Host-` + `Secure` cookies for every origin except explicit
+/// loopback HTTP (dev/test isolation). Unparseable or non-loopback HTTP origins
+/// fail closed to secure `__Host-` mode.
+pub(super) fn secure_cookie_origin(web_origin: &str) -> bool {
+    let Ok(origin) = reqwest::Url::parse(web_origin) else {
+        return true;
+    };
+    let loopback_http = origin.scheme() == "http"
+        && origin
+            .host_str()
+            .and_then(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            })
+            .is_some_and(|ip| ip.is_loopback());
+    !loopback_http
+}
+
+pub(super) fn cookie_name(secure: bool) -> &'static str {
+    if secure {
+        HOST_HTTPS_COOKIE_NAME
+    } else {
+        LOOPBACK_HTTP_COOKIE_NAME
+    }
+}
+
+pub(super) fn correlation_cookie(headers: &HeaderMap, secure: bool) -> ApiResult<Option<String>> {
+    let expected_name = cookie_name(secure);
     let mut found = None;
     for value in headers.get_all(header::COOKIE).iter() {
         if value.as_bytes().len() > 4096 {
@@ -869,7 +908,9 @@ pub(super) fn correlation_cookie(headers: &HeaderMap) -> ApiResult<Option<String
             let Some((name, value)) = pair.trim().split_once('=') else {
                 continue;
             };
-            if name != "aiguard_oidc" {
+            // Match ONLY the exact cookie name for the transport mode: on HTTPS
+            // an unprefixed `aiguard_oidc` shadow cookie is never accepted.
+            if name != expected_name {
                 continue;
             }
             if found.is_some() || !hex_digest(value) {
@@ -887,16 +928,24 @@ fn hex_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn cookie(value: &str, secure: bool, clear: bool) -> String {
-    format!(
-        "aiguard_oidc={value}; Path=/auth/oidc; HttpOnly; SameSite=Lax; Max-Age={}{}",
-        if clear { 0 } else { 300 },
-        if secure { "; Secure" } else { "" }
-    )
+    let max_age = if clear { 0 } else { 300 };
+    if secure {
+        // RFC 6265bis `__Host-` prefix requires `Secure`, `Path=/`, and NO `Domain`.
+        format!(
+            "{HOST_HTTPS_COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}; Secure"
+        )
+    } else {
+        format!(
+            "{LOOPBACK_HTTP_COOKIE_NAME}={value}; Path=/auth/oidc; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+        )
+    }
 }
 pub(super) fn valid_response_cookie(value: &HeaderValue, secure: bool) -> bool {
+    let expected_name = cookie_name(secure);
     value.to_str().is_ok_and(|value| {
         let Some(raw) = value
-            .strip_prefix("aiguard_oidc=")
+            .strip_prefix(expected_name)
+            .and_then(|v| v.strip_prefix('='))
             .and_then(|v| v.split(';').next())
         else {
             return false;

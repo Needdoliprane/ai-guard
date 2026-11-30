@@ -2108,8 +2108,12 @@ async fn dashboard_oidc_proxy(
             call = call.header(name, value);
         }
     }
-    if let Some(cookie) = oidc::correlation_cookie(request.headers())? {
-        call = call.header(header::COOKIE, format!("aiguard_oidc={cookie}"));
+    let secure_cookie = oidc::secure_cookie_origin(enabled);
+    if let Some(cookie) = oidc::correlation_cookie(request.headers(), secure_cookie)? {
+        call = call.header(
+            header::COOKIE,
+            format!("{}={cookie}", oidc::cookie_name(secure_cookie)),
+        );
     }
     let body = tokio::time::timeout(
         Duration::from_secs(5),
@@ -2172,9 +2176,7 @@ async fn dashboard_oidc_proxy(
     }
     let mut cookies = headers.get_all(header::SET_COOKIE).iter();
     if let Some(cookie) = cookies.next() {
-        if cookies.next().is_some()
-            || !oidc::valid_response_cookie(cookie, enabled.starts_with("https://"))
-        {
+        if cookies.next().is_some() || !oidc::valid_response_cookie(cookie, secure_cookie) {
             return Err(oidc::invalid_request());
         }
         response

@@ -205,7 +205,10 @@ async fn forward(State(state): State<ControlRelay>, request: Request) -> Respons
     if request.uri().to_string().len() > MAX_URI {
         return failure(StatusCode::URI_TOO_LONG, "URI trop longue.");
     }
-    if request.uri().scheme().is_some() || request.uri().authority().is_some() {
+    if request.uri().scheme().is_some()
+        || request.uri().authority().is_some()
+        || !super::valid_ingress_path(request.uri().path())
+    {
         return failure(StatusCode::BAD_REQUEST, "Cible de contrôle invalide.");
     }
     let query = match control_query(
@@ -272,6 +275,9 @@ async fn forward(State(state): State<ControlRelay>, request: Request) -> Respons
     }
     let mut destination = state.origin.clone();
     destination.set_path(request.uri().path());
+    if destination.origin() != state.origin.origin() || destination.path() != request.uri().path() {
+        return failure(StatusCode::BAD_REQUEST, "Cible de contrôle invalide.");
+    }
     destination.set_query(query.encoded().as_deref());
     let method = request.method().clone();
     let worker_inbox =

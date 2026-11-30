@@ -529,6 +529,22 @@ impl VerifiedHuman {
         }
     }
 }
+fn identity_config_unavailable() -> (StatusCode, Json<Value>) {
+    failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "identity_unavailable",
+        "Identity configuration is unavailable.",
+        "contact_operator",
+    )
+}
+fn not_local_human_credential() -> (StatusCode, Json<Value>) {
+    failure(
+        StatusCode::UNAUTHORIZED,
+        "credential_invalid",
+        "The credential is not a local human credential.",
+        "authenticate",
+    )
+}
 impl VerifiedHuman {
     fn owned_bearer(parts: &Parts) -> OwnedBearer {
         if parts
@@ -541,10 +557,30 @@ impl VerifiedHuman {
             OwnedBearer::LocalOnly
         }
     }
+    fn preflight_owned_local_bearer(state: &GatewayState, headers: &HeaderMap) -> ApiResult<()> {
+        let Some(owned) = &state.owned_human else {
+            return Ok(());
+        };
+        if !state.valid_credentials {
+            return Err(identity_config_unavailable());
+        }
+        let Some(token) = super::oidc::human_bearer(headers) else {
+            return Ok(());
+        };
+        if !crate::identity::local_credential_format(token) {
+            return Ok(());
+        }
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        if owned.source(&digest)?.is_none() {
+            return Err(not_local_human_credential());
+        }
+        Ok(())
+    }
     pub(super) async fn from_request_parts_for_writer(
         parts: &mut Parts,
         state: &GatewayState,
     ) -> ApiResult<Self> {
+        Self::preflight_owned_local_bearer(state, &parts.headers)?;
         let headers = parts.headers.clone();
         let bearer = Self::owned_bearer(parts);
         state
@@ -564,6 +600,7 @@ impl FromRequestParts<GatewayState> for VerifiedWriterHuman {
 impl FromRequestParts<GatewayState> for VerifiedHuman {
     type Rejection = (StatusCode, Json<Value>);
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
+        Self::preflight_owned_local_bearer(state, &parts.headers)?;
         let headers = parts.headers.clone();
         let bearer = Self::owned_bearer(parts);
         state
@@ -614,12 +651,7 @@ fn authenticate_request(
     wait_for_busy: bool,
 ) -> ApiResult<VerifiedHuman> {
     if !state.valid_credentials {
-        return Err(failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "identity_unavailable",
-            "Identity configuration is unavailable.",
-            "contact_operator",
-        ));
+        return Err(identity_config_unavailable());
     }
     let token = super::oidc::human_bearer(headers).ok_or_else(|| {
         failure(
@@ -645,14 +677,9 @@ fn authenticate_request(
             return authenticate_oidc(state, token);
         }
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        let source = owned.source(&digest)?.ok_or_else(|| {
-            failure(
-                StatusCode::UNAUTHORIZED,
-                "credential_invalid",
-                "The credential is not a local human credential.",
-                "authenticate",
-            )
-        })?;
+        let source = owned
+            .source(&digest)?
+            .ok_or_else(not_local_human_credential)?;
         let usage = owned.admit()?;
         let store = state.tenants[source].store.sqlite_api()?;
         let credential = if wait_for_busy {
@@ -2755,5 +2782,144 @@ mod admission_tests {
             "context A bypassed the source B admission during revalidation; status={status}"
         );
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn unknown_owned_local_bearer_fast_rejects_without_blocking_identity_or_discovery_slots() {
+        use tower::ServiceExt;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_fixture, state) = crate::api::human_sources::tests::fixture();
+            assert!(state.owned_human.is_some());
+            let observers: Vec<_> = state
+                .tenants
+                .iter()
+                .map(|tenant| observe(tenant.store.sqlite_api().unwrap()))
+                .collect();
+
+            // Exhaust EVERY shared discovery slot so any path calling `blocking_identity`
+            // would immediately fail with 429 capacity_exhausted.
+            let mut held_discovery = Vec::new();
+            while let Ok(permit) = state.io.admit(store_io::Lane::Discovery, false) {
+                held_discovery.push(permit);
+            }
+            assert!(!held_discovery.is_empty());
+            assert_eq!(
+                state
+                    .io
+                    .admit(store_io::Lane::Discovery, false)
+                    .err()
+                    .unwrap()
+                    .0,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+
+            // Also park the sole blocking thread to prove zero spawn_blocking use.
+            let (ready, ready_rx) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            ready_rx.recv().unwrap();
+
+            let unknown_token = crate::identity::generate_local_credential().unwrap();
+            assert!(crate::identity::local_credential_format(&unknown_token));
+
+            let (mut read_parts, _) = Request::builder()
+                .uri("/api/v1/human/identity")
+                .header(header::AUTHORIZATION, format!("Bearer {unknown_token}"))
+                .body(Body::empty())
+                .unwrap()
+                .into_parts();
+            let read_err = tokio::time::timeout(
+                Duration::from_secs(2),
+                VerifiedHuman::from_request_parts(&mut read_parts, &state),
+            )
+            .await
+            .expect("unknown local bearer must not wait on blocked thread pool")
+            .err()
+            .expect("unknown local bearer must be rejected");
+            assert_eq!(read_err.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(read_err.1.0["error"]["code"], "credential_invalid");
+            assert_eq!(read_err.1.0["error"]["retry_action"], "authenticate");
+            assert!(!read_err.1.0.to_string().contains(&unknown_token));
+
+            let (mut write_parts, _) = Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/api/v1/human/owned/admin/grants")
+                .header(header::AUTHORIZATION, format!("Bearer {unknown_token}"))
+                .body(Body::empty())
+                .unwrap()
+                .into_parts();
+            let write_err = tokio::time::timeout(
+                Duration::from_secs(2),
+                VerifiedHuman::from_request_parts_for_writer(&mut write_parts, &state),
+            )
+            .await
+            .expect("writer unknown local bearer must not wait on blocked thread pool")
+            .err()
+            .expect("writer unknown local bearer must be rejected");
+            assert_eq!(write_err.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(write_err.1.0["error"]["code"], "credential_invalid");
+
+            let router = gateway_router(state.clone());
+            let http_response = tokio::time::timeout(
+                Duration::from_secs(2),
+                router.oneshot(
+                    Request::get("/api/v1/human/identity")
+                        .header(header::AUTHORIZATION, format!("Bearer {unknown_token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            )
+            .await
+            .expect("HTTP unknown local bearer must not wait on blocked thread pool")
+            .unwrap();
+            assert_eq!(http_response.status(), StatusCode::UNAUTHORIZED);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(http_response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["error"]["code"], "credential_invalid");
+            assert!(!body.to_string().contains(&unknown_token));
+            for observer in &observers {
+                assert!(
+                    observer.try_recv().is_err(),
+                    "fast-rejected unknown local bearer must never open a tenant store"
+                );
+            }
+
+            // Unhealthy owned source still preserves exact 503 identity_unavailable.
+            state.owned_human.as_ref().unwrap().require_rebuild();
+            let (mut unhealthy_parts, _) = Request::builder()
+                .uri("/api/v1/human/identity")
+                .header(header::AUTHORIZATION, format!("Bearer {unknown_token}"))
+                .body(Body::empty())
+                .unwrap()
+                .into_parts();
+            let unhealthy_err = tokio::time::timeout(
+                Duration::from_secs(2),
+                VerifiedHuman::from_request_parts(&mut unhealthy_parts, &state),
+            )
+            .await
+            .expect("unhealthy fast-reject must not block")
+            .err()
+            .expect("unhealthy owned source must refuse");
+            assert_eq!(unhealthy_err.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(unhealthy_err.1.0["error"]["code"], "identity_unavailable");
+
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            drop(held_discovery);
+        });
     }
 }

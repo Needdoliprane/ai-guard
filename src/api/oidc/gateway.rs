@@ -468,25 +468,115 @@ fn next_window(
     Ok(window)
 }
 
-fn reserve_anonymous(oidc: &OidcGateway, registry: &mut Registry) -> ApiResult<()> {
-    let anonymous = anonymous_slots(registry);
-    let native = native_owners(registry).count();
-    let new_sessions = registry.sessions.len()
+enum UnverifiedAnonymousKey {
+    Transaction([u8; 32]),
+    NativeLogin(Uuid),
+}
+
+pub(super) fn unverified_anonymous_count(registry: &Registry) -> usize {
+    registry.transactions.len()
+        + registry
+            .native
+            .values()
+            .filter(|intent| intent.previous.is_none() && intent.intention.is_none())
+            .count()
+}
+
+fn pending_new_sessions(registry: &Registry) -> usize {
+    registry.sessions.len()
         + registry.transactions.len()
         + registry.exchanging.len()
         + registry
             .native
             .values()
             .filter(|intent| intent.previous.is_none())
-            .count();
-    if anonymous >= ANONYMOUS_START_SLOTS
-        || anonymous + native >= VOLATILE_START_SLOTS
-        || new_sessions >= REGISTRY_SESSION_CAPACITY
+            .count()
+}
+
+/// Evict the single oldest unverified anonymous pending start (`transactions`
+/// or `native` with `previous = None` and `intention = None`). Authenticated
+/// refreshes (`previous = Some(...)`), in-flight exchanges (`exchanging`),
+/// completed deliveries (`deliveries`) and admitted sessions are strictly
+/// immune from anonymous eviction.
+fn evict_oldest_unverified_anonymous(registry: &mut Registry) -> bool {
+    let oldest_tx = registry
+        .transactions
+        .iter()
+        .min_by_key(|(_, entry)| (entry.created, entry.admission_order))
+        .map(|(key, entry)| {
+            (
+                (entry.created, entry.admission_order),
+                UnverifiedAnonymousKey::Transaction(*key),
+            )
+        });
+    let oldest_native = registry
+        .native
+        .iter()
+        .filter(|(_, entry)| entry.previous.is_none() && entry.intention.is_none())
+        .min_by_key(|(_, entry)| (entry.created, entry.admission_order))
+        .map(|(key, entry)| {
+            (
+                (entry.created, entry.admission_order),
+                UnverifiedAnonymousKey::NativeLogin(*key),
+            )
+        });
+    let target = match (oldest_tx, oldest_native) {
+        (Some((tx_age, tx_key)), Some((native_age, native_key))) => {
+            if tx_age <= native_age {
+                Some(tx_key)
+            } else {
+                Some(native_key)
+            }
+        }
+        (Some((_, key)), None) | (None, Some((_, key))) => Some(key),
+        (None, None) => None,
+    };
+    match target {
+        Some(UnverifiedAnonymousKey::Transaction(key)) => {
+            registry.transactions.remove(&key).is_some()
+        }
+        Some(UnverifiedAnonymousKey::NativeLogin(key)) => registry.native.remove(&key).is_some(),
+        None => false,
+    }
+}
+
+fn reserve_anonymous(oidc: &OidcGateway, registry: &mut Registry) -> ApiResult<u64> {
+    let anonymous = anonymous_slots(registry);
+    let native = native_owners(registry).count();
+    let unverified_anonymous = unverified_anonymous_count(registry);
+    let new_sessions = pending_new_sessions(registry);
+    let needed = (anonymous + 1)
+        .saturating_sub(ANONYMOUS_START_SLOTS)
+        .max((anonymous + native + 1).saturating_sub(VOLATILE_START_SLOTS))
+        .max((new_sessions + 1).saturating_sub(REGISTRY_SESSION_CAPACITY));
+    // Fail closed when non-evictable entries (verified deliveries, in-flight
+    // exchanges, authenticated refreshes or admitted sessions) occupy the bound.
+    if needed > unverified_anonymous {
+        return Err(capacity());
+    }
+    // Enforce the anonymous start rate limit BEFORE evicting any pending entry,
+    // so rate-limited callers cannot churn legitimate in-flight logins.
+    let rate = next_window(registry, None, None, oidc.admission_now())?;
+    let order = registry
+        .next_anonymous_order
+        .checked_add(1)
+        .ok_or_else(audit_unavailable)?;
+    for _ in 0..needed {
+        if !evict_oldest_unverified_anonymous(registry) {
+            return Err(capacity());
+        }
+    }
+    let remaining_anonymous = anonymous_slots(registry);
+    let remaining_new_sessions = pending_new_sessions(registry);
+    if remaining_anonymous >= ANONYMOUS_START_SLOTS
+        || remaining_anonymous + native >= VOLATILE_START_SLOTS
+        || remaining_new_sessions >= REGISTRY_SESSION_CAPACITY
     {
         return Err(capacity());
     }
-    registry.rate = Some(next_window(registry, None, None, oidc.admission_now())?);
-    Ok(())
+    registry.rate = Some(rate);
+    registry.next_anonymous_order = order;
+    Ok(order)
 }
 
 struct NativeStart {
@@ -1775,7 +1865,7 @@ pub(super) async fn start(
 ) -> ApiResult<Response> {
     let oidc = configured(&state)?;
     web(&oidc, request.headers())?;
-    correlation_cookie(request.headers())?;
+    correlation_cookie(request.headers(), oidc.secure_cookie())?;
     let body: Version = json_body(request).await?;
     if body.version != 1 {
         return Err(invalid_request());
@@ -1801,7 +1891,7 @@ pub(super) async fn start(
             {
                 return Err(conflict());
             }
-            reserve_anonymous(&oidc, &mut registry)?;
+            let admission_order = reserve_anonymous(&oidc, &mut registry)?;
             // A caller-created correlation cookie is ignored and replaced.
             // The durable intention is created only by install after verification.
             registry.transactions.insert(
@@ -1814,6 +1904,7 @@ pub(super) async fn start(
                     operation_id: operation,
                     session_id: session,
                     created: Instant::now(),
+                    admission_order,
                 },
             );
             Ok((fresh_cookie, correlation_token, key))
@@ -1867,12 +1958,8 @@ pub(super) async fn start(
                     .into_response();
                     response.headers_mut().insert(
                         header::SET_COOKIE,
-                        HeaderValue::from_str(&cookie(
-                            &fresh_cookie,
-                            oidc.config.web_origin.starts_with("https://"),
-                            false,
-                        ))
-                        .map_err(|_| invalid_request())?,
+                        HeaderValue::from_str(&cookie(&fresh_cookie, oidc.secure_cookie(), false))
+                            .map_err(|_| invalid_request())?,
                     );
                     Ok(response)
                 }
@@ -1896,7 +1983,8 @@ pub(super) async fn callback(
     request: Request,
 ) -> ApiResult<Response> {
     let oidc = configured(&state)?;
-    let correlation = correlation_cookie(request.headers())?.ok_or_else(invalid_request)?;
+    let correlation =
+        correlation_cookie(request.headers(), oidc.secure_cookie())?.ok_or_else(invalid_request)?;
     let key = raw_digest(&correlation);
     let query = request
         .uri()
@@ -2061,7 +2149,8 @@ pub(super) async fn tokens(
 ) -> ApiResult<Response> {
     let oidc = configured(&state)?;
     web(&oidc, request.headers())?;
-    let correlation = correlation_cookie(request.headers())?.ok_or_else(invalid_request)?;
+    let correlation =
+        correlation_cookie(request.headers(), oidc.secure_cookie())?.ok_or_else(invalid_request)?;
     let key = raw_digest(&correlation);
     let body: TokensRequest = json_body(request).await?;
     if body.version != 1 || !hex_digest(&body.correlation_token) {
@@ -2107,12 +2196,8 @@ pub(super) async fn tokens(
             };
             response.headers_mut().insert(
                 header::SET_COOKIE,
-                HeaderValue::from_str(&cookie(
-                    "",
-                    oidc.config.web_origin.starts_with("https://"),
-                    true,
-                ))
-                .map_err(|_| invalid_request())?,
+                HeaderValue::from_str(&cookie("", oidc.secure_cookie(), true))
+                    .map_err(|_| invalid_request())?,
             );
             Ok(response)
         })
@@ -2164,7 +2249,7 @@ fn native_intent_sync(
             } else {
                 reap(&oidc, &mut registry)?;
             }
-            reserve_anonymous(&oidc, &mut registry)?;
+            let admission_order = reserve_anonymous(&oidc, &mut registry)?;
             registry.native.insert(
                 intent_id,
                 NativeIntent {
@@ -2174,6 +2259,7 @@ fn native_intent_sync(
                     action: Action::SessionAdmission,
                     previous: None,
                     created: Instant::now(),
+                    admission_order,
                     native_close: None,
                     registry_tenant: None,
                 },
@@ -2246,6 +2332,7 @@ fn native_intent_sync(
                     action: Action::Refresh,
                     previous: Some(previous.binding.clone()),
                     created: previous.created,
+                    admission_order: 0,
                     native_close: None,
                     registry_tenant,
                 },

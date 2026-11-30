@@ -403,11 +403,16 @@ async fn anonymous_web_pressure(fixture: &Fixture) {
                         < Duration::from_secs(oidc.config.provider.limits.pkce_ttl_seconds))
         );
     }
+    reset_start_window(oidc);
     assert_eq!(
         request(&fixture.state, json!({"kind":"login"}), None)
             .await
             .0,
-        StatusCode::TOO_MANY_REQUESTS
+        StatusCode::OK
+    );
+    assert_eq!(
+        anonymous_slots(&oidc.registry.lock().unwrap()),
+        ANONYMOUS_START_SLOTS
     );
 }
 

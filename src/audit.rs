@@ -394,6 +394,7 @@ struct SupervisionOrigin {
     positive_bindings: arc_swap::ArcSwap<metadata::PositiveBindings>,
     invalidated: AtomicBool,
     suspended: AtomicBool,
+    full_revalidation_required: AtomicBool,
 }
 
 // This capability is deliberately outside SQLite and is never serialized.
@@ -436,9 +437,20 @@ pub(crate) struct CheckedTransaction<'a> {
 }
 impl CheckedTransaction<'_> {
     /// An explicit rollback, through the same witness as a drop, reporting a
-    /// failed ROLLBACK.
+    /// failed ROLLBACK and atomically invalidating the retained lease on error.
     fn rollback(mut self) -> anyhow::Result<()> {
-        self.witness.roll_back()
+        let result = self.witness.roll_back();
+        if result.is_err() || !self.connection.is_autocommit() {
+            self.origin.invalidate_storage(&mut self.lease);
+        }
+        result
+    }
+}
+impl Drop for CheckedTransaction<'_> {
+    fn drop(&mut self) {
+        if self.witness.roll_back().is_err() || !self.connection.is_autocommit() {
+            self.origin.invalidate_storage(&mut self.lease);
+        }
     }
 }
 impl<'a> std::ops::Deref for CheckedTransaction<'a> {
@@ -1349,6 +1361,7 @@ impl Store {
             }),
             invalidated: AtomicBool::new(!initial_valid),
             suspended: AtomicBool::new(false),
+            full_revalidation_required: AtomicBool::new(false),
         });
         Self {
             tenant_id: tenant_id.into(),
@@ -1454,10 +1467,20 @@ impl Store {
         })
     }
     fn invalidate_storage(&self, lease: &mut SupervisionLease) {
+        self.validated.invalidate();
         self.unhealthy.store(true, Ordering::Release);
         lease.invalidate();
         self.supervision_lease
             .invalidated
+            .store(true, Ordering::Release);
+    }
+    fn suspend_for_disk_full(&self) {
+        self.validated.invalidate();
+        self.supervision_lease
+            .full_revalidation_required
+            .store(true, Ordering::Release);
+        self.supervision_lease
+            .suspended
             .store(true, Ordering::Release);
     }
     /// Test-only: the permanent integrity latch a storage failure sets.
@@ -1482,6 +1505,11 @@ impl Store {
             self.supervision_lease
                 .suspended
                 .store(true, Ordering::Release);
+        } else if storage::disk_full(error) {
+            // Transient disk-space exhaustion (SQLITE_FULL / ENOSPC) suspends
+            // the origin and discards the cached snapshot so recovery MUST run
+            // full schema, metadata, hash-chain and control revalidation.
+            self.suspend_for_disk_full();
         } else {
             self.invalidate_storage(lease);
         }
@@ -1535,9 +1563,13 @@ impl Store {
         Self::validate_metadata(&tx, &self.tenant_id)?;
         // A transient resource failure leaves the contents as last validated
         // unless another connection or an unchecked change of this one has
-        // touched them; only then does recovery, which may run under an
-        // owned epoch, check the whole chain and every projection again.
-        if !self.validated.matches(&tx)? {
+        // touched them, OR disk-full suspension required full revalidation;
+        // in either case recovery checks the whole chain and every projection.
+        let require_full = self
+            .supervision_lease
+            .full_revalidation_required
+            .load(Ordering::Acquire);
+        if require_full || !self.validated.matches(&tx)? {
             anyhow::ensure!(Self::check_integrity(&tx)?.valid, "audit integrity failure");
             control::validate_after_chain(&tx)?;
         }
@@ -1572,6 +1604,9 @@ impl Store {
             self.validated.publish_changes(checked_changes);
         }
         self.supervision_lease
+            .full_revalidation_required
+            .store(false, Ordering::Release);
+        self.supervision_lease
             .suspended
             .store(false, Ordering::Release);
         Ok(())
@@ -1590,6 +1625,10 @@ impl Store {
         self.require_live_legacy(db)?;
         let mut lease = self.lock_supervision_lease()?;
         let result = (|| {
+            anyhow::ensure!(
+                self.permanently_healthy() && !lease.invalidated,
+                "audit integrity failure is latched; recovery required"
+            );
             self.recover_suspended(db, &mut lease)?;
             self.backing.verify(db)?;
             lease.verify(&self.backing, db)
@@ -1923,6 +1962,17 @@ impl Store {
                 positive_bindings,
             ))
         })();
+        let fail_uncommitted_discarding_validation =
+            |tx: &mut CheckedTransaction<'_>, error: &anyhow::Error| {
+                // Only defer to storage_failure (recoverable suspension on
+                // disk_full, permanent latch otherwise) once clean rollback to
+                // begin_head is verified and the cached validation is discarded.
+                if tx.witness.roll_back_discarding_validation() {
+                    record_failure(&mut tx.lease, error);
+                } else {
+                    self.invalidate_storage(&mut tx.lease);
+                }
+            };
         let (
             next_head,
             namespace,
@@ -1933,7 +1983,11 @@ impl Store {
         ) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                record_failure(&mut tx.lease, &error);
+                if storage::disk_full(&error) {
+                    fail_uncommitted_discarding_validation(&mut tx, &error);
+                } else {
+                    record_failure(&mut tx.lease, &error);
+                }
                 return Err(error);
             }
         };
@@ -1941,19 +1995,11 @@ impl Store {
         // A refusal here rolls back the transaction and discards the prepared
         // capacity snapshot. It says nothing about the Store's integrity.
         check_before_commit(&tx)?;
-        let CheckedTransaction {
-            transaction,
-            connection,
-            mut lease,
-            source_access,
-            operation_class,
-            activate_supervision,
-            mut witness,
-            ..
-        } = tx;
+        let mut committed = false;
         let result = (|| {
-            transaction.commit()?;
-            witness.committed();
+            tx.connection.execute_batch("COMMIT")?;
+            committed = true;
+            tx.witness.committed();
             // Publish only our checked changes, before any fallible check: a
             // later refusal or suspension then recovers without a full check.
             // In particular, do not read and publish a new data_version after
@@ -1968,24 +2014,33 @@ impl Store {
             // A known committed mutation must advance the rollback witness
             // even if its pathname check cannot run. The shared guard still
             // closes all authority; activation and counters remain unpublished.
-            lease.floor = next_head;
-            lease.namespace = namespace;
-            lease.pending_activation = activate_supervision;
+            tx.lease.floor = next_head;
+            tx.lease.namespace = namespace;
+            tx.lease.pending_activation = tx.activate_supervision;
             // COMMIT is known: its floor is already retained even if the epoch
             // expired during COMMIT or the source check now refuses the ACK.
             // Use the exact connection, never a synthetic postcommit tx.
-            review_access::validate_context(self, connection, source_access, operation_class)?;
+            review_access::validate_context(
+                self,
+                tx.connection,
+                tx.source_access,
+                tx.operation_class,
+            )?;
             self.backing.verify_names()?;
             capacity.publish(capacity_prefix);
             // The shared guard still covers this publication, before an ACK or EmitOnce.
-            if std::mem::take(&mut lease.pending_activation) {
-                lease.active = true;
+            if std::mem::take(&mut tx.lease.pending_activation) {
+                tx.lease.active = true;
             }
             Ok(())
         })();
         drop(capacity);
         if let Err(error) = &result {
-            record_failure(&mut lease, error);
+            if !committed {
+                fail_uncommitted_discarding_validation(&mut tx, error);
+            } else {
+                record_failure(&mut tx.lease, error);
+            }
         }
         result
     }
@@ -2337,7 +2392,11 @@ impl Store {
             Ok(())
         })();
         if let Err(error) = mutation {
-            self.unhealthy.store(true, Ordering::Release);
+            if storage::disk_full(&error) {
+                self.suspend_for_disk_full();
+            } else {
+                self.unhealthy.store(true, Ordering::Release);
+            }
             return Err(error);
         }
         Ok(StoredEvent {

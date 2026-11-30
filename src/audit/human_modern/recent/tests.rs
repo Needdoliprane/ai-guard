@@ -248,8 +248,18 @@ fn modern_recent_real_audit_full_rolls_back_restores_713_and_latches_unavailable
                 assert_eq!(snapshot(store), before);
                 assert_eq!(quota(), before_quota);
                 assert_eq!(store.modern_test_human_usage(), usage);
-                assert!(!store.permanently_healthy());
+                assert!(
+                    store.permanently_healthy(),
+                    "transient SQLITE_FULL must suspend recoverably instead of permanently latching"
+                );
                 assert!(!store.healthy());
+                assert!(store.supervision_lease.suspended.load(Ordering::Acquire));
+                assert!(
+                    store
+                        .supervision_lease
+                        .full_revalidation_required
+                        .load(Ordering::Acquire)
+                );
                 failed_state = Some((before, before_quota, usage));
                 break;
             }
@@ -258,19 +268,29 @@ fn modern_recent_real_audit_full_rolls_back_restores_713_and_latches_unavailable
     let (before, before_quota, usage) =
         failed_state.expect("bounded SQLite page cap did not reach a real allocation refusal");
     page_limit.restore().unwrap();
-    assert!(!store.permanently_healthy());
-    let latched = read(&bundle, |store, access| {
+    assert!(store.permanently_healthy());
+    assert!(
+        !store.healthy(),
+        "restoring page capacity alone must not reopen authority before full revalidation"
+    );
+    let checks = crate::audit::content_check_probe::counts();
+    let recovered = read(&bundle, |store, access| {
         store.modern_human_events_recent(access, &scope, &filter(), None, 1, &Redactor::new(vec![]))
     })
-    .err()
     .unwrap();
+    let now = crate::audit::content_check_probe::counts();
     assert!(
-        format!("{latched:#}").contains("audit integrity failure is latched; recovery required"),
-        "expected existing permanent audit latch, got {latched:#}"
+        now[1] - checks[1] >= 1 && now[2] - checks[2] >= 1,
+        "disk-full recovery must execute full chain and control projection revalidation"
     );
-    assert_eq!(snapshot(store), before);
-    assert_eq!(quota(), before_quota);
-    assert_eq!(store.modern_test_human_usage(), usage);
+    assert!(recovered.items.iter().all(|item| item.content.is_none()));
+    assert_eq!(snapshot(store).0, before.0 + 1);
+    assert!(quota() > before_quota);
+    let after_usage = store.modern_test_human_usage();
+    assert_eq!(
+        after_usage["tenant"]["events"].as_u64().unwrap(),
+        usage["tenant"]["events"].as_u64().unwrap() + 1
+    );
     assert_eq!(
         store
             .db
@@ -280,9 +300,12 @@ fn modern_recent_real_audit_full_rolls_back_restores_713_and_latches_unavailable
             .unwrap(),
         713
     );
-    assert!(!store.permanently_healthy());
+    assert!(store.permanently_healthy());
+    assert!(store.healthy());
     assert!(
-        !store.healthy(),
-        "restoring page capacity does not repair the latch"
+        !store
+            .supervision_lease
+            .full_revalidation_required
+            .load(Ordering::Acquire)
     );
 }

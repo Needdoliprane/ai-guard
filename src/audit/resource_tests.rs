@@ -586,3 +586,365 @@ fn identity_substitution_and_poison_stay_permanent_after_resource_suspension() {
     assert!(!store.healthy());
     assert!(store.integrity().is_err());
 }
+
+fn trigger_real_sqlite_full(store: &Store) -> (i64, (i64, String), i64) {
+    let previous: i64 = {
+        let db = store.db.lock().unwrap();
+        let previous: i64 = db
+            .pragma_query_value(None, "max_page_count", |row| row.get(0))
+            .unwrap();
+        let pages: i64 = db
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap();
+        let limit = pages + 1;
+        assert!(previous > limit);
+        db.pragma_update(None, "max_page_count", limit).unwrap();
+        previous
+    };
+    for index in 0..256 {
+        let before_head = audit_head(&store.db.lock().unwrap()).unwrap();
+        let before_quota: i64 = store
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT bytes FROM quota WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        let mut event = Event::new("fixture.sqlite_full");
+        event.data = json!({"index": index, "padding": "p".repeat(128)});
+        match store.append(event) {
+            Ok(_) => continue,
+            Err(error) => {
+                assert!(
+                    storage::disk_full(&error),
+                    "expected typed SQLITE_FULL error, got {error:#}"
+                );
+                assert!(
+                    error.chain().any(|cause| matches!(
+                        cause.downcast_ref::<rusqlite::Error>(),
+                        Some(rusqlite::Error::SqliteFailure(code, _))
+                            if code.code == rusqlite::ErrorCode::DiskFull
+                    )),
+                    "expected rusqlite DiskFull in error chain, got {error:#}"
+                );
+                assert_eq!(audit_head(&store.db.lock().unwrap()).unwrap(), before_head);
+                let after_quota: i64 = store
+                    .db
+                    .lock()
+                    .unwrap()
+                    .query_row("SELECT bytes FROM quota WHERE id=1", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(after_quota, before_quota);
+                return (previous, before_head, before_quota);
+            }
+        }
+    }
+    panic!("bounded SQLite max_page_count did not trigger real SQLITE_FULL within 256 appends");
+}
+
+fn fixture_with_events_budget(max_events: u64) -> (tempfile::TempDir, Store) {
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let store = Store::open(
+        &directory.path().join("audit.sqlite"),
+        Redactor::new(vec![]),
+        max_events,
+    )
+    .unwrap();
+    (directory, store)
+}
+
+#[test]
+fn sqlite_full_and_enospc_suspend_recoverably_and_require_full_revalidation() {
+    // Part 1: real SQLITE_FULL during write/commit suspends recoverably and forces
+    // full schema, metadata, hash-chain and control revalidation even via a sibling.
+    let (_directory, store) = fixture_with_events_budget(1000);
+    let sibling = store.sibling().unwrap();
+    let (previous_limit, before_head, before_quota) = trigger_real_sqlite_full(&store);
+    assert!(
+        !store.healthy() && !sibling.healthy(),
+        "disk-full must suspend the shared supervision origin"
+    );
+    assert!(
+        store.permanently_healthy() && sibling.permanently_healthy(),
+        "transient SQLITE_FULL on rolled-back write must not permanently latch the store"
+    );
+    assert!(store.supervision_lease.suspended.load(Ordering::Acquire));
+    assert!(
+        store
+            .supervision_lease
+            .full_revalidation_required
+            .load(Ordering::Acquire)
+    );
+
+    // Restoring disk space alone does not clear suspension before validated access.
+    store
+        .db
+        .lock()
+        .unwrap()
+        .pragma_update(None, "max_page_count", previous_limit)
+        .unwrap();
+    assert!(!store.healthy() && !sibling.healthy());
+
+    // Recovery via sibling (whose own per-connection snapshot did not change) MUST
+    // still run full hash-chain + control projection revalidation before reopening.
+    let checks = super::content_check_probe::counts();
+    let events = sibling.events(&EventQuery::default()).unwrap();
+    let now = super::content_check_probe::counts();
+    assert!(
+        now[1] - checks[1] >= 1 && now[2] - checks[2] >= 1,
+        "disk-full recovery must not skip full chain/control validation: delta={:?}",
+        [now[1] - checks[1], now[2] - checks[2]]
+    );
+    assert_eq!(events.len() as i64, before_head.0);
+    assert!(store.healthy() && sibling.healthy());
+    assert!(
+        !store
+            .supervision_lease
+            .full_revalidation_required
+            .load(Ordering::Acquire)
+    );
+
+    // Subsequent checked writes commit cleanly on top of the exact rolled-back head.
+    let appended = store
+        .append(Event::new("fixture.after_sqlite_full"))
+        .unwrap();
+    assert_eq!(appended.seq, before_head.0 + 1);
+    let after_quota: i64 = store
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT bytes FROM quota WHERE id=1", [], |r| r.get(0))
+        .unwrap();
+    assert!(after_quota > before_quota);
+    assert!(store.integrity().unwrap().valid);
+
+    // Part 2: typed OS ENOSPC at pre-commit and post-commit storage boundaries also
+    // suspends recoverably and requires full revalidation before reopening.
+    for (operation, nth, committed) in [
+        ("begin_before", 1, false),
+        ("commit_before", 3, false),
+        ("commit_after", 4, true),
+    ] {
+        let (_directory, store) = fixture();
+        let before = store.integrity().unwrap().event_count;
+        let event = Event::new("fixture.enospc_boundary");
+        let calls = fail_names_on(&store, nth, libc::ENOSPC);
+        let error = store
+            .append(event.clone())
+            .expect_err("faulted ENOSPC write must never be acknowledged");
+        assert!(storage::disk_full(&error), "{operation}: {error:#}");
+        assert!(typed_code(&error, libc::ENOSPC), "{operation}: {error:#}");
+        assert!(calls.load(Ordering::SeqCst) >= nth);
+        assert!(
+            !store.healthy(),
+            "{operation}: authority must stay suspended"
+        );
+        assert!(
+            store.permanently_healthy(),
+            "{operation}: typed ENOSPC must remain recoverable"
+        );
+        assert!(
+            store
+                .supervision_lease
+                .full_revalidation_required
+                .load(Ordering::Acquire),
+            "{operation}: ENOSPC must require full revalidation"
+        );
+
+        let checks = super::content_check_probe::counts();
+        let events = store.events(&EventQuery::default()).unwrap();
+        let now = super::content_check_probe::counts();
+        assert!(
+            now[1] - checks[1] >= 1 && now[2] - checks[2] >= 1,
+            "{operation}: ENOSPC recovery skipped full chain/control revalidation"
+        );
+        assert!(store.healthy(), "{operation}: store did not recover");
+        assert_eq!(events.len() as u64, before + u64::from(committed));
+        let stored = store.append(event.clone()).unwrap();
+        assert_eq!(store.append(event).unwrap().seq, stored.seq);
+        assert_eq!(store.integrity().unwrap().event_count, before + 1);
+    }
+}
+
+#[test]
+fn sqlite_full_suspension_permanently_latches_on_tamper_corruption_or_untyped_text() {
+    // Genuine tampering/corruption while suspended after real SQLITE_FULL MUST fail
+    // revalidation and permanently latch the store refused.
+    for mutation in [
+        "UPDATE quota SET bytes=0",
+        "CREATE INDEX unexpected_disk_full_recovery ON events(kind)",
+        "UPDATE events SET hash='tampered'",
+        "UPDATE control_meta SET genesis_hash='tampered'",
+    ] {
+        let (_directory, store) = fixture_with_events_budget(1000);
+        let (previous_limit, _, _) = trigger_real_sqlite_full(&store);
+        assert!(store.permanently_healthy() && !store.healthy());
+        {
+            let db = store.db.lock().unwrap();
+            db.pragma_update(None, "max_page_count", previous_limit)
+                .unwrap();
+            db.execute_batch(mutation).unwrap();
+        }
+        assert!(
+            store.events(&EventQuery::default()).is_err(),
+            "tamper must fail disk-full recovery: {mutation}"
+        );
+        assert!(
+            !store.permanently_healthy() && !store.healthy(),
+            "tamper during disk-full recovery must permanently latch: {mutation}"
+        );
+        let follow_up = store
+            .append(Event::new("fixture.refused_after_disk_full_tamper"))
+            .unwrap_err();
+        assert!(
+            format!("{follow_up:#}")
+                .contains("audit integrity failure is latched; recovery required"),
+            "store must remain permanently latched after tamper ({mutation}): {follow_up:#}"
+        );
+    }
+
+    // Untyped error text mentioning disk full or ENOSPC must NEVER trigger recoverable
+    // suspension; only typed SQLITE_FULL / OS ENOSPC is classified.
+    for fake_message in [
+        "database or disk is full",
+        "No space left on device (os error 28)",
+    ] {
+        let (_directory, store) = fixture();
+        let mut first = true;
+        store.backing.test_hook.set(move || {
+            if std::mem::take(&mut first) {
+                anyhow::bail!("{fake_message}");
+            }
+            Ok(())
+        });
+        let error = store
+            .append(Event::new("fixture.fake_disk_full"))
+            .unwrap_err();
+        assert!(!storage::disk_full(&error));
+        assert!(!store.permanently_healthy() && !store.healthy());
+        assert!(store.integrity().unwrap().valid);
+        assert!(
+            !store.permanently_healthy() && !store.healthy(),
+            "formatted text '{fake_message}' must stay permanently latched"
+        );
+        assert!(
+            store
+                .append(Event::new("fixture.refused_after_fake_disk_full"))
+                .is_err()
+        );
+    }
+}
+
+fn supervised_fixture_with_event() -> (tempfile::TempDir, Store) {
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let store = Store::create_supervised_for_tenant(
+        &directory.path().join("audit.sqlite"),
+        "tenant-a",
+        Redactor::new(vec![]),
+        1000,
+        &directory.path().join("before-v3.sqlite"),
+    )
+    .unwrap();
+    let mut event = Event::new("fixture.supervised_read_seed");
+    event.agent_id = Some("agent-latch-check".into());
+    event.sandbox_id = Some("sandbox-latch-check".into());
+    store.append(event).unwrap();
+    assert!(store.lock_supervision_lease().unwrap().active);
+    assert!(!store.events(&EventQuery::default()).unwrap().is_empty());
+    assert!(!store.entities(false).unwrap().is_empty());
+    assert!(!store.entities(true).unwrap().is_empty());
+    assert!(store.overview().is_ok());
+    (directory, store)
+}
+
+#[test]
+fn rollback_failure_and_permanent_latch_block_reads_and_clear_lease_authority() {
+    // (1) Drop of CheckedTransaction when SQLite remains non-autocommit must
+    // atomically invalidate SupervisionLease (clearing lease.active) and block
+    // every verify_storage read (events/entities/overview) even with !suspended.
+    for explicit_rollback in [false, true] {
+        let (_directory, store) = supervised_fixture_with_event();
+        {
+            let mut db = store.db.lock().unwrap();
+            let mut tx = store.begin_checked(&mut db).unwrap();
+            assert!(tx.lease.active);
+            // Simulate an unrolled-back open transaction when the checked tx
+            // ends (witness no-op while SQLite remains outside autocommit).
+            tx.witness.committed();
+            assert!(!tx.connection.is_autocommit());
+            if explicit_rollback {
+                let _ = tx.rollback();
+            } else {
+                drop(tx);
+            }
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+        assert!(!store.permanently_healthy());
+        assert!(!store.healthy());
+        assert!(
+            !store.supervision_lease.suspended.load(Ordering::Acquire),
+            "rollback failure latches permanently without relying on suspension"
+        );
+        {
+            let lease = store.lock_supervision_lease().unwrap();
+            assert!(!lease.active, "rollback failure must clear lease.active");
+            assert!(!lease.pending_activation);
+            assert!(
+                lease.invalidated,
+                "rollback failure must set lease.invalidated"
+            );
+        }
+        assert!(store.events(&EventQuery::default()).is_err());
+        assert!(store.entities(false).is_err());
+        assert!(store.entities(true).is_err());
+        assert!(store.overview().is_err());
+        assert!(
+            store
+                .append(Event::new("fixture.blocked_after_rollback_failure"))
+                .is_err()
+        );
+    }
+
+    // (2) Even if only the Store permanent latch (`unhealthy`) is set while
+    // `!suspended` and `lease.invalidated == false`, every verify_storage read
+    // entry point (`events`, `entities`, `overview`) must fail closed on first
+    // call and clear `lease.active`.
+    for first_read in [
+        "events",
+        "entities_agents",
+        "entities_sandboxes",
+        "overview",
+    ] {
+        let (_directory, store) = supervised_fixture_with_event();
+        store.latch_integrity_failure_for_test();
+        assert!(!store.permanently_healthy());
+        assert!(!store.supervision_lease.suspended.load(Ordering::Acquire));
+        assert!(store.lock_supervision_lease().unwrap().active);
+
+        let err = match first_read {
+            "events" => store.events(&EventQuery::default()).unwrap_err(),
+            "entities_agents" => store.entities(false).unwrap_err(),
+            "entities_sandboxes" => store.entities(true).unwrap_err(),
+            "overview" => store.overview().unwrap_err(),
+            _ => unreachable!(),
+        };
+        assert!(
+            format!("{err:#}").contains("audit integrity failure is latched; recovery required"),
+            "{first_read}: expected latched refusal, got {err:#}"
+        );
+        {
+            let lease = store.lock_supervision_lease().unwrap();
+            assert!(!lease.active, "{first_read}: lease.active must be cleared");
+            assert!(lease.invalidated, "{first_read}: lease must be invalidated");
+        }
+        assert!(store.events(&EventQuery::default()).is_err());
+        assert!(store.entities(false).is_err());
+        assert!(store.entities(true).is_err());
+        assert!(store.overview().is_err());
+    }
+}

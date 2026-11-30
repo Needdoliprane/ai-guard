@@ -401,8 +401,18 @@ fn metadata_events_sqlite_audit_full_preserves_head_quota_and_usage() {
                 assert_eq!(audit_head(&store.db.lock().unwrap()).unwrap(), before);
                 assert_eq!(quota(), before_quota);
                 assert_eq!(store.modern_test_human_usage(), usage);
-                assert!(!store.permanently_healthy());
+                assert!(
+                    store.permanently_healthy(),
+                    "transient SQLITE_FULL must suspend recoverably instead of permanently latching"
+                );
                 assert!(!store.healthy());
+                assert!(store.supervision_lease.suspended.load(Ordering::Acquire));
+                assert!(
+                    store
+                        .supervision_lease
+                        .full_revalidation_required
+                        .load(Ordering::Acquire)
+                );
                 failed_state = Some((before, before_quota, usage));
                 break;
             }
@@ -410,10 +420,13 @@ fn metadata_events_sqlite_audit_full_preserves_head_quota_and_usage() {
     }
     let (before, before_quota, usage) =
         failed_state.expect("bounded SQLite page cap did not reach a real allocation refusal");
-    // Restoring fixture capacity is cleanup, not operator latch recovery.
+    // Restoring fixture capacity alone does not reopen authority until full
+    // schema, metadata, hash-chain and control revalidation succeeds.
     page_limit.restore().unwrap();
-    assert!(!store.permanently_healthy());
-    let latched = read(&bundle, |store, access| {
+    assert!(store.permanently_healthy());
+    assert!(!store.healthy());
+    let checks = crate::audit::content_check_probe::counts();
+    let recovered = read(&bundle, |store, access| {
         store.modern_human_events(
             access,
             &scope,
@@ -424,15 +437,26 @@ fn metadata_events_sqlite_audit_full_preserves_head_quota_and_usage() {
             &Redactor::new(vec![]),
         )
     })
-    .err()
     .unwrap();
+    let now = crate::audit::content_check_probe::counts();
     assert!(
-        format!("{latched:#}").contains("audit integrity failure is latched; recovery required"),
-        "expected existing permanent audit latch, got {latched:#}"
+        now[1] - checks[1] >= 1 && now[2] - checks[2] >= 1,
+        "disk-full recovery must execute full chain and control projection revalidation"
     );
-    assert_eq!(audit_head(&store.db.lock().unwrap()).unwrap(), before);
-    assert_eq!(quota(), before_quota);
-    assert_eq!(store.modern_test_human_usage(), usage);
+    let page = recovered
+        .page
+        .expect("recovered metadata read must return a page");
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(
+        audit_head(&store.db.lock().unwrap()).unwrap().0,
+        before.0 + 1
+    );
+    assert!(quota() > before_quota);
+    let after_usage = store.modern_test_human_usage();
+    assert_eq!(
+        after_usage["tenant"]["events"].as_u64().unwrap(),
+        usage["tenant"]["events"].as_u64().unwrap() + 1
+    );
     assert_eq!(
         store
             .db
@@ -442,6 +466,12 @@ fn metadata_events_sqlite_audit_full_preserves_head_quota_and_usage() {
             .unwrap(),
         713
     );
-    assert!(!store.permanently_healthy());
-    assert!(!store.healthy());
+    assert!(store.permanently_healthy());
+    assert!(store.healthy());
+    assert!(
+        !store
+            .supervision_lease
+            .full_revalidation_required
+            .load(Ordering::Acquire)
+    );
 }

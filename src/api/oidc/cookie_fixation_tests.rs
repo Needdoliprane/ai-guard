@@ -25,6 +25,10 @@ struct FixationFixture {
 }
 
 async fn fixation_fixture_with_pkce_ttl(pkce_ttl_seconds: u64) -> FixationFixture {
+    fixation_fixture_with_origin(ORIGIN, pkce_ttl_seconds).await
+}
+
+async fn fixation_fixture_with_origin(origin: &str, pkce_ttl_seconds: u64) -> FixationFixture {
     let (files, state, _) = local_identity_state();
     let issuer = controlled::ControlledIssuer::new().await;
     let principal = PrincipalRefV1::HumanOidc {
@@ -102,12 +106,13 @@ async fn fixation_fixture_with_pkce_ttl(pkce_ttl_seconds: u64) -> FixationFixtur
     );
     let mut provider = issuer.config();
     provider.limits.pkce_ttl_seconds = pkce_ttl_seconds;
+    provider.web_redirect_uri = format!("{origin}/auth/oidc/callback");
     let oidc = OidcGateway::new(
         OidcGatewayConfigV1 {
             version: 1,
             provider,
             provider_label: "Controlled issuer".into(),
-            web_origin: ORIGIN.into(),
+            web_origin: origin.into(),
             mapping: OidcClaimsMappingV1 {
                 revision: "fixation-1".into(),
                 default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
@@ -397,6 +402,7 @@ async fn reap_evicts_expired_browser_states_carrying_correlation_token_digests()
                 operation_id: Uuid::new_v4(),
                 session_id: Uuid::new_v4(),
                 created: expired_tx,
+                admission_order: 0,
             },
         );
         registry.exchanging.insert(
@@ -421,4 +427,284 @@ async fn reap_evicts_expired_browser_states_carrying_correlation_token_digests()
         assert!(!registry.exchanging.contains_key(&ex_key));
         assert!(!registry.deliveries.contains_key(&del_key));
     }
+}
+
+#[tokio::test]
+async fn https_origin_enforces_host_prefix_cookie_and_rejects_unprefixed_shadow_cookie() {
+    const HTTPS_ORIGIN: &str = "https://guard.example.test";
+    let f = fixation_fixture_with_origin(HTTPS_ORIGIN, 300).await;
+    let oidc = f.state.oidc.as_ref().unwrap();
+    assert!(oidc.secure_cookie());
+
+    let shadow_hex = format!("{}abcd", "deadbe".repeat(10));
+    let shadow_cookie = format!("aiguard_oidc={shadow_hex}");
+
+    // Status ignores unprefixed shadow cookies on HTTPS, while rejecting malformed
+    // or duplicate `__Host-aiguard_oidc` cookies.
+    let status_with_shadow = f
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/auth/oidc/status")
+                .header(header::COOKIE, "aiguard_oidc=not-even-hex")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_with_shadow.status(), StatusCode::OK);
+    assert!(
+        status_with_shadow
+            .headers()
+            .get(header::SET_COOKIE)
+            .is_none()
+    );
+
+    for bad_https_cookie in [
+        "__Host-aiguard_oidc=not-hex".to_owned(),
+        format!(
+            "__Host-aiguard_oidc={}; __Host-aiguard_oidc={}",
+            "a".repeat(64),
+            "b".repeat(64)
+        ),
+    ] {
+        let bad = f
+            .router
+            .clone()
+            .oneshot(
+                Request::get("/auth/oidc/status")
+                    .header(header::COOKIE, bad_https_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Start emits `__Host-aiguard_oidc=...; Path=/; HttpOnly; SameSite=Lax; Max-Age=300; Secure`
+    // with NO Domain attribute.
+    let start_res = f
+        .router
+        .clone()
+        .oneshot(
+            Request::post("/auth/oidc/start")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, HTTPS_ORIGIN)
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "cors")
+                .header(header::COOKIE, &shadow_cookie)
+                .body(Body::from(json!({"version":1}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_res.status(), StatusCode::OK);
+    let set_cookie = start_res.headers()[header::SET_COOKIE].clone();
+    let set_cookie_str = set_cookie.to_str().unwrap();
+    assert!(set_cookie_str.starts_with("__Host-aiguard_oidc="));
+    assert!(set_cookie_str.contains("; Path=/; HttpOnly; SameSite=Lax; Max-Age=300; Secure"));
+    assert!(!set_cookie_str.to_ascii_lowercase().contains("domain="));
+    assert!(!set_cookie_str.contains("Path=/auth/oidc"));
+    assert!(valid_response_cookie(&set_cookie, true));
+    assert!(!valid_response_cookie(&set_cookie, false));
+
+    let fresh_raw = set_cookie_str
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("__Host-aiguard_oidc=")
+        .unwrap()
+        .to_owned();
+    assert!(hex_digest(&fresh_raw));
+    assert_ne!(fresh_raw, shadow_hex);
+
+    // `valid_response_cookie` on HTTPS refuses unprefixed cookies, narrow paths,
+    // missing Secure, and any Domain attribute.
+    for invalid_https_set_cookie in [
+        format!(
+            "aiguard_oidc={fresh_raw}; Path=/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=300; Secure"
+        ),
+        format!("aiguard_oidc={fresh_raw}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300; Secure"),
+        format!(
+            "__Host-aiguard_oidc={fresh_raw}; Path=/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=300; Secure"
+        ),
+        format!("__Host-aiguard_oidc={fresh_raw}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300"),
+        format!(
+            "__Host-aiguard_oidc={fresh_raw}; Path=/; Domain=guard.example.test; HttpOnly; SameSite=Lax; Max-Age=300; Secure"
+        ),
+    ] {
+        let header_val = HeaderValue::from_str(&invalid_https_set_cookie).unwrap();
+        assert!(
+            !valid_response_cookie(&header_val, true),
+            "HTTPS response cookie validator must reject: {invalid_https_set_cookie}"
+        );
+    }
+
+    let start_body: Value =
+        serde_json::from_slice(&to_bytes(start_res.into_body(), 65_536).await.unwrap()).unwrap();
+    let correlation_token = start_body["correlation_token"].as_str().unwrap().to_owned();
+    let url = reqwest::Url::parse(start_body["authorization_url"].as_str().unwrap()).unwrap();
+    let params = url
+        .query_pairs()
+        .collect::<std::collections::HashMap<_, _>>();
+    let victim_access =
+        f.issuer
+            .login_response(&params["nonce"], "fixation-victim", "https-host-cookie");
+
+    // Presenting ONLY an unprefixed shadow cookie (even carrying the exact fresh hex!)
+    // must be rejected on HTTPS (never downgrade to unprefixed cookie).
+    let downgraded_cb = f
+        .router
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/auth/oidc/callback?code=controlled-code&state={}",
+                params["state"]
+            ))
+            .header(header::COOKIE, format!("aiguard_oidc={fresh_raw}"))
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(downgraded_cb.status(), StatusCode::BAD_REQUEST);
+
+    // Presenting BOTH an attacker-planted unprefixed shadow cookie AND the real
+    // `__Host-aiguard_oidc` cookie ignores the shadow cookie and completes callback.
+    let dual_cookie = format!("aiguard_oidc={shadow_hex}; __Host-aiguard_oidc={fresh_raw}");
+    let cb_res = f
+        .router
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/auth/oidc/callback?code=controlled-code&state={}",
+                params["state"]
+            ))
+            .header(header::COOKIE, &dual_cookie)
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_res.status(), StatusCode::SEE_OTHER);
+
+    // Presenting ONLY the unprefixed shadow cookie on `/tokens` is rejected with 400
+    // without consuming the delivery.
+    let downgraded_tokens = f
+        .router
+        .clone()
+        .oneshot(
+            Request::post("/auth/oidc/tokens")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, HTTPS_ORIGIN)
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "cors")
+                .header(header::COOKIE, format!("aiguard_oidc={fresh_raw}"))
+                .body(Body::from(
+                    json!({"version":1,"correlation_token":correlation_token}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(downgraded_tokens.status(), StatusCode::BAD_REQUEST);
+
+    // Legitimate redemption with `__Host-aiguard_oidc` (even alongside a malformed
+    // unprefixed shadow cookie) succeeds and emits the exact `__Host-` clear header.
+    let ok_tokens = f
+        .router
+        .clone()
+        .oneshot(
+            Request::post("/auth/oidc/tokens")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, HTTPS_ORIGIN)
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "cors")
+                .header(
+                    header::COOKIE,
+                    format!("aiguard_oidc=shadow-garbage; __Host-aiguard_oidc={fresh_raw}"),
+                )
+                .body(Body::from(
+                    json!({"version":1,"correlation_token":correlation_token}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_tokens.status(), StatusCode::OK);
+    let clear_cookie = &ok_tokens.headers()[header::SET_COOKIE];
+    assert_eq!(
+        clear_cookie.to_str().unwrap(),
+        "__Host-aiguard_oidc=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"
+    );
+    assert!(valid_response_cookie(clear_cookie, true));
+    let delivery: Value =
+        serde_json::from_slice(&to_bytes(ok_tokens.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(delivery["access_token"], victim_access);
+}
+
+#[tokio::test]
+async fn loopback_http_origin_uses_unprefixed_cookie_and_rejects_host_prefixed_mismatch() {
+    assert!(!secure_cookie_origin("http://127.0.0.1:18100"));
+    assert!(!secure_cookie_origin("http://[::1]:18100"));
+    assert!(secure_cookie_origin("https://127.0.0.1:18100"));
+    assert!(secure_cookie_origin("https://guard.example.test"));
+    assert!(secure_cookie_origin("http://guard.example.test"));
+    assert!(secure_cookie_origin("not-a-url"));
+
+    let f = fixation_fixture().await;
+    let oidc = f.state.oidc.as_ref().unwrap();
+    assert!(!oidc.secure_cookie());
+
+    let start_res = f
+        .router
+        .clone()
+        .oneshot(
+            Request::post("/auth/oidc/start")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, ORIGIN)
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "cors")
+                .body(Body::from(json!({"version":1}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_res.status(), StatusCode::OK);
+    let set_cookie = start_res.headers()[header::SET_COOKIE].clone();
+    let set_cookie_str = set_cookie.to_str().unwrap();
+    assert!(set_cookie_str.starts_with("aiguard_oidc="));
+    assert!(set_cookie_str.ends_with("; Path=/auth/oidc; HttpOnly; SameSite=Lax; Max-Age=300"));
+    assert!(!set_cookie_str.contains("Secure"));
+    assert!(valid_response_cookie(&set_cookie, false));
+    assert!(!valid_response_cookie(&set_cookie, true));
+
+    let fresh_raw = cookie_value(&set_cookie).to_owned();
+    let start_body: Value =
+        serde_json::from_slice(&to_bytes(start_res.into_body(), 65_536).await.unwrap()).unwrap();
+    let url = reqwest::Url::parse(start_body["authorization_url"].as_str().unwrap()).unwrap();
+    let params = url
+        .query_pairs()
+        .collect::<std::collections::HashMap<_, _>>();
+
+    // In loopback HTTP mode, sending only `__Host-aiguard_oidc` does not match `aiguard_oidc`.
+    let mismatched_cb = f
+        .router
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/auth/oidc/callback?code=controlled-code&state={}",
+                params["state"]
+            ))
+            .header(header::COOKIE, format!("__Host-aiguard_oidc={fresh_raw}"))
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatched_cb.status(), StatusCode::BAD_REQUEST);
 }
