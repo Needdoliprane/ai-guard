@@ -116,6 +116,7 @@ class ProviderPreflightTests(unittest.TestCase):
         with (patch.object(sys, "argv", argv), patch.dict(os.environ, {"OPENAI_API_KEY": RAW}),
               patch.object(recipe, "run_command", side_effect=offline_command) as commands,
               patch.object(recipe.shutil, "which", return_value="fixture-node"),
+              patch.object(recipe, "BROWSER", self.binary),
               patch.object(recipe, "browser_command", side_effect=recipe.CaseError("offline browser boundary")) as browser,
               patch.object(recipe, "audit") as audit, redirect_stdout(output)):
             exit_code = recipe.main()
@@ -305,6 +306,7 @@ class ProviderBrowserStageTests(unittest.TestCase):
                 with (patch.object(sys, "argv", argv), patch.dict(os.environ, {"ANTHROPIC_API_KEY": RAW}),
                       patch.object(recipe, "run_command", side_effect=offline_command),
                       patch.object(recipe.shutil, "which", return_value="fixture-node"),
+                      patch.object(recipe, "BROWSER", binary),
                       patch.object(recipe, "browser_command", side_effect=browser),
                       patch.object(recipe, "audit", side_effect=audits),
                       patch.object(recipe, "require_run_summary"), patch.object(recipe, "check_files"),
@@ -402,6 +404,7 @@ class ProviderBrowserStageTests(unittest.TestCase):
                 with (patch.object(recipe, "arguments", return_value=args),
                       patch.object(recipe, "provider_preflight"),
                       patch.object(recipe.shutil, "which", return_value="fixture-node"),
+                      patch.object(recipe, "BROWSER", Path(__file__)),
                       patch.object(recipe, "browser_command") as browser,
                       patch.object(recipe, "run_command", side_effect=replies) as commands,
                       patch.object(recipe, "session_checkpoints", side_effect=[set(), {session}]),
