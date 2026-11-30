@@ -361,9 +361,19 @@ fn socket_facts(directory: &Directory, require_private: bool) -> IpcResult<Socke
         return Err(IpcError::UnsafeFilesystem);
     }
     Ok(SocketFacts {
-        device: facts.st_dev as u64,
+        device: stat_dev(facts.st_dev),
         inode: facts.st_ino,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn stat_dev(dev: libc::dev_t) -> u64 {
+    dev
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stat_dev(dev: libc::dev_t) -> u64 {
+    dev as u64
 }
 
 fn check_frame_options(max_bytes: u32, timeout: Duration) -> IpcResult<()> {

@@ -625,8 +625,19 @@ fn resize(master: i32, dimensions: &libc::winsize) -> Result<()> {
 }
 fn pty(dimensions: &libc::winsize) -> Result<(OwnedFd, File)> {
     let (mut master, mut slave) = (-1, -1);
-    let mut dimensions = *dimensions;
-    ensure!(
+    #[cfg(target_os = "linux")]
+    let open_result = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dimensions,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let open_result = {
+        let mut dimensions = *dimensions;
         unsafe {
             libc::openpty(
                 &mut master,
@@ -635,9 +646,9 @@ fn pty(dimensions: &libc::winsize) -> Result<(OwnedFd, File)> {
                 std::ptr::null_mut(),
                 &mut dimensions,
             )
-        } == 0,
-        "cannot allocate local terminal transport"
-    );
+        }
+    };
+    ensure!(open_result == 0, "cannot allocate local terminal transport");
     // openpty has transferred both valid descriptors on success.
     let master = unsafe { OwnedFd::from_raw_fd(master) };
     let slave = unsafe { File::from_raw_fd(slave) };

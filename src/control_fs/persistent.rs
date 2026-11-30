@@ -36,7 +36,7 @@ enum EnforcerLeaseCache {
     Unread,
     Parsed {
         bytes: Vec<u8>,
-        facts: Metadata,
+        facts: Box<Metadata>,
         digest: String,
     },
     Tainted {
@@ -161,7 +161,7 @@ impl EnforcerLeaseFile {
             }
             *cache = EnforcerLeaseCache::Parsed {
                 bytes: bytes.clone(),
-                facts,
+                facts: Box::new(facts),
                 digest: hex::encode(Sha256::digest(&bytes)),
             };
             Ok(bytes)
@@ -244,7 +244,7 @@ impl EnforcerLeaseFile {
             let digest = hex::encode(Sha256::digest(&bytes));
             *cache = EnforcerLeaseCache::Parsed {
                 bytes,
-                facts,
+                facts: Box::new(facts),
                 digest,
             };
             Ok(())
