@@ -822,24 +822,6 @@ fn binding_is_active(binding: &WorkloadBinding, at: DateTime<Utc>) -> anyhow::Re
         && at >= parse_time(&binding.updated_at)?
         && at < parse_time(&binding.expires_at)?)
 }
-
-/// Checks the grant's workload topology for a new operation in the caller's transaction.
-pub(super) fn broker_grant_binding_is_current(
-    db: &Connection,
-    broker: &BrokerV1,
-    at: DateTime<Utc>,
-) -> anyhow::Result<bool> {
-    let Some(binding) = load_binding(db, &broker.credential_id)? else {
-        return Ok(false);
-    };
-    Ok(binding.credential_id == broker.credential_id
-        && matches!(
-            &binding.subject,
-            WorkloadSubjectV1::Broker { broker_id, incarnation_id }
-                if broker_id == &broker.broker_id && incarnation_id == &broker.incarnation_id
-        )
-        && binding_is_active(&binding, at)?)
-}
 fn load_broker(db: &Connection, id: &str) -> anyhow::Result<Option<BrokerV1>> {
     db.query_row(
         "SELECT payload_json FROM broker_registry_brokers WHERE broker_id=?1",
@@ -887,16 +869,6 @@ pub(super) fn revalidate_broker_identity_checked(
 ) -> anyhow::Result<()> {
     require_checked_schema(tx)?;
     revalidate_broker_identity_state(tx, identity, now).map(|_| ())
-}
-
-pub(super) fn broker_identity_deadline_checked(
-    tx: &CheckedTransaction<'_>,
-    identity: &BrokerIdentityV1,
-    now: DateTime<Utc>,
-) -> anyhow::Result<DateTime<Utc>> {
-    require_checked_schema(tx)?;
-    let (binding, broker) = revalidate_broker_identity_state(tx, identity, now)?;
-    Ok(parse_time(&binding.expires_at)?.min(parse_time(&broker.not_after)?))
 }
 
 fn revalidate_broker_identity_state(

@@ -5,7 +5,6 @@
 //! here: the driver tranche, with Pod creation, gate release, attach and its
 //! start frame against a peer, is `runtime::kubernetes::session_driver`'s
 //! owned tests.
-use super::*;
 use crate::{
     audit::kubernetes_session::owned_tests::{self as fixture, TOKEN},
     broker::held_create_client::sessions::SessionControlErrorV2,

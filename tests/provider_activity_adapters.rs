@@ -118,8 +118,7 @@ fn codex_exec_json_maps_every_official_item_type_while_the_session_runs() {
     assert_eq!(mcp["data"]["input"], json!({"q":"hooks"}));
     let plan = events
         .iter()
-        .filter(|event| event["kind"] == "plan.declared")
-        .last()
+        .rfind(|event| event["kind"] == "plan.declared")
         .unwrap();
     assert_eq!(
         plan["data"]["items"],
@@ -323,8 +322,7 @@ fn claude_hooks_map_tools_prompts_and_subagents_without_inventing_a_parent() {
     assert_eq!(child_result["data"]["provider_hook_event"], "SubagentStop");
     let final_message = events
         .iter()
-        .filter(|event| event["kind"] == "message.declared")
-        .last()
+        .rfind(|event| event["kind"] == "message.declared")
         .unwrap();
     assert_eq!(final_message["data"]["text"], "Done.");
     assert_eq!(final_message["data"]["turn_final"], true);

@@ -131,9 +131,9 @@ fn v1_origin_and_replay_keep_their_exact_meaning() {
 #[test]
 fn v2_bootstrap_retry_fault_cuts_preserve_binding_receipts_and_credentials() {
     for cut in [
-        installation::AuthenticationFault::AfterCreationBinding,
-        installation::AuthenticationFault::AfterBootstrap,
-        installation::AuthenticationFault::AfterOrigin,
+        installation::AuthenticationFault::CreationBinding,
+        installation::AuthenticationFault::Bootstrap,
+        installation::AuthenticationFault::Origin,
     ] {
         let root = parent();
         let output = root.path().join("new");
@@ -227,9 +227,7 @@ mod native_oidc {
             HumanAuthorityClosureV1, HumanAuthorityFailure, HumanConfigurationFileKindV1,
             HumanSourceDescriptorV1, HumanSourceKindV1, HumanSourcesConfigurationV1,
             HumanTenantPublicPoliciesV1, OwnedHumanSources, ResolvedHumanControlPublicV1,
-            ResolvedHumanOidcPublicV1,
-            private_input::parse_private_token_file,
-            public_control_digest_v1, public_oidc_digest_v1,
+            ResolvedHumanOidcPublicV1, public_control_digest_v1, public_oidc_digest_v1,
             startup::{
                 HumanOwnedSourceOptions, HumanOwnedStartupBundle, HumanOwnedStartupRequest,
                 observe_human_storage_binding,

@@ -5,6 +5,7 @@
 //! Store entries. Each call runs under its own read epoch; the owned routes of
 //! these steps are not wired yet.
 use super::*;
+use crate::test_support::relay_admission_fixture as seed;
 use crate::{
     audit::{
         OwnedRetainedSourceFacts,
@@ -29,21 +30,8 @@ use crate::{
     human_authority::{OwnedSourceToken, startup::HumanOwnedStartupBundle},
     identity::{HumanCapabilityV1, PrincipalRefV1},
     policy::Policy,
-    relay::RelayEndpointV1,
-    workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
 };
 use uuid::Uuid;
-
-// The included fixture (`seed`) names these, and `Policy`, `RelayEndpointV1`,
-// `WorkloadBindingIssueV1` and `WorkloadSubjectV1` above, through
-// `use super::*`.
-const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-
-#[path = "../../../tests/support/relay_admission_fixture.rs"]
-#[allow(dead_code)]
-mod seed;
 
 fn source_a(bundle: &HumanOwnedStartupBundle) -> OwnedSourceToken {
     let id = bundle

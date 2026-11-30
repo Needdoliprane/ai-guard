@@ -226,7 +226,7 @@ async fn cli_output(mut command: Command, stage: &str) -> Result<String> {
         "CLI {stage} failed ({})",
         output.status
     );
-    Ok(String::from_utf8(output.stdout).context("CLI output is not UTF-8")?)
+    String::from_utf8(output.stdout).context("CLI output is not UTF-8")
 }
 
 #[tokio::test]

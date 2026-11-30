@@ -396,7 +396,8 @@ fn option(args: &[String], key: &str) -> Result<String> {
 }
 fn values(args: &[String], key: &str) -> Vec<String> {
     args.windows(2)
-        .filter_map(|p| (p[0] == key).then(|| p[1].clone()))
+        .filter(|&p| p[0] == key)
+        .map(|p| p[1].clone())
         .collect()
 }
 

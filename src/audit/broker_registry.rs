@@ -21,6 +21,7 @@ mod owned_provider_activity;
 mod owned_reconciliation;
 /// Owned supervised reservation (`broker_reservation_owned_v1`), G05/E3.
 pub(super) mod owned_reservation;
+pub(crate) use owned_reservation::OwnedEgressChannelOpen;
 pub(super) mod owned_supervision;
 #[cfg(feature = "mysql-storage")]
 pub(crate) mod prepared_admin;

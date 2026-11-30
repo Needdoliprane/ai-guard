@@ -6,7 +6,6 @@ use super::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-pub(crate) const NATIVE_HEADER: &str = "x-ai-guard-egress-native";
 pub(crate) const NATIVE_JSON_BYTES: usize = 1024;
 pub(crate) const NATIVE_HEADER_BYTES: usize = 1368;
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -80,14 +80,15 @@ async fn late_issue_wait_keeps_clock_failures_after_the_select_is_pending() {
                 observations.load(Ordering::SeqCst) > 0,
                 "the real deadline waiter must have entered"
             );
-            let mut sample = sample.lock().unwrap();
-            match change {
-                "boot" => sample.boot_id = Uuid::from_u128(77).to_string(),
-                "method" => sample.method = HostClockMethodV1::DarwinMachContinuousV1,
-                "regression" => sample.continuous_ns_decimal = "990000009".into(),
-                _ => unreachable!(),
+            {
+                let mut sample = sample.lock().unwrap();
+                match change {
+                    "boot" => sample.boot_id = Uuid::from_u128(77).to_string(),
+                    "method" => sample.method = HostClockMethodV1::DarwinMachContinuousV1,
+                    "regression" => sample.continuous_ns_decimal = "990000009".into(),
+                    _ => unreachable!(),
+                }
             }
-            drop(sample);
             waiting.await
         };
         assert_eq!(

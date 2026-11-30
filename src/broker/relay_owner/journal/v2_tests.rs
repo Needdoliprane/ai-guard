@@ -1,28 +1,15 @@
 //! Actual SQLite control facts and private journal files. Runtime observations
 //! are synthetic; no AcceptedJob, engine, CLI child or external service exists.
 use super::*;
+use crate::test_support::relay_admission_fixture::*;
 use crate::{
-    audit::Store,
-    broker::discovery::RoleLease,
-    control::*,
-    model::{CommandSpec, DecisionRequest, Event},
-    policy::{self, Policy},
-    redaction::Redactor,
-    relay::admission::*,
-    workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
+    audit::Store, broker::discovery::RoleLease, control::*, model::Event, relay::admission::*,
 };
 use rusqlite::{Connection, OpenFlags};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{os::unix::fs::PermissionsExt, path::Path};
-
-#[path = "../../../../tests/support/relay_admission_fixture.rs"]
-mod relay_admission_fixture;
-use relay_admission_fixture::*;
+use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
 
 const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const MATERIAL: &str = "journal-history-public-workload-fixture-0123456789";
 
 struct Fixture {

@@ -32,9 +32,11 @@ use uuid::Uuid;
 mod attachment;
 mod retirement;
 
+type TenantIoInitHandle = JoinHandle<Result<Arc<TenantRelayIo>>>;
+
 struct TenantState {
     scope: JournalScopeV1,
-    init: Arc<AsyncMutex<Option<JoinHandle<Result<Arc<TenantRelayIo>>>>>>,
+    init: Arc<AsyncMutex<Option<TenantIoInitHandle>>>,
     io: Mutex<Option<Arc<TenantRelayIo>>>,
     literals: Mutex<Vec<String>>,
     bytes: Arc<Semaphore>,

@@ -330,15 +330,15 @@ mod tests {
         let acknowledged = pending.acknowledged(22).unwrap();
         assert_eq!(outbox_delivery(&[], kind, session), OutboxDelivery::Absent);
         assert_eq!(
-            outbox_delivery(&[pending.clone()], kind, session),
+            outbox_delivery(std::slice::from_ref(&pending), kind, session),
             OutboxDelivery::Pending
         );
         assert_eq!(
-            outbox_delivery(&[acknowledged.clone()], kind, session),
+            outbox_delivery(std::slice::from_ref(&acknowledged), kind, session),
             OutboxDelivery::Acknowledged
         );
         assert_eq!(
-            outbox_delivery(&[pending.clone()], kind, "different-session"),
+            outbox_delivery(std::slice::from_ref(&pending), kind, "different-session"),
             OutboxDelivery::Unknown
         );
         assert_eq!(

@@ -105,36 +105,6 @@ impl WriterDispatchFailure {
     }
 }
 
-pub(in crate::broker) enum LifecycleWriteFailure {
-    BeforePublication(JournalError),
-    PublicationUnconfirmed(JournalError),
-}
-
-impl LifecycleWriteFailure {
-    fn from_dispatch(cause: WriterDispatchFailure, attempted: &AtomicBool) -> Self {
-        match cause {
-            WriterDispatchFailure::NotQueued(cause) => {
-                Self::BeforePublication(cause.journal_error())
-            }
-            WriterDispatchFailure::Queued(WriterCallFailure::Actor(error))
-                if !attempted.load(Ordering::Acquire) =>
-            {
-                Self::BeforePublication(error)
-            }
-            // A queued command with a missing reply can still publish later.
-            WriterDispatchFailure::Queued(cause) => {
-                Self::PublicationUnconfirmed(cause.journal_error())
-            }
-        }
-    }
-
-    fn journal_error(self) -> JournalError {
-        match self {
-            Self::BeforePublication(error) | Self::PublicationUnconfirmed(error) => error,
-        }
-    }
-}
-
 /// Owned by the queued scan, so a caller timeout cannot admit another scan.
 struct InventoryPermit(Arc<AtomicBool>);
 impl InventoryPermit {
@@ -1574,23 +1544,6 @@ impl WriterClient {
         self.send_lifecycle_advance(operation_id, expected, next, None)
             .await
             .map_err(WriterDispatchFailure::cause)
-    }
-
-    async fn advance_lifecycle_with_publication(
-        &self,
-        operation_id: Uuid,
-        expected: RevisionRefV1,
-        next: BrokerCheckpointV3,
-    ) -> Result<CheckpointReceiptV1, LifecycleWriteFailure> {
-        let publication_attempted = Arc::new(AtomicBool::new(false));
-        self.send_lifecycle_advance(
-            operation_id,
-            expected,
-            next,
-            Some(Arc::clone(&publication_attempted)),
-        )
-        .await
-        .map_err(|cause| LifecycleWriteFailure::from_dispatch(cause, &publication_attempted))
     }
 
     async fn send_lifecycle_advance(

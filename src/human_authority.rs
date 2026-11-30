@@ -648,6 +648,7 @@ impl OwnedHumanSources {
 
     /// Release this owner's filesystem locks after admission closes and accepted work ends.
     /// A refusal returns the same owner with its retained descriptors.
+    #[cfg(test)]
     pub(crate) fn try_close_owned_exclusive(self) -> Result<(), Self> {
         // Serialize the last-owner transfer with invalidation by another handle.
         let state = Arc::clone(&self.owner.state);

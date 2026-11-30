@@ -2,34 +2,18 @@
 //! middle of a batch, and the audit budgets that a release fact draws on.
 //! Worker runtime facts come from the shared software fixture and are
 //! synthetic; nothing here qualifies a transport or a runtime.
+use crate::test_support::relay_admission_fixture::{bind, endpoint, fresh, running_now};
 use crate::{
     audit::{AuditCapacityFailureV1, AuditCapacityV1, Store},
     control::*,
-    model::{CommandSpec, DecisionRequest},
-    policy::{self, Policy},
     redaction::Redactor,
     relay::{
-        RelayCapacityRefusalV1, RelayCapacityV1, RelayEndpointV1, RelayFailure, RelayGrantV1,
+        RelayCapacityRefusalV1, RelayCapacityV1, RelayFailure, RelayGrantV1,
         RelayRetentionPolicyV1, RelaySendV1, RelayTenantCapacityRefusalV1, WorkerRelayIdentity,
     },
-    workload::{AuthenticatedWorkload, WorkloadBindingIssueV1, WorkloadSubjectV1},
+    workload::AuthenticatedWorkload,
 };
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::path::Path;
 use uuid::Uuid;
-
-const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-
-// The typed admission, helper, arm and start transitions of the integration
-// fixture, compiled here against the crate itself. Another library test
-// module compiles the same file; each needs its own private copy.
-#[path = "../../../tests/support/relay_admission_fixture.rs"]
-#[allow(dead_code, clippy::duplicate_mod)]
-mod fixture;
-use fixture::{bind, endpoint, fresh, running_now};
 
 const EVENTS: u64 = 20_000;
 const TENANT: &str = "tenant-a";

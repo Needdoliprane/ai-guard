@@ -228,9 +228,7 @@ async fn assert_failed_index_rolls_back(
         )
         .await
         .map_err(|_| anyhow::anyhow!("fixture decision fault cleanup failed"))?;
-        let error = result
-            .err()
-            .expect("decision index constraint must be enforced");
+        let error = result.expect_err("decision index constraint must be enforced");
         assert_eq!(
             error.downcast_ref::<MysqlProbeError>(),
             Some(&MysqlProbeError::ServerRefused(3819)),
@@ -444,8 +442,7 @@ async fn prepared_target_bootstrap_append_replay_and_capacity() -> anyhow::Resul
     let error = unprepared
         .initialize()
         .await
-        .err()
-        .expect("writer cannot bind");
+        .expect_err("writer cannot bind");
     assert_matches_privilege_denied(&error)?;
     drop(unprepared);
 
@@ -508,8 +505,7 @@ async fn prepared_target_bootstrap_append_replay_and_capacity() -> anyhow::Resul
     let error = reopened
         .append(conflict)
         .await
-        .err()
-        .expect("conflict should be refused");
+        .expect_err("conflict should be refused");
     assert_eq!(error.to_string(), "event id conflict");
 
     let (a, b) = tokio::join!(

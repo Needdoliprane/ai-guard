@@ -73,6 +73,7 @@ struct ControlCredentialInput<'a> {
 }
 
 impl CredentialIndex {
+    #[cfg(feature = "mysql-storage")]
     pub(super) fn digests(&self) -> impl Iterator<Item = &[u8; 32]> {
         self.entries.keys()
     }

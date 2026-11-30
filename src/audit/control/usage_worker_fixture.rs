@@ -1,19 +1,6 @@
 //! Minimal test-only helper for legacy-setup worker-usage fixtures.
 use super::*;
-use crate::{
-    policy::{self, Policy},
-    relay::RelayEndpointV1,
-    workload::{WorkloadBindingIssueV1, WorkloadSubjectV1},
-};
-use uuid::Uuid;
-
-const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-
-#[path = "../../../tests/support/relay_admission_fixture.rs"]
-#[allow(dead_code, clippy::duplicate_mod)]
-mod relay_fixture;
+use crate::test_support::relay_admission_fixture as relay_fixture;
 
 impl Store {
     pub(crate) fn finish_usage_worker_for_test(&self, seconds: Option<i64>) -> MutationResultV1 {

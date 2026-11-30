@@ -653,7 +653,7 @@ async fn the_source_identity_names_only_a_mapped_target_of_an_owned_profile() {
     assert_eq!(first.len(), 64);
     assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(identity(id(TARGET)).unwrap(), first, "a reopen keeps it");
-    let refusal = |result: Result<String>| format!("{:#}", result.err().expect("refused"));
+    let refusal = |result: Result<String>| format!("{:#}", result.expect_err("refused"));
     assert!(
         refusal(identity(id(UNMAPPED_TARGET)))
             .contains("native launch target is not mapped by this broker profile")
@@ -703,8 +703,7 @@ fn an_owned_channel_carries_only_a_canonical_enrolled_authority_of_its_runtime()
         (authority(id.to_string(), Kind::Kubernetes), DIFFERS),
     ] {
         let error = crate::broker::service::enrolled_authority(&profile, &refused)
-            .err()
-            .expect("the authority was admitted");
+            .expect_err("the authority was admitted");
         assert!(
             format!("{error:#}").contains(reason),
             "{}: {error:#}",

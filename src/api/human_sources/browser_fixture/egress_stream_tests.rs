@@ -311,7 +311,7 @@ async fn revoke_credential_out_of_band(state: &GatewayState, bearer: &str) {
             ),
         )
         .unwrap();
-    drop(access);
+    let _ = access;
     drop(epoch);
 }
 

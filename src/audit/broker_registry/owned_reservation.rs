@@ -83,6 +83,13 @@ use crate::{
 pub(crate) type OwnedReservationOutcome =
     OwnedChecked<Result<OwnedSupervisedReservationResultV1, Refusal>>;
 
+/// Request and live OIDC initiator check for an owned E3 channel opening.
+pub(crate) struct OwnedEgressChannelOpen<'a> {
+    pub(crate) worker_id: &'a str,
+    pub(crate) request: &'a EgressChannelOpeningRequestV1,
+    pub(crate) oidc: Option<OidcInitiatorAdmits<'a>>,
+}
+
 /// A refusal of the shared admission body as a closed reservation refusal,
 /// or an owned code when it is not one. A decision receipt that names other
 /// content or an ambiguous decision history is an invalid request (L1).
@@ -388,8 +395,8 @@ impl Store {
     /// - `Format15 | Format16` admission (`admits_sqlite_reservation`)
     /// - live `owned_session_stop::session_stopped` recheck
     /// - live initiator admission (`HumanLocal` or `HumanOidc` with `oidc`)
-    /// - `owned_launch_material_in` + `SessionLaunchTemplateV1::admits(launch)`
-    ///   + `material_hash` + `decision_request` whenever a launch operation is
+    /// - `owned_launch_material_in` + `SessionLaunchTemplateV1::admits(launch)` +
+    ///   `material_hash` + `decision_request` whenever a launch operation is
     ///   named or present in `session_launches`
     /// - `LaunchSpecV1.egress` vs active E1 egress policy (`current_egress_policy_admits`),
     ///   binding committed policy digests into the durable reservation attribution
@@ -1063,10 +1070,13 @@ impl Store {
         window: &OwnedBrokerWindow<'_>,
         facts: &OwnedRetainedSourceFacts,
         identity: &BrokerIdentityV1,
-        worker_id: &str,
-        request: &EgressChannelOpeningRequestV1,
-        oidc: Option<OidcInitiatorAdmits<'_>>,
+        open: OwnedEgressChannelOpen<'_>,
     ) -> OwnedChecked<Result<EgressChannelOpeningReceiptV1, Refusal>> {
+        let OwnedEgressChannelOpen {
+            worker_id,
+            request,
+            oidc,
+        } = open;
         if request.version != 1 || request.binding.worker_id != worker_id {
             return Ok(Err(Refusal::InvalidRequest));
         }

@@ -175,14 +175,15 @@ async fn typed_send_reaches_the_actual_helper_without_erasing_a_prior_unknown() 
         dispatched
     );
     assert!(!operation.join("receipt.json").exists());
-    let inputs = fixture.inputs.lock().unwrap();
-    assert_eq!(inputs.len(), 3);
-    assert!(
-        inputs
-            .iter()
-            .all(|value| value == &serde_json::to_value(input).unwrap())
-    );
-    drop(inputs);
+    {
+        let inputs = fixture.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 3);
+        assert!(
+            inputs
+                .iter()
+                .all(|value| value == &serde_json::to_value(input).unwrap())
+        );
+    }
 
     stop.send(CloseReasonV1::Shutdown).unwrap();
     timeout_at(Instant::now() + Duration::from_secs(5), &mut helper_task)

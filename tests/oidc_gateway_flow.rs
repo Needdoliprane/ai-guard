@@ -1722,17 +1722,27 @@ async fn chromium_oidc_refresh_withdraws_administration_and_keeps_personal_resou
         .expect("Chromium recipe exceeded its deadline")
         .expect("could not run the Chromium driver");
     let report: Value = serde_json::from_slice(&result.stdout).unwrap_or(Value::Null);
-    let status = match report["status"].as_str() {
-        Some(status @ ("PASS" | "FAIL" | "BLOCKED")) => status,
-        _ => "UNKNOWN",
-    };
-    let stage = match report["stage"].as_str() {
-        Some(
-            stage @ ("configuration" | "chromium" | "public_status" | "login" | "admin_read"
-            | "scheduled_refresh" | "admin_purged" | "personal_read" | "complete"),
-        ) => stage,
-        _ => "unknown",
-    };
+    let status = report["status"]
+        .as_str()
+        .filter(|status| matches!(*status, "PASS" | "FAIL" | "BLOCKED"))
+        .unwrap_or("UNKNOWN");
+    let stage = report["stage"]
+        .as_str()
+        .filter(|stage| {
+            matches!(
+                *stage,
+                "configuration"
+                    | "chromium"
+                    | "public_status"
+                    | "login"
+                    | "admin_read"
+                    | "scheduled_refresh"
+                    | "admin_purged"
+                    | "personal_read"
+                    | "complete"
+            )
+        })
+        .unwrap_or("unknown");
     let admin_purge = report["adminPurge"].as_bool().unwrap_or(false);
     let personal_read = report["personalRead"].as_bool().unwrap_or(false);
     let old_stream_closed = report["oldStreamClosed"].as_bool().unwrap_or(false);

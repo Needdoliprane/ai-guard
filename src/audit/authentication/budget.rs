@@ -570,10 +570,7 @@ impl BudgetReplay {
         candidates: &AuthenticationTenantCandidatesV1,
         redactor: &Redactor,
     ) -> Result<CapacityOwner> {
-        let format::Entry::VerifiedInitial {
-            record, principal, ..
-        } = entry
-        else {
+        let format::Entry::VerifiedInitial { principal, .. } = entry else {
             return Err(AuthenticationAuditFailureV1::InvalidInput.into());
         };
         ensure!(

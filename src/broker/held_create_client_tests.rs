@@ -1524,8 +1524,7 @@ async fn dropping_a_waiter_keeps_the_material_slot_until_owned_revalidation_fini
     let capacity_error = client
         .protocol()
         .await
-        .err()
-        .expect("the held material slot rejects a concurrent client operation");
+        .expect_err("the held material slot rejects a concurrent client operation");
     assert_eq!(capacity_error, HeldCreateClientError::Capacity);
     assert_eq!(
         request_count.load(Ordering::SeqCst),

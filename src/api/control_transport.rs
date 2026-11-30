@@ -8,7 +8,6 @@ use crate::{
     control::kubernetes_session::owned::{
         OwnedKubernetesSessionOperationV2, OwnedKubernetesSessionTargetV2,
     },
-    control::session_control::LEGACY_NAMED_ADMISSION_REQUEST_BYTES,
     control_transport::{ControlRouteIdentity, control_query, control_route},
 };
 use axum::{body::HttpBody, extract::FromRequestParts};
@@ -322,8 +321,6 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
         operation.request_limit()
     } else if let Some(target) = owned_execution {
         target.operation().request_limit()
-    } else if identity == ControlRouteIdentity::BrokerSession {
-        LEGACY_NAMED_ADMISSION_REQUEST_BYTES
     } else {
         MAX_BODY
     };
@@ -505,11 +502,3 @@ async fn gate(State(state): State<GatewayState>, request: Request, next: Next) -
 
 #[cfg(test)]
 mod tests;
-
-// Test-only observation of the actual reserved-operation semaphore.
-#[cfg(test)]
-impl ControlCapacity {
-    pub(super) fn runner_semaphore_for_test(&self) -> Arc<tokio::sync::Semaphore> {
-        Arc::clone(&self.runner)
-    }
-}

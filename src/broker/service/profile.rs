@@ -534,17 +534,6 @@ impl Registry {
             .find(|profile| profile.id == id)
             .ok_or_else(|| anyhow!("broker request is not authorized"))
     }
-    pub(super) fn profile_for_scope(&self, scope: &JournalScopeV1) -> Result<&ControlProfileV1> {
-        let profile = self.profile(scope.profile_id())?;
-        ensure!(
-            scope.installation_id() == self.data.installation_id
-                && scope.tenant_id() == profile.tenant_id
-                && scope.gateway_origin() == profile.gateway
-                && scope.control_namespace_uuid() == profile.control_namespace_uuid,
-            "broker scope does not match the operator profile"
-        );
-        Ok(profile)
-    }
 
     pub(super) fn start_profile(&self, id: &str) -> PrearmedStartProfile {
         self.start_profiles.get(id).copied().unwrap_or_default()
@@ -1174,7 +1163,8 @@ mod tests {
         const UNQUALIFIED: &str =
             "owned execution profile carries a runner key or an unqualified option";
         const TARGET: &str = "invalid or duplicate native broker launch target";
-        let variants: [(fn(&mut serde_json::Value, &Path), &str); 12] = [
+        type ProfileVariantMutation = fn(&mut serde_json::Value, &Path);
+        let variants: [(ProfileVariantMutation, &str); 12] = [
             (
                 |p, base| p["runner_token_file"] = json!(base.join("runner-token-not-opened")),
                 UNQUALIFIED,
@@ -1239,10 +1229,7 @@ mod tests {
             ),
         ];
         let refused = |wire: &serde_json::Value| -> String {
-            format!(
-                "{:#}",
-                load(wire).err().expect("the refused registry loaded")
-            )
+            format!("{:#}", load(wire).expect_err("the refused registry loaded"))
         };
         for (index, (variant, reason)) in variants.into_iter().enumerate() {
             let mut wire = owned.clone();

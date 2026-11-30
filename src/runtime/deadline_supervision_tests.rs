@@ -98,11 +98,11 @@ async fn exercise<O: Future<Output = ()>>(
     } else {
         None
     };
-    let selected_before_release = match (&trigger, &second) {
-        (Trigger::Deadline, Some(Poll::Ready(Event::Deadline))) => true,
-        (Trigger::Stop, Some(Poll::Ready(Event::Interrupted(())))) => true,
-        _ => false,
-    };
+    let selected_before_release = matches!(
+        (&trigger, &second),
+        (Trigger::Deadline, Some(Poll::Ready(Event::Deadline)))
+            | (Trigger::Stop, Some(Poll::Ready(Event::Interrupted(()))))
+    );
     let retained_until_release = !probe.completed.get() && !probe.guard_dropped.get();
     let mut resolved = match initial {
         Poll::Ready(event) => Some(event),

@@ -962,6 +962,13 @@ struct PreparedWrite {
     replayed: bool,
 }
 
+struct PrepareState<'a> {
+    origin: &'a mut Option<supervision::Witness>,
+    replay: &'a mut Option<Box<ChainReplay>>,
+    workload_clock: &'a mut Option<workload::ControlClock>,
+    proof_pending: &'a mut bool,
+}
+
 impl MysqlAuditStore {
     pub fn new(
         endpoint: MysqlEndpoint<'_>,
@@ -2712,10 +2719,12 @@ impl MysqlAuditStore {
                     &mut tx,
                     operation,
                     &confirmed.head,
-                    &mut origin,
-                    &mut retained,
-                    &mut workload_clock,
-                    &mut proof_pending,
+                    PrepareState {
+                        origin: &mut origin,
+                        replay: &mut retained,
+                        workload_clock: &mut workload_clock,
+                        proof_pending: &mut proof_pending,
+                    },
                 )
                 .await?;
             require_ownership(ownership, &mut tx)
@@ -2817,11 +2826,14 @@ impl MysqlAuditStore {
         tx: &mut Transaction<'_>,
         operation: Mutation<'_>,
         confirmed: &AuditHead,
-        origin: &mut Option<supervision::Witness>,
-        replay: &mut Option<Box<ChainReplay>>,
-        workload_clock: &mut Option<workload::ControlClock>,
-        proof_pending: &mut bool,
+        state: PrepareState<'_>,
     ) -> Result<PreparedWrite> {
+        let PrepareState {
+            origin,
+            replay,
+            workload_clock,
+            proof_pending,
+        } = state;
         let prior = origin.take();
         let control_guard = CONTROL_GUARD.try_with(|digest| *digest).ok();
         let verification_failure =

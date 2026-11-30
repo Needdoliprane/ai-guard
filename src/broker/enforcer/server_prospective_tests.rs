@@ -492,13 +492,23 @@ async fn exercise(mode: &str, parent: &Directory) {
         // Prevent the native loop from publishing its own deadline STOP
         // until the reservation has answered. Otherwise either guard could
         // explain NotReady. The child watchdog bounds a blocked reply.
-        let pending_state = pending.state.lock().unwrap();
-        assert!(!pending_state.stop_reserved);
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let holder_pending = Arc::clone(&pending);
+        let holder = std::thread::spawn(move || {
+            let pending_state = holder_pending.state.lock().unwrap();
+            assert!(!pending_state.stop_reserved);
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            drop(pending_state);
+        });
+        locked_rx.recv().unwrap();
         wait_for(|| native.clock.sample().unwrap().continuous_ns().unwrap() >= deadline).await;
         assert!(!reserve_request.is_finished());
         PAUSE_RESERVE_ACK.store(false, Ordering::SeqCst);
         expect_error(reserve_request.await.unwrap(), EnforcerError::NotReady);
-        drop(pending_state);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
         server.abort();
         return;
     }

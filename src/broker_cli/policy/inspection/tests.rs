@@ -556,7 +556,7 @@ fn derived_session_replace_requires_and_copies_the_actual_active_ceiling() {
             assert_eq!((ceiling.revision(), ceiling.epoch()), (4, 6));
             assert_eq!(ceiling.digest(), "b".repeat(64));
             assert!(
-                matches!(request.selector(), EgressPolicySelectorV1::Session(id) if id.to_string() == SESSION)
+                matches!(request.selector(), EgressPolicySelectorV1::Session(id) if id == SESSION)
             );
         } else {
             assert!(!temp.path().join("operation").exists());

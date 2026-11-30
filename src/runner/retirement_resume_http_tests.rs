@@ -7,12 +7,7 @@ use crate::{
     policy::Policy,
     redaction::Redactor,
 };
-use axum::{
-    body::{Body, to_bytes},
-    extract::Request,
-    middleware::Next,
-    response::IntoResponse,
-};
+use axum::{body::to_bytes, extract::Request, middleware::Next, response::IntoResponse};
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{

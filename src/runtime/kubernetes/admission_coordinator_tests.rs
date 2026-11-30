@@ -314,7 +314,7 @@ async fn lost_result_ack_resumes_the_committed_candidate_without_post_or_store_m
 
     let journal_path = f.journal_path.clone();
     drop(f.journal);
-    drop(coordinator);
+    let _ = coordinator;
     drop(f.store);
     let reopened = Store::open_existing_for_tenant(
         &db_path,
@@ -380,7 +380,7 @@ async fn lost_result_ack_resumes_the_committed_candidate_without_post_or_store_m
             .held_workers,
         before_resume_quota
     );
-    drop(wrong_coordinator);
+    let _ = wrong_coordinator;
     let coordinator = HeldCreateCoordinator::new(&reopened, &f.identity, &f.authorization);
     let completion = coordinator
         .resume_result(&mut journal)
@@ -753,7 +753,7 @@ fn stale_epoch_candidate_refusal_survives_reopen_without_result_event_or_ack() {
 
     let database_path = directory.path().join("tenant.sqlite");
     drop(journal);
-    drop(coordinator);
+    let _ = coordinator;
     drop(store);
     let reopened = Store::open_existing_for_tenant(
         &database_path,
@@ -864,7 +864,7 @@ fn mismatched_store_authorization_persists_control_refusal_before_exact_ack() {
     assert!(result_events(&store).is_empty());
     assert_eq!(store.head().unwrap(), head_before_refusal);
     assert_eq!(store.worker_quota(&quota).unwrap().held_workers, 1);
-    drop(wrong_coordinator);
+    let _ = wrong_coordinator;
 
     let coordinator = HeldCreateCoordinator::new(&store, &identity, &authorization);
     let completion = coordinator

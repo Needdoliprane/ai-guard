@@ -853,12 +853,14 @@ async fn seed_start_issued(
             execution,
             &worker,
             runtime.binding(),
-            accepted.intent_hash(),
-            HelperPurposeV1::Import,
-            HelperPermissionV1::Admission {
-                receipt: admission_receipt,
+            SeedHelperSpec {
+                intent: accepted.intent_hash(),
+                purpose: HelperPurposeV1::Import,
+                permission: HelperPermissionV1::Admission {
+                    receipt: admission_receipt,
+                },
+                verification: None,
             },
-            None,
             None,
         )
     })
@@ -868,19 +870,21 @@ async fn seed_start_issued(
             execution,
             &worker,
             runtime.binding(),
-            accepted.intent_hash(),
-            HelperPurposeV1::ImportVerification,
-            HelperPermissionV1::ImportVerification {
-                import_helper_id: import.to_string(),
-                import_arm,
-                import_terminal,
-                manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+            SeedHelperSpec {
+                intent: accepted.intent_hash(),
+                purpose: HelperPurposeV1::ImportVerification,
+                permission: HelperPermissionV1::ImportVerification {
+                    import_helper_id: import.to_string(),
+                    import_arm,
+                    import_terminal,
+                    manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+                },
+                verification: Some(ImportVerificationReportV1 {
+                    import_helper_id: import.to_string(),
+                    expected_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+                    observed_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+                }),
             },
-            Some(ImportVerificationReportV1 {
-                import_helper_id: import.to_string(),
-                expected_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
-                observed_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
-            }),
             None,
         )
     })
@@ -1069,7 +1073,7 @@ impl NativeBootstrapRelease for FixtureRelease {
                     .get()
                     .ok_or_else(|| refused("missing exact Writer advance witness"))?
                     .require_explicit_release_and_ack()
-                    .map_err(&refused)?;
+                    .map_err(refused)?;
                 require_original_arm_window(
                     self.clock.as_ref(),
                     &self.original_arm,

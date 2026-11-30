@@ -46,10 +46,10 @@ jobs:
           cargo fetch --locked
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
-      - name: Check all targets with MySQL enabled
-        run: cargo check --locked --offline --all-targets --features mysql-storage --keep-going
-      - name: Check all targets without default features (SQLite only)
-        run: cargo check --locked --offline --all-targets --no-default-features --keep-going
+      - name: Clippy all targets with MySQL enabled
+        run: cargo clippy --locked --offline --all-targets --features mysql-storage -- -D warnings
+      - name: Clippy all targets without default features (SQLite only)
+        run: cargo clippy --locked --offline --all-targets --no-default-features -- -D warnings
       - name: Third-party licence guard and its unit tests
         # `cargo test` builds examples but does not run their unit tests.
         run: |

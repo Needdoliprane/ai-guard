@@ -268,8 +268,8 @@ pub(super) struct SaturationObservation {
     pub(super) event_limit: u64,
 }
 enum FillRequest {
-    Identity(crate::identity::IdentityMutationV1),
-    Event(Event),
+    Identity(Box<crate::identity::IdentityMutationV1>),
+    Event(Box<Event>),
 }
 
 pub(super) fn require_saturation_cause(
@@ -932,19 +932,21 @@ impl Fixture {
                 .revision
                 .checked_add(1)
                 .context("fixture revision exhausted")?;
-            Ok(FillRequest::Identity(crate::identity::IdentityMutationV1 {
-                version: 1,
-                operation_id: Uuid::new_v4().to_string(),
-                actor: identity_actor(self.native, self.installation_id),
-                change: crate::identity::IdentityChangeV1::Account {
-                    expected_revision,
-                    account,
+            Ok(FillRequest::Identity(Box::new(
+                crate::identity::IdentityMutationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    actor: identity_actor(self.native, self.installation_id),
+                    change: crate::identity::IdentityChangeV1::Account {
+                        expected_revision,
+                        account,
+                    },
                 },
-            }))
+            )))
         } else {
             let mut event = Event::new("fixture.capacity");
             event.data = json!({"index":index});
-            Ok(FillRequest::Event(event))
+            Ok(FillRequest::Event(Box::new(event)))
         }
     }
     fn attempt_fill(
@@ -965,7 +967,7 @@ impl Fixture {
                 let mut db = store.db.lock().unwrap();
                 let tx =
                     store.begin_checked_scoped(&mut db, &access, StoreOperationClass::Business)?;
-                let (event, payload) = store.prepare_event(event.clone())?;
+                let (event, payload) = store.prepare_event(event.as_ref().clone())?;
                 let admission = match class {
                     FillClass::Ordinary => capacity::Class::OrdinaryWrite,
                     FillClass::Control => capacity::Class::ControlWrite,

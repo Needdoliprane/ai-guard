@@ -380,8 +380,7 @@ async fn held_http_rejects_body_scope_overrides_ambiguous_json_and_secrets_befor
         b"{} {}".to_vec(),
     ] {
         let rejection = kubernetes::decode_request::<Value>(&malformed)
-            .err()
-            .expect("reject ambiguous/deep/trailing JSON");
+            .expect_err("reject ambiguous/deep/trailing JSON");
         assert_eq!(rejection.0, StatusCode::BAD_REQUEST);
     }
     let output_redactor = Redactor::new(vec![a.token.clone()]);
@@ -397,8 +396,7 @@ async fn held_http_rejects_body_scope_overrides_ambiguous_json_and_secrets_befor
         json!({"value":"x".repeat(128*1024)}),
     ] {
         let rejection = kubernetes::encode_response(StatusCode::OK, &rejected, &output_redactor)
-            .err()
-            .expect("reject secret or oversized response");
+            .expect_err("reject secret or oversized response");
         assert_eq!(rejection.0, StatusCode::SERVICE_UNAVAILABLE);
         assert!(!rejection.1.0.to_string().contains(&a.token));
     }

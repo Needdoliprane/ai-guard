@@ -1,5 +1,7 @@
 use super::*;
-use crate::control::egress_flow::{NumericEndpointV1, PolicyHeadV1, ResolverTransportV1};
+use crate::control::egress_flow::{
+    FEATURE_CONTRACT, NumericEndpointV1, PolicyHeadV1, ResolverTransportV1,
+};
 fn id(n: u128) -> IdV1 {
     IdV1::new(uuid::Uuid::from_u128(n)).unwrap()
 }

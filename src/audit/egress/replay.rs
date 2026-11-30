@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(test)]
 use crate::control::egress_flow::{PolicyHeadV1, PolicyPairV1, ValidateV1};
 use rusqlite::types::Value as Sql;
 
@@ -151,6 +152,7 @@ pub(in crate::audit) fn policy_context_unavailable_at(
 /// Exact E1 writer receipts in tenant, session order, selected on the native
 /// read transaction whose audit and application ledgers the caller verified.
 /// A reduction does not require either policy to remain active.
+#[cfg(test)]
 pub(in crate::audit) fn emission_policy_receipts_at(
     phase: crate::audit::control::channel_origin::EmissionPolicyPrefix<'_, '_>,
 ) -> anyhow::Result<(EgressPolicyReceiptV1, EgressPolicyReceiptV1)> {
@@ -164,6 +166,7 @@ pub(in crate::audit) fn emission_policy_receipts_at(
     )
 }
 
+#[cfg(test)]
 pub(super) fn published_policy_receipts_at(
     db: &Transaction<'_>,
     session_id: &str,
@@ -179,6 +182,7 @@ pub(super) fn published_policy_receipts_at(
     Ok(receipts)
 }
 
+#[cfg(test)]
 fn match_policy_receipts(
     db: &Connection,
     (tenant, session): &(EgressPolicyReceiptV1, EgressPolicyReceiptV1),

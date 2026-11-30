@@ -751,7 +751,7 @@ fn stored_entries(path: &Path) -> Vec<StoredEntry> {
     let mut statement = db.prepare(
         "SELECT seq,received_at,prev_hash,hash,payload,operation_id,phase FROM authentication_entries ORDER BY seq"
     ).unwrap();
-    let entries = statement
+    statement
         .query_map([], |row| {
             Ok((
                 row.get(0)?,
@@ -765,8 +765,7 @@ fn stored_entries(path: &Path) -> Vec<StoredEntry> {
         })
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    entries
+        .unwrap()
 }
 
 // Header migration preserves old bytes and does not turn any generic ILogout

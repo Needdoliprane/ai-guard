@@ -332,7 +332,7 @@ mod extended {
     #[tokio::test]
     async fn owned_recent_older_cursor_is_immutable_and_bound_to_limit_resource_and_context() {
         let (fixture, all, _) = seeded(true);
-        let expected = vec![all[1].clone(), all[3].clone(), all[4].clone()];
+        let expected = [all[1].clone(), all[3].clone(), all[4].clone()];
         let state = state(&fixture);
         let router = gateway_router(state.clone());
         let context = context(&router, "personal").await;

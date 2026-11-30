@@ -297,7 +297,7 @@ async fn assert_startup_refused(
     expected_reason: Option<&str>,
 ) -> Result<()> {
     let mut child = registry.command().spawn()?;
-    let mut stderr = child.stderr.take().context("stderr missing")?;
+    let stderr = child.stderr.take().context("stderr missing")?;
     let mut text = Vec::new();
     let status = timeout(DEADLINE, async {
         use tokio::io::AsyncReadExt;

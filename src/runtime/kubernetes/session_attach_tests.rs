@@ -138,6 +138,9 @@ enum Step {
 
 /// What the fixture stream does. The default reads until the client ends the
 /// stream and answers nothing.
+type ReplyBuilder = fn(&[u8]) -> Vec<u8>;
+type HeaderMutation = fn(&mut Vec<(String, String)>);
+
 #[derive(Clone, Default)]
 struct Script {
     /// Server bytes written before anything is read.
@@ -146,12 +149,12 @@ struct Script {
     /// one write.
     after_hello: Vec<Step>,
     /// Server bytes written once the stdin close was read.
-    after_stdin_close: Option<fn(&[u8]) -> Vec<u8>>,
+    after_stdin_close: Option<ReplyBuilder>,
     /// Writes one byte at a time, so that frames cross read boundaries.
     dribble: bool,
 }
 impl Script {
-    fn ready(reply: fn(&[u8]) -> Vec<u8>) -> Self {
+    fn ready(reply: ReplyBuilder) -> Self {
         Self {
             after_hello: vec![Step::Reply(reply)],
             ..Self::default()
@@ -1353,7 +1356,7 @@ async fn text_oversized_or_masked_server_frames_close_without_partial_delivery()
     // refused at the header. The next test holds two of them announced by a
     // header alone. The frame bound limits what is read before such a
     // refusal.
-    let protocol: [fn(&[u8]) -> Vec<u8>; 9] = [
+    let protocol: [ReplyBuilder; 9] = [
         // Text whose bytes are not UTF-8 (the envelope prefix holds 0xFF),
         // text that is valid UTF-8, RSV1 and a reserved opcode.
         |ready| server_frame(0x81, &channel_message(1, ready)),
@@ -1385,8 +1388,7 @@ async fn text_oversized_or_masked_server_frames_close_without_partial_delivery()
     // the frame is read as the same frame in its minimal form, so the Ready
     // it carries is delivered once and accepted. The declared length is held
     // to the frame bound either way.
-    let longer_forms: [fn(&[u8]) -> Vec<u8>; 2] =
-        [short_length_on_16_bits, long_form_of_a_short_length];
+    let longer_forms: [ReplyBuilder; 2] = [short_length_on_16_bits, long_form_of_a_short_length];
     for shape in longer_forms {
         let concluded = play(
             &rendered.binding,
@@ -1493,7 +1495,7 @@ async fn frame_offences_announced_without_their_payload_end_at_the_deadline() {
 
 #[tokio::test]
 async fn unknown_or_forbidden_channel_and_empty_message_are_refused() {
-    let offenses: [fn(&[u8]) -> Vec<u8>; 6] = [
+    let offenses: [ReplyBuilder; 6] = [
         |ready| server_message(0, ready),
         |ready| server_message(4, ready),
         |ready| server_message(5, ready),
@@ -1546,7 +1548,7 @@ async fn fragmented_and_coalesced_stdout_reassembles_binary_payload_with_nul_byt
     // The real bootstrap owner accepts the Ready only if every byte reached
     // it in order: its envelope holds NUL and 0xFF bytes.
     let rendered = rendered_case();
-    let shapes: [(fn(&[u8]) -> Vec<u8>, bool); 4] = [
+    let shapes: [(ReplyBuilder, bool); 4] = [
         (fragments, false),
         (several_messages, false),
         (whole, false),
@@ -1988,7 +1990,7 @@ async fn websocket_handshake_requires_exact_accept_and_v5_subprotocol() {
     assert_eq!(result, refused);
     assert_eq!(report.end(), None);
     assert_eq!(case.lines_since(start), exact_lines);
-    let mutations: [fn(&mut Vec<(String, String)>); 8] = [
+    let mutations: [HeaderMutation; 8] = [
         |headers| {
             set_header(
                 headers,
@@ -2454,7 +2456,7 @@ async fn bytes_after_ready_are_refused_even_when_the_bracket_matches() {
     let case = Case::new().await;
     // Both observations are equal; the extra stdout bytes arrive with the
     // Ready, in the same write.
-    let extras: [fn(&[u8]) -> Vec<u8>; 2] = [another_envelope, one_stray_byte];
+    let extras: [ReplyBuilder; 2] = [another_envelope, one_stray_byte];
     for extra in extras {
         case.set_pods(vec![PodAnswer::Json(200, case.running.clone())]);
         let seen = case.expect_attach(Script::ready(extra));

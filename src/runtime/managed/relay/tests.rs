@@ -351,7 +351,7 @@ async fn borrowed_stdio_is_real_and_join_does_not_manufacture_a_helper_or_worker
             .windows(b"not-forwarded".len())
             .any(|part| part == b"not-forwarded")
     );
-    drop((input, output));
+    let _ = (input, output);
     assert!(
         transport.stdin.is_none(),
         "writer shutdown must close the owned pipe to send EOF"

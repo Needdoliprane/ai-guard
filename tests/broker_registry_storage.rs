@@ -235,12 +235,10 @@ fn ordinary_saturation_preserves_one_control_grant_and_identity_revocation() {
     let original = grant(&id(), "host-a:docker");
     a.mutate_broker_grant(&original).unwrap();
     let ordinary_failure = (0..64)
-        .find_map(
-            |_| match a.append(agentsandbox::model::Event::new("test.ordinary")) {
-                Ok(_) => None,
-                Err(error) => Some(error),
-            },
-        )
+        .find_map(|_| {
+            a.append(agentsandbox::model::Event::new("test.ordinary"))
+                .err()
+        })
         .expect("ordinary lane must saturate within its bounded event capacity");
     assert_eq!(
         ordinary_failure.downcast_ref::<AuditCapacityFailureV1>(),

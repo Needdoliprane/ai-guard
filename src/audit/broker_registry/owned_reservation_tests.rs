@@ -1521,8 +1521,11 @@ fn commit_owned_launch(
         let epoch = native.bundle().owner.try_write_epoch().unwrap();
         store
             .modern_session_launch_prepare_guarded(
-                &epoch,
-                &source,
+                crate::audit::session_prepare::OwnedSessionWrite {
+                    epoch: &epoch,
+                    source: &source,
+                    expected: generation,
+                },
                 &scope,
                 &SessionLaunchPrepareRequestV1 {
                     version: 1,
@@ -1531,7 +1534,6 @@ fn commit_owned_launch(
                     expected_target_revision: 1,
                     expires_at,
                 },
-                generation,
                 initiator,
                 &|| Ok(()),
             )
@@ -1542,8 +1544,11 @@ fn commit_owned_launch(
         let epoch = native.bundle().owner.try_write_epoch().unwrap();
         store
             .modern_session_launch_guarded(
-                &epoch,
-                &source,
+                crate::audit::session_prepare::OwnedSessionWrite {
+                    epoch: &epoch,
+                    source: &source,
+                    expected: generation,
+                },
                 &scope,
                 &SessionLaunchRequestV1 {
                     version: 1,
@@ -1553,7 +1558,6 @@ fn commit_owned_launch(
                     preparation_operation_id: prep.operation_id,
                     preparation_input_hash: prep.input_hash,
                 },
-                generation,
                 initiator,
                 &|| Ok(()),
             )
@@ -1605,7 +1609,7 @@ fn install_e1_policies(
         1,
         0,
         now_ms + 3_600_000,
-        &[auth.clone()],
+        std::slice::from_ref(&auth),
         PolicyLimits::default(),
     )
     .unwrap();
@@ -2201,9 +2205,11 @@ fn native_store16_admits_reservation_claim_and_owned_egress_channel_open_preserv
             &OwnedBrokerWindow::new(generation, BEARER),
             &facts,
             &id,
-            &worker.worker_id,
-            r,
-            None,
+            OwnedEgressChannelOpen {
+                worker_id: &worker.worker_id,
+                request: r,
+                oidc: None,
+            },
         )
     };
     assert_eq!(

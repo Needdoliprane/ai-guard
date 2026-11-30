@@ -69,6 +69,7 @@ pub struct EndpointBarrier {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
+#[allow(dead_code)]
 impl EndpointBarrier {
     pub async fn entered(&self) {
         self.entered.notified().await;
@@ -87,6 +88,7 @@ impl Drop for ControlledIssuer {
         self.task.abort();
     }
 }
+#[allow(dead_code)]
 impl ControlledIssuer {
     pub async fn new() -> Self {
         Self::with_transport(None, |_| Router::new()).await
@@ -239,10 +241,12 @@ impl ControlledIssuer {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn public_jwks() -> serde_json::Value {
     json!({"keys":[{"kty":"RSA","kid":"controlled-1","use":"sig","alg":"RS256","n":RSA_N,"e":"AQAB"}]})
 }
 
+#[allow(dead_code)]
 pub(super) fn signed_token(
     issuer: &str,
     client: &str,

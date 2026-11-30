@@ -2,15 +2,14 @@
 //! are synthetic and traverse the same strict helpers as worker_relay_api.
 //! The only injected effects are a lost response body and a private SQLite lock.
 use super::*;
+use crate::test_support::{relay_admission_fixture, support};
 use crate::{
     api::{GatewayState, TenantGateway, gateway_router},
     audit::Store,
     control::*,
-    model::{CommandSpec, DecisionRequest},
-    policy::{self, Policy},
+    policy::Policy,
     redaction::Redactor,
-    relay::RelayEndpointV1,
-    workload::{WorkloadBindingIssueV1, WorkloadBindingRevocationV1, WorkloadSubjectV1},
+    workload::WorkloadBindingRevocationV1,
 };
 use axum::{
     Router,
@@ -20,26 +19,18 @@ use axum::{
     middleware::{self, Next},
     response::Response,
 };
+use relay_admission_fixture::*;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     time::Duration,
 };
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use uuid::Uuid;
 
-#[path = "../../../tests/support/relay_admission_fixture.rs"]
-mod relay_admission_fixture;
-#[path = "../../../tests/support/mod.rs"]
-mod support;
-use relay_admission_fixture::*;
-
-const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 // Public synthetic material. No host configuration or real credential is read.
 const A_RUNNER: &str = "sdk-admission-a-runner-public-fixture-0123456789";

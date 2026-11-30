@@ -147,11 +147,7 @@ pub(crate) fn installed(db: &Connection) -> anyhow::Result<bool> {
 /// Schema validation: the tables exist exactly when the validated marker does,
 /// and only on an owned format. A table without its marker, or a marker without
 /// its tables, fails closed.
-pub(super) fn validate_capability(
-    db: &Connection,
-    version: i64,
-    historical: Option<catalog::HistoricalCatalog>,
-) -> anyhow::Result<()> {
+pub(super) fn validate_capability(db: &Connection, version: i64) -> anyhow::Result<()> {
     let present = capability_present(db)?;
     let tables = table_present(db, TARGETS_TABLE)?
         && table_present(db, TARGET_OPERATIONS_TABLE)?
@@ -160,18 +156,10 @@ pub(super) fn validate_capability(
     let message_tables = super::session_message::tables_present(db)?;
     if present || tables || launches || message_tables {
         anyhow::ensure!(
-            format_admits(version)
-                && present
-                && tables
-                && launches == catalog::includes_prepare_table(historical, LAUNCHES_TABLE)
-                && message_tables == historical.is_none(),
+            format_admits(version) && present && tables && launches && message_tables,
             "session prepare capability requires its marker and tables on Store14/15"
         );
-        let original = genesis(db)?.context("session prepare genesis missing")?;
-        if let Some(historical) = historical {
-            catalog::validate_historical_audit(db, historical, None)?;
-            catalog::validate_historical_projections(db, historical, original.seq)?;
-        }
+        genesis(db)?.context("session prepare genesis missing")?;
     }
     Ok(())
 }
@@ -225,6 +213,14 @@ impl LaunchInitiator {
         );
         Ok(())
     }
+}
+
+/// Write-epoch target and expected discovery generation for a guarded session
+/// preparation or launch commit.
+pub(crate) struct OwnedSessionWrite<'a> {
+    pub(crate) epoch: &'a crate::human_authority::HumanSourcesWriteEpoch,
+    pub(crate) source: &'a crate::human_authority::OwnedSourceToken,
+    pub(crate) expected: HumanDiscoveryGeneration,
 }
 
 /// A retained preparation is re-read and consumed only from the session it
@@ -361,14 +357,6 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
         _ => anyhow::bail!("unknown session prepare event kind"),
     }
     Ok(())
-}
-
-/// The marker event, bound to its durable prefix and the human-rights marker it
-/// follows. Refuses a second marker or a missing rights marker. The caller
-/// chooses the event id and the appender.
-pub(crate) fn marker_event(tx: &Transaction<'_>) -> anyhow::Result<Event> {
-    let physical = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    marker_for_format(tx, physical)
 }
 
 pub(super) fn fresh_marker_event(
@@ -595,11 +583,13 @@ impl Store {
         expected: HumanDiscoveryGeneration,
     ) -> anyhow::Result<(SessionPrepareReceiptV1, Option<HumanDiscoveryGeneration>)> {
         self.modern_session_launch_prepare_guarded(
-            epoch,
-            source,
+            OwnedSessionWrite {
+                epoch,
+                source,
+                expected,
+            },
             scope,
             request,
-            expected,
             &LaunchInitiator::LOCAL,
             &|| Ok::<(), anyhow::Error>(()),
         )
@@ -620,14 +610,17 @@ impl Store {
     /// it; nothing is committed.
     pub(crate) fn modern_session_launch_prepare_guarded(
         &self,
-        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
-        source: &crate::human_authority::OwnedSourceToken,
+        write: OwnedSessionWrite<'_>,
         scope: &AuthorizedScopeV1,
         request: &SessionLaunchPrepareRequestV1,
-        expected: HumanDiscoveryGeneration,
         initiator: &LaunchInitiator,
         still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<(SessionPrepareReceiptV1, Option<HumanDiscoveryGeneration>)> {
+        let OwnedSessionWrite {
+            epoch,
+            source,
+            expected,
+        } = write;
         request
             .validate()
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?;
@@ -753,11 +746,13 @@ impl Store {
         expected: HumanDiscoveryGeneration,
     ) -> anyhow::Result<(SessionLaunchReceiptV1, Option<HumanDiscoveryGeneration>)> {
         self.modern_session_launch_guarded(
-            epoch,
-            source,
+            OwnedSessionWrite {
+                epoch,
+                source,
+                expected,
+            },
             scope,
             request,
-            expected,
             &LaunchInitiator::LOCAL,
             &|| Ok::<(), anyhow::Error>(()),
         )
@@ -785,14 +780,17 @@ impl Store {
     /// audit event), and the caller receives it.
     pub(crate) fn modern_session_launch_guarded(
         &self,
-        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
-        source: &crate::human_authority::OwnedSourceToken,
+        write: OwnedSessionWrite<'_>,
         scope: &AuthorizedScopeV1,
         request: &SessionLaunchRequestV1,
-        expected: HumanDiscoveryGeneration,
         initiator: &LaunchInitiator,
         still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<(SessionLaunchReceiptV1, Option<HumanDiscoveryGeneration>)> {
+        let OwnedSessionWrite {
+            epoch,
+            source,
+            expected,
+        } = write;
         request
             .validate()
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?;

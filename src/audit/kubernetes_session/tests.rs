@@ -368,8 +368,10 @@ fn reserve_close_replay_and_inactive_reopen_preserve_the_effect_fence() {
 fn mixed_v1_v2_quota_refusal_and_global_id_conflicts_leave_audit_unchanged() {
     let f = Fixture::new();
     prepare(&f);
-    let mut quota = QuotaPolicyV1::default();
-    quota.max_active_workers = 1;
+    let quota = QuotaPolicyV1 {
+        max_active_workers: 1,
+        ..QuotaPolicyV1::default()
+    };
     let v1_policy = crate::control::kubernetes_admission::KubernetesHeldCreatePolicyV1 {
         version: 1,
         decision_ttl_seconds: 60,

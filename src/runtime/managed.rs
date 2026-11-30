@@ -1614,15 +1614,6 @@ impl ManagedRuntime {
             .await
             .map(|result| result.observation)
     }
-    /// Run the same owned stop and report what the engine confirmed.
-    pub(crate) async fn stop_snapshot_owned_observation(
-        &self,
-        owned: &OwnedContainerSnapshot,
-    ) -> Result<OwnedStopObservation> {
-        self.stop_snapshot_owned_result(owned)
-            .await
-            .map(|result| result.stop_observation)
-    }
     pub(crate) async fn stop_snapshot_owned_native(
         &self,
         owned: &OwnedContainerSnapshot,
@@ -1680,7 +1671,6 @@ impl ManagedRuntime {
         if stopped_process(&observed) {
             return Ok(NativeStopResult {
                 observation: observed,
-                stop_observation: OwnedStopObservation::AlreadyStopped,
                 kill_failure: None,
             });
         }
@@ -1720,10 +1710,6 @@ impl ManagedRuntime {
         match followed {
             Ok(observation) => Ok(NativeStopResult {
                 observation,
-                stop_observation: match &kill_failure {
-                    None => OwnedStopObservation::EngineAcknowledged,
-                    Some(_) => OwnedStopObservation::Unconfirmed,
-                },
                 kill_failure,
             }),
             Err(followup_failure) => Err(anyhow::Error::new(NativeStopFailure {
@@ -1903,6 +1889,7 @@ impl ManagedRuntime {
     /// Create and inspect the exact import helper under the live cancellation
     /// generation. The caller retains the durable preparation and owns any
     /// reconciliation when the create response or inspection is unavailable.
+    #[cfg(test)]
     pub(crate) async fn create_owned_import_for_generation(
         &self,
         spec: &ContainerSpec,
@@ -2482,6 +2469,7 @@ impl ManagedRuntime {
     /// runtime after its real fallback passed full terminal validation. The
     /// original error (including contexts and ancillary causes) stays owned.
     /// This port performs no runtime operation or additional stop.
+    #[cfg(test)]
     pub(crate) fn take_completed_legacy_failure(
         &self,
         spec: &ContainerSpec,

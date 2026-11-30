@@ -142,7 +142,7 @@ fn marker_events(store: &Store) -> Vec<super::StoredEvent> {
 }
 
 fn quota_policy_with_ordinary_event_limit(allowed_total_events: u64) -> AuditCapacityPolicyV1 {
-    assert!(allowed_total_events >= 4 && allowed_total_events < MAX_EVENTS);
+    assert!((4..MAX_EVENTS).contains(&allowed_total_events));
     let bytes = super::capacity::PHYSICAL_BYTES;
     AuditCapacityPolicyV1 {
         version: 1,
@@ -236,7 +236,7 @@ fn schema9_migration_preserves_schema8_backup_projection_and_adds_one_ordinary_m
     let markers = marker_events(&fixture.store);
     assert_eq!(markers.len(), 1);
     let marker = &markers[0];
-    assert_eq!(marker.seq as i64, report.genesis_seq);
+    assert_eq!(marker.seq, report.genesis_seq);
     assert_eq!(marker.hash, report.genesis_hash);
     assert_eq!(marker.event.kind, POLICY_GENESIS_KIND);
     assert_eq!(marker.event.source, "gateway");
@@ -249,7 +249,7 @@ fn schema9_migration_preserves_schema8_backup_projection_and_adds_one_ordinary_m
             "protocol": POLICY_PROTOCOL,
             "tenant_id": "tenant-a",
             "control_namespace_uuid": namespace.clone(),
-            "create_genesis_seq": genesis8.seq as i64,
+            "create_genesis_seq": genesis8.seq,
             "create_genesis_hash": genesis8.hash.clone(),
             "previous_seq": before.event_count as i64,
             "previous_hash": before.head_hash.clone(),
@@ -346,8 +346,7 @@ fn schema9_migration_preserves_schema8_backup_projection_and_adds_one_ordinary_m
     let old_writer_v1_error = fixture
         .store
         .reserve_kubernetes_create(&fixture.identity, &legacy_authorization, &fixture.intent)
-        .err()
-        .expect("schema9 must reject a schema8 V1 writer capability");
+        .expect_err("schema9 must reject a schema8 V1 writer capability");
     assert_eq!(
         old_writer_v1_error.downcast_ref::<KubernetesCreateFailureV1>(),
         Some(&KubernetesCreateFailureV1::MigrationRequired)
@@ -489,8 +488,7 @@ fn schema9_migration_refuses_existing_backup_and_ordinary_budget_exhaustion_with
     let failure = capacity_fixture
         .store
         .migrate_kubernetes_policy_v9(&capacity_backup)
-        .err()
-        .expect("ordinary audit capacity must refuse the schema9 marker");
+        .expect_err("ordinary audit capacity must refuse the schema9 marker");
     assert_eq!(
         failure.downcast_ref::<AuditCapacityFailureV1>(),
         Some(&AuditCapacityFailureV1::OrdinaryWriteBudgetExhausted),

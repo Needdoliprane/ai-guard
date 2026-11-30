@@ -19,7 +19,7 @@ use crate::identity::{
 /// TODO(legacy-removal): when the adoption path and its converted fixtures are
 /// deleted, every Store15/16 is native and this collapses to "refuse
 /// `LegacyControl`"; the `LegacyControl` variant then leaves the format.
-pub(crate) fn require_format_actor(
+pub(in crate::audit) fn require_format_actor(
     mutation: &IdentityMutationV1,
     origin: &crate::audit::fresh_tenant::TenantOrigin,
 ) -> anyhow::Result<()> {

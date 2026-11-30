@@ -988,11 +988,13 @@ impl OwnedHumanGateway {
             human::session_prepare_failure,
             |epoch, source, expected| {
                 store.modern_session_launch_prepare_guarded(
-                    epoch,
-                    source,
+                    crate::audit::session_prepare::OwnedSessionWrite {
+                        epoch,
+                        source,
+                        expected,
+                    },
                     scope,
                     request,
-                    expected,
                     initiator,
                     still_authorized,
                 )
@@ -1023,11 +1025,13 @@ impl OwnedHumanGateway {
             human::session_launch_failure,
             |epoch, source, expected| {
                 store.modern_session_launch_guarded(
-                    epoch,
-                    source,
+                    crate::audit::session_prepare::OwnedSessionWrite {
+                        epoch,
+                        source,
+                        expected,
+                    },
                     scope,
                     request,
-                    expected,
                     initiator,
                     still_authorized,
                 )

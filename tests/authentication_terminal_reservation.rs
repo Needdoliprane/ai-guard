@@ -126,11 +126,7 @@ fn pending_refuses_before_exchange_if_records_or_terminal_bytes_cannot_be_reserv
         let before = audit.verify().unwrap();
         let pending = refresh(&binding);
         let result = audit.refresh_pending(pending, 1, binding.access_fingerprint);
-        capacity(
-            result
-                .err()
-                .expect("an intention must not spend the terminal's capacity"),
-        );
+        capacity(result.expect_err("an intention must not spend the terminal's capacity"));
         let after = audit.verify().unwrap();
         assert_eq!(after, before, "refusal must precede any durable Pending");
         assert_eq!(

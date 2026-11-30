@@ -1,7 +1,6 @@
 //! Opt-in Linux browser QA over the real owned gateway and dashboard.
 //! No business runtime, external service, debug HTTP route or mock backend.
 #![cfg(test)]
-use super::journal_tests::owned_workers::reserve_workload_fixture_worker;
 use super::*;
 use crate::audit::identity::projection::Record as IdentityAuditRecord;
 use crate::control_fs::{Directory, PrivateFile};

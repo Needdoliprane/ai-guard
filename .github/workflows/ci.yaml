@@ -30,6 +30,10 @@ jobs:
           cargo fetch --locked --target host-tuple
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
+      - name: Clippy all targets (default and SQLite-only features)
+        run: |
+          cargo clippy --locked --offline --all-targets -- -D warnings
+          cargo clippy --locked --offline --all-targets --no-default-features -- -D warnings
       - name: Provider harness regressions
         run: |
           python3 -B tests/e2e/interactive_driver.py --self-test

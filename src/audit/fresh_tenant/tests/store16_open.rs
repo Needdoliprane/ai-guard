@@ -5,8 +5,8 @@ use super::*;
 use crate::audit::kubernetes_session::native_gates_tests::{Native, TENANT};
 
 /// The two native profiles, Store15 first as the baseline of each oracle.
-const PROFILES: [fn(&[&str]) -> anyhow::Result<Native>; 2] =
-    [Native::create_many, Native::create_store16];
+type NativeProfileBuilder = fn(&[&str]) -> anyhow::Result<Native>;
+const PROFILES: [NativeProfileBuilder; 2] = [Native::create_many, Native::create_store16];
 
 const LIMITS: Source16EgressLimitsV1 = Source16EgressLimitsV1 {
     max_open_flows: 1,

@@ -766,12 +766,11 @@ async fn import_verification_failure_receipt(
         .read_complete_before(path, scenario_end)
         .await
         .and_then(|bytes| import_verification_failure_marker(&bytes));
-    let receipt = marker.unwrap_or_else(|| {
+    marker.unwrap_or_else(|| {
         json!({
             "version": 1, "stage": "unknown", "enforcer_reason": null, "runtime_effect": "unknown"
         })
-    });
-    receipt
+    })
 }
 
 fn import_verification_failure_marker(stderr: &[u8]) -> Option<Value> {
@@ -1438,7 +1437,7 @@ async fn run(
             since: docker_events_since,
             arm: &arm,
             session: Uuid::parse_str(&worker.launch.session_id)?,
-            cid: &cid,
+            cid,
             started: docker_started,
         };
         let wait_result = wait_terminal(

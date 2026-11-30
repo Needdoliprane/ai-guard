@@ -27,10 +27,7 @@ use super::{
         KubernetesSessionClaimRequestV2, KubernetesSessionStorageRequestV2,
         SessionClaimCreateOutcomeV2,
     },
-    session_effect::{
-        SessionCreateOutcomeV2, SessionDeleteOutcomeV2, SessionFinalizerOutcomeV2,
-        SessionReleaseOutcomeV2,
-    },
+    session_effect::{SessionCreateOutcomeV2, SessionFinalizerOutcomeV2, SessionReleaseOutcomeV2},
     session_instance::{
         KubernetesSessionRuntimeError, KubernetesSessionWorkspaceClaimV2, SessionContainerStateV2,
         SessionInstanceV2, SessionObservationStateV2, SessionObservedV2,
@@ -38,10 +35,7 @@ use super::{
     session_permit::{CentralEffectPermitV2, RetainedEffectClaimV2},
     session_pod::{KubernetesSessionPodRequestV2, session_workspace_claim_name},
     session_protocol::{SessionChannelV3, SessionModeV3},
-    session_requests::{
-        attach_request, delete_claim_request, delete_pod_request, release_finalizer_request,
-        release_gate_request,
-    },
+    session_requests::{attach_request, release_finalizer_request, release_gate_request},
 };
 use crate::broker::held_create_client::sessions::{SessionControlClientV2, SessionControlErrorV2};
 use crate::control::kubernetes_session::{
@@ -676,40 +670,6 @@ impl<'a, L: SessionLedgerV2> SessionDriverV2<'a, L> {
         }
     }
 
-    /// DELETE of one Pod by its UID (stop, or cleanup after the terminal).
-    pub(crate) async fn delete_pod(
-        &mut self,
-        subject: Subject,
-        instance: &SessionInstanceV2,
-    ) -> Driven<()> {
-        let observed = self.runtime.observe_session_instance(instance).await?;
-        let held = matches!(observed.state(), SessionObservationStateV2::Held);
-        let held_version = held.then(|| observed.resource_version());
-        let body = delete_pod_request(
-            self.runtime.binding(),
-            instance.target().pod_name(),
-            instance.pod_uid(),
-            held_version,
-        )?;
-        let Claimed { ack, permit } = self
-            .claim(
-                subject,
-                Action::Delete,
-                &body.request_sha256,
-                Some(instance.pod_uid()),
-                held_version,
-                None,
-                None,
-            )
-            .await?;
-        let sent = self
-            .runtime
-            .delete_session_exact(instance, &observed, permit, &self.cancelled);
-        let outcome = self.sent(&ack, sent.await).await?;
-        self.finish(&ack, instance.pod_uid(), delete_outcome(outcome))
-            .await
-    }
-
     /// The runtime-observed end of one Pod, kept readable by the terminal
     /// finalizer, recorded centrally.
     pub(crate) async fn record_terminal(
@@ -766,31 +726,6 @@ impl<'a, L: SessionLedgerV2> SessionDriverV2<'a, L> {
                 .release_session_finalizer(instance, observed, permit, &self.cancelled);
         let outcome = self.sent(&ack, sent.await).await?;
         self.finish(&ack, instance.pod_uid(), finalizer_outcome(outcome))
-            .await
-    }
-
-    /// DELETE of the workspace claim by its UID once nothing writes to it.
-    pub(crate) async fn delete_workspace(
-        &mut self,
-        claim: &KubernetesSessionWorkspaceClaimV2,
-    ) -> Driven<()> {
-        let body = delete_claim_request(self.runtime.binding(), claim.name(), claim.uid())?;
-        let Claimed { ack, permit } = self
-            .claim(
-                Subject::WorkspaceClaim,
-                Action::Delete,
-                &body.request_sha256,
-                Some(claim.uid()),
-                None,
-                None,
-                None,
-            )
-            .await?;
-        let sent =
-            self.runtime
-                .delete_session_workspace_claim_exact(claim, permit, &self.cancelled);
-        let outcome = self.sent(&ack, sent.await).await?;
-        self.finish(&ack, claim.uid(), delete_outcome(outcome))
             .await
     }
 
@@ -874,20 +809,6 @@ fn release_outcome(outcome: SessionReleaseOutcomeV2) -> StepOutcome {
         },
         SessionReleaseOutcomeV2::RefusedNotApplied { status } => StepOutcome::NotApplied { status },
         SessionReleaseOutcomeV2::Uncertain { http_status, .. } => {
-            StepOutcome::Uncertain { http_status }
-        }
-    }
-}
-/// An accepted DELETE is applied; its terminal still needs an observation.
-/// The runtime does not read the resourceVersion of that answer.
-fn delete_outcome(outcome: SessionDeleteOutcomeV2) -> StepOutcome {
-    match outcome {
-        SessionDeleteOutcomeV2::DeletionRequested => StepOutcome::Applied {
-            resource_version: None,
-        },
-        SessionDeleteOutcomeV2::NotFound => StepOutcome::NotApplied { status: 404 },
-        SessionDeleteOutcomeV2::PreconditionFailed => StepOutcome::NotApplied { status: 409 },
-        SessionDeleteOutcomeV2::Uncertain { http_status, .. } => {
             StepOutcome::Uncertain { http_status }
         }
     }
