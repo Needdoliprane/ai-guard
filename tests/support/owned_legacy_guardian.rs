@@ -20,10 +20,7 @@ use uuid::Uuid;
 #[cfg(target_os = "macos")]
 use super::owned_darwin::DarwinIdentity as NativeIdentity;
 #[cfg(target_os = "linux")]
-#[path = "owned_linux.rs"]
-mod owned_linux;
-#[cfg(target_os = "linux")]
-use owned_linux::LinuxIdentity as NativeIdentity;
+use super::owned_linux::LinuxIdentity as NativeIdentity;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 struct NativeIdentity;

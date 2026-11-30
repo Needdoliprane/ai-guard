@@ -167,6 +167,10 @@ use owned_legacy_guardian::{OwnedLegacyGuardian, require_fresh_role, require_soc
 #[allow(dead_code)]
 #[path = "owned_darwin.rs"]
 mod owned_darwin;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "owned_linux.rs"]
+mod owned_linux;
 
 #[path = "broker_relay_runtime.rs"]
 mod runtime;
