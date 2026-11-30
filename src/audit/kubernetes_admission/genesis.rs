@@ -1,4 +1,4 @@
-//! Audited policy and recovery format markers for held Kubernetes creates.
+//! Audited policy and recovery genesis markers for held Kubernetes creates.
 use super::*;
 use crate::audit::fresh_tenant::{
     FreshTenantOrigin,
@@ -77,7 +77,9 @@ fn checked_recovery_event(event: &Event) -> anyhow::Result<(RecoveryGenesis, Rec
 }
 
 fn unique_marker(db: &Connection, kind: &str) -> anyhow::Result<StoredEvent> {
-    let mut query = db.prepare("SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind=?1 ORDER BY seq LIMIT 2")?;
+    let mut query = db.prepare(
+        "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind=?1 ORDER BY seq LIMIT 2",
+    )?;
     let entries = query
         .query_map([kind], row_event)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -108,7 +110,7 @@ pub(super) fn validate_recovery_marker(db: &Connection) -> anyhow::Result<()> {
     let create = unique_marker(db, GENESIS_KIND)?;
     let policy = unique_marker(db, POLICY_GENESIS_KIND)?;
     let checkpoint = unique_marker(db, "control.broker_checkpoints.genesis")?;
-    super::super::broker_checkpoint_migration::marker(&checkpoint.event)?;
+    super::super::broker_registry::checkpoint_genesis::marker(&checkpoint.event)?;
     let tenant: String = db.query_row(
         "SELECT tenant_id FROM tenant_binding WHERE singleton=1",
         [],
@@ -143,11 +145,14 @@ pub(super) fn validate_recovery_marker(db: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn initialize_recovery(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
+pub(super) fn initialize_recovery_legacy_fixture(
+    store: &Store,
+    tx: &Transaction<'_>,
+) -> anyhow::Result<()> {
     let schema: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     anyhow::ensure!(
         schema == 12,
-        "held Kubernetes recovery migration requires exact schema12"
+        "held Kubernetes recovery genesis requires exact schema12"
     );
     validate_recovery_marker(tx)?;
     write_recovery_genesis(store, tx, RecoveryOrigin::migrated())
@@ -196,7 +201,6 @@ fn write_recovery_genesis(
         serde_json::to_value(&event)? == original,
         "held Kubernetes recovery marker changed during preparation"
     );
-    // The recovery marker is charged to control capacity.
     store.append_in_transaction(tx, event, payload)?;
     Ok(())
 }
@@ -267,7 +271,7 @@ pub(super) fn validate_marker(
     Ok(())
 }
 
-pub(super) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
+pub(super) fn initialize_policy(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
     let (create_genesis_seq, create_genesis_hash): (i64, String) = tx.query_row(
         "SELECT seq,hash FROM events WHERE kind=?1",
         [GENESIS_KIND],
@@ -301,7 +305,6 @@ pub(super) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<
         serde_json::to_value(&event)? == original,
         "held Kubernetes policy marker changed during preparation"
     );
-    // Maintenance is charged to ordinary capacity and the existing time floor.
     store.append_in_transaction(tx, event, payload)?;
     Ok(())
 }

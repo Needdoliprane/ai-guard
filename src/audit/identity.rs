@@ -19,6 +19,12 @@ pub(crate) struct AuthenticationMembershipSnapshotV1 {
 mod scoped_read_tests;
 
 #[cfg(all(test, unix))]
+mod human_rights_native_tests;
+
+#[cfg(all(test, unix))]
+mod projection_native_tests;
+
+#[cfg(all(test, unix))]
 #[path = "identity_authentication_metadata_tests.rs"]
 mod authentication_metadata_tests;
 

@@ -1,13 +1,13 @@
-//! Audited origin of the broker checkpoint record kind.
-use super::*;
+//! Audited genesis marker for the broker checkpoint record kind.
 use crate::audit::fresh_tenant::{
     FreshTenantOrigin,
     catalog_origin::{CatalogOrigin, read_markers},
 };
+use crate::audit::*;
 use crate::broker_registry::{format_time, parse_time};
 use crate::control::{hash, uuid};
 
-pub(super) const GENESIS_KIND: &str = "control.broker_checkpoints.genesis";
+pub(in crate::audit) const GENESIS_KIND: &str = "control.broker_checkpoints.genesis";
 type Origin = CatalogOrigin<11>;
 
 #[derive(Serialize, Deserialize)]
@@ -21,13 +21,13 @@ struct Genesis {
     previous_hash: String,
 }
 
-pub(super) fn marker(event: &Event) -> anyhow::Result<()> {
+pub(in crate::audit) fn marker(event: &Event) -> anyhow::Result<()> {
     checked_marker(event).map(|_| ())
 }
 
 fn checked_marker(event: &Event) -> anyhow::Result<(Genesis, Origin)> {
     let (value, origin) = Origin::decode::<Genesis>(&event.data)
-        .context("invalid broker checkpoint migration marker")?;
+        .context("invalid broker checkpoint genesis marker")?;
     validate_tenant_id(&value.tenant_id)?;
     uuid(&value.control_namespace_uuid)?;
     uuid(&event.id)?;
@@ -51,12 +51,12 @@ fn checked_marker(event: &Event) -> anyhow::Result<(Genesis, Origin)> {
             && event.decision.is_none()
             && event.result.is_none()
             && format_time(parse_time(&event.timestamp)?) == event.timestamp,
-        "invalid broker checkpoint migration marker"
+        "invalid broker checkpoint genesis marker"
     );
     Ok((value, origin))
 }
 
-pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
+pub(in crate::audit) fn validate(db: &Connection) -> anyhow::Result<()> {
     let schema = crate::audit::fresh_tenant::inherited_format(db)?;
     let rows = read_markers(db, GENESIS_KIND)?;
     if schema < 12 {
@@ -95,22 +95,25 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
             && value.previous_hash == stored.prev_hash
             && prior_genesis < stored.seq
             && parse_time(&stored.event.timestamp)? <= parse_time(&stored.received_at)?,
-        "broker checkpoint migration marker differs from retained control history"
+        "broker checkpoint genesis marker differs from retained control history"
     );
     Ok(())
 }
 
-pub(super) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
+pub(in crate::audit) fn initialize_legacy_fixture(
+    store: &Store,
+    tx: &Transaction<'_>,
+) -> anyhow::Result<()> {
     let schema: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     anyhow::ensure!(
         schema == 11,
-        "broker checkpoint migration requires exact schema11"
+        "broker checkpoint genesis requires exact schema11"
     );
     validate(tx)?;
     write_genesis(store, tx, Origin::migrated())
 }
 
-pub(super) fn initialize_fresh(
+pub(in crate::audit) fn initialize_fresh(
     store: &Store,
     tx: &Transaction<'_>,
     origin: &FreshTenantOrigin,
@@ -141,20 +144,8 @@ fn write_genesis(store: &Store, tx: &Transaction<'_>, origin: Origin) -> anyhow:
     let (event, payload) = store.prepare_event(event)?;
     anyhow::ensure!(
         serde_json::to_value(&event)? == original,
-        "migration marker was redacted"
+        "broker checkpoint genesis marker was redacted"
     );
-    // The control transaction owns the marker and its audit capacity.
     store.append_in_transaction(tx, event, payload)?;
     Ok(())
-}
-
-impl Store {
-    /// Backed-up11→12 maintenance. The new record kind stays unavailable until
-    /// this exact transaction and marker commit; no worker is started or freed.
-    pub fn migrate_broker_checkpoints_v12(
-        &self,
-        backup: &Path,
-    ) -> anyhow::Result<crate::control::MigrationReportV1> {
-        self.migrate_control_version(backup, 11, 12)
-    }
 }

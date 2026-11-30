@@ -1,3 +1,4 @@
+//! Audited genesis marker for the Kubernetes session reservation ledger.
 use super::*;
 use crate::audit::fresh_tenant::{
     FreshTenantOrigin,
@@ -16,9 +17,11 @@ struct Genesis {
     previous_seq: i64,
     previous_hash: String,
 }
+
 pub(super) fn marker(event: &Event) -> anyhow::Result<()> {
     checked_marker(event).map(|_| ())
 }
+
 fn checked_marker(event: &Event) -> anyhow::Result<(Genesis, Origin)> {
     let (marker, origin) = Origin::decode::<Genesis>(&event.data)?;
     crate::tenancy::validate_tenant_id(&marker.tenant_id)?;
@@ -47,6 +50,7 @@ fn checked_marker(event: &Event) -> anyhow::Result<(Genesis, Origin)> {
     )?;
     Ok((marker, origin))
 }
+
 pub(super) fn genesis(db: &Connection, tenant: &str) -> anyhow::Result<(i64, String)> {
     let rows = read_markers(db, GENESIS_KIND)?;
     conflict(rows.len() == 1)?;
@@ -65,8 +69,11 @@ pub(super) fn genesis(db: &Connection, tenant: &str) -> anyhow::Result<(i64, Str
             && marker.previous_hash == stored.prev_hash
             && parse_time(&stored.event.timestamp)? <= parse_time(&stored.received_at)?,
     )?;
-    let meta: (i64, String) = db.query_row("SELECT genesis_seq,genesis_hash FROM kubernetes_session_reservation_meta WHERE singleton=1", [],
-        |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let meta: (i64, String) = db.query_row(
+        "SELECT genesis_seq,genesis_hash FROM kubernetes_session_reservation_meta WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     conflict(meta == (stored.seq, stored.hash.clone()))?;
     let worker_marker: i64 = db.query_row(
         "SELECT seq FROM events WHERE kind='control.identity.workers_access.genesis'",
@@ -76,11 +83,13 @@ pub(super) fn genesis(db: &Connection, tenant: &str) -> anyhow::Result<(i64, Str
     conflict(worker_marker < stored.seq)?;
     Ok(meta)
 }
-pub(super) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
+
+pub(super) fn initialize_legacy_fixture(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
     let schema: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     require(schema == 10)?;
     write_genesis(store, tx, Origin::migrated())
 }
+
 pub(in crate::audit) fn initialize_fresh(
     store: &Store,
     tx: &Transaction<'_>,
@@ -91,6 +100,7 @@ pub(in crate::audit) fn initialize_fresh(
     genesis(tx, &store.tenant_id)?;
     Ok(())
 }
+
 fn write_genesis(store: &Store, tx: &Transaction<'_>, origin: Origin) -> anyhow::Result<()> {
     for (_, _, sql) in SCHEMA {
         tx.execute_batch(sql)?;
@@ -114,8 +124,10 @@ fn write_genesis(store: &Store, tx: &Transaction<'_>, origin: Origin) -> anyhow:
     let original = serde_json::to_value(&event)?;
     let (event, payload) = store.prepare_event(event)?;
     permission(serde_json::to_value(&event)? == original)?;
-    // The control append and reservation projection commit in the same transaction.
     let stored = store.append_in_transaction(tx, event, payload)?;
-    tx.execute("INSERT INTO kubernetes_session_reservation_meta(singleton,genesis_seq,genesis_hash) VALUES(1,?1,?2)", params![stored.seq, stored.hash])?;
+    tx.execute(
+        "INSERT INTO kubernetes_session_reservation_meta(singleton,genesis_seq,genesis_hash) VALUES(1,?1,?2)",
+        params![stored.seq, stored.hash],
+    )?;
     Ok(())
 }

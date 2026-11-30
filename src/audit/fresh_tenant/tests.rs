@@ -232,7 +232,7 @@ fn native_store15_reopens_twice_through_owned_startup() -> anyhow::Result<()> {
             assert_eq!(source.anchor.first_receipt.as_ref(), Some(&first));
             for kind in [
                 kubernetes_session::GENESIS_KIND,
-                broker_checkpoint_migration::GENESIS_KIND,
+                broker_registry::checkpoint_genesis::GENESIS_KIND,
                 "control.kubernetes.create.recovery.genesis",
                 "control.egress_policy.genesis",
             ] {

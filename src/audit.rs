@@ -167,9 +167,6 @@ pub(crate) fn control_delivery_kind(kind: &str) -> bool {
         ]
         .contains(&kind)
 }
-mod broker_checkpoint_migration;
-#[cfg(test)]
-mod broker_checkpoint_migration_tests;
 mod broker_registry;
 #[cfg(feature = "mysql-storage")]
 pub(crate) use broker_registry::prepared_admin as prepared_broker_admin;
@@ -206,9 +203,7 @@ mod metadata;
 pub(crate) mod owned_session_stop;
 mod review_access;
 mod review_authority;
-mod review_authority_migration;
 mod review_binding;
-mod review_format14;
 mod review_startup;
 pub(crate) mod session_message;
 pub(crate) mod session_prepare;
@@ -221,9 +216,6 @@ pub(crate) use review_access::{HumanSourceAccess, ReviewAccessFailure, StoreOper
 pub(crate) use review_authority::AuthorityReceiptV1;
 #[cfg(feature = "mysql-storage")]
 pub(crate) use review_authority::owned_mysql as owned_mysql_authority;
-pub(crate) use review_authority_migration::{
-    LegacySessionPrepareAdoptionRefused, ReviewSourceMigrationState, VerifiedReviewSourceBackup,
-};
 #[cfg(all(test, feature = "mysql-storage"))]
 pub(crate) use review_binding::review_binding_fixture;
 #[cfg(feature = "mysql-storage")]
@@ -231,8 +223,9 @@ pub(crate) use review_binding::{
     MAX_REVIEW_BINDING_RECORD_BYTES, Projection as ReviewBindingProjection, ReviewBindingRow,
 };
 pub(crate) use review_startup::{
-    NativeContentsPreflight, ReviewStoreMaintenance, ReviewStoreMaintenanceWriter,
-    ReviewStoreStartup,
+    LegacySessionPrepareAdoptionRefused, NativeContentsPreflight, ReviewSourceMigrationState,
+    ReviewStoreMaintenance, ReviewStoreMaintenanceWriter, ReviewStoreStartup,
+    VerifiedReviewSourceBackup,
 };
 #[cfg(test)]
 pub(crate) mod kubernetes_admission_state_tests;
@@ -240,8 +233,6 @@ pub(crate) mod kubernetes_admission_state_tests;
 mod kubernetes_admission_tests;
 #[cfg(test)]
 mod kubernetes_policy_tests;
-#[cfg(test)]
-mod kubernetes_session_migration_tests;
 #[cfg(test)]
 mod native_test_seed;
 #[cfg(test)]
@@ -295,6 +286,8 @@ pub mod retention;
 pub mod signed_checkpoint;
 mod storage;
 use storage::{InitializationGuard, StoreStorage};
+#[cfg(all(test, unix))]
+mod owned_session_tests;
 #[cfg(test)]
 mod resource_tests;
 
@@ -580,7 +573,12 @@ fn schema_objects(
         version
     };
     inherited_schema_objects(inherited)
-        .chain(review_format14::schema_objects().filter(move |_| matches!(version, 14 | 15)))
+        .chain(
+            review_authority::SCHEMA
+                .iter()
+                .chain(review_binding::SCHEMA.iter())
+                .filter(move |_| matches!(version, 14 | 15)),
+        )
         .chain(egress::SCHEMA.iter().filter(move |_| version == 15))
         // The retention ledger exists exactly when its chain marker does.
         .chain(retention::ledger::SCHEMA.iter().filter(move |_| retention))
@@ -888,7 +886,12 @@ fn validate_schema_for(
         } else {
             [].iter()
         })
-        .chain(review_format14::auto_index_counts().filter(move |_| matches!(version, 14 | 15)))
+        .chain(
+            review_authority::AUTO_INDEX_COUNTS
+                .iter()
+                .chain(review_binding::AUTO_INDEX_COUNTS.iter())
+                .filter(move |_| matches!(version, 14 | 15)),
+        )
         .chain(
             egress::AUTO_INDEX_COUNTS
                 .iter()

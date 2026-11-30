@@ -22,8 +22,8 @@ pub(super) mod supervision;
 mod kubernetes_session_quota_tests;
 
 #[cfg(test)]
-#[path = "control/projection14_tests.rs"]
-mod projection14_tests;
+#[path = "control/usage_worker_fixture.rs"]
+mod usage_worker_fixture;
 
 /// The control genesis, read only through `control_meta`: its stored hash must
 /// equal `control_meta.genesis_hash` and the digest of its exact stored bytes.
@@ -507,12 +507,12 @@ fn validate_projections(
             cleanup_history.observe_binding(&stored.event)?;
             continue;
         }
-        if stored.event.kind == super::broker_checkpoint_migration::GENESIS_KIND {
+        if stored.event.kind == super::broker_registry::checkpoint_genesis::GENESIS_KIND {
             anyhow::ensure!(
                 matches!(version, 12..=15),
                 "broker checkpoint marker requires schema12 or schema13"
             );
-            super::broker_checkpoint_migration::marker(&stored.event)?;
+            super::broker_registry::checkpoint_genesis::marker(&stored.event)?;
             continue;
         }
         if stored.event.kind == "control.kubernetes.create.recovery.genesis" {
@@ -823,9 +823,9 @@ fn validate_projections(
     super::relay_admission::validate(db)?;
     super::kubernetes_admission::validate(db)?;
     super::kubernetes_session::validate(db)?;
-    super::broker_checkpoint_migration::validate(db)?;
+    super::broker_registry::checkpoint_genesis::validate(db)?;
     if matches!(version, 14 | 15) {
-        super::review_format14::validate(db)?;
+        super::review_binding::validate_review_history(db)?;
     }
     super::egress::validate(db)?;
     Ok(())
@@ -1691,6 +1691,13 @@ impl Store {
     ) -> anyhow::Result<MigrationReportV1> {
         self.migrate_control_version(backup_path, 9, 10)
     }
+    /// Legacy 11→12 fixture helper; unreachable from any shipped V1 CLI command.
+    pub fn migrate_broker_checkpoints_v12(
+        &self,
+        backup_path: &Path,
+    ) -> anyhow::Result<MigrationReportV1> {
+        self.migrate_control_version(backup_path, 11, 12)
+    }
     /// Explicit backed-up offline maintenance appending the human rights
     /// marker on a store that already carries the worker-access marker. The
     /// store format (`user_version`) is unchanged; never activates supervision.
@@ -1939,7 +1946,7 @@ impl Store {
             9 => super::kubernetes_admission::initialize_policy(self, &tx)?,
             10 => self.initialize_human_workers(&tx)?,
             11 => super::kubernetes_session::initialize(self, &tx)?,
-            12 => super::broker_checkpoint_migration::initialize(self, &tx)?,
+            12 => super::broker_registry::checkpoint_genesis::initialize_legacy_fixture(self, &tx)?,
             13 => super::kubernetes_admission::initialize_recovery(self, &tx)?,
             _ => return Err(ControlFailure::InvalidRequest.into()),
         }

@@ -7,6 +7,7 @@ use crate::broker_registry::*;
 use chrono::{DateTime, Duration, Utc};
 
 mod checkpoint;
+pub(super) mod checkpoint_genesis;
 #[cfg(test)]
 mod checkpoint_tests;
 pub(super) mod federation;

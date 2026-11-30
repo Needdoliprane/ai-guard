@@ -16,14 +16,6 @@ use uuid::Uuid;
 const MAX_RECOVERY: u64 = 262_144;
 const MAX_CREDENTIAL: u64 = 128;
 
-#[cfg(test)]
-#[path = "schema13_offline_baseline_tests.rs"]
-mod schema13_offline_baseline_tests;
-
-#[cfg(test)]
-#[path = "schema13_offline_tests.rs"]
-mod schema13_offline_tests;
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Recovery {

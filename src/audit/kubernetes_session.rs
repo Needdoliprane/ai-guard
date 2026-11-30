@@ -11,8 +11,8 @@ mod authorization;
 mod confirmation;
 mod control_recovery;
 pub(crate) mod effects;
-mod migration;
-pub(super) use migration::initialize_fresh;
+mod genesis;
+pub(super) use genesis::initialize_fresh;
 mod model;
 mod mutations;
 #[cfg(test)]
@@ -130,7 +130,7 @@ pub(crate) use control_recovery::{
     ControlRecoverBeforeEffectV2, KubernetesSessionControlRecoveryAuthorizationV2,
 };
 pub(super) fn initialize(store: &Store, tx: &Transaction<'_>) -> anyhow::Result<()> {
-    migration::initialize(store, tx)
+    genesis::initialize_legacy_fixture(store, tx)
 }
 pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     replay::validate(db)?;
@@ -150,7 +150,7 @@ pub(super) fn workload_audit_identity(
         return Ok(None);
     }
     if event.kind == GENESIS_KIND {
-        migration::marker(event)?;
+        genesis::marker(event)?;
         return Ok(None);
     }
     let record = model::record(event)?;

@@ -23,18 +23,33 @@ mod inspection;
 mod replay;
 pub(super) use inspection::require_inspection_format;
 use replay::*;
-pub(super) use replay::{
-    emission_policy_receipts_at, marker, policy_context_unavailable_at, validate,
-};
+pub(super) use replay::{emission_policy_receipts_at, marker, validate};
 mod mutation;
 pub(super) use mutation::TerminalReservation;
-mod migration;
-pub(crate) use migration::{SourceBackupStepV1, VerifiedEgressSourceBackup, VerifiedSourceBackup};
-pub(super) use migration::{
-    confirm_format15, install_format15, maintenance_prefix, physical_for, prepare_backup,
-    prepare_backup_for, resume_backup, resume_backup_for, validate_maintenance_identity,
-    verify_in_place_backup,
-};
+
+/// Unconstructible fail-closed witness retained solely until
+/// `human_authority::migration` is removed in the sibling `legacy-removal` lane.
+pub(crate) struct VerifiedEgressSourceBackup<'a> {
+    unreachable: std::convert::Infallible,
+    _marker: std::marker::PhantomData<
+        &'a crate::human_authority::maintenance::HumanMaintenanceSourceToken,
+    >,
+}
+
+pub(crate) type VerifiedSourceBackup<'a> = VerifiedEgressSourceBackup<'a>;
+
+impl VerifiedEgressSourceBackup<'_> {
+    pub(crate) fn journal_observation(
+        &self,
+        _token: &crate::human_authority::maintenance::HumanMaintenanceSourceToken,
+    ) -> anyhow::Result<(
+        crate::human_authority::SourceStorageBindingV1,
+        review_authority::AuthorityReceiptV1,
+        u64,
+    )> {
+        match self.unreachable {}
+    }
+}
 
 #[cfg(all(test, unix))]
 mod fixtures;

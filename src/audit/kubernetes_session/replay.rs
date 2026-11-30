@@ -147,7 +147,7 @@ pub(super) fn validate_origin(
     evidence: &Evidence,
     before: Option<i64>,
 ) -> anyhow::Result<()> {
-    let (marker, _) = migration::genesis(db, &evidence.actor.tenant_id)?;
+    let (marker, _) = genesis::genesis(db, &evidence.actor.tenant_id)?;
     permission(
         evidence.origin_seq >= marker && before.is_none_or(|seq| evidence.origin_seq < seq),
     )?;
@@ -324,13 +324,13 @@ fn prefix(
         [],
         |row| row.get(0),
     )?;
-    let (marker, _) = migration::genesis(db, &tenant)?;
+    let (marker, _) = genesis::genesis(db, &tenant)?;
     let mut states = BTreeMap::<String, (KubernetesSessionReservationSnapshotV2, i64)>::new();
     let mut statement = db.prepare("SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind GLOB 'control.kubernetes.session.*' AND seq<?1 ORDER BY seq")?;
     for item in statement.query_map([before], row_event)? {
         let stored = item?;
         if stored.event.kind == GENESIS_KIND {
-            migration::marker(&stored.event)?;
+            genesis::marker(&stored.event)?;
             continue;
         }
         conflict(stored.seq > marker)?;
@@ -390,7 +390,7 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
         [],
         |row| row.get(0),
     )?;
-    let (marker, _) = migration::genesis(db, &tenant)?;
+    let (marker, _) = genesis::genesis(db, &tenant)?;
     let mut statement = db.prepare("SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind GLOB 'control.kubernetes.session.*' AND kind<>?1 ORDER BY seq")?;
     for stored in statement.query_map([GENESIS_KIND], row_event)? {
         let stored = stored?;
