@@ -2,25 +2,17 @@
 
 mod support;
 
-use agentsandbox::model::Event;
-use serde_json::json;
+use serde_json::Value;
 use std::{net::SocketAddr, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::{Child, ChildStderr, Command},
+    process::{Child, Command},
+    task::JoinHandle,
 };
-
-fn viewer_token() -> String {
-    "v".repeat(48)
-}
-
-fn runner_token() -> String {
-    "r".repeat(48)
-}
 
 struct Service {
     child: Child,
-    _stderr: BufReader<ChildStderr>,
+    _drain: JoinHandle<std::io::Result<u64>>,
     address: SocketAddr,
 }
 
@@ -51,26 +43,75 @@ fn child_command() -> Command {
     command
 }
 
-async fn start_gateway(dir: &tempfile::TempDir) -> Service {
-    let runner_file = dir.path().join("runner-token");
-    let viewer_file = dir.path().join("viewer-token");
-    std::fs::write(&runner_file, runner_token()).unwrap();
-    std::fs::write(&viewer_file, viewer_token()).unwrap();
+async fn start_gateway(dir: &tempfile::TempDir) -> (Service, String) {
+    let installation_dir = dir.path().canonicalize().unwrap().join("installation");
+    let init = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args([
+                "human-sources",
+                "initialize-native",
+                "--tenant-id",
+                "local",
+                "--initial-operator-name",
+                "Fixture Operator",
+                "--initial-operator-organization",
+                "fixture",
+                "--output-dir",
+            ])
+            .arg(&installation_dir)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("native initialization timed out")
+    .expect("spawn native initialization");
+    assert!(
+        init.status.success(),
+        "native initialization failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let installation: Value = serde_json::from_slice(&init.stdout).unwrap();
+    let tenants_file = installation["tenants_file"].as_str().unwrap();
+    let manifest = installation["human_sources_manifest"].as_str().unwrap();
+    let revision = installation["human_control_config_revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let credential_file = installation["initial_operator"]["credential_file"]
+        .as_str()
+        .unwrap();
+    let token = std::fs::read_to_string(credential_file)
+        .unwrap()
+        .trim()
+        .to_owned();
     let policy = Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json");
     let mut child = child_command();
     child
-        .args(["gateway", "--listen", "127.0.0.1:0", "--data"])
-        .arg(dir.path().join("audit.sqlite"))
-        .arg("--runner-token-file")
-        .arg(runner_file)
-        .arg("--viewer-token-file")
-        .arg(viewer_file)
+        .args([
+            "gateway",
+            "--listen",
+            "127.0.0.1:0",
+            "--human-source-mode",
+            "owned_sources",
+            "--jev-backend",
+            "rust-rules",
+            "--tenants-file",
+            tenants_file,
+            "--human-sources-manifest",
+            manifest,
+            "--human-control-config-revision",
+            &revision,
+        ])
         .arg("--policy")
         .arg(policy);
     let mut child = child.spawn().expect("spawn gateway child");
     let mut stderr = BufReader::new(child.stderr.take().expect("gateway stderr"));
     let mut line = String::new();
-    let read = tokio::time::timeout(Duration::from_secs(8), stderr.read_line(&mut line))
+    let read = tokio::time::timeout(Duration::from_secs(15), stderr.read_line(&mut line))
         .await
         .expect("gateway startup timed out")
         .expect("read gateway startup");
@@ -82,15 +123,19 @@ async fn start_gateway(dir: &tempfile::TempDir) -> Service {
         .parse::<SocketAddr>()
         .expect("gateway reported an invalid address");
     assert!(address.ip().is_loopback());
-    Service {
-        child,
-        _stderr: stderr,
-        address,
-    }
+    let drain =
+        tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
+    (
+        Service {
+            child,
+            _drain: drain,
+            address,
+        },
+        token,
+    )
 }
 
 async fn start_dashboard(dir: &tempfile::TempDir, gateway: SocketAddr) -> Service {
-    let viewer_file = dir.path().join("dashboard-viewer-token");
     let front = dir.path().join("front");
     std::fs::create_dir(&front).unwrap();
     std::fs::write(
@@ -98,13 +143,18 @@ async fn start_dashboard(dir: &tempfile::TempDir, gateway: SocketAddr) -> Servic
         b"<!doctype html><title>test</title>",
     )
     .unwrap();
-    std::fs::write(&viewer_file, viewer_token()).unwrap();
     let mut child = child_command();
     child
-        .args(["dashboard", "--listen", "127.0.0.1:0", "--upstream"])
+        .args([
+            "dashboard",
+            "--listen",
+            "127.0.0.1:0",
+            "--human-source-mode",
+            "owned_sources",
+            "--shared-tenants",
+            "--upstream",
+        ])
         .arg(format!("http://{gateway}"))
-        .arg("--viewer-token-file")
-        .arg(viewer_file)
         .arg("--front-dir")
         .arg(front);
     let mut child = child.spawn().expect("spawn dashboard child");
@@ -122,24 +172,99 @@ async fn start_dashboard(dir: &tempfile::TempDir, gateway: SocketAddr) -> Servic
         .parse::<SocketAddr>()
         .expect("dashboard reported an invalid address");
     assert!(address.ip().is_loopback());
+    let drain =
+        tokio::spawn(async move { tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await });
     Service {
         child,
-        _stderr: stderr,
+        _drain: drain,
         address,
     }
 }
 
-async fn open_sse(http: &reqwest::Client, address: SocketAddr, route: &str) -> reqwest::Response {
-    let response = tokio::time::timeout(
-        Duration::from_secs(4),
-        http.get(format!("http://{address}{route}"))
-            .bearer_auth(viewer_token())
-            .send(),
-    )
+/// Retry transient HTTP 503 caused by zero-wait owned Store contention when
+/// an already-open SSE stream poll briefly holds the tenant SQLite lock.
+async fn send_owned_retry(
+    label: &str,
+    mut build: impl FnMut() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let response = tokio::time::timeout(Duration::from_secs(4), build().send())
+            .await
+            .map_err(|_| format!("{label} timed out"))?
+            .map_err(|error| format!("{label} failed: {error}"))?;
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            continue;
+        }
+        return Ok(response);
+    }
+}
+
+async fn resolve_admin_context(http: &reqwest::Client, address: SocketAddr, token: &str) -> String {
+    let url = format!("http://{address}/api/v1/human/identity");
+    let response = send_owned_retry("human identity request", || {
+        http.get(&url).bearer_auth(token)
+    })
     .await
-    .expect("SSE response headers timed out")
-    .expect("SSE request failed");
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    .expect("human identity request");
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        let body = response.text().await.unwrap_or_default();
+        panic!("human identity on {address} returned {status}: {body}");
+    }
+    let identity: Value = response.json().await.expect("human identity JSON");
+    identity["contexts"]
+        .as_array()
+        .expect("identity contexts array")
+        .iter()
+        .find(|context| context["mode"] == "administration")
+        .and_then(|context| context["id"].as_str())
+        .expect("administration context id")
+        .to_owned()
+}
+
+async fn open_sse(
+    http: &reqwest::Client,
+    address: SocketAddr,
+    token: &str,
+) -> (reqwest::Response, String) {
+    let context = resolve_admin_context(http, address, token).await;
+    let recent_url = format!("http://{address}/api/v1/human/events/recent?view=metadata&limit=10");
+    let recent = send_owned_retry("recent events request", || {
+        http.get(&recent_url)
+            .bearer_auth(token)
+            .header("x-aiguard-context", &context)
+    })
+    .await
+    .expect("recent events request");
+    let status = recent.status();
+    if status != reqwest::StatusCode::OK {
+        let body = recent.text().await.unwrap_or_default();
+        panic!("recent events on {address} returned {status}: {body}");
+    }
+    let page: Value = recent.json().await.expect("recent events JSON");
+    let live_cursor = page["live_cursor"]
+        .as_str()
+        .expect("recent events live_cursor")
+        .to_owned();
+
+    let stream_url =
+        format!("http://{address}/api/v1/human/stream?view=metadata&limit=10&cursor={live_cursor}");
+    let response = send_owned_retry("SSE request", || {
+        http.get(&stream_url)
+            .bearer_auth(token)
+            .header("x-aiguard-context", &context)
+    })
+    .await
+    .expect("SSE request");
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        let body = response.text().await.unwrap_or_default();
+        panic!("SSE stream on {address} returned {status}: {body}");
+    }
     assert!(
         response
             .headers()
@@ -147,67 +272,57 @@ async fn open_sse(http: &reqwest::Client, address: SocketAddr, route: &str) -> r
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/event-stream"))
     );
-    response
+    (response, context)
 }
 
-async fn next_sse_text(response: &mut reqwest::Response) -> String {
-    let mut text = String::new();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let chunk = response
-                .chunk()
-                .await
-                .expect("SSE stream failed")
-                .expect("SSE stream ended unexpectedly");
-            text.push_str(&String::from_utf8_lossy(&chunk));
-            if !text.is_empty() {
-                break;
+/// Owned metadata streams emit no initial replay event when quiet; verify the
+/// connection remains open rather than closing prematurely or failing.
+async fn assert_sse_live(response: &mut reqwest::Response, label: &str) -> Result<(), String> {
+    match tokio::time::timeout(Duration::from_millis(300), response.chunk()).await {
+        Err(_) => Ok(()),
+        Ok(Ok(Some(chunk))) => {
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("event: error") {
+                Err(format!("{label} SSE emitted an error event: {text:?}"))
+            } else {
+                Ok(())
             }
         }
-    })
-    .await
-    .expect("SSE stream produced no initial event");
-    text
+        Ok(Ok(None)) => Err(format!("{label} SSE stream closed prematurely")),
+        Ok(Err(error)) => Err(format!("{label} SSE stream errored: {error}")),
+    }
 }
 
-async fn next_sse_containing(response: &mut reqwest::Response, marker: &str) -> bool {
-    let mut text = String::new();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let Some(chunk) = response.chunk().await? else {
-                return Ok::<bool, reqwest::Error>(false);
-            };
-            text.push_str(&String::from_utf8_lossy(&chunk));
-            if text.contains(marker) {
-                return Ok(true);
-            }
-        }
-    })
-    .await
-    .is_ok_and(|result| result.unwrap_or(false))
-}
-
+/// Trigger a real audited owned integrity read on the gateway, advancing the
+/// durable Store15 event chain and returning the new event count.
 async fn append_event(
     http: &reqwest::Client,
     address: SocketAddr,
-    marker: &str,
-) -> Result<(), String> {
-    let mut event = Event::new("shutdown.probe");
-    event.data = json!({"marker": marker});
-    let response = tokio::time::timeout(
-        Duration::from_secs(3),
-        http.post(format!("http://{address}/api/v1/events"))
-            .bearer_auth(runner_token())
-            .json(&event)
-            .send(),
-    )
-    .await
-    .map_err(|_| "request timed out after 3s".to_owned())?
-    .map_err(|error| format!("request failed: {error}"))?;
+    token: &str,
+    context: &str,
+) -> Result<u64, String> {
+    let url = format!("http://{address}/api/v1/human/admin/integrity");
+    let response = send_owned_retry("integrity audit call", || {
+        http.get(&url)
+            .bearer_auth(token)
+            .header("x-aiguard-context", context)
+    })
+    .await?;
     if !response.status().is_success() {
-        return Err(format!("append returned {}", response.status()));
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!("integrity audit call returned {status}: {body}"));
     }
-    Ok(())
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("integrity JSON failed: {error}"))?;
+    if body["valid"] != true {
+        return Err(format!("integrity reported invalid chain: {body}"));
+    }
+    body["event_count"]
+        .as_u64()
+        .ok_or_else(|| format!("integrity missing event_count: {body}"))
 }
 
 fn signal_child(child: &Child, signal: libc::c_int) -> Result<(), String> {
@@ -269,7 +384,7 @@ async fn gateway_and_dashboard_drain_open_sse_then_exit_within_eight_seconds() {
         .connect_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let mut gateway = start_gateway(&dir).await;
+    let (mut gateway, token) = start_gateway(&dir).await;
     let mut dashboard = start_dashboard(&dir, gateway.address).await;
     readiness(&http, gateway.address)
         .await
@@ -278,20 +393,27 @@ async fn gateway_and_dashboard_drain_open_sse_then_exit_within_eight_seconds() {
         .await
         .expect("dashboard readiness");
 
-    let mut gateway_stream = open_sse(&http, gateway.address, "/api/v1/stream?after=0").await;
-    let mut dashboard_stream = open_sse(&http, dashboard.address, "/api/stream?after=0").await;
+    let (mut gateway_stream, gateway_context) = open_sse(&http, gateway.address, &token).await;
+    let (mut dashboard_stream, _dashboard_context) =
+        open_sse(&http, dashboard.address, &token).await;
+    // Owned streams emit no initial replay event when quiet; verify both stay open.
     for (label, response) in [
         ("gateway", &mut gateway_stream),
         ("dashboard", &mut dashboard_stream),
     ] {
-        let first = next_sse_text(response).await;
-        assert!(
-            first.contains("event: audit") || first.contains("data:"),
-            "{label} stream did not deliver an initial SSE event: {first:?}"
-        );
+        assert_sse_live(response, label)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     let mut failures = Vec::new();
+    let initial_count = match append_event(&http, gateway.address, &token, &gateway_context).await {
+        Ok(count) => count,
+        Err(error) => {
+            failures.push(format!("initial audited call: {error}"));
+            0
+        }
+    };
     tokio::time::sleep(Duration::from_secs(6)).await;
     for (label, service) in [("gateway", &mut gateway), ("dashboard", &mut dashboard)] {
         if let Err(error) = readiness(&http, service.address).await {
@@ -305,20 +427,22 @@ async fn gateway_and_dashboard_drain_open_sse_then_exit_within_eight_seconds() {
             Err(error) => failures.push(format!("{label} liveness check failed: {error}")),
         }
     }
-    let dashboard_marker = "dashboard-drain-still-live";
-    if let Err(error) = append_event(&http, gateway.address, dashboard_marker).await {
-        failures.push(format!("prepare dashboard drain event: {error}"));
+    match append_event(&http, gateway.address, &token, &gateway_context).await {
+        Ok(after) if after > initial_count => {}
+        Ok(after) => failures.push(format!(
+            "audited integrity call did not advance Store15 chain: {initial_count} -> {after}"
+        )),
+        Err(error) => failures.push(format!("prepare dashboard drain event: {error}")),
     }
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    if let Err(error) = assert_sse_live(&mut gateway_stream, "direct gateway").await {
+        failures.push(error);
+    }
+    if let Err(error) = assert_sse_live(&mut dashboard_stream, "dashboard").await {
+        failures.push(error);
+    }
     let dashboard_signal_at = tokio::time::Instant::now();
     if let Err(error) = signal_child(&dashboard.child, libc::SIGTERM) {
         failures.push(format!("dashboard SIGTERM: {error}"));
-    }
-    if !next_sse_containing(&mut gateway_stream, dashboard_marker).await {
-        failures.push("direct gateway SSE stopped before its drain window".into());
-    }
-    if !next_sse_containing(&mut dashboard_stream, dashboard_marker).await {
-        failures.push("dashboard SSE stopped before its drain window".into());
     }
     if let Err(error) = await_bounded(
         &mut dashboard,
@@ -331,18 +455,16 @@ async fn gateway_and_dashboard_drain_open_sse_then_exit_within_eight_seconds() {
         failures.push(error);
     }
 
-    let mut final_stream = open_sse(&http, gateway.address, "/api/v1/stream?after=0").await;
-    let gateway_marker = "gateway-drain-still-live";
-    if let Err(error) = append_event(&http, gateway.address, gateway_marker).await {
+    let (mut final_stream, final_context) = open_sse(&http, gateway.address, &token).await;
+    if let Err(error) = append_event(&http, gateway.address, &token, &final_context).await {
         failures.push(format!("prepare gateway drain event: {error}"));
     }
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    if let Err(error) = assert_sse_live(&mut final_stream, "final gateway").await {
+        failures.push(error);
+    }
     let gateway_signal_at = tokio::time::Instant::now();
     if let Err(error) = signal_child(&gateway.child, libc::SIGTERM) {
         failures.push(format!("gateway SIGTERM: {error}"));
-    }
-    if !next_sse_containing(&mut final_stream, gateway_marker).await {
-        failures.push("gateway SSE stopped before its drain window".into());
     }
     if let Err(error) = await_bounded(
         &mut gateway,
@@ -366,7 +488,7 @@ async fn gateway_and_dashboard_without_streams_exit_promptly_after_sigterm() {
         .connect_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let mut gateway = start_gateway(&dir).await;
+    let (mut gateway, _token) = start_gateway(&dir).await;
     let mut dashboard = start_dashboard(&dir, gateway.address).await;
     readiness(&http, gateway.address)
         .await

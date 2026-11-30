@@ -1,4 +1,3 @@
-use super::require_successful_run;
 use crate::{
     broker::service::{
         BrokerClient, BrokerClientSelection, RequestedExecutionV1, SubmitV1, encode_submit,
@@ -12,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{ArgGroup, Args};
-use std::{io::Write, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
     time::{Instant, MissedTickBehavior, interval, sleep_until, timeout_at},
@@ -70,21 +69,10 @@ impl RunCommand {
             && self.broker_config.is_none()
             && self.broker_selection.is_none()
         {
-            let summary = match Box::pin(runner::run(self.run)).await {
-                Ok(summary) => summary,
-                Err(error) => {
-                    if let Some(summary) = runner::confirmed_deadline_summary(&error)
-                        && let Ok(json) = serde_json::to_string_pretty(summary)
-                    {
-                        // Reporting is best-effort here. A closed stdout must preserve
-                        // the original execution failure.
-                        let _ = writeln!(std::io::stdout().lock(), "{json}");
-                    }
-                    return Err(error);
-                }
-            };
-            println!("{}", serde_json::to_string_pretty(&summary)?);
-            return require_successful_run(&summary);
+            runner::validate_interactive_options(&self.run)?;
+            bail!(
+                "direct legacy `agentsandbox run` without a broker is removed in V1; submit executions through an owned broker using --broker-root, --broker-config, or --broker-selection"
+            );
         }
 
         let operation_id = self.operation_id.unwrap_or_else(Uuid::new_v4);

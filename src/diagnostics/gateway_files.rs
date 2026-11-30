@@ -106,8 +106,9 @@ pub struct TenantFiles {
     pub data: Option<PathBuf>,
     #[serde(default, deserialize_with = "deserialize_present")]
     pub storage: Option<TenantStorageFiles>,
-    /// Required for every tenant except an owned MySQL tenant, which has no
-    /// runner/viewer credential and refuses both (decision of 29 November).
+    /// Omitted by V1 owned tenants (SQLite and MySQL alike); required as a
+    /// non-empty pair only for legacy technical-token tenants. Owned MySQL
+    /// tenants refuse both (decision of 29 November).
     #[serde(default, deserialize_with = "deserialize_present")]
     pub runner_token_file: Option<PathBuf>,
     #[serde(default, deserialize_with = "deserialize_present")]
@@ -190,7 +191,7 @@ pub enum TenantStorageFiles {
         path: PathBuf,
     },
     #[serde(rename = "mysql")]
-    MySql(MySqlStorageFiles),
+    MySql(Box<MySqlStorageFiles>),
 }
 
 #[derive(Deserialize)]
@@ -771,63 +772,79 @@ pub fn inspect_registry(path: &Path, max_events: u64) -> RegistryInspection {
         if !seen.insert(tenant.tenant_id.clone()) {
             refuse(FindingCode::RegistryTenantIdDuplicate, None);
         }
-        let mut owned_mysql = false;
-        let mut non_owned_mysql = false;
-        let data = match storage_for_gateway(tenant.data.as_deref(), tenant.storage.as_ref()) {
-            Ok(SelectedTenantStorage::Sqlite(path)) => resolve(path),
-            Ok(SelectedTenantStorage::MySql(profile)) => {
-                owned_mysql = profile.owned_source.is_some();
-                non_owned_mysql = !owned_mysql;
-                // Same private references the gateway opens at startup.
-                for reference in [Some(&profile.password_file), Some(&profile.ca_file)]
-                    .into_iter()
-                    .chain(match &profile.authentication {
-                        MySqlAuthenticationFiles::Password {} => [None, None],
-                        MySqlAuthenticationFiles::PasswordAndMtls {
-                            client_cert_file,
-                            client_key_file,
-                        } => [Some(client_cert_file), Some(client_key_file)],
-                    })
-                    .flatten()
-                {
-                    if resolve(reference).is_none() {
-                        refuse(FindingCode::RegistryReferenceEmpty, None);
+        enum StorageKind {
+            Sqlite,
+            OwnedMySql,
+            LegacyMySql,
+            Invalid,
+        }
+        let (data, storage_kind) =
+            match storage_for_gateway(tenant.data.as_deref(), tenant.storage.as_ref()) {
+                Ok(SelectedTenantStorage::Sqlite(path)) => (resolve(path), StorageKind::Sqlite),
+                Ok(SelectedTenantStorage::MySql(profile)) => {
+                    // Same private references the gateway opens at startup.
+                    for reference in [Some(&profile.password_file), Some(&profile.ca_file)]
+                        .into_iter()
+                        .chain(match &profile.authentication {
+                            MySqlAuthenticationFiles::Password {} => [None, None],
+                            MySqlAuthenticationFiles::PasswordAndMtls {
+                                client_cert_file,
+                                client_key_file,
+                            } => [Some(client_cert_file), Some(client_key_file)],
+                        })
+                        .flatten()
+                    {
+                        if resolve(reference).is_none() {
+                            refuse(FindingCode::RegistryReferenceEmpty, None);
+                        }
                     }
+                    let kind = if profile.owned_source.is_some() {
+                        StorageKind::OwnedMySql
+                    } else {
+                        StorageKind::LegacyMySql
+                    };
+                    (None, kind)
                 }
-                None
-            }
-            Err(refusal) => {
-                let code = match refusal {
-                    TenantStorageRefusal::InvalidSelection
-                    | TenantStorageRefusal::InvalidMySqlProfile => {
-                        FindingCode::RegistryStorageInvalid
-                    }
-                    TenantStorageRefusal::EmptySqlitePath => FindingCode::RegistryReferenceEmpty,
-                    TenantStorageRefusal::MySqlUnavailable => FindingCode::RegistryMySqlUnavailable,
-                    TenantStorageRefusal::MySqlOwnedUnavailable => {
-                        FindingCode::RegistryMySqlOwnedUnavailable
-                    }
-                };
-                refuse(code, None);
-                None
-            }
-        };
+                Err(refusal) => {
+                    let code = match refusal {
+                        TenantStorageRefusal::InvalidSelection
+                        | TenantStorageRefusal::InvalidMySqlProfile => {
+                            FindingCode::RegistryStorageInvalid
+                        }
+                        TenantStorageRefusal::EmptySqlitePath => {
+                            FindingCode::RegistryReferenceEmpty
+                        }
+                        TenantStorageRefusal::MySqlUnavailable => {
+                            FindingCode::RegistryMySqlUnavailable
+                        }
+                        TenantStorageRefusal::MySqlOwnedUnavailable => {
+                            FindingCode::RegistryMySqlOwnedUnavailable
+                        }
+                    };
+                    refuse(code, None);
+                    (None, StorageKind::Invalid)
+                }
+            };
         let runner_token_file = tenant.runner_token_file.as_deref().and_then(resolve);
         let viewer_token_file = tenant.viewer_token_file.as_deref().and_then(resolve);
         match (
-            owned_mysql,
-            non_owned_mysql,
+            storage_kind,
             &tenant.runner_token_file,
             &tenant.viewer_token_file,
         ) {
             // `load`: an owned MySQL tenant has no runner/viewer credential.
-            (true, _, None, None) => {}
-            (true, _, _, _) => refuse(FindingCode::RegistryMySqlOwnedTechnicalCredential, None),
-            // V1 owned SQLite tenants (native OIDC or `human-sources initialize-native`)
-            // declare neither runner nor viewer technical token files.
-            (false, false, None, None) => {}
-            // `load`: "Référence de fichier vide" or a missing/partial technical-token pair.
-            (false, _, _, _) => {
+            (StorageKind::OwnedMySql, None, None) => {}
+            (StorageKind::OwnedMySql, _, _) => {
+                refuse(FindingCode::RegistryMySqlOwnedTechnicalCredential, None);
+            }
+            // V1 owned SQLite tenants omit both technical token files; invalid
+            // storage entries already carry their storage refusal unless a
+            // partial or empty key reference was explicitly supplied.
+            (StorageKind::Sqlite | StorageKind::Invalid, None, None) => {}
+            // Legacy MySQL requires both non-empty technical token files, and
+            // any tenant that declares partial or empty key references is refused.
+            (StorageKind::LegacyMySql, _, _)
+            | (StorageKind::Sqlite | StorageKind::Invalid, _, _) => {
                 if runner_token_file.is_none() || viewer_token_file.is_none() {
                     refuse(FindingCode::RegistryReferenceEmpty, None);
                 }
@@ -1211,6 +1228,107 @@ mod tests {
             classified(Lookup::Unavailable),
             (FindingCode::ReferenceMetadataUnavailable, None)
         );
+    }
+
+    #[test]
+    fn inspect_registry_enforces_owned_and_legacy_technical_token_reference_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_registry = |name: &str, value: serde_json::Value| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, value.to_string()).unwrap();
+            path
+        };
+
+        // Owned SQLite tenant with (None, None) is accepted.
+        let sqlite_owned = write_registry(
+            "sqlite-owned.json",
+            serde_json::json!({
+                "version": 1,
+                "tenants": [{"tenant_id": "tenant-a", "data": "events.sqlite"}]
+            }),
+        );
+        let result = inspect_registry(&sqlite_owned, 100_000);
+        assert!(result.decoded);
+        assert!(result.refusals.is_empty(), "{:?}", result.refusals);
+        assert_eq!(result.tenants.len(), 1);
+        assert!(result.tenants[0].runner_token_file.is_none());
+        assert!(result.tenants[0].viewer_token_file.is_none());
+
+        // SQLite with partial (Some("runner"), None) is refused.
+        let sqlite_partial = write_registry(
+            "sqlite-partial.json",
+            serde_json::json!({
+                "version": 1,
+                "tenants": [{
+                    "tenant_id": "tenant-a",
+                    "data": "events.sqlite",
+                    "runner_token_file": "runner"
+                }]
+            }),
+        );
+        let result = inspect_registry(&sqlite_partial, 100_000);
+        assert!(
+            result
+                .refusals
+                .iter()
+                .any(|refusal| refusal.code == FindingCode::RegistryReferenceEmpty),
+            "partial technical token pair must be refused with RegistryReferenceEmpty"
+        );
+
+        // SQLite with empty (Some(""), Some("")) is refused.
+        let sqlite_empty = write_registry(
+            "sqlite-empty.json",
+            serde_json::json!({
+                "version": 1,
+                "tenants": [{
+                    "tenant_id": "tenant-a",
+                    "data": "events.sqlite",
+                    "runner_token_file": "",
+                    "viewer_token_file": ""
+                }]
+            }),
+        );
+        let result = inspect_registry(&sqlite_empty, 100_000);
+        assert!(
+            result
+                .refusals
+                .iter()
+                .any(|refusal| refusal.code == FindingCode::RegistryReferenceEmpty),
+            "empty technical token pair must be refused with RegistryReferenceEmpty"
+        );
+
+        #[cfg(feature = "mysql-storage")]
+        {
+            // Non-owned MySQL tenant with (None, None) is refused.
+            let legacy_mysql = write_registry(
+                "legacy-mysql.json",
+                serde_json::json!({
+                    "version": 1,
+                    "tenants": [{
+                        "tenant_id": "tenant-b",
+                        "storage": {
+                            "backend": "mysql",
+                            "host": "db.example.test",
+                            "port": 3306,
+                            "database": "tenant_b",
+                            "username": "audit_b",
+                            "namespace": "00000000-0000-4000-8000-000000000001",
+                            "password_file": "password",
+                            "ca_file": "ca.pem",
+                            "authentication": {"mode": "password"}
+                        }
+                    }]
+                }),
+            );
+            let result = inspect_registry(&legacy_mysql, 100_000);
+            assert!(
+                result
+                    .refusals
+                    .iter()
+                    .any(|refusal| refusal.code == FindingCode::RegistryReferenceEmpty),
+                "non-owned MySQL without technical tokens must be refused with RegistryReferenceEmpty"
+            );
+        }
     }
 }
 

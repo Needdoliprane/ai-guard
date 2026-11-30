@@ -141,6 +141,9 @@ pub fn load_owned_tenants(path: &Path) -> Result<Vec<ConfiguredTenant>> {
         if error.is::<super::OwnedTechnicalCredentialRefused>() {
             return super::OwnedTechnicalCredentialRefused.into();
         }
+        if error.is::<super::InvalidWorkerQuota>() {
+            return super::InvalidWorkerQuota.into();
+        }
         anyhow::anyhow!(
             "Owned human tenant configuration invalid or unavailable; preserve existing sources and check private configuration files"
         )
@@ -153,10 +156,6 @@ fn load_owned_tenants_from_registry(registry: &PrivateFile) -> Result<Vec<Config
     })?;
     registry.revalidate()?;
     Ok(tenants)
-}
-
-pub struct PreparedOwnedSources {
-    pub bundle: HumanOwnedStartupBundle,
 }
 
 /// The gateway's opened union. Owned tenants (SQLite and MySQL alike) have no
@@ -230,18 +229,6 @@ impl ResolvedOwnedSources {
     pub(crate) fn open_maintenance(self) -> Result<OwnedGatewaySources> {
         self.require_file_sources_only()?;
         self.open_union(false)
-    }
-
-    /// Maintenance opening: SQLite tenant sources only.
-    pub(crate) fn open_gateway(
-        self,
-        require_compose_binding: bool,
-    ) -> Result<PreparedOwnedSources> {
-        self.require_file_sources_only()?;
-        let opened = self.open_owned_gateway(require_compose_binding)?;
-        Ok(PreparedOwnedSources {
-            bundle: opened.bundle,
-        })
     }
 
     /// Gateway opening of the whole union, SQLite15, SQLite16 and MySQL alike,

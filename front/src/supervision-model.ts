@@ -7,16 +7,18 @@ import type { LedgerRow } from "./summary-model.ts";
 
 /** Presentation gating only, computed from the operation catalogue of the context. Rust authorizes every read; a missing flag means no request is sent. */
 export interface SupervisionAccess {
-  workers: boolean; workersUnavailable?: boolean; brokers: boolean; resources: boolean; journal: boolean; content: boolean; export: boolean; any: boolean;
+  workers: boolean; workersUnavailable?: boolean; brokers: boolean; brokersUnavailable?: boolean; resources: boolean; journal: boolean; content: boolean; export: boolean; any: boolean;
 }
 /** The availability of every operation, source profile included, is carried by the catalogue itself. */
 export function supervisionAccess(context: HumanContext | null): SupervisionAccess {
   const workersUnavailable = grantedUnavailable(context, "workers_read") === "profile_unavailable";
+  const brokersUnavailable = grantedUnavailable(context, "brokers_read") === "profile_unavailable";
   const workers = can(context, "workers_read"); const brokers = can(context, "brokers_read");
   const resources = can(context, "resources_read"); const journal = can(context, "events_read_metadata");
   const content = can(context, "events_read_content"); const exporting = can(context, "events_export");
-  return { workers, ...(workersUnavailable ? { workersUnavailable: true } : {}), brokers, resources, journal, content, export: exporting,
-    any: workers || workersUnavailable || brokers || resources || journal || content || exporting };
+  return { workers, ...(workersUnavailable ? { workersUnavailable: true } : {}),
+    brokers, ...(brokersUnavailable ? { brokersUnavailable: true } : {}), resources, journal, content, export: exporting,
+    any: workers || workersUnavailable || brokers || brokersUnavailable || resources || journal || content || exporting };
 }
 export type LandingDestination = "overview" | "resources" | "workers" | "brokers" | "supervision";
 export type LedgerDestination = "memberships" | "supervision" | "brokers" | "resources" | "journal" | "usage";

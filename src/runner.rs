@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{IsTerminal, Read, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -29,24 +29,6 @@ pub(crate) fn relay_worker_inspection(
     observed: &crate::runtime::ContainerObservation,
 ) -> anyhow::Result<crate::control::RuntimeInspectionV1> {
     managed::inspection(worker, observed)
-}
-/// Apply the runner's normalization to an already observed worker.
-pub(crate) fn broker_worker_observation(
-    worker: &crate::control::WorkerV1,
-    observed: &crate::runtime::ContainerObservation,
-) -> anyhow::Result<crate::control::RuntimeObservationV1> {
-    managed::observation_dto(worker, observed)
-}
-
-/// Pure normalization of one already-owned broker helper observation. This
-/// projects runtime facts into the exact helper-policy inspection used by
-/// the runner; it does not authorize or start the helper.
-pub(crate) fn broker_helper_observation(
-    worker: &crate::control::WorkerV1,
-    policy: &crate::control::HelperExecutionPolicyV1,
-    observed: &crate::runtime::ContainerObservation,
-) -> anyhow::Result<crate::control::RuntimeObservationV1> {
-    managed::broker_helper_observation(worker, policy, observed)
 }
 pub(crate) mod relay_admission;
 // Consumed by the broker executor egress hook of the next slice.
@@ -188,6 +170,7 @@ impl std::error::Error for ControlIdentityError {}
 /// Keep error context while explicitly masking typed engine captures before
 /// decoding them. Generic RuntimeCommandFailure formatting never exposes its
 /// stderr, so the capture boundary must be handled here while it is available.
+#[cfg(test)]
 fn redacted_error(redactor: &Redactor, error: &anyhow::Error) -> String {
     let parts: Vec<_> = error
         .chain()
@@ -390,7 +373,7 @@ impl AuditClient {
             redactor: Redactor::new(vec![token.into()]),
         })
     }
-    pub(crate) fn with_secrets(mut self, secrets: Vec<String>) -> Self {
+    pub fn with_secrets(mut self, secrets: Vec<String>) -> Self {
         let mut secrets = secrets;
         secrets.push(self.token.clone());
         self.redactor = Redactor::new(secrets);
@@ -653,6 +636,33 @@ impl AuditClient {
         )
         .await
     }
+    #[cfg(test)]
+    pub(crate) async fn get_typed<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let value = self
+            .response(
+                self.http
+                    .get(self.control_url(reqwest::Method::GET, path)?)
+                    .bearer_auth(&self.token),
+            )
+            .await?;
+        serde_json::from_value(value).context("gateway returned an incompatible control response")
+    }
+    pub(crate) async fn post_control<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        input: &impl Serialize,
+    ) -> Result<T> {
+        self.validate_identity_payload(input)?;
+        let value = self
+            .response(
+                self.http
+                    .post(self.control_url(reqwest::Method::POST, path)?)
+                    .bearer_auth(&self.token)
+                    .json(input),
+            )
+            .await?;
+        serde_json::from_value(value).context("gateway returned an incompatible control response")
+    }
     /// Explicit trusted producer API. Neither Event kind, source nor provenance
     /// can select this route from the ordinary worker-derived ingestion path.
     pub(crate) async fn post_control_event(&self, event: Value) -> Result<i64> {
@@ -665,6 +675,7 @@ impl AuditClient {
     }
     /// The mandatory start callback must fail on its first refused audit. This
     /// keeps the existing fifteen-second request bound without a rate window.
+    #[cfg(test)]
     pub(crate) async fn post_control_event_once(&self, event: Value) -> Result<i64> {
         self.post_event_to(
             self.control_url(reqwest::Method::POST, "api/v1/control/events")?,
@@ -1016,39 +1027,6 @@ impl CheckpointPayloadV1 {
             egress_opening: self.0.egress_opening.as_deref(),
             egress_release: self.0.egress_release.as_deref(),
         }
-    }
-    /// Advance only the Worker projection for an already verified terminal
-    /// response. The caller publishes it together with the exact receipt.
-    pub(crate) fn with_confirmed_terminal_worker(
-        &self,
-        parent: &crate::control::WorkerV1,
-        terminal: &crate::control::WorkerV1,
-    ) -> crate::broker::journal::JournalResult<Self> {
-        use crate::{broker::journal::JournalError, control::WorkerStateV1};
-
-        let mut next = self.clone();
-        let worker = next
-            .0
-            .managed
-            .as_mut()
-            .and_then(|managed| managed.worker.as_mut())
-            .ok_or(JournalError::Conflict)?;
-        if !matches!(
-            parent.state,
-            WorkerStateV1::Running | WorkerStateV1::Stopping
-        ) || !parent.quota_held
-            || terminal.state != WorkerStateV1::Terminal
-            || terminal.quota_held
-            || terminal.worker_id != parent.worker_id
-            || terminal.attempt != parent.attempt
-            || parent.revision.checked_add(1) != Some(terminal.revision)
-            || serde_json::to_value(&*worker).map_err(|_| JournalError::Corrupt)?
-                != serde_json::to_value(parent).map_err(|_| JournalError::Corrupt)?
-        {
-            return Err(JournalError::Conflict);
-        }
-        *worker = terminal.clone();
-        Ok(next)
     }
     pub fn initial(
         intent: &crate::broker::intent::ExecutionIntentV1,
@@ -1575,6 +1553,7 @@ struct ChosenPlan {
 }
 
 enum PlanPreparation<'a> {
+    #[cfg(test)]
     Legacy,
     Broker {
         operation_id: Uuid,
@@ -1584,6 +1563,7 @@ enum PlanPreparation<'a> {
     },
 }
 
+#[cfg(test)]
 fn choose_plan(options: RunOptions) -> Result<RunPlan> {
     Ok(choose_plan_prepared(options, PlanPreparation::Legacy)?.plan)
 }
@@ -1668,6 +1648,7 @@ fn choose_plan_prepared(
     let mut provider_record = None;
     if managed_selection {
         let egress = match &preparation {
+            #[cfg(test)]
             PlanPreparation::Legacy => None,
             PlanPreparation::Broker { egress, .. } => *egress,
         };
@@ -1717,6 +1698,7 @@ fn choose_plan_prepared(
             "a credential source inside the project must be the explicitly configured root .env, which the import policy excludes"
         );
         match &preparation {
+            #[cfg(test)]
             PlanPreparation::Legacy => {
                 provider_credential = Some(freeze_provider_credential(&config, &prepared)?);
             }
@@ -1785,6 +1767,7 @@ fn choose_plan_prepared(
         })
     } else {
         let (operation_id, session) = match preparation {
+            #[cfg(test)]
             PlanPreparation::Legacy => (Uuid::new_v4(), Uuid::new_v4()),
             PlanPreparation::Broker {
                 operation_id,
@@ -1833,7 +1816,7 @@ fn choose_plan_prepared(
     }
 }
 
-fn validate_interactive_options(options: &RunOptions) -> Result<()> {
+pub(crate) fn validate_interactive_options(options: &RunOptions) -> Result<()> {
     if options.interactive {
         anyhow::ensure!(
             !options.capture_output,
@@ -1843,7 +1826,7 @@ fn validate_interactive_options(options: &RunOptions) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn exclude_project_runtime(runtime: &Runtime, project: &Path) -> Result<()> {
+pub fn exclude_project_runtime(runtime: &Runtime, project: &Path) -> Result<()> {
     // choose_plan / the operator source resolver recorded this canonical path
     // before import. Recovery must not require the original to still exist.
     anyhow::ensure!(
@@ -1900,14 +1883,6 @@ pub(crate) fn exclude_project_runtime(runtime: &Runtime, project: &Path) -> Resu
     );
     Ok(())
 }
-fn approved_runtime(options: &RunOptions, program: Option<&Path>) -> Result<Runtime> {
-    let runtime = match program.or(options.runtime_program.as_deref()) {
-        Some(program) => Runtime::with_program(options.runtime, program)?,
-        None => Runtime::new(options.runtime)?,
-    };
-    exclude_project_runtime(&runtime, &options.project)?;
-    Ok(runtime)
-}
 pub(crate) async fn docker_endpoint(runtime: &Runtime, explicit: Option<&str>) -> Result<String> {
     anyhow::ensure!(
         runtime.kind == RuntimeKind::Docker,
@@ -1939,10 +1914,6 @@ fn event(plan: &RunPlan, kind: &str, data: Value) -> Value {
     json!({"id":Uuid::new_v4().to_string(),"timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"kind":kind,"source":"runner","provenance":"observed","coverage":"observed",
         "session_id":plan.request.session_id,"project_id":plan.request.project_id,"sandbox_id":plan.request.sandbox_id,"agent_id":plan.request.agent_id,"parent_agent_id":null,"correlation_id":plan.request.correlation_id,"trace_id":plan.request.trace_id,
         "command":null,"decision":null,"result":null,"data":data})
-}
-async fn emit(client: &AuditClient, plan: &RunPlan, kind: &str, data: Value) -> Result<()> {
-    client.post_control_event(event(plan, kind, data)).await?;
-    Ok(())
 }
 
 struct CredentialFile {
@@ -1988,6 +1959,7 @@ pub(crate) fn prepare_provider_credentials(
     })
 }
 
+#[cfg(test)]
 fn freeze_provider_credential(
     config: &crate::control_fs::Directory,
     prepared: &crate::provider::PreparedProvider,
@@ -2100,6 +2072,7 @@ fn validate_provider_plan(plan: &RunPlan, egress: Option<&EgressLaunchV1>) -> Re
     Ok(())
 }
 
+#[cfg(test)]
 fn frozen_provider_credentials(
     plan: &RunPlan,
     config: &crate::control_fs::Directory,
@@ -2126,11 +2099,13 @@ fn frozen_provider_credentials(
         names: vec![crate::provider::BOOTSTRAP_ENV.into()],
     }))
 }
+#[cfg(test)]
 fn credentials(path: &Path, config: &crate::control_fs::Directory) -> Result<CredentialFile> {
     let source =
         crate::control_fs::PrivateFile::open(&crate::control_fs::absolute_path(path)?, 64 * 1024)?;
     credentials_from_source(source, config)
 }
+#[cfg(test)]
 fn credentials_from_source(
     source: crate::control_fs::PrivateFile,
     config: &crate::control_fs::Directory,
@@ -2207,18 +2182,17 @@ pub(crate) fn prepare_manual_credentials(source: &[u8]) -> Result<PreparedCreden
         names,
     })
 }
-fn control_secrets(config: &Path) -> Result<Vec<String>> {
+pub fn control_secrets(config: &Path) -> Result<Vec<String>> {
     let mut values = Vec::new();
-    for role in ["runner", "viewer", "jev"] {
-        let path = config.join("secrets").join(role);
-        match fs::symlink_metadata(&path) {
-            Ok(_) => values.push(read_token(&path)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+    let path = config.join("secrets").join("jev");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => values.push(read_token(&path)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     Ok(values)
 }
+#[cfg(test)]
 fn validate_credential_scope(
     credential: Option<&CredentialFile>,
     control: &[String],
@@ -2240,6 +2214,7 @@ pub(crate) fn launch_mediation_metadata() -> Value {
     })
 }
 
+#[cfg(test)]
 fn resolved_provider_diagnostic_json(
     resolution: &crate::provider::ProviderResolutionV1,
 ) -> Result<String> {
@@ -2260,76 +2235,18 @@ fn validate_new_runtime_target(options: &RunOptions) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug)]
-struct ConfirmedDeadlineFailure {
-    diagnostic: String,
-    summary: RunSummary,
-}
-
-impl std::fmt::Display for ConfirmedDeadlineFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.diagnostic)
-    }
-}
-
-impl std::error::Error for ConfirmedDeadlineFailure {}
-
 /// Return the persisted terminal summary for a confirmed original deadline stop.
-/// The caller must still report the original run error.
-pub fn confirmed_deadline_summary(error: &anyhow::Error) -> Option<&RunSummary> {
-    error
-        .downcast_ref::<ConfirmedDeadlineFailure>()
-        .map(|failure| &failure.summary)
+/// Direct legacy CLI runs are removed in V1, so no direct deadline summary exists.
+pub fn confirmed_deadline_summary(_error: &anyhow::Error) -> Option<&RunSummary> {
+    None
 }
 
 pub async fn run(options: RunOptions) -> Result<RunSummary> {
     validate_new_runtime_target(&options)?;
-    let supplied_approval = options.approve_hash.clone();
-    let mut plan = choose_plan(options)?;
-    let config = crate::control_fs::Directory::open_existing(&plan.options.config_dir)?;
-    let credential_file = if plan.version == 3 {
-        frozen_provider_credentials(&plan, &config)?
-    } else {
-        plan.credential_source
-            .take()
-            .map(|source| credentials_from_source(source, &config))
-            .transpose()?
-    };
-    let runner_token = read_token(&plan.options.config_dir.join("secrets/runner"))?;
-    let mut known_control = control_secrets(&plan.options.config_dir)?;
-    validate_credential_scope(credential_file.as_ref(), &known_control)?;
-    known_control.extend(
-        credential_file
-            .as_ref()
-            .map(|f| f.secrets.clone())
-            .unwrap_or_default(),
-    );
-    let client =
-        AuditClient::new(&plan.options.gateway, &runner_token)?.with_secrets(known_control);
-    let redactor = client.redactor.clone();
-    client.validate_identity_payload(&plan.request)?;
-    if let Some(resolution) = &plan.request.provider_resolution {
-        eprintln!(
-            "Resolved provider: {}",
-            resolved_provider_diagnostic_json(resolution)?
-        );
-        if resolution.auth_mode == crate::provider::AuthMode::Api {
-            eprintln!("API mode: usage is billed by the provider.");
-        }
-    }
-    managed::execute_plan(plan, credential_file, client, supplied_approval, config)
-        .await
-        .map_err(|error| {
-            let diagnostic = crate::redaction::clip(&redacted_error(&redactor, &error), 8192);
-            match managed::confirmed_deadline_summary(&error) {
-                Some(summary) => ConfirmedDeadlineFailure {
-                    diagnostic,
-                    summary: summary.clone(),
-                }
-                .into(),
-                None => anyhow::anyhow!(diagnostic),
-            }
-        })
+    validate_interactive_options(&options)?;
+    bail!(
+        "direct legacy runner::run is removed in V1; submit executions through an owned broker using --broker-root, --broker-config, or --broker-selection"
+    )
 }
 
 pub async fn export_workspace(
@@ -2348,20 +2265,7 @@ pub async fn export_workspace_with_program(
     runtime_program: Option<&Path>,
     adopt_runtime_program: bool,
 ) -> Result<usize> {
-    let plan = read_plan(&config.join("sessions").join(format!("{session}.json")))?;
-    if matches!(plan.version, 2 | 3) {
-        return managed::export_workspace(
-            session,
-            output,
-            config,
-            gateway,
-            runtime_program,
-            adopt_runtime_program,
-        )
-        .await;
-    }
-    managed::export_legacy_workspace(
-        plan,
+    managed::export_workspace(
         session,
         output,
         config,

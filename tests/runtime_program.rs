@@ -848,10 +848,9 @@ async fn build_and_compose_use_the_same_program_and_absolute_source_paths() {
 #[tokio::test]
 async fn run_refuses_an_explicit_program_or_installation_link_inside_the_project_before_spawn() {
     let temporary = tempfile::tempdir().unwrap();
-    let config = temporary.path().join("config");
-    agentsandbox::operations::initialize_config(&config).unwrap();
     let project = temporary.path().join("project");
-    fs::create_dir(&project).unwrap();
+    copy_public_build_source(&project);
+    let canonical_project = project.canonicalize().unwrap();
     let program = marker_program(&project);
     let control = temporary.path().join("control");
     fs::create_dir(&control).unwrap();
@@ -861,23 +860,36 @@ async fn run_refuses_an_explicit_program_or_installation_link_inside_the_project
     let indirect = control.join("engine-link-through-project");
     std::os::unix::fs::symlink(&link, &indirect).unwrap();
     for entry in [&program, &link, &indirect] {
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-            .arg("run")
-            .arg("--runtime-program")
-            .arg(entry)
-            .arg("--config-dir")
-            .arg(&config)
-            .arg("--project")
-            .arg(&project)
-            .args(["--profile", "observe", "--", "/usr/bin/id"])
-            .output()
-            .await
-            .unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
+                .arg("build")
+                .arg("--runtime-program")
+                .arg(entry)
+                .arg("--source")
+                .arg(&project)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(!output.status.success());
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("outside the imported project"),
             "{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        let runtime = agentsandbox::runtime::Runtime::with_program(
+            agentsandbox::runtime::RuntimeKind::Docker,
+            entry,
+        )
+        .unwrap();
+        let error = agentsandbox::runner::exclude_project_runtime(&runtime, &canonical_project)
+            .expect_err("broker/runtime exclusion seam must reject a program inside the project");
+        assert!(
+            error.to_string().contains("outside the imported project"),
+            "{error}"
         );
         assert!(!program.with_extension("fixture").exists());
         assert!(!outside.with_extension("fixture").exists());

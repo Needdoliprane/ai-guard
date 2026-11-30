@@ -197,7 +197,7 @@ export class SupervisionView {
     const access = this.#store.state.access;
     this.#buildStatusControls(); this.#buildAccess(); this.#buildBrokerPanel(); this.#buildWorkerPanel(); this.#buildResourcePanel();
     this.element.append(this.#status, this.#access);
-    if (access.brokers || access.workers) this.element.append(this.#brokers);
+    if (access.brokers || access.brokersUnavailable || access.workers) this.element.append(this.#brokers);
     if (access.workers || access.workersUnavailable) this.element.append(this.#workers);
     this.element.append(this.#resources);
     this.#render();
@@ -246,6 +246,13 @@ export class SupervisionView {
         el("div", "", el("strong", "", line.label), el("p", "muted", line.detail))))));
   }
   #buildBrokerPanel() {
+    if (this.#store.state.access.brokersUnavailable && !this.#store.state.access.workers) {
+      this.#brokers.append(el("div", "panel-heading", el("h2", "", "Brokers · profil indisponible")),
+        emptyState("Registre des brokers indisponible pour ce profil", "L’opération brokers_read est accordée à ce contexte, mais le contrôle l’annonce indisponible pour le profil de sources adopté. Aucune route historique n’est appelée. Les baux et autorités restent inconnus."),
+        el("p", "sv-note muted", "Faites vérifier par l’opérateur les profils de lecture pris en charge. Relire les accès vérifie une nouvelle annonce du contrôle ; cette action n’active aucune capacité."),
+        action("Relire mes accès", "sv-broker-profile-access", () => this.#host.onReviewAccess()));
+      return;
+    }
     const filter = this.#preferences.brokers;
     const search = searchInput(filter.text, "Identifiant, incarnation, état, autorité", (value) => { filter.text = value; this.#renderBrokers(); this.#countAfterPause("brokers"); });
     this.#brokerTools.append(field("Rechercher dans les brokers chargés", search, "sv-broker-search"));
@@ -417,8 +424,11 @@ export class SupervisionView {
     const state = this.#store.state;
     const summaries = { workers: summarize(state.workers), brokers: summarize(state.brokers), resources: summarize(state.resources) };
     const coverage = fleetCoverage({ ...summaries, contextsComplete: this.#host.contextsComplete() });
-    const auto = state.autoPaused === "not_granted" ? state.access.workersUnavailable ?
-      "Aucun registre disponible pour ce contexte : le profil workers est indisponible. Aucune lecture automatique ; l’activité reste inconnue." :
+    const unavailableLabel = state.access.workersUnavailable && state.access.brokersUnavailable ? "les profils workers et brokers sont indisponibles" :
+      state.access.workersUnavailable ? "le profil workers est indisponible" :
+      state.access.brokersUnavailable ? "le profil brokers est indisponible" : null;
+    const auto = state.autoPaused === "not_granted" ? unavailableLabel ?
+      `Aucun registre disponible pour ce contexte : ${unavailableLabel}. Aucune lecture automatique ; l’activité reste inconnue.` :
       "Aucun registre n’est accordé à ce contexte : rien n’est relu automatiquement. Les ressources sont relues par « Actualiser maintenant »." :
       state.cadence === 0 ? "Actualisation manuelle : aucune lecture sans action de votre part." :
       state.autoPaused === "hidden" ? "Actualisation automatique suspendue : onglet masqué." :
@@ -481,7 +491,9 @@ export class SupervisionView {
       cell("Détail", action("Détails du broker", `sv-broker-${item.broker_id}`, () => this.#open({ kind: "broker", id: item.broker_id }))));
   }
   #renderBrokers() {
-    const state = this.#store.state; const brokers = state.brokers; const groups = this.#groups();
+    const state = this.#store.state; const brokers = state.brokers;
+    if (brokers.phase === "unavailable" && !state.access.workers) return;
+    const groups = this.#groups();
     const listed = groups.filter((group) => group.broker);
     const matching = new Set(filterBrokers(listed.map((group) => group.broker!), this.#preferences.brokers.text).map((item) => item.broker_id));
     const shown = listed.filter((group) => matching.has(group.key));
@@ -495,7 +507,8 @@ export class SupervisionView {
     this.#counts.brokers = brokers.value ? `${shownOfLoaded("brokers", shown.length, listed.length)}.` : "";
     setText(this.#brokerSummary, brokers.value ? `${windowSummary({ shown: shown.length, loaded: listed.length, hasMore: brokers.value.hasMore, noun: "brokers" })}${
       this.#preferences.brokers.text.trim() ? " · recherche appliquée aux seuls brokers chargés" : ""}` : "Aucun broker chargé : contenu du registre inconnu.");
-    const empty = brokers.phase === "not_granted" ? el("p", "sv-note muted", "Registre des brokers non accordé à ce contexte : seules les associations portées par les lignes de workers sont affichées.") :
+    const empty = brokers.phase === "unavailable" ? el("p", "sv-note muted", "Registre des brokers indisponible pour le profil de sources adopté : aucune lecture émise ; seules les associations portées par les lignes de workers sont affichées.") :
+      brokers.phase === "not_granted" ? el("p", "sv-note muted", "Registre des brokers non accordé à ce contexte : seules les associations portées par les lignes de workers sont affichées.") :
       !brokers.value ? emptyState(brokers.phase === "forbidden" ? "Brokers retirés" : brokers.phase === "error" ? "Brokers inconnus" : "Lecture des brokers…",
         brokers.phase === "forbidden" ? "La lecture a été refusée par le contrôle." : "Une lecture réussie est nécessaire avant de conclure. Une erreur n’est pas un registre vide.") :
       !brokers.value.items.length ? emptyState("Aucun broker enregistré à cette lecture", "Le registre a répondu sans ligne. L’inventaire runtime reste inconnu.") :

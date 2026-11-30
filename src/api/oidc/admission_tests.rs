@@ -296,7 +296,7 @@ async fn exhausted_unscoped_budget_preserves_healthy_b_when_first_tenant_read_is
             &directory.path().join("authentication.sqlite"),
             Uuid::new_v4(),
             AuthenticationAuditPolicyV1 {
-                max_records: 13,
+                max_records: 14,
                 max_serialized_bytes: 4 * 1024 * 1024,
                 approved_clients: ["web-public", "cli-public"]
                     .map(|client_id| ApprovedAuthenticationClientV1 {
@@ -305,7 +305,7 @@ async fn exhausted_unscoped_budget_preserves_healthy_b_when_first_tenant_read_is
                     })
                     .to_vec(),
             },
-            capacity_plan(2, 2, 7), // G13 = genesis/plan2 + unscoped2 + A2 + B7.
+            capacity_plan(2, 2, 8), // G14 = genesis/plan2 + unscoped2 + A2 + B8 (2 sessions x (2 records + 2 CLOSE_RECORDS)).
             Redactor::new(vec![]),
         )
         .unwrap(),

@@ -1,6 +1,7 @@
 //! `agentsandbox verify-audit` and the signed audit checkpoints, through the
-//! real binaries: a gateway child on loopback, the operator command, and
-//! `ai-guard-audit-checkpoint` for the key, the records and the anchor.
+//! real binaries: a native owned gateway child on loopback, the operator
+//! command, and `ai-guard-audit-checkpoint` for the key, the records and the
+//! anchor.
 //!
 //! Without the checkpoint options the command prints the gateway answer and
 //! nothing else. With them it also prints the signed verdict, and a refusal or
@@ -8,14 +9,13 @@
 
 #![cfg(unix)]
 
-use agentsandbox::{audit::Store, model::Event, redaction::Redactor, setup::SetupManifestV2};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     io::{BufRead, BufReader},
     net::SocketAddr,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::mpsc,
@@ -29,23 +29,16 @@ fn private_dir(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
-fn private_file(path: &Path, bytes: &[u8]) {
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .unwrap();
-    file.write_all(bytes).unwrap();
-}
-
-/// One local installation: the database of the gateway, the operator
-/// configuration, the signing area and the directory of the anchor holder.
+/// One local native owned installation: the Store15 database, the private
+/// registry/manifest, the initial operator credential, the signing area and
+/// the directory of the anchor holder.
 struct Site {
     _root: tempfile::TempDir,
     database: PathBuf,
-    config_dir: PathBuf,
+    tenants_file: PathBuf,
+    manifest: PathBuf,
+    revision: u64,
+    credential_file: PathBuf,
     key_dir: PathBuf,
     log_dir: PathBuf,
     holder: PathBuf,
@@ -53,16 +46,43 @@ struct Site {
 
 impl Site {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let control = private_dir(&root.path().join("control"));
-        let config_dir = private_dir(&root.path().join("config"));
-        let secrets = private_dir(&config_dir.join("secrets"));
-        private_file(&secrets.join("runner"), "r".repeat(48).as_bytes());
-        private_file(&secrets.join("viewer"), "v".repeat(48).as_bytes());
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+            .unwrap();
+        let installation_dir = root.path().join("installation");
+        let initialized = agentsandbox()
+            .args([
+                "human-sources",
+                "initialize-native",
+                "--tenant-id",
+                TENANT,
+                "--initial-operator-name",
+                "Fixture Operator",
+                "--initial-operator-organization",
+                "fixture",
+                "--output-dir",
+            ])
+            .arg(&installation_dir)
+            .output()
+            .unwrap();
+        assert!(
+            initialized.status.success(),
+            "native initialization failed: {}",
+            String::from_utf8_lossy(&initialized.stderr)
+        );
+        let document: Value = serde_json::from_slice(&initialized.stdout).unwrap();
         let signing = private_dir(&root.path().join("signing"));
         Self {
-            database: control.join("audit.sqlite"),
-            config_dir,
+            database: installation_dir.join("events.sqlite"),
+            tenants_file: PathBuf::from(document["tenants_file"].as_str().unwrap()),
+            manifest: PathBuf::from(document["human_sources_manifest"].as_str().unwrap()),
+            revision: document["human_control_config_revision"].as_u64().unwrap(),
+            credential_file: PathBuf::from(
+                document["initial_operator"]["credential_file"]
+                    .as_str()
+                    .unwrap(),
+            ),
             key_dir: signing.join("key-1"),
             log_dir: signing.join("checkpoints"),
             holder: private_dir(&root.path().join("holder")),
@@ -88,24 +108,55 @@ fn agentsandbox() -> Command {
 struct Gateway {
     child: Child,
     url: String,
+    stopped: bool,
+}
+
+impl Gateway {
+    fn stop(mut self) {
+        if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: this test still owns the live, unreaped gateway child PID.
+            if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    if let Ok(Some(_)) = self.child.try_wait() {
+                        self.stopped = true;
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.stopped = true;
+    }
 }
 
 impl Drop for Gateway {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !self.stopped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
 fn start_gateway(site: &Site) -> Gateway {
     let mut command = agentsandbox();
     command
-        .args(["gateway", "--data"])
-        .arg(&site.database)
-        .arg("--runner-token-file")
-        .arg(site.config_dir.join("secrets/runner"))
-        .arg("--viewer-token-file")
-        .arg(site.config_dir.join("secrets/viewer"));
+        .args([
+            "gateway",
+            "--human-source-mode",
+            "owned_sources",
+            "--jev-backend",
+            "rust-rules",
+        ])
+        .arg("--tenants-file")
+        .arg(&site.tenants_file)
+        .arg("--human-sources-manifest")
+        .arg(&site.manifest)
+        .arg("--human-control-config-revision")
+        .arg(site.revision.to_string());
     start_gateway_command(command)
 }
 
@@ -124,6 +175,7 @@ fn start_gateway_command(mut command: Command) -> Gateway {
     let mut gateway = Gateway {
         child,
         url: String::new(),
+        stopped: false,
     };
     // The first line of standard error announces the bound address; the rest
     // is drained so that the child never blocks on a full pipe.
@@ -173,18 +225,18 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    verify_audit_command(&site.config_dir, gateway)
+    verify_audit_command(&site.credential_file, gateway)
         .args(extra)
         .output()
         .unwrap()
 }
 
-fn verify_audit_command(config_dir: &Path, gateway: &Gateway) -> Command {
+fn verify_audit_command(credential_file: &Path, gateway: &Gateway) -> Command {
     let mut command = agentsandbox();
     command
         .arg("verify-audit")
-        .arg("--config-dir")
-        .arg(config_dir)
+        .arg("--credential-file")
+        .arg(credential_file)
         .arg("--gateway")
         .arg(&gateway.url);
     command
@@ -196,118 +248,6 @@ fn documents(output: &Output) -> Vec<Value> {
         .into_iter::<Value>()
         .map(|document| document.expect("standard output holds JSON documents only"))
         .collect()
-}
-
-#[test]
-fn verify_audit_uses_setup_v2_viewer_token_and_preserves_legacy_default() {
-    let root = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
-    let root_path = root.path().canonicalize().unwrap();
-    let mut manifest: SetupManifestV2 =
-        serde_json::from_str(include_str!("../docs/setup/sso/examples/local-demo.json")).unwrap();
-    let first_id = manifest.tenants[0].tenant_id.clone();
-    let second_id = "verify-audit-tenant";
-    let mut second = manifest.tenants[0].clone();
-    second.tenant_id = second_id.into();
-    second.organization_id = second_id.into();
-    second.identities.clear();
-    manifest.tenants.push(second);
-    let first_capacity = &mut manifest.capacity_plan.tenants[0];
-    first_capacity.capacity.max_records = 10_000;
-    first_capacity.capacity.max_serialized_bytes = 8 * 1024 * 1024;
-    let mut second_capacity = first_capacity.clone();
-    second_capacity.tenant_id = second_id.into();
-    manifest.capacity_plan.tenants.push(second_capacity);
-
-    let input = root_path.join("manifest.json");
-    private_file(&input, &serde_json::to_vec(&manifest).unwrap());
-    let installation = root_path.join("installation");
-    let prepared = agentsandbox()
-        .args(["setup", "prepare", "--input"])
-        .arg(&input)
-        .arg("--output-dir")
-        .arg(&installation)
-        .output()
-        .unwrap();
-    assert!(
-        prepared.status.success(),
-        "SetupV2 failed: {}",
-        prepared.status
-    );
-    assert_eq!(documents(&prepared)[0]["status"], "prepared");
-    assert!(!installation.join("secrets/viewer").exists());
-
-    let registry = installation.join("tenants.json");
-    let config: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
-    let fixture = |tenant_id: &str| {
-        let entry = config["tenants"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["tenant_id"] == tenant_id)
-            .expect("SetupV2 registered the fixture tenant");
-        let data = Path::new(entry["data"].as_str().unwrap());
-        let viewer = PathBuf::from(entry["viewer_token_file"].as_str().unwrap());
-        assert!(data.starts_with(&installation) && viewer.starts_with(&installation));
-        let store =
-            Store::open_existing_for_tenant(data, tenant_id, Redactor::new(vec![]), 100_000)
-                .unwrap();
-        let integrity = store.integrity().unwrap();
-        assert!(integrity.valid);
-        (viewer, integrity.head_hash)
-    };
-    let (first_viewer, first_head) = fixture(&first_id);
-    let (second_viewer, second_head) = fixture(second_id);
-    assert_ne!(
-        first_head, second_head,
-        "the tenant heads must discriminate"
-    );
-
-    let legacy_config = private_dir(&root_path.join("legacy-config"));
-    let legacy_secrets = private_dir(&legacy_config.join("secrets"));
-    private_file(
-        &legacy_secrets.join("viewer"),
-        agentsandbox::runner::read_token(&first_viewer)
-            .unwrap()
-            .as_bytes(),
-    );
-    let mut gateway_command = agentsandbox();
-    gateway_command
-        .args(["gateway", "--tenants-file"])
-        .arg(&registry);
-    let gateway = start_gateway_command(gateway_command);
-
-    let legacy = verify_audit_command(&legacy_config, &gateway)
-        .output()
-        .unwrap();
-    assert!(
-        legacy.status.success(),
-        "legacy verify-audit failed: {}",
-        legacy.status
-    );
-    let answers = documents(&legacy);
-    assert_eq!(answers.len(), 1);
-    assert_eq!(answers[0]["valid"], true);
-    assert_eq!(answers[0]["head_hash"], first_head);
-
-    let explicit = verify_audit_command(&installation, &gateway)
-        .arg("--viewer-token-file")
-        .arg(second_viewer)
-        .output()
-        .unwrap();
-    let option_rejected = String::from_utf8_lossy(&explicit.stderr)
-        .contains("unexpected argument '--viewer-token-file'");
-    assert!(
-        explicit.status.success(),
-        "verify-audit did not accept the SetupV2 viewer file: {}, option_rejected={option_rejected}",
-        explicit.status
-    );
-    let answers = documents(&explicit);
-    assert_eq!(answers.len(), 1);
-    assert_eq!(answers[0]["valid"], true);
-    assert_eq!(answers[0]["head_hash"], second_head);
 }
 
 fn checkpoint<I, S>(arguments: I) -> Value
@@ -355,9 +295,10 @@ fn chain_digest(seq: i64, received_at: &str, previous: &str, payload: &str) -> S
     hex::encode(hasher.finalize())
 }
 
-/// Rewrite the last event coherently, as an actor with write access to the
-/// stopped database would: the payload changes and the public chain digest is
-/// recomputed, so the unkeyed reader still finds an intact chain.
+/// Rewrite the last Store15 audited event coherently, as an actor with write
+/// access to the stopped database would: a payload field changes with exact
+/// same byte length and the public chain digest is recomputed, so the unkeyed
+/// reader still finds an intact chain and quota.
 fn rewrite_last_note(database: &Path) {
     let db = rusqlite::Connection::open(database).unwrap();
     let (seq, received_at, previous, payload): (i64, String, String, String) = db
@@ -367,8 +308,18 @@ fn rewrite_last_note(database: &Path) {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap();
-    assert!(payload.contains("\"note\":\"alpha\""));
-    let rewritten = payload.replace("\"note\":\"alpha\"", "\"note\":\"bravo\"");
+    let parsed: Value = serde_json::from_str(&payload).unwrap();
+    let original_request_id = parsed["data"]["request_id"]
+        .as_str()
+        .expect("last Store15 audit event carries data.request_id");
+    let replacement = uuid::Uuid::new_v4().to_string();
+    assert_eq!(replacement.len(), original_request_id.len());
+    assert_ne!(replacement, original_request_id);
+    let from = format!("\"request_id\":\"{original_request_id}\"");
+    let to = format!("\"request_id\":\"{replacement}\"");
+    assert!(payload.contains(&from));
+    let rewritten = payload.replacen(&from, &to, 1);
+    assert_eq!(rewritten.len(), payload.len());
     let hash = chain_digest(seq, &received_at, &previous, &rewritten);
     db.execute(
         "UPDATE events SET payload=?1,hash=?2 WHERE seq=?3",
@@ -389,10 +340,17 @@ fn verify_audit_renders_the_signed_verdict_only_when_asked() {
     let answers = documents(&plain);
     assert_eq!(answers.len(), 1, "{plain:?}");
     assert_eq!(answers[0]["valid"], true);
-    assert_eq!(
-        String::from_utf8(plain.stdout.clone()).unwrap(),
-        format!("{}\n", serde_json::to_string_pretty(&answers[0]).unwrap())
+    let rendered = String::from_utf8(plain.stdout.clone()).unwrap();
+    assert!(
+        rendered.ends_with('\n') && rendered.trim_end().contains('\n'),
+        "expected multi-line pretty JSON ending with newline: {rendered:?}"
     );
+    assert_eq!(
+        serde_json::from_str::<Value>(&rendered).unwrap(),
+        answers[0]
+    );
+    assert!(answers[0].get("verdict").is_none(), "{answers:?}");
+    assert!(answers[0].get("code").is_none(), "{answers:?}");
     assert!(plain.stderr.is_empty(), "{plain:?}");
 
     // The operator signs a first checkpoint while the gateway runs, and the
@@ -440,14 +398,9 @@ fn verify_audit_renders_the_signed_verdict_only_when_asked() {
     let both = documents(&verified);
     assert_eq!(both.len(), 2, "{verified:?}");
     assert_eq!(both[0]["valid"], true);
-    assert!(
-        String::from_utf8(verified.stdout.clone())
-            .unwrap()
-            .starts_with(&format!(
-                "{}\n",
-                serde_json::to_string_pretty(&both[0]).unwrap()
-            ))
-    );
+    let stdout = String::from_utf8(verified.stdout.clone()).unwrap();
+    assert!(stdout.contains("\n}\n{"), "{verified:?}");
+    assert!(both[0].get("verdict").is_none() && both[0].get("code").is_none());
     assert_eq!(
         both[1]["format"],
         "ai-guard.audit.checkpoint-verification.v1"
@@ -474,15 +427,12 @@ fn verify_audit_renders_the_signed_verdict_only_when_asked() {
     assert_eq!(both[0]["valid"], true);
     assert_eq!(both[1]["errors"][0]["code"], "anchor_unavailable");
 
-    // The gateway stops; one more event is appended and signed; then that
-    // event is rewritten coherently in the stopped database.
-    drop(gateway);
-    let store =
-        Store::open_for_tenant(&site.database, TENANT, Redactor::new(vec![]), 100_000).unwrap();
-    let mut event = Event::new("fixture.note");
-    event.data = serde_json::json!({ "note": "alpha" });
-    store.append(event).unwrap();
-    drop(store);
+    // Append one more real audited Store15 event through the live gateway,
+    // stop cleanly, sign the 2nd checkpoint, then rewrite that last event
+    // coherently in the stopped database.
+    let appended = verify_audit(&site, &gateway, [] as [&OsStr; 0]);
+    assert!(appended.status.success(), "{appended:?}");
+    gateway.stop();
     assert_eq!(create(&site, false)["log_index"], 2);
     rewrite_last_note(&site.database);
 

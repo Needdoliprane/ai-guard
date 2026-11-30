@@ -36,6 +36,16 @@ pub struct TechnicalTokens {
     pub viewer_token: String,
 }
 
+/// A tenant worker quota policy exceeded the validated product bounds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidWorkerQuota;
+impl std::fmt::Display for InvalidWorkerQuota {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Quota workers invalide")
+    }
+}
+impl std::error::Error for InvalidWorkerQuota {}
+
 /// An owned tenant (SQLite or MySQL) declares a runner or viewer key file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OwnedTechnicalCredentialRefused;
@@ -73,6 +83,7 @@ pub struct ConfiguredTenant {
 pub const NO_TECHNICAL_CREDENTIALS: &str =
     "This operation uses the tenant's runner/viewer credentials; an owned MySQL tenant has none";
 
+#[cfg(test)]
 impl ConfiguredTenant {
     /// The tenant's runner/viewer credentials, for the operations that still
     /// use them. An owned MySQL tenant has none and refuses them.
@@ -765,7 +776,7 @@ fn load_registry_bytes(
         tenant
             .worker_quota
             .validate()
-            .context("Quota workers invalide")?;
+            .map_err(|_| anyhow::Error::new(InvalidWorkerQuota))?;
         let held_create_policy = tenant
             .held_create_policy
             .map(|policy| policy.canonicalized())
@@ -920,7 +931,7 @@ pub fn validate_policies_for(
         tenant
             .worker_quota
             .validate()
-            .context("Quota workers invalide")?;
+            .map_err(|_| anyhow::Error::new(InvalidWorkerQuota))?;
         if let Some(policy) = &tenant.held_create_policy {
             policy
                 .validate()

@@ -111,6 +111,20 @@ async fn export_refuses_a_fifo_checkpoint_without_blocking_or_contacting_runtime
     let record = config.join("sessions").join(format!("{session}.json"));
     let name = std::ffi::CString::new(record.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let record_check = record.clone();
+    let open_result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            agentsandbox::control_fs::PrivateFile::open(&record_check, 4096)
+        }),
+    )
+    .await
+    .expect("private file opener blocked on FIFO")
+    .unwrap();
+    assert!(
+        open_result.is_err(),
+        "private file opener must reject a FIFO without blocking"
+    );
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
@@ -164,8 +178,15 @@ async fn up_rejects_a_config_root_replaced_after_doctor_without_compose_or_secre
         fs::create_dir(&root).unwrap();
         let config = root.join("config");
         agentsandbox::operations::initialize_config(&config).unwrap();
-        let roles = ["runner", "viewer"];
-        let original = roles.map(|role| fs::read(config.join("secrets").join(role)).unwrap());
+        let jev_secret = config.join("secrets/jev");
+        fs::write(&jev_secret, format!("{}\n", "j".repeat(48))).unwrap();
+        fs::set_permissions(&jev_secret, fs::Permissions::from_mode(0o600)).unwrap();
+        agentsandbox::operations::initialize_config(&config).unwrap();
+        let original = fs::read(&jev_secret).unwrap();
+        assert!(
+            config.join("mounted-secrets/jev").exists(),
+            "initialize_config must project the private jev secret"
+        );
         let binary = native_client(
             &root,
             r#"use std::{fs,io::Write,os::unix::fs::PermissionsExt};
@@ -238,12 +259,10 @@ fn main() {
             "Compose used the replacement configuration"
         );
         let retained = config.with_extension("retained").join("secrets");
-        for (role, bytes) in roles.into_iter().zip(original) {
-            assert!(
-                fs::read(retained.join(role)).unwrap() == bytes,
-                "the {role} source token was rotated"
-            );
-        }
+        assert!(
+            fs::read(retained.join("jev")).unwrap() == original,
+            "the jev source token was rotated or modified"
+        );
         assert_eq!(fs::read(config.join("successor")).unwrap(), b"do-not-touch");
         assert_eq!(fs::read_dir(&config).unwrap().count(), 1);
     }
@@ -407,7 +426,7 @@ fn init_refuses_a_private_leaf_below_a_parent_writable_by_another_uid() {
     let config = shared.join("config");
     assert!(agentsandbox::operations::initialize_config(&config).is_err());
     assert!(
-        !config.join("secrets/runner").exists(),
-        "credentials were created under a replaceable parent"
+        !config.exists(),
+        "control directory was created under a replaceable parent"
     );
 }

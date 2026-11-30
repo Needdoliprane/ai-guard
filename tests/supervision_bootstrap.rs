@@ -486,10 +486,7 @@ fn run_bounded_gateway_cli(
 }
 
 fn start_bootstrap_test_gateway(
-    registry: Option<&Path>,
-    data: Option<&Path>,
-    runner: Option<&Path>,
-    viewer: Option<&Path>,
+    registry: &Path,
     backup_root: Option<&Path>,
     policy: &Path,
 ) -> (OwnedBootstrapChild, String) {
@@ -499,19 +496,9 @@ fn start_bootstrap_test_gateway(
     };
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
-    command.args(["gateway", "--listen", "127.0.0.1:0"]);
-    if let Some(registry) = registry {
-        command.arg("--tenants-file").arg(registry);
-    }
-    if let Some(data) = data {
-        command.arg("--data").arg(data);
-    }
-    if let Some(runner) = runner {
-        command.arg("--runner-token-file").arg(runner);
-    }
-    if let Some(viewer) = viewer {
-        command.arg("--viewer-token-file").arg(viewer);
-    }
+    command
+        .args(["gateway", "--listen", "127.0.0.1:0", "--tenants-file"])
+        .arg(registry);
     if let Some(backup_root) = backup_root {
         command
             .arg("--initialize-supervised-stores")
@@ -665,14 +652,8 @@ async fn cli_rejects_backup_root_overlapping_configured_credential_directory_bef
     let backup_root = root.join("backups");
     std::fs::create_dir(&backup_root).unwrap();
     std::fs::set_permissions(&backup_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let (mut gateway, gateway_url) = start_bootstrap_test_gateway(
-        Some(&registry),
-        None,
-        None,
-        None,
-        Some(&backup_root),
-        &policy,
-    );
+    let (mut gateway, gateway_url) =
+        start_bootstrap_test_gateway(&registry, Some(&backup_root), &policy);
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
         .no_proxy()
@@ -732,8 +713,7 @@ async fn cli_rejects_backup_root_overlapping_configured_credential_directory_bef
     }
 
     // Restart without the opt-in flag is allowed for reads but does not reactivate.
-    let (mut restarted, restart_url) =
-        start_bootstrap_test_gateway(Some(&registry), None, None, None, None, &policy);
+    let (mut restarted, restart_url) = start_bootstrap_test_gateway(&registry, None, &policy);
     for (index, (tenant, token)) in [
         ("a", "synthetic-runner-token-a-0123456789abcdef"),
         ("b", "synthetic-runner-token-b-0123456789abcdef"),
@@ -801,20 +781,4 @@ async fn cli_rejects_backup_root_overlapping_configured_credential_directory_bef
             .next()
             .is_none()
     );
-
-    // The historical single-tenant path without an opt-in flag remains schema2.
-    let local_db = root.join("legacy.sqlite");
-    let (mut local, _) = start_bootstrap_test_gateway(
-        None,
-        Some(&local_db),
-        Some(&secrets_a.join("runner")),
-        Some(&secrets_a.join("viewer")),
-        None,
-        &policy,
-    );
-    local.stop();
-    let legacy =
-        Store::open_for_tenant(&local_db, "local", Redactor::new(vec![]), 100_000).unwrap();
-    assert_eq!(legacy.supervision_state().unwrap().schema_version, 2);
-    assert!(!legacy.supervision_state().unwrap().active);
 }
