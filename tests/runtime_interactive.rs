@@ -225,21 +225,35 @@ impl HostPty {
     fn new() -> Result<Self> {
         let mut master = -1;
         let mut slave = -1;
-        let mut size = libc::winsize {
+        let size = libc::winsize {
             ws_row: 24,
             ws_col: 80,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
         // SAFETY: openpty initializes both descriptors and receives a valid winsize pointer.
+        #[cfg(target_os = "linux")]
         let rc = unsafe {
             libc::openpty(
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut size,
+                &size,
             )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let rc = {
+            let mut size = size;
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut size,
+                )
+            }
         };
         ensure!(rc == 0, "could not allocate private PTY");
         // SAFETY: successful openpty returned owned descriptors.
