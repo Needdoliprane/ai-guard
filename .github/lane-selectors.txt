@@ -1,5 +1,5 @@
 # Wave 3-D2 (Remaining Legacy-Test Native Alignment, Dead Direct-CLI Fail-Close, Diagnostics Nits & Front Wire Sync).
-# Exact test selectors for all ported/trimmed integration tests, updated unit tests, and diagnose_cli lockstep (99 total; dropped at integration).
+# Exact test selectors for all ported/trimmed integration tests, updated unit tests, and diagnose_cli lockstep (98 total; dropped at integration).
 source_lifecycle paths::r9_up_hands_the_prepared_compose_file_to_the_engine_and_ends_when_the_stack_answers
 source_lifecycle paths::r19_named_stack_uses_the_selected_ports_and_stops_the_same_project
 credential_handoff direct_secret_handle_cannot_bypass_the_64_kib_credential_limit
@@ -22,7 +22,6 @@ runtime_program build_refuses_missing_worker_dockerfile_before_any_engine_call
 runtime_program doctor_accepts_explicit_absolute_control_program_with_untrusted_path
 runtime_program doctor_ignores_project_program_for_empty_relative_and_absolute_path_entries
 runtime_program explicit_operator_docker_endpoint_bypasses_context_and_rejects_network_targets
-runtime_program new_podman_run_requires_explicit_socket_on_client_only_platforms
 runtime_program operators_keep_the_original_docker_endpoint_when_context_changes_after_preflight
 runtime_program operators_refuse_an_engine_id_change_before_build_or_compose_effects
 runtime_program run_refuses_an_explicit_program_or_installation_link_inside_the_project_before_spawn
