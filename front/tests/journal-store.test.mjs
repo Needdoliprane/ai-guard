@@ -1,7 +1,7 @@
 // State of the Journal without DOM: newest-first window, live stream from the position of the page, bounded history.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HumanApiClient, HumanApiError, HumanRecentUnavailable, HumanSuperseded } from "../src/human-api.ts";
+import { HumanApiClient, HumanApiError, HumanSuperseded } from "../src/human-api.ts";
 import { identity } from "./human-fixtures.mjs";
 import { adminContext, contextId, eventOf, eventsPage, recentPage, sessionId } from "./supervision-fixtures.mjs";
 
@@ -92,17 +92,16 @@ test("une panne de pagination conserve son curseur et n’interrompt pas le dire
   store.close();
 });
 
-test("un curseur invalide, un refus et un snapshot injoignable ne rejouent pas la page", async () => {
+test("un curseur invalide et un refus ne rejouent pas la page", async () => {
   const cursorError = new HumanApiError(400, "invalid_cursor", "Cursor invalid.", "select_context");
   const denied = new HumanApiError(403, "permission_denied", "Page refused.", "review_permissions");
   const unavailable = new HumanApiError(503, "identity_unavailable", "The cursor control is unavailable.", "retry");
-  for (const [issue, profile, phase] of [[cursorError, {}, "ready"], [denied, {}, "forbidden"],
-    [unavailable, { stream_mode: "snapshot_only", live_cursor: null }, "error"]]) {
+  for (const [issue, phase] of [[cursorError, "ready"], [denied, "forbidden"]]) {
     let newestUnavailable = false;
     const { store, source } = open((selection) => {
       if (selection.cursor) throw issue;
       if (newestUnavailable) throw unavailable;
-      return recentPage(newestFirst(10, 5), { has_more: true, next_cursor: "older-1", ...profile });
+      return recentPage(newestFirst(10, 5), { has_more: true, next_cursor: "older-1" });
     });
     await store.open(); await store.loadOlder();
     assert.equal(store.state.phase, phase);
@@ -124,7 +123,6 @@ test("un curseur invalide, un refus et un snapshot injoignable ne rejouent pas l
       assert.equal(source.calls.at(-2).selection.cursor, undefined);
     } else assert.equal(store.state.olderError, null);
     if (phase === "forbidden") assert.equal(source.streams[0].signal.aborted, true);
-    if (profile.stream_mode) assert.equal(source.streams.length, 0);
     store.close();
   }
 });
@@ -182,17 +180,6 @@ test("au-delà de 1 000 événements les plus anciens sortent et la lecture plus
   assert.equal(store.state.trimmed, true);
   const before = source.calls.length; await store.loadOlder();
   assert.equal(source.calls.length, before, "la position plus ancienne ne suit plus la fenêtre : aucune lecture");
-  store.close();
-});
-
-test("route absente : état indisponible, aucun flux ouvert, aucun rejeu d’historique", async () => {
-  present();
-  const { store, source } = open(() => { throw new HumanRecentUnavailable(false); });
-  await store.open();
-  assert.equal(store.state.phase, "unavailable"); assert.equal(store.state.items.length, 0);
-  assert.match(store.state.error.message, /Mettez à jour gateway et dashboard ensemble/);
-  assert.deepEqual(source.calls.map((call) => call.name), ["recentEvents"], "le flux n’est jamais ouvert sans position de départ");
-  assert.equal(store.state.live, "off");
   store.close();
 });
 
@@ -446,29 +433,6 @@ test("par le client nominatif réel, un refus du direct sans corps conforme est 
     assert.equal(store.state.items.length, 5, `${name} : la page lue reste affichée`);
     store.close(); api.close();
   }
-});
-
-test("un 404 filtré avant que la route ait répondu est levé par une lecture sans filtre", async () => {
-  present();
-  const resource = { kind: "session", resource_id: sessionId(9) };
-  // The route exists: the unfiltered probe answers, so the filtered 404 was the refusal of this resource.
-  const granted = open((selection) => { if (selection.resource) throw new HumanRecentUnavailable(true); return recentPage(newestFirst(3, 1)); }, resource);
-  await granted.store.open();
-  assert.deepEqual(granted.source.calls.map((call) => call.selection), [{ view: "metadata", limit: 100, resource }, { view: "metadata", limit: 1 }]);
-  assert.equal(granted.store.state.phase, "refused", "la route existe : c’est la ressource qui n’est pas accordée");
-  assert.equal(granted.store.state.items.length, 0, "la page de la lecture sans filtre n’est jamais affichée sous la limite demandée");
-  assert.equal(granted.source.streams.length, 0);
-  granted.store.close();
-  // An older gateway: the probe gets the same 404, and only then the route is declared absent.
-  const absent = open((selection) => { throw new HumanRecentUnavailable(!!selection.resource); }, resource);
-  await absent.store.open();
-  assert.equal(absent.store.state.phase, "unavailable"); assert.equal(absent.source.calls.length, 2);
-  absent.store.close();
-  // A probe that fails otherwise decides nothing: the failure is reported as such.
-  const down = open((selection) => { if (selection.resource) throw new HumanRecentUnavailable(true); throw new HumanApiError(503, "audit_unavailable", "The required audit store is unavailable.", "retry"); }, resource);
-  await down.store.open();
-  assert.equal(down.store.state.phase, "error"); assert.equal(down.store.state.error.kind, "server");
-  down.store.close();
 });
 
 test("l’annonce du Journal est une phrase sans heure ni compte, muette pendant une lecture ou une connexion", async () => {

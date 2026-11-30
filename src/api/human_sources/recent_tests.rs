@@ -3,7 +3,7 @@
 use super::*;
 
 #[tokio::test]
-async fn owned_recent_metadata_returns_snapshot_only_after_a_real_read_commit() {
+async fn owned_recent_metadata_seals_a_live_start_after_a_real_read_commit() {
     let (_fixture, state) = fixture();
     let router = gateway_router(state.clone());
     let (status, identity) = get(&router, "/api/v1/human/identity", None).await;
@@ -20,8 +20,10 @@ async fn owned_recent_metadata_returns_snapshot_only_after_a_real_read_commit() 
     assert_eq!(page["view"], "metadata");
     assert_eq!(page["order"], "newest_first");
     assert_eq!(page["coverage"], "authorized_selection");
-    assert_eq!(page["stream_mode"], "snapshot_only");
-    assert!(page["live_cursor"].is_null());
+    // The owned profile streams metadata: the first page seals its live start.
+    assert!(page.get("stream_mode").is_none());
+    assert!(page["live_cursor"].is_string());
+    assert_ne!(page["live_cursor"], page["next_cursor"]);
     assert!(
         page["items"]
             .as_array()
@@ -287,8 +289,12 @@ mod extended {
             for _ in 0..8 {
                 let (status, page) = get(&router, &selection, Some(&context)).await;
                 assert_eq!(status, StatusCode::OK, "{page}");
-                assert_eq!(page["stream_mode"], "snapshot_only");
-                assert!(page["live_cursor"].is_null());
+                assert!(page.get("stream_mode").is_none());
+                // Only the first page seals the live start; older pages never do.
+                assert_eq!(
+                    page["live_cursor"].is_string(),
+                    !selection.contains("cursor=")
+                );
                 assert!(
                     page["items"]
                         .as_array()
@@ -385,7 +391,8 @@ mod extended {
     }
 
     #[tokio::test]
-    async fn owned_recent_keeps_content_detail_export_stream_head_and_unknown_contracts_closed() {
+    async fn owned_recent_keeps_content_detail_export_stream_content_head_and_unknown_contracts_closed()
+     {
         let (fixture, expected, _) = seeded(false);
         let state = state(&fixture);
         let router = gateway_router(state.clone());
@@ -398,7 +405,7 @@ mod extended {
             format!("{RECENT}?view=content"),
             format!("/api/v1/human/events/{}?view=content", expected[0]),
             "/api/v1/human/export?view=metadata".into(),
-            "/api/v1/human/stream?view=metadata".into(),
+            "/api/v1/human/stream?view=content".into(),
         ] {
             let (status, refused) = get(&router, &path, Some(&context)).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {refused}");

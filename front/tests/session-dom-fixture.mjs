@@ -2,8 +2,26 @@ class Element extends EventTarget {
   className = ""; classList = { add: (name) => { this.className = `${this.className} ${name}`; } };
   dataset = {}; children = []; attributes = new Map(); disabled = false; parent = null; value = "";
   constructor(tag, text = "") { super(); this.tag = tag; this.text = text; }
+  get ownerDocument() { return document; }
   get parentElement() { return this.parent; }
-  get firstChild() { return this.children[0]; }
+  get firstChild() { return this.children[0] ?? null; }
+  get childNodes() { return this.children; }
+  get firstElementChild() { return this.children.find((child) => child.tag !== "#text") ?? null; }
+  get nextSibling() { return this.parent?.children[this.parent.children.indexOf(this) + 1] ?? null; }
+  get nextElementSibling() {
+    return this.parent?.children.slice(this.parent.children.indexOf(this) + 1).find((child) => child.tag !== "#text") ?? null;
+  }
+  get outerHTML() {
+    return JSON.stringify([this.tag, this.className, this.text, this.dataset, [...this.attributes], this.children.map((child) => child.outerHTML)]);
+  }
+  insertBefore(node, next) {
+    if (node !== next) {
+      node.remove();
+      this.children.splice(next === null ? this.children.length : this.children.indexOf(next), 0, node);
+      node.parent = this;
+    }
+    return node;
+  }
   before(...nodes) {
     const parent = this.parent;
     for (const node of nodes) {
@@ -36,14 +54,18 @@ class Element extends EventTarget {
   replaceChildren(...children) { for (const child of [...this.children]) child.remove(); this.append(...children); }
   remove() { if (!this.parent) return; this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; }
   setAttribute(name, value) { this.attributes.set(name, value); }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
   focus() { if (this.isConnected && !this.disabled) document.activeElement = this; }
   click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
+  showModal() { this.open = true; }
+  close() { if (this.open) { this.open = false; this.dispatchEvent(new Event("close")); } }
 }
 export function installNodes(t, bindings = {}) {
   const body = new Element("body");
   const globals = { Node: Element, HTMLElement: Element, window: new EventTarget(),
     document: Object.assign(new EventTarget(), { body, activeElement: body, visibilityState: "visible", createElement: (tag) => new Element(tag),
-      createElementNS: (_ns, tag) => new Element(tag), createTextNode: (text) => new Element("#text", text) }), ...bindings };
+      createElementNS: (_ns, tag) => new Element(tag), createTextNode: (text) => new Element("#text", text),
+      querySelector: (selector) => body.querySelector(selector) }), ...bindings };
   for (const [name, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name);
     Object.defineProperty(globalThis, name, { value, configurable: true });

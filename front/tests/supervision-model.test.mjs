@@ -1,7 +1,8 @@
 // Pure model of the unified supervision view: joins, filters, coverage and access. No DOM, no network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HumanContractError, humanBrokersUrl, humanFederationWorkersUrl, humanUrl, humanWorkersUrl } from "../src/human-model.ts";
+import { HumanContractError, humanUrl, humanWorkersUrl } from "../src/human-model.ts";
+import { humanOwnedBrokersUrl } from "../src/human-owned-brokers.ts";
 import { adminContext, adminOperations, broker, brokerId, fleetWorker, namedResource, observation, ownedAdminOperations, personalContext, registered, sessionId, sessionResource, unassociated, workerId } from "./supervision-fixtures.mjs";
 import { catalogue, organization, own, tenantScope } from "./human-fixtures.mjs";
 
@@ -13,18 +14,14 @@ const model = await import("../src/supervision-model.ts").catch((error) => {
 const present = (name) => assert.equal(typeof model[name], "function", `supervision-model.ts must export ${name}`);
 
 test("les lectures de la vue unifiée demandent 100 lignes sans changer le défaut des registres exacts", () => {
-  assert.equal(humanFederationWorkersUrl({ workerLimit: 100, brokerLimit: 100 }), "/api/v1/human/federation/workers?worker_limit=100&broker_limit=100");
-  assert.equal(humanFederationWorkersUrl({ workerLimit: 100, brokerLimit: 100, workerCursor: "opaque-cursor" }),
-    "/api/v1/human/federation/workers?worker_limit=100&broker_limit=100&worker_cursor=opaque-cursor");
   assert.equal(humanWorkersUrl(null, 100), "/api/v1/human/workers?limit=100");
-  assert.equal(humanBrokersUrl(null, 100), "/api/v1/human/brokers?limit=100");
+  assert.equal(humanOwnedBrokersUrl(null, 100), "/api/v1/human/owned/brokers?limit=100");
   assert.equal(humanUrl("resources", { view: "metadata", limit: 100 }), "/api/v1/human/resources?limit=100");
   assert.equal(humanUrl("events", { view: "metadata", limit: 100, resource: { kind: "session", resource_id: "s" } }),
     "/api/v1/human/events?limit=100&view=metadata&resource_kind=session&resource_id=s");
   // Existing callers keep the published 25-line pages.
-  assert.equal(humanFederationWorkersUrl(), "/api/v1/human/federation/workers?worker_limit=25&broker_limit=25");
   assert.equal(humanWorkersUrl(), "/api/v1/human/workers?limit=25");
-  assert.equal(humanBrokersUrl(), "/api/v1/human/brokers?limit=25");
+  assert.equal(humanOwnedBrokersUrl(), "/api/v1/human/owned/brokers?limit=25");
   assert.equal(humanUrl("resources"), "/api/v1/human/resources?limit=25");
   for (const limit of [0, 101, 1.5, -1, "100", Number.NaN])
     assert.throws(() => humanWorkersUrl(null, limit), HumanContractError, `la limite ${String(limit)} est refusée avant toute requête`);
@@ -239,13 +236,13 @@ test("la session d’un worker n’est liée à une ressource que par identifian
 test("les accès affichés suivent exactement le catalogue d’opérations fourni par le contrôle", () => {
   present("supervisionAccess"); present("accessLines");
   const access = (context) => {
-    const { workers, workersUnavailable, brokers, composed, resources, journal, content, export: exporting, any } = model.supervisionAccess(context);
-    return { workers, brokers, composed, resources, journal, content, export: exporting, any, ...(workersUnavailable ? { workersUnavailable } : {}) };
+    const { workers, workersUnavailable, brokers, resources, journal, content, export: exporting, any } = model.supervisionAccess(context);
+    return { workers, brokers, resources, journal, content, export: exporting, any, ...(workersUnavailable ? { workersUnavailable } : {}) };
   };
-  const none = { workers: false, brokers: false, composed: false, resources: false, journal: false, content: false, export: false, any: false };
+  const none = { workers: false, brokers: false, resources: false, journal: false, content: false, export: false, any: false };
   const metadata = { resources_read: organization, events_read_metadata: organization, events_stream: organization };
   assert.deepEqual(access(null), none);
-  assert.deepEqual(access(adminContext()), { workers: true, brokers: true, composed: true, resources: true, journal: true, content: true, export: true, any: true });
+  assert.deepEqual(access(adminContext()), { workers: true, brokers: true, resources: true, journal: true, content: true, export: true, any: true });
   assert.deepEqual(access(adminContext(["read_worker_registry"], { operations: catalogue({ workers_read: tenantScope, quota_read: tenantScope, usage_read: tenantScope }) })),
     { ...none, workers: true, any: true });
   assert.deepEqual(access(adminContext(["read_broker_registry"], { operations: catalogue({ brokers_read: tenantScope }) })), { ...none, brokers: true, any: true });
@@ -255,7 +252,7 @@ test("les accès affichés suivent exactement le catalogue d’opérations fourn
     { ...none, resources: true, journal: true, any: true });
   // A registry the membership holds is offered by its administration context only: the personal one opens nothing.
   assert.deepEqual(access(personalContext(["read_worker_registry", "read_broker_registry", "read_tenant_metadata"], { operations: catalogue({
-    brokers_read: ["requires_administration"], workers_read: ["requires_administration"], federation_read: ["requires_administration"] }) })), none);
+    brokers_read: ["requires_administration"], workers_read: ["requires_administration"] }) })), none);
   assert.deepEqual(access(personalContext([], { operations: catalogue() })), none);
 });
 
@@ -263,21 +260,19 @@ test("la vue suit les opérations et non les capacités, y compris quand elles d
   const access = (operations, capabilities = adminContext().capabilities) => model.supervisionAccess(adminContext(capabilities, { operations }));
   // Every registry and metadata capability is present, but the control offers none of these operations.
   const withdrawn = access(catalogue());
-  assert.deepEqual([withdrawn.workers, withdrawn.brokers, withdrawn.composed, withdrawn.resources, withdrawn.journal, withdrawn.any], [false, false, false, false, false, false]);
+  assert.deepEqual([withdrawn.workers, withdrawn.brokers, withdrawn.resources, withdrawn.journal, withdrawn.any], [false, false, false, false, false]);
   assert.equal(withdrawn.workersUnavailable, undefined);
   // The worker registry is granted but the adopted source profile has no protocol for it: no read, and a named gap.
   const owned = access(ownedAdminOperations());
-  assert.equal(owned.workers, false); assert.equal(owned.workersUnavailable, true); assert.equal(owned.composed, false);
+  assert.equal(owned.workers, false); assert.equal(owned.workersUnavailable, true);
   assert.equal(owned.brokers, true); assert.equal(owned.any, true);
-  for (const availability of ["migration_required", "not_in_this_build"]) {
-    const fenced = access(adminOperations({ workers_read: ["granted", "tenant", availability] }));
-    assert.equal(fenced.workers, false, availability); assert.equal(fenced.workersUnavailable, undefined, availability);
-  }
+  const fenced = access(adminOperations({ workers_read: ["granted", "tenant", "not_in_this_build"] }));
+  assert.equal(fenced.workers, false, "not_in_this_build"); assert.equal(fenced.workersUnavailable, undefined, "not_in_this_build");
   // No capability at all, yet the control offers the broker registry: the offer is what the view follows.
   const offered = access(catalogue({ brokers_read: tenantScope }), []);
   assert.equal(offered.brokers, true); assert.equal(offered.workers, false); assert.equal(offered.any, true);
   // Content and export follow their own operations, never the metadata one.
-  const metadataOnly = access(adminOperations({ events_read_content: ["not_granted"], events_export: ["granted", "own_and_shared", "migration_required"] }));
+  const metadataOnly = access(adminOperations({ events_read_content: ["not_granted"], events_export: ["granted", "own_and_shared", "profile_unavailable"] }));
   assert.equal(metadataOnly.resources, true); assert.equal(metadataOnly.content, false); assert.equal(metadataOnly.export, false);
 });
 
@@ -302,11 +297,11 @@ test("chaque ligne d’accès distingue accordé, non accordé, autre contexte e
   const owned = lines(adminContext(undefined, { operations: ownedAdminOperations() }));
   assert.equal(owned.workers.state, "unavailable"); assert.equal(owned.workers.granted, false);
   assert.equal(owned.workers.detail, "Opération workers_read accordée (portée : les registres du tenant), mais indisponible. Le profil de sources adopté par le contrôle ne fournit pas cette lecture : aucune route historique n’est appelée, rien n’est déduit et l’activité reste inconnue.");
-  const migration = lines(adminContext(undefined, { operations: adminOperations({ events_export: ["granted", "own_and_shared", "migration_required"] }) }));
-  assert.equal(migration.export.state, "unavailable");
-  assert.match(migration.export.detail, /attend la migration explicite des droits humains par l’opérateur/);
-  for (const line of [...Object.values(owned), ...Object.values(migration)].filter((item) => item.state === "unavailable"))
-    assert.doesNotMatch(line.detail, /\b(?:vide|aucune activité|zéro)\b/, `${line.key} : une lecture indisponible n’est jamais annoncée vide`);
+  const unserved = lines(adminContext(undefined, { operations: adminOperations({ events_export: ["granted", "own_and_shared", "not_in_this_build"] }) }));
+  assert.equal(unserved.export.state, "unavailable");
+  assert.match(unserved.export.detail, /Ce build ne sert encore aucune route pour cette opération/);
+  for (const line of [...Object.values(owned), ...Object.values(unserved)].filter((item) => item.state === "unavailable"))
+    assert.doesNotMatch(line.detail, /\b(?:aucun(?:e)? (?:worker|broker|ressource|événement)s?|zéro|est vide|sont vides)\b/, `${line.key} : une lecture indisponible n’est jamais annoncée vide`);
   assert.ok(model.accessLines(null).every((line) => !line.granted && line.label && line.detail));
 });
 

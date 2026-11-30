@@ -1,6 +1,6 @@
 // Test-only builders for the unified supervision tests. Never imported by the application.
 import { ownedCatalogue } from "./owned-brokers-fixture.mjs";
-import { broker, brokerPage, catalogue, context, federationPage, organization, own, page, readerOperations, resource, tenantScope, worker, workerObservation, workerPage, uuid, secondUuid } from "./human-fixtures.mjs";
+import { broker, brokerPage, catalogue, context, organization, own, page, readerOperations, resource, tenantScope, worker, workerObservation, workerPage, uuid, secondUuid } from "./human-fixtures.mjs";
 
 export const hexId = (prefix, number) => `${prefix}0000000-0000-4000-8000-${number.toString(16).padStart(12, "0")}`;
 export const workerId = (number) => hexId("1", number);
@@ -10,8 +10,8 @@ export const contextId = "context-supervision";
 /** The full administration offer of the supervision tests, stated operation by operation; `overrides` replaces single entries. */
 export const adminOperations = (overrides = {}) => catalogue({ resources_read: organization, events_read_metadata: organization, events_stream: organization,
   events_read_content: own, events_export: own, summary_read: tenantScope, brokers_read: tenantScope, workers_read: tenantScope,
-  federation_read: tenantScope, quota_read: tenantScope, usage_read: tenantScope, ...overrides });
-/** The owned source profile: the worker registry, the composition and the administration reads are announced unavailable for it. */
+  quota_read: tenantScope, usage_read: tenantScope, ...overrides });
+/** Profile with workers, quota and usage unavailable. */
 export const ownedAdminOperations = () => ownedCatalogue(adminOperations());
 /** A context whose capabilities differ from the default must state its own catalogue: no offer is derived from capabilities. */
 const explicit = (capabilities, extra, label) => {
@@ -40,11 +40,6 @@ export const observation = (minute, extra = {}) => workerObservation({ observed_
 
 export const workersPage = (items, extra = {}) => workerPage(items, { context_id: contextId, ...extra });
 export const brokersPage = (items, extra = {}) => brokerPage(items, { context_id: contextId, ...extra });
-export const fleetPage = (workers, brokers, workerExtra = {}, brokerExtra = {}) => {
-  const frame = federationPage();
-  frame.workers = workersPage(workers, workerExtra); frame.brokers = brokersPage(brokers, brokerExtra);
-  return frame;
-};
 export const resourcesPage = (items, extra = {}) => page(contextId, items, extra);
 export const sessionResource = (number, permissions) => resource(sessionId(number), permissions);
 export const namedResource = (kind, id, permissions = { metadata: true, content: true, export: true }) =>

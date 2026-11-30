@@ -156,7 +156,8 @@ async fn owned_dashboard_events_metadata_forwards_exact_get_without_identity_pro
         ("GET", noncanonical),
         ("GET", format!("/api/human/events/{event}")),
         ("GET", "/api/v1/human/export".to_owned()),
-        ("GET", "/api/v1/human/stream".to_owned()),
+        ("GET", "/api/v1/human/stream?view=content".to_owned()),
+        ("HEAD", "/api/v1/human/stream".to_owned()),
     ] {
         let before = snapshot(&database);
         let response = dashboard
@@ -183,6 +184,68 @@ async fn owned_dashboard_events_metadata_forwards_exact_get_without_identity_pro
         assert_eq!(snapshot(&database), before);
     }
     assert_eq!(calls.load(Ordering::SeqCst), calls_before);
+
+    // The metadata stream is relayed. Without a sealed start the gateway
+    // refuses it: a start from the beginning would replay the whole history.
+    // From the live start of a recent page it opens without replaying it.
+    use futures_util::StreamExt;
+    let open = |path: String| {
+        let dashboard = dashboard.clone();
+        let context = context.clone();
+        async move {
+            dashboard
+                .oneshot(
+                    axum::http::Request::get(path)
+                        .header("authorization", format!("Bearer {}", Fixture::bearer("B")))
+                        .header("x-aiguard-context", context)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let response = open("/api/v1/human/stream?view=metadata&limit=10".into()).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let refused: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(refused["error"]["code"], "invalid_cursor");
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+    let (status, recent) = get(
+        &dashboard,
+        "/api/v1/human/events/recent?view=metadata&limit=10",
+        Some(&context),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recent}");
+    assert_eq!(recent["items"][0]["metadata"]["id"], event);
+    let response = open(format!(
+        "/api/v1/human/stream?view=metadata&limit=10&cursor={}",
+        recent["live_cursor"].as_str().unwrap()
+    ))
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"))
+    );
+    let mut body = response.into_body().into_data_stream();
+    if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(1_500), body.next()).await {
+        let text = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
+        assert!(!text.contains("event: human_audit"), "{text}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before + 3);
+    drop(body);
+    // Without a standing context the upstream stream ends at its next poll,
+    // so the gateway connection drains before the graceful shutdown.
+    state.human.close_contexts();
     server.close().await;
 }
 

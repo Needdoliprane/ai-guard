@@ -3,15 +3,18 @@
 // refused section as zero, and keeps the last summary dated and marked stale when a later read fails.
 import { el } from "./dom.ts";
 import "./overview.css";
-import { formatDate } from "./model.ts";
+import { formatDate } from "./format.ts";
 import type { HumanContext } from "./human-model.ts";
 import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import {
-  BROKER_STATES, DECISION_OUTCOMES, RESOURCE_KINDS, SUMMARY_WINDOWS, WORKER_STATES, countOf, gibibytes, grouped, perSecond,
-  type AttentionKind, type Counts, type HumanSummary, type SummarySection, type SummaryWindow, type SummaryUnavailable,
+  BROKER_STATES, DECISION_OUTCOMES, MEMBERSHIP_STATES, RESOURCE_KINDS, SUMMARY_WINDOWS, WORKER_STATES, countOf, gibibytes, grouped, perSecond,
+  type AttentionKind, type Counts, type HumanSummary, type LedgerRow, type SummarySection, type SummaryWindow, type SummaryUnavailable,
 } from "./summary-model.ts";
 
 export const OVERVIEW_CADENCES = [120000, 30000, 0] as const;
+export type { LedgerRow };
+const ledgerAction: Record<LedgerRow, string> = { memberships: "Ouvrir les utilisateurs", workers: "Ouvrir la flotte", brokers: "Ouvrir les brokers",
+  resources: "Ouvrir les ressources", decisions: "Ouvrir le journal", quota: "Ouvrir quotas et usage", usage: "Ouvrir quotas et usage" };
 export interface OverviewPreferences { window: SummaryWindow; cadence: number }
 export const defaultOverviewPreferences = (): OverviewPreferences => ({ window: "24h", cadence: OVERVIEW_CADENCES[0] });
 
@@ -28,6 +31,10 @@ export interface OverviewHost {
   openSubject: ((subject: { kind: "worker" | "broker"; id: string }) => void) | null;
   /** Integration hook: whether this context offers a view for this kind of subject. Absent: every kind opens. */
   canOpenSubject?: (kind: "worker" | "broker") => boolean;
+  /** Opens the exact view behind a ledger row. Offered only when the catalogue serves that view to this context;
+   *  the view reads again with its own authorization, so a link never carries a value or a right. */
+  openLedger?: (row: LedgerRow) => void;
+  canOpenLedger?: (row: LedgerRow) => boolean;
 }
 
 type Phase = "loading" | "ready" | "error" | "refused";
@@ -39,6 +46,7 @@ const brokerStateLabel: Record<typeof BROKER_STATES[number], string> = { unseen:
   expired: "Autorisation expirée", revoked: "Autorisation révoquée", clock_uncertain: "Horloge incertaine" };
 const resourceLabel: Record<typeof RESOURCE_KINDS[number], string> = { session: "Sessions", agent: "Agents", sandbox: "Sandboxes", project: "Projets" };
 const decisionLabel: Record<typeof DECISION_OUTCOMES[number], string> = { allow: "Autorisées", review: "À revoir", deny: "Refusées" };
+const membershipLabel: Record<typeof MEMBERSHIP_STATES[number], string> = { active: "appartenances actives", inactive: "appartenances retirées" };
 const attentionLabel: Record<AttentionKind, string> = {
   worker_in_doubt: "Worker à l’issue incertaine", worker_allocation_inconsistent: "Allocation incohérente", worker_oom_killed: "Worker arrêté pour mémoire",
   broker_heartbeat_unseen: "Broker sans heartbeat reçu", broker_lease_stale: "Bail de broker périmé", broker_grant_expired: "Autorisation de broker expirée",
@@ -46,7 +54,6 @@ const attentionLabel: Record<AttentionKind, string> = {
 };
 const unavailableText: Record<SummaryUnavailable, string> = {
   profile_unavailable: "Indisponible pour le profil de sources adopté : rien n’est lu ni déduit.",
-  migration_required: "Indisponible : la base attend une migration explicite de l’opérateur. L’état reste inconnu.",
   capacity_exceeded: "Indisponible : le registre dépasse le budget de lecture de cette synthèse. Ouvrez la vue exacte.",
 };
 const coverageText = { complete_registry: "Registre complet du contrôle", authorized_selection: "Sélection autorisée de ce contexte",
@@ -166,15 +173,22 @@ export class OverviewView {
       this.#host.budgetStopped() ? el("p", "muted", "Relecture automatique suspendue : budget durable de lecture atteint.") : "",
     );
     this.element.dataset.state = stale ? "stale" : this.#phase;
+    // A reread rebuilds the ledger: a command that had the focus keeps it when it is still offered.
+    const focused = document.activeElement instanceof HTMLElement && this.#body.contains(document.activeElement) ? document.activeElement.dataset.focusKey : undefined;
     this.#body.replaceChildren(...(summary ? this.#sections(summary) : []));
+    if (focused) {
+      const same = [...this.#body.querySelectorAll<HTMLElement>("[data-focus-key]")].find((node) => node.dataset.focusKey === focused);
+      // A command the reread withdrew hands the focus to the summary's own refresh, never to the page body.
+      (same ?? this.#refresh).focus({ preventScroll: true });
+    }
   }
   #sections(summary: HumanSummary): HTMLElement[] {
     const administration = summary.mode === "administration";
     const table = el("table", "ov-ledger");
     table.append(el("caption", "", administration ? "Situation du tenant" : "Situation de mon espace"),
-      el("thead", "", el("tr", "", ...["Domaine", "Situation", "Source"].map((label) => { const th = el("th", "", label); th.scope = "col"; return th; }))));
+      el("thead", "", el("tr", "", ...["Domaine", "Situation", "Source", "Détail"].map((label) => { const th = el("th", "", label); th.scope = "col"; return th; }))));
     const body = el("tbody");
-    const row = <T>(key: string, label: string, section: SummarySection<T>, render: (data: T) => (HTMLElement | string)[], note?: (data: T) => string | null) => {
+    const row = <T>(key: LedgerRow, label: string, section: SummarySection<T>, render: (data: T) => (HTMLElement | string)[], note?: (data: T) => string | null) => {
       const head = el("th", "", label); head.scope = "row";
       const tr = el("tr", "", head);
       tr.dataset.ledgerRow = key; tr.dataset.sourceState = section.status;
@@ -185,10 +199,15 @@ export class OverviewView {
         tr.append(el("td", "ov-cell", el("div", "ov-stats", ...render(section.data)), extra ? el("p", "muted ov-note", extra) : ""),
           el("td", "muted", coverageText[section.coverage]));
       }
+      tr.append(el("td", "", this.#ledgerLink(key, label)));
       body.append(tr);
     };
     const states = (counts: Counts, labels: Record<string, string>, order: readonly string[]) =>
       order.filter((key) => countOf(counts, key) !== null).map((key) => stat(countOf(counts, key)!, labels[key]!));
+    row("memberships", "Utilisateurs", summary.sections.memberships, (data) => [
+      ...states(data.by_state, membershipLabel, MEMBERSHIP_STATES),
+      stat(data.inactive_accounts, "comptes désactivés encore membres"),
+    ], () => "Appartenances de l’organisation de ce contexte ; la création des comptes et des identifiants reste à l’opérateur.");
     row("workers", "Workers", summary.sections.workers, (data) => [
       ...(Object.keys(data.by_state).length ? states(data.by_state, workerStateLabel, WORKER_STATES) : [el("span", "muted", "Aucun worker enregistré à cette lecture.")]),
       stat(data.quota_held, "Quota retenu"),
@@ -216,6 +235,16 @@ export class OverviewView {
     const attention = summary.sections.attention;
     if (attention.status === "ready") sections.push(this.#attention(attention.data));
     return sections;
+  }
+  /** The exact view behind a row, when this context offers it now; otherwise the cell says there is none. */
+  #ledgerLink(key: LedgerRow, label: string) {
+    const open = this.#host.openLedger;
+    if (!open || this.#host.canOpenLedger?.(key) !== true) return el("span", "muted", "Aucune vue détaillée offerte");
+    const button = el("button", "button button-quiet", ledgerAction[key]);
+    button.type = "button"; button.dataset.focusKey = `ov-open-ledger-${key}`; button.dataset.ledgerOpen = key;
+    button.setAttribute("aria-label", `${ledgerAction[key]} · ${label}`);
+    button.addEventListener("click", () => { if (!this.#closed && this.#host.canOpenLedger?.(key) === true) open(key); });
+    return button;
   }
   #groups(data: Extract<HumanSummary["sections"]["workers"], { status: "ready" }>["data"]) {
     const table = el("table", "ov-groups");

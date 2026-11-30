@@ -221,7 +221,8 @@ impl Store {
         })
     }
 
-    /// Metadata list or a single event, using the same authorized selection.
+    /// Metadata list, a single event or one stream poll, using the same
+    /// authorized selection.
     // Each argument is a distinct authorized selection input; keep the explicit signature.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn modern_human_events(
@@ -245,7 +246,9 @@ impl Store {
                             .is_ok_and(|uuid| uuid.to_string() == event_id)
                 })
                 && !filter.export
-                && !filter.stream
+                // A metadata stream poll: never a single-event lookup. The
+                // checked read records a `stream` receipt only for a batch.
+                && (!filter.stream || filter.event_id.is_none())
                 && (1..=HUMAN_MAX_PAGE_ITEMS).contains(&limit)
                 && after >= 0,
             IdentityFailureV1::InvalidRequest

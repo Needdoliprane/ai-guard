@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HumanContractError, parseHumanBrokerPage } from "../src/human-model.ts";
+import { HumanContractError } from "../src/human-model.ts";
 import { humanOwnedBrokersUrl, parseHumanOwnedBrokerPage, checkpointLabel, checkpointFacts, formatBrokerDate } from "../src/human-owned-brokers.ts";
 import { ownedBroker, ownedBrokerPage, noCheckpoint } from "./owned-brokers-fixture.mjs";
 import { brokerAuthorityLabel } from "../src/supervision-model.ts";
@@ -14,7 +14,6 @@ test("owned: la projection conserve les révisions exactes et les fraîcheurs in
   assert.equal(item.owned.checkpoint.freshness, "stale");
   assert.match(checkpointLabel(item), /périmé/);
   assert.match(checkpointFacts(item).map(([, value]) => value).join(" "), /déclarée.*observée/);
-  assert.throws(() => parseHumanBrokerPage(value), HumanContractError, "Le profil historique n’accepte jamais la forme owned");
 });
 
 test("owned: absent, inconnu et reçu vide ne deviennent jamais zéro activité", () => {

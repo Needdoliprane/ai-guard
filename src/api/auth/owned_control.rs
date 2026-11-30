@@ -63,23 +63,48 @@ pub(in crate::api) async fn authenticate_policy(
                 .sources
                 .get(identity.index)
                 .ok_or_else(human_sources::unavailable)?;
-            let epoch = identity
-                .owned
-                .owner
-                .try_read_epoch()
-                .map_err(policy_authority_failure)?;
-            let access = HumanSourceAccess::read(&epoch, source).map_err(policy_store_failure)?;
-            // Only actual source/format admission precedes body polling. This
-            // read epoch ends here; it never becomes the post-body WriteEpoch.
-            identity
-                .tenant
-                .store
-                .sqlite_api()?
-                .modern_control_write_admission(&access)
-                .map_err(policy_store_failure)?;
-            epoch.check().map_err(policy_authority_failure)?;
-            drop(epoch);
-            Ok(OwnedPolicyIdentity(identity))
+            let store = identity.tenant.store.sqlite_api()?;
+            let deadline = std::time::Instant::now() + human_sources::WRITER_GATE_WAIT;
+            loop {
+                if !identity.owned.technical_candidate(&identity.digest)? {
+                    return Err(human_sources::unavailable());
+                }
+                let epoch = match identity.owned.owner.try_read_epoch() {
+                    Ok(epoch) => epoch,
+                    Err(crate::human_authority::HumanAuthorityFailure::GateBusy)
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(
+                            human_sources::WRITER_GATE_POLL
+                                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                        );
+                        continue;
+                    }
+                    Err(error) => return Err(policy_authority_failure(error)),
+                };
+                let access =
+                    HumanSourceAccess::read(&epoch, source).map_err(policy_store_failure)?;
+                // Only actual source/format admission precedes body polling. This
+                // read epoch ends here; it never becomes the post-body WriteEpoch.
+                match store.modern_control_write_admission(&access) {
+                    Ok(()) => {
+                        epoch.check().map_err(policy_authority_failure)?;
+                        drop(epoch);
+                        return Ok(OwnedPolicyIdentity(identity));
+                    }
+                    Err(error)
+                        if human_sources::is_store_busy(&error)
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        drop(epoch);
+                        std::thread::sleep(
+                            human_sources::WRITER_GATE_POLL
+                                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                        );
+                    }
+                    Err(error) => return Err(policy_store_failure(error)),
+                }
+            }
         },
     )
     .await
@@ -168,10 +193,14 @@ impl OwnedPolicyWriter {
                 let (receipt, expected) = {
                     // Accepted work owns the usage/registry/source/operation and
                     // IO permits. An abandoned HTTP future cannot release them.
-                    let epoch = owned
-                        .owner
-                        .try_write_epoch()
+                    // Same bounded wait as the human writers; a busy gate after
+                    // it stays the existing Busy refusal. The candidate is checked
+                    // again after the wait, before the transaction.
+                    let epoch = human_sources::writer_epoch(&owned.owner)
                         .map_err(policy_authority_failure)?;
+                    if !owned.technical_candidate(&identity.digest)? {
+                        return Err(human_sources::unavailable());
+                    }
                     let expected = owned
                         .discovery_generation(identity.index)
                         .ok_or_else(human_sources::unavailable)?;
@@ -223,25 +252,51 @@ impl OwnedPolicyWriter {
                 test_hook::pause(&identity.state)?;
                 // A fresh, short read revalidates current binding after the true
                 // commit. No test wait consumes or prolongs the write epoch.
-                identity
-                    .credential
-                    .revalidate()
-                    .map_err(policy_store_failure)?;
-                let epoch = owned
-                    .owner
-                    .try_read_epoch()
-                    .map_err(policy_authority_failure)?;
-                let access =
-                    HumanSourceAccess::read(&epoch, source).map_err(policy_store_failure)?;
-                let current_generation = owned
-                    .discovery_generation(identity.index)
-                    .ok_or_else(human_sources::unavailable)?;
-                let current = identity
-                    .tenant
-                    .store
-                    .sqlite_api()?
-                    .modern_control_protocol(&access, &identity.credential, current_generation)
-                    .map_err(policy_store_failure)?;
+                let store = identity.tenant.store.sqlite_api()?;
+                let deadline = std::time::Instant::now() + human_sources::WRITER_GATE_WAIT;
+                let (epoch, current_generation, current) = loop {
+                    if !owned.technical_candidate(&identity.digest)? {
+                        return Err(human_sources::unavailable());
+                    }
+                    identity
+                        .credential
+                        .revalidate()
+                        .map_err(policy_store_failure)?;
+                    let epoch = match owned.owner.try_read_epoch() {
+                        Ok(epoch) => epoch,
+                        Err(crate::human_authority::HumanAuthorityFailure::GateBusy)
+                            if std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(human_sources::WRITER_GATE_POLL.min(
+                                deadline.saturating_duration_since(std::time::Instant::now()),
+                            ));
+                            continue;
+                        }
+                        Err(error) => return Err(policy_authority_failure(error)),
+                    };
+                    let access =
+                        HumanSourceAccess::read(&epoch, source).map_err(policy_store_failure)?;
+                    let current_generation = owned
+                        .discovery_generation(identity.index)
+                        .ok_or_else(human_sources::unavailable)?;
+                    match store.modern_control_protocol(
+                        &access,
+                        &identity.credential,
+                        current_generation,
+                    ) {
+                        Ok(current) => break (epoch, current_generation, current),
+                        Err(error)
+                            if human_sources::is_store_busy(&error)
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            drop(epoch);
+                            std::thread::sleep(human_sources::WRITER_GATE_POLL.min(
+                                deadline.saturating_duration_since(std::time::Instant::now()),
+                            ));
+                        }
+                        Err(error) => return Err(policy_store_failure(error)),
+                    }
+                };
                 let Some(current) = current else {
                     owned.require_rebuild();
                     return Err(human_sources::unavailable());

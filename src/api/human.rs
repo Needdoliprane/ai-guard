@@ -529,11 +529,9 @@ impl VerifiedHuman {
         }
     }
 }
-impl FromRequestParts<GatewayState> for VerifiedHuman {
-    type Rejection = (StatusCode, Json<Value>);
-    async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
-        let headers = parts.headers.clone();
-        let bearer = if parts
+impl VerifiedHuman {
+    fn owned_bearer(parts: &Parts) -> OwnedBearer {
+        if parts
             .extensions
             .get::<axum::extract::MatchedPath>()
             .is_some_and(|path| owned_oidc_route(&parts.method, path.as_str()))
@@ -541,9 +539,35 @@ impl FromRequestParts<GatewayState> for VerifiedHuman {
             OwnedBearer::LocalOrAdmittedOidc
         } else {
             OwnedBearer::LocalOnly
-        };
+        }
+    }
+    async fn from_request_parts_for_writer(
+        parts: &mut Parts,
+        state: &GatewayState,
+    ) -> ApiResult<Self> {
+        let headers = parts.headers.clone();
+        let bearer = Self::owned_bearer(parts);
         state
-            .blocking_identity(move |state| authenticate_request(&state, &headers, bearer))
+            .blocking_identity(move |state| authenticate_request(&state, &headers, bearer, true))
+            .await
+    }
+}
+struct VerifiedWriterHuman(VerifiedHuman);
+impl FromRequestParts<GatewayState> for VerifiedWriterHuman {
+    type Rejection = (StatusCode, Json<Value>);
+    async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
+        VerifiedHuman::from_request_parts_for_writer(parts, state)
+            .await
+            .map(Self)
+    }
+}
+impl FromRequestParts<GatewayState> for VerifiedHuman {
+    type Rejection = (StatusCode, Json<Value>);
+    async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
+        let headers = parts.headers.clone();
+        let bearer = Self::owned_bearer(parts);
+        state
+            .blocking_identity(move |state| authenticate_request(&state, &headers, bearer, false))
             .await
     }
 }
@@ -580,13 +604,14 @@ fn owned_oidc_route(method: &axum::http::Method, matched: &str) -> bool {
 }
 #[cfg(test)]
 fn authenticate(state: &GatewayState, headers: &HeaderMap) -> ApiResult<VerifiedHuman> {
-    authenticate_request(state, headers, OwnedBearer::LocalOnly)
+    authenticate_request(state, headers, OwnedBearer::LocalOnly, false)
 }
 
 fn authenticate_request(
     state: &GatewayState,
     headers: &HeaderMap,
     bearer: OwnedBearer,
+    wait_for_busy: bool,
 ) -> ApiResult<VerifiedHuman> {
     if !state.valid_credentials {
         return Err(failure(
@@ -621,9 +646,13 @@ fn authenticate_request(
             )
         })?;
         let usage = owned.admit()?;
-        let credential = owned
-            .authenticate(source, state.tenants[source].store.sqlite_api()?, &digest)?
-            .ok_or_else(super::human_sources::unavailable)?;
+        let store = state.tenants[source].store.sqlite_api()?;
+        let credential = if wait_for_busy {
+            owned.authenticate_for_writer(source, store, &digest)?
+        } else {
+            owned.authenticate(source, store, &digest)?
+        }
+        .ok_or_else(super::human_sources::unavailable)?;
         return Ok(VerifiedHuman {
             credential: HumanAuthenticationProof {
                 principal: credential.principal,
@@ -849,6 +878,16 @@ fn authenticate_oidc(state: &GatewayState, token: &str) -> ApiResult<VerifiedHum
 }
 
 fn reauthenticate(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> {
+    reauthenticate_with_wait(state, proof, false)
+}
+fn reauthenticate_for_writer(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> {
+    reauthenticate_with_wait(state, proof, true)
+}
+fn reauthenticate_with_wait(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    wait_for_busy: bool,
+) -> ApiResult<()> {
     if let Some(owned) = &state.owned_human {
         let source = match &proof.source {
             HumanProofSource::Local(source) => *source,
@@ -864,13 +903,13 @@ fn reauthenticate(state: &GatewayState, proof: &VerifiedHuman) -> ApiResult<()> 
                 return result;
             }
         };
-        let verified = owned
-            .authenticate(
-                source,
-                state.tenants[source].store.sqlite_api()?,
-                &proof.digest,
-            )?
-            .ok_or_else(super::human_sources::unavailable)?;
+        let store = state.tenants[source].store.sqlite_api()?;
+        let verified = if wait_for_busy {
+            owned.authenticate_for_writer(source, store, &proof.digest)?
+        } else {
+            owned.authenticate(source, store, &proof.digest)?
+        }
+        .ok_or_else(super::human_sources::unavailable)?;
         if verified.principal != proof.credential.principal
             || verified.credential_id != proof.credential.credential_id
             || verified.revision != proof.credential.revision
@@ -1077,18 +1116,45 @@ fn selected_context(
     proof: &VerifiedHuman,
     headers: &HeaderMap,
 ) -> ApiResult<(Arc<RegisteredContext>, TenantState, AuthorizedScopeV1)> {
+    selected_context_with_wait(state, proof, headers, false)
+}
+fn selected_context_for_writer(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    headers: &HeaderMap,
+) -> ApiResult<(Arc<RegisteredContext>, TenantState, AuthorizedScopeV1)> {
+    selected_context_with_wait(state, proof, headers, true)
+}
+fn selected_context_with_wait(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    headers: &HeaderMap,
+    wait_for_busy: bool,
+) -> ApiResult<(Arc<RegisteredContext>, TenantState, AuthorizedScopeV1)> {
     let (context, tenant) = registered_context(state, proof, headers)?;
     let binding = &context.binding;
     let mut scope = if let Some(owned) = &state.owned_human {
         let source = owned_context_source(state, proof, &tenant)?;
-        owned.authorize(
-            source,
-            tenant.store.sqlite_api()?,
-            &proof.credential.principal,
-            &binding.membership_id,
-            binding.membership_revision,
-            binding.mode,
-        )?
+        let store = tenant.store.sqlite_api()?;
+        if wait_for_busy {
+            owned.authorize_for_writer(
+                source,
+                store,
+                &proof.credential.principal,
+                &binding.membership_id,
+                binding.membership_revision,
+                binding.mode,
+            )?
+        } else {
+            owned.authorize(
+                source,
+                store,
+                &proof.credential.principal,
+                &binding.membership_id,
+                binding.membership_revision,
+                binding.mode,
+            )?
+        }
     } else {
         tenant
             .store
@@ -1131,6 +1197,33 @@ where
     T: Send + 'static,
     F: FnOnce(GatewayState, VerifiedHuman) -> ApiResult<T> + Send + 'static,
 {
+    run_human_with_wait(state, proof, headers, false, operation).await
+}
+
+async fn run_human_writer<T, F>(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    headers: Option<&HeaderMap>,
+    operation: F,
+) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(GatewayState, VerifiedHuman) -> ApiResult<T> + Send + 'static,
+{
+    run_human_with_wait(state, proof, headers, true, operation).await
+}
+
+async fn run_human_with_wait<T, F>(
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    headers: Option<&HeaderMap>,
+    wait_for_busy: bool,
+    operation: F,
+) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(GatewayState, VerifiedHuman) -> ApiResult<T> + Send + 'static,
+{
     let usage = state
         .owned_human
         .as_ref()
@@ -1158,7 +1251,7 @@ where
         true,
         move || {
             let _usage = usage;
-            reauthenticate(&state, &proof)?;
+            reauthenticate_with_wait(&state, &proof, wait_for_busy)?;
             operation(state, proof)
         },
     )
@@ -1361,12 +1454,12 @@ pub(super) async fn session_launch_prepare(
         return Err(super::human_sources::unavailable());
     }
     let (mut parts, body) = request.into_parts();
-    let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
     let headers = parts.headers.clone();
     let prepare = session_prepare_body(Request::from_parts(parts, body)).await?;
     let selected = headers.clone();
-    run_human(&state, &proof, Some(&headers), move |state, proof| {
-        let (context, tenant, scope) = selected_context(&state, &proof, &selected)?;
+    run_human_writer(&state, &proof, Some(&headers), move |state, proof| {
+        let (context, tenant, scope) = selected_context_for_writer(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human
@@ -1424,12 +1517,12 @@ pub(super) async fn session_launch(
         return Err(super::human_sources::unavailable());
     }
     let (mut parts, body) = request.into_parts();
-    let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
     let headers = parts.headers.clone();
     let launch = session_launch_body(Request::from_parts(parts, body)).await?;
     let selected = headers.clone();
-    run_human(&state, &proof, Some(&headers), move |state, proof| {
-        let (context, tenant, scope) = selected_context(&state, &proof, &selected)?;
+    run_human_writer(&state, &proof, Some(&headers), move |state, proof| {
+        let (context, tenant, scope) = selected_context_for_writer(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human
@@ -1517,12 +1610,12 @@ pub(super) async fn session_message_send(
         return Err(super::human_sources::unavailable());
     }
     let (mut parts, body) = request.into_parts();
-    let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
     let headers = parts.headers.clone();
     let message = session_message_body(Request::from_parts(parts, body)).await?;
     let selected = headers.clone();
-    run_human(&state, &proof, Some(&headers), move |state, proof| {
-        let (_, tenant, scope) = selected_context(&state, &proof, &selected)?;
+    run_human_writer(&state, &proof, Some(&headers), move |state, proof| {
+        let (_, tenant, scope) = selected_context_for_writer(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human
@@ -2172,6 +2265,12 @@ async fn export(
 ) -> ApiResult<Json<HumanPageV1<HumanEventItemV1>>> {
     event_page(proof, state, headers, query, None, true).await
 }
+/// The owned stream admits the metadata view only. A content (or unreadable)
+/// stream query closes before authentication, context or any Store read.
+pub(super) fn owned_stream_query(uri: &axum::http::Uri) -> bool {
+    Query::<PageQuery>::try_from_uri(uri)
+        .is_ok_and(|Query(query)| matches!(query.view, None | Some(HumanReadViewV1::Metadata)))
+}
 pub(super) fn owned_event_detail_query(uri: &axum::http::Uri) -> bool {
     Query::<PageQuery>::try_from_uri(uri).is_ok_and(|Query(query)| {
         !query.has_event_detail_filters()
@@ -2309,6 +2408,14 @@ async fn stream(
         return Err(invalid_cursor());
     }
     let Query(query) = query.map_err(|_| invalid_request())?;
+    let owned = state.owned_human.is_some();
+    // The owned stream starts only from a sealed position: the live start of a
+    // first recent page or the last delivered frame. A start from the
+    // beginning would replay the whole authorized history, batch after batch,
+    // each with its own durable receipt charged to the read budgets.
+    if owned && query.cursor.is_none() {
+        return Err(invalid_cursor());
+    }
     let selected = headers.clone();
     let (context, tenant, scope) =
         run_human(&state, &proof, Some(&headers), move |state, proof| {
@@ -2316,6 +2423,14 @@ async fn stream(
         })
         .await?;
     let key = query.key(Traversal::Stream)?;
+    // Defense in depth: the owned route gate already refused a content stream
+    // before authentication; only a local proof reads its own retained source.
+    if owned
+        && (key.view != HumanReadViewV1::Metadata
+            || !matches!(proof.source, HumanProofSource::Local(_)))
+    {
+        return Err(super::human_sources::unavailable());
+    }
     let mut cursor = context
         .start(&key, query.cursor.as_deref())
         .map_err(state_failure)?;
@@ -2337,6 +2452,7 @@ async fn stream(
             ),
         })?;
     let events = async_stream::stream! {
+        let mut busy = 0u32;
         loop {
             let poll_context = Arc::clone(&context);
             let poll_scope = scope.clone();
@@ -2347,9 +2463,23 @@ async fn stream(
                 stream_poll(&state,&proof,&poll_headers,&poll_context,&poll_scope,&poll_key,poll_cursor)).await;
             let mut dense = false;
             match result {
-                Ok((Some((event,has_more)),next)) => {cursor = next;dense = has_more;yield Ok::<_,Infallible>(event);},
-                Ok((None,next)) => {cursor = next;},
-                Err((_,Json(error))) => {yield Ok(SseEvent::default().event("error").json_data(error).expect("bounded serializable human error"));break;},
+                Ok((Some((event,has_more)),next)) => {busy = 0;cursor = next;dense = has_more;yield Ok::<_,Infallible>(event);},
+                Ok((None,next)) => {busy = 0;cursor = next;},
+                // Owned reads never wait for the owner lock or the Store
+                // connection. While the gateway stays healthy, a poll refused
+                // 503 publishes nothing and moves no position; the next one
+                // repeats every check. A refusal (401/403) is never skipped, a
+                // closing gateway ends at once, and after the bound the last
+                // refusal ends the stream with its own class: `retry` for a busy
+                // owner lock, `contact_operator` for a persistent fault.
+                Err((status, _)) if owned && status == StatusCode::SERVICE_UNAVAILABLE && busy < OWNED_STREAM_BUSY_POLLS
+                    && state.owned_human.as_ref().is_some_and(|owned| owned.healthy()) => {
+                    busy += 1;
+                },
+                Err((_,Json(error))) => {
+                    yield Ok(SseEvent::default().event("error").json_data(error).expect("bounded serializable human error"));
+                    break;
+                },
             }
             if dense {tokio::task::yield_now().await;} else {tokio::time::sleep(Duration::from_secs(1)).await;}
         }
@@ -2363,6 +2493,10 @@ async fn stream(
         .into_response())
 }
 
+/// Consecutive owned polls refused 503, about one second apart, before the
+/// stream ends with the last refusal.
+const OWNED_STREAM_BUSY_POLLS: u32 = 10;
+
 fn stream_poll(
     state: &GatewayState,
     proof: &VerifiedHuman,
@@ -2372,6 +2506,9 @@ fn stream_poll(
     key: &QueryKey,
     mut cursor: CursorState,
 ) -> ApiResult<(Option<(SseEvent, bool)>, CursorState)> {
+    if let Some(owned) = &state.owned_human {
+        return owned_stream_poll(owned, state, proof, headers, context, scope, key, cursor);
+    }
     let (current_context, tenant, current) = selected_context(state, proof, headers)?;
     if !Arc::ptr_eq(context, &current_context)
         || current.authorization_revision() != scope.authorization_revision()
@@ -2403,6 +2540,82 @@ fn stream_poll(
         cursor.upper_event = None;
         return Ok((None, cursor));
     };
+    stream_frame(context, key, cursor, page)
+}
+
+/// One owned metadata poll, on the proof's own retained source under its
+/// scoped read. The context and its revision are checked before the read; the
+/// checked transaction revalidates membership, revision and every resource
+/// ACL, and writes the `stream` receipt of a non-empty batch before it
+/// returns. A batch is published only after the proof and the context are
+/// checked again; an empty poll publishes nothing, and the next poll starts
+/// with the same checks.
+// Each argument is a distinct input of the same poll; keep the explicit signature.
+#[allow(clippy::too_many_arguments)]
+fn owned_stream_poll(
+    owned: &super::human_sources::OwnedHumanGateway,
+    state: &GatewayState,
+    proof: &VerifiedHuman,
+    headers: &HeaderMap,
+    context: &Arc<RegisteredContext>,
+    scope: &AuthorizedScopeV1,
+    key: &QueryKey,
+    mut cursor: CursorState,
+) -> ApiResult<(Option<(SseEvent, bool)>, CursorState)> {
+    let HumanProofSource::Local(source) = proof.source else {
+        return Err(super::human_sources::unavailable());
+    };
+    if key.view != HumanReadViewV1::Metadata {
+        return Err(super::human_sources::unavailable());
+    }
+    let standing = |state: &GatewayState| -> ApiResult<TenantState> {
+        let (current_context, tenant, current) = selected_context(state, proof, headers)?;
+        if !Arc::ptr_eq(context, &current_context)
+            || current.authorization_revision() != scope.authorization_revision()
+        {
+            return Err(context_failure("context_revoked"));
+        }
+        Ok(tenant)
+    };
+    let tenant = standing(state)?;
+    let filter = HumanEventFilterV1 {
+        view: key.view,
+        resource: key.resource.clone(),
+        event_id: None,
+        export: false,
+        stream: true,
+    };
+    let poll = owned.events(
+        source,
+        tenant.store.sqlite_api()?,
+        scope,
+        &filter,
+        cursor.after_event,
+        cursor.upper_event,
+        key.limit,
+        &proof.redactor,
+    )?;
+    let Some(page) = poll.page else {
+        cursor.after_event = poll.after_event;
+        cursor.upper_event = None;
+        return Ok((None, cursor));
+    };
+    #[cfg(test)]
+    event_read_test_hook::pause(&state.human)?;
+    // A credential, membership, context or revision changed while the read
+    // ran: the batch already has its receipt and is not published.
+    reauthenticate(state, proof)?;
+    standing(state)?;
+    stream_frame(context, key, cursor, page)
+}
+
+/// The SSE frame of one authorized batch, sealed after the traversal budget.
+fn stream_frame(
+    context: &Arc<RegisteredContext>,
+    key: &QueryKey,
+    mut cursor: CursorState,
+    page: HumanStorePageV1<HumanEventItemV1>,
+) -> ApiResult<(Option<(SseEvent, bool)>, CursorState)> {
     cursor.after_event = page.after_event;
     cursor.upper_event = if page.has_more {
         Some(page.upper_event)

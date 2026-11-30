@@ -133,6 +133,83 @@ impl Drop for HumanOwnedUsage {
     }
 }
 
+/// How long one gateway writer polls for the owner write epoch while the gate
+/// is busy: an open stream's poll or a page read holds a read epoch for an
+/// instant. The writer runs on a blocking thread, so it repeats the
+/// nonblocking acquisition (the same pattern as the broker conversation
+/// writer) instead of the async queued wait of `write_epoch`. The poll does
+/// not queue: steady overlapping reads can still keep it busy for the whole
+/// bound, which then answers a transient refusal. Admission, owner validity
+/// and the epoch's own checks are unchanged, and no Store work starts before
+/// the epoch is held.
+pub(super) const WRITER_GATE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+pub(super) const WRITER_GATE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Whether a Store error is the zero-wait contention refusal (`Store.db`,
+/// SQLite busy/locked, or lease/capacity mutex). Any other error (invalid
+/// owner, schema, integrity, quota or IO fault) returns at once.
+pub(super) fn is_store_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<crate::audit::ReviewAccessFailure>()
+        == Some(&crate::audit::ReviewAccessFailure::Busy)
+}
+
+enum ReadAtFailure {
+    Busy,
+    Other((StatusCode, Json<Value>)),
+}
+/// Test builds count the busy polls of every writer, so a regression can wait
+/// until a writer is seen waiting.
+#[cfg(test)]
+pub(super) static WRITER_GATE_BUSY_POLLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The owner write epoch of one gateway writer, on its blocking thread. A busy
+/// gate is retried until the bounded wait ends; every other failure returns at
+/// once, unchanged.
+pub(super) fn writer_epoch(
+    owner: &OwnedHumanSources,
+) -> Result<HumanSourcesWriteEpoch, crate::human_authority::HumanAuthorityFailure> {
+    let deadline = std::time::Instant::now() + WRITER_GATE_WAIT;
+    loop {
+        match owner.try_write_epoch() {
+            Err(crate::human_authority::HumanAuthorityFailure::GateBusy)
+                if std::time::Instant::now() < deadline =>
+            {
+                #[cfg(test)]
+                WRITER_GATE_BUSY_POLLS.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(
+                    WRITER_GATE_POLL
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+            }
+            result => return result,
+        }
+    }
+}
+
+/// The owner lock stayed busy: a transient refusal. A writer retries the same
+/// operation identifier; a reader reads again. Never a fault to escalate.
+fn busy() -> (StatusCode, Json<Value>) {
+    human::failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "identity_unavailable",
+        "The retained source is busy. Retry the same request.",
+        "retry",
+    )
+}
+
+/// A busy gate is transient; any other owner failure keeps the fail-closed
+/// coverage refusal.
+fn epoch_failure(
+    error: crate::human_authority::HumanAuthorityFailure,
+) -> (StatusCode, Json<Value>) {
+    if error == crate::human_authority::HumanAuthorityFailure::GateBusy {
+        busy()
+    } else {
+        unavailable()
+    }
+}
+
 pub(super) fn unavailable() -> (StatusCode, Json<Value>) {
     human::failure(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -514,13 +591,71 @@ impl OwnedHumanGateway {
             ) {
                 self.coverage.store(INVALID, Ordering::Release);
             }
-            unavailable()
+            epoch_failure(error)
         })?;
         let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
         let result = self.read_at(index, store, &access, work)?;
         epoch.check().map_err(|_| unavailable())?;
         self.check()?;
         Ok(result)
+    }
+
+    /// Bounded retry for a writer's own read-only authentication/authorization
+    /// step when a concurrent stream poll or page read briefly holds the owner
+    /// gate or `Store.db` mutex. Never retries durable, integrity, stale
+    /// discovery or business failures, and always drops the read epoch before
+    /// sleeping. Ordinary GET/stream reads stay zero-wait via [`Self::read`].
+    fn read_for_writer<T>(
+        &self,
+        index: usize,
+        store: &Store,
+        mut work: impl FnMut(&crate::audit::HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> ApiResult<T> {
+        let deadline = std::time::Instant::now() + WRITER_GATE_WAIT;
+        loop {
+            self.check()?;
+            let source = self.sources.get(index).ok_or_else(unavailable)?;
+            let epoch = match self.owner.try_read_epoch() {
+                Ok(epoch) => epoch,
+                Err(crate::human_authority::HumanAuthorityFailure::GateBusy)
+                    if std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(
+                        WRITER_GATE_POLL
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    if matches!(
+                        error,
+                        crate::human_authority::HumanAuthorityFailure::OwnerInvalid
+                            | crate::human_authority::HumanAuthorityFailure::StorageBindingMismatch
+                            | crate::human_authority::HumanAuthorityFailure::ConfigurationMismatch
+                    ) {
+                        self.coverage.store(INVALID, Ordering::Release);
+                    }
+                    return Err(epoch_failure(error));
+                }
+            };
+            let access = HumanSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;
+            match self.try_read_at(index, store, &access, &mut work) {
+                Ok(result) => {
+                    epoch.check().map_err(|_| unavailable())?;
+                    self.check()?;
+                    return Ok(result);
+                }
+                Err(ReadAtFailure::Busy) if std::time::Instant::now() < deadline => {
+                    drop(epoch);
+                    std::thread::sleep(
+                        WRITER_GATE_POLL
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                }
+                Err(ReadAtFailure::Busy) => return Err(busy()),
+                Err(ReadAtFailure::Other(error)) => return Err(error),
+            }
+        }
     }
 
     fn read_at<T>(
@@ -552,18 +687,80 @@ impl OwnedHumanGateway {
         self.check()?;
         Ok(result)
     }
+
+    fn try_read_at<T>(
+        &self,
+        index: usize,
+        store: &Store,
+        access: &HumanSourceAccess<'_>,
+        work: impl FnOnce(&HumanSourceAccess<'_>) -> anyhow::Result<T>,
+    ) -> Result<T, ReadAtFailure> {
+        self.check().map_err(ReadAtFailure::Other)?;
+        let expected = self
+            .discovery_generation(index)
+            .ok_or_else(|| ReadAtFailure::Other(unavailable()))?;
+        let map_store = |error: anyhow::Error| {
+            if is_store_busy(&error) {
+                ReadAtFailure::Busy
+            } else {
+                ReadAtFailure::Other(human::store_failure(error))
+            }
+        };
+        if store
+            .modern_discovery_generation(access)
+            .map_err(map_store)?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(ReadAtFailure::Other(unavailable()));
+        }
+        let result = work(access).map_err(map_store)?;
+        if store
+            .modern_discovery_generation(access)
+            .map_err(map_store)?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(ReadAtFailure::Other(unavailable()));
+        }
+        self.check().map_err(ReadAtFailure::Other)?;
+        Ok(result)
+    }
     pub(super) fn authenticate(
         &self,
         index: usize,
         store: &Store,
         digest: &[u8; 32],
     ) -> ApiResult<Option<VerifiedLocalCredentialV1>> {
+        self.authenticate_with_wait(index, store, digest, false)
+    }
+    pub(super) fn authenticate_for_writer(
+        &self,
+        index: usize,
+        store: &Store,
+        digest: &[u8; 32],
+    ) -> ApiResult<Option<VerifiedLocalCredentialV1>> {
+        self.authenticate_with_wait(index, store, digest, true)
+    }
+    fn authenticate_with_wait(
+        &self,
+        index: usize,
+        store: &Store,
+        digest: &[u8; 32],
+        wait_for_busy: bool,
+    ) -> ApiResult<Option<VerifiedLocalCredentialV1>> {
         if self.source(digest)? != Some(index) {
             return Err(unavailable());
         }
-        let verified = self.read(index, store, |access| {
-            store.modern_authenticate_local_digest(access, digest)
-        })?;
+        let verified = if wait_for_busy {
+            self.read_for_writer(index, store, |access| {
+                store.modern_authenticate_local_digest(access, digest)
+            })?
+        } else {
+            self.read(index, store, |access| {
+                store.modern_authenticate_local_digest(access, digest)
+            })?
+        };
         // A complete candidate was actually present at startup. Its removal
         // without an adopted writer makes discovery stale, not an absent key.
         if verified.is_none() {
@@ -593,6 +790,19 @@ impl OwnedHumanGateway {
         mode: ContextModeV1,
     ) -> ApiResult<AuthorizedScopeV1> {
         self.read(index, store, |access| {
+            store.modern_authorize_human_context(access, principal, membership, revision, mode)
+        })
+    }
+    pub(super) fn authorize_for_writer(
+        &self,
+        index: usize,
+        store: &Store,
+        principal: &PrincipalRefV1,
+        membership: &str,
+        revision: u64,
+        mode: ContextModeV1,
+    ) -> ApiResult<AuthorizedScopeV1> {
+        self.read_for_writer(index, store, |access| {
             store.modern_authorize_human_context(access, principal, membership, revision, mode)
         })
     }
@@ -843,7 +1053,7 @@ impl OwnedHumanGateway {
             .get(index)
             .ok_or_else(unavailable)?;
         let receipt = {
-            let epoch = self.owner.try_write_epoch().map_err(|_| unavailable())?;
+            let epoch = writer_epoch(&self.owner).map_err(epoch_failure)?;
             self.check()?;
             epoch.validate_source(source).map_err(|_| unavailable())?;
             let expected = **generation.load();
@@ -1289,6 +1499,9 @@ const OWNED_HUMAN_GET_PATHS: &[&str] = &[
     "/api/v1/human/identity",
     "/api/v1/human/owned/brokers",
     "/api/v1/human/resources",
+    // Metadata only: the route gate below refuses a content stream before
+    // authentication; the handler requires a sealed start position.
+    "/api/v1/human/stream",
     "/api/v1/human/summary",
     "/api/v1/human/workers",
 ];
@@ -1574,6 +1787,7 @@ pub(super) async fn route_gate(
                 .any(|source| source.descriptor().required_format == 15)
         || request.method() == "GET"
             && (OWNED_HUMAN_GET_PATHS.contains(&path)
+                && (path != "/api/v1/human/stream" || human::owned_stream_query(request.uri()))
                 || matches!(
                     template,
                     Some(HUMAN_EVENT_DETAIL_PATH | HUMAN_SESSION_CONVERSATION_PATH)

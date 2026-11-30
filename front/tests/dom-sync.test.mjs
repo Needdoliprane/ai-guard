@@ -1,7 +1,6 @@
 // Which nodes a publication detaches. A browser takes the keyboard focus and the text selection away from a
 // node that leaves its parent, even to be inserted again at once: a row that can stay in place must not move.
-// The page, the parent and the rows below are a structural stand-in for the few DOM members dom-sync uses;
-// real focus and real selection are observed in Chromium by the `regions` scenario of browser_supervision.mjs.
+// The page, the parent and the rows below are a structural stand-in for the few DOM members dom-sync uses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { syncRows } from "../src/dom-sync.ts";

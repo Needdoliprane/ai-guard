@@ -44,6 +44,12 @@ pub(crate) fn install(state: &GatewayState) -> (Receiver<()>, Release) {
     )
 }
 
+/// Removes a pause that was never reached, so a later diagnostic read runs
+/// unpaused.
+pub(crate) fn uninstall(state: &GatewayState) {
+    state.human.event_publication_pause.lock().unwrap().take();
+}
+
 pub(super) fn pause(human: &HumanAccessState) -> ApiResult<()> {
     let pause = human
         .event_publication_pause

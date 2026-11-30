@@ -1,8 +1,7 @@
 // State of the Journal: the newest authorized events first, then a live stream that starts exactly after
 // the page that was read. No DOM and no CSS. One store lives for one selected context.
-import { HumanApiError, HumanRecentUnavailable, HumanSuperseded } from "./human-api.ts";
+import { HumanApiError, HumanSuperseded } from "./human-api.ts";
 import { sourceError } from "./supervision-store.ts";
-import { HumanContractError } from "./human-model.ts";
 import type { HumanEvent, HumanEventPage, HumanRecentEventPage, HumanSelection, ReadReceipt, ResourceRef } from "./human-model.ts";
 import type { SourceError, SupervisionClock } from "./supervision-store.ts";
 
@@ -18,8 +17,8 @@ export const JOURNAL_MAX_EVENTS = 1000;
 export const LIVE_RETRY_DELAYS = [1000, 2000, 4000, 8000, 16000, 30000] as const;
 /** A stream that stayed connected this long was stable: its next refusal starts a new series of attempts. */
 export const LIVE_STABLE_MS = 60000;
-export type JournalPhase = "idle" | "loading" | "ready" | "error" | "forbidden" | "refused" | "unavailable";
-export type LiveState = "off" | "connecting" | "live" | "retrying" | "suspended" | "refused" | "unavailable";
+export type JournalPhase = "idle" | "loading" | "ready" | "error" | "forbidden" | "refused";
+export type LiveState = "off" | "connecting" | "live" | "retrying" | "suspended" | "refused";
 export interface JournalState {
   phase: JournalPhase;
   /** Server-side restriction to one authorized resource, or null for the whole authorized selection. */
@@ -34,14 +33,12 @@ export interface JournalState {
   /** The window reached its bound: its oldest events left it and the older position was dropped. */
   trimmed: boolean;
   live: LiveState; liveMessage: string;
-  streamMode: "snapshot_only" | null;
   /** Events delivered by the live stream since the last read from the newest. */
   received: number;
   receipt: ReadReceipt | null;
   closed: boolean;
 }
 const contextCodes = ["context_required", "context_invalid", "context_expired", "context_revoked"];
-const SNAPSHOT_DIRECT = "Direct indisponible pour ce profil.";
 /**
  * One short sentence for assistive technology, or null while a read or a connection is in flight. It carries
  * neither a time nor a count: an unchanged state gives the same sentence, so a live batch announces nothing.
@@ -49,15 +46,14 @@ const SNAPSHOT_DIRECT = "Direct indisponible pour ce profil.";
 export function journalAnnouncement(state: JournalState): string | null {
   if (state.closed || state.busy || state.phase === "idle" || state.phase === "loading" || state.live === "connecting") return null;
   if (state.phase !== "ready") return state.phase === "forbidden" ? "Journal : lecture refusée, événements retirés." :
-    state.phase === "unavailable" ? "Journal : lecture récente indisponible sur ce contrôle." :
     state.phase === "refused" ? "Journal : ressource non accordée." : "Journal : lecture en échec, contenu inconnu.";
-  const live = { off: "Direct arrêté.", live: "Direct connecté.", retrying: "Direct déconnecté, reconnexion en cours.", suspended: "Direct suspendu, onglet masqué.", refused: "Direct refusé.", unavailable: SNAPSHOT_DIRECT }[state.live];
+  const live = { off: "Direct arrêté.", live: "Direct connecté.", retrying: "Direct déconnecté, reconnexion en cours.", suspended: "Direct suspendu, onglet masqué.", refused: "Direct refusé." }[state.live];
   const read = state.stale ? "données périmées, dernière lecture conservée" :
     state.olderError ? "page plus ancienne indisponible, dernières lignes conservées" : "lecture réussie";
   return `Journal : ${read}. ${live}`;
 }
 const initial = (resource: ResourceRef | null): JournalState => ({ phase: "idle", resource, items: [], loadedAt: null, stale: false, busy: false, error: null,
-  olderError: null, hasOlder: false, trimmed: false, live: "off", liveMessage: "", streamMode: null, received: 0, receipt: null, closed: false });
+  olderError: null, hasOlder: false, trimmed: false, live: "off", liveMessage: "", received: 0, receipt: null, closed: false });
 
 export class JournalStore {
   #reads: JournalReads; #clock: SupervisionClock; #onChange: () => void;
@@ -102,12 +98,11 @@ export class JournalStore {
     if (this.#liveWindow) this.#liveWindow = "interrupted";
   }
   /** Withdraw data whose current access could not be revalidated. */
-  #withdraw(clearProfile = true) {
+  #withdraw() {
     const state = this.#state;
-    const profile = clearProfile ? null : state.streamMode;
     state.items = []; state.loadedAt = null; state.receipt = null; state.hasOlder = false;
-    state.streamMode = profile; state.received = 0; state.trimmed = false; state.stale = false; state.olderError = null; this.#older = null;
-    this.#stopStream(profile === "snapshot_only" ? "unavailable" : "off", profile === "snapshot_only" ? SNAPSHOT_DIRECT : "");
+    state.received = 0; state.trimmed = false; state.stale = false; state.olderError = null; this.#older = null;
+    this.#stopStream("off");
   }
 
   /** Reads the newest page again and restarts the live stream right after it. */
@@ -118,7 +113,7 @@ export class JournalStore {
     // Reading from the newest in a visible tab ends a suspension, even when the host never called `resume`.
     if (this.#clock.visible()) this.#suspended = false;
     this.#abort.abort(); this.#abort = new AbortController();
-    this.#stopStream(state.streamMode === "snapshot_only" ? "unavailable" : "off", state.streamMode === "snapshot_only" ? SNAPSHOT_DIRECT : "");
+    this.#stopStream("off");
     this.#retries = 0; this.#position = null;
     state.busy = true; state.error = null;
     // A failed re-read still cannot replace a rejected cursor.
@@ -131,34 +126,12 @@ export class JournalStore {
       state.phase = "ready"; state.items = page.items; state.loadedAt = this.#clock.now(); state.stale = false; state.trimmed = false;
       state.received = 0; state.receipt = page.read_receipt; state.hasOlder = page.has_more; this.#older = page.next_cursor;
       state.olderError = null;
-      state.streamMode = page.stream_mode ?? null;
       state.busy = false;
-      if (state.streamMode === "snapshot_only") this.#stopStream("unavailable", SNAPSHOT_DIRECT);
-      else this.#listen(page.live_cursor, generation);
+      this.#listen(page.live_cursor, generation);
     } catch (error) {
       if (this.#settled(error, generation)) return;
-      if (error instanceof HumanRecentUnavailable && error.ambiguous) {
-        // A filtered 404 before the route ever answered: only a read without filter tells an absent route
-        // from a resource this context may not read. Its page is never displayed under the requested limit.
-        try {
-          await this.#reads.recentEvents({ view: "metadata", limit: 1 }, this.#abort.signal);
-          if (generation !== this.#generation || state.closed) return;
-          error = new HumanApiError(404, "not_found", "Aucune ressource autorisée ne correspond.", "review_permissions");
-        } catch (probe) {
-          if (this.#settled(probe, generation)) return;
-          error = probe;
-        }
-      }
       state.busy = false;
-      // A snapshot has no live authorization signal. Failed revalidation
-      // withdraws rows, while a transient failure keeps the restrictive profile
-      // fact of this same context. A503 never creates or changes that fact.
-      if (state.streamMode === "snapshot_only") this.#withdraw(false);
-      if (error instanceof HumanRecentUnavailable) {
-        // Never open the stream without a start position: it would replay the whole authorized history.
-        state.phase = "unavailable"; state.items = []; state.hasOlder = false; state.olderError = null; this.#older = null;
-        state.error = { kind: "server", message: error.message };
-      } else if (error instanceof HumanApiError && error.status === 403) {
+      if (error instanceof HumanApiError && error.status === 403) {
         this.#withdraw(); state.phase = "forbidden";
       } else if (error instanceof HumanApiError && error.code === "not_found") {
         state.phase = "refused"; state.items = []; state.hasOlder = false; state.olderError = null; this.#older = null;
@@ -171,7 +144,7 @@ export class JournalStore {
   }
   #listen(cursor: string | null, generation: number) {
     const state = this.#state;
-    if (!cursor || state.closed || state.streamMode === "snapshot_only") return;
+    if (!cursor || state.closed) return;
     this.#position = cursor;
     if (this.#suspended || !this.#clock.visible()) { state.live = "suspended"; return; }
     if (this.#reads.readBudgetStopped) { state.live = "refused"; state.liveMessage = "Budget durable de lecture atteint : le direct est arrêté."; return; }
@@ -250,7 +223,6 @@ export class JournalStore {
     try {
       const page = await this.#reads.recentEvents(this.#selection(cursor), this.#abort.signal);
       if (generation !== this.#generation || state.closed || cursor !== this.#older) return;
-      if ((page.stream_mode ?? null) !== state.streamMode) throw new HumanContractError();
       const known = new Set(state.items.map((item) => item.metadata.id));
       const merged = [...state.items, ...page.items.filter((item) => !known.has(item.metadata.id))];
       // Events cut off by the bound are a partial coverage even when this page was the last one of the control.
@@ -259,7 +231,6 @@ export class JournalStore {
       state.hasOlder = page.has_more && state.items.length < JOURNAL_MAX_EVENTS;
       this.#older = state.hasOlder ? page.next_cursor : null;
       state.trimmed = cut || page.has_more && state.items.length >= JOURNAL_MAX_EVENTS; state.error = null;
-      if (state.streamMode === "snapshot_only") { state.receipt = page.read_receipt; state.loadedAt = this.#clock.now(); }
     } catch (error) {
       if (this.#settled(error, generation)) return;
       if (error instanceof HumanApiError && error.status === 403) { this.#withdraw(); state.phase = "forbidden"; }
@@ -267,8 +238,7 @@ export class JournalStore {
         const issue = sourceError(error);
         const retryable = error instanceof HumanApiError ? error.retryAction === "retry" :
           error instanceof TypeError || error instanceof DOMException && error.name === "TimeoutError";
-        if (state.streamMode === "snapshot_only") { this.#withdraw(false); state.phase = "error"; state.error = issue; }
-        else if (error instanceof HumanApiError && error.code === "invalid_cursor") {
+        if (error instanceof HumanApiError && error.code === "invalid_cursor") {
           this.#older = null; state.olderError = { ...issue, retry: "from_newest" };
         } else if (retryable) state.olderError = { ...issue, retry: "same_page" };
         else state.error = issue;
@@ -282,7 +252,6 @@ export class JournalStore {
     if (this.#state.closed) return Promise.resolve();
     this.#state.resource = resource; this.#state.items = []; this.#state.hasOlder = false; this.#state.loadedAt = null;
     this.#state.olderError = null; this.#older = null;
-    if (this.#state.streamMode === "snapshot_only") { this.#state.receipt = null; this.#state.received = 0; }
     return this.reload();
   }
   /** The tab is hidden: the stream is closed and nothing is read until `resume`. */
@@ -290,7 +259,7 @@ export class JournalStore {
     if (this.#state.closed) return;
     this.#suspended = true;
     if (this.#state.phase === "ready") {
-      this.#stopStream(this.#state.streamMode === "snapshot_only" ? "unavailable" : "suspended", this.#state.streamMode === "snapshot_only" ? SNAPSHOT_DIRECT : "");
+      this.#stopStream("suspended");
       this.#publish();
     }
   }
@@ -305,16 +274,14 @@ export class JournalStore {
     this.#suspended = false;
     if (state.phase !== "ready") return;
     if (this.#reads.readBudgetStopped) {
-      this.#stopStream(state.streamMode === "snapshot_only" ? "unavailable" : "refused", state.streamMode === "snapshot_only" ? `${SNAPSHOT_DIRECT} Budget durable de lecture atteint.` : "Budget durable de lecture atteint : le direct est arrêté.");
+      this.#stopStream("refused", "Budget durable de lecture atteint : le direct est arrêté.");
       this.#publish();
     }
     else void this.reload();
   }
   close() {
     if (this.#state.closed) return;
-    const snapshot = this.#state.streamMode === "snapshot_only";
     this.#generation++; this.#abort.abort(); this.#stopStream("off"); this.#older = null;
     this.#state = { ...initial(this.#state.resource), closed: true };
-    if (snapshot) this.#onChange();
   }
 }

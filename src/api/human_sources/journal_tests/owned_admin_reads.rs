@@ -29,21 +29,240 @@ fn grant(fixture: &NativeFixture, capabilities: &[HumanCapabilityV1]) {
     );
 }
 
-#[tokio::test]
-async fn owned_sources_serve_the_summary_memberships_and_configuration() {
+/// Native owned Store15 helpers using `NativeFixture` (`Store::create_fresh_owned_tenant`)
+/// and `TrustedControl` (`Installer`) scoped mutations. Taking `&NativeOpened`
+/// lets a test seed everything under one startup incarnation instead of
+/// reopening the entire union on every helper call.
+fn native_grant(
+    opened: &crate::human_authority::native_fixture::NativeOpened,
+    principal: &PrincipalRefV1,
+    capabilities: &[HumanCapabilityV1],
+) {
+    let mut members = opened.read("B", |store, access| {
+        store
+            .identity_memberships_scoped(access, principal)
+            .unwrap()
+    });
+    assert_eq!(members.len(), 1);
+    let mut member = members.remove(0);
+    let previous = member.revision;
+    member.revision += 1;
+    member.capabilities.extend(capabilities.iter().copied());
+    opened.mutate_identity(
+        "B",
+        IdentityChangeV1::Membership {
+            expected_revision: previous,
+            membership: member,
+        },
+    );
+}
+
+/// One more account of tenant B with a membership in `organization`, committed
+/// through the scoped `TrustedControl` installer writer. Each state is reached
+/// by a real revision after an active creation.
+fn native_seed_member(
+    opened: &crate::human_authority::native_fixture::NativeOpened,
+    owner_principal: &PrincipalRefV1,
+    organization: &str,
+    account_active: bool,
+    membership_active: bool,
+) -> MembershipV1 {
+    let PrincipalRefV1::HumanLocal {
+        installation_id, ..
+    } = owner_principal
+    else {
+        panic!("fixture must retain its local human identity");
+    };
+    let principal = PrincipalRefV1::HumanLocal {
+        installation_id: installation_id.clone(),
+        account_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let mut account = HumanAccountV1 {
+        version: 1,
+        principal: principal.clone(),
+        display_name: "Synthetic summary member".into(),
+        revision: 1,
+        active: true,
+    };
+    opened.mutate_identity(
+        "B",
+        IdentityChangeV1::Account {
+            expected_revision: 0,
+            account: account.clone(),
+        },
+    );
+    let mut membership = MembershipV1 {
+        version: 1,
+        membership_id: uuid::Uuid::new_v4().to_string(),
+        principal,
+        tenant_id: "B".into(),
+        organization_scope: organization.into(),
+        revision: 1,
+        active: true,
+        capabilities: [HumanCapabilityV1::ReadMetadata].into_iter().collect(),
+    };
+    opened.mutate_identity(
+        "B",
+        IdentityChangeV1::Membership {
+            expected_revision: 0,
+            membership: membership.clone(),
+        },
+    );
+    if !membership_active {
+        membership.revision = 2;
+        membership.active = false;
+        opened.mutate_identity(
+            "B",
+            IdentityChangeV1::Membership {
+                expected_revision: 1,
+                membership: membership.clone(),
+            },
+        );
+    }
+    if !account_active {
+        account.revision = 2;
+        account.active = false;
+        opened.mutate_identity(
+            "B",
+            IdentityChangeV1::Account {
+                expected_revision: 1,
+                account,
+            },
+        );
+    }
+    membership
+}
+
+fn native_seed_event(
+    opened: &crate::human_authority::native_fixture::NativeOpened,
+    tenant: &str,
+    resource: &str,
+    owner: &PrincipalRefV1,
+) {
+    let mut event = Event::new("fixture.owned-journal");
+    event.session_id = Some(resource.into());
+    event.data = json!({"private_note": "synthetic-private-journal-content"});
+    opened.seed_events(tenant, vec![event]);
+    opened.mutate_identity(
+        tenant,
+        IdentityChangeV1::ResourceGrant {
+            expected_revision: 0,
+            grant: ResourceGrantV1 {
+                version: 1,
+                tenant_id: tenant.into(),
+                organization_scope: "synthetic-org".into(),
+                resource: ResourceRefV1 {
+                    kind: ResourceKindV1::Session,
+                    resource_id: resource.into(),
+                },
+                owner: owner.clone(),
+                revision: 1,
+                active: true,
+                shares: Vec::new(),
+            },
+        },
+    );
+}
+
+fn native_seed_delegated_membership(
+    fixture: &crate::human_authority::native_fixture::NativeFixture,
+) -> MembershipV1 {
     use HumanCapabilityV1 as C;
-    let fixture = NativeFixture::new_owned();
-    grant(
-        &fixture,
+    let opened = fixture.open();
+    let membership = native_seed_member(&opened, fixture.principal(), "synthetic-org", true, true);
+    native_grant(
+        &opened,
+        fixture.principal(),
         &[
             C::ReadMetadata,
             C::ReadTenantMetadata,
-            C::ReadBrokerRegistry,
-            C::ReadWorkerRegistry,
             C::ReadMemberships,
-            C::ReadConfiguration,
+            C::ManageMemberships,
         ],
     );
+    membership
+}
+
+fn native_connection(state: &GatewayState, tenant: &str) -> rusqlite::Connection {
+    let path = state
+        .owned_human
+        .as_ref()
+        .unwrap()
+        .sources
+        .iter()
+        .find(|source| source.descriptor().tenant_id.as_deref() == Some(tenant))
+        .expect("owned tenant source")
+        .descriptor()
+        .storage_binding
+        .path();
+    rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap()
+}
+
+async fn native_get(router: &Router, path: &str, context: Option<&str>) -> (StatusCode, Value) {
+    let mut request = axum::http::Request::get(path).header(
+        "authorization",
+        format!(
+            "Bearer {}",
+            crate::human_authority::native_fixture::NativeFixture::bearer("B")
+        ),
+    );
+    if let Some(context) = context {
+        request = request.header("x-aiguard-context", context);
+    }
+    let response = router
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 262_144)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn owned_sources_serve_the_summary_memberships_and_configuration() {
+    use crate::human_authority::native_fixture::NativeFixture;
+    use HumanCapabilityV1 as C;
+    let fixture = NativeFixture::new_owned_local();
+    // Besides the reader: a withdrawn membership, an active membership whose
+    // account is deactivated, and a member of another organization.
+    {
+        let opened = fixture.open();
+        let organization = opened.read("B", |store, access| {
+            store
+                .identity_memberships_scoped(access, fixture.principal())
+                .unwrap()[0]
+                .organization_scope
+                .clone()
+        });
+        native_seed_member(&opened, fixture.principal(), &organization, true, false);
+        native_seed_member(&opened, fixture.principal(), &organization, false, true);
+        native_seed_member(
+            &opened,
+            fixture.principal(),
+            "synthetic-other-organization",
+            true,
+            true,
+        );
+        native_grant(
+            &opened,
+            fixture.principal(),
+            &[
+                C::ReadMetadata,
+                C::ReadTenantMetadata,
+                C::ReadBrokerRegistry,
+                C::ReadWorkerRegistry,
+                C::ReadMemberships,
+                C::ReadConfiguration,
+            ],
+        );
+    }
     let (bundle, credentials, tokens) = fixture.owned_startup();
     let state = GatewayState::for_owned_human_sources(
         bundle,
@@ -55,7 +274,7 @@ async fn owned_sources_serve_the_summary_memberships_and_configuration() {
     )
     .unwrap();
     let router = gateway_router(state);
-    let (status, identity) = get(&router, "/api/v1/human/identity", None).await;
+    let (status, identity) = native_get(&router, "/api/v1/human/identity", None).await;
     assert_eq!(status, StatusCode::OK, "{identity}");
     let context = identity["contexts"]
         .as_array()
@@ -87,7 +306,7 @@ async fn owned_sources_serve_the_summary_memberships_and_configuration() {
     assert_eq!(availability("federation_read"), "profile_unavailable");
     let id = context["id"].as_str().unwrap();
 
-    let (status, summary) = get(&router, "/api/v1/human/summary?window=all", Some(id)).await;
+    let (status, summary) = native_get(&router, "/api/v1/human/summary?window=all", Some(id)).await;
     assert_eq!(status, StatusCode::OK, "{summary}");
     assert_eq!(summary["sections"]["resources"]["status"], "ready");
     assert_eq!(summary["sections"]["brokers"]["status"], "ready");
@@ -109,17 +328,61 @@ async fn owned_sources_serve_the_summary_memberships_and_configuration() {
     assert_eq!(summary["sections"]["usage"]["status"], "ready");
     assert!(summary["read_receipt"]["audit_event_id"].is_string());
 
-    let (status, memberships) = get(&router, "/api/v1/human/admin/memberships", Some(id)).await;
+    let (status, memberships) =
+        native_get(&router, "/api/v1/human/admin/memberships", Some(id)).await;
     assert_eq!(status, StatusCode::OK, "{memberships}");
-    assert!(
-        memberships["items"]
-            .as_array()
-            .unwrap()
+    let items = memberships["items"].as_array().unwrap();
+    assert!(items.iter().any(|item| item["own"] == true));
+    // The 360° users section counts the same organization registry as the
+    // detailed view, in its own snapshot: no page total and no name.
+    assert_eq!(memberships["has_more"], false);
+    let tally = |predicate: &dyn Fn(&Value) -> bool| {
+        items
             .iter()
-            .any(|item| item["own"] == true)
+            .filter(|item| predicate(item))
+            .count()
+            .to_string()
+    };
+    // The reader and the deactivated account are active members, the withdrawn
+    // one is inactive, and the other organization is never counted.
+    assert_eq!(items.len(), 3, "{memberships}");
+    assert_eq!(
+        summary["sections"]["memberships"]["data"]["by_state"]["active"],
+        "2"
     );
+    assert_eq!(
+        summary["sections"]["memberships"]["data"]["by_state"]["inactive"],
+        "1"
+    );
+    assert_eq!(
+        summary["sections"]["memberships"]["data"]["inactive_accounts"],
+        "1"
+    );
+    assert_eq!(
+        summary["sections"]["memberships"],
+        json!({
+            "status": "ready",
+            "coverage": "authorized_selection",
+            "data": {
+                "by_state": {
+                    "active": tally(&|item| item["active"] == true),
+                    "inactive": tally(&|item| item["active"] == false),
+                },
+                "inactive_accounts": tally(&|item| item["active"] == true && item["account_active"] == false),
+            },
+        })
+    );
+    for item in items {
+        let name = item["display_name"].as_str().unwrap();
+        assert!(
+            !summary["sections"]["memberships"]
+                .to_string()
+                .contains(name)
+        );
+    }
 
-    let (status, configuration) = get(&router, "/api/v1/human/admin/configuration", Some(id)).await;
+    let (status, configuration) =
+        native_get(&router, "/api/v1/human/admin/configuration", Some(id)).await;
     assert_eq!(status, StatusCode::OK, "{configuration}");
     let value = |key: &str| {
         configuration["entries"]
@@ -133,7 +396,7 @@ async fn owned_sources_serve_the_summary_memberships_and_configuration() {
     assert_eq!(value("source_profile"), "owned_sources");
     assert_eq!(value("human_rights_marker"), "installed");
 
-    let (status, usage) = get(&router, "/api/v1/human/admin/usage", Some(id)).await;
+    let (status, usage) = native_get(&router, "/api/v1/human/admin/usage", Some(id)).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -1781,4 +2044,305 @@ async fn owned_grant_format15_reads_and_replays_one_durable_admin_change_through
     assert_eq!(grant.shares[0].permissions, [P::Metadata, P::Content]);
     assert_eq!(durable_identity_state(&database), expected_state);
     gateway.close().await;
+}
+
+/// Delegated changes made online through the owned gateway, against one open
+/// owned stream of the administration context.
+enum OnlineChange {
+    Membership(MembershipV1),
+    Grant(ResourceRefV1, PrincipalRefV1),
+}
+
+/// The administration context's open owned stream ends at its next poll when a
+/// delegated change moves the tenant's authorization revision; nothing is
+/// published, the body ends and the same context cannot reopen it.
+async fn stream_ends_after_online_change(
+    fixture: crate::human_authority::native_fixture::NativeFixture,
+    change: OnlineChange,
+) {
+    use crate::human_authority::native_fixture::NativeFixture;
+    use futures_util::StreamExt;
+    let bearer = NativeFixture::bearer("B");
+    let (bundle, credentials, tokens) = fixture.owned_startup();
+    let state = GatewayState::for_owned_human_sources(
+        bundle,
+        credentials,
+        tokens,
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap();
+    let router = gateway_router(state);
+    let (status, identity) = native_get(&router, "/api/v1/human/identity", None).await;
+    assert_eq!(status, StatusCode::OK, "{identity}");
+    let context = identity["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|context| context["tenant_id"] == "B" && context["mode"] == "administration")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, page) = native_get(
+        &router,
+        "/api/v1/human/events/recent?view=metadata&limit=10",
+        Some(&context),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let stream_path = format!(
+        "/api/v1/human/stream?view=metadata&limit=10&cursor={}",
+        page["live_cursor"].as_str().unwrap()
+    );
+    let open = |path: String| {
+        let router = router.clone();
+        let context = context.clone();
+        async move {
+            router
+                .oneshot(
+                    axum::http::Request::get(path)
+                        .header(
+                            "authorization",
+                            format!("Bearer {}", NativeFixture::bearer("B")),
+                        )
+                        .header("x-aiguard-context", context)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let response = open(stream_path.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut text = String::new();
+    // Quiet first: the live start does not replay the page already read.
+    if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(1_500), body.next()).await {
+        text.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+    }
+    assert!(!text.contains("event: human_audit"), "{text}");
+
+    let (path, request) = match &change {
+        OnlineChange::Membership(membership) => (
+            format!(
+                "/api/v1/human/admin/memberships/{}",
+                membership.membership_id
+            ),
+            serde_json::json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "expected_revision": "1",
+                "capabilities": ["read_metadata"],
+                "active": false,
+            }),
+        ),
+        OnlineChange::Grant(resource, member) => (
+            "/api/v1/human/admin/grants".to_owned(),
+            serde_json::json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "resource": resource,
+                "expected_revision": "1",
+                "shares": [{"principal": member, "permissions": ["metadata"]}],
+            }),
+        ),
+    };
+    // The stream keeps polling; the owned writer queues briefly for the owner
+    // gate instead of failing while a poll holds a read epoch.
+    let (status, receipt) = post(&router, &bearer, &path, &context, &request).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !text
+        .find("event: error")
+        .is_some_and(|start| text[start..].contains("\n\n"))
+    {
+        let chunk = tokio::time::timeout_at(deadline, body.next())
+            .await
+            .expect("the next poll observes the revision change")
+            .expect("the refusal precedes the end of the stream")
+            .unwrap();
+        text.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    let frame = &text[text.find("event: error").unwrap()..];
+    let data = frame
+        .lines()
+        .find_map(|line| line.strip_prefix("data:"))
+        .unwrap()
+        .trim();
+    let refusal: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(refusal["error"]["code"], "context_revoked", "{refusal}");
+    assert!(!text.contains("event: human_audit"), "{text}");
+    let end = tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .expect("the stream ends after its refusal");
+    assert!(end.is_none());
+    let response = open(stream_path).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let reopened: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reopened["error"]["code"], "context_revoked", "{reopened}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_stream_ends_with_context_revoked_after_a_delegated_membership_change() {
+    use crate::human_authority::native_fixture::NativeFixture;
+    let fixture = NativeFixture::new_owned_local();
+    let membership = native_seed_delegated_membership(&fixture);
+    stream_ends_after_online_change(fixture, OnlineChange::Membership(membership)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_stream_ends_with_context_revoked_after_a_delegated_grant_change() {
+    use crate::human_authority::native_fixture::NativeFixture;
+    use HumanCapabilityV1 as C;
+    let fixture = NativeFixture::new_owned_local();
+    let resource = ResourceRefV1 {
+        kind: ResourceKindV1::Session,
+        resource_id: "owned-stream-grant-session".into(),
+    };
+    let member = {
+        let opened = fixture.open();
+        let member = native_seed_member(&opened, fixture.principal(), "synthetic-org", true, true);
+        native_grant(
+            &opened,
+            fixture.principal(),
+            &[C::ReadMetadata, C::ManageGrants, C::ReadMemberships],
+        );
+        native_seed_event(&opened, "B", &resource.resource_id, fixture.principal());
+        member
+    };
+    stream_ends_after_online_change(fixture, OnlineChange::Grant(resource, member.principal)).await;
+}
+
+/// A delegated change, its owned state and its exact request, for the two
+/// writer-gate regressions below.
+async fn delegated_change() -> (
+    crate::human_authority::native_fixture::NativeFixture,
+    GatewayState,
+    Router,
+    String,
+    String,
+    Value,
+) {
+    use crate::human_authority::native_fixture::NativeFixture;
+    let fixture = NativeFixture::new_owned_local();
+    let membership = native_seed_delegated_membership(&fixture);
+    let (bundle, credentials, tokens) = fixture.owned_startup();
+    let state = GatewayState::for_owned_human_sources(
+        bundle,
+        credentials,
+        tokens,
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )
+    .unwrap();
+    let router = gateway_router(state.clone());
+    let (status, identity) = native_get(&router, "/api/v1/human/identity", None).await;
+    assert_eq!(status, StatusCode::OK, "{identity}");
+    let context = identity["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|context| context["tenant_id"] == "B" && context["mode"] == "administration")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!(
+        "/api/v1/human/admin/memberships/{}",
+        membership.membership_id
+    );
+    let body = serde_json::json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "expected_revision": "1",
+        "capabilities": ["read_metadata"],
+        "active": false,
+    });
+    (fixture, state, router, context, path, body)
+}
+
+/// A read epoch held by a stream poll or a page read no longer refuses an
+/// owned writer: the writer polls within its bounded wait. The read is released
+/// only once the writer is seen waiting, so the regression proves the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_delegated_change_waits_for_a_briefly_held_read_epoch() {
+    use crate::human_authority::native_fixture::NativeFixture;
+    use std::sync::atomic::Ordering;
+    let (_fixture, state, router, context, path, body) = delegated_change().await;
+    let owner = state.owned_human.as_ref().unwrap().owner.clone();
+    let polls = super::super::WRITER_GATE_BUSY_POLLS.load(Ordering::Relaxed);
+    let (held, observed) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let epoch = owner.try_read_epoch().unwrap();
+        held.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut waited = false;
+        while std::time::Instant::now() < deadline {
+            if super::super::WRITER_GATE_BUSY_POLLS.load(Ordering::Relaxed) > polls {
+                waited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(epoch);
+        waited
+    });
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (status, receipt) =
+        post(&router, &NativeFixture::bearer("B"), &path, &context, &body).await;
+    assert!(
+        reader.join().unwrap(),
+        "the writer was seen waiting on the gate"
+    );
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["membership_revision"], "2");
+}
+
+/// A read epoch held beyond the bounded wait ends the writer itself with a
+/// transient refusal and no effect: its authentication reads share the gate,
+/// only the write epoch waits. The same operation then applies once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_delegated_change_times_out_cleanly_against_a_held_read_epoch() {
+    use crate::human_authority::native_fixture::NativeFixture;
+    let (_fixture, state, router, context, path, body) = delegated_change().await;
+    let database = native_connection(&state, "B");
+    let before = durable_identity_state(&database);
+    let owner = state.owned_human.as_ref().unwrap().owner.clone();
+    let (held, observed) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let reader = std::thread::spawn(move || {
+        let epoch = owner.try_read_epoch().unwrap();
+        held.send(()).unwrap();
+        // Bounded by the epoch's own lifetime; the test releases it earlier.
+        let _ = released.recv_timeout(Duration::from_millis(1_500));
+        drop(epoch);
+    });
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    let started = std::time::Instant::now();
+    let (status, refused) =
+        post(&router, &NativeFixture::bearer("B"), &path, &context, &body).await;
+    let elapsed = started.elapsed();
+    release.send(()).unwrap();
+    reader.join().unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["error"]["code"], "identity_unavailable");
+    assert_eq!(refused["error"]["retry_action"], "retry");
+    assert!(
+        elapsed >= super::super::WRITER_GATE_WAIT && elapsed < Duration::from_secs(2),
+        "the writer waited its bound, then answered: {elapsed:?}"
+    );
+    assert_eq!(durable_identity_state(&database), before, "no effect");
+    let (status, receipt) =
+        post(&router, &NativeFixture::bearer("B"), &path, &context, &body).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["membership_revision"], "2");
+    let (revision, mutations) = durable_identity_state(&database);
+    assert_eq!((revision, mutations), (before.0 + 1, before.1 + 1));
 }

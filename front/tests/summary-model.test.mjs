@@ -30,6 +30,7 @@ const summary = () => ({
     attention: { status: "ready", coverage: "complete_registry", data: { by_kind: { worker_in_doubt: "1", broker_lease_stale: "1" },
       items: [{ kind: "broker_lease_stale", subject_kind: "broker", subject_id: broker, at: "2026-11-21T11:00:00Z" },
         { kind: "worker_in_doubt", subject_kind: "worker", subject_id: worker, at: null }], has_more: false } },
+    memberships: { status: "ready", coverage: "authorized_selection", data: { by_state: { active: "3", inactive: "1" }, inactive_accounts: "1" } },
   },
   read_receipt: { request_id: "00000000-0000-4000-8000-000000000001", audit_event_id: "00000000-0000-4000-8000-000000000002", received_at: "2026-11-21T12:00:00Z" },
 });
@@ -43,6 +44,15 @@ test("la synthèse conserve les comptes du contrôle en chaînes décimales exac
   assert.equal(parsed.sections.workers.data.groups[1].broker, null);
   assert.equal(countOf(parsed.sections.workers.data.by_state, "terminal"), null, "an absent state is not shown as zero");
   assert.equal(countOf(parsed.sections.brokers.data.by_state, "expired"), "0", "an exact map may hold zero");
+});
+
+test("la section utilisateurs ne porte que des comptes de l’organisation du contexte", () => {
+  const parsed = parseHumanSummary(summary(), expected);
+  assert.deepEqual(parsed.sections.memberships, { status: "ready", coverage: "authorized_selection",
+    data: { by_state: { active: "3", inactive: "1" }, inactive_accounts: "1" } });
+  // A personal context never receives it: the section says so instead of a zero.
+  assert.deepEqual(parseHumanSummary(mutate((value) => { value.sections.memberships = { status: "not_granted" }; }), expected).sections.memberships,
+    { status: "not_granted" });
 });
 
 test("une section non accordée ou indisponible garde sa nature et sa raison", () => {
@@ -81,6 +91,10 @@ test("une synthèse incompatible est refusée au lieu de devenir une activité n
     (value) => { value.period = { window: "all", from: "2026-11-20T12:00:00Z", to: value.evaluated_at }; },
     (value) => { value.period.to = "2026-11-21T12:00:01Z"; },
     (value) => { delete value.sections.attention; },
+    (value) => { delete value.sections.memberships; },
+    (value) => { value.sections.memberships.data.by_state = { active: "3" }; },
+    (value) => { value.sections.memberships.data.inactive_accounts = "4"; },
+    (value) => { value.sections.memberships.data.names = ["Synthetic"]; },
   ]) assert.throws(() => parseHumanSummary(mutate(change), expected), /Contrat/);
 });
 

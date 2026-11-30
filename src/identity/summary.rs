@@ -164,6 +164,18 @@ pub struct SummaryUsageV1 {
     pub billable: bool,
 }
 
+/// Memberships of the context's own organization in this tenant, read by an
+/// administration context holding `read_memberships`. Principals are counted,
+/// never named; creating accounts and credentials stays with the operator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryMembershipsV1 {
+    /// active, inactive.
+    pub by_state: SummaryCountsV1,
+    /// Active memberships whose account is deactivated.
+    pub inactive_accounts: String,
+}
+
 /// A point of attention derived only from durable control states.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -194,6 +206,7 @@ pub struct SummarySectionsV1 {
     pub quota: SummarySectionV1<SummaryQuotaV1>,
     pub usage: SummarySectionV1<SummaryUsageV1>,
     pub attention: SummarySectionV1<SummaryAttentionV1>,
+    pub memberships: SummarySectionV1<SummaryMembershipsV1>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

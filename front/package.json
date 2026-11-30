@@ -11,8 +11,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "test": "node --test --test-isolation=none tests/*.test.mjs",
-    "test:browser": "node tests/browser.mjs",
-    "test:browser:live": "node tests/browser_live.mjs"
+    "test:browser": "node tests/browser_owned_snapshot.mjs",
+    "test:browser:oidc-native": "node tests/browser_oidc_native_live.mjs"
   },
   "devDependencies": {
     "typescript": "5.9.3",

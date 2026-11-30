@@ -5,9 +5,11 @@
 import { HumanContractError, object, uuid, type ReadReceipt } from "./human-model.ts";
 
 export type SummaryWindow = "24h" | "7d" | "30d" | "all";
+/** The rows of the summary ledger. Each one may lead to the detailed view that reads its registry or journal. */
+export type LedgerRow = "memberships" | "workers" | "brokers" | "resources" | "decisions" | "quota" | "usage";
 export const SUMMARY_WINDOWS: readonly SummaryWindow[] = ["24h", "7d", "30d", "all"];
 export type SummaryCoverage = "complete_registry" | "authorized_selection" | "verified_journal";
-export type SummaryUnavailable = "profile_unavailable" | "migration_required" | "capacity_exceeded";
+export type SummaryUnavailable = "profile_unavailable" | "capacity_exceeded";
 export type SummarySection<T> = { status: "ready"; coverage: SummaryCoverage; data: T } |
   { status: "not_granted" } | { status: "unavailable"; code: SummaryUnavailable };
 export type Counts = Readonly<Record<string, string>>;
@@ -32,6 +34,8 @@ export interface SummaryUsage {
 export type AttentionKind = typeof ATTENTION_KINDS[number];
 export interface SummaryAttentionItem { kind: AttentionKind; subject_kind: "worker" | "broker"; subject_id: string; at: string | null }
 export interface SummaryAttention { by_kind: Counts; items: SummaryAttentionItem[]; has_more: boolean }
+/** Memberships of the context's own organization: counts only, never a name; account creation stays with the operator. */
+export interface SummaryMemberships { by_state: Counts; inactive_accounts: string }
 export interface HumanSummary {
   version: 1; context_id: string; authorization_version: string; mode: "personal" | "administration";
   evaluated_at: string; period: { window: SummaryWindow; from: string | null; to: string };
@@ -40,6 +44,7 @@ export interface HumanSummary {
     resources: SummarySection<SummaryResources>; decisions: SummarySection<SummaryDecisions>;
     workers: SummarySection<SummaryWorkers>; brokers: SummarySection<SummaryBrokers>;
     quota: SummarySection<SummaryQuota>; usage: SummarySection<SummaryUsage>; attention: SummarySection<SummaryAttention>;
+    memberships: SummarySection<SummaryMemberships>;
   };
   read_receipt: ReadReceipt;
 }
@@ -49,6 +54,7 @@ export const BROKER_STATES = ["unseen", "current", "stale", "expired", "revoked"
 export const WORKER_STATES = ["reserved", "preparing", "created", "start_issued", "running", "stopping", "terminal", "in_doubt", "cancelled"] as const;
 export const RESOURCE_KINDS = ["session", "agent", "sandbox", "project"] as const;
 export const DECISION_OUTCOMES = ["allow", "deny", "review"] as const;
+export const MEMBERSHIP_STATES = ["active", "inactive"] as const;
 export const ATTENTION_KINDS = ["worker_in_doubt", "worker_allocation_inconsistent", "worker_oom_killed", "broker_heartbeat_unseen",
   "broker_lease_stale", "broker_grant_expired", "broker_revoked", "broker_clock_uncertain"] as const;
 export const SUMMARY_MAX_GROUPS = 100;
@@ -83,7 +89,7 @@ function section<T>(value: unknown, data: (value: unknown) => T): SummarySection
   if (value.status === "not_granted") { closed(value, ["status"]); return { status: "not_granted" }; }
   if (value.status === "unavailable") {
     closed(value, ["status", "code"]);
-    require(oneOf(["profile_unavailable", "migration_required", "capacity_exceeded"] as const, value.code));
+    require(oneOf(["profile_unavailable", "capacity_exceeded"] as const, value.code));
     return { status: "unavailable", code: value.code };
   }
   closed(value, ["status", "coverage", "data"]);
@@ -110,7 +116,7 @@ export function parseHumanSummary(value: unknown, expected: { contextId: string;
   closed(receipt, ["request_id", "audit_event_id", "received_at"]);
   require(uuid(receipt.request_id) && uuid(receipt.audit_event_id) && instant(receipt.received_at));
   const sections = value.sections;
-  closed(sections, ["resources", "decisions", "workers", "brokers", "quota", "usage", "attention"]);
+  closed(sections, ["resources", "decisions", "workers", "brokers", "quota", "usage", "attention", "memberships"]);
   const parsed: HumanSummary["sections"] = {
     resources: section(sections.resources, (data) => { closed(data, ["by_kind"]); return { by_kind: exactCounts(data.by_kind, RESOURCE_KINDS) }; }),
     decisions: section(sections.decisions, (data) => {
@@ -155,6 +161,13 @@ export function parseHumanSummary(value: unknown, expected: { contextId: string;
           nullableInstant(item.at) && item.kind.startsWith(`${item.subject_kind}_`));
         return { kind: item.kind, subject_kind: item.subject_kind, subject_id: item.subject_id, at: item.at as string | null };
       }) };
+    }),
+    memberships: section(sections.memberships, (data) => {
+      closed(data, ["by_state", "inactive_accounts"]);
+      const by_state = exactCounts(data.by_state, MEMBERSHIP_STATES);
+      // Deactivated accounts are counted among the active memberships, never beyond them.
+      require(decimal(data.inactive_accounts) && BigInt(data.inactive_accounts) <= BigInt(by_state.active!));
+      return { by_state, inactive_accounts: data.inactive_accounts };
     }),
   };
   return { version: 1, context_id: value.context_id, authorization_version: value.authorization_version, mode: value.mode,

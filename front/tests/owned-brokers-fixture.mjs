@@ -1,13 +1,13 @@
 // Exact whitelisted owned wire profile. Test data only; never imported by the application.
 import { broker, brokerPage } from "./human-fixtures.mjs";
-export const ownedReadProfiles = () => ({ broker_registry: "human_broker_registry_owned_v1", worker_registry: "unavailable", federation_registry: "unavailable" });
-/** The owned source profile has no protocol for these reads: the control announces them unavailable in every context, granted or not. */
-export const OWNED_UNAVAILABLE = ["workers_read", "federation_read", "quota_read", "usage_read"];
-/** The same offer on the owned profile: permissions and scopes kept, availability stated by the profile. */
+export const ownedReadProfiles = () => ({ broker_registry: "human_broker_registry_owned_v1", worker_registry: "unavailable" });
+/** Profile with workers, quota and usage unavailable (for testing profile_unavailable handling). */
+export const OWNED_UNAVAILABLE = ["workers_read", "quota_read", "usage_read"];
+/** The same offer with profile-unavailable markers on those reads. */
 export const ownedCatalogue = (operations) => operations.map((entry) => OWNED_UNAVAILABLE.includes(entry.operation) ? { ...entry, availability: "profile_unavailable" } : entry);
 
-export const ownedBroker = (extra = {}) => ownedBrokerFromLegacy(broker(), extra);
-export function ownedBrokerFromLegacy(item, extra = {}) {
+export const ownedBroker = (extra = {}) => ownedBrokerFromView(broker(), extra);
+export function ownedBrokerFromView(item, extra = {}) {
   return { broker_id: item.broker_id, incarnation_id: item.incarnation_id, state: item.state, clock_uncertain: item.state === "clock_uncertain",
     grant: { revision: item.grant_revision, revoked: item.revoked_at !== null, granted_at: item.granted_at, not_after: item.not_after,
       revoked_at: item.revoked_at, lease_seconds: 30, authorities: item.authorities },

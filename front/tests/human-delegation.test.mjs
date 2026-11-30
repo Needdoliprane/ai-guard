@@ -533,15 +533,19 @@ test("le grant est lu puis remplacé par un POST fermé ; un reçu d’une autre
 });
 
 test("aucun POST n’est émis quand le catalogue ne sert pas l’opération de changement", async () => {
-  for (const [operation, availability] of [["memberships_manage", "not_in_this_build"], ["grants_manage", "not_in_this_build"], ["grants_manage", "migration_required"]]) {
+  for (const [operation, availability, code] of [
+    ["memberships_manage", "not_in_this_build", "not_in_this_build"],
+    ["grants_manage", "not_in_this_build", "not_in_this_build"],
+    ["grants_manage", "profile_unavailable", "read_profile_unavailable"],
+  ]) {
     const { api, requests } = client(() => json(200, {}), () => offered(offer({ [operation]: ["granted", "tenant", availability] })));
     try {
       await api.identity(); api.selectContext(adminId); const before = requests.length;
       const attempt = operation === "memberships_manage" ?
         api.changeMembership(membershipId, { operation_id: newId(), expected_revision: "3", capabilities: [], active: false }) :
         api.changeGrant({ operation_id: newId(), resource, expected_revision: "4", shares: [] });
-      await assert.rejects(attempt, (error) => error instanceof HumanApiError && error.status === 503 && error.code === availability);
-      if (operation === "grants_manage") await assert.rejects(api.grant(resource), (error) => error.code === availability);
+      await assert.rejects(attempt, (error) => error instanceof HumanApiError && error.status === 503 && error.code === code);
+      if (operation === "grants_manage") await assert.rejects(api.grant(resource), (error) => error.code === code);
       assert.equal(requests.length, before, `${operation} ${availability}: nothing is sent`);
     } finally { api.close(); }
   }

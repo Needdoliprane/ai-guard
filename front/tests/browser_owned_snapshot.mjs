@@ -272,6 +272,16 @@ function requiredReceipt(body) {
 }
 const countRecent = (from) => requests.slice(from).filter((row) => recentPath(row.path)).length;
 const streamRequests = (from) => requests.slice(from).filter((row) => row.path.startsWith("/api/v1/human/stream"));
+// The owned profile streams metadata only, from a sealed position: a stream request never asks for content and never
+// starts from the beginning of the history (the Ressources and Événements views read on demand on this profile).
+const metadataStreamsOnly = (from) => streamRequests(from).every((row) => {
+  const query = new URL(row.path, "http://fixture.invalid").searchParams; const view = query.get("view");
+  return row.method === "GET" && (view === null || view === "metadata") && (query.get("cursor") ?? "") !== "";
+});
+const liveCursor = (value) => typeof value === "string" && /^[0-9a-f]{64,}$/i.test(value);
+async function directConnected() {
+  await journal().locator(".sv-source", { hasText: "Direct" }).getByText("Direct connecté", { exact: true }).waitFor({ timeout: remaining() });
+}
 const button = (name) => page.getByRole("button", { name, exact: true });
 const heading = (name) => page.getByRole("heading", { name, exact: true });
 const journal = () => page.locator(".sv-journal");
@@ -318,17 +328,18 @@ async function resourcesVisible(body) {
   await panel.getByText(`Reçu du contrôle : ${stamped}`, { exact: true }).waitFor({ timeout: remaining() });
 }
 async function snapshotVisible(body) {
-  must(body.version === 1 && body.view === "metadata" && body.order === "newest_first" && body.coverage === "authorized_selection" && body.stream_mode === "snapshot_only" && body.live_cursor === null, "REAL_SNAPSHOT_PROFILE");
+  // Owned metadata: newest first, then live from the sealed position after this page.
+  must(body.version === 1 && body.view === "metadata" && body.order === "newest_first" && body.coverage === "authorized_selection" && !Object.hasOwn(body, "stream_mode") && liveCursor(body.live_cursor) && body.live_cursor !== body.next_cursor, "REAL_LIVE_PROFILE");
   must(Array.isArray(body.items) && body.items.every((item) => item.content === null) && same(body.items.map((item) => item.metadata.id), [...ready.event_ids].reverse()), "REAL_SNAPSHOT_SELECTION_ORDER");
   must(body.has_more === false && body.next_cursor === null && object(body.read_receipt), "REAL_SNAPSHOT_RECEIPT_OR_BOUND");
   await journal().locator(".sv-source", { hasText: "Journal" }).getByText("Lecture réussie", { exact: true }).waitFor({ timeout: remaining() });
   await journal().locator(".sv-source", { hasText: "Journal" }).getByText(body.read_receipt.audit_event_id, { exact: false }).waitFor({ timeout: remaining() });
-  await journal().locator(".sv-source", { hasText: "Direct" }).getByText("Direct indisponible pour ce profil", { exact: true }).waitFor({ timeout: remaining() });
+  await directConnected();
   must(same(await journalRows().evaluateAll((rows) => rows.map((row) => row.dataset.eventId)), [...ready.event_ids].reverse()), "DOM_REAL_EVENT_IDS");
   const expectedTime = await page.evaluate((date) => new Intl.DateTimeFormat("fr-FR", { dateStyle: "medium", timeStyle: "medium" }).format(new Date(date)), body.read_receipt.received_at);
   const source = await journal().locator(".sv-source", { hasText: "Journal" }).innerText();
   must(source.includes(body.read_receipt.audit_event_id) && source.includes(expectedTime) && source.includes("Dernière page lue le"), "DOM_REAL_RECEIPT_AND_TIME");
-  must((await page.locator(".stream-pill").innerText()).includes("direct indisponible pour ce profil"), "HOST_SNAPSHOT_STATUS");
+  must((await page.locator(".stream-pill").innerText()).includes("récent d’abord, puis direct"), "HOST_LIVE_STATUS");
   await noSecret();
 }
 async function refresh(status) {
@@ -342,7 +353,6 @@ async function refresh(status) {
 }
 
 async function openEgressAccount(account, allowed) {
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(account.bearer);
   await button("Ouvrir mon espace").click();
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
@@ -362,23 +372,33 @@ async function openEgressAccount(account, allowed) {
 
 async function egressSnapshot(body, entries) {
   must(body.version === 1 && body.view === "metadata" && body.order === "newest_first"
-    && body.coverage === "authorized_selection" && body.stream_mode === "snapshot_only"
-    && body.live_cursor === null && body.next_cursor === null && body.has_more === false, "EGRESS_SNAPSHOT_PROFILE");
+    && body.coverage === "authorized_selection" && !Object.hasOwn(body, "stream_mode")
+    && liveCursor(body.live_cursor) && body.next_cursor === null && body.has_more === false, "EGRESS_LIVE_PROFILE");
   must(Array.isArray(body.items) && body.items.every((item) => object(item.metadata) && item.content === null), "EGRESS_METADATA_ONLY");
   const policies = body.items.map((item) => item.metadata)
     .filter((item) => item.kind.startsWith("control.egress_policy."));
   must(same(policies.map((item) => item.id), entries.map(({ receipt }) => receipt.event_id)), "EGRESS_POLICY_SELECTION_ORDER");
   const pageReceipt = requiredReceipt(body);
   await journal().locator(".sv-source", { hasText: "Journal" }).getByText(pageReceipt.audit_event_id, { exact: false }).waitFor({ timeout: remaining() });
-  await journal().locator(".sv-source", { hasText: "Direct" }).getByText("Direct indisponible pour ce profil", { exact: true }).waitFor({ timeout: remaining() });
+  await directConnected();
   must(await journalRows().count() === body.items.length, "EGRESS_DOM_PAGE_COUNT");
-  for (const [index, { receipt, kind, label }] of entries.entries()) {
-    const meta = policies[index];
-    closed(meta, ["id", "timestamp", "received_at", "kind", "source", "provenance", "coverage", "resource", "decision"], "EGRESS_EVENT_METADATA_CLOSED");
-    must(meta.kind === kind && meta.source === "gateway" && meta.provenance === "observed"
-      && meta.coverage === "native" && meta.decision === null
-      && meta.resource?.kind === ready.resource.kind && meta.resource?.resource_id === ready.resource.resource_id
-      && Date.parse(meta.received_at) === Date.parse(receipt.received_at), "EGRESS_SQLITE_RECEIPT_TO_WIRE");
+  for (const [index, entry] of entries.entries()) await egressRow(policies[index], entry);
+  await noSecret();
+}
+
+async function egressRow(meta, entry) {
+  const { receipt, kind } = entry;
+  closed(meta, ["id", "timestamp", "received_at", "kind", "source", "provenance", "coverage", "resource", "decision"], "EGRESS_EVENT_METADATA_CLOSED");
+  must(meta.kind === kind && meta.source === "gateway" && meta.provenance === "observed"
+    && meta.coverage === "native" && meta.decision === null
+    && meta.resource?.kind === ready.resource.kind && meta.resource?.resource_id === ready.resource.resource_id
+    && Date.parse(meta.received_at) === Date.parse(receipt.received_at), "EGRESS_SQLITE_RECEIPT_TO_WIRE");
+  await egressDomRow(entry);
+}
+
+/** The rendered row of one policy event, from the page or from the live stream alike. */
+async function egressDomRow({ receipt, kind, label }) {
+  {
     const row = journal().locator(`tbody tr[data-event-id="${receipt.event_id}"]`);
     await row.waitFor({ timeout: remaining() });
     await row.scrollIntoViewIfNeeded({ timeout: remaining() });
@@ -389,7 +409,6 @@ async function egressSnapshot(body, entries) {
     await row.locator('[data-label="Ressource"]').getByText(ready.resource.resource_id, { exact: true }).waitFor({ timeout: remaining() });
     must((await row.locator('[data-label="Reçu le"] p').first().innerText()).trim().length > 0, "EGRESS_DOM_RECEIVED_TIME");
   }
-  await noSecret();
 }
 
 async function assertSyntheticClosure(body) {
@@ -423,18 +442,25 @@ async function runEgressJournal() {
   const journalStart = requests.length;
   let body = await readByAction("/api/v1/human/events/recent", 200, () => button("Journal").click());
   await egressSnapshot(body, [replacement]);
-  must(countRecent(journalStart) === 1 && streamRequests(journalStart).length === 0, "EGRESS_INITIAL_JOURNAL_READ");
+  must(countRecent(journalStart) === 1 && streamRequests(journalStart).length === 1 && metadataStreamsOnly(journalStart), "EGRESS_INITIAL_JOURNAL_READ_AND_LIVE");
 
-  stage = "egress_revoke_and_refresh";
+  stage = "egress_revoke_live";
+  const revocation = { kind: "control.egress_policy.revoke_requested", label: "Révocation de politique réseau demandée" };
+  const liveStart = requests.length;
   const { receipt } = await command("revoke_session_policy");
   must(receipt.event_id !== replacement.receipt.event_id && receipt.event_seq > replacement.receipt.event_seq
     && receipt.revision === replacement.receipt.revision && receipt.before_epoch === replacement.receipt.after_epoch, "EGRESS_REVOKE_SAME_POLICY");
-  must(await journal().locator(`tr[data-event-id="${receipt.event_id}"]`).count() === 0, "EGRESS_SNAPSHOT_READ_BEFORE_REFRESH");
+  // The open stream delivers the new session event: no refresh, no new recent read.
+  const arrived = journal().locator(`tbody tr[data-event-id="${receipt.event_id}"]`);
+  await arrived.waitFor({ timeout: remaining() });
+  must(countRecent(liveStart) === 0 && streamRequests(liveStart).length === 0, "EGRESS_LIVE_ARRIVAL_WITHOUT_READ");
+  must((await journalRows().first().getAttribute("data-event-id")) === receipt.event_id, "EGRESS_LIVE_NEWEST_FIRST");
+  await egressDomRow({ receipt, ...revocation });
+  observed.live_arrival = { event_id: receipt.event_id, recent_reads: countRecent(liveStart), stream_requests: streamRequests(liveStart).length };
+
+  stage = "egress_refresh_after_live";
   body = await refresh(200);
-  await egressSnapshot(body, [
-    { receipt, kind: "control.egress_policy.revoke_requested", label: "Révocation de politique réseau demandée" },
-    replacement,
-  ]);
+  await egressSnapshot(body, [{ receipt, ...revocation }, replacement]);
   stage = "egress_synthetic_closure";
   for (const [width, theme] of [[1440, "light"], [390, "dark"]]) {
     await screenshot(width, theme, [page.getByLabel("Credential personnel local")],
@@ -443,7 +469,7 @@ async function runEgressJournal() {
       && page.viewportSize()?.width === width, "EGRESS_CLOSURE_VIEWPORT_THEME");
     await assertSyntheticClosure(body);
   }
-  must(streamRequests(journalStart).length === 0, "EGRESS_UNEXPECTED_STREAM");
+  must(metadataStreamsOnly(journalStart), "EGRESS_CONTENT_STREAM_REQUESTED");
 
   stage = "egress_reader_without_share";
   await button("Se déconnecter").click();
@@ -455,7 +481,7 @@ async function runEgressJournal() {
   await egressSnapshot(body, []);
   must(!body.items.some((item) => item.metadata.resource.resource_id === ready.resource.resource_id)
     && await journal().locator(`tr[data-event-id="${receipt.event_id}"], tr[data-event-id="${replacement.receipt.event_id}"]`).count() === 0
-    && countRecent(readerStart) === 1 && streamRequests(readerStart).length === 0, "EGRESS_PRIVATE_POLICY_VISIBLE");
+    && countRecent(readerStart) === 1 && streamRequests(readerStart).length === 1 && metadataStreamsOnly(readerStart), "EGRESS_PRIVATE_POLICY_VISIBLE");
   must(!body.items.some(({ metadata }) => metadata.id === ready.synthetic_closure_id)
     && await journal().locator(`tr[data-event-id="${ready.synthetic_closure_id}"]`).count() === 0,
     "EGRESS_PRIVATE_CLOSURE_VISIBLE");
@@ -540,7 +566,6 @@ async function screenshot(width, theme, mask = [], focus) {
 }
 
 async function runOwnedSnapshot() {
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(bearer); await button("Ouvrir mon espace").click();
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
   const initialResources = await readByAction("/api/v1/human/resources", 200, () => button("Ouvrir personnel · B").click());
@@ -550,7 +575,7 @@ async function runOwnedSnapshot() {
   observed.initial_unknown_profile_stream_attempts = streamRequests(0).length;
   const journalStart = requests.length;
   let body = await readByAction("/api/v1/human/events/recent", 200, () => button("Journal").click()); await snapshotVisible(body);
-  must(countRecent(journalStart) === 1 && streamRequests(journalStart).length === 0, "JOURNAL_START_READ_OR_STREAM");
+  must(countRecent(journalStart) === 1 && streamRequests(journalStart).length === 1 && metadataStreamsOnly(journalStart), "JOURNAL_START_READ_AND_LIVE");
   const quietStart = requests.length, quietAt = Date.now(); must(remaining(QUIET_MS + 1000) > QUIET_MS, "QUIET_WINDOW_BUDGET");
   await page.waitForTimeout(QUIET_MS); await settle();
   observed.quiet = { elapsed_ms: Date.now() - quietAt, human_requests: requests.length - quietStart, recent_requests: countRecent(quietStart), streams: streamRequests(quietStart).length };
@@ -593,27 +618,28 @@ async function runOwnedSnapshot() {
   await page.waitForFunction(() => document.activeElement?.getAttribute("data-focus-key") === "human-event-0", undefined, { timeout: remaining() });
   await button("Journal").focus(); body = await readByAction("/api/v1/human/events/recent", 200, () => button("Journal").press("Enter")); await snapshotVisible(body);
   must(await heading("Journal des événements autorisés.").evaluate((node) => document.activeElement === node), "NAVIGATION_HEADING_FOCUS_LOST");
-  must(streamRequests(navigationStart).length === 0, "KNOWN_PROFILE_NAVIGATION_OPENED_STREAM"); await noSecret();
+  // Ressources and the metadata detail open no stream; only the Journal reopens its own from its sealed start.
+  must(metadataStreamsOnly(navigationStart) && streamRequests(navigationStart).length === 1, "NAVIGATION_OPENED_UNSEALED_OR_CONTENT_STREAM"); await noSecret();
   observed.scenario2 = "real_metadata_detail_with_grants_unchanged_closed_content_export_and_keyboard_focus";
 
   stage = "real_sqlite_busy_and_recovery";
   const previousReceipt = body.read_receipt.audit_event_id;
   await command("lock_own_sqlite"); const busyStart = requests.length;
-  const refused = await refresh(503);
+  const refused = await refresh(503); const afterRefusal = requests.length;
   must(object(refused.error) && ["identity_unavailable", "audit_unavailable"].includes(refused.error.code) && !Object.hasOwn(refused, "items") && !Object.hasOwn(refused, "read_receipt"), "REAL_BUSY_RESPONSE_MUST_NOT_PUBLISH_DATA");
   await journal().getByText("Événements inconnus", { exact: true }).waitFor({ timeout: remaining() });
   must(await journalRows().count() === 0, "BUSY_SNAPSHOT_ROWS_NOT_WITHDRAWN");
   must(!(await journal().innerText()).includes(previousReceipt), "BUSY_SNAPSHOT_RECEIPT_NOT_WITHDRAWN");
-  await journal().locator(".sv-source", { hasText: "Direct" }).getByText("Direct indisponible pour ce profil", { exact: true }).waitFor({ timeout: remaining() });
-  must((await page.locator(".stream-pill").innerText()).includes("direct indisponible pour ce profil"), "BUSY_LOST_RESTRICTIVE_HOST_PROFILE");
+  must(!(await journal().locator(".sv-source", { hasText: "Direct" }).innerText()).includes("Direct connecté"), "BUSY_DIRECT_STILL_CONNECTED");
   const busyAt = Date.now(); must(remaining(3000) > 2500, "BUSY_OBSERVATION_BUDGET");
   await page.waitForTimeout(2500); await settle();
-  observed.busy_quiet = { elapsed_ms: Date.now() - busyAt, human_requests: requests.length - busyStart, recent_requests: countRecent(busyStart) };
-  must(countRecent(busyStart) === 1 && requests.length - busyStart === 1, "BUSY_TRIGGERED_FALLBACK_OR_RETRY");
+  observed.busy_quiet = { elapsed_ms: Date.now() - busyAt, human_requests: requests.length - busyStart, recent_requests: countRecent(busyStart), after_refusal: requests.length - afterRefusal };
+  // The refused read stops the Journal: no automatic recent read, stream reopening or fallback afterwards.
+  must(countRecent(busyStart) === 1 && requests.length === afterRefusal && metadataStreamsOnly(busyStart), "BUSY_TRIGGERED_FALLBACK_OR_RETRY");
   await command("unlock_own_sqlite"); body = await refresh(200); await snapshotVisible(body);
   const detailRequests = requests.slice(journalStart).filter((row) => row.path.startsWith(eventDetailPrefix) && !recentPath(row.path));
   must(same(detailRequests, [{ method: "GET", path: detailPath + "?view=metadata" }]), "EXACT_ONE_METADATA_DETAIL_REQUEST");
-  must(streamRequests(journalStart).length === 0 && !requests.slice(journalStart).some((row) => {
+  must(metadataStreamsOnly(journalStart) && !requests.slice(journalStart).some((row) => {
     const url = new URL(row.path, "http://fixture.invalid");
     return url.searchParams.get("view") === "content" || url.pathname === "/api/v1/human/export";
   }), "CLOSED_OPERATION_OR_CONTENT_FALLBACK_ATTEMPTED");
@@ -622,7 +648,6 @@ async function runOwnedSnapshot() {
 }
 
 async function runOwnedWorkers() {
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(bearer);
   const identity = await readByAction("/api/v1/human/identity", 200, () => button("Ouvrir mon espace").click());
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
@@ -659,7 +684,6 @@ async function runOwnedWorkers() {
 }
 
 async function runOwnedUsage() {
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(bearer);
   const identity = await readByAction("/api/v1/human/identity", 200, () => button("Ouvrir mon espace").click());
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
@@ -868,7 +892,6 @@ async function loseFirstMembershipResponse(route) {
 
 async function runOwnedMembership() {
   const identityPath = "/api/v1/human/identity";
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(bearer);
   const identity = await readByAction(identityPath, 200, () => button("Ouvrir mon espace").click());
   const admin = membershipAdministrator(identity);
@@ -952,7 +975,6 @@ async function runOwnedMembership() {
 
 async function runOwnedGrantRecovery() {
   const identityPath = "/api/v1/human/identity";
-  await page.getByLabel("Type d’accès").selectOption("human");
   await page.getByLabel("Credential personnel local").fill(bearer);
   const identity = await readByAction(identityPath, 200, () => button("Ouvrir mon espace").click());
   const admin = grantAdministrator(identity);

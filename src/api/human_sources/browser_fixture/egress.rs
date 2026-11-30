@@ -568,3 +568,6 @@ async fn owned_event_detail_format15_returns_metadata_and_commits_receipt() {
     assert_eq!(audit["data"]["request_id"], receipt["request_id"]);
     assert_eq!(received_at, receipt["received_at"].as_str().unwrap());
 }
+
+#[path = "egress_stream_tests.rs"]
+mod stream_tests;

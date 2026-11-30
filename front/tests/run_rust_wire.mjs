@@ -8,23 +8,6 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const suites = [
   {
-    target: "federation_workers_api",
-    oracle: "federation-wire",
-    selectors: [
-      "federation_projects_workers_and_historical_brokers_in_authenticated_tenant",
-      "federation_keeps_real_legacy_workers_with_explicit_registry_migration_limit",
-    ],
-  },
-  {
-    target: "human_workers_api",
-    oracle: "human-workers-wire",
-    selectors: [
-      "legacy_canonical_nil_session_remains_readable_after_a_real_admission",
-      "legacy_uninterpretable_runtime_date_is_typed_unknown_instead_of_failing_the_page",
-      "legacy_large_exit_code_is_an_exact_decimal_in_the_human_wire_contract",
-    ],
-  },
-  {
     target: "supervision_stack_api",
     oracle: "supervision-wire",
     selectors: [
@@ -39,7 +22,6 @@ const suites = [
     selectors: [
       "recent_returns_newest_authorized_events_first",
       "recent_refuses_foreign_resource_other_tenant_and_reused_cursors",
-      "a_gateway_without_the_route_answers_the_event_not_found_contract",
     ],
   },
 ];
@@ -47,12 +29,12 @@ const modeTargets = new Map([
   ["supervision", "supervision_stack_api"],
   ["recent", "human_recent_events"],
 ]);
-const testPattern = "^(the frontend consumes actual modern|the real newest-first|RAW |the real composed pages|a real empty registry|real resources and session events)";
+const testPattern = "^(the real newest-first|the real worker and owned broker pages|a real empty registry|real resources and session events)";
 const usage = `Usage: node front/tests/run_rust_wire.mjs [all|supervision|recent]
 
-  all          Run all four Rust suites and eight Node checks (default).
-  supervision  Run three supervision_stack_api tests and supervision-wire.test.mjs.
-  recent       Run three human_recent_events tests and the real-response check in human-recent.test.mjs.
+  all          Run all Rust wire suites and Node checks (default).
+  supervision  Run supervision_stack_api wire tests and supervision-wire.test.mjs.
+  recent       Run human_recent_events wire tests and the real-response check in human-recent.test.mjs.
 
 Requires Node 24, the repository Rust toolchain and an offline Cargo cache.
 The Rust test servers listen on loopback and use synthetic SQLite data.
@@ -78,8 +60,6 @@ function runWire(mode) {
   console.error(`Private wire captures: ${captures}`);
   const env = {
     ...process.env,
-    AIGUARD_FEDERATION_WIRE_DIR: privateDirectory(join(captures, "federation-")),
-    AIGUARD_HUMAN_WORKERS_WIRE_DIR: privateDirectory(join(captures, "human-workers-")),
     AIGUARD_SUPERVISION_WIRE_DIR: privateDirectory(join(captures, "supervision-")),
   };
 

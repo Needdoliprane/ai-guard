@@ -29,8 +29,6 @@ export const OPERATION_FACTS: Readonly<Record<HumanOperation, OperationFacts>> =
     description: "baux, autorités déclarées et réceptions observées" },
   workers_read: { class: "admin_read", resourceAcl: false, label: "Registre des workers du tenant",
     description: "états du contrôle, dernière observation runtime et associations d’autorité" },
-  federation_read: { class: "admin_read", resourceAcl: false, label: "Composition workers et brokers",
-    description: "workers et brokers enregistrés, lus en deux snapshots indépendants" },
   quota_read: { class: "admin_read", resourceAcl: false, label: "Quotas du tenant",
     description: "quotas d’allocation du tenant" },
   usage_read: { class: "admin_read", resourceAcl: false, label: "Usage du tenant",
@@ -85,7 +83,6 @@ export const permissionText: Readonly<Record<OperationPermission, string>> = {
 /** Why a granted operation is or is not served. An unavailable read is never an empty one. */
 export const availabilityText: Readonly<Record<OperationAvailability, string>> = {
   available: "Servi par ce build ; chaque requête est autorisée de nouveau par le contrôle et peut encore être refusée.",
-  migration_required: "La base du tenant attend la migration explicite des droits humains par l’opérateur : aucune requête n’est émise et l’état reste inconnu.",
   profile_unavailable: "Le profil de sources adopté par le contrôle ne fournit pas cette lecture : aucune route historique n’est appelée, rien n’est déduit et l’activité reste inconnue.",
   not_in_this_build: "Ce build ne sert encore aucune route pour cette opération : rien n’est lu, et rien n’est présenté comme vide.",
 };
@@ -129,6 +126,14 @@ export type AdminDestination = keyof typeof ADMIN_DESTINATIONS;
 export function adminDestinationState(context: HumanContext | null, destination: AdminDestination) {
   if (destination === "usage" && can(context, "quota_read")) return "view";
   return combinedDestinationState(context, ADMIN_DESTINATIONS[destination]);
+}
+
+/**
+ * Content and export the context is granted but its source profile does not serve now. The Rust catalogue says so;
+ * the dashboard names the limit instead of a missing grant, and sends nothing.
+ */
+export function unservedEventReads(context: HumanContext | null): { content: boolean; export: boolean } {
+  return { content: grantedUnavailable(context, "events_read_content") !== null, export: grantedUnavailable(context, "events_export") !== null };
 }
 
 /** Four facts the person must be able to tell apart. */

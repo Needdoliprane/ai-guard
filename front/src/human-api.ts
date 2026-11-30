@@ -1,6 +1,6 @@
 import { createSseParser } from "./sse.ts";
-import { HUMAN_FEDERATION_PAGE_BYTES, OWNED_WORKER_PROFILE, HumanContractError, boundedText, humanBrokersUrl, humanWorkersUrl, humanFederationWorkersUrl, humanRecentEventsUrl, humanUrl, object, opaque, parseHumanBrokerPage, parseHumanWorkerPage, parseHumanFederationWorkerPage, parseHumanEventPage, parseHumanIdentity, parseHumanRecentEventPage, parseResourcePage, uuid } from "./human-model.ts";
-import type { HumanContext, HumanEventPage, HumanIdentity, HumanOperation, HumanRecentEventPage, HumanSelection, HumanFederationSelection, Principal, ResourceRef } from "./human-model.ts";
+import { OWNED_WORKER_PROFILE, HumanContractError, boundedText, humanWorkersUrl, humanRecentEventsUrl, humanUrl, object, opaque, parseHumanWorkerPage, parseHumanEventPage, parseHumanIdentity, parseHumanRecentEventPage, parseResourcePage, uuid } from "./human-model.ts";
+import type { HumanContext, HumanEventPage, HumanIdentity, HumanOperation, HumanRecentEventPage, HumanSelection, Principal, ResourceRef } from "./human-model.ts";
 import { humanOwnedBrokersUrl, parseHumanOwnedBrokerPage } from "./human-owned-brokers.ts";
 import { SUMMARY_PAGE_BYTES, humanSummaryUrl, parseHumanSummary, type HumanSummary, type SummaryWindow } from "./summary-model.ts";
 import { ADMIN_PAGE_BYTES, adminUrls, grantChangeBody, membershipChangeBody, parseGrantChangeReceipt, parseHumanConfiguration, parseHumanGrant, parseHumanQuota,
@@ -19,16 +19,6 @@ export class HumanApiError extends Error {
     super(message); this.status = status; this.code = code; this.retryAction = retryAction;
   }
 }
-/**
- * The control did not serve the newest-first read. A gateway that predates the route answers 404 with the
- * ordinary "not found" contract, so the cause is certain only for a read without resource filter (`ambiguous`
- * is false). With a filter, and until this client has seen the route answer, the same 404 may also be a
- * resource this context cannot read: callers fall back to the forward read, which is the authority for that refusal.
- */
-export class HumanRecentUnavailable extends Error {
-  ambiguous: boolean;
-  constructor(ambiguous: boolean) { super("Lecture des événements récents indisponible sur ce contrôle. Mettez à jour gateway et dashboard ensemble."); this.ambiguous = ambiguous; }
-}
 export const HUMAN_EXPORT_LIMITS = Object.freeze({ pages: 25, bytes: 4 * 1024 * 1024, milliseconds: 60000 });
 interface Snapshot { generation: number; context: HumanContext | null; operatorRetry?: boolean }
 interface Handlers {
@@ -38,13 +28,13 @@ interface Handlers {
 }
 const codes = new Set(["authentication_required", "credential_invalid", "credential_expired", "identity_revoked", "context_required",
   "context_invalid", "context_expired", "context_revoked", "permission_denied", "not_found", "invalid_request", "invalid_cursor",
-  "capacity_exhausted", "stream_admission_unavailable", "audit_read_budget_exhausted", "identity_unavailable", "audit_unavailable", "migration_required", "conflict",
+  "capacity_exhausted", "stream_admission_unavailable", "audit_read_budget_exhausted", "identity_unavailable", "audit_unavailable", "conflict",
   // Distinct SendSessionMessage control-plane refusals: unsupported channel, STOP, changed/expired binding, retained
   // delivery uncertainty, and a masking refusal before enqueue. Each stays named, never collapsed into a generic refusal.
   "channel_not_admitted", "session_closed", "binding_changed", "binding_expired", "delivery_unknown", "content_requires_redaction"]);
 const actions = new Set(["authenticate", "select_context", "review_permissions", "reduce_page", "retry", "contact_operator", "close_unused_streams", "reread"]);
 
-/** Separate trust boundary: a local human credential can never fall back to the viewer API. */
+/** Native owned-source human API client. */
 export class HumanApiClient {
   #token: string;
   #fetcher: typeof fetch;
@@ -59,13 +49,11 @@ export class HumanApiClient {
   #credentialExpiry: ReturnType<typeof setTimeout> | undefined;
   #readBudgetStopped = false;
   #operatorReadAllowed = false;
-  /** True once this client received a page from the newest-first route. */
-  #recentServed = false;
   constructor(token: string, handlers: Handlers, fetcher: typeof fetch = fetch) {
     this.#token = token; this.#handlers = handlers; this.#fetcher = fetcher;
   }
   get context() { return this.#context ? structuredClone(this.#context) : null; }
-  get readProfiles() { return this.#identity?.read_profiles ? structuredClone(this.#identity.read_profiles) : undefined; }
+  get readProfiles() { return this.#identity ? structuredClone(this.#identity.read_profiles) : undefined; }
   get readBudgetStopped() { return this.#readBudgetStopped; }
   /** One attempt after the user confirms an operator intervention; no server budget is reset. */
   allowReadAfterOperatorAction() { if (this.#readBudgetStopped) this.#operatorReadAllowed = true; }
@@ -139,8 +127,8 @@ export class HumanApiClient {
   /** `body` makes the request a POST of that JSON text: a delegated change, never a read. */
   async #request(path: string, snapshot: Snapshot, signal?: AbortSignal, stream = false, body?: string): Promise<Response> {
     this.#assert(snapshot);
-    if (!/^\/api\/v1\/human\/(identity|resources|events|export|stream|brokers|workers|summary)(?:\/[0-9a-f-]{36})?(?:\?[^#]*)?$/.test(path) &&
-      !/^\/api\/v1\/human\/federation\/workers(?:\?[^#]*)?$/.test(path) && !/^\/api\/v1\/human\/events\/recent(?:\?[^#]*)?$/.test(path) &&
+    if (!/^\/api\/v1\/human\/(identity|resources|events|export|stream|workers|summary)(?:\/[0-9a-f-]{36})?(?:\?[^#]*)?$/.test(path) &&
+      !/^\/api\/v1\/human\/events\/recent(?:\?[^#]*)?$/.test(path) &&
       !/^\/api\/v1\/human\/owned\/brokers(?:\?[^#]*)?$/.test(path) &&
       !/^\/api\/v1\/human\/admin\/(memberships|quota|usage|configuration|grants)(?:\?[^#]*)?$/.test(path) &&
       !(body !== undefined && /^\/api\/v1\/human\/admin\/memberships\/[0-9a-fA-F-]{36}$/.test(path)) &&
@@ -176,9 +164,9 @@ export class HumanApiClient {
     if (!this.#current(snapshot)) { void response.body?.cancel().catch(() => {}); throw new HumanSuperseded(); }
     const profiles = this.#identity?.read_profiles;
     const ownedWorkers = profiles?.worker_registry === OWNED_WORKER_PROFILE && path.startsWith("/api/v1/human/workers?");
-    const ownedQuotaUsage = profiles !== undefined && body === undefined && /^\/api\/v1\/human\/admin\/(?:quota|usage)(?:\?|$)/.test(path);
+    const ownedQuotaUsage = body === undefined && /^\/api\/v1\/human\/admin\/(?:quota|usage)(?:\?|$)/.test(path);
     if (response.status === 403 && (ownedWorkers || ownedQuotaUsage || path === "/api/v1/human/identity" ||
-        /^\/api\/v1\/human\/(?:federation\/workers|owned\/brokers)(?:\?|$)/.test(path))) {
+        /^\/api\/v1\/human\/owned\/brokers(?:\?|$)/.test(path))) {
       // These reads must retire displayed data as soon as refusal headers arrive.
       // No error body or cancellation acknowledgement may delay that refusal.
       // Other routes keep their existing structured context and stream errors.
@@ -241,7 +229,6 @@ export class HumanApiClient {
       current.membership_revision !== selected.membership_revision || current.tenant_id !== selected.tenant_id ||
       current.organization_scope !== selected.organization_scope || current.mode !== selected.mode ||
       [...current.capabilities].sort().join(",") !== [...selected.capabilities].sort().join(",") ||
-      // The same context can carry a new catalogue (an operator migration changes an availability): its views were built on the old one.
       JSON.stringify(current.operations) !== JSON.stringify(selected.operations) || Date.parse(current.expires_at) <= Date.now())) {
       const error = new HumanApiError(403, "context_revoked", "Les accès ont changé. Choisissez à nouveau un contexte autorisé.", "select_context");
       this.clearContext(); this.#handlers.onContextInvalidated(error, identity);
@@ -274,13 +261,13 @@ export class HumanApiClient {
   }
   async brokers(cursor: string | null = null, signal?: AbortSignal, limit?: number) {
     const snapshot = this.#snapshot(true);
-    const owned = this.#identity?.read_profiles?.broker_registry === "human_broker_registry_owned_v1";
-    const body = await this.#json(await this.#request(owned ? humanOwnedBrokersUrl(cursor, limit) : humanBrokersUrl(cursor, limit), snapshot, signal), snapshot);
-    return this.#finishRead(this.#validatePage(owned ? parseHumanOwnedBrokerPage(body.value) : parseHumanBrokerPage(body.value), snapshot), snapshot, signal);
+    this.#served(snapshot, "brokers_read");
+    const body = await this.#json(await this.#request(humanOwnedBrokersUrl(cursor, limit), snapshot, signal), snapshot);
+    return this.#finishRead(this.#validatePage(parseHumanOwnedBrokerPage(body.value), snapshot), snapshot, signal);
   }
   /**
-   * A read the selected context's catalogue announces as not served (source profile, store marker or build) is refused
-   * here, before any request, whatever its permission: no historical route is substituted. A permission is never
+   * A read the selected context's catalogue announces as not served (source profile or build) is refused here,
+   * before any request, whatever its permission: no historical route is substituted. A permission is never
    * decided here; a served read goes to the control, which authorizes it.
    */
   #served(snapshot: Snapshot, operation: HumanOperation) {
@@ -430,35 +417,19 @@ export class HumanApiClient {
     const body = await this.#json(await this.#request(sessionMessageUrls.receipt(operationId), snapshot, signal), snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parseSessionMessageReceipt(body.value, { operationId }), snapshot, signal);
   }
-  async federationWorkers(selection: HumanFederationSelection = {}, signal?: AbortSignal) {
-    const snapshot = this.#snapshot(true);
-    this.#served(snapshot, "federation_read");
-    const body = await this.#json(await this.#request(humanFederationWorkersUrl(selection), snapshot, signal), snapshot, HUMAN_FEDERATION_PAGE_BYTES);
-    const page = parseHumanFederationWorkerPage(body.value);
-    this.#validatePage(page.workers, snapshot); this.#validatePage(page.brokers, snapshot);
-    return this.#finishRead(page, snapshot, signal);
-  }
   async events(selection: HumanSelection, signal?: AbortSignal): Promise<HumanEventPage> {
     const snapshot = this.#snapshot(true);
     const body = await this.#json(await this.#request(humanUrl("events", selection), snapshot, signal), snapshot);
     const page = this.#validateEventPage(parseHumanEventPage(body.value), snapshot, selection);
     return this.#finishRead(page, snapshot, signal);
   }
-  /** Newest authorized events first. The first page carries the position from which `listen` continues without replay. */
+  /** Newest authorized events first. The first page carries the sealed `live_cursor` from which `listen` continues without replay. */
   async recentEvents(selection: HumanSelection, signal?: AbortSignal): Promise<HumanRecentEventPage> {
     const snapshot = this.#snapshot(true);
-    let response: Response;
-    try { response = await this.#request(humanRecentEventsUrl(selection), snapshot, signal); }
-    catch (error) {
-      if (error instanceof HumanApiError && error.status === 404 && (!selection.resource || !this.#recentServed))
-        throw new HumanRecentUnavailable(!!selection.resource);
-      throw error;
-    }
+    const response = await this.#request(humanRecentEventsUrl(selection), snapshot, signal);
     const body = await this.#json(response, snapshot);
     const page = this.#validateEventPage(parseHumanRecentEventPage(body.value, selection.cursor == null), snapshot, selection);
-    this.#finishRead(page, snapshot, signal);
-    this.#recentServed = true;
-    return page;
+    return this.#finishRead(page, snapshot, signal);
   }
   async event(id: string, view: HumanSelection["view"], signal?: AbortSignal) {
     if (!uuid(id)) throw new HumanContractError();
@@ -500,7 +471,6 @@ export class HumanApiClient {
   /** `onPage` also receives the position after its batch: a caller whose stream was refused for a while can restart exactly there. */
   async listen(selection: HumanSelection, signal: AbortSignal, onPage: (page: HumanEventPage, position: string) => void,
     onStatus: (status: "connecting" | "live" | "retrying" | "closed") => void): Promise<void> {
-    // Without a start position the control replays the authorized history from its beginning.
     const snapshot = this.#snapshot(true); let cursor: string | null = selection.cursor ?? null; let attempt = 0;
     const cancel = AbortSignal.any([this.#lifetime.signal, this.#scope.signal, signal]);
     while (!cancel.aborted && this.#current(snapshot)) {
@@ -515,8 +485,11 @@ export class HumanApiClient {
           if (new TextEncoder().encode(message.data).byteLength > 256 * 1024) throw new HumanContractError();
           if (message.event === "error") {
             const value = this.#parseText(message.data);
-            const code = object(value) && object(value.error) ? value.error.code : "identity_unavailable";
-            this.#reject(this.#parseError(value, ["authentication_required", "credential_invalid", "credential_expired", "identity_revoked"].includes(String(code)) ? 401 : 403));
+            const code = object(value) && object(value.error) ? String(value.error.code) : "identity_unavailable";
+            const status = ["authentication_required", "credential_invalid", "credential_expired", "identity_revoked"].includes(code)
+              ? 401
+              : code === "audit_read_budget_exhausted" ? 429 : 403;
+            this.#reject(this.#parseError(value, status));
           }
           if (message.event !== "human_audit") return;
           const page = this.#validateEventPage(parseHumanEventPage(this.#parseText(message.data), false, "stream"), snapshot, selection);

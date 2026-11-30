@@ -404,6 +404,7 @@ async fn each_section_follows_the_capabilities_of_the_context() {
     assert_eq!(status(&workers_only, "brokers"), "not_granted");
     assert_eq!(status(&workers_only, "resources"), "not_granted");
     assert_eq!(status(&workers_only, "decisions"), "not_granted");
+    assert_eq!(status(&workers_only, "memberships"), "not_granted");
 
     let brokers_only = summary(&stack, "brokers_only_a", "administration", "24h").await;
     assert_eq!(status(&brokers_only, "brokers"), "ready");
@@ -420,7 +421,14 @@ async fn each_section_follows_the_capabilities_of_the_context() {
         personal.body["sections"]["resources"]["coverage"],
         "authorized_selection"
     );
-    for section in ["workers", "brokers", "quota", "usage", "attention"] {
+    for section in [
+        "workers",
+        "brokers",
+        "quota",
+        "usage",
+        "attention",
+        "memberships",
+    ] {
         assert_eq!(status(&personal, section), "not_granted", "{section}");
     }
 }

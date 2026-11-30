@@ -1,6 +1,3 @@
-import { isAuditEvent } from "./model.ts";
-import type { AuditEvent } from "./types.ts";
-
 export interface SseMessage {
   event: string;
   data: string;
@@ -71,38 +68,4 @@ export function createSseParser(
         throw new Error("Événement temps réel trop volumineux.");
     },
   };
-}
-
-export async function consumeAuditStream(
-  body: ReadableStream<Uint8Array>,
-  cursor: number,
-  onEvent: (event: AuditEvent) => void,
-): Promise<number> {
-  const decoder = new TextDecoder();
-  const parser = createSseParser((message) => {
-    if (message.event !== "audit") return;
-    let value: unknown;
-    try {
-      value = JSON.parse(message.data);
-    } catch {
-      return;
-    }
-    if (!isAuditEvent(value) || value.seq <= cursor) return;
-    onEvent(value);
-    cursor = value.seq;
-  });
-  const reader = body.getReader();
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) {
-        parser.feed(decoder.decode());
-        break;
-      }
-      parser.feed(decoder.decode(value, { stream: true }));
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return cursor;
 }

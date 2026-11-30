@@ -2,9 +2,10 @@
 // named client, except the last tests which drive the real HumanApiClient over a recorded fetch.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HumanApiClient, HumanApiError, HumanRecentUnavailable, HumanSuperseded } from "../src/human-api.ts";
+import { HumanApiClient, HumanApiError, HumanSuperseded } from "../src/human-api.ts";
 import { catalogue, identity, organization, tenantScope } from "./human-fixtures.mjs";
-import { adminContext, broker, brokerId, contextId, eventOf, eventsPage, fleetPage, fleetWorker, personalContext, recentPage, registered, resourcesPage, sessionId, sessionResource, workerId, workersPage, brokersPage } from "./supervision-fixtures.mjs";
+import { ownedBrokerPage } from "./owned-brokers-fixture.mjs";
+import { adminContext, broker, brokerId, brokersPage, contextId, eventOf, fleetWorker, personalContext, recentPage, registered, resourcesPage, sessionId, sessionResource, workerId, workersPage } from "./supervision-fixtures.mjs";
 
 const module = await import("../src/supervision-store.ts").catch((error) => {
   if (error?.code === "ERR_MODULE_NOT_FOUND") return {};
@@ -25,15 +26,13 @@ const brokers = () => [broker({ broker_id: brokerId(1) }), broker({ broker_id: b
 /** Read double: every call is recorded with its arguments and abort signal. */
 function reads(handlers) {
   const calls = [];
-  // Unless a test provides it, the control is an older one without the newest-first read.
-  handlers = { recentEvents: async () => { throw new HumanRecentUnavailable(true); }, ...handlers };
   const call = (name) => async (...args) => {
     const signal = args.find((value) => value instanceof AbortSignal); calls.push({ name, args, signal });
     if (!handlers[name]) throw new Error(`unexpected ${name} read`);
     return handlers[name](...args);
   };
-  return { calls, readBudgetStopped: false, federationWorkers: call("federationWorkers"), workers: call("workers"), brokers: call("brokers"),
-    resources: call("resources"), events: call("events"), recentEvents: call("recentEvents") };
+  return { calls, readBudgetStopped: false, workers: call("workers"), brokers: call("brokers"),
+    resources: call("resources"), recentEvents: call("recentEvents") };
 }
 function open(handlers, context = adminContext()) {
   const time = clock(); const source = reads(handlers); let changes = 0; let doubts = 0;
@@ -42,18 +41,20 @@ function open(handlers, context = adminContext()) {
 }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const standard = () => ({
-  federationWorkers: async () => fleetPage(range(1, 3, () => ({ launch_broker: registered(brokerId(1)) })), brokers()),
+  workers: async () => workersPage(range(1, 3, () => ({ launch_broker: registered(brokerId(1)) }))),
+  brokers: async () => brokersPage(brokers()),
   resources: async () => resourcesPage([sessionResource(1), sessionResource(2)]),
 });
 const ids = (store) => store.state.workers.value?.items.map((item) => item.worker_id) ?? [];
 
-test("l’ouverture lit une composition et les ressources, puis publie des sources datées", async () => {
+test("l’ouverture lit workers, brokers et ressources en séquence, puis publie des sources datées", async () => {
   present();
   const { store, source, time } = open(standard());
   assert.equal(store.state.workers.phase, "idle");
   await store.open();
-  assert.deepEqual(source.calls.map((call) => call.name).sort(), ["federationWorkers", "resources"]);
-  assert.deepEqual(source.calls.find((call) => call.name === "federationWorkers").args[0], { workerLimit: 100, brokerLimit: 100, workerCursor: null });
+  assert.deepEqual(source.calls.map((call) => call.name), ["workers", "brokers", "resources"]);
+  assert.deepEqual(source.calls.find((call) => call.name === "workers").args.filter((value) => !(value instanceof AbortSignal)), [null, 100]);
+  assert.deepEqual(source.calls.find((call) => call.name === "brokers").args.filter((value) => !(value instanceof AbortSignal)), [null, 100]);
   assert.deepEqual(source.calls.find((call) => call.name === "resources").args.filter((value) => !(value instanceof AbortSignal)), [null, 100]);
   for (const key of ["workers", "brokers", "resources"]) {
     assert.equal(store.state[key].phase, "ready"); assert.equal(store.state[key].loadedAt, time.now());
@@ -69,14 +70,18 @@ test("l’ouverture lit une composition et les ressources, puis publie des sourc
 
 test("une réponse tardive après fermeture ne repeuple rien", async () => {
   present();
-  const held = deferred(); const heldResources = deferred();
-  const { store, source, changes } = open({ federationWorkers: () => held.promise, resources: () => heldResources.promise });
+  const held = deferred();
+  const { store, source, changes } = open({
+    workers: () => held.promise,
+    brokers: async () => brokersPage(brokers()),
+    resources: async () => resourcesPage([sessionResource(1)]),
+  });
   const opening = store.open();
   assert.equal(store.state.workers.phase, "loading");
   store.close();
   const after = changes();
   assert.ok(source.calls.every((call) => call.signal.aborted), "la fermeture annule les lectures en vol");
-  held.resolve(fleetPage(range(1, 3), brokers())); heldResources.resolve(resourcesPage([sessionResource(1)]));
+  held.resolve(workersPage(range(1, 3)));
   await opening;
   assert.equal(store.state.workers.value, null); assert.equal(store.state.brokers.value, null); assert.equal(store.state.resources.value, null);
   assert.equal(store.state.closed, true);
@@ -87,13 +92,17 @@ test("403 retire la fenêtre et les détails ; une erreur serveur conserve la de
   present();
   let mode = "ok";
   const { store, time } = open({
-    federationWorkers: async () => {
+    workers: async () => {
       if (mode === "down") throw new HumanApiError(503, "audit_unavailable", "The required audit store is unavailable.", "retry");
       if (mode === "denied") throw new HumanApiError(403, "permission_denied", "Consultation refusée par le contrôle (HTTP 403).", "review_permissions");
-      return fleetPage(range(1, 3), brokers());
+      return workersPage(range(1, 3));
+    },
+    brokers: async () => {
+      if (mode === "down") throw new HumanApiError(503, "audit_unavailable", "The required audit store is unavailable.", "retry");
+      return brokersPage(brokers());
     },
     resources: async () => resourcesPage([sessionResource(1)]),
-    events: async () => eventsPage([eventOf(1, { kind: "session", resource_id: sessionId(1) })]),
+    recentEvents: async () => recentPage([eventOf(1, { kind: "session", resource_id: sessionId(1) })]),
   });
   await store.open(); const loadedAt = store.state.workers.loadedAt;
   await store.readSessionEvents(sessionId(1));
@@ -111,12 +120,13 @@ test("403 retire la fenêtre et les détails ; une erreur serveur conserve la de
   store.close();
 });
 
-test("un 403 de la lecture composée arrive sans motif : toutes les sources sont retirées et l’hôte relit les accès une fois", async () => {
+test("un 403 des registres possédés arrive sans motif : toutes les sources sont retirées et l’hôte relit les accès une fois", async () => {
   present();
   let denied = false;
   const refusal = () => new HumanApiError(403, "permission_denied", "Consultation refusée par le contrôle (HTTP 403).", "review_permissions");
   const { store, source, time, doubts } = open({
-    federationWorkers: async () => { if (denied) throw refusal(); return fleetPage(range(1, 3), brokers()); },
+    workers: async () => { if (denied) throw refusal(); return workersPage(range(1, 3)); },
+    brokers: async () => brokersPage(brokers()),
     resources: async () => resourcesPage([sessionResource(1)]),
     recentEvents: async () => recentPage([eventOf(1, { kind: "session", resource_id: sessionId(1) })]),
   });
@@ -125,7 +135,7 @@ test("un 403 de la lecture composée arrive sans motif : toutes les sources sont
   assert.equal(store.state.resources.value.items.length, 1); assert.equal(store.state.session.phase, "ready");
   // The automatic cycle reads the fleet only: nobody clicked, and the resources are not read again.
   denied = true; time.advance(30000); time.fire(); await tick();
-  assert.equal(count("federationWorkers"), 2); assert.equal(count("resources"), 1);
+  assert.equal(count("workers"), 2); assert.equal(count("resources"), 1);
   assert.equal(store.state.workers.phase, "forbidden"); assert.equal(store.state.brokers.phase, "forbidden");
   assert.equal(store.state.resources.value, null, "les ressources lues sous ce contexte ne restent pas affichées");
   assert.equal(store.state.resources.phase, "error"); assert.equal(store.state.resources.error.kind, "withdrawn");
@@ -134,10 +144,10 @@ test("un 403 de la lecture composée arrive sans motif : toutes les sources sont
   assert.equal(doubts(), 1, "une seule relecture des accès est demandée à l’hôte");
   assert.equal(store.state.autoPaused, "forbidden"); assert.equal(time.timers.size, 0, "aucune minuterie après un refus");
   time.fire(); await tick();
-  assert.equal(count("federationWorkers"), 2, "aucune relance automatique d’une source interdite");
+  assert.equal(count("workers"), 2, "aucune relance automatique d’une source interdite");
   // The host confirmed the context: an explicit refresh reads the resources again and leaves the refused registries alone.
   await store.refresh(false);
-  assert.equal(count("federationWorkers"), 2); assert.equal(count("resources"), 2);
+  assert.equal(count("workers"), 2); assert.equal(count("resources"), 2);
   assert.equal(store.state.resources.phase, "ready"); assert.equal(store.state.resources.error, null);
   assert.equal(doubts(), 1);
   store.close();
@@ -145,7 +155,8 @@ test("un 403 de la lecture composée arrive sans motif : toutes les sources sont
   // The same unexplained refusal while loading one more page.
   let page = 0;
   const more = open({
-    federationWorkers: async ({ workerCursor }) => { if (workerCursor && ++page) throw refusal(); return fleetPage(range(1, 100), brokers(), { has_more: true, next_cursor: "cursor-1" }); },
+    workers: async (cursor) => { if (cursor && ++page) throw refusal(); return workersPage(range(1, 100), { has_more: true, next_cursor: "cursor-1" }); },
+    brokers: async () => brokersPage(brokers()),
     resources: async () => resourcesPage([sessionResource(1)]),
   });
   await more.store.open(); await more.store.loadMoreWorkers();
@@ -154,11 +165,11 @@ test("un 403 de la lecture composée arrive sans motif : toutes les sources sont
   more.store.close();
 });
 
-test("un refus motivé d’un registre non composé retire cette source seule et arrête son cycle automatique", async () => {
+test("un 403 sur un contexte workers seul retire aussi les ressources et demande une relecture des accès", async () => {
   present();
   let denied = false;
   const { store, source, time, doubts } = open({
-    workers: async () => { if (denied) throw new HumanApiError(403, "permission_denied", "Refus permission_denied", "review_permissions"); return workersPage(range(1, 3)); },
+    workers: async () => { if (denied) throw new HumanApiError(403, "permission_denied", "Consultation refusée par le contrôle (HTTP 403).", "review_permissions"); return workersPage(range(1, 3)); },
     resources: async () => resourcesPage([sessionResource(1)]),
   }, adminContext(["read_worker_registry", "read_tenant_metadata"], { operations: catalogue({ workers_read: tenantScope, quota_read: tenantScope, usage_read: tenantScope,
     summary_read: tenantScope, resources_read: organization, events_read_metadata: organization, events_stream: organization }) }));
@@ -166,9 +177,8 @@ test("un refus motivé d’un registre non composé retire cette source seule et
   await store.open(); assert.equal(time.timers.size, 1);
   denied = true; await store.refresh(false);
   assert.equal(store.state.workers.phase, "forbidden"); assert.equal(store.state.workers.value, null);
-  assert.equal(store.state.resources.phase, "ready", "le refus motivé d’un registre ne retire pas une autre source autorisée");
-  assert.equal(store.state.resources.value.items.length, 1);
-  assert.equal(doubts(), 0, "le motif a été lu : aucune relecture des accès n’est demandée");
+  assert.equal(store.state.resources.value, null); assert.equal(store.state.resources.error.kind, "withdrawn");
+  assert.equal(doubts(), 1);
   assert.equal(store.state.autoPaused, "forbidden"); assert.equal(time.timers.size, 0);
   const reads = count("workers"); time.fire(); await tick();
   assert.equal(count("workers"), reads, "aucune relance automatique d’une source interdite"); assert.equal(time.timers.size, 0);
@@ -192,9 +202,9 @@ test("une suspension ne se verrouille pas : une action explicite onglet visible 
   // hidden -> visible -> hidden again while the host revalidates: its resume() lands on a hidden tab.
   time.hide(); store.suspend(); store.resume();
   assert.equal(store.state.autoPaused, "hidden"); assert.equal(time.timers.size, 0);
-  const reads = count("federationWorkers");
-  time.show(); store.resume(); await tick();
-  assert.equal(count("federationWorkers"), reads + 1, "le retour suivant relit la flotte");
+  const reads = count("workers");
+  time.show(); store.resume(); await tick(); await tick();
+  assert.equal(count("workers"), reads + 1, "le retour suivant relit la flotte");
   assert.equal(store.state.autoPaused, ""); assert.equal(time.timers.size, 1);
   store.close();
 });
@@ -202,14 +212,14 @@ test("une suspension ne se verrouille pas : une action explicite onglet visible 
 test("de retour au premier plan, la vue ne dit plus « onglet masqué » pendant la lecture qui reprend", async () => {
   present();
   let gate = null;
-  const { store, time } = open({ ...standard(), federationWorkers: async () => { if (gate) await gate.promise; return standard().federationWorkers(); } });
+  const { store, time } = open({ ...standard(), workers: async () => { if (gate) await gate.promise; return standard().workers(); } });
   await store.open();
   // The host resumes the view: the fleet read it starts may last, and the tab is visible meanwhile.
   time.hide(); store.suspend(); assert.equal(store.state.autoPaused, "hidden");
   gate = deferred(); time.show(); store.resume(); await tick();
   assert.equal(store.state.workers.busy, true, "précondition : la lecture de reprise est en vol");
   assert.equal(store.state.autoPaused, "", "une reprise onglet visible ne laisse pas « onglet masqué » affiché pendant sa lecture");
-  gate.resolve(); for (let turn = 0; turn < 20 && store.state.workers.busy; turn++) await tick();
+  gate.resolve(); for (let turn = 0; turn < 20 && (store.state.workers.busy || store.state.brokers.busy); turn++) await tick();
   assert.equal(store.state.autoPaused, ""); assert.equal(time.timers.size, 1);
   // The same for an explicit refresh that the person asks for before the host resumed the view.
   time.hide(); store.suspend(); assert.equal(store.state.autoPaused, "hidden");
@@ -242,7 +252,8 @@ test("un contexte sans registre n’annonce aucun refus : rien n’est relu auto
 test("charger une page de plus ne rajeunit pas les lignes déjà lues", async () => {
   present();
   const { store, time } = open({
-    federationWorkers: async ({ workerCursor }) => workerCursor ? fleetPage(range(101, 20), brokers()) : fleetPage(range(1, 100), brokers(), { has_more: true, next_cursor: "cursor-1" }),
+    workers: async (cursor) => cursor ? workersPage(range(101, 20)) : workersPage(range(1, 100), { has_more: true, next_cursor: "cursor-1" }),
+    brokers: async () => brokersPage(brokers()),
     resources: async (cursor) => cursor ? resourcesPage([sessionResource(2)]) : resourcesPage([sessionResource(1)], { has_more: true, next_cursor: "resources-1" }),
   });
   await store.open(); const first = time.now();
@@ -262,12 +273,13 @@ test("l’actualisation publie la fenêtre en bloc ou conserve l’ancienne, jam
   present();
   let generation = 1; let failSecond = false;
   const { store } = open({
-    federationWorkers: async ({ workerCursor }) => {
+    workers: async (cursor) => {
       const base = generation * 1000;
-      if (!workerCursor) return fleetPage(range(base + 1, 100), brokers(), { has_more: true, next_cursor: `cursor-${generation}` });
+      if (!cursor) return workersPage(range(base + 1, 100), { has_more: true, next_cursor: `cursor-${generation}` });
       if (failSecond) throw new HumanApiError(503, "audit_unavailable", "The required audit store is unavailable.", "retry");
-      return fleetPage(range(base + 101, 20), brokers());
+      return workersPage(range(base + 101, 20));
     },
+    brokers: async () => brokersPage(brokers()),
     resources: async () => resourcesPage([]),
   });
   await store.open();
@@ -288,17 +300,18 @@ test("l’actualisation publie la fenêtre en bloc ou conserve l’ancienne, jam
 test("charger plus ajoute une page sans doublon, borne la fenêtre à cinq pages et suspend l’actualisation automatique", async () => {
   present();
   const { store, source, time } = open({
-    federationWorkers: async ({ workerCursor }) => {
-      const page = workerCursor ? Number(workerCursor.split("-")[1]) : 0;
+    workers: async (cursor) => {
+      const page = cursor ? Number(cursor.split("-")[1]) : 0;
       // The first row of each later page repeats the last row of the previous one.
-      return fleetPage(range(page * 100 + (page ? 0 : 1), 100), brokers(), { has_more: true, next_cursor: `cursor-${page + 1}` });
+      return workersPage(range(page * 100 + (page ? 0 : 1), 100), { has_more: true, next_cursor: `cursor-${page + 1}` });
     },
+    brokers: async () => brokersPage(brokers()),
     resources: async () => resourcesPage([]),
   });
   await store.open();
   for (let page = 2; page <= 6; page++) await store.loadMoreWorkers();
   assert.equal(store.state.workers.value.pages, 5, "la fenêtre est bornée à cinq pages");
-  assert.equal(source.calls.filter((call) => call.name === "federationWorkers").length, 5, "aucune sixième page n’est demandée");
+  assert.equal(source.calls.filter((call) => call.name === "workers").length, 5, "aucune sixième page n’est demandée");
   assert.equal(new Set(ids(store)).size, ids(store).length, "aucune ligne en double");
   assert.equal(store.state.workers.value.capped, true);
   assert.equal(store.state.autoPaused, "window", "au-delà de deux pages l’actualisation devient manuelle");
@@ -311,17 +324,17 @@ test("l’actualisation automatique ne relit que la flotte et s’arrête onglet
   const { store, source, time } = open(standard());
   await store.open();
   const count = (name) => source.calls.filter((call) => call.name === name).length;
-  time.advance(30000); time.fire(); await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(count("federationWorkers"), 2); assert.equal(count("resources"), 1, "les ressources ne sont relues que sur action explicite");
+  time.advance(30000); time.fire(); await tick(); await tick();
+  assert.equal(count("workers"), 2); assert.equal(count("brokers"), 2); assert.equal(count("resources"), 1, "les ressources ne sont relues que sur action explicite");
   assert.equal(time.timers.size, 1, "le cycle suivant est armé après la lecture");
   store.suspend();
   assert.equal(time.timers.size, 0); assert.equal(store.state.autoPaused, "hidden");
   await store.refresh(true);
-  assert.equal(count("federationWorkers"), 2, "aucune lecture automatique onglet caché");
-  store.resume(); await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(count("federationWorkers"), 3, "le retour au premier plan relit la flotte une fois");
-  source.readBudgetStopped = true; time.fire(); await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(count("federationWorkers"), 3, "aucune lecture automatique après arrêt du budget durable");
+  assert.equal(count("workers"), 2, "aucune lecture automatique onglet caché");
+  store.resume(); await tick(); await tick();
+  assert.equal(count("workers"), 3, "le retour au premier plan relit la flotte une fois");
+  source.readBudgetStopped = true; time.fire(); await tick();
+  assert.equal(count("workers"), 3, "aucune lecture automatique après arrêt du budget durable");
   assert.equal(store.state.autoPaused, "budget"); assert.equal(time.timers.size, 0);
   store.setCadence(0);
   assert.equal(store.state.cadence, 0); assert.equal(time.timers.size, 0, "le mode manuel n’arme aucune minuterie");
@@ -332,9 +345,9 @@ test("l’actualisation automatique ne relit que la flotte et s’arrête onglet
 test("un cycle automatique ne démarre jamais tant que le précédent est en vol : des réponses plus lentes que la période n’accumulent aucune lecture", async () => {
   present();
   let gate = null;
-  const { store, source, time } = open({ ...standard(), federationWorkers: async () => { if (gate) await gate.promise; return standard().federationWorkers(); } });
-  const fleet = () => source.calls.filter((call) => call.name === "federationWorkers").length;
-  const periods = async (count) => { for (let period = 0; period < count; period++) { time.advance(30000); time.fire(); await tick(); } };
+  const { store, source, time } = open({ ...standard(), workers: async () => { if (gate) await gate.promise; return standard().workers(); } });
+  const fleet = () => source.calls.filter((call) => call.name === "workers").length;
+  const periods = async (count) => { for (let period = 0; period < count; period++) { time.advance(30000); time.fire(); await tick(); await tick(); } };
   await store.open();
   assert.equal(fleet(), 1); assert.equal(time.timers.size, 1);
   // The cycle starts and the control takes longer than several periods to answer.
@@ -343,9 +356,6 @@ test("un cycle automatique ne démarre jamais tant que le précédent est en vol
   assert.equal(time.timers.size, 0, "aucune minuterie n’est armée pendant la lecture : le cycle suivant ne peut pas partir de lui-même");
   await periods(5);
   assert.equal(fleet(), 2, "cinq périodes écoulées pendant la lecture n’émettent aucune autre lecture");
-  // Whatever asks for the fleet meanwhile reads nothing more: a stray cycle, a return to the tab, another
-  // period, an explicit refresh. Some of them arm a timer; the cycle it starts finds the read in flight.
-  // None of these calls is awaited here: a read they would wrongly start would wait for the same answer.
   void store.refresh(true); await tick();
   time.hide(); store.suspend(); time.show(); store.resume(); await tick();
   store.setCadence(120000); store.setCadence(30000);
@@ -356,7 +366,7 @@ test("un cycle automatique ne démarre jamais tant que le précédent est en vol
   assert.equal(fleet(), 2, "une seule lecture de flotte reste en vol, quoi qu’il soit demandé entre-temps");
   assert.equal(store.state.workers.busy, true);
   // The answer arrives: one timer, one period after the end of that read, then exactly one new read.
-  gate.resolve(); await explicit; for (let turn = 0; turn < 20 && store.state.workers.busy; turn++) await tick();
+  gate.resolve(); await explicit; for (let turn = 0; turn < 20 && (store.state.workers.busy || store.state.brokers.busy); turn++) await tick();
   assert.equal(fleet(), 2, "la réponse tardive ne déclenche aucune lecture de rattrapage");
   assert.equal(time.timers.size, 1, "une seule minuterie après la fin de la lecture");
   assert.equal([...time.timers.values()][0].ms, 30000, "le cycle suivant part une période après la fin du précédent");
@@ -378,7 +388,6 @@ test("la fermeture annule lectures, détails et minuteries et vide l’état", a
   assert.ok(source.calls.every((call) => call.signal.aborted));
   heldEvents.reject(new HumanSuperseded()); await detail;
   assert.equal(store.state.workers.value, null); assert.equal(store.state.session, null);
-  assert.equal(source.calls.some((call) => call.name === "events"), false, "aucun repli n’est lu après la fermeture");
   const calls = source.calls.length;
   await store.refresh(false); await store.loadMoreWorkers(); await store.readSessionEvents(sessionId(1));
   assert.equal(source.calls.length, calls, "un store fermé n’émet plus aucune lecture");
@@ -411,14 +420,14 @@ test("un contexte brokers seuls n’émet ni lecture de workers, ni ressources, 
 test("un refus de session reste local au détail et ne purge pas la flotte", async () => {
   present();
   let refusal = new HumanApiError(404, "not_found", "The requested resource is unavailable.", "review_permissions");
-  const { store, source } = open({ ...standard(), events: async () => { throw refusal; } });
+  const { store, source } = open({ ...standard(), recentEvents: async () => { throw refusal; } });
   await store.open();
   await store.readSessionEvents(sessionId(9));
   assert.equal(store.state.session.phase, "refused");
   assert.match(store.state.session.message, /Aucune ressource autorisée de ce contexte ne correspond/);
   assert.deepEqual(ids(store).length, 3, "la flotte reste intacte");
   assert.equal(store.state.workers.stale, false);
-  const selection = source.calls.find((call) => call.name === "events").args[0];
+  const selection = source.calls.find((call) => call.name === "recentEvents").args[0];
   assert.deepEqual(selection, { view: "metadata", limit: 25, resource: { kind: "session", resource_id: sessionId(9) } });
   refusal = new HumanApiError(403, "permission_denied", "Refus permission_denied", "review_permissions");
   await store.readSessionEvents(sessionId(9));
@@ -431,7 +440,7 @@ test("un refus de session reste local au détail et ne purge pas la flotte", asy
   store.close();
 });
 
-test("les événements d’une session sont lus les plus récents d’abord lorsque le contrôle sert cette lecture", async () => {
+test("les événements d’une session sont lus du plus récent au plus ancien", async () => {
   present();
   let outcome = () => recentPage([eventOf(3, { kind: "session", resource_id: sessionId(1) }), eventOf(2, { kind: "session", resource_id: sessionId(1) })], { has_more: true, next_cursor: "older-opaque" });
   const { store, source } = open({ ...standard(), recentEvents: async () => outcome() });
@@ -439,18 +448,10 @@ test("les événements d’une session sont lus les plus récents d’abord lors
   assert.equal(store.state.session.phase, "ready"); assert.equal(store.state.session.order, "newest_first");
   assert.equal(store.state.session.page.items.length, 2); assert.equal(store.state.session.page.has_more, true);
   assert.deepEqual(source.calls.find((call) => call.name === "recentEvents").args[0], { view: "metadata", limit: 25, resource: { kind: "session", resource_id: sessionId(1) } });
-  assert.equal(source.calls.some((call) => call.name === "events"), false, "aucune seconde lecture lorsque la lecture récente répond");
-  // Once the route is known, its not-found is the refusal of this resource: no fallback read.
   outcome = () => { throw new HumanApiError(404, "not_found", "The requested resource is unavailable.", "review_permissions"); };
   await store.readSessionEvents(sessionId(9));
-  assert.equal(store.state.session.phase, "refused"); assert.equal(source.calls.some((call) => call.name === "events"), false);
+  assert.equal(store.state.session.phase, "refused");
   store.close();
-  // An older control: the forward read answers, and the detail says in which order.
-  const older = open({ ...standard(), events: async () => eventsPage([eventOf(1, { kind: "session", resource_id: sessionId(1) })]) });
-  await older.store.open(); await older.store.readSessionEvents(sessionId(1));
-  assert.equal(older.store.state.session.phase, "ready"); assert.equal(older.store.state.session.order, "oldest_first");
-  assert.deepEqual(older.source.calls.filter((call) => ["recentEvents", "events"].includes(call.name)).map((call) => call.name), ["recentEvents", "events"]);
-  older.store.close();
 });
 
 test("le résultat d’une lecture d’événements de session s’annonce en une phrase, sans événement ni reçu", async () => {
@@ -473,11 +474,6 @@ test("le résultat d’une lecture d’événements de session s’annonce en un
   assert.equal(module.sessionAnnouncement(store.state.session), store.state.session.message);
   assert.match(module.sessionAnnouncement(store.state.session), /^Aucune ressource autorisée de ce contexte ne correspond/);
   store.close();
-  // An older control answers through the forward read: the sentence says that order.
-  const older = open({ ...standard(), events: async () => eventsPage([eventOf(1, ref)]) });
-  await older.store.open(); await older.store.readSessionEvents(sessionId(1));
-  assert.equal(module.sessionAnnouncement(older.store.state.session), "1 événement(s) reçus pour cette session, du plus ancien au plus récent.");
-  older.store.close();
 });
 
 test("un contexte devenu invalide ou expiré côté serveur retire toutes les données sans les marquer interdites", async () => {
@@ -485,10 +481,11 @@ test("un contexte devenu invalide ou expiré côté serveur retire toutes les do
   for (const code of ["context_invalid", "context_expired", "context_revoked"]) {
     let failing = false;
     const { store, time } = open({
-      federationWorkers: async () => {
+      workers: async () => {
         if (failing) throw new HumanApiError(403, code, `Refus ${code}`, "select_context");
-        return fleetPage(range(1, 3), brokers());
+        return workersPage(range(1, 3));
       },
+      brokers: async () => brokersPage(brokers()),
       resources: async () => resourcesPage([sessionResource(1)]),
     });
     await store.open(); failing = true; await store.refresh(false);
@@ -510,7 +507,11 @@ test("saturation temporaire, action opérateur, contrat et panne réseau restent
     [new DOMException("The operation timed out.", "TimeoutError"), "unreachable"],
   ];
   for (const [error, kind] of cases) {
-    const { store } = open({ federationWorkers: async () => { throw error; }, resources: async () => resourcesPage([]) });
+    const { store } = open({
+      workers: async () => { throw error; },
+      brokers: async () => brokersPage(brokers()),
+      resources: async () => resourcesPage([]),
+    });
     await store.open();
     assert.equal(store.state.workers.phase, "error"); assert.equal(store.state.workers.value, null, "aucune ligne inventée après un échec initial");
     assert.equal(store.state.workers.error.kind, kind, String(error.code ?? error.name));
@@ -519,7 +520,7 @@ test("saturation temporaire, action opérateur, contrat et panne réseau restent
   }
 });
 
-// The two tests below use the real named client: URLs, context header and refusal handling are the product's.
+// The three tests below use the real named client: URLs, context header and refusal handling are the product's.
 function client(responder) {
   const requests = []; const invalidated = [];
   const api = new HumanApiClient("fixture-human-secret-123456789", { onAuthentication: () => {}, onContextInvalidated: (error) => invalidated.push(error.code) },
@@ -528,18 +529,27 @@ function client(responder) {
 }
 const supervisionIdentity = (context) => ({ ...identity(), contexts: [context] });
 
-test("par le client nominatif réel, la vue demande une composition de 100 lignes et 100 ressources dans son contexte", async () => {
+test("par le client nominatif réel, la vue demande workers, brokers possédés et ressources de 100 lignes dans son contexte", async () => {
   present();
   const context = adminContext();
-  const { api, requests } = client((path) => Response.json(path.endsWith("/identity") ? supervisionIdentity(context) :
-    path.includes("/federation/workers") ? fleetPage(range(1, 2), brokers()) : resourcesPage([sessionResource(1)])));
+  const { api, requests } = client((path) => Response.json(
+    path.endsWith("/identity") ? supervisionIdentity(context)
+      : path.startsWith("/api/v1/human/workers?") ? workersPage(range(1, 2))
+        : path.startsWith("/api/v1/human/owned/brokers?") ? ownedBrokerPage(undefined, { context_id: contextId })
+          : resourcesPage([sessionResource(1)])));
   await api.identity(); const selected = api.selectContext(contextId);
   const store = new module.SupervisionStore(api, selected, clock(), () => {});
   await store.open();
-  assert.deepEqual(requests.map((request) => request.path).sort(), ["/api/v1/human/federation/workers?worker_limit=100&broker_limit=100",
-    "/api/v1/human/identity", "/api/v1/human/resources?limit=100"]);
+  assert.deepEqual(requests.map((request) => request.path), [
+    "/api/v1/human/identity",
+    "/api/v1/human/workers?limit=100",
+    "/api/v1/human/owned/brokers?limit=100",
+    "/api/v1/human/resources?limit=100",
+  ]);
   assert.ok(requests.slice(1).every((request) => request.context === contextId));
-  assert.equal(store.state.workers.phase, "ready"); assert.equal(store.state.resources.value.items.length, 1);
+  assert.equal(store.state.workers.phase, "ready");
+  assert.equal(store.state.brokers.phase, "ready");
+  assert.equal(store.state.resources.value.items.length, 1);
   store.close(); api.close();
 });
 
@@ -551,8 +561,8 @@ test("par le client nominatif réel, un contexte révoqué vu par le cycle autom
   const { api, requests, invalidated } = client((path) => {
     if (path.endsWith("/identity")) return Response.json(supervisionIdentity(context));
     if (path.includes("/resources")) return mode === "invalid" ? refused("context_invalid") : Response.json(resourcesPage([sessionResource(1)]));
-    // What the gateway answers on every route once the tenant identity changed.
-    return mode === "ok" ? Response.json(fleetPage(range(1, 2), brokers())) : refused("context_revoked");
+    if (path.startsWith("/api/v1/human/owned/brokers?")) return mode === "ok" ? Response.json(ownedBrokerPage(undefined, { context_id: contextId })) : refused("context_revoked");
+    return mode === "ok" ? Response.json(workersPage(range(1, 2))) : refused("context_revoked");
   });
   t.after(() => api.close());
   await api.identity();
@@ -562,9 +572,10 @@ test("par le client nominatif réel, un contexte révoqué vu par le cycle autom
   mode = "revoked"; const before = requests.length;
   time.advance(30000); time.fire();
   for (let turn = 0; turn < 20 && store.state.workers.phase !== "forbidden"; turn++) await tick();
-  assert.deepEqual(requests.slice(before).map((request) => request.path), ["/api/v1/human/federation/workers?worker_limit=100&broker_limit=100"], "le cycle automatique ne lit que la flotte");
+  assert.deepEqual(requests.slice(before).map((request) => request.path), ["/api/v1/human/workers?limit=100"], "le cycle automatique s’arrête dès le premier 403");
   assert.equal(store.state.workers.phase, "forbidden"); assert.equal(store.state.workers.value, null);
-  assert.deepEqual(invalidated, [], "le client ne lit pas le motif d’un 403 de composition : il ne peut pas fermer le contexte lui-même");
+  assert.equal(store.state.brokers.phase, "forbidden"); assert.equal(store.state.brokers.value, null);
+  assert.deepEqual(invalidated, [], "le client ne lit pas le motif d’un 403 de registre possédé : il ne peut pas fermer le contexte lui-même");
   assert.equal(store.state.resources.value, null, "rien de ce qui a été lu sous ce contexte ne reste affiché");
   assert.equal(doubts, 1, "la relecture d’identité de l’hôte tranche entre contexte perdu et registre refusé");
   // Another route, whose refusal is read: the client itself closes the context.
@@ -580,7 +591,9 @@ test("par le client nominatif réel, la relecture après intervention de l’op�
   const { api, requests } = client((path) => {
     if (path.endsWith("/identity")) return Response.json(supervisionIdentity(context));
     if (exhausted) return Response.json({ error: { code: "audit_read_budget_exhausted", message: "The durable read budget is exhausted.", retry_action: "contact_operator" } }, { status: 429 });
-    return Response.json(path.includes("/federation/workers") ? fleetPage(range(1, 2), brokers()) : resourcesPage([sessionResource(1)]));
+    if (path.startsWith("/api/v1/human/workers?")) return Response.json(workersPage(range(1, 2)));
+    if (path.startsWith("/api/v1/human/owned/brokers?")) return Response.json(ownedBrokerPage(undefined, { context_id: contextId }));
+    return Response.json(resourcesPage([sessionResource(1)]));
   });
   t.after(() => api.close());
   await api.identity();
@@ -592,8 +605,11 @@ test("par le client nominatif réel, la relecture après intervention de l’op�
   exhausted = false; api.allowReadAfterOperatorAction(); const before = requests.length;
   await store.refresh(false);
   assert.equal(api.readBudgetStopped, false, "la lecture réussie rouvre le budget côté client");
-  assert.deepEqual(requests.slice(before).map((request) => request.path), ["/api/v1/human/federation/workers?worker_limit=100&broker_limit=100", "/api/v1/human/resources?limit=100"],
-    "la flotte consomme la tentative accordée, les ressources ne partent qu’une fois le budget rouvert");
+  assert.deepEqual(requests.slice(before).map((request) => request.path), [
+    "/api/v1/human/workers?limit=100",
+    "/api/v1/human/owned/brokers?limit=100",
+    "/api/v1/human/resources?limit=100",
+  ], "la flotte consomme la tentative accordée, les ressources ne partent qu’une fois le budget rouvert");
   for (const key of ["workers", "brokers", "resources"]) {
     assert.equal(store.state[key].error, null, `${key} : aucune erreur de budget locale après la reprise`);
     assert.equal(store.state[key].stale, false); assert.equal(store.state[key].phase, "ready");
@@ -601,7 +617,7 @@ test("par le client nominatif réel, la relecture après intervention de l’op�
   // A budget still exhausted keeps the resources as they were, without a second refused request.
   exhausted = true; await store.refresh(false); assert.equal(api.readBudgetStopped, true);
   api.allowReadAfterOperatorAction(); const again = requests.length; await store.refresh(false);
-  assert.deepEqual(requests.slice(again).map((request) => request.path), ["/api/v1/human/federation/workers?worker_limit=100&broker_limit=100"]);
+  assert.deepEqual(requests.slice(again).map((request) => request.path), ["/api/v1/human/workers?limit=100"]);
   assert.equal(api.readBudgetStopped, true);
   store.close(); api.close();
 });

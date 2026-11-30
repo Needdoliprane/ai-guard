@@ -2315,6 +2315,8 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                 || versioned_human
                     && human_dashboard_event_detail(&canonical_path)
                     && human::owned_event_detail_query(request.uri())
+                // The metadata stream only; the gateway rechecks it before admission.
+                || path == "/api/v1/human/stream" && human::owned_stream_query(request.uri())
                 || versioned_human
                     && human_dashboard_message_receipt(&canonical_path)
                     && request.uri().query().is_none()
