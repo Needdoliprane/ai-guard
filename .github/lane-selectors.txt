@@ -12,6 +12,8 @@ lib runner::broker::executor::helpers::prospective_live_tests::dropped_worker_cl
 lib runner::broker::executor::helpers::prospective_live_tests::cancelled_generation_before_pending_claim_retry_refuses_before_http
 lib runner::broker::executor::helpers::prospective_live_tests::transient_429_on_helper_claim_recovers_emit_once_without_duplicating_claim
 lib runner::broker::executor::helpers::prospective_live_tests::observed_terminal_helper_and_worker_retire_local_slots_with_final
+lib runner::broker::executor::helpers::prospective_live_tests::pending_observed_terminal_retry_submits_and_finalizes_without_leaking_slot
+lib runner::broker::executor::helpers::prospective_live_tests::observed_terminal_retries_cleanly_after_guardian_latch_without_pending
 
 # Executor journal + retirement tests
 lib runner::broker::executor::journal::tests::committed_draft_conflict_preserves_cancel_and_acknowledged_outbox
@@ -81,3 +83,4 @@ lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::d7_re
 lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::d7_recovery_capacity_tests::d7_reserved_catchup_attempts_surplus_without_active_coverage_ack
 lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::d7_recovery_capacity_tests::d7_single_job_liveness_priority_gives_bounded_slot_to_live_arm_over_completed_arm
 lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::d7_recovery_capacity_tests::d7_multi_job_liveness_priority_restores_live_job_ahead_of_completed_jobs
+lib broker::service::server::cancel_retry_tests::recovery_multi_arm_tests::d7_recovery_capacity_tests::d7_claim_blocks_observed_terminal_while_live_unacknowledged_across_epoch_restart
