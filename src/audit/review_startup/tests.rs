@@ -206,11 +206,11 @@ fn native_startup_refuses_format14_preflight_and_open_without_modifying_storage(
     let store15_path = format14_descriptors[0].storage_binding.path();
     let store15_parent = store15_path.parent().unwrap();
     let store15_before_bytes = std::fs::read(&store15_path).unwrap();
-    let store15_before_entries = dir_entries(store15_parent);
     let owner = fixture.owner_with_descriptors(format14_descriptors, "format14-store15.json");
     let source = owner
         .source_token(fixture.descriptors[0].source_id)
         .unwrap();
+    let store15_before_entries = dir_entries(store15_parent);
 
     assert_format14_removed(&Store::preflight_native_review_startup(&source, None).unwrap_err());
     assert_format14_removed(
@@ -263,8 +263,10 @@ fn native_startup_refuses_format14_preflight_and_open_without_modifying_storage(
     }
     std::fs::set_permissions(&legacy14_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let legacy14_before_bytes = std::fs::read(&legacy14_path).unwrap();
-    let legacy14_before_entries = dir_entries(legacy14_dir.path());
-    assert_eq!(legacy14_before_entries, vec!["tenant.sqlite".to_string()]);
+    assert_eq!(
+        dir_entries(legacy14_dir.path()),
+        vec!["tenant.sqlite".to_string()]
+    );
 
     let base_descriptor = HumanSourceDescriptorV1 {
         source_id: Uuid::new_v4(),
@@ -285,6 +287,14 @@ fn native_startup_refuses_format14_preflight_and_open_without_modifying_storage(
         "real-user-version-14-desc14.json",
     );
     let source14 = owner14.source_token(base_descriptor.source_id).unwrap();
+    let legacy14_before_entries = dir_entries(legacy14_dir.path());
+    assert_eq!(
+        legacy14_before_entries,
+        vec![
+            ".ai-guard-human-authority-v1.lock".to_string(),
+            "tenant.sqlite".to_string()
+        ]
+    );
     assert_format14_removed(&Store::preflight_native_review_startup(&source14, None).unwrap_err());
     assert_format14_removed(
         &Store::open_review_startup_with_origin(
@@ -377,7 +387,6 @@ fn removed_offline_migration_entrypoints_fail_closed_without_modifying_storage()
     let path = d.storage_binding.path();
     let parent = path.parent().unwrap();
     let before_bytes = std::fs::read(&path).unwrap();
-    let before_entries = dir_entries(parent);
     let sources = vec![HumanMaintenanceSourceV1 {
         source_id: d.source_id,
         kind: d.kind,
@@ -419,6 +428,7 @@ fn removed_offline_migration_entrypoints_fail_closed_without_modifying_storage()
     )
     .unwrap();
     let token = guard.target_source(d.source_id).unwrap();
+    let before_entries = dir_entries(parent);
     let backup = fixture.root.path().join("never-created.sqlite");
 
     let open_err = Store::open_review_maintenance_for_tenant(
