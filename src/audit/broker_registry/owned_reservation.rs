@@ -183,7 +183,11 @@ fn verify_decision_owned_origin(
     };
     let event: Event = serde_json::from_str(&payload)?;
     let Some(origin) = event.data.get(OWNED_INITIAL_DECISION_ORIGIN) else {
-        return Ok(true);
+        // Any launch-bound reservation MUST cite a decision produced by the
+        // owned D5/H5 producer carrying explicit origin metadata; never fall
+        // back to admitting an unattributed decision when `launch_operation_id`
+        // or `material_hash` is present.
+        return Ok(launch_operation_id.is_none() && material_hash.is_none());
     };
     let (Some(launch_op), Some(expected_hash)) = (launch_operation_id, material_hash) else {
         return Ok(false);
@@ -1122,8 +1126,9 @@ impl Store {
                             return Err(Step::Refused(Refusal::LaunchClosed));
                         }
                     }
-                    let receipt = self.record_egress_channel_open_in(tx, request).map_err(
-                        |error| match error.downcast_ref::<EgressJournalError>() {
+                    let receipt = self
+                        .record_egress_channel_open_in(tx, clock, request)
+                        .map_err(|error| match error.downcast_ref::<EgressJournalError>() {
                             Some(EgressJournalError::Conflict) => {
                                 Step::Refused(Refusal::OperationConflict)
                             }
@@ -1131,8 +1136,7 @@ impl Store {
                                 Step::Refused(Refusal::InvalidRequest)
                             }
                             None => step_failure(self, &error),
-                        },
-                    )?;
+                        })?;
                     self.owned_public(&receipt)?;
                     Ok(receipt)
                 },
@@ -1208,6 +1212,11 @@ impl Store {
     /// the operator with `declared` evidence. A worker whose start exists, or
     /// a `removed` evidence without a durable CreateIssued, is refused. Every
     /// refusal rolls back. `capability` must be `SettleExecution`.
+    /// When `expected_generation` or `credential_id` are supplied (HTTP
+    /// operator route), both are re-verified inside the committing SQLite
+    /// `Business` transaction before commit so a concurrent credential
+    /// revocation or discovery generation advance fails closed without TOCTOU.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn owned_operator_settle(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -1215,6 +1224,8 @@ impl Store {
         operator: &crate::identity::PrincipalRefV1,
         capability: crate::identity::HumanCapabilityV1,
         request: &OwnedSettlementRequestV1,
+        expected_generation: Option<crate::audit::HumanDiscoveryGeneration>,
+        credential_id: Option<&str>,
     ) -> OwnedChecked<Result<MutationResultV1, Refusal>> {
         request.validate()?;
         operator.validate().map_err(|_| Code::InvalidRequest)?;
@@ -1229,7 +1240,7 @@ impl Store {
             access,
             &OwnedProof::Offline,
             true,
-            |tx, _| {
+            |tx, clock| {
                 self.owned_source(tx, facts)?;
                 let fail = |error: anyhow::Error| step_failure(self, &error);
                 let version: i64 = tx
@@ -1237,6 +1248,38 @@ impl Store {
                     .map_err(|_| Code::SupervisionUnavailable)?;
                 if !owned_admission::admits_owned_rail(version) {
                     return Err(Step::Refused(Refusal::FormatNotAdmitted));
+                }
+                if let Some(expected) = expected_generation {
+                    let current_generation = crate::audit::human_modern::discovery_generation(tx)
+                        .map_err(|_| Code::SupervisionUnavailable)?;
+                    if current_generation != expected {
+                        return Err(Step::Code(Code::SourceRebuildRequired));
+                    }
+                }
+                if let Some(cred_id) = credential_id {
+                    let row: Option<(i64, String)> = tx
+                        .query_row(
+                            "SELECT active,payload_json FROM identity_credentials WHERE credential_id=?1",
+                            [cred_id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(|error| fail(error.into()))?;
+                    let Some((active, payload)) = row else {
+                        return Err(Step::Code(Code::AuthenticationRequired));
+                    };
+                    let binding: crate::identity::LocalCredentialV1 =
+                        serde_json::from_str(&payload).map_err(|error| fail(error.into()))?;
+                    let unexpired = match &binding.expires_at {
+                        Some(expires_at) => chrono::DateTime::parse_from_rfc3339(expires_at)
+                            .map(|at| at.with_timezone(&chrono::Utc) > clock.at())
+                            .unwrap_or(false),
+                        None => true,
+                    };
+                    if active != 1 || !binding.active || binding.principal != *operator || !unexpired
+                    {
+                        return Err(Step::Code(Code::AuthenticationRequired));
+                    }
                 }
                 owned_admission::require_operator(tx, &self.tenant_id, operator).map_err(fail)?;
                 let worker = crate::audit::control::load_worker(tx, &request.worker_id)
@@ -1637,7 +1680,11 @@ impl Store {
     }
 
     /// Read metadata-only relay retention diagnostics on an owned tenant
-    /// (`RelayRetention` member, native R5).
+    /// (`RelayRetention` member, native R5). `senders`, `grants`, and
+    /// `prunable` are strictly scoped to workers attributed to the
+    /// authenticated `(broker_id, incarnation_id)` so one broker can never
+    /// observe another intra-tenant broker's worker IDs, grant IDs, channel
+    /// names, or message IDs.
     pub(crate) fn owned_relay_retention(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -1657,8 +1704,38 @@ impl Store {
                     if !admitted_format(&current) {
                         return Err(RelayStep::Refused(ExecutionCode::FormatNotAdmitted));
                     }
+                    let engaged = &current.identity.subject;
+                    let pair = (engaged.broker_id.as_str(), engaged.incarnation_id.as_str());
+                    let mut owned_workers = std::collections::BTreeMap::<String, bool>::new();
+                    let mut worker_owned = |worker_id: &str| -> anyhow::Result<bool> {
+                        if let Some(&cached) = owned_workers.get(worker_id) {
+                            return Ok(cached);
+                        }
+                        let admitted =
+                            match owned_admission::presented_attribution(tx, worker_id, pair) {
+                                Ok(_) => true,
+                                Err(error)
+                                    if error.downcast_ref::<BrokerRegistryFailureV1>()
+                                        == Some(&BrokerRegistryFailureV1::PermissionDenied)
+                                        || matches!(
+                                            error.downcast_ref::<ControlFailure>(),
+                                            Some(
+                                                ControlFailure::NotFound | ControlFailure::Conflict
+                                            )
+                                        ) =>
+                                {
+                                    false
+                                }
+                                Err(error) => return Err(error),
+                            };
+                        owned_workers.insert(worker_id.to_owned(), admitted);
+                        Ok(admitted)
+                    };
                     let result = self
-                        .relay_retention_status_in(tx, clock, limit)
+                        .relay_retention_status_filtered_in(tx, clock, limit, |message| {
+                            Ok(worker_owned(&message.source.worker_id)?
+                                && worker_owned(&message.destination.worker_id)?)
+                        })
                         .map_err(|error| relay_step_failure(self, &error))?;
                     self.owned_public(&result)?;
                     Ok(result)

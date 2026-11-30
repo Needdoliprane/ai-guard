@@ -176,6 +176,7 @@ mod capacity_tests;
 #[cfg(test)]
 mod collision_isolation_tests;
 mod control;
+pub(crate) use control::supervision::owned_admission::OidcInitiatorAdmits;
 mod control16_catalog;
 pub(crate) mod egress;
 pub mod egress_decisions;

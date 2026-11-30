@@ -1122,16 +1122,52 @@ impl OwnedHumanGateway {
         })
     }
 
+    /// Pre-body readiness check for an owned SQLite writer: verifies gateway
+    /// health, writer epoch availability, and live discovery generation without
+    /// writing anything. Fails closed (503) before reading the request body.
+    pub(super) fn verify_writer_generation(&self, index: usize, store: &Store) -> ApiResult<()> {
+        self.check()?;
+        let source = self.sources.get(index).ok_or_else(unavailable)?;
+        let generation = self
+            .discovery_generations
+            .get(index)
+            .ok_or_else(unavailable)?;
+        let epoch = writer_epoch(&self.owner).map_err(epoch_failure)?;
+        self.check()?;
+        let access = HumanSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
+        let expected = **generation.load();
+        if store
+            .modern_discovery_generation(&access)
+            .map_err(human::store_failure)?
+            != expected
+        {
+            self.require_rebuild();
+            return Err(unavailable());
+        }
+        epoch.validate_source(source).map_err(|_| unavailable())?;
+        self.check()
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_stale_generation_for_test(&self, index: usize) {
+        if let Some(slot) = self.discovery_generations.get(index) {
+            let current = **slot.load();
+            slot.store(Arc::new(current.advanced_for_test()));
+        }
+    }
+
     /// Nominative operator settlement of a never-claimed owned worker whose
     /// attributed incarnation is retired (revoked or replaced by a later grant).
-    /// Runs under the source's exclusive write epoch and verifies the discovery
-    /// generation before and after the transaction so stale/revoked identity
-    /// fails closed.
+    /// Runs under the source's exclusive write epoch and passes both the
+    /// expected discovery generation and operator `credential_id` into the
+    /// committing SQLite `Business` transaction so any concurrent credential
+    /// revocation or identity advance fails closed without TOCTOU.
     pub(super) fn operator_settle(
         &self,
         index: usize,
         store: &Store,
         operator: &PrincipalRefV1,
+        credential_id: &str,
         request: &crate::broker_registry::owned_reservation::OwnedSettlementRequestV1,
     ) -> ApiResult<crate::control::MutationResultV1> {
         use crate::broker_registry::owned_reservation::OwnedReservationRefusalV1 as Refusal;
@@ -1147,14 +1183,6 @@ impl OwnedHumanGateway {
         self.check()?;
         let access = HumanSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
         let expected = **generation.load();
-        if store
-            .modern_discovery_generation(&access)
-            .map_err(human::store_failure)?
-            != expected
-        {
-            self.require_rebuild();
-            return Err(unavailable());
-        }
         let outcome = store
             .owned_operator_settle(
                 &access,
@@ -1162,6 +1190,8 @@ impl OwnedHumanGateway {
                 operator,
                 HumanCapabilityV1::SettleExecution,
                 request,
+                Some(expected),
+                Some(credential_id),
             )
             .map_err(|code| {
                 use crate::broker_registry::owned_supervision::OwnedSupervisionErrorCodeV2 as C;
@@ -1172,12 +1202,22 @@ impl OwnedHumanGateway {
                         "The operator settlement request is invalid.",
                         "retry",
                     ),
+                    C::AuthenticationRequired => human::failure(
+                        StatusCode::UNAUTHORIZED,
+                        "credential_invalid",
+                        "The operator credential is no longer valid.",
+                        "authenticate",
+                    ),
                     C::Forbidden => human::failure(
                         StatusCode::FORBIDDEN,
                         "permission_denied",
                         "This operator context does not permit settling this worker.",
                         "review_permissions",
                     ),
+                    C::SourceRebuildRequired => {
+                        self.require_rebuild();
+                        unavailable()
+                    }
                     _ => unavailable(),
                 }
             })?;
@@ -1770,6 +1810,8 @@ pub(super) const HUMAN_MEMBERSHIP_CHANGE_PATH: &str =
     "/api/v1/human/admin/memberships/{membership_id}";
 pub(super) const HUMAN_OWNED_MEMBERSHIP_CHANGE_PATH: &str =
     "/api/v1/human/owned/admin/memberships/{membership_id}";
+pub(super) const HUMAN_OWNED_WORKER_SETTLE_PATH: &str =
+    "/api/v1/human/owned/admin/workers/{id}/settle";
 
 pub(super) fn membership_change_id<'a>(
     uri: &'a axum::http::Uri,
@@ -1889,6 +1931,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/human/legacy/sessions/prepare", &["POST"]),
     (HUMAN_OWNED_GRANT_CHANGE_PATH, &["POST"]),
     (HUMAN_OWNED_MEMBERSHIP_CHANGE_PATH, &["POST"]),
+    (HUMAN_OWNED_WORKER_SETTLE_PATH, &["POST"]),
     ("/api/v1/human/owned/brokers", &["GET", "HEAD"]),
     (HUMAN_SESSION_CONVERSATION_PATH, &["GET", "HEAD"]),
     ("/api/v1/human/resources", &["GET", "HEAD"]),
@@ -2073,6 +2116,12 @@ pub(super) async fn route_gate(
     if template == Some(HUMAN_OWNED_GRANT_CHANGE_PATH) && request.method() == "POST" {
         if request.uri().query().is_some() {
             return human::invalid_grant_request().into_response();
+        }
+        return next.run(request).await;
+    }
+    if template == Some(HUMAN_OWNED_WORKER_SETTLE_PATH) && request.method() == "POST" {
+        if request.uri().query().is_some() {
+            return human::invalid_settlement_request().into_response();
         }
         return next.run(request).await;
     }

@@ -411,6 +411,10 @@ pub(super) fn invalid_grant_request() -> (StatusCode, Json<Value>) {
     )
 }
 
+pub(super) fn invalid_settlement_request() -> (StatusCode, Json<Value>) {
+    admin::invalid_settlement_request()
+}
+
 /// Read the delegated membership request on either HTTP entry point. Keep the
 /// original bytes for the dashboard relay and let the gateway use the typed body.
 pub(super) async fn membership_change_body(
@@ -2185,10 +2189,28 @@ fn identity_sync(
             .owned_human
             .as_ref()
             .filter(|_| oidc_tenants.is_none())
-            .map(|_| HumanReadProfilesV1 {
-                broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
-                worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
-                federation_registry: HumanUnavailableReadProfileV1::Unavailable,
+            .map(|_| {
+                let mysql_source = matches!(
+                    proof.source,
+                    HumanProofSource::Local(index)
+                        if state
+                            .tenants
+                            .get(index)
+                            .is_some_and(|tenant| tenant.store.sqlite().is_err())
+                );
+                if mysql_source {
+                    HumanReadProfilesV1 {
+                        broker_registry: HumanBrokerRegistryReadProfileV1::Unavailable,
+                        worker_registry: HumanWorkerRegistryReadProfileV1::Unavailable,
+                        federation_registry: HumanUnavailableReadProfileV1::Unavailable,
+                    }
+                } else {
+                    HumanReadProfilesV1 {
+                        broker_registry: HumanBrokerRegistryReadProfileV1::OwnedV1,
+                        worker_registry: HumanWorkerRegistryReadProfileV1::OwnedV1,
+                        federation_registry: HumanUnavailableReadProfileV1::Unavailable,
+                    }
+                }
             }),
     };
     if capacity_exhausted && identity.contexts.is_empty() {

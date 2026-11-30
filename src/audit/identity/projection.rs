@@ -460,6 +460,7 @@ pub(crate) enum ProjectionCell {
 
 pub(crate) type ProjectionRows = BTreeMap<&'static str, Vec<Vec<ProjectionCell>>>;
 
+#[cfg(any(feature = "mysql-storage", test))]
 impl Projection {
     pub(crate) fn revision(&self) -> u64 {
         self.revision
@@ -797,7 +798,9 @@ impl Projection {
         }
         Ok(())
     }
+}
 
+impl Projection {
     #[cfg(feature = "mysql-storage")]
     pub(crate) fn has_local_credential_binding(&self, digest: &[u8; 32]) -> bool {
         let expected = hex::encode(digest);
@@ -1148,6 +1151,10 @@ mod tests {
             export: false,
             stream: false,
         };
+        proj.check_event_filter(&scope, &filter).unwrap();
+        let mut content_filter = filter.clone();
+        content_filter.view = HumanReadViewV1::Content;
+        assert!(proj.check_event_filter(&scope, &content_filter).is_err());
         let mut owned_ev = Event::new("agent.message");
         owned_ev.session_id = Some(owned_session.clone());
         assert!(

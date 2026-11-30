@@ -1782,8 +1782,10 @@ impl Store {
     }
 
     /// Claim an owned helper start inside the owned broker's checked
-    /// transaction. Pre-start helper purposes (`Import`, `ImportVerification`)
-    /// require a non-`InDoubt` worker and live `require_current`.
+    /// transaction. Every helper purpose (`Import`, `ImportVerification`,
+    /// `Export`, `FinalScan`) requires a non-`InDoubt` worker and live
+    /// `require_current` (including `session_stopped`, OIDC admission, launch
+    /// target, and E1 egress policy checks).
     pub(in crate::audit) fn claim_helper_start_in(
         &self,
         tx: &CheckedTransaction<'_>,
@@ -1807,16 +1809,9 @@ impl Store {
                             && entry.request.worker_id == request.arm_receipt.worker_id
                     })
                     .ok_or(ControlFailure::NotFound)?;
-                if matches!(
-                    arm.request.subject,
-                    ArmSubjectV1::Helper {
-                        purpose: HelperPurposeV1::Import | HelperPurposeV1::ImportVerification,
-                        ..
-                    }
-                ) {
-                    owned_admission::require_current(tx, &self.tenant_id, attribution, now, oidc)
-                        .map_err(owned_admission::closed_as_conflict)?;
-                }
+                conflict(matches!(arm.request.subject, ArmSubjectV1::Helper { .. }))?;
+                owned_admission::require_current(tx, &self.tenant_id, attribution, now, oidc)
+                    .map_err(owned_admission::closed_as_conflict)?;
                 Ok(None)
             },
         )?;

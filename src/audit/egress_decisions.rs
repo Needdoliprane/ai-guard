@@ -559,6 +559,7 @@ impl Store {
     pub(in crate::audit) fn record_egress_channel_open_in(
         &self,
         tx: &CheckedTransaction<'_>,
+        clock: &super::workload::AuthorizedControlTimeV1,
         request: &EgressChannelOpeningRequestV1,
     ) -> anyhow::Result<EgressChannelOpeningReceiptV1> {
         anyhow::ensure!(request.version == 1, EgressJournalError::Invalid);
@@ -584,15 +585,16 @@ impl Store {
             worker_facts(tx, &request.binding)? == WorkerFacts::Eligible,
             EgressJournalError::Invalid
         );
-        let event = event(
+        let mut ev = event(
             kind,
             &request.observation_id,
             &request.binding.session_id,
             &request.binding.worker_id,
             data,
         );
-        let (event, payload) = self.prepare_egress_event(event)?;
-        let stored = self.append_in_transaction(tx, event, payload)?;
+        ev.timestamp = crate::broker_registry::format_time(clock.at());
+        let (ev, payload) = self.prepare_egress_event(ev)?;
+        let stored = self.append_authorized_in_transaction(tx, ev, payload, clock)?;
         Ok(EgressChannelOpeningReceiptV1 {
             version: 1,
             observation_id: request.observation_id.clone(),

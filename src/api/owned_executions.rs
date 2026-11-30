@@ -31,7 +31,7 @@ use crate::{
     },
     control::{
         ArmV1, ArmedStartClaimV1, ExportRequestV1, HelperCleanupV1, HelperObservationV1,
-        HelperStartClaimV1, QuotaPolicyV1, WorkerMutationV1,
+        HelperStartClaimV1, WorkerMutationV1,
         egress_decision::{EgressChannelOpeningRequestV1, deserialize_object},
         session_execution::{
             OwnedExecutionEventRequestV1, OwnedInitialDecisionRequestV1, OwnedLaunchInboxRequestV1,
@@ -40,6 +40,26 @@ use crate::{
     provider_activity::wire::OwnedProviderActivityRequestV1,
     relay::{RelayGrantV1, RelayPruneV1, RelayRevokeV1},
 };
+
+/// Invoke `call` with the gateway's pure in-memory OIDC initiator admission
+/// check when OIDC is configured, or `None` (fail-closed for OIDC initiators)
+/// otherwise.
+fn with_oidc_admits<R>(
+    oidc: Option<&super::oidc::OidcGateway>,
+    call: impl FnOnce(Option<crate::audit::OidcInitiatorAdmits<'_>>) -> R,
+) -> R {
+    match oidc {
+        Some(gateway) => {
+            let check = |principal: &crate::identity::PrincipalRefV1,
+                         session: &crate::control::session_control::OidcInitiatorSessionV1,
+                         cap: crate::identity::HumanCapabilityV1| {
+                gateway.initiator_session_admits(principal, session, cap)
+            };
+            call(Some(&check))
+        }
+        None => call(None),
+    }
+}
 
 /// Map a closed reservation/execution-step refusal into the closed execution
 /// profile error code.
@@ -173,16 +193,9 @@ async fn operate(
             let launch = target.launch_operation_id().ok_or(Code::InvalidRequest)?;
             let material = work
                 .run(move |store, access, window, facts, broker| {
-                    let check =
-                        |principal: &crate::identity::PrincipalRefV1,
-                         session: &crate::control::session_control::OidcInitiatorSessionV1,
-                         cap: crate::identity::HumanCapabilityV1| {
-                            oidc.as_ref().is_some_and(|g| {
-                                g.initiator_session_admits(principal, session, cap)
-                            })
-                        };
-                    let check = oidc.as_ref().map(|_| &check as _);
-                    store.owned_launch_material(access, window, facts, broker, launch, check)
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store.owned_launch_material(access, window, facts, broker, launch, check)
+                    })
                 })
                 .await?;
             published(route, &material)
@@ -200,26 +213,21 @@ async fn operate(
             }
             let phase1_req = request.clone();
             let phase1_oidc = oidc.clone();
+            // Phase 1 is a pure read/replay lookup; run on the Read lane so a
+            // failure before evaluation is never withheld as a possible commit.
             let plan = Arc::clone(&work)
-                .run(move |store, access, window, facts, broker| {
-                    let check =
-                        |principal: &crate::identity::PrincipalRefV1,
-                         session: &crate::control::session_control::OidcInitiatorSessionV1,
-                         cap: crate::identity::HumanCapabilityV1| {
-                            phase1_oidc.as_ref().is_some_and(|g| {
-                                g.initiator_session_admits(principal, session, cap)
-                            })
-                        };
-                    let check = phase1_oidc.as_ref().map(|_| &check as _);
-                    store.owned_prepare_initial_decision(
-                        access,
-                        window,
-                        facts,
-                        broker,
-                        launch,
-                        &phase1_req,
-                        check,
-                    )
+                .run_read(move |store, access, window, facts, broker| {
+                    with_oidc_admits(phase1_oidc.as_deref(), |check| {
+                        store.owned_prepare_initial_decision(
+                            access,
+                            window,
+                            facts,
+                            broker,
+                            launch,
+                            &phase1_req,
+                            check,
+                        )
+                    })
                 })
                 .await?;
             let result = match plan {
@@ -233,27 +241,20 @@ async fn operate(
                     let (decision, jev) =
                         super::fresh_policy(work.state(), &decision_request).await;
                     work.run(move |store, access, window, facts, broker| {
-                        let check =
-                            |principal: &crate::identity::PrincipalRefV1,
-                             session: &crate::control::session_control::OidcInitiatorSessionV1,
-                             cap: crate::identity::HumanCapabilityV1| {
-                                oidc.as_ref().is_some_and(|g| {
-                                    g.initiator_session_admits(principal, session, cap)
-                                })
-                            };
-                        let check = oidc.as_ref().map(|_| &check as _);
-                        store.owned_commit_initial_decision(
-                            access,
-                            window,
-                            facts,
-                            broker,
-                            launch,
-                            &request,
-                            &request_hash,
-                            decision,
-                            jev,
-                            check,
-                        )
+                        with_oidc_admits(oidc.as_deref(), |check| {
+                            store.owned_commit_initial_decision(
+                                access,
+                                window,
+                                facts,
+                                broker,
+                                launch,
+                                &request,
+                                &request_hash,
+                                decision,
+                                jev,
+                                check,
+                            )
+                        })
                     })
                     .await?
                 }
@@ -278,30 +279,17 @@ async fn operate(
             work.charge_write_quota()?;
             let screen = work.redactor().clone();
             let policy = Arc::clone(&work.state().policy);
+            let quota = work.worker_quota().clone();
             let result = work
                 .run(move |store, access, window, facts, broker| {
-                    let check =
-                        |principal: &crate::identity::PrincipalRefV1,
-                         session: &crate::control::session_control::OidcInitiatorSessionV1,
-                         cap: crate::identity::HumanCapabilityV1| {
-                            oidc.as_ref().is_some_and(|g| {
-                                g.initiator_session_admits(principal, session, cap)
-                            })
-                        };
-                    let check = oidc.as_ref().map(|_| &check as _);
-                    store
-                        .owned_supervised_reservation(
-                            access,
-                            window,
-                            facts,
-                            broker,
-                            &request,
-                            &screen,
-                            &policy,
-                            &QuotaPolicyV1::default(),
-                            check,
-                        )
-                        .map(|inner| inner.map_err(reservation_refusal))
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store
+                            .owned_supervised_reservation(
+                                access, window, facts, broker, &request, &screen, &policy, &quota,
+                                check,
+                            )
+                            .map(|inner| inner.map_err(reservation_refusal))
+                    })
                 })
                 .await?;
             published(route, &result)
@@ -319,18 +307,11 @@ async fn operate(
             work.charge_write_quota()?;
             let result = work
                 .run(move |store, access, window, facts, broker| {
-                    let check =
-                        |principal: &crate::identity::PrincipalRefV1,
-                         session: &crate::control::session_control::OidcInitiatorSessionV1,
-                         cap: crate::identity::HumanCapabilityV1| {
-                            oidc.as_ref().is_some_and(|g| {
-                                g.initiator_session_admits(principal, session, cap)
-                            })
-                        };
-                    let check = oidc.as_ref().map(|_| &check as _);
-                    store
-                        .owned_mutate_worker(access, window, facts, broker, &mutation, check)
-                        .map(|inner| inner.map_err(reservation_refusal))
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store
+                            .owned_mutate_worker(access, window, facts, broker, &mutation, check)
+                            .map(|inner| inner.map_err(reservation_refusal))
+                    })
                 })
                 .await?;
             published(route, &result)
@@ -348,18 +329,11 @@ async fn operate(
             work.charge_write_quota()?;
             let result = work
                 .run(move |store, access, window, facts, broker| {
-                    let check =
-                        |principal: &crate::identity::PrincipalRefV1,
-                         session: &crate::control::session_control::OidcInitiatorSessionV1,
-                         cap: crate::identity::HumanCapabilityV1| {
-                            oidc.as_ref().is_some_and(|g| {
-                                g.initiator_session_admits(principal, session, cap)
-                            })
-                        };
-                    let check = oidc.as_ref().map(|_| &check as _);
-                    store
-                        .owned_arm_execution(access, window, facts, broker, &request, check)
-                        .map(|inner| inner.map_err(reservation_refusal))
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store
+                            .owned_arm_execution(access, window, facts, broker, &request, check)
+                            .map(|inner| inner.map_err(reservation_refusal))
+                    })
                 })
                 .await?;
             published(route, &result)
@@ -396,18 +370,11 @@ async fn operate(
             work.charge_write_quota()?;
             let result = work
                 .run(move |store, access, window, facts, broker| {
-                    let check =
-                        |principal: &crate::identity::PrincipalRefV1,
-                         session: &crate::control::session_control::OidcInitiatorSessionV1,
-                         cap: crate::identity::HumanCapabilityV1| {
-                            oidc.as_ref().is_some_and(|g| {
-                                g.initiator_session_admits(principal, session, cap)
-                            })
-                        };
-                    let check = oidc.as_ref().map(|_| &check as _);
-                    store
-                        .owned_claim_armed_start(access, window, facts, broker, &request, check)
-                        .map(|inner| inner.map_err(reservation_refusal))
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store
+                            .owned_claim_armed_start(access, window, facts, broker, &request, check)
+                            .map(|inner| inner.map_err(reservation_refusal))
+                    })
                 })
                 .await?;
             published(route, &result)
@@ -425,18 +392,13 @@ async fn operate(
             work.charge_write_quota()?;
             let result = work
                 .run(move |store, access, window, facts, broker| {
-                    let check =
-                        |principal: &crate::identity::PrincipalRefV1,
-                         session: &crate::control::session_control::OidcInitiatorSessionV1,
-                         cap: crate::identity::HumanCapabilityV1| {
-                            oidc.as_ref().is_some_and(|g| {
-                                g.initiator_session_admits(principal, session, cap)
-                            })
-                        };
-                    let check = oidc.as_ref().map(|_| &check as _);
-                    store
-                        .owned_claim_helper_start(access, window, facts, broker, &request, check)
-                        .map(|inner| inner.map_err(reservation_refusal))
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store
+                            .owned_claim_helper_start(
+                                access, window, facts, broker, &request, check,
+                            )
+                            .map(|inner| inner.map_err(reservation_refusal))
+                    })
                 })
                 .await?;
             published(route, &result)
@@ -494,18 +456,11 @@ async fn operate(
             work.charge_write_quota()?;
             let result = work
                 .run(move |store, access, window, facts, broker| {
-                    let check =
-                        |principal: &crate::identity::PrincipalRefV1,
-                         session: &crate::control::session_control::OidcInitiatorSessionV1,
-                         cap: crate::identity::HumanCapabilityV1| {
-                            oidc.as_ref().is_some_and(|g| {
-                                g.initiator_session_admits(principal, session, cap)
-                            })
-                        };
-                    let check = oidc.as_ref().map(|_| &check as _);
-                    store
-                        .owned_request_export(access, window, facts, broker, &request, check)
-                        .map(|inner| inner.map_err(reservation_refusal))
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store
+                            .owned_request_export(access, window, facts, broker, &request, check)
+                            .map(|inner| inner.map_err(reservation_refusal))
+                    })
                 })
                 .await?;
             published(route, &result)
@@ -594,20 +549,13 @@ async fn operate(
             work.charge_write_quota()?;
             let result = work
                 .run(move |store, access, window, facts, broker| {
-                    let check =
-                        |principal: &crate::identity::PrincipalRefV1,
-                         session: &crate::control::session_control::OidcInitiatorSessionV1,
-                         cap: crate::identity::HumanCapabilityV1| {
-                            oidc.as_ref().is_some_and(|g| {
-                                g.initiator_session_admits(principal, session, cap)
-                            })
-                        };
-                    let check = oidc.as_ref().map(|_| &check as _);
-                    store
-                        .owned_open_egress_channel(
-                            access, window, facts, broker, &worker_id, &request, check,
-                        )
-                        .map(|inner| inner.map_err(reservation_refusal))
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store
+                            .owned_open_egress_channel(
+                                access, window, facts, broker, &worker_id, &request, check,
+                            )
+                            .map(|inner| inner.map_err(reservation_refusal))
+                    })
                 })
                 .await?;
             published(route, &result)

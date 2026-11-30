@@ -165,15 +165,10 @@ fn resolve_sync(state: &GatewayState, token: &str) -> ApiResult<(usize, Authenti
     if let Some(owned) = &state.owned_human {
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let source = owned.worker_source(&digest)?.ok_or_else(unauthorized)?;
-        let store = state
-            .tenants
-            .get(source)
-            .ok_or_else(ambiguous)?
-            .store
-            .sqlite_api()?;
+        let tenant = state.tenants.get(source).ok_or_else(ambiguous)?;
         let identity = state
             .io_scope
-            .with_store(&state.tenants[source], store_io::Lane::Read, true, |_| {
+            .with_store(tenant, store_io::Lane::Read, true, |store| {
                 owned.authenticate_worker(source, store, token)
             })??
             .ok_or_else(unauthorized)?;

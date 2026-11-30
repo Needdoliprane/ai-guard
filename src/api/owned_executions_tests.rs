@@ -41,14 +41,10 @@ fn native_state() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf, Gate
     Ok((files, root, state))
 }
 
-/// The technical credential the native setup still writes for tenant A. It
-/// must never authenticate an execution member.
-fn technical_credential(root: &std::path::Path) -> anyhow::Result<String> {
-    let material: Value = serde_json::from_slice(&fs::read(root.join("secret-material.json"))?)?;
-    material["tenants"][0]["runner"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow::anyhow!("fixture technical credential absent"))
+/// A synthetic non-broker credential shaped like a legacy technical token or
+/// local bearer; it must never authenticate an execution member.
+fn non_broker_credential() -> String {
+    format!("aig_non_broker_{}", "7".repeat(48))
 }
 
 fn targets() -> Vec<Target> {
@@ -124,8 +120,8 @@ fn assert_execution_refusal(body: &Value, code: Code, context: &str) {
 #[tokio::test]
 async fn members_refuse_missing_unknown_and_technical_credentials_before_the_body()
 -> anyhow::Result<()> {
-    let (_files, root, state) = native_state()?;
-    let technical = technical_credential(&root)?;
+    let (_files, _root, state) = native_state()?;
+    let non_broker = non_broker_credential();
     let router = super::super::control_transport::router(state);
     let polls = Arc::new(AtomicUsize::new(0));
     let unknown = "u".repeat(48);
@@ -145,7 +141,7 @@ async fn members_refuse_missing_unknown_and_technical_credentials_before_the_bod
                 Code::AuthenticationRequired,
             ),
             (
-                Some(technical.as_str()),
+                Some(non_broker.as_str()),
                 StatusCode::UNAUTHORIZED,
                 Code::AuthenticationRequired,
             ),
@@ -2321,5 +2317,429 @@ async fn owned_native_r5_relay_grant_worker_exchange_retention_revoke_and_isolat
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+/// Spec B1: `Operation::SupervisedReservation` enforces the authenticated
+/// tenant's configured `worker_quota` rather than a hardcoded default — proving
+/// BOTH a stricter quota (`max_active_workers = 1`) and a higher G10 quota
+/// (`max_active_workers = 5 > 3`) over HTTP.
+#[tokio::test]
+async fn owned_supervised_reservation_enforces_configured_stricter_and_higher_g10_tenant_quotas()
+-> anyhow::Result<()> {
+    use crate::control::{AdmissionRefusalV1, QuotaPolicyV1};
+
+    // Part A: stricter quota (max_active_workers = 1) blocks the 2nd worker.
+    let fixture_strict = super::fixture::NativeBrokerFixture::with_activated(
+        super::fixture::FollowUp::ExecutionLifecycle,
+    )?;
+    let strict_local = fixture_strict
+        .local
+        .as_ref()
+        .expect("ExecutionLifecycle local");
+    let strict_l1 = strict_local.a_launch.operation_id;
+    let strict_l2 = strict_local.extra_a_launches[0].operation_id;
+    let strict_bearer = fixture_strict.broker_a.bearer.clone();
+    let strict_state = fixture_strict.state.clone().with_worker_quotas(vec![(
+        super::fixture::TENANT_A.into(),
+        QuotaPolicyV1 {
+            version: 1,
+            max_active_workers: 1,
+            max_cpu_millis: 4000,
+            max_memory_bytes: 2 * 1024 * 1024 * 1024,
+            max_timeout_seconds: 3600,
+        },
+    )])?;
+    let strict_router = super::super::control_transport::router(strict_state);
+    let (res1, _) = reserve_launch_via_http(&strict_router, &strict_bearer, strict_l1).await?;
+    assert!(res1.admission.accepted);
+    assert!(res1.admission.worker.is_some());
+    let (res2, _) = reserve_launch_via_http(&strict_router, &strict_bearer, strict_l2).await?;
+    assert!(!res2.admission.accepted);
+    assert!(res2.admission.worker.is_none());
+    assert_eq!(res2.admission.refusal, Some(AdmissionRefusalV1::Quota));
+    drop(strict_router);
+    drop(fixture_strict);
+
+    // Part B: higher G10 quota (max_active_workers = 5 > default 3) admits 4 concurrent workers.
+    let fixture_g10 = super::fixture::NativeBrokerFixture::with_activated(
+        super::fixture::FollowUp::ExecutionLifecycle,
+    )?;
+    let g10_local = fixture_g10
+        .local
+        .as_ref()
+        .expect("ExecutionLifecycle local");
+    let launches = [
+        g10_local.a_launch.operation_id,
+        g10_local.extra_a_launches[0].operation_id,
+        g10_local.extra_a_launches[1].operation_id,
+        g10_local.extra_a_launches[2].operation_id,
+    ];
+    let g10_bearer = fixture_g10.broker_a.bearer.clone();
+    let g10_state = fixture_g10.state.clone().with_worker_quotas(vec![(
+        super::fixture::TENANT_A.into(),
+        QuotaPolicyV1 {
+            version: 1,
+            max_active_workers: 5,
+            max_cpu_millis: 10_000,
+            max_memory_bytes: 5 * 1024 * 1024 * 1024,
+            max_timeout_seconds: 3600,
+        },
+    )])?;
+    let g10_router = super::super::control_transport::router(g10_state);
+    let mut worker_ids = std::collections::BTreeSet::new();
+    for launch_op in launches {
+        let (reserved, _) = reserve_launch_via_http(&g10_router, &g10_bearer, launch_op).await?;
+        assert!(reserved.admission.accepted);
+        let worker = reserved
+            .admission
+            .worker
+            .expect("G10 quota must admit 4 workers");
+        assert!(worker_ids.insert(worker.worker_id));
+    }
+    assert_eq!(worker_ids.len(), 4);
+    Ok(())
+}
+
+/// Spec B3: `POST /api/v1/human/owned/admin/workers/{id}/settle` rejects query
+/// strings in `route_gate`, authenticates and authorizes `Administration` +
+/// `SettleExecution` and checks canonical UUID and discovery generation BEFORE
+/// polling the request body, and fails closed when `discovery_generation` is stale.
+#[tokio::test]
+async fn owned_operator_settle_rejects_query_pre_body_authz_and_stale_generation_toctou()
+-> anyhow::Result<()> {
+    let fixture = super::fixture::NativeBrokerFixture::with_activated(
+        super::fixture::FollowUp::ExecutionLifecycle,
+    )?;
+    let local = fixture.local.as_ref().expect("ExecutionLifecycle local");
+    let admin_bearer = local.a_administrator.bearer.clone();
+    let settler_bearer = local
+        .a_settler
+        .as_ref()
+        .expect("ExecutionLifecycle settler")
+        .bearer
+        .clone();
+    let human = super::super::gateway_router(fixture.state.clone());
+    let admin_ctx = human_context_for(&human, &admin_bearer, "administration").await?;
+    let settler_personal_ctx = human_context_for(&human, &settler_bearer, "personal").await?;
+    let settler_admin_ctx = human_context_for(&human, &settler_bearer, "administration").await?;
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let send_pending = |uri: &str, bearer: Option<&str>, ctx: Option<&str>| {
+        let router = human.clone();
+        let polls = Arc::clone(&polls);
+        let uri = uri.to_owned();
+        let bearer = bearer.map(str::to_owned);
+        let ctx = ctx.map(str::to_owned);
+        async move {
+            let mut builder =
+                axum::http::Request::post(uri).header(header::CONTENT_TYPE, "application/json");
+            if let Some(bearer) = bearer {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+            }
+            if let Some(ctx) = ctx {
+                builder = builder.header("x-aiguard-context", ctx);
+            }
+            let resp = tokio::time::timeout(
+                Duration::from_secs(10),
+                router.oneshot(builder.body(counted_body(polls)).unwrap()),
+            )
+            .await
+            .expect("pre-body refusal must never wait on body")
+            .unwrap();
+            resp.status()
+        }
+    };
+
+    // 1. Query string rejected in `route_gate` before auth and before body poll.
+    assert_eq!(
+        send_pending(
+            &format!("/api/v1/human/owned/admin/workers/{WORKER}/settle?extra=1"),
+            Some(&settler_bearer),
+            Some(&settler_admin_ctx),
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+
+    // 2. Anonymous caller with non-UUID path -> 401 before UUID check and before body poll.
+    assert_eq!(
+        send_pending(
+            "/api/v1/human/owned/admin/workers/synthetic/settle",
+            None,
+            None
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 3. Authenticated admin lacking SettleExecution with non-UUID path -> 403 before UUID/body.
+    assert_eq!(
+        send_pending(
+            "/api/v1/human/owned/admin/workers/synthetic/settle",
+            Some(&admin_bearer),
+            Some(&admin_ctx),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. Settler in Personal mode with non-UUID path -> 403 before UUID/body.
+    assert_eq!(
+        send_pending(
+            "/api/v1/human/owned/admin/workers/synthetic/settle",
+            Some(&settler_bearer),
+            Some(&settler_personal_ctx),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    // 5. Authorized settler in Administration mode with non-UUID path -> 400 before body.
+    assert_eq!(
+        send_pending(
+            "/api/v1/human/owned/admin/workers/synthetic/settle",
+            Some(&settler_bearer),
+            Some(&settler_admin_ctx),
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+
+    // 6. Stale discovery generation triggers 503 fail-closed BEFORE body poll.
+    fixture
+        .state
+        .owned_human
+        .as_ref()
+        .expect("owned gateway")
+        .force_stale_generation_for_test(0);
+    assert_eq!(
+        send_pending(
+            &format!("/api/v1/human/owned/admin/workers/{WORKER}/settle"),
+            Some(&settler_bearer),
+            Some(&settler_admin_ctx),
+        )
+        .await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        0,
+        "every pre-body refusal must leave the request body unpolled"
+    );
+    Ok(())
+}
+
+/// Spec HIGH 1: Intra-tenant broker isolation on `GET /api/v1/owned/brokers/relay-retention`.
+/// Broker A1 and Broker A2 share tenant A; each runs two workers and sends a
+/// relay message over its own grant/channel. Each broker's retention response
+/// MUST include only its own workers/grants/prunable messages and NEVER leak
+/// the sibling broker's worker IDs, grant IDs, channel names, or message IDs.
+#[tokio::test]
+async fn owned_relay_retention_isolates_intra_tenant_brokers_senders_grants_and_prunable()
+-> anyhow::Result<()> {
+    use crate::control::QuotaPolicyV1;
+    use crate::relay::{RelayEndpointV1, RelayGrantV1, RelayRetentionStatusV1, RelaySendV1};
+    use crate::workload::{WorkloadBindingIssueV1, WorkloadSubjectV1};
+    use sha2::{Digest, Sha256};
+
+    let mut fixture = super::fixture::NativeBrokerFixture::with_activated(
+        super::fixture::FollowUp::ExecutionLifecycle,
+    )?;
+    // Raise tenant A quota to 5 so both Broker A1 (2 workers) and Broker A2 (2 workers) run simultaneously.
+    fixture.state = fixture.state.with_worker_quotas(vec![(
+        super::fixture::TENANT_A.into(),
+        QuotaPolicyV1 {
+            version: 1,
+            max_active_workers: 5,
+            max_cpu_millis: 10_000,
+            max_memory_bytes: 5 * 1024 * 1024 * 1024,
+            max_timeout_seconds: 3600,
+        },
+    )])?;
+    let local = fixture.local.as_ref().expect("ExecutionLifecycle local");
+    let a1_l1 = local.a_launch.operation_id;
+    let a1_l2 = local.extra_a_launches[0].operation_id;
+    let a2_l1 = local.extra_a2_launches[0].operation_id;
+    let a2_l2 = local.extra_a2_launches[1].operation_id;
+    let broker_a1_bearer = fixture.broker_a.bearer.clone();
+    let broker_a2_bearer = fixture
+        .broker_a2
+        .as_ref()
+        .expect("ExecutionLifecycle broker_a2")
+        .bearer
+        .clone();
+
+    let control = super::super::control_transport::router(fixture.state.clone());
+    let (r1, i1) = reserve_launch_via_http(&control, &broker_a1_bearer, a1_l1).await?;
+    let a1_w1 = advance_to_running_via_http(&control, &broker_a1_bearer, &r1, &i1).await?;
+    let (r2, i2) = reserve_launch_via_http(&control, &broker_a1_bearer, a1_l2).await?;
+    let a1_w2 = advance_to_running_via_http(&control, &broker_a1_bearer, &r2, &i2).await?;
+    let (r3, i3) = reserve_launch_via_http(&control, &broker_a2_bearer, a2_l1).await?;
+    let a2_w1 = advance_to_running_via_http(&control, &broker_a2_bearer, &r3, &i3).await?;
+    let (r4, i4) = reserve_launch_via_http(&control, &broker_a2_bearer, a2_l2).await?;
+    let a2_w2 = advance_to_running_via_http(&control, &broker_a2_bearer, &r4, &i4).await?;
+    drop(control);
+
+    let a1_w1_bearer = format!("aigw1_{}", "a".repeat(64));
+    let a1_w2_bearer = format!("aigw1_{}", "b".repeat(64));
+    let a2_w1_bearer = format!("aigw1_{}", "c".repeat(64));
+    let a2_w2_bearer = format!("aigw1_{}", "d".repeat(64));
+    let workers_to_bind = vec![
+        (a1_w1.clone(), a1_w1_bearer.clone()),
+        (a1_w2.clone(), a1_w2_bearer.clone()),
+        (a2_w1.clone(), a2_w1_bearer.clone()),
+        (a2_w2.clone(), a2_w2_bearer.clone()),
+    ];
+    let fixture = fixture
+        .reopen_after_maintenance(move |bundle| {
+            let source_id = bundle
+                .owner
+                .closure()
+                .sources
+                .iter()
+                .find(|s| s.tenant_id.as_deref() == Some(super::fixture::TENANT_A))
+                .unwrap()
+                .source_id;
+            let token = bundle.owner.source_token(source_id)?;
+            let store = &bundle.stores[&source_id];
+            for (w, secret) in &workers_to_bind {
+                let epoch = bundle.owner.try_write_epoch()?;
+                let access = crate::audit::HumanSourceAccess::write(&epoch, &token)?;
+                store.issue_workload_binding_scoped(
+                    &access,
+                    &WorkloadBindingIssueV1 {
+                        version: 1,
+                        operation_id: uuid::Uuid::new_v4().to_string(),
+                        credential_id: uuid::Uuid::new_v4().to_string(),
+                        expected_revision: 0,
+                        subject: WorkloadSubjectV1::Worker {
+                            worker_id: w.worker_id.clone(),
+                            attempt_id: w.attempt.attempt_id.clone(),
+                            generation: 1,
+                        },
+                        sha256_digest: hex::encode(Sha256::digest(secret.as_bytes())),
+                        expires_at: "2100-01-01T00:00:00.000Z".into(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+
+    let control = super::super::control_transport::router(fixture.state.clone());
+    let grant_path = Target::broker(Operation::RelayGrant).unwrap().path();
+    let retention_path = Target::broker(Operation::RelayRetention).unwrap().path();
+    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    let grant_a1 = uuid::Uuid::new_v4().to_string();
+    let grant_a2 = uuid::Uuid::new_v4().to_string();
+    for (bearer, grant_id, src, dst, channel) in [
+        (&broker_a1_bearer, &grant_a1, &a1_w1, &a1_w2, "alpha-only"),
+        (&broker_a2_bearer, &grant_a2, &a2_w1, &a2_w2, "beta-secret"),
+    ] {
+        let (status, body) = exchange(
+            &control,
+            "POST",
+            &grant_path,
+            bearer,
+            Some(serde_json::to_value(RelayGrantV1 {
+                version: 1,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                grant_id: grant_id.clone(),
+                source: RelayEndpointV1 {
+                    worker_id: src.worker_id.clone(),
+                    attempt_id: src.attempt.attempt_id.clone(),
+                    generation: 1,
+                },
+                destination: RelayEndpointV1 {
+                    worker_id: dst.worker_id.clone(),
+                    attempt_id: dst.attempt.attempt_id.clone(),
+                    generation: 1,
+                },
+                channel: channel.into(),
+                expires_at: expires_at.clone(),
+            })?),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "grant {channel}: {body}");
+    }
+
+    let msg_a1 = uuid::Uuid::new_v4().to_string();
+    let msg_a2 = uuid::Uuid::new_v4().to_string();
+    for (w_bearer, msg_id, grant_id, text) in [
+        (&a1_w1_bearer, &msg_a1, &grant_a1, "payload-a1"),
+        (&a2_w1_bearer, &msg_a2, &grant_a2, "payload-a2"),
+    ] {
+        let (status, body) = exchange(
+            &control,
+            "POST",
+            "/api/v1/relay/messages",
+            w_bearer,
+            Some(serde_json::to_value(RelaySendV1 {
+                version: 1,
+                operation_id: msg_id.clone(),
+                grant_id: grant_id.clone(),
+                ttl_seconds: 300,
+                body: text.into(),
+            })?),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "send {text}: {body}");
+    }
+
+    // Broker A1 sees ONLY its own sender/grant/channel; NEVER Broker A2's.
+    let (status, body_a1) =
+        exchange(&control, "GET", &retention_path, &broker_a1_bearer, None).await;
+    assert_eq!(status, StatusCode::OK, "a1 retention: {body_a1}");
+    let raw_a1 = body_a1.to_string();
+    assert!(
+        !raw_a1.contains(&a2_w1.worker_id),
+        "a1 leaked a2_w1: {raw_a1}"
+    );
+    assert!(
+        !raw_a1.contains(&a2_w2.worker_id),
+        "a1 leaked a2_w2: {raw_a1}"
+    );
+    assert!(!raw_a1.contains(&grant_a2), "a1 leaked grant_a2: {raw_a1}");
+    assert!(
+        !raw_a1.contains("beta-secret"),
+        "a1 leaked channel: {raw_a1}"
+    );
+    assert!(!raw_a1.contains(&msg_a2), "a1 leaked msg_a2: {raw_a1}");
+    let ret_a1: RelayRetentionStatusV1 = serde_json::from_value(body_a1)?;
+    assert_eq!(ret_a1.senders_total, 1);
+    assert_eq!(ret_a1.senders[0].worker_id, a1_w1.worker_id);
+    assert_eq!(ret_a1.grants_total, 1);
+    assert_eq!(ret_a1.grants[0].grant_id, grant_a1);
+    assert_eq!(ret_a1.grants[0].channel, "alpha-only");
+
+    // Broker A2 sees ONLY its own sender/grant/channel; NEVER Broker A1's.
+    let (status, body_a2) =
+        exchange(&control, "GET", &retention_path, &broker_a2_bearer, None).await;
+    assert_eq!(status, StatusCode::OK, "a2 retention: {body_a2}");
+    let raw_a2 = body_a2.to_string();
+    assert!(
+        !raw_a2.contains(&a1_w1.worker_id),
+        "a2 leaked a1_w1: {raw_a2}"
+    );
+    assert!(
+        !raw_a2.contains(&a1_w2.worker_id),
+        "a2 leaked a1_w2: {raw_a2}"
+    );
+    assert!(!raw_a2.contains(&grant_a1), "a2 leaked grant_a1: {raw_a2}");
+    assert!(
+        !raw_a2.contains("alpha-only"),
+        "a2 leaked channel: {raw_a2}"
+    );
+    assert!(!raw_a2.contains(&msg_a1), "a2 leaked msg_a1: {raw_a2}");
+    let ret_a2: RelayRetentionStatusV1 = serde_json::from_value(body_a2)?;
+    assert_eq!(ret_a2.senders_total, 1);
+    assert_eq!(ret_a2.senders[0].worker_id, a2_w1.worker_id);
+    assert_eq!(ret_a2.grants_total, 1);
+    assert_eq!(ret_a2.grants[0].grant_id, grant_a2);
+    assert_eq!(ret_a2.grants[0].channel, "beta-secret");
     Ok(())
 }

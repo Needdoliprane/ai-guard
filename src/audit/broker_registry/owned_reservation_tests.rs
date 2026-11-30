@@ -793,6 +793,8 @@ impl OwnedReservationSetupForTest {
             operator,
             HumanCapabilityV1::SettleExecution,
             request,
+            None,
+            None,
         )
     }
 
@@ -1439,7 +1441,7 @@ fn commit_owned_launch(
     let template = SessionLaunchTemplateV1 {
         version: 1,
         command: crate::model::CommandSpec {
-            argv: vec!["/bin/true".into()],
+            argv: vec!["/bin/echo".into(), "sandbox-ok".into()],
             cwd: "/workspace".into(),
         },
         profile: if egress.is_some() {
@@ -1495,7 +1497,7 @@ fn commit_owned_launch(
     let scope_and_gen = || {
         let epoch = native.bundle().owner.try_read_epoch().unwrap();
         let access = HumanSourceAccess::read(&epoch, &source).unwrap();
-        let scope = store
+        let mut scope = store
             .authorize_human_context_scoped(
                 &access,
                 principal,
@@ -1504,6 +1506,11 @@ fn commit_owned_launch(
                 ContextModeV1::Personal,
             )
             .unwrap();
+        if matches!(principal, PrincipalRefV1::HumanOidc { .. }) {
+            scope = scope
+                .restrict_capabilities([HumanCapabilityV1::LaunchSession].into_iter().collect())
+                .unwrap();
+        }
         let generation = store.modern_discovery_generation(&access).unwrap();
         (scope, generation)
     };
@@ -1685,7 +1692,6 @@ fn produce_owned_decision(
         crate::audit::OwnedInitialDecisionPlan::Evaluate {
             request,
             request_hash,
-            material_hash: _,
         } => {
             let decision = policy::evaluate(&policy::Policy::default(), &request);
             let epoch = native.bundle().owner.try_read_epoch().unwrap();
@@ -1810,6 +1816,80 @@ fn owned_reservation_binds_launch_material_and_egress_policy_and_fails_closed_on
         refused(reserve(&native, "A", BEARER, &bad_egress)),
         Refusal::InvalidRequest
     );
+
+    // 4b. Spec MEDIUM 3: a launch-bound reservation citing a `security.decision`
+    // event WITHOUT `owned_initial_decision` origin metadata fails closed even
+    // when `decision_request` matches `material.decision_request()` verbatim.
+    {
+        let (launch_u, template_u) = commit_owned_launch(
+            &native,
+            &native.initiator,
+            &native.membership_id,
+            2,
+            broker_id,
+            None,
+            &crate::audit::session_prepare::LaunchInitiator::LOCAL,
+        );
+        let (gen_u, id_u) = authenticated(&native, "A", BEARER).unwrap();
+        let mat_u = {
+            let epoch = native.bundle().owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+            store
+                .owned_launch_material(
+                    &access,
+                    &OwnedBrokerWindow::new(gen_u, BEARER),
+                    &facts,
+                    &id_u,
+                    launch_u.operation_id,
+                    None,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let hash_u = mat_u.material_hash().unwrap();
+        let dr = mat_u.decision_request().unwrap();
+        let req_hash = decision_codec::validate_request(&dr, &store.redactor).unwrap();
+        let dec = policy::evaluate(&policy::Policy::default(), &dr);
+        let ev = decision_codec::build_event(&dr, &req_hash, dec, Value::Null).unwrap();
+        let stored = {
+            let epoch = native.bundle().owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+            let mut db = store.db.lock().unwrap();
+            let tx = store
+                .begin_checked_scoped(&mut db, &access, StoreOperationClass::Business)
+                .unwrap();
+            let (ev, payload) = store.prepare_event(ev).unwrap();
+            let stored = store.append_in_transaction(&tx, ev, payload).unwrap();
+            store.commit_checked(tx).unwrap();
+            stored
+        };
+        let spec_u = template_u
+            .launch_spec(mat_u.session_id, authority_uuid, &"b".repeat(64))
+            .unwrap();
+        let mut unattributed_req = request(
+            engaged_subject(&native, "A", BEARER),
+            AdmissionV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                decision_request: dr.clone(),
+                receipt: DecisionReceiptV1 {
+                    version: 1,
+                    request_id: dr.request_id,
+                    request_hash: req_hash,
+                    phase: DecisionPhaseV1::Initial,
+                    audit_seq: stored.seq,
+                    audit_hash: stored.hash,
+                },
+                launch: spec_u,
+            },
+        );
+        unattributed_req.launch_operation_id = Some(launch_u.operation_id);
+        unattributed_req.launch_material_hash = Some(hash_u);
+        assert_eq!(
+            refused(reserve(&native, "A", BEARER, &unattributed_req)),
+            Refusal::InvalidRequest
+        );
+    }
 
     // 5. Exact launch material + E1 policy admits and pins both launch and egress digests.
     let reserved = reserve(&native, "A", BEARER, &req).unwrap().unwrap();
@@ -2128,7 +2208,7 @@ fn native_store16_admits_reservation_claim_and_owned_egress_channel_open_preserv
     };
     assert_eq!(
         open_once(&opening_req).unwrap().unwrap_err(),
-        Refusal::InvalidRequest
+        Refusal::StateConflict
     );
 
     // Advance worker through the complete owned Store16 lifecycle to Running:
@@ -2794,6 +2874,7 @@ fn indoubt_owned_worker_cannot_be_promoted_to_active_or_claimed() {
     };
     for promotion in [
         WorkerTransitionV1::Prepare,
+        WorkerTransitionV1::Stop,
         WorkerTransitionV1::Created {
             inspection: inspection.clone(),
         },
@@ -2830,10 +2911,51 @@ fn indoubt_owned_worker_cannot_be_promoted_to_active_or_claimed() {
         );
     }
 
-    // Quota stays held until explicit durable settlement (`owned_settle_unclaimed`).
+    // Spec B3 TOCTOU: inside the committing SQLite transaction, `owned_operator_settle`
+    // fails closed with `SourceRebuildRequired` on stale `discovery_generation` and
+    // `AuthenticationRequired` on a missing/revoked operator `credential_id`.
     let source = setup.native.source("A");
     let store = setup.native.store("A");
     let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+    let current_gen = {
+        let epoch = setup.native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store.modern_discovery_generation(&access).unwrap()
+    };
+    {
+        let epoch = setup.native.bundle().owner.try_write_epoch().unwrap();
+        let access = HumanSourceAccess::write(&epoch, &source).unwrap();
+        assert_eq!(
+            store
+                .owned_operator_settle(
+                    &access,
+                    &facts,
+                    &setup.native.initiator,
+                    HumanCapabilityV1::SettleExecution,
+                    &settlement(&worker, OwnedSettlementEvidenceV1::Absent),
+                    Some(current_gen.advanced_for_test()),
+                    None,
+                )
+                .unwrap_err(),
+            Code::SourceRebuildRequired
+        );
+        assert_eq!(
+            store
+                .owned_operator_settle(
+                    &access,
+                    &facts,
+                    &setup.native.initiator,
+                    HumanCapabilityV1::SettleExecution,
+                    &settlement(&worker, OwnedSettlementEvidenceV1::Absent),
+                    Some(current_gen),
+                    Some(&Uuid::new_v4().to_string()),
+                )
+                .unwrap_err(),
+            Code::AuthenticationRequired
+        );
+    }
+
+    // Quota stays held until explicit durable settlement (`owned_settle_unclaimed`).
     let (generation, id) = authenticated(&setup.native, "A", token).unwrap();
     let settled = {
         let epoch = setup.native.bundle().owner.try_read_epoch().unwrap();
@@ -3080,4 +3202,817 @@ fn oidc_initiator_admitted_with_live_check_and_refused_on_logout_or_restart() {
             .unwrap_err(),
         Refusal::StateConflict
     );
+}
+
+/// Spec B2: `claim_helper_start_in` enforces `owned_admission::require_current`
+/// (including live `session_stopped` and OIDC admission checks) on ALL helper
+/// purposes — specifically `HelperPurposeV1::Export` and `HelperPurposeV1::FinalScan`
+/// in addition to `Import` / `ImportVerification`.
+#[test]
+fn helper_claim_export_and_final_scan_refuse_stopped_session_and_logged_out_oidc() {
+    use crate::control::{
+        ArmSubjectV1, ArmV1, ArmedStartClaimV1, ExportRequestV1, HelperObservationV1,
+        HelperPermissionV1, HelperPurposeV1, HelperStartClaimV1, HostClockMethodV1,
+        HostClockSampleV1, ImportVerificationReportV1, RuntimeInspectionV1, RuntimeObservationV1,
+        RuntimeStatusV1, WorkerTransitionV1, helper_execution_policy_v1,
+        session_control::OidcInitiatorSessionV1, session_stop::SessionStopRequestV1,
+    };
+    use crate::identity::ContextModeV1;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let clock_at = |ns: u128| HostClockSampleV1 {
+        version: 1,
+        method: HostClockMethodV1::DarwinMachContinuousV1,
+        boot_id: "11111111-1111-4111-8111-111111111111".into(),
+        continuous_ns_decimal: ns.to_string(),
+        observed_utc: Some((chrono::Utc::now() - chrono::Duration::seconds(2)).to_rfc3339()),
+    };
+
+    // Helper: drive a reserved worker through Import -> ImportVerification ->
+    // CreateIssued -> Created -> WorkerArm -> WorkerClaim -> Observe(Running) ->
+    // Observe(Exited/Terminal), then request an export and arm BOTH an `Export`
+    // helper and a `FinalScan` helper before returning their `ArmReceiptV1`s.
+    let drive_to_armed_post_run_helpers =
+        |native: &NativeOwnedForTest,
+         reserved: &OwnedSupervisedReservationResultV1,
+         intent_hash: &str,
+         oidc: Option<OidcInitiatorAdmits<'_>>| {
+            let source = native.source("A");
+            let store = native.store("A");
+            let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+            let step_worker = |w: &WorkerV1, transition: WorkerTransitionV1| -> WorkerV1 {
+                let (generation, id) = authenticated(native, "A", BEARER).unwrap();
+                let epoch = native.bundle().owner.try_read_epoch().unwrap();
+                let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+                store
+                    .owned_mutate_worker(
+                        &access,
+                        &OwnedBrokerWindow::new(generation, BEARER),
+                        &facts,
+                        &id,
+                        &WorkerMutationV1 {
+                            version: 1,
+                            operation_id: Uuid::new_v4().to_string(),
+                            worker_id: w.worker_id.clone(),
+                            attempt_id: w.attempt.attempt_id.clone(),
+                            expected_revision: w.revision,
+                            transition,
+                        },
+                        oidc,
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .worker
+            };
+            let arm_once = |arm: &ArmV1| {
+                let (generation, id) = authenticated(native, "A", BEARER).unwrap();
+                let epoch = native.bundle().owner.try_read_epoch().unwrap();
+                let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+                store
+                    .owned_arm_execution(
+                        &access,
+                        &OwnedBrokerWindow::new(generation, BEARER),
+                        &facts,
+                        &id,
+                        arm,
+                        oidc,
+                    )
+                    .unwrap()
+                    .unwrap()
+            };
+            let mut worker = step_worker(
+                reserved.admission.worker.as_ref().unwrap(),
+                WorkerTransitionV1::Prepare,
+            );
+            // Import helper
+            let import_id = Uuid::new_v4();
+            let import_policy =
+                helper_execution_policy_v1(&worker, HelperPurposeV1::Import, import_id).unwrap();
+            let import_arm = ArmV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                worker_id: worker.worker_id.clone(),
+                attempt_id: worker.attempt.attempt_id.clone(),
+                expected_revision: worker.revision,
+                intent_hash: intent_hash.into(),
+                subject: ArmSubjectV1::Helper {
+                    helper_id: import_id.to_string(),
+                    purpose: HelperPurposeV1::Import,
+                    policy_version: 1,
+                    permission: Box::new(HelperPermissionV1::Admission {
+                        receipt: reserved.admission.receipt.clone(),
+                    }),
+                },
+                inspection: RuntimeInspectionV1 {
+                    authority_id: import_policy.authority_id.clone(),
+                    runtime_kind: import_policy.runtime_kind,
+                    container_id: format!("{:064x}", import_id.as_u128()),
+                    stable_name: import_policy.stable_name.clone(),
+                    volume_name: import_policy.volume_name.clone(),
+                    image_id: import_policy.image_id.clone(),
+                    spec_hash: import_policy.spec_hash().unwrap(),
+                    cpu_millis: import_policy.cpu_millis,
+                    memory_bytes: import_policy.memory_bytes,
+                    pids_limit: import_policy.pids_limit,
+                    network: import_policy.network,
+                    security_preset: import_policy.security_preset,
+                    restart_policy: import_policy.restart_policy,
+                },
+                authority_binding_hash: "aa".repeat(32),
+                configuration_fingerprint_version: 2,
+                configuration_fingerprint: "cc".repeat(32),
+                clock: clock_at(100_000_000_000),
+                timeout_seconds: 120,
+                deadline_ns_decimal: (100_000_000_000_u128 + 120 * 1_000_000_000).to_string(),
+            };
+            let import_armed = arm_once(&import_arm);
+            {
+                let (generation, id) = authenticated(native, "A", BEARER).unwrap();
+                let epoch = native.bundle().owner.try_read_epoch().unwrap();
+                let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+                store
+                    .owned_claim_helper_start(
+                        &access,
+                        &OwnedBrokerWindow::new(generation, BEARER),
+                        &facts,
+                        &id,
+                        &HelperStartClaimV1 {
+                            version: 1,
+                            operation_id: Uuid::new_v4().to_string(),
+                            helper_id: import_id.to_string(),
+                            emitter_id: Uuid::new_v4().to_string(),
+                            arm_receipt: import_armed.receipt.clone(),
+                            clock_check: clock_at(100_000_000_001),
+                        },
+                        oidc,
+                    )
+                    .unwrap()
+                    .unwrap();
+            }
+            let import_terminal = {
+                let (generation, id) = authenticated(native, "A", BEARER).unwrap();
+                let epoch = native.bundle().owner.try_read_epoch().unwrap();
+                let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+                store
+                    .owned_observe_helper(
+                        &access,
+                        &OwnedBrokerWindow::new(generation, BEARER),
+                        &facts,
+                        &id,
+                        &HelperObservationV1 {
+                            version: 1,
+                            operation_id: Uuid::new_v4().to_string(),
+                            helper_id: import_id.to_string(),
+                            arm_receipt: import_armed.receipt.clone(),
+                            observation: RuntimeObservationV1 {
+                                inspection: import_arm.inspection.clone(),
+                                observed_at: "2026-10-30T12:00:02Z".into(),
+                                status: RuntimeStatusV1::Exited,
+                                running: Some(false),
+                                started_at: Some("2026-10-30T12:00:00Z".into()),
+                                finished_at: Some("2026-10-30T12:00:01Z".into()),
+                                exit_code: Some(0),
+                                oom_killed: Some(false),
+                                restart_count: Some(0),
+                            },
+                            verification: None,
+                        },
+                    )
+                    .unwrap()
+                    .unwrap()
+            };
+            // ImportVerification helper
+            let verify_id = Uuid::new_v4();
+            let verify_policy =
+                helper_execution_policy_v1(&worker, HelperPurposeV1::ImportVerification, verify_id)
+                    .unwrap();
+            let verify_arm = ArmV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                worker_id: worker.worker_id.clone(),
+                attempt_id: worker.attempt.attempt_id.clone(),
+                expected_revision: worker.revision,
+                intent_hash: intent_hash.into(),
+                subject: ArmSubjectV1::Helper {
+                    helper_id: verify_id.to_string(),
+                    purpose: HelperPurposeV1::ImportVerification,
+                    policy_version: 1,
+                    permission: Box::new(HelperPermissionV1::ImportVerification {
+                        import_helper_id: import_id.to_string(),
+                        import_arm: import_armed.receipt,
+                        import_terminal,
+                        manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+                    }),
+                },
+                inspection: RuntimeInspectionV1 {
+                    authority_id: verify_policy.authority_id.clone(),
+                    runtime_kind: verify_policy.runtime_kind,
+                    container_id: format!("{:064x}", verify_id.as_u128()),
+                    stable_name: verify_policy.stable_name.clone(),
+                    volume_name: verify_policy.volume_name.clone(),
+                    image_id: verify_policy.image_id.clone(),
+                    spec_hash: verify_policy.spec_hash().unwrap(),
+                    cpu_millis: verify_policy.cpu_millis,
+                    memory_bytes: verify_policy.memory_bytes,
+                    pids_limit: verify_policy.pids_limit,
+                    network: verify_policy.network,
+                    security_preset: verify_policy.security_preset,
+                    restart_policy: verify_policy.restart_policy,
+                },
+                authority_binding_hash: "aa".repeat(32),
+                configuration_fingerprint_version: 2,
+                configuration_fingerprint: "cc".repeat(32),
+                clock: clock_at(100_000_000_002),
+                timeout_seconds: 120,
+                deadline_ns_decimal: (100_000_000_002_u128 + 120 * 1_000_000_000).to_string(),
+            };
+            let verify_armed = arm_once(&verify_arm);
+            {
+                let (generation, id) = authenticated(native, "A", BEARER).unwrap();
+                let epoch = native.bundle().owner.try_read_epoch().unwrap();
+                let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+                store
+                    .owned_claim_helper_start(
+                        &access,
+                        &OwnedBrokerWindow::new(generation, BEARER),
+                        &facts,
+                        &id,
+                        &HelperStartClaimV1 {
+                            version: 1,
+                            operation_id: Uuid::new_v4().to_string(),
+                            helper_id: verify_id.to_string(),
+                            emitter_id: Uuid::new_v4().to_string(),
+                            arm_receipt: verify_armed.receipt.clone(),
+                            clock_check: clock_at(100_000_000_003),
+                        },
+                        oidc,
+                    )
+                    .unwrap()
+                    .unwrap();
+            }
+            {
+                let (generation, id) = authenticated(native, "A", BEARER).unwrap();
+                let epoch = native.bundle().owner.try_read_epoch().unwrap();
+                let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+                store
+                    .owned_observe_helper(
+                        &access,
+                        &OwnedBrokerWindow::new(generation, BEARER),
+                        &facts,
+                        &id,
+                        &HelperObservationV1 {
+                            version: 1,
+                            operation_id: Uuid::new_v4().to_string(),
+                            helper_id: verify_id.to_string(),
+                            arm_receipt: verify_armed.receipt,
+                            observation: RuntimeObservationV1 {
+                                inspection: verify_arm.inspection.clone(),
+                                observed_at: "2026-10-30T12:00:02Z".into(),
+                                status: RuntimeStatusV1::Exited,
+                                running: Some(false),
+                                started_at: Some("2026-10-30T12:00:00Z".into()),
+                                finished_at: Some("2026-10-30T12:00:01Z".into()),
+                                exit_code: Some(0),
+                                oom_killed: Some(false),
+                                restart_count: Some(0),
+                            },
+                            verification: Some(ImportVerificationReportV1 {
+                                import_helper_id: import_id.to_string(),
+                                expected_manifest_digest: worker
+                                    .launch
+                                    .workspace_manifest_digest
+                                    .clone(),
+                                observed_manifest_digest: worker
+                                    .launch
+                                    .workspace_manifest_digest
+                                    .clone(),
+                            }),
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+            }
+            // Worker CreateIssued -> Created -> Arm -> Claim -> Running -> Exited (Terminal)
+            worker = step_worker(&worker, WorkerTransitionV1::CreateIssued);
+            let worker_inspection = RuntimeInspectionV1 {
+                authority_id: worker.launch.authority_id.clone(),
+                runtime_kind: worker.launch.runtime_kind,
+                container_id: format!("{:064x}", Uuid::new_v4().as_u128()),
+                stable_name: worker.attempt.stable_name.clone(),
+                volume_name: worker.attempt.volume_name.clone(),
+                image_id: worker.launch.image_id.clone(),
+                spec_hash: worker.spec_hash.clone(),
+                cpu_millis: worker.launch.cpu_millis,
+                memory_bytes: worker.launch.memory_bytes,
+                pids_limit: worker.launch.pids_limit,
+                network: worker.launch.network,
+                security_preset: worker.launch.security_preset,
+                restart_policy: worker.launch.restart_policy,
+            };
+            worker = step_worker(
+                &worker,
+                WorkerTransitionV1::Created {
+                    inspection: worker_inspection.clone(),
+                },
+            );
+            let worker_armed = arm_once(&ArmV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                worker_id: worker.worker_id.clone(),
+                attempt_id: worker.attempt.attempt_id.clone(),
+                expected_revision: worker.revision,
+                intent_hash: intent_hash.into(),
+                subject: ArmSubjectV1::Worker,
+                inspection: worker_inspection.clone(),
+                authority_binding_hash: "aa".repeat(32),
+                configuration_fingerprint_version: 2,
+                configuration_fingerprint: "bb".repeat(32),
+                clock: clock_at(100_000_000_010),
+                timeout_seconds: worker.launch.timeout_seconds,
+                deadline_ns_decimal: (100_000_000_010_u128
+                    + u128::from(worker.launch.timeout_seconds) * 1_000_000_000)
+                    .to_string(),
+            });
+            let claimed = {
+                let (generation, id) = authenticated(native, "A", BEARER).unwrap();
+                let epoch = native.bundle().owner.try_read_epoch().unwrap();
+                let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+                store
+                    .owned_claim_armed_start(
+                        &access,
+                        &OwnedBrokerWindow::new(generation, BEARER),
+                        &facts,
+                        &id,
+                        &ArmedStartClaimV1 {
+                            version: 1,
+                            operation_id: Uuid::new_v4().to_string(),
+                            worker_id: worker.worker_id.clone(),
+                            attempt_id: worker.attempt.attempt_id.clone(),
+                            expected_revision: worker.revision,
+                            emitter_id: Uuid::new_v4().to_string(),
+                            arm_receipt: worker_armed.receipt,
+                            clock_check: clock_at(100_000_000_011),
+                        },
+                        oidc,
+                    )
+                    .unwrap()
+                    .unwrap()
+            };
+            worker = step_worker(
+                &claimed.worker,
+                WorkerTransitionV1::Observe {
+                    observation: RuntimeObservationV1 {
+                        inspection: worker_inspection.clone(),
+                        observed_at: "2026-10-30T12:00:03Z".into(),
+                        status: RuntimeStatusV1::Running,
+                        running: Some(true),
+                        started_at: Some("2026-10-30T12:00:02Z".into()),
+                        finished_at: None,
+                        exit_code: None,
+                        oom_killed: Some(false),
+                        restart_count: Some(0),
+                    },
+                },
+            );
+            worker = step_worker(
+                &worker,
+                WorkerTransitionV1::Observe {
+                    observation: RuntimeObservationV1 {
+                        inspection: worker_inspection,
+                        observed_at: "2026-10-30T12:00:05Z".into(),
+                        status: RuntimeStatusV1::Exited,
+                        running: Some(false),
+                        started_at: Some("2026-10-30T12:00:02Z".into()),
+                        finished_at: Some("2026-10-30T12:00:04Z".into()),
+                        exit_code: Some(0),
+                        oom_killed: Some(false),
+                        restart_count: Some(0),
+                    },
+                },
+            );
+            assert_eq!(worker.state, WorkerStateV1::Terminal);
+
+            // Request export and arm BOTH Export and FinalScan helpers while session is still live.
+            let dest_ref = Uuid::new_v4().to_string();
+            let dest_hash = "d".repeat(64);
+            let export_receipt = {
+                let (generation, id) = authenticated(native, "A", BEARER).unwrap();
+                let epoch = native.bundle().owner.try_read_epoch().unwrap();
+                let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+                store
+                    .owned_request_export(
+                        &access,
+                        &OwnedBrokerWindow::new(generation, BEARER),
+                        &facts,
+                        &id,
+                        &ExportRequestV1 {
+                            version: 1,
+                            operation_id: Uuid::new_v4().to_string(),
+                            worker_id: worker.worker_id.clone(),
+                            attempt_id: worker.attempt.attempt_id.clone(),
+                            destination_ref: dest_ref.clone(),
+                            destination_intent_hash: dest_hash.clone(),
+                        },
+                        oidc,
+                    )
+                    .unwrap()
+                    .unwrap()
+            };
+            let export_helper_id = Uuid::new_v4();
+            let export_policy =
+                helper_execution_policy_v1(&worker, HelperPurposeV1::Export, export_helper_id)
+                    .unwrap();
+            let export_armed = arm_once(&ArmV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                worker_id: worker.worker_id.clone(),
+                attempt_id: worker.attempt.attempt_id.clone(),
+                expected_revision: worker.revision,
+                intent_hash: intent_hash.into(),
+                subject: ArmSubjectV1::Helper {
+                    helper_id: export_helper_id.to_string(),
+                    purpose: HelperPurposeV1::Export,
+                    policy_version: 1,
+                    permission: Box::new(HelperPermissionV1::Export {
+                        receipt: export_receipt,
+                        destination_ref: dest_ref,
+                        destination_intent_hash: dest_hash,
+                    }),
+                },
+                inspection: RuntimeInspectionV1 {
+                    authority_id: export_policy.authority_id.clone(),
+                    runtime_kind: export_policy.runtime_kind,
+                    container_id: format!("{:064x}", export_helper_id.as_u128()),
+                    stable_name: export_policy.stable_name.clone(),
+                    volume_name: export_policy.volume_name.clone(),
+                    image_id: export_policy.image_id.clone(),
+                    spec_hash: export_policy.spec_hash().unwrap(),
+                    cpu_millis: export_policy.cpu_millis,
+                    memory_bytes: export_policy.memory_bytes,
+                    pids_limit: export_policy.pids_limit,
+                    network: export_policy.network,
+                    security_preset: export_policy.security_preset,
+                    restart_policy: export_policy.restart_policy,
+                },
+                authority_binding_hash: "aa".repeat(32),
+                configuration_fingerprint_version: 2,
+                configuration_fingerprint: "cc".repeat(32),
+                clock: clock_at(100_000_000_020),
+                timeout_seconds: 120,
+                deadline_ns_decimal: (100_000_000_020_u128 + 120 * 1_000_000_000).to_string(),
+            });
+            let final_scan_id = Uuid::new_v4();
+            let final_scan_policy =
+                helper_execution_policy_v1(&worker, HelperPurposeV1::FinalScan, final_scan_id)
+                    .unwrap();
+            let final_scan_armed = arm_once(&ArmV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                worker_id: worker.worker_id.clone(),
+                attempt_id: worker.attempt.attempt_id.clone(),
+                expected_revision: worker.revision,
+                intent_hash: intent_hash.into(),
+                subject: ArmSubjectV1::Helper {
+                    helper_id: final_scan_id.to_string(),
+                    purpose: HelperPurposeV1::FinalScan,
+                    policy_version: 1,
+                    permission: Box::new(HelperPermissionV1::Admission {
+                        receipt: reserved.admission.receipt.clone(),
+                    }),
+                },
+                inspection: RuntimeInspectionV1 {
+                    authority_id: final_scan_policy.authority_id.clone(),
+                    runtime_kind: final_scan_policy.runtime_kind,
+                    container_id: format!("{:064x}", final_scan_id.as_u128()),
+                    stable_name: final_scan_policy.stable_name.clone(),
+                    volume_name: final_scan_policy.volume_name.clone(),
+                    image_id: final_scan_policy.image_id.clone(),
+                    spec_hash: final_scan_policy.spec_hash().unwrap(),
+                    cpu_millis: final_scan_policy.cpu_millis,
+                    memory_bytes: final_scan_policy.memory_bytes,
+                    pids_limit: final_scan_policy.pids_limit,
+                    network: final_scan_policy.network,
+                    security_preset: final_scan_policy.security_preset,
+                    restart_policy: final_scan_policy.restart_policy,
+                },
+                authority_binding_hash: "aa".repeat(32),
+                configuration_fingerprint_version: 2,
+                configuration_fingerprint: "cc".repeat(32),
+                clock: clock_at(100_000_000_021),
+                timeout_seconds: 120,
+                deadline_ns_decimal: (100_000_000_021_u128 + 120 * 1_000_000_000).to_string(),
+            });
+            (
+                (export_helper_id, export_armed.receipt),
+                (final_scan_id, final_scan_armed.receipt),
+            )
+        };
+
+    // Case 1: HumanLocal session stopped -> BOTH Export and FinalScan HelperClaim fail closed.
+    {
+        let native = NativeOwnedForTest::new();
+        native.activate();
+        native.set_capabilities(
+            2,
+            &[
+                HumanCapabilityV1::LaunchSession,
+                HumanCapabilityV1::ReadMetadata,
+                HumanCapabilityV1::StopSession,
+            ],
+        );
+        let authority_uuid = Uuid::new_v4();
+        let authority = authority_uuid.to_string();
+        let broker = enroll(
+            &native,
+            "A",
+            grant(&authority, BrokerRuntimeKindV1::Docker),
+            BEARER,
+        );
+        let broker_id = Uuid::parse_str(&broker.grant.broker_id).unwrap();
+        let (launch, template) = commit_owned_launch(
+            &native,
+            &native.initiator,
+            &native.membership_id,
+            2,
+            broker_id,
+            None,
+            &crate::audit::session_prepare::LaunchInitiator::LOCAL,
+        );
+        let source = native.source("A");
+        let store = native.store("A");
+        let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+        let material = {
+            let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+            let epoch = native.bundle().owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+            store
+                .owned_launch_material(
+                    &access,
+                    &OwnedBrokerWindow::new(generation, BEARER),
+                    &facts,
+                    &id,
+                    launch.operation_id,
+                    None,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let hash = material.material_hash().unwrap();
+        let dec = produce_owned_decision(&native, BEARER, launch.operation_id, &hash, None);
+        let spec = template
+            .launch_spec(material.session_id, authority_uuid, &"b".repeat(64))
+            .unwrap();
+        let mut req = request(
+            engaged_subject(&native, "A", BEARER),
+            AdmissionV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                decision_request: material.decision_request().unwrap(),
+                receipt: dec.receipt,
+                launch: spec,
+            },
+        );
+        req.launch_operation_id = Some(launch.operation_id);
+        req.launch_material_hash = Some(hash);
+        let reserved = reserve(&native, "A", BEARER, &req).unwrap().unwrap();
+        let ((export_id, export_arm), (final_id, final_arm)) =
+            drive_to_armed_post_run_helpers(&native, &reserved, &req.admission.intent_hash, None);
+
+        // Commit durable human STOP for the session.
+        let (scope, generation) = {
+            let epoch = native.bundle().owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+            (
+                store
+                    .authorize_human_context_scoped(
+                        &access,
+                        &native.initiator,
+                        &native.membership_id,
+                        2,
+                        ContextModeV1::Personal,
+                    )
+                    .unwrap(),
+                store.modern_discovery_generation(&access).unwrap(),
+            )
+        };
+        {
+            let epoch = native.bundle().owner.try_write_epoch().unwrap();
+            store
+                .owned_session_stop(
+                    &epoch,
+                    &source,
+                    &scope,
+                    Uuid::parse_str(&launch.session_id).unwrap(),
+                    &SessionStopRequestV1 {
+                        version: 1,
+                        operation_id: Uuid::new_v4(),
+                    },
+                    generation,
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        for (helper_id, arm_receipt, clock_ns) in [
+            (export_id, export_arm, 100_000_000_030_u128),
+            (final_id, final_arm, 100_000_000_031_u128),
+        ] {
+            let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+            let epoch = native.bundle().owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+            assert_eq!(
+                store
+                    .owned_claim_helper_start(
+                        &access,
+                        &OwnedBrokerWindow::new(generation, BEARER),
+                        &facts,
+                        &id,
+                        &HelperStartClaimV1 {
+                            version: 1,
+                            operation_id: Uuid::new_v4().to_string(),
+                            helper_id: helper_id.to_string(),
+                            emitter_id: Uuid::new_v4().to_string(),
+                            arm_receipt,
+                            clock_check: clock_at(clock_ns),
+                        },
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap_err(),
+                Refusal::StateConflict
+            );
+        }
+    }
+
+    // Case 2: HumanOidc initiator logs out -> BOTH Export and FinalScan HelperClaim fail closed.
+    {
+        let native = NativeOwnedForTest::new();
+        native.activate();
+        let oidc_principal = PrincipalRefV1::HumanOidc {
+            issuer: "https://issuer.example.test".into(),
+            subject: "oidc-helper-claim-user".into(),
+        };
+        let oidc_membership = Uuid::new_v4().to_string();
+        native.mutate(
+            "A",
+            IdentityChangeV1::Account {
+                expected_revision: 0,
+                account: HumanAccountV1 {
+                    version: 1,
+                    principal: oidc_principal.clone(),
+                    display_name: "OIDC Helper User".into(),
+                    revision: 1,
+                    active: true,
+                },
+            },
+        );
+        native.mutate(
+            "A",
+            IdentityChangeV1::Membership {
+                expected_revision: 0,
+                membership: MembershipV1 {
+                    version: 1,
+                    membership_id: oidc_membership.clone(),
+                    principal: oidc_principal.clone(),
+                    tenant_id: "A".into(),
+                    organization_scope: ORGANIZATION.into(),
+                    revision: 1,
+                    active: true,
+                    capabilities: [
+                        HumanCapabilityV1::LaunchSession,
+                        HumanCapabilityV1::ReadMetadata,
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+            },
+        );
+        let authority_uuid = Uuid::new_v4();
+        let authority = authority_uuid.to_string();
+        let broker = enroll(
+            &native,
+            "A",
+            grant(&authority, BrokerRuntimeKindV1::Docker),
+            BEARER,
+        );
+        let broker_id = Uuid::parse_str(&broker.grant.broker_id).unwrap();
+        let oidc_session = OidcInitiatorSessionV1 {
+            authentication_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let (launch, template) = commit_owned_launch(
+            &native,
+            &oidc_principal,
+            &oidc_membership,
+            1,
+            broker_id,
+            None,
+            &crate::audit::session_prepare::LaunchInitiator {
+                oidc_session: Some(oidc_session),
+                not_after: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+            },
+        );
+        let live = AtomicBool::new(true);
+        let expected_principal = oidc_principal.clone();
+        let check = |principal: &PrincipalRefV1,
+                     session: &OidcInitiatorSessionV1,
+                     cap: HumanCapabilityV1| {
+            live.load(Ordering::Acquire)
+                && principal == &expected_principal
+                && *session == oidc_session
+                && cap == HumanCapabilityV1::LaunchSession
+        };
+        let source = native.source("A");
+        let store = native.store("A");
+        let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+        let material = {
+            let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+            let epoch = native.bundle().owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+            store
+                .owned_launch_material(
+                    &access,
+                    &OwnedBrokerWindow::new(generation, BEARER),
+                    &facts,
+                    &id,
+                    launch.operation_id,
+                    Some(&check),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let hash = material.material_hash().unwrap();
+        let dec = produce_owned_decision(&native, BEARER, launch.operation_id, &hash, Some(&check));
+        let spec = template
+            .launch_spec(material.session_id, authority_uuid, &"b".repeat(64))
+            .unwrap();
+        let mut req = request(
+            engaged_subject(&native, "A", BEARER),
+            AdmissionV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                decision_request: material.decision_request().unwrap(),
+                receipt: dec.receipt,
+                launch: spec,
+            },
+        );
+        req.launch_operation_id = Some(launch.operation_id);
+        req.launch_material_hash = Some(hash);
+        let reserved = {
+            let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+            let epoch = native.bundle().owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+            store
+                .owned_supervised_reservation(
+                    &access,
+                    &OwnedBrokerWindow::new(generation, BEARER),
+                    &facts,
+                    &id,
+                    &req,
+                    &Redactor::new(vec![BEARER.to_owned()]),
+                    &policy::Policy::default(),
+                    &QuotaPolicyV1::default(),
+                    Some(&check),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let ((export_id, export_arm), (final_id, final_arm)) = drive_to_armed_post_run_helpers(
+            &native,
+            &reserved,
+            &req.admission.intent_hash,
+            Some(&check),
+        );
+
+        // OIDC logout -> BOTH Export and FinalScan helper start claims fail closed!
+        live.store(false, Ordering::Release);
+        for (helper_id, arm_receipt, clock_ns) in [
+            (export_id, export_arm, 100_000_000_040_u128),
+            (final_id, final_arm, 100_000_000_041_u128),
+        ] {
+            let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+            let epoch = native.bundle().owner.try_read_epoch().unwrap();
+            let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+            assert_eq!(
+                store
+                    .owned_claim_helper_start(
+                        &access,
+                        &OwnedBrokerWindow::new(generation, BEARER),
+                        &facts,
+                        &id,
+                        &HelperStartClaimV1 {
+                            version: 1,
+                            operation_id: Uuid::new_v4().to_string(),
+                            helper_id: helper_id.to_string(),
+                            emitter_id: Uuid::new_v4().to_string(),
+                            arm_receipt,
+                            clock_check: clock_at(clock_ns),
+                        },
+                        Some(&check),
+                    )
+                    .unwrap()
+                    .unwrap_err(),
+                Refusal::StateConflict
+            );
+        }
+    }
 }

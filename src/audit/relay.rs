@@ -577,14 +577,6 @@ impl Store {
     pub fn relay_grant(&self, input: &RelayGrantV1) -> anyhow::Result<RelayReceiptV1> {
         self.relay_grant_with_access(None, input)
     }
-    #[allow(dead_code)]
-    pub(crate) fn relay_grant_scoped(
-        &self,
-        access: &HumanSourceAccess<'_>,
-        input: &RelayGrantV1,
-    ) -> anyhow::Result<RelayReceiptV1> {
-        self.relay_grant_with_access(Some(access), input)
-    }
     pub(in crate::audit) fn relay_grant_in(
         &self,
         tx: &CheckedTransaction<'_>,
@@ -645,7 +637,7 @@ impl Store {
     pub fn relay_revoke(&self, input: &RelayRevokeV1) -> anyhow::Result<RelayReceiptV1> {
         self.relay_revoke_with_access(None, input)
     }
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn relay_revoke_scoped(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -1072,14 +1064,6 @@ impl Store {
     /// A caller retries the same operation/message pair; a different pair is a conflict.
     pub fn relay_prune(&self, input: &RelayPruneV1) -> anyhow::Result<RelayReceiptV1> {
         self.relay_prune_with_access(None, input)
-    }
-    #[allow(dead_code)]
-    pub(crate) fn relay_prune_scoped(
-        &self,
-        access: &HumanSourceAccess<'_>,
-        input: &RelayPruneV1,
-    ) -> anyhow::Result<RelayReceiptV1> {
-        self.relay_prune_with_access(Some(access), input)
     }
     pub(in crate::audit) fn relay_prune_in(
         &self,

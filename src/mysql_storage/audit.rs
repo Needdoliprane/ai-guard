@@ -39,9 +39,9 @@ use crate::{
     },
     identity::{
         AuthorizedScopeV1, ContextModeV1, HUMAN_MAX_PAGE_BYTES, HUMAN_MAX_PAGE_ITEMS,
-        HUMAN_PAGE_ENVELOPE_RESERVE, HumanEventContentV1, HumanEventItemV1, HumanEventMetadataV1,
-        HumanReadReceiptV1, HumanReadViewV1, HumanResourceItemV1, IdentityFailureV1,
-        PrincipalRefV1, VerifiedLocalCredentialV1,
+        HUMAN_PAGE_ENVELOPE_RESERVE, HumanEventItemV1, HumanEventMetadataV1, HumanReadReceiptV1,
+        HumanReadViewV1, HumanResourceItemV1, IdentityFailureV1, PrincipalRefV1,
+        VerifiedLocalCredentialV1,
     },
     model::{Decision, DecisionRequest, Event, Outcome, StoredEvent},
     policy::Policy,
@@ -2614,7 +2614,7 @@ impl MysqlAuditStore {
                 && !filter.export
                 && !filter.stream
                 && filter.view == HumanReadViewV1::Metadata,
-            "invalid owned MySQL human event page"
+            IdentityFailureV1::InvalidRequest
         );
         let mut request_id = String::new();
         let mut out = None;
@@ -3219,79 +3219,143 @@ impl MysqlAuditStore {
                 projection.check_event_filter(&current, filter)?;
                 let upper = upper.unwrap_or(head.seq);
                 ensure!(upper >= after, IdentityFailureV1::InvalidRequest);
-                let rows: Vec<Row> = if let Some(event_id) = &filter.event_id {
-                    tx.exec(
-                        "SELECT seq,event_id,received_at,prev_hash,hash,payload \
-                         FROM ai_guard_audit_event \
-                         WHERE seq>? AND seq<=? AND event_id=? ORDER BY seq ASC LIMIT 2",
-                        (after, upper, event_id.as_str()),
-                    )
-                    .await
-                    .map_err(driver_error)?
-                } else {
-                    tx.exec(
-                        "SELECT seq,event_id,received_at,prev_hash,hash,payload \
-                         FROM ai_guard_audit_event \
-                         WHERE seq>? AND seq<=? ORDER BY seq ASC",
-                        (after, upper),
-                    )
-                    .await
-                    .map_err(driver_error)?
-                };
+                const OWNED_EVENT_BATCH: usize = 128;
+                let scan_deadline = Instant::now() + DEADLINE;
                 let mut items = Vec::new();
                 let mut position = after;
                 let mut bytes = 0usize;
                 let mut has_more = false;
-                for row in rows {
-                    let stored = decode_event(row)?.stored;
-                    let Some(resource) =
-                        projection.authorized_event_resource(&current, &stored.event, filter)?
-                    else {
-                        continue;
-                    };
-                    if items.len() == limit {
-                        has_more = true;
-                        break;
+                if let Some(event_id) = &filter.event_id {
+                    let rows: Vec<Row> = tx
+                        .exec(
+                            "SELECT seq,event_id,received_at,prev_hash,hash,payload \
+                             FROM ai_guard_audit_event \
+                             WHERE seq>? AND seq<=? AND event_id=? ORDER BY seq ASC LIMIT 2",
+                            (after, upper, event_id.as_str()),
+                        )
+                        .await
+                        .map_err(driver_error)?;
+                    for row in rows {
+                        let stored = decode_event(row)?.stored;
+                        let Some(resource) = projection.authorized_event_resource(
+                            &current,
+                            &stored.event,
+                            filter,
+                        )?
+                        else {
+                            continue;
+                        };
+                        if items.len() == limit {
+                            has_more = true;
+                            break;
+                        }
+                        let event = stored.event;
+                        let item = HumanEventItemV1 {
+                            metadata: HumanEventMetadataV1 {
+                                id: event.id,
+                                timestamp: event.timestamp,
+                                received_at: stored.received_at,
+                                kind: event.kind,
+                                source: safe_source(&event.source),
+                                provenance: event.provenance,
+                                coverage: event.coverage,
+                                resource,
+                                decision: event.decision.as_ref().map(|d| d.outcome.clone()),
+                            },
+                            content: None,
+                        };
+                        let item: HumanEventItemV1 =
+                            serde_json::from_value(transient.value(&serde_json::to_value(&item)?))?;
+                        let size = serde_json::to_vec(&item)?.len();
+                        if bytes.checked_add(size).is_none_or(|total| {
+                            total > HUMAN_MAX_PAGE_BYTES - HUMAN_PAGE_ENVELOPE_RESERVE
+                        }) {
+                            ensure!(
+                                !items.is_empty(),
+                                "authorized event exceeds page byte limit"
+                            );
+                            has_more = true;
+                            break;
+                        }
+                        bytes += size;
+                        items.push(item);
+                        position = stored.seq;
                     }
-                    let event = stored.event;
-                    let mut item = HumanEventItemV1 {
-                        metadata: HumanEventMetadataV1 {
-                            id: event.id,
-                            timestamp: event.timestamp,
-                            received_at: stored.received_at,
-                            kind: event.kind,
-                            source: safe_source(&event.source),
-                            provenance: event.provenance,
-                            coverage: event.coverage,
-                            resource,
-                            decision: event.decision.as_ref().map(|d| d.outcome.clone()),
-                        },
-                        content: None,
-                    };
-                    if filter.view == HumanReadViewV1::Content {
-                        item.content = Some(HumanEventContentV1 {
-                            command: event.command,
-                            decision: event.decision,
-                            result: event.result,
-                            data: event.data,
-                        });
+                } else {
+                    let mut cursor = after;
+                    'scan: while cursor < upper {
+                        if Instant::now() >= scan_deadline {
+                            if !items.is_empty() {
+                                has_more = true;
+                                break;
+                            }
+                            return Err(MysqlProbeError::TimedOut.into());
+                        }
+                        let rows: Vec<Row> = tx
+                            .exec(
+                                "SELECT seq,event_id,received_at,prev_hash,hash,payload \
+                                 FROM ai_guard_audit_event \
+                                 WHERE seq>? AND seq<=? ORDER BY seq ASC LIMIT ?",
+                                (cursor, upper, OWNED_EVENT_BATCH as u64),
+                            )
+                            .await
+                            .map_err(driver_error)?;
+                        if rows.is_empty() {
+                            break;
+                        }
+                        let full_batch = rows.len() == OWNED_EVENT_BATCH;
+                        for row in rows {
+                            let stored = decode_event(row)?.stored;
+                            cursor = stored.seq;
+                            let Some(resource) = projection.authorized_event_resource(
+                                &current,
+                                &stored.event,
+                                filter,
+                            )?
+                            else {
+                                continue;
+                            };
+                            if items.len() == limit {
+                                has_more = true;
+                                break 'scan;
+                            }
+                            let event = stored.event;
+                            let item = HumanEventItemV1 {
+                                metadata: HumanEventMetadataV1 {
+                                    id: event.id,
+                                    timestamp: event.timestamp,
+                                    received_at: stored.received_at,
+                                    kind: event.kind,
+                                    source: safe_source(&event.source),
+                                    provenance: event.provenance,
+                                    coverage: event.coverage,
+                                    resource,
+                                    decision: event.decision.as_ref().map(|d| d.outcome.clone()),
+                                },
+                                content: None,
+                            };
+                            let item: HumanEventItemV1 = serde_json::from_value(
+                                transient.value(&serde_json::to_value(&item)?),
+                            )?;
+                            let size = serde_json::to_vec(&item)?.len();
+                            if bytes.checked_add(size).is_none_or(|total| {
+                                total > HUMAN_MAX_PAGE_BYTES - HUMAN_PAGE_ENVELOPE_RESERVE
+                            }) {
+                                ensure!(
+                                    !items.is_empty(),
+                                    "authorized event exceeds page byte limit"
+                                );
+                                has_more = true;
+                                break 'scan;
+                            }
+                            bytes += size;
+                            items.push(item);
+                            position = stored.seq;
+                        }
+                        if !full_batch {
+                            break;
+                        }
                     }
-                    let item: HumanEventItemV1 =
-                        serde_json::from_value(transient.value(&serde_json::to_value(&item)?))?;
-                    let size = serde_json::to_vec(&item)?.len();
-                    if bytes.checked_add(size).is_none_or(|total| {
-                        total > HUMAN_MAX_PAGE_BYTES - HUMAN_PAGE_ENVELOPE_RESERVE
-                    }) {
-                        ensure!(
-                            !items.is_empty(),
-                            "authorized event exceeds page byte limit"
-                        );
-                        has_more = true;
-                        break;
-                    }
-                    bytes += size;
-                    items.push(item);
-                    position = stored.seq;
                 }
                 let action = if filter.event_id.is_some() {
                     "event"

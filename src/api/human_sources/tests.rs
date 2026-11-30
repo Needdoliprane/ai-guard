@@ -528,8 +528,16 @@ async fn modern_route_matrix_closes_before_body_extractors_and_store() {
                 continue;
             }
             let expected = if *path == HUMAN_OWNED_GRANT_CHANGE_PATH
-                // Native Store15 sources serve the owned integrity read; it
-                // authenticates before any Store access.
+                || *path == HUMAN_OWNED_WORKER_SETTLE_PATH
+                // Nominative egress policy administration (R19/R20) and owned
+                // integrity reads authenticate before any Store/body access.
+                || *method == "POST"
+                    && matches!(
+                        *path,
+                        "/api/v1/egress/policies/replace"
+                            | "/api/v1/egress/policies/revoke"
+                            | "/api/v1/egress/policies/inspect"
+                    )
                 || *method == "GET" && ["/api/integrity", "/api/v1/integrity"].contains(path)
             {
                 StatusCode::UNAUTHORIZED

@@ -2067,7 +2067,11 @@ fn enforce_owned_indoubt_guard(
             apply_worker_transition(&mut probe, mutation)?;
             conflict(probe.state != WorkerStateV1::Running)
         }
-        WorkerTransitionV1::Unknown { .. } | WorkerTransitionV1::Stop => Ok(()),
+        // A never-claimed `InDoubt` worker must leave via explicit durable
+        // settlement (`owned_settle_unclaimed` / `owned_operator_settle`),
+        // never `InDoubt -> Stop -> Stopping` which would strand quota.
+        WorkerTransitionV1::Stop => conflict(worker.attempt.start_operation_id.is_some()),
+        WorkerTransitionV1::Unknown { .. } => Ok(()),
     }
 }
 

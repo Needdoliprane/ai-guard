@@ -617,7 +617,7 @@ impl OidcGateway {
     /// in its mapped capability ceiling. Pure memory check — fails closed on
     /// logout, revocation, expiry, rotation or gateway restart. Zero token
     /// persistence into workers.
-    pub(crate) fn initiator_session_admits(
+    pub(super) fn initiator_session_admits(
         &self,
         principal: &PrincipalRefV1,
         session: &crate::control::session_control::OidcInitiatorSessionV1,

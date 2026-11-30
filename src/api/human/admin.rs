@@ -598,7 +598,7 @@ pub(super) async fn change_grant(
 /// Bound of one operator settlement submission.
 pub(super) const OPERATOR_SETTLE_BODY_MAX_BYTES: usize = 8 * 1024;
 
-fn invalid_settlement_request() -> (StatusCode, Json<Value>) {
+pub(super) fn invalid_settlement_request() -> (StatusCode, Json<Value>) {
     failure(
         StatusCode::BAD_REQUEST,
         "invalid_settlement_request",
@@ -610,10 +610,11 @@ fn invalid_settlement_request() -> (StatusCode, Json<Value>) {
 /// `POST /api/v1/human/owned/admin/workers/{id}/settle`: nominative operator
 /// settlement of a never-claimed owned worker whose attributed broker
 /// incarnation can no longer present (revoked or replaced by a later grant).
-/// Requires a live local operator context in `Administration` mode holding
-/// `SettleExecution`, revalidated inside the write transaction and again
-/// before publication. Fails closed on revocation, stale discovery generation,
-/// active incarnation, or claimed start (`run-2 D2`).
+/// Authenticates, validates `Administration` + `SettleExecution` context,
+/// local proof source, SQLite store, discovery generation/writer epoch, and
+/// canonical worker UUID BEFORE polling the request body; then revalidates
+/// credential, membership, and discovery generation inside the committing
+/// SQLite `Business` transaction (`run-2 D2`).
 pub(super) async fn owned_operator_settle(
     State(state): State<GatewayState>,
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
@@ -625,15 +626,51 @@ pub(super) async fn owned_operator_settle(
     if state.owned_human.is_none() {
         return Err(super::super::human_sources::unavailable());
     }
+    let (mut parts, body) = request.into_parts();
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
+    let HumanProofSource::Local(source) = proof.source else {
+        return Err(super::super::human_sources::unavailable());
+    };
+    let headers = parts.headers.clone();
+    // Pre-body authorization, SQLite profile, health, and discovery-generation
+    // preflight: 401/403/503 fail closed without polling the request body.
+    let preflight_selected = headers.clone();
+    let preflight_headers = headers.clone();
+    run_human_writer(
+        &state,
+        &proof,
+        Some(&preflight_selected),
+        move |state, proof| {
+            let (_, tenant, scope) =
+                selected_context_for_writer(&state, &proof, &preflight_headers)?;
+            if scope.mode() != ContextModeV1::Administration
+                || !scope.has_capability(HumanCapabilityV1::SettleExecution)
+            {
+                return Err(failure(
+                    StatusCode::FORBIDDEN,
+                    "permission_denied",
+                    "This context does not hold SettleExecution in Administration mode.",
+                    "review_permissions",
+                ));
+            }
+            let store = tenant.store.sqlite_api()?;
+            let owned = state
+                .owned_human
+                .as_ref()
+                .ok_or_else(super::super::human_sources::unavailable)?;
+            owned.verify_writer_generation(source, store)?;
+            Ok(())
+        },
+    )
+    .await?;
+    // Validate the canonical worker path parameter after authentication and
+    // authorization, and strictly before reading/deserializing the body.
     let Path(worker_param) = path.map_err(|_| invalid_settlement_request())?;
     let worker_id = crate::control::session_control::canonical_uuid(&worker_param)
         .ok()
         .filter(|id| !id.is_nil())
         .ok_or_else(invalid_settlement_request)?
         .to_string();
-    let (mut parts, body) = request.into_parts();
-    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
-    let headers = parts.headers.clone();
     let (_, settlement) = delegated_change_body::<OwnedSettlementRequestV1>(
         Request::from_parts(parts, body),
         OPERATOR_SETTLE_BODY_MAX_BYTES,
@@ -664,11 +701,13 @@ pub(super) async fn owned_operator_settle(
             .owned_human
             .as_ref()
             .ok_or_else(super::super::human_sources::unavailable)?;
-        let HumanProofSource::Local(source) = proof.source else {
-            return Err(super::super::human_sources::unavailable());
-        };
-        let result =
-            owned.operator_settle(source, store, &proof.credential.principal, &settlement)?;
+        let result = owned.operator_settle(
+            source,
+            store,
+            &proof.credential.principal,
+            &proof.credential.credential_id,
+            &settlement,
+        )?;
         reauthenticate_for_writer(&state, &proof)?;
         unredacted(&proof, &result)?;
         Ok(Json(result))

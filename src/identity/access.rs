@@ -50,9 +50,11 @@ pub struct HumanIdentityV1 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HumanBrokerRegistryReadProfileV1 {
     #[serde(rename = "human_broker_registry_owned_v1")]
     OwnedV1,
+    Unavailable,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

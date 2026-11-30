@@ -574,8 +574,19 @@ pub(crate) enum OwnedInitialDecisionPlan {
     Evaluate {
         request: DecisionRequest,
         request_hash: String,
-        material_hash: String,
     },
+}
+
+/// Verified durable inputs shared between Phase 1 (`owned_prepare_initial_decision`)
+/// and Phase 3 (`owned_commit_initial_decision`).
+struct PreparedInitialDecision {
+    material: OwnedLaunchMaterialV1,
+    material_hash: String,
+    broker_id: String,
+    incarnation_id: String,
+    request: DecisionRequest,
+    request_hash: String,
+    existing: Option<crate::model::StoredEvent>,
 }
 
 /// Look up a committed native launch operation for `session_id`, if the
@@ -653,6 +664,71 @@ fn verify_owned_initial_decision_replay(
 }
 
 impl Store {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_initial_decision_in(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        clock: &super::workload::AuthorizedControlTimeV1,
+        facts: &OwnedRetainedSourceFacts,
+        identity: &BrokerIdentityV1,
+        launch_operation_id: Uuid,
+        input: &OwnedInitialDecisionRequestV1,
+        oidc: Option<OidcInitiatorAdmits<'_>>,
+    ) -> OwnedExecutionOutcome<PreparedInitialDecision> {
+        let fail = |error: anyhow::Error| classify(self, &error);
+        let current = self.owned_current(tx, clock, facts, identity)?;
+        let version: i64 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|error| fail(error.into()))?;
+        if !owned_admission::admits_owned_rail(version) {
+            return Ok(Err(ExecutionCode::FormatNotAdmitted));
+        }
+        let material = match self.owned_launch_material_in(
+            tx,
+            clock,
+            facts,
+            identity,
+            launch_operation_id,
+            oidc,
+        )? {
+            Ok(material) => material,
+            Err(code) => return Ok(Err(code)),
+        };
+        let material_hash = material.material_hash().map_err(fail)?;
+        if material_hash != input.material_hash {
+            return Ok(Err(ExecutionCode::InvalidRequest));
+        }
+        let request = material.decision_request().map_err(fail)?;
+        let request_hash = match decision_codec::validate_request(&request, &self.redactor) {
+            Ok(hash) => hash,
+            Err(_) => return Ok(Err(ExecutionCode::InvalidRequest)),
+        };
+        let existing = match Store::lookup_decision(tx, &request, &request_hash) {
+            Ok(existing) => existing,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<decision_codec::DecisionFailure>(),
+                    Some(
+                        decision_codec::DecisionFailure::Conflict
+                            | decision_codec::DecisionFailure::AmbiguousHistory
+                    )
+                ) =>
+            {
+                return Ok(Err(ExecutionCode::OperationConflict));
+            }
+            Err(error) => return Err(fail(error)),
+        };
+        Ok(Ok(PreparedInitialDecision {
+            material,
+            material_hash,
+            broker_id: current.identity.subject.broker_id,
+            incarnation_id: current.identity.subject.incarnation_id,
+            request,
+            request_hash,
+            existing,
+        }))
+    }
+
     /// Phase 1 of the owned `InitialDecision` member (D5/H5): validates broker
     /// proof, `Format15 | Format16`, live `owned_launch_material_in` (including
     /// `session_stopped` and OIDC initiator admission), and exact `material_hash`.
@@ -675,58 +751,27 @@ impl Store {
         }
         let proof = OwnedProof::Windowed(window, identity);
         self.owned_business(access, &proof, false, |tx, clock| {
-            let fail = |error: anyhow::Error| classify(self, &error);
-            let current = self.owned_current(tx, clock, facts, identity)?;
-            let version: i64 = tx
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .map_err(|error| fail(error.into()))?;
-            if !owned_admission::admits_owned_rail(version) {
-                return Ok(Err(ExecutionCode::FormatNotAdmitted));
-            }
-            let material = match self.owned_launch_material_in(
+            let prepared = match self.resolve_initial_decision_in(
                 tx,
                 clock,
                 facts,
                 identity,
                 launch_operation_id,
+                input,
                 oidc,
             )? {
-                Ok(material) => material,
+                Ok(prepared) => prepared,
                 Err(code) => return Ok(Err(code)),
             };
-            let material_hash = material.material_hash().map_err(fail)?;
-            if material_hash != input.material_hash {
-                return Ok(Err(ExecutionCode::InvalidRequest));
-            }
-            let request = material.decision_request().map_err(fail)?;
-            let request_hash = match decision_codec::validate_request(&request, &self.redactor) {
-                Ok(hash) => hash,
-                Err(_) => return Ok(Err(ExecutionCode::InvalidRequest)),
-            };
-            let existing = match Store::lookup_decision(tx, &request, &request_hash) {
-                Ok(existing) => existing,
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<decision_codec::DecisionFailure>(),
-                        Some(
-                            decision_codec::DecisionFailure::Conflict
-                                | decision_codec::DecisionFailure::AmbiguousHistory
-                        )
-                    ) =>
-                {
-                    return Ok(Err(ExecutionCode::OperationConflict));
-                }
-                Err(error) => return Err(fail(error)),
-            };
-            if let Some(stored) = existing {
+            if let Some(stored) = prepared.existing {
                 let replayed = match verify_owned_initial_decision_replay(
                     &stored,
-                    &material,
-                    &material_hash,
-                    &current.identity.subject.broker_id,
-                    &current.identity.subject.incarnation_id,
-                    &request,
-                    &request_hash,
+                    &prepared.material,
+                    &prepared.material_hash,
+                    &prepared.broker_id,
+                    &prepared.incarnation_id,
+                    &prepared.request,
+                    &prepared.request_hash,
                 ) {
                     Ok(replayed) => replayed,
                     Err(code) => return Ok(Err(code)),
@@ -738,9 +783,8 @@ impl Store {
                 return Ok(Err(ExecutionCode::SupervisionInactive));
             }
             Ok(Ok(OwnedInitialDecisionPlan::Evaluate {
-                request,
-                request_hash,
-                material_hash,
+                request: prepared.request,
+                request_hash: prepared.request_hash,
             }))
         })
     }
@@ -771,62 +815,30 @@ impl Store {
         let proof = OwnedProof::Windowed(window, identity);
         self.owned_business(access, &proof, true, |tx, clock| {
             let fail = |error: anyhow::Error| classify(self, &error);
-            let current = self.owned_current(tx, clock, facts, identity)?;
-            let version: i64 = tx
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .map_err(|error| fail(error.into()))?;
-            if !owned_admission::admits_owned_rail(version) {
-                return Ok(Err(ExecutionCode::FormatNotAdmitted));
-            }
-            let material = match self.owned_launch_material_in(
+            let prepared = match self.resolve_initial_decision_in(
                 tx,
                 clock,
                 facts,
                 identity,
                 launch_operation_id,
+                input,
                 oidc,
             )? {
-                Ok(material) => material,
+                Ok(prepared) => prepared,
                 Err(code) => return Ok(Err(code)),
             };
-            let material_hash = material.material_hash().map_err(fail)?;
-            if material_hash != input.material_hash {
-                return Ok(Err(ExecutionCode::InvalidRequest));
-            }
-            let request = material.decision_request().map_err(fail)?;
-            let request_hash = match decision_codec::validate_request(&request, &self.redactor) {
-                Ok(hash) => hash,
-                Err(_) => return Ok(Err(ExecutionCode::InvalidRequest)),
-            };
-            if request_hash != expected_request_hash {
+            if prepared.request_hash != expected_request_hash {
                 return Ok(Err(ExecutionCode::OperationConflict));
             }
-            let existing = match Store::lookup_decision(tx, &request, &request_hash) {
-                Ok(existing) => existing,
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<decision_codec::DecisionFailure>(),
-                        Some(
-                            decision_codec::DecisionFailure::Conflict
-                                | decision_codec::DecisionFailure::AmbiguousHistory
-                        )
-                    ) =>
-                {
-                    return Ok(Err(ExecutionCode::OperationConflict));
-                }
-                Err(error) => return Err(fail(error)),
-            };
-            let broker_id = current.identity.subject.broker_id.as_str();
-            let incarnation_id = current.identity.subject.incarnation_id.as_str();
-            if let Some(stored) = existing {
+            if let Some(stored) = prepared.existing {
                 let replayed = match verify_owned_initial_decision_replay(
                     &stored,
-                    &material,
-                    &material_hash,
-                    broker_id,
-                    incarnation_id,
-                    &request,
-                    &request_hash,
+                    &prepared.material,
+                    &prepared.material_hash,
+                    &prepared.broker_id,
+                    &prepared.incarnation_id,
+                    &prepared.request,
+                    &prepared.request_hash,
                 ) {
                     Ok(replayed) => replayed,
                     Err(code) => return Ok(Err(code)),
@@ -837,15 +849,23 @@ impl Store {
             if !tx.lease.active {
                 return Ok(Err(ExecutionCode::SupervisionInactive));
             }
-            let mut event =
-                decision_codec::build_event(&request, &request_hash, decision.clone(), jev)
-                    .map_err(fail)?;
+            let mut event = decision_codec::build_event(
+                &prepared.request,
+                &prepared.request_hash,
+                decision.clone(),
+                jev,
+            )
+            .map_err(fail)?;
             event.id = crate::model::bound_event_id(
                 OWNED_INITIAL_DECISION_EVENT_DOMAIN,
                 launch_operation_id,
             );
-            event.data[OWNED_INITIAL_DECISION_ORIGIN] =
-                owned_initial_decision_origin(&material, &material_hash, broker_id, incarnation_id);
+            event.data[OWNED_INITIAL_DECISION_ORIGIN] = owned_initial_decision_origin(
+                &prepared.material,
+                &prepared.material_hash,
+                &prepared.broker_id,
+                &prepared.incarnation_id,
+            );
             let (event, payload) = self.prepare_event(event).map_err(fail)?;
             let stored = self
                 .append_in_transaction(tx, event, payload)
@@ -853,13 +873,13 @@ impl Store {
             let result = OwnedInitialDecisionResultV1 {
                 version: 1,
                 launch_operation_id,
-                material_hash,
-                request: request.clone(),
+                material_hash: prepared.material_hash,
+                request: prepared.request.clone(),
                 decision,
                 receipt: DecisionReceiptV1 {
                     version: 1,
-                    request_id: request.request_id,
-                    request_hash,
+                    request_id: prepared.request.request_id,
+                    request_hash: prepared.request_hash,
                     phase: DecisionPhaseV1::Initial,
                     audit_seq: stored.seq,
                     audit_hash: stored.hash,

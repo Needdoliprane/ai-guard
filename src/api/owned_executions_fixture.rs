@@ -146,6 +146,8 @@ pub(crate) struct LocalSessions {
     pub(crate) a_settler: Option<LocalHuman>,
     /// Additional open tenant-A launches (only populated for `FollowUp::ExecutionLifecycle`).
     pub(crate) extra_a_launches: Vec<SessionLaunchReceiptV1>,
+    /// Open tenant-A launches designated to `broker_a2` (only populated for `FollowUp::ExecutionLifecycle`).
+    pub(crate) extra_a2_launches: Vec<SessionLaunchReceiptV1>,
 }
 
 pub(crate) struct NativeBrokerFixture {
@@ -177,7 +179,7 @@ pub(crate) fn fixture_template() -> SessionLaunchTemplateV1 {
     SessionLaunchTemplateV1 {
         version: 1,
         command: CommandSpec {
-            argv: vec!["/bin/true".into()],
+            argv: vec!["/bin/echo".into(), "sandbox-ok".into()],
             cwd: "/workspace".into(),
         },
         profile: "strict".into(),
@@ -792,6 +794,15 @@ fn catalogue(
             vec![
                 local_session(&a, &a_launcher, broker_a, "local-a")?,
                 local_session(&a, &a_launcher, broker_a, "local-a")?,
+                local_session(&a, &a_launcher, broker_a, "local-a")?,
+            ]
+        } else {
+            Vec::new()
+        };
+        let extra_a2_launches = if follow_up == FollowUp::ExecutionLifecycle {
+            vec![
+                local_session(&a, &a_launcher, broker_a2, "local-a2")?,
+                local_session(&a, &a_launcher, broker_a2, "local-a2")?,
             ]
         } else {
             Vec::new()
@@ -824,6 +835,7 @@ fn catalogue(
             b_launch,
             a_settler,
             extra_a_launches,
+            extra_a2_launches,
         })
     } else {
         None
@@ -1084,7 +1096,6 @@ impl NativeBrokerFixture {
                 | FollowUp::LocalSessions
                 | FollowUp::InitiatorVariants
                 | FollowUp::ExpiringLaunch
-                | FollowUp::ExecutionLifecycle
         ) {
             None
         } else {
@@ -1108,7 +1119,7 @@ impl NativeBrokerFixture {
                     })?;
                     None
                 }
-                FollowUp::SecondBrokerA => {
+                FollowUp::SecondBrokerA | FollowUp::ExecutionLifecycle => {
                     maintenance.enroll(enrollment_request(
                         TENANT_A,
                         broker_a2_id,
