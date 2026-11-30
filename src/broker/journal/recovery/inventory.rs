@@ -173,6 +173,9 @@ impl StopJournal {
             .iter()
             .filter_map(|issue| issue.operation_id)
             .collect::<HashSet<_>>();
+        // Cursor pagination (`after: Option<Uuid>`) requires strict ascending
+        // operation_id order regardless of stop-restoration liveness tiers.
+        report.jobs.sort_unstable_by_key(|job| job.operation_id);
         let mut candidates = report
             .jobs
             .iter()

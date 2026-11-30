@@ -666,6 +666,17 @@ impl Fixture {
     ) -> anyhow::Result<EgressPolicyReceiptV1> {
         self.install_on(&self.stores[0], request)
     }
+    fn current_scope(&self, access: &HumanSourceAccess<'_>) -> crate::identity::AuthorizedScopeV1 {
+        self.stores[0]
+            .modern_authorize_human_context(
+                access,
+                &self.account.principal,
+                &self.membership.membership_id,
+                self.membership.revision,
+                crate::identity::ContextModeV1::Administration,
+            )
+            .unwrap_or_else(|_| self.scope.clone())
+    }
     pub(super) fn install_on(
         &self,
         store: &Store,
@@ -674,19 +685,13 @@ impl Fixture {
         let epoch = self.owner.try_write_epoch()?;
         let source = &self.sources[0];
         let access = HumanSourceAccess::write(&epoch, source)?;
+        let scope = self.current_scope(&access);
         let generation = self.stores[0].modern_discovery_generation(&access)?;
         let expected = crate::control::egress_policy::EgressPolicyExpectedScopeV1::new(
             self.stores[0].tenant_id(),
             &source.descriptor().durable_namespace_id.to_string(),
         )?;
-        store.egress_replace_policy_scoped(
-            &epoch,
-            source,
-            &self.scope,
-            &expected,
-            generation,
-            request,
-        )
+        store.egress_replace_policy_scoped(&epoch, source, &scope, &expected, generation, request)
     }
     pub(super) fn install_with_other_credential(
         &self,
@@ -781,6 +786,7 @@ impl Fixture {
     ) -> anyhow::Result<EgressPolicyReceiptV1> {
         let epoch = self.owner.try_write_epoch()?;
         let access = HumanSourceAccess::write(&epoch, &self.sources[0])?;
+        let scope = self.current_scope(&access);
         let generation = self.stores[0].modern_discovery_generation(&access)?;
         let expected = crate::control::egress_policy::EgressPolicyExpectedScopeV1::new(
             self.stores[0].tenant_id(),
@@ -792,7 +798,7 @@ impl Fixture {
         self.stores[0].egress_revoke_policy_scoped(
             &epoch,
             &self.sources[0],
-            &self.scope,
+            &scope,
             &expected,
             generation,
             request,
@@ -1318,7 +1324,7 @@ fn owned_control_startup_request(
 ) -> crate::human_authority::startup::HumanOwnedStartupRequest {
     use crate::human_authority::startup::{HumanOwnedSourceOptions, HumanOwnedStartupRequest};
 
-    let redactor = Redactor::new(vec![]);
+    let redactor = Redactor::new(vec!["synthetic-A-viewer".into()]);
     let configuration = HumanSourcesConfigurationV1::new(
         closure.sources.clone(),
         closure.configuration.clone(),

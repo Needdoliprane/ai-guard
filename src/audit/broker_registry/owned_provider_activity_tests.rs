@@ -119,6 +119,7 @@ struct Owned {
     /// Started under broker A's authority, exited and cleaned up.
     terminal: WorkerV1,
     grant_a: BrokerGrantMutationV1,
+    operator_a: PrincipalRefV1,
 }
 
 /// A reservation admitted with a quota above the default three active
@@ -262,6 +263,7 @@ fn owned() -> (Box<dyn Send>, Arc<Owned>) {
         seeded = Some((claude, codex, foreign, reserved, cancelled, terminal));
     });
     let (claude, codex, foreign, reserved, cancelled, terminal) = seeded.unwrap();
+    let operator_a = files.operator_a_membership().clone();
     let bundle = files.take_startup();
     let (a, b) = (source_id(&bundle, "A"), source_id(&bundle, "B"));
     let grant_a = grant(AUTHORITY_A);
@@ -270,7 +272,6 @@ fn owned() -> (Box<dyn Send>, Arc<Owned>) {
     enroll(&bundle, b, &grant(AUTHORITY_B), BROKER_B);
     let token = bundle.owner.source_token(a).unwrap();
     let store = bundle.stores.get(&a).unwrap();
-    let principal = crate::control::review_binding::tests::provision().policy;
     let identity = |change| {
         let mutation = IdentityMutationV1 {
             version: 1,
@@ -293,12 +294,12 @@ fn owned() -> (Box<dyn Send>, Arc<Owned>) {
         grant: ResourceGrantV1 {
             version: 1,
             tenant_id: "A".into(),
-            organization_scope: principal.organization_scope.clone(),
+            organization_scope: operator_a.organization_scope.clone(),
             resource: ResourceRefV1 {
                 kind: ResourceKindV1::Session,
                 resource_id: claude.launch.session_id.clone(),
             },
-            owner: principal.owner.clone(),
+            owner: operator_a.principal.clone(),
             revision: 1,
             active: true,
             shares: Vec::new(),
@@ -308,19 +309,24 @@ fn owned() -> (Box<dyn Send>, Arc<Owned>) {
         let epoch = bundle.owner.try_read_epoch()?;
         let access = HumanSourceAccess::read(&epoch, &token)?;
         Ok(store
-            .modern_human_profile(&access, &principal.owner, &Redactor::new(vec![]))?
+            .modern_human_profile(&access, &operator_a.principal, &Redactor::new(vec![]))?
             .memberships
             .remove(0))
     });
-    let previous = membership.revision;
-    membership.revision += 1;
-    membership
+    if !membership
         .capabilities
-        .insert(HumanCapabilityV1::ReadMetadata);
-    identity(IdentityChangeV1::Membership {
-        expected_revision: previous,
-        membership,
-    });
+        .contains(&HumanCapabilityV1::ReadMetadata)
+    {
+        let previous = membership.revision;
+        membership.revision += 1;
+        membership
+            .capabilities
+            .insert(HumanCapabilityV1::ReadMetadata);
+        identity(IdentityChangeV1::Membership {
+            expected_revision: previous,
+            membership,
+        });
+    }
     let owned = Owned {
         bundle,
         a,
@@ -332,6 +338,7 @@ fn owned() -> (Box<dyn Send>, Arc<Owned>) {
         cancelled,
         terminal,
         grant_a,
+        operator_a: operator_a.principal,
     };
     (Box::new(files), Arc::new(owned))
 }
@@ -461,9 +468,7 @@ fn batch(
 fn human_metadata(owned: &Owned) -> Vec<(String, String, String, String)> {
     let token = owned.bundle.owner.source_token(owned.a).unwrap();
     let store = owned.store(owned.a);
-    let principal = crate::control::review_binding::tests::provision()
-        .policy
-        .owner;
+    let principal = owned.operator_a.clone();
     let member = fresh(|| {
         let epoch = owned.bundle.owner.try_read_epoch()?;
         let access = HumanSourceAccess::read(&epoch, &token)?;

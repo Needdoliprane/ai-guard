@@ -299,7 +299,7 @@ fn replacement_configuration_and_source_inode_are_detected() {
     // both execute on every epoch validation.
     let fixture = Fixture::new(1);
     let owner = fixture.acquire().unwrap();
-    std::fs::write(fixture.files[1].1.path(), b"different-private-credential").unwrap();
+    std::fs::write(fixture.files[0].1.path(), b"different-private-credential").unwrap();
     assert!(matches!(
         owner.try_read_epoch(),
         Err(HumanAuthorityFailure::OwnerInvalid)

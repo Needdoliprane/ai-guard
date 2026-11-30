@@ -50,7 +50,6 @@ fn short_ipc_fixture_root() -> PathBuf {
 // observed or qualified, and this hook cannot be selected outside cfg(test).
 pub(super) struct SyntheticReadyControl {
     pub(super) actor: Mutex<Weak<FullActor>>,
-    epoch: Uuid,
     pub(super) missing_sample: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) sample: Mutex<Option<(Uuid, chrono::DateTime<chrono::FixedOffset>)>>,
     return_allowed: AtomicBool,
@@ -63,21 +62,23 @@ pub(super) enum SyntheticTarget {
     Arm(Uuid),
     PhysicalOperation(Uuid),
 }
-static SYNTHETIC_READY: OnceLock<Mutex<BTreeMap<SyntheticTarget, Arc<SyntheticReadyControl>>>> =
-    OnceLock::new();
-fn synthetic_registry() -> &'static Mutex<BTreeMap<SyntheticTarget, Arc<SyntheticReadyControl>>> {
+type SyntheticRegistryMap = BTreeMap<(Uuid, SyntheticTarget), Arc<SyntheticReadyControl>>;
+static SYNTHETIC_READY: OnceLock<Mutex<SyntheticRegistryMap>> = OnceLock::new();
+fn synthetic_registry() -> &'static Mutex<SyntheticRegistryMap> {
     SYNTHETIC_READY.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 fn synthetic_control(actor: &FullActor) -> Option<Arc<SyntheticReadyControl>> {
-    let controls = synthetic_registry().lock().unwrap();
+    let controls = synthetic_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     controls
-        .get(&SyntheticTarget::Arm(actor.key.arm_id))
+        .get(&(actor.key.epoch, SyntheticTarget::Arm(actor.key.arm_id)))
         .or_else(|| {
-            controls.get(&SyntheticTarget::PhysicalOperation(
-                actor.registration.owned.handle.operation_id(),
+            controls.get(&(
+                actor.key.epoch,
+                SyntheticTarget::PhysicalOperation(actor.registration.owned.handle.operation_id()),
             ))
         })
-        .filter(|control| control.epoch == actor.key.epoch)
         .cloned()
 }
 
@@ -238,7 +239,6 @@ impl OriginalIpcFixture {
     ) -> Arc<SyntheticReadyControl> {
         let control = Arc::new(SyntheticReadyControl {
             actor: Mutex::new(Weak::new()),
-            epoch: self.full.epoch,
             missing_sample: Mutex::new(None),
             sample: Mutex::new(None),
             return_allowed: AtomicBool::new(allow_return),
@@ -246,13 +246,17 @@ impl OriginalIpcFixture {
             stop_observed: AtomicBool::new(false),
             ready_allowed: AtomicBool::new(true),
         });
-        assert!(
-            synthetic_registry()
+        {
+            let mut controls = synthetic_registry()
                 .lock()
-                .unwrap()
-                .insert(id, Arc::clone(&control))
-                .is_none()
-        );
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let key = (self.full.epoch, id);
+            assert!(
+                !controls.contains_key(&key),
+                "duplicate synthetic ready registration within the same fixture epoch"
+            );
+            controls.insert(key, Arc::clone(&control));
+        }
         self.controls.push((id, Arc::clone(&control)));
         control
     }
@@ -448,6 +452,8 @@ impl OriginalIpcFixture {
             .unwrap();
         let actors: Vec<_> = self.full.actors.lock().unwrap().values().cloned().collect();
         for actor in actors {
+            actor.exit.store(true, Ordering::SeqCst);
+            actor.wake.notify_all();
             if let Ok(mut handle) = self.full.owners.take_retiring(actor.key) {
                 handle.join().unwrap();
             }
@@ -486,7 +492,10 @@ impl OriginalIpcFixture {
                 .unwrap();
         }
         for (id, _) in &self.controls {
-            synthetic_registry().lock().unwrap().remove(id);
+            synthetic_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&(self.full.epoch, *id));
         }
         if self.full.owners.failed() {
             let preserved = self.files.take().unwrap().keep();
@@ -502,7 +511,10 @@ impl Drop for OriginalIpcFixture {
         let abandoned = self.server.is_some();
         for (id, control) in &self.controls {
             control.force();
-            synthetic_registry().lock().unwrap().remove(id);
+            synthetic_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&(self.full.epoch, *id));
         }
         if let Some(server) = self.server.take() {
             server.abort();

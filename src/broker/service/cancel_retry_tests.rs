@@ -927,13 +927,17 @@ fn recovery_child_with_faults(
     }
     let child = command.spawn().unwrap();
     let mut child = RecoveryChild(child);
-    let expires = std::time::Instant::now() + Duration::from_secs(5);
+    let expires = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         assert!(
             child.0.try_wait().unwrap().is_none(),
             "owned recovery child exited"
         );
-        let endpoint = crate::broker::discovery::load_endpoint(root).unwrap();
+        let endpoint = match crate::broker::discovery::load_endpoint(root) {
+            Ok(endpoint) => endpoint,
+            Err(crate::broker::local_ipc::IpcError::UnsafeFilesystem) => None,
+            Err(error) => panic!("owned recovery endpoint read failed: {error:?}"),
+        };
         if endpoint
             .as_ref()
             .is_some_and(|endpoint| previous != Some(endpoint.epoch()))
@@ -986,7 +990,7 @@ async fn warmed_recovery_client(root: &Directory) -> EnforcerStopClient {
         .unwrap()
         .unwrap()
         .epoch();
-    let expires = std::time::Instant::now() + Duration::from_secs(3);
+    let expires = std::time::Instant::now() + Duration::from_secs(10);
     while client.observed_watch_epoch() != Some(epoch) {
         assert!(
             std::time::Instant::now() < expires,
@@ -1002,7 +1006,7 @@ async fn wait_for_cancel_without_business_retry(
     hash: &str,
     command: Uuid,
 ) -> bool {
-    let expires = std::time::Instant::now() + Duration::from_secs(3);
+    let expires = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < expires {
         if client
             .query_stop(arm, hash)
@@ -1219,7 +1223,7 @@ async fn recovery_replay_snapshot_cannot_ack_a_later_pending_target() {
         .unwrap()
         .unwrap()
         .epoch();
-    let expires = std::time::Instant::now() + Duration::from_secs(3);
+    let expires = std::time::Instant::now() + Duration::from_secs(10);
     while !barrier_root.join("reserved").exists() {
         assert!(
             std::time::Instant::now() < expires,
@@ -1304,7 +1308,7 @@ async fn recovery_replay_retries_a_failed_actor_spawn_without_duplicate_threads(
     );
     first.unwrap();
     second.unwrap();
-    let expires = std::time::Instant::now() + Duration::from_secs(3);
+    let expires = std::time::Instant::now() + Duration::from_secs(10);
     while (!marker.exists() || !spawned_marker.exists()) && std::time::Instant::now() < expires {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

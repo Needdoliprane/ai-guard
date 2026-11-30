@@ -261,18 +261,17 @@ async fn owned_events_metadata_real_audit_full_rolls_back_without_publication() 
     }
     let (before, before_quota, usage) =
         failed_state.expect("bounded SQLite page cap did not reach a real allocation refusal");
-    // Restoring fixture capacity is cleanup, not a Store recovery procedure.
-    page_limit.restore().unwrap();
+    // While SQLite remains full, retries stay refused without publication or mutation.
     assert!(!store.healthy());
-    let (status, latched) = get(&router, "/api/v1/human/events", Some(&context)).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{latched}");
-    assert_eq!(latched["error"]["code"], "audit_unavailable");
-    assert!(latched.get("items").is_none());
-    assert!(latched.get("read_receipt").is_none());
-    assert!(latched.get("next_cursor").is_none());
-    assert!(latched.get("live_cursor").is_none());
+    let (status, still_full) = get(&router, "/api/v1/human/events", Some(&context)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{still_full}");
+    assert_eq!(still_full["error"]["code"], "audit_unavailable");
+    assert!(still_full.get("items").is_none());
+    assert!(still_full.get("read_receipt").is_none());
+    assert!(still_full.get("next_cursor").is_none());
+    assert!(still_full.get("live_cursor").is_none());
     assert!(
-        !latched
+        !still_full
             .to_string()
             .contains("synthetic-private-journal-content")
     );
@@ -280,4 +279,12 @@ async fn owned_events_metadata_real_audit_full_rolls_back_without_publication() 
     assert_eq!(quota(), before_quota);
     assert_eq!(store.sqlite().unwrap().modern_test_human_usage(), usage);
     assert!(!store.healthy());
+
+    // Once disk space is restored, transient disk-full suspension recovers only
+    // after full schema, metadata, hash-chain and control revalidation.
+    page_limit.restore().unwrap();
+    let (status, recovered) = get(&router, "/api/v1/human/events", Some(&context)).await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!(snapshot(&database).0, before.0 + 1);
+    assert!(store.healthy());
 }

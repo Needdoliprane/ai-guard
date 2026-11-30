@@ -1664,7 +1664,16 @@ impl GatewayState {
         let mut sqlite_tenants = Vec::new();
         let mut sources = Vec::new();
         let mut ids = HashSet::new();
-        for descriptor in bundle.owner.closure().sources.clone() {
+        let mut sqlite_descriptors: Vec<_> = bundle
+            .owner
+            .closure()
+            .sources
+            .iter()
+            .filter(|descriptor| descriptor.tenant_id.is_some())
+            .cloned()
+            .collect();
+        sqlite_descriptors.sort_by(|left, right| left.tenant_id.cmp(&right.tenant_id));
+        for descriptor in sqlite_descriptors {
             let Some(tenant_id) = descriptor.tenant_id.clone() else {
                 continue;
             };
@@ -1683,17 +1692,21 @@ impl GatewayState {
         #[cfg(feature = "mysql-storage")]
         let mut mysql_tokens = Vec::new();
         #[cfg(feature = "mysql-storage")]
-        for descriptor in bundle.owner.closure().mysql_sources.clone() {
-            anyhow::ensure!(
-                ids.insert(descriptor.tenant_id.clone()),
-                "duplicate human tenant"
-            );
-            let (token, tenant) = bundle
-                .mysql_stores
-                .remove(&descriptor.source_id)
-                .ok_or_else(|| anyhow::anyhow!("retained human store absent"))?;
-            mysql_tokens.push(token);
-            mysql_tenants.push((descriptor.tenant_id, TenantStore::Mysql(tenant)));
+        {
+            let mut mysql_descriptors = bundle.owner.closure().mysql_sources.clone();
+            mysql_descriptors.sort_by(|left, right| left.tenant_id.cmp(&right.tenant_id));
+            for descriptor in mysql_descriptors {
+                anyhow::ensure!(
+                    ids.insert(descriptor.tenant_id.clone()),
+                    "duplicate human tenant"
+                );
+                let (token, tenant) = bundle
+                    .mysql_stores
+                    .remove(&descriptor.source_id)
+                    .ok_or_else(|| anyhow::anyhow!("retained human store absent"))?;
+                mysql_tokens.push(token);
+                mysql_tenants.push((descriptor.tenant_id, TenantStore::Mysql(tenant)));
+            }
         }
         #[cfg(feature = "mysql-storage")]
         anyhow::ensure!(

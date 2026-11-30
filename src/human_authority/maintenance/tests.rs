@@ -312,7 +312,7 @@ fn plan_and_retained_credentials_substitution_latch_without_releasing_sources() 
         let file = if change_plan {
             &fixture.plan_file
         } else {
-            &fixture.prior.as_ref().unwrap().files[1].1
+            &fixture.prior.as_ref().unwrap().files[0].1
         };
         std::fs::write(file.path(), b"changed private bytes").unwrap();
         assert_eq!(token.check(), Err(HumanAuthorityFailure::OwnerInvalid));

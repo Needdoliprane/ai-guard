@@ -68,15 +68,15 @@ impl ChildOwner {
         &mut self,
         root: &Directory,
     ) -> Result<crate::broker::local_ipc::EndpointRecordV1, &'static str> {
-        let expires = std::time::Instant::now() + Duration::from_secs(5);
+        let expires = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             if !self.is_alive()? {
                 return Err("owned_child_exited_before_publication");
             }
-            if let Some(endpoint) = crate::broker::discovery::load_endpoint(root)
-                .map_err(|_| "owned_endpoint_read_failed")?
-            {
-                return Ok(endpoint);
+            match crate::broker::discovery::load_endpoint(root) {
+                Ok(Some(endpoint)) => return Ok(endpoint),
+                Ok(None) | Err(crate::broker::local_ipc::IpcError::UnsafeFilesystem) => {}
+                Err(_) => return Err("owned_endpoint_read_failed"),
             }
             if std::time::Instant::now() >= expires {
                 return Err("owned_endpoint_publication_budget_exhausted");

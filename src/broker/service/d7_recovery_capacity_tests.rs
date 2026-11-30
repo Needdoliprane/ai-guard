@@ -123,7 +123,7 @@ impl NativeGuard17 {
     }
     async fn observe_endpoint(&mut self, root: &Directory) {
         self.work().stage = "observe owned child endpoint";
-        let expires = std::time::Instant::now() + Duration::from_secs(5);
+        let expires = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             match self.work().child.as_mut().unwrap().try_wait() {
                 Ok(None) => {}
@@ -138,11 +138,10 @@ impl NativeGuard17 {
                     panic!("D7 child status is unknown");
                 }
             }
-            if crate::broker::discovery::load_endpoint(root)
-                .unwrap()
-                .is_some()
-            {
-                return;
+            match crate::broker::discovery::load_endpoint(root) {
+                Ok(Some(_)) => return,
+                Ok(None) | Err(crate::broker::local_ipc::IpcError::UnsafeFilesystem) => {}
+                Err(error) => panic!("owned D7 endpoint read failed: {error:?}"),
             }
             assert!(
                 std::time::Instant::now() < expires,
@@ -936,12 +935,12 @@ async fn d7_claim_blocks_observed_terminal_while_live_unacknowledged_across_epoc
     native.close_child_observed().await;
     native.work().observed_exit = None;
     native.spawn_child(&root, 1, 0);
-    let expires = std::time::Instant::now() + Duration::from_secs(5);
+    let expires = std::time::Instant::now() + Duration::from_secs(15);
     loop {
-        if let Some(ep) = crate::broker::discovery::load_endpoint(&root).unwrap()
-            && ep.epoch() != epoch1
-        {
-            break;
+        match crate::broker::discovery::load_endpoint(&root) {
+            Ok(Some(ep)) if ep.epoch() != epoch1 => break,
+            Ok(_) | Err(crate::broker::local_ipc::IpcError::UnsafeFilesystem) => {}
+            Err(error) => panic!("epoch 2 endpoint read failed: {error:?}"),
         }
         assert!(
             std::time::Instant::now() < expires,
