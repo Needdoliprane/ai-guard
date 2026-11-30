@@ -26,11 +26,6 @@ const PROVISION_KIND: &str = "control.review_binding.provisioned";
 const REVOKE_KIND: &str = "control.review_binding.revoked";
 pub(crate) const MAX_REVIEW_BINDING_RECORD_BYTES: usize = 120 * 1024;
 
-fn require_modern(db: &Connection) -> anyhow::Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    require_modern_format(version)
-}
-
 fn require_modern_format(version: i64) -> anyhow::Result<()> {
     if matches!(version, 14 | 15) {
         Ok(())
@@ -229,6 +224,7 @@ impl Projection {
 
     /// Replay Review binding markers already verified as audit chain links.
     /// The source and namespace come from the verified creation anchor.
+    #[cfg(all(test, feature = "mysql-storage"))]
     pub(crate) fn observe_for_source(
         &mut self,
         stored: &StoredEvent,
@@ -245,18 +241,6 @@ impl Projection {
                 && record.snapshot.binding.control_namespace_uuid == namespace.to_string(),
         )?;
         self.apply(&record, stored.seq, tenant)
-    }
-
-    pub(in crate::audit) fn snapshot_at_prefix(
-        &self,
-        id: &str,
-    ) -> Option<&ReviewBindingSnapshotV1> {
-        self.snapshots.get(id).map(|(snapshot, _)| snapshot)
-    }
-
-    #[cfg(feature = "mysql-storage")]
-    pub(crate) fn row_count(&self) -> usize {
-        self.snapshots.len()
     }
 
     fn apply(&mut self, record: &BindingRecordV1, seq: i64, tenant: &str) -> anyhow::Result<()> {
@@ -310,12 +294,6 @@ fn decode(event: &Event, tenant: &str) -> anyhow::Result<BindingRecordV1> {
     record.validate(tenant)?;
     require(event.id == record.change.operation_id() && event.kind == record.change.kind())?;
     Ok(record)
-}
-
-/// Strict descriptive dispatch for the parent control replay. Recognizing this
-/// closed marker never constructs a runner identity or source authority.
-pub(super) fn marker(event: &Event, tenant: &str) -> anyhow::Result<()> {
-    decode(event, tenant).map(|_| ())
 }
 
 fn record(stored: &StoredEvent, tenant: &str) -> anyhow::Result<BindingRecordV1> {
@@ -372,31 +350,7 @@ impl ReviewBindingRow {
         ]
     }
 }
-// Closed Review binding ledger target; production wiring pending.
-#[allow(dead_code)]
-fn load_snapshot(
-    db: &Connection,
-    binding_id: &str,
-) -> anyhow::Result<Option<ReviewBindingSnapshotV1>> {
-    let value = db
-        .query_row(
-            "SELECT snapshot_json FROM runner_review_bindings WHERE binding_id=?1",
-            [binding_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    value
-        .map(|value| {
-            require(value.len() <= 100 * 1024)?;
-            let snapshot: ReviewBindingSnapshotV1 =
-                serde_json::from_str(&value).map_err(|_| ReviewBindingFailureV1::Integrity)?;
-            snapshot.validate()?;
-            Ok(snapshot)
-        })
-        .transpose()
-}
-// Closed Review binding ledger target; production wiring pending.
-#[allow(dead_code)]
+#[cfg(test)]
 fn write_snapshot(
     db: &Connection,
     snapshot: &ReviewBindingSnapshotV1,
@@ -447,43 +401,6 @@ fn replay(db: &Connection, tenant: &str) -> anyhow::Result<Projection> {
 pub(super) fn validate(db: &Connection, tenant: &str, format: i64) -> anyhow::Result<()> {
     require_modern_format(format)?;
     replay(db, tenant).map(|_| ())
-}
-
-// Closed Review binding ledger target; production wiring pending.
-#[allow(dead_code)]
-fn receipt(stored: &StoredEvent, record: &BindingRecordV1) -> ReviewBindingReceiptV1 {
-    ReviewBindingReceiptV1 {
-        version: 1,
-        operation_id: record.change.operation_id().into(),
-        input_hash: record.input_hash.clone(),
-        binding_id: record.snapshot.binding.binding_id.clone(),
-        binding_revision: record.snapshot.binding.revision,
-        audit_seq: stored.seq,
-        audit_hash: stored.hash.clone(),
-    }
-}
-
-// Closed Review binding ledger target; production wiring pending.
-#[allow(dead_code)]
-fn historical_result(
-    stored: &StoredEvent,
-    change: &BindingChangeV1,
-    tenant: &str,
-    authority_source_id: &str,
-) -> anyhow::Result<ReviewBindingMutationResultV1> {
-    conflict(stored.event.kind == change.kind())?;
-    let record = record(stored, tenant)?;
-    conflict(
-        record.change == *change
-            && record.input_hash == change.input_hash()?
-            && record.authority_source_id == authority_source_id,
-    )?;
-    Ok(ReviewBindingMutationResultV1 {
-        version: 1,
-        receipt: receipt(stored, &record),
-        snapshot: record.snapshot,
-        replayed: true,
-    })
 }
 
 /// Validate the owned review authority and binding histories together with

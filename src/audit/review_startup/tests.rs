@@ -1,5 +1,5 @@
 //! Native Store15 startup regressions and fail-closed refusal proofs for
-//! removed SQLite format 14 and offline migration entrypoints.
+//! removed SQLite format 14.
 use super::*;
 use crate::control_fs::{Directory, PrivateFile};
 use crate::human_authority::{
@@ -7,11 +7,6 @@ use crate::human_authority::{
     HumanConfigurationFileKindV1, HumanConfigurationFileV1, HumanSourceDescriptorV1,
     HumanSourceKindV1, HumanSourcesConfigurationV1, HumanStorageProfileV1, OwnedHumanSources,
     SourceStorageBindingV1,
-    maintenance::{
-        HumanMaintenanceResolvedViewV1, HumanMaintenanceSourceV1, HumanMaintenanceViewV1,
-        HumanSourcesMaintenanceConfigurationV1, HumanSourcesMaintenanceGuard,
-        HumanSourcesMaintenancePlanV1,
-    },
 };
 use std::{ffi::OsStr, os::unix::fs::PermissionsExt};
 use uuid::Uuid;
@@ -169,26 +164,12 @@ fn assert_format14_removed(error: &anyhow::Error) {
     );
 }
 
-fn assert_offline_migration_removed(error: &anyhow::Error) {
-    assert_eq!(
-        error.downcast_ref::<ReviewAuthorityFailure>(),
-        Some(&ReviewAuthorityFailure::Required),
-        "unexpected error type: {error:#}"
-    );
-    assert!(
-        format!("{error:#}").contains(
-            "offline SQLite schema migration and format 14 conversion were removed in V1"
-        ),
-        "expected offline migration removal message, got: {error:#}"
-    );
-}
-
 #[test]
 fn native_startup_refuses_format14_preflight_and_open_without_modifying_storage() {
     let fixture = Fixture::new(&["A"]);
 
     // Case 1: format-14 descriptor against a native Store15 file must fail before
-    // opening storage, creating sidecars, or modifying the file.
+    // opening storage, creating sidecars, or modifying the file on ALL paths.
     let mut format14_descriptors = fixture.descriptors.clone();
     format14_descriptors[0].required_format = 14;
     let store15_path = format14_descriptors[0].storage_binding.path();
@@ -200,18 +181,35 @@ fn native_startup_refuses_format14_preflight_and_open_without_modifying_storage(
         .unwrap();
     let store15_before_entries = dir_entries(store15_parent);
 
-    assert_format14_removed(&Store::preflight_native_review_startup(&source, None).unwrap_err());
     assert_format14_removed(
-        &Store::open_review_startup_with_origin(
+        &Store::validate_review_startup_profile(HumanSourceKindV1::TenantStore, 14, None)
+            .unwrap_err(),
+    );
+    assert_format14_removed(&Store::preflight_native_review_startup(&source, None).unwrap_err());
+    for require_native in [true, false] {
+        assert_format14_removed(
+            &Store::open_review_startup_with_origin(
+                &store15_path,
+                "A",
+                Redactor::new(vec![]),
+                10_000,
+                &source,
+                require_native,
+            )
+            .err()
+            .expect("startup must unconditionally refuse format-14 descriptor"),
+        );
+    }
+    assert_format14_removed(
+        &Store::open_review_startup_for_tenant(
             &store15_path,
             "A",
             Redactor::new(vec![]),
             10_000,
             &source,
-            true,
         )
         .err()
-        .expect("native startup must refuse format-14 descriptor"),
+        .expect("open_review_startup_for_tenant must unconditionally refuse format-14 descriptor"),
     );
     assert_eq!(std::fs::read(&store15_path).unwrap(), store15_before_bytes);
     assert_eq!(dir_entries(store15_parent), store15_before_entries);
@@ -271,18 +269,22 @@ fn native_startup_refuses_format14_preflight_and_open_without_modifying_storage(
         ]
     );
     assert_format14_removed(&Store::preflight_native_review_startup(&source14, None).unwrap_err());
-    assert_format14_removed(
-        &Store::open_review_startup_with_origin(
-            &legacy14_path,
-            "A",
-            Redactor::new(vec![]),
-            10_000,
-            &source14,
-            true,
-        )
-        .err()
-        .expect("native startup must refuse real format-14 DB with format-14 descriptor"),
-    );
+    for require_native in [true, false] {
+        assert_format14_removed(
+            &Store::open_review_startup_with_origin(
+                &legacy14_path,
+                "A",
+                Redactor::new(vec![]),
+                10_000,
+                &source14,
+                require_native,
+            )
+            .err()
+            .expect(
+                "startup must unconditionally refuse real format-14 DB with format-14 descriptor",
+            ),
+        );
+    }
     assert_eq!(
         std::fs::read(&legacy14_path).unwrap(),
         legacy14_before_bytes
@@ -302,18 +304,20 @@ fn native_startup_refuses_format14_preflight_and_open_without_modifying_storage(
     let source15 = owner15.source_token(desc15.source_id).unwrap();
     assert_format14_removed(&Store::preflight_native_review_startup(&source15, None).unwrap_err());
     let after_preflight_entries = dir_entries(legacy14_dir.path());
-    assert_format14_removed(
-        &Store::open_review_startup_with_origin(
-            &legacy14_path,
-            "A",
-            Redactor::new(vec![]),
-            10_000,
-            &source15,
-            true,
-        )
-        .err()
-        .expect("native startup must refuse real user_version=14 DB under format-15 descriptor"),
-    );
+    for require_native in [true, false] {
+        assert_format14_removed(
+            &Store::open_review_startup_with_origin(
+                &legacy14_path,
+                "A",
+                Redactor::new(vec![]),
+                10_000,
+                &source15,
+                require_native,
+            )
+            .err()
+            .expect("startup must unconditionally refuse real user_version=14 DB under format-15 descriptor"),
+        );
+    }
     assert_eq!(
         std::fs::read(&legacy14_path).unwrap(),
         legacy14_before_bytes,
@@ -327,101 +331,6 @@ fn native_startup_refuses_format14_preflight_and_open_without_modifying_storage(
             "refusing a real user_version=14 DB must not create SQLite sidecar {suffix}"
         );
     }
-}
-
-#[test]
-fn removed_offline_migration_entrypoints_fail_closed_without_modifying_storage() {
-    let fixture = Fixture::new(&["A"]);
-    let d = &fixture.descriptors[0];
-    let path = d.storage_binding.path();
-    let parent = path.parent().unwrap();
-    let before_bytes = std::fs::read(&path).unwrap();
-    let sources = vec![HumanMaintenanceSourceV1 {
-        source_id: d.source_id,
-        kind: d.kind,
-        installation_id: d.installation_id,
-        durable_namespace_id: d.durable_namespace_id,
-        tenant_id: d.tenant_id.clone(),
-        storage_binding: d.storage_binding.clone(),
-        required_format: 14,
-    }];
-    let plan = HumanSourcesMaintenancePlanV1 {
-        version: 1,
-        migration_id: Uuid::new_v4(),
-        installation_id: fixture.installation_id,
-        prior: None,
-        target: HumanMaintenanceViewV1 {
-            sources: sources.clone(),
-            configuration: fixture.configuration.clone(),
-        },
-        prior_active_manifest: None,
-        supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
-        selected_source_id: None,
-    };
-    let config = Directory::open_existing(&fixture.root.path().join("configuration")).unwrap();
-    let plan_file = config
-        .persistent_create(
-            "removed-maintenance.json",
-            &serde_json::to_vec(&plan).unwrap(),
-        )
-        .unwrap();
-    let target = HumanMaintenanceResolvedViewV1::new(
-        sources,
-        fixture.configuration.clone(),
-        fixture.configuration_files.clone(),
-    )
-    .unwrap();
-    let guard = HumanSourcesMaintenanceGuard::acquire(
-        plan_file,
-        HumanSourcesMaintenanceConfigurationV1::new(None, target, None),
-    )
-    .unwrap();
-    let token = guard.target_source(d.source_id).unwrap();
-    let before_entries = dir_entries(parent);
-    let backup = fixture.root.path().join("never-created.sqlite");
-
-    let open_err = Store::open_review_maintenance_for_tenant(
-        &path,
-        "A",
-        Redactor::new(vec![]),
-        10_000,
-        &token,
-    )
-    .err()
-    .expect("removed maintenance opener must fail closed");
-    assert_offline_migration_removed(&open_err);
-
-    let confirm_egress_err = Store::confirm_egress_format15_with(
-        &token,
-        Redactor::new(vec![]),
-        10_000,
-        &backup,
-        &egress::EgressStoreLimitsV1::default(),
-        |_, _| -> anyhow::Result<()> {
-            panic!("removed egress migration callback must not execute")
-        },
-    )
-    .unwrap_err();
-    assert_offline_migration_removed(&confirm_egress_err);
-
-    let confirm_markers_err = Store::confirm_identity_markers_with(
-        &token,
-        Redactor::new(vec![]),
-        10_000,
-        &backup,
-        &[],
-        |_, _| -> anyhow::Result<()> {
-            panic!("removed identity marker callback must not execute")
-        },
-    )
-    .unwrap_err();
-    assert_offline_migration_removed(&confirm_markers_err);
-
-    let unchanged_err = Store::observe_unchanged_review_store(&token).unwrap_err();
-    assert_offline_migration_removed(&unchanged_err);
-    assert!(!backup.exists());
-    assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
-    assert_eq!(dir_entries(parent), before_entries);
 }
 
 // Break: returning a usable Store on anchor/manifest alone, or retaining a
@@ -630,4 +539,189 @@ fn startup_getters_retain_the_real_head_observed_after_another_wrapper_commits()
             receipt.seq,
         );
     }
+}
+
+type CasAuditRows = Vec<(i64, String, String, String, String)>;
+
+fn cas_audit_rows(db: &rusqlite::Connection, sql: &str) -> CasAuditRows {
+    let mut statement = db.prepare(sql).unwrap();
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StoreCasObservation {
+    revision: i64,
+    projection: String,
+    projection_hash: String,
+    audit: CasAuditRows,
+    floors: Vec<(i64, String)>,
+}
+
+fn observe_store_cas(db: &rusqlite::Connection) -> StoreCasObservation {
+    let (revision, projection, projection_hash) = db
+        .query_row(
+            "SELECT incarnation_revision,snapshot_json,snapshot_hash FROM review_authority_meta WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let audit = cas_audit_rows(
+        db,
+        "SELECT seq,received_at,prev_hash,hash,payload FROM events ORDER BY seq",
+    );
+    let mut statement = db
+        .prepare("SELECT event_seq,max_received_at FROM audit_time_floors ORDER BY event_seq")
+        .unwrap();
+    let floors = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    StoreCasObservation {
+        revision,
+        projection,
+        projection_hash,
+        audit,
+        floors,
+    }
+}
+
+fn assert_cas_projection_current(
+    projection: &str,
+    owner: &crate::human_authority::OwnedHumanSources,
+    revision: u64,
+) {
+    let snapshot: serde_json::Value = serde_json::from_str(projection).unwrap();
+    assert_eq!(
+        snapshot["incarnation"][0]["owner_incarnation"],
+        serde_json::json!(owner.incarnation())
+    );
+    assert_eq!(
+        snapshot["incarnation"][0]["revision"],
+        serde_json::json!(revision)
+    );
+}
+
+#[tokio::test]
+async fn store15_startup_stale_cas_refuses_without_changing_revision_head_incarnation_or_floor() {
+    use crate::human_authority::{
+        OwnedHumanSources, native_fixture::NativeFixture, startup::HumanOwnedSourceOptions,
+    };
+    let fixture = NativeFixture::new_owned_local();
+    let mut request = fixture.owned_request();
+    let descriptor = HumanAuthorityClosureV1::from_bytes(request.manifest.bytes())
+        .unwrap()
+        .sources
+        .into_iter()
+        .find(|source| source.kind == HumanSourceKindV1::TenantStore)
+        .unwrap();
+    assert_eq!(descriptor.required_format, 15);
+    let HumanOwnedSourceOptions::TenantStore {
+        redactor,
+        max_events,
+        capacity,
+        workload,
+        retention,
+    } = request.sources.remove(&descriptor.source_id).unwrap()
+    else {
+        panic!("tenant fixture option required")
+    };
+    let owner = OwnedHumanSources::acquire(request.manifest, request.configuration).unwrap();
+    let source = owner.source_token(descriptor.source_id).unwrap();
+    let mut startup = Store::open_review_startup_with_origin(
+        &descriptor.storage_binding.path(),
+        descriptor.tenant_id.as_deref().unwrap(),
+        redactor,
+        max_events,
+        &source,
+        true,
+    )
+    .unwrap();
+    startup
+        .configure_owned_read_policies(capacity, workload, retention)
+        .unwrap();
+    let observer = rusqlite::Connection::open_with_flags(
+        descriptor.storage_binding.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let predecessor = {
+        let epoch = owner.try_write_epoch().unwrap();
+        startup.current_incarnation_revision(&epoch).unwrap()
+    };
+    let accepted = {
+        let epoch = owner.try_write_epoch().unwrap();
+        startup
+            .append_incarnation(&epoch, &source, Uuid::new_v4(), predecessor)
+            .unwrap()
+    };
+    let current = predecessor.checked_add(1).unwrap();
+    let before = observe_store_cas(&observer);
+    let floor = startup.durable_wall_floor().unwrap();
+    assert_eq!(u64::try_from(before.revision).unwrap(), current);
+    assert_eq!(
+        (
+            before.audit.last().unwrap().0,
+            before.audit.last().unwrap().3.as_str()
+        ),
+        (accepted.seq, accepted.hash.as_str())
+    );
+    assert_cas_projection_current(&before.projection, &owner, current);
+    let stale_operation = Uuid::new_v4();
+    {
+        let epoch = owner.try_write_epoch().unwrap();
+        epoch.validate_source(&source).unwrap();
+        assert_eq!(
+            startup.current_incarnation_revision(&epoch).unwrap(),
+            current
+        );
+        let refusal = startup
+            .append_incarnation(&epoch, &source, stale_operation, predecessor)
+            .unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "human source authority differs from durable source"
+        );
+        assert!(
+            refusal
+                .downcast_ref::<crate::human_authority::HumanAuthorityFailure>()
+                .is_none()
+        );
+        epoch.validate_source(&source).unwrap();
+    }
+    assert_eq!(observe_store_cas(&observer), before);
+    assert_eq!(startup.durable_wall_floor().unwrap(), floor);
+    // Positive control with the SAME previously refused operation proves that
+    // owner/source/gate/operation are valid: only the CAS predecessor changes.
+    {
+        let epoch = owner.try_write_epoch().unwrap();
+        assert_eq!(
+            startup.current_incarnation_revision(&epoch).unwrap(),
+            current
+        );
+        let corrected = startup
+            .append_incarnation(&epoch, &source, stale_operation, current)
+            .unwrap();
+        assert!(corrected.seq > accepted.seq);
+        assert_eq!(
+            startup.current_incarnation_revision(&epoch).unwrap(),
+            current + 1
+        );
+    }
+    drop(startup);
+    drop(observer);
+    owner.begin_close();
+    owner.drain().await.unwrap();
 }

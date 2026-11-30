@@ -8,7 +8,6 @@ use crate::{
             AcceptedJobV1, JournalEntryKindV1, JournalEntryV1, JournalError, JournalStatusV1,
         },
         lifecycle::LocalCommandRequestV1,
-        presence::LegacyNamedControl,
         writer::ProfileWriterCapabilities,
     },
     control::DecisionReceiptV1,
@@ -40,18 +39,7 @@ mod retirement_audit_tests {
             jobs.job(Uuid::from_u128(id)).unwrap();
         }
         let first = jobs.retirement_audit_batch().unwrap();
-        let mut terminal_cursor = None;
-        assert_eq!(
-            jobs.legacy_terminal_recovery_batch(&mut terminal_cursor)
-                .unwrap(),
-            first
-        );
         let second = jobs.retirement_audit_batch().unwrap();
-        assert_eq!(
-            jobs.legacy_terminal_recovery_batch(&mut terminal_cursor)
-                .unwrap(),
-            second
-        );
         assert_eq!(first.len(), 4);
         assert_eq!(second.len(), 4);
         assert!(second.contains(&Uuid::from_u128(5)));
@@ -118,7 +106,6 @@ impl BackgroundYield {
 
 pub(super) struct ProfileJobs {
     pub(super) writer: OnceCell<ProfileWriterCapabilities>,
-    pub(super) named_control: OnceCell<LegacyNamedControl>,
     identity: Arc<AsyncMutex<()>>,
     jobs: Mutex<BTreeMap<Uuid, Arc<Job>>>,
     retirement_audit_cursor: Mutex<Option<Uuid>>,
@@ -142,7 +129,6 @@ impl ProfileJobs {
     pub(super) fn new() -> Self {
         Self {
             writer: OnceCell::new(),
-            named_control: OnceCell::new(),
             identity: Arc::new(AsyncMutex::new(())),
             jobs: Mutex::new(BTreeMap::new()),
             retirement_audit_cursor: Mutex::new(None),
@@ -336,17 +322,6 @@ impl ProfileJobs {
             .lock()
             .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
         Ok(Self::known_operation_batch(&jobs, &mut cursor))
-    }
-
-    pub(super) fn legacy_terminal_recovery_batch(
-        &self,
-        cursor: &mut Option<Uuid>,
-    ) -> Result<Vec<Uuid>, BrokerErrorCodeV1> {
-        let jobs = self
-            .jobs
-            .lock()
-            .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
-        Ok(Self::known_operation_batch(&jobs, cursor))
     }
 
     fn known_operation_batch(

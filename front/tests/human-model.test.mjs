@@ -54,11 +54,12 @@ test("le catalogue d’opérations d’un contexte est conservé entrée par ent
       .contexts[0].operations.find((entry) => entry.operation === "quota_read").availability, availability);
   }
   assert.throws(() => parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: catalogue({ quota_read: ["not_granted", null, "migration_required"] }) }] }), /Contrat/);
-  // Transitional wire guard: a retired unavailable federation_read slot at index 8 is stripped; an available one is rejected.
+  // Zero legacy shims: any retired federation_read operation or federation_registry profile is rejected fail-closed.
   const retired = [...context.operations.slice(0, 8), { operation: "federation_read", permission: "not_granted", availability: "profile_unavailable" }, ...context.operations.slice(8)];
-  assert.deepEqual(parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: retired }] }).contexts[0].operations, context.operations);
+  assert.throws(() => parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: retired }] }), /Contrat/);
   const availableRetired = [...context.operations.slice(0, 8), { operation: "federation_read", permission: "granted", scope: "tenant", availability: "available" }, ...context.operations.slice(8)];
   assert.throws(() => parseHumanIdentity({ ...identity, contexts: [{ ...context, operations: availableRetired }] }), /Contrat/);
+  assert.throws(() => parseHumanIdentity({ ...identity, read_profiles: { ...read_profiles, federation_registry: "unavailable" } }), /Contrat/);
 });
 
 test("un catalogue d’opérations absent, incomplet, réordonné ou ouvert est une rupture de contrat", () => {

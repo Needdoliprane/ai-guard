@@ -18,28 +18,13 @@ const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 mod seed;
 
 #[test]
-fn owned_format14_post_claim_backup_preserves_durable_facts() {
-    assert_owned_claim_backup(14, ClaimBackupCase::InspectConsumed);
-}
-
-#[test]
 fn owned_format15_post_claim_backup_preserves_durable_facts() {
     assert_owned_claim_backup(15, ClaimBackupCase::InspectConsumed);
 }
 
 #[test]
-fn owned_format14_readopted_post_claim_replays_without_emission() {
-    assert_owned_claim_backup(14, ClaimBackupCase::ReplayConsumed);
-}
-
-#[test]
 fn owned_format15_readopted_post_claim_replays_without_emission() {
     assert_owned_claim_backup(15, ClaimBackupCase::ReplayConsumed);
-}
-
-#[test]
-fn owned_format14_readopted_pre_claim_refuses_start() {
-    assert_owned_claim_backup(14, ClaimBackupCase::RefuseUnconsumed);
 }
 
 #[test]

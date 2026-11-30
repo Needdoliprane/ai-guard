@@ -15,12 +15,6 @@ pub(in crate::broker::enforcer) fn registration(root: &std::path::Path) -> Regis
     prospective::fixture_registration(root)
 }
 
-pub(in crate::broker::enforcer) fn named_import_registration(
-    root: &std::path::Path,
-) -> (RegistrationV1, NamedImportArmBirthV1) {
-    prospective::fixture_named_import_registration(root)
-}
-
 struct HeldReply {
     reached: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
@@ -39,10 +33,7 @@ pub(super) struct ReserveProbe {
 
 impl ReserveProbe {
     pub(super) fn observe_request(&self, request: &Request) {
-        if matches!(
-            request,
-            Request::ReserveProspective { .. } | Request::ReserveNamedProspective { .. }
-        ) {
+        if matches!(request, Request::ReserveProspective { .. }) {
             self.requests.fetch_add(1, Ordering::SeqCst);
         }
     }

@@ -1,7 +1,6 @@
 //! Legacy native admission. DATA can rediscover an owner, never manufacture
 //! one. Every prospective, bound or restored target consumes this ONE registry.
 //! The real native thread/runtime/key and failure custody survive Bind.
-use super::super::legacy_named_stop::{NamedImportStopAnchorV1, NamedImportStopFactsV1};
 use super::*;
 use lifetime::ActorKey;
 use std::sync::Condvar;
@@ -21,12 +20,6 @@ pub(super) fn fixture_registration(root: &std::path::Path) -> RegistrationV1 {
     tests::registration(root)
 }
 #[cfg(test)]
-pub(super) fn fixture_named_import_registration(
-    root: &std::path::Path,
-) -> (RegistrationV1, NamedImportArmBirthV1) {
-    tests::named_import_registration(root)
-}
-#[cfg(test)]
 pub(super) fn record_runtime_rejection() {
     tests::record_runtime_rejection();
 }
@@ -34,24 +27,10 @@ pub(super) fn record_runtime_rejection() {
 pub(super) fn after_runtime_invalidation() {
     tests::after_runtime_invalidation();
 }
-#[cfg(test)]
-pub(super) fn hold_ready_tick(arm_id: &str) {
-    tests::hold_ready_tick(arm_id);
-}
 
 pub(super) struct LegacyAdmission {
     pub(super) generation: u64,
     pub(super) entries: BTreeSet<String>,
-}
-
-pub(super) enum LegacyProspectiveSource {
-    Historical {
-        replay_only: bool,
-    },
-    Named {
-        custody_nonce: Uuid,
-        birth: Box<NamedImportArmBirthV1>,
-    },
 }
 impl LegacyAdmission {
     pub(super) fn new(fresh: bool) -> Self {
@@ -79,8 +58,6 @@ struct PendingState {
 pub(super) struct ProspectiveActor {
     prospective: ProspectiveRegistrationV1,
     reservation: ProspectiveReservationV1,
-    rail: LegacyProspectiveRailV1,
-    named_stop_anchor: Option<NamedImportStopAnchorV1>,
     key: ActorKey,
     state: Mutex<PendingState>,
     wake: Condvar,
@@ -142,12 +119,6 @@ impl ProspectiveActor {
         if reservation.reservation_nonce != self.reservation.reservation_nonce
             || reservation.admission_generation != self.reservation.admission_generation
         {
-            return Err(EnforcerError::Conflict);
-        }
-        Ok(())
-    }
-    fn require_rail(&self, rail: LegacyProspectiveRailV1) -> EnforcerResult<()> {
-        if self.rail != rail {
             return Err(EnforcerError::Conflict);
         }
         Ok(())
@@ -310,179 +281,6 @@ impl ProspectiveActor {
 }
 
 impl State {
-    /// Check the pending verification without retaining its target or custody.
-    pub(super) fn check_named_verification_prospective(
-        &self,
-        request: &NamedVerificationProspectiveCheckV2,
-    ) -> EnforcerResult<()> {
-        let import = self.pending(
-            &request.import_reservation,
-            LegacyProspectiveRailV1::Named(request.import_custody_nonce),
-        )?;
-        if request.generation != import.reservation.cancel_generation {
-            return Err(EnforcerError::NotReady);
-        }
-        let bound = import
-            .state
-            .lock()
-            .map_err(|_| EnforcerError::Unhealthy)?
-            .bound
-            .clone()
-            .ok_or(EnforcerError::NotReady)?;
-        let anchor = import
-            .named_stop_anchor
-            .as_ref()
-            .ok_or(EnforcerError::Conflict)?;
-        anchor.require_verification_target(
-            &request.facts,
-            &request.prospective,
-            &bound.registration,
-        )?;
-
-        self._lease.revalidate()?;
-        let admission = self
-            .admission
-            .lock()
-            .map_err(|_| EnforcerError::Unhealthy)?;
-        self.check_original(&admission)?;
-        if !admission.entries.contains(bound.registration.arm_id())
-            || admission.entries.contains(request.prospective.arm_id())
-        {
-            return Err(EnforcerError::Conflict);
-        }
-        let pending = import.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
-        if pending
-            .bound
-            .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(current, &bound))
-        {
-            return Err(EnforcerError::Conflict);
-        }
-        check_runtime_installed(&bound)?;
-        let status = bound.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
-        // The first Import's native cutoff can elapse independently of the
-        // verification Arm. Its journal STOP latch still closes this check.
-        if !bound.original
-            || !status.prepared_once
-            || pending.stop_reserved
-            || request.generation != pending.current_generation
-            || request.generation != status.generation
-        {
-            return Err(EnforcerError::NotReady);
-        }
-        let sample = self.clock.sample().map_err(|_| EnforcerError::Unhealthy)?;
-        request
-            .prospective
-            .arm()
-            .validate_clock_check(&sample)
-            .map_err(|_| EnforcerError::NotReady)?;
-        self.check_original(&admission)
-    }
-
-    /// Arbitrate the original named claim with STOP on the same native owner.
-    /// A lost Prepare ACK leaves this actor consumed and still supervised.
-    pub(super) fn prepare_named_import(
-        &self,
-        request: &NamedImportPrepareV1,
-        sample_clock: impl FnOnce() -> crate::broker::clock::ClockResult<HostClockSampleV1>,
-    ) -> EnforcerResult<Response> {
-        let pending = self.pending(
-            &request.reservation,
-            LegacyProspectiveRailV1::Named(request.custody_nonce),
-        )?;
-        let actor = self.actor(&request.reservation.arm_id, &request.registration_hash)?;
-        let anchor = pending
-            .named_stop_anchor
-            .as_ref()
-            .ok_or(EnforcerError::Conflict)?;
-        anchor.require_claim(request, &actor.registration)?;
-        let claim_ns = request
-            .claim
-            .claim
-            .clock_check
-            .continuous_ns()
-            .map_err(|_| EnforcerError::InvalidInput)?;
-
-        let admission = self
-            .admission
-            .lock()
-            .map_err(|_| EnforcerError::Unhealthy)?;
-        self.check_original(&admission)?;
-        if !admission.entries.contains(actor.registration.arm_id()) {
-            return Err(EnforcerError::Conflict);
-        }
-        let value = pending.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
-        if value
-            .bound
-            .as_ref()
-            .is_none_or(|bound| !Arc::ptr_eq(bound, &actor))
-            || !matches!(value.exchange, ExchangePhase::MayHaveIssued { original_nonce }
-                if original_nonce == request.original_exchange_nonce)
-        {
-            return Err(EnforcerError::Conflict);
-        }
-        let mut status = actor.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
-        check_runtime_installed(&actor)?;
-        if request.generation == u64::MAX
-            || request.generation != request.reservation.cancel_generation
-            || request.generation != value.current_generation
-            || request.generation != status.generation
-            || value.stop_reserved
-            || actor.stop.load(Ordering::SeqCst)
-            || !actor.original
-            || status.phase != SlotPhaseV1::Ready
-            || !actor.usable.load(Ordering::SeqCst)
-        {
-            return Err(EnforcerError::NotReady);
-        }
-        if status.prepared_once {
-            return Err(EnforcerError::AlreadyPrepared);
-        }
-        let current = sample_clock().map_err(|_| EnforcerError::Unhealthy)?;
-        actor
-            .registration
-            .arm
-            .validate_clock_check(&current)
-            .map_err(|_| EnforcerError::NotReady)?;
-        if current
-            .continuous_ns()
-            .map_err(|_| EnforcerError::Unhealthy)?
-            < claim_ns
-        {
-            return Err(EnforcerError::NotReady);
-        }
-        status.prepared_once = true;
-        status.clock = Some(current);
-        Ok(Response::Prepared {
-            value: Box::new(status.clone()),
-        })
-    }
-
-    /// Latch one verified STOP on the original prospective owner. The
-    /// transport must authenticate the broker's verified journal projection.
-    pub(super) fn latch_named_import_stop(
-        &self,
-        facts: &NamedImportStopFactsV1,
-    ) -> EnforcerResult<()> {
-        let _admission = self
-            .admission
-            .lock()
-            .map_err(|_| EnforcerError::Unhealthy)?;
-        let actor = self
-            .prospective
-            .lock()
-            .map_err(|_| EnforcerError::Unhealthy)?
-            .get(facts.arm_id())
-            .cloned()
-            .ok_or(EnforcerError::NotReady)?;
-        let anchor = actor
-            .named_stop_anchor
-            .as_ref()
-            .ok_or(EnforcerError::Conflict)?;
-        anchor.require_facts(facts, &actor.prospective)?;
-        actor.reserve_stop()
-    }
-
     pub(super) fn owned_active(&self) -> EnforcerResult<Option<u32>> {
         if self.owners.failed() {
             return Ok(None);
@@ -526,41 +324,19 @@ impl State {
     }
     pub(super) fn begin_recovery_for_historical(
         &self,
-        arm_id: Option<&str>,
+        _arm_id: Option<&str>,
     ) -> EnforcerResult<u64> {
-        // Global intent blocks post-Ready rechecks while waiting for admission.
-        // A targeted Register must first prove it can address the prospect.
-        if arm_id.is_none() {
-            self.recovery_requested.store(true, Ordering::SeqCst);
-        }
+        self.recovery_requested.store(true, Ordering::SeqCst);
         let mut admission = self
             .admission
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?;
-        if let Some(arm_id) = arm_id {
-            self.require_historical_prospective(arm_id)?;
-            self.recovery_requested.store(true, Ordering::SeqCst);
-        }
         admission.generation = admission.generation.max(1);
-        // Bind retains both maps under admission. The prospective entry keeps
-        // provenance for the bound slot and survives for the native lifetime.
-        let named_arms = self
-            .prospective
-            .lock()
-            .map_err(|_| EnforcerError::Unhealthy)?
-            .iter()
-            .filter(|(_, actor)| matches!(actor.rail, LegacyProspectiveRailV1::Named(_)))
-            .map(|(arm_id, _)| arm_id.clone())
-            .collect::<BTreeSet<_>>();
-        if !named_arms.is_empty() {
-            self.recovery_incomplete.store(true, Ordering::SeqCst);
-        }
         for actor in self
             .slots
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?
             .values()
-            .filter(|actor| !named_arms.contains(actor.registration.arm_id()))
         {
             actor.stop.store(true, Ordering::SeqCst);
             actor
@@ -574,28 +350,15 @@ impl State {
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?
             .values()
-            .filter(|actor| actor.rail == LegacyProspectiveRailV1::Historical)
         {
             actor.reserve_stop()?;
         }
         // A recovery ACK commits STOP intent for the historical cohort.
         Ok(admission.generation)
     }
-    /// Call with admission held before a historical slot operation.
-    pub(super) fn require_historical_prospective(&self, arm_id: &str) -> EnforcerResult<()> {
-        let prospective = self
-            .prospective
-            .lock()
-            .map_err(|_| EnforcerError::Unhealthy)?;
-        if let Some(actor) = prospective.get(arm_id) {
-            actor.require_rail(LegacyProspectiveRailV1::Historical)?;
-        }
-        Ok(())
-    }
     fn pending(
         &self,
         reservation: &ProspectiveReservationV1,
-        rail: LegacyProspectiveRailV1,
     ) -> EnforcerResult<Arc<ProspectiveActor>> {
         let actor = self
             .prospective
@@ -604,7 +367,6 @@ impl State {
             .get(&reservation.arm_id)
             .cloned()
             .ok_or(EnforcerError::Conflict)?;
-        actor.require_rail(rail)?;
         actor.validate_reservation(reservation, self.epoch)?;
         Ok(actor)
     }
@@ -617,7 +379,7 @@ impl State {
             .admission
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?;
-        let actor = self.pending(reservation, LegacyProspectiveRailV1::Historical)?;
+        let actor = self.pending(reservation)?;
         if generation < actor.reservation.cancel_generation {
             return Err(EnforcerError::Conflict);
         }
@@ -634,34 +396,12 @@ impl State {
         self: &Arc<Self>,
         prospective: ProspectiveRegistrationV1,
         generation: u64,
-        source: LegacyProspectiveSource,
+        replay_only: bool,
     ) -> Result<ProspectiveReservationV1, LegacyReservationRefusalV1> {
-        let (rail, replay_only, named_stop_anchor) = match source {
-            LegacyProspectiveSource::Historical { replay_only } => {
-                (LegacyProspectiveRailV1::Historical, replay_only, None)
-            }
-            LegacyProspectiveSource::Named {
-                custody_nonce,
-                birth,
-            } => {
-                if custody_nonce.is_nil() {
-                    return Err(EnforcerError::InvalidInput.into());
-                }
-                let anchor = NamedImportStopAnchorV1::new(*birth, &prospective)?;
-                (
-                    LegacyProspectiveRailV1::Named(custody_nonce),
-                    false,
-                    Some(anchor),
-                )
-            }
-        };
         if generation == u64::MAX && !replay_only {
             return Err(EnforcerError::InvalidInput.into());
         }
-        let digest = match &named_stop_anchor {
-            Some(anchor) => anchor.prospective_hash().to_owned(),
-            None => prospective.digest()?,
-        };
+        let digest = prospective.digest()?;
         let (actor, install) = {
             let mut admission = self
                 .admission
@@ -672,16 +412,6 @@ impl State {
                 .lock()
                 .map_err(|_| EnforcerError::Unhealthy)?;
             if let Some(actor) = pending.get(prospective.arm_id()) {
-                actor.require_rail(rail)?;
-                if let Some(anchor) = &named_stop_anchor {
-                    let original = actor
-                        .named_stop_anchor
-                        .as_ref()
-                        .ok_or(EnforcerError::Conflict)?;
-                    if !original.matches_birth(anchor)? {
-                        return Err(EnforcerError::Conflict.into());
-                    }
-                }
                 actor.reservation.validate_for(
                     &prospective,
                     self.epoch,
@@ -704,8 +434,7 @@ impl State {
                 } else {
                     self.check_original(&admission)?;
                 }
-                let retry_install = !replay_only && rail == LegacyProspectiveRailV1::Historical;
-                (Arc::clone(actor), retry_install)
+                (Arc::clone(actor), !replay_only)
             } else {
                 if replay_only {
                     return Err(EnforcerError::Conflict.into());
@@ -743,8 +472,6 @@ impl State {
                     },
                     prospective,
                     reservation,
-                    rail,
-                    named_stop_anchor,
                     state: Mutex::new(PendingState {
                         bound: None,
                         stop_reserved: false,
@@ -771,8 +498,6 @@ impl State {
                 (actor, true)
             }
         };
-        // Only the first named reservation can install its native owner.
-        // Historical original requests can also retry a failed spawn.
         if install {
             #[cfg(test)]
             self.reserve_probe.hold_before_start().await?;
@@ -836,17 +561,13 @@ impl State {
         &self,
         reservation: &ProspectiveReservationV1,
         generation: u64,
-        rail: LegacyProspectiveRailV1,
     ) -> EnforcerResult<Option<Uuid>> {
         let admission = self
             .admission
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?;
-        let actor = self.pending(reservation, rail)?;
-        if generation < actor.reservation.cancel_generation
-            || (rail != LegacyProspectiveRailV1::Historical
-                && generation != actor.reservation.cancel_generation)
-        {
+        let actor = self.pending(reservation)?;
+        if generation < actor.reservation.cancel_generation {
             return Err(EnforcerError::Conflict);
         }
         let mut value = actor.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
@@ -877,13 +598,7 @@ impl State {
         generation: u64,
         observe_only: bool,
         original_exchange_nonce: Option<Uuid>,
-        rail: LegacyProspectiveRailV1,
     ) -> EnforcerResult<Response> {
-        if rail != LegacyProspectiveRailV1::Historical
-            && (observe_only || original_exchange_nonce.is_none())
-        {
-            return Err(EnforcerError::Unauthorized);
-        }
         let digest = registration.digest()?;
         let (actor, replayed) = {
             let admission = self
@@ -896,7 +611,7 @@ impl State {
             if self.closing.load(Ordering::SeqCst) || self.owners.failed() {
                 return Err(EnforcerError::Unhealthy);
             }
-            let pending = self.pending(&reservation, rail)?;
+            let pending = self.pending(&reservation)?;
             pending.prospective.matches_registration(&registration)?;
             if generation < pending.reservation.cancel_generation
                 || (!observe_only && generation != pending.reservation.cancel_generation)
@@ -949,7 +664,6 @@ impl State {
                     _lease: Arc::clone(&self._lease),
                     registration,
                     digest: digest.clone(),
-                    rail: pending.rail,
                     state: Mutex::new(EnforcerSlotStatusV1 {
                         arm_id: reservation.arm_id.clone(),
                         registration_hash: digest,
@@ -1034,18 +748,10 @@ impl State {
             let actor = prospective
                 .get(registration.arm_id())
                 .ok_or(EnforcerError::Conflict)?;
-            actor.require_rail(LegacyProspectiveRailV1::Historical)?;
             actor.reservation.clone()
         };
-        self.bind_prospective(
-            reservation,
-            registration,
-            generation,
-            true,
-            None,
-            LegacyProspectiveRailV1::Historical,
-        )
-        .await
+        self.bind_prospective(reservation, registration, generation, true, None)
+            .await
     }
 }
 

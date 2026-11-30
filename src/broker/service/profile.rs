@@ -1,23 +1,16 @@
 //! Private operator configuration. A profile routes authentication; its tenant
 //! strings are expectations to compare with the gateway, never an identity.
-use super::protocol::BrokerErrorCodeV1;
 use crate::{
     broker::{
         egress_owner::resolve::{Resolver, ResolverConfigV1, SystemLookup},
         journal::JournalScopeV1,
     },
-    control::{
-        EgressLaunchV1, NetworkV1, RuntimeKindV1, content_hash,
-        session_control::{
-            LegacyConfirmedLaunchSpecV1, ProvisionLegacySessionTargetV1,
-            SessionLaunchTargetSelectionV1, canonical_uuid,
-        },
-    },
+    control::EgressLaunchV1,
     control_fs::{Directory, PrivateFile, absolute_path},
     provider::AuthPreference,
-    runner::{RunOptions, broker::PreparedSubmission},
+    runner::RunOptions,
     runtime::{NetworkMode, RuntimeKind, validate_command},
-    workspace::{AuthorizedSource, Limits, PreparedNamedWorkspace},
+    workspace::AuthorizedSource,
 };
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
@@ -31,7 +24,6 @@ use std::{
 use uuid::Uuid;
 
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
-const MAX_LEGACY_NAMED_SOURCES_PER_PROFILE: usize = 100;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,7 +71,6 @@ pub(super) struct Registry {
     pub(super) data: RegistryWireV1,
     start_profiles: BTreeMap<String, PrearmedStartProfile>,
     presence_profiles: BTreeMap<String, PathBuf>,
-    legacy_named_sources: BTreeMap<String, LegacyNamedSources>,
     native_launch_sources: BTreeMap<String, NativeLaunchSources>,
     gateway_trust: BTreeMap<String, crate::tls::ClientTrust>,
     relay_profiles: BTreeMap<String, RelayProfileV1>,
@@ -91,64 +82,6 @@ pub(super) struct Registry {
     /// each owned execution profile, before the listener opens.
     pub(super) owned_executions:
         std::sync::OnceLock<BTreeMap<String, std::sync::Arc<super::OwnedProfileExecution>>>,
-}
-
-/// The configured source of one initial intention. Initial can be recorded
-/// before opening the source directory or collecting project data.
-pub(super) struct LegacyNamedSource {
-    source_path: PathBuf,
-    source_roots: Vec<PathBuf>,
-    identity_hash: String,
-    manifest_hash: String,
-    registry_file: PrivateFile,
-    registry_directory: Directory,
-    broker_root: Directory,
-    config: Directory,
-}
-
-impl LegacyNamedSource {
-    /// Open the exact source, verify its physical identity, and collect
-    /// through that descriptor with the broker's retained control exclusions.
-    pub(super) fn collect(
-        self,
-        control_parents: &[Directory],
-    ) -> Result<PreparedNamedWorkspace, BrokerErrorCodeV1> {
-        self.revalidate()?;
-        let retained = [&self.broker_root, &self.config, &self.registry_directory]
-            .into_iter()
-            .chain(control_parents)
-            .map(Directory::try_clone_file)
-            .collect::<Result<Vec<_>>>()
-            .map_err(|_| BrokerErrorCodeV1::Conflict)?;
-        let exclusions = retained.iter().collect::<Vec<_>>();
-        let source = AuthorizedSource::open(&self.source_path, &self.source_roots)
-            .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
-        let workspace = source
-            .prepare_named(&self.identity_hash, Limits::default(), &exclusions)
-            .map_err(|_| BrokerErrorCodeV1::Unavailable)?
-            .ok_or(BrokerErrorCodeV1::Conflict)?;
-        let digest = content_hash("ai-guard:workspace-manifest:v1", workspace.manifest())
-            .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
-        if digest != self.manifest_hash {
-            return Err(BrokerErrorCodeV1::Conflict);
-        }
-        self.revalidate()?;
-        for parent in control_parents {
-            parent
-                .revalidate()
-                .map_err(|_| BrokerErrorCodeV1::Conflict)?;
-        }
-        Ok(workspace)
-    }
-
-    fn revalidate(&self) -> Result<(), BrokerErrorCodeV1> {
-        self.registry_file
-            .revalidate()
-            .and_then(|()| self.registry_directory.revalidate())
-            .and_then(|()| self.broker_root.revalidate())
-            .and_then(|()| self.config.revalidate())
-            .map_err(|_| BrokerErrorCodeV1::Conflict)
-    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -228,8 +161,6 @@ struct ControlProfileV2 {
     #[serde(default)]
     presence_file: Option<PathBuf>,
     #[serde(default)]
-    legacy_named_sources: Vec<LegacyNamedSourceV1>,
-    #[serde(default)]
     gateway_ca_bundle_file: Option<PathBuf>,
     #[serde(default)]
     relay: Option<RelayProfileV1>,
@@ -237,7 +168,6 @@ struct ControlProfileV2 {
     egress: Option<EgressLaunchV1>,
 }
 
-type LegacyNamedSources = BTreeMap<(Uuid, u64), PathBuf>;
 type NativeLaunchSources = BTreeMap<Uuid, PathBuf>;
 const MAX_NATIVE_LAUNCH_SOURCES_PER_PROFILE: usize = 64;
 
@@ -265,42 +195,6 @@ impl NativeLaunchSourceV1 {
                         .insert(entry.launch_target_id, normalized(&entry.source)?)
                         .is_none(),
                 "invalid or duplicate native broker launch target"
-            );
-        }
-        Ok(sources)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyNamedSourceV1 {
-    launch_target_id: String,
-    target_revision: u64,
-    source: PathBuf,
-}
-
-impl LegacyNamedSourceV1 {
-    fn resolve(entries: Vec<Self>) -> Result<LegacyNamedSources> {
-        ensure!(
-            entries.len() <= MAX_LEGACY_NAMED_SOURCES_PER_PROFILE,
-            "named broker source count exceeds its bound"
-        );
-        let mut sources = LegacyNamedSources::new();
-        for entry in entries {
-            let target = SessionLaunchTargetSelectionV1::new(
-                canonical_uuid(&entry.launch_target_id)
-                    .map_err(|_| anyhow!("invalid launch_target_id in named broker source"))?,
-                entry.target_revision,
-            )
-            .map_err(|_| anyhow!("invalid target_revision in named broker source"))?;
-            ensure!(
-                sources
-                    .insert(
-                        (target.launch_target_id(), target.expected_target_revision()),
-                        normalized(&entry.source)?,
-                    )
-                    .is_none(),
-                "duplicate named broker target revision"
             );
         }
         Ok(sources)
@@ -393,63 +287,6 @@ impl fmt::Debug for Registry {
     }
 }
 
-/// Bind an offline target to the exact configured source while retaining the
-/// registry directory, file and source descriptors through publication.
-pub(crate) fn with_legacy_target_source<T>(
-    registry_path: &Path,
-    tenant_id: &str,
-    namespace: Uuid,
-    mut input: ProvisionLegacySessionTargetV1,
-    publish: impl FnOnce(ProvisionLegacySessionTargetV1) -> Result<T>,
-) -> Result<T> {
-    input.validate()?;
-    let target = &mut input.target;
-    ensure!(
-        target.catalogue.tenant_id == tenant_id,
-        "named target tenant does not match the offline database"
-    );
-    let registry = absolute_path(registry_path)
-        .and_then(|path| Registry::load(&path))
-        .map_err(|_| anyhow!("private broker registry is unavailable or invalid"))?;
-    ensure!(
-        registry.data.version == 2,
-        "named source attestation requires broker registry version 2"
-    );
-    let profile = registry
-        .profile(&target.broker_profile_id)
-        .map_err(|_| anyhow!("named target broker profile is not configured"))?;
-    ensure!(
-        profile.tenant_id == tenant_id && profile.control_namespace_uuid == namespace,
-        "named broker profile tenant or control namespace does not match the offline database"
-    );
-    let selection = SessionLaunchTargetSelectionV1::new(
-        target.catalogue.launch_target_id,
-        target.catalogue.revision,
-    )?;
-    let source = registry.open_legacy_named_source_for_profile(profile, selection)?;
-    let observed = source
-        .identity_hash()
-        .map_err(|_| anyhow!("named broker source identity is unavailable"))?;
-    if let Some(expected) = &target.source_identity_hash {
-        ensure!(
-            expected == &observed,
-            "named broker source identity conflicts with the target"
-        );
-    } else {
-        target.version = 2;
-        target.source_identity_hash = Some(observed);
-    }
-    registry
-        .source
-        .revalidate()
-        .and_then(|()| registry.source_directory.revalidate())
-        .map_err(|_| anyhow!("private broker registry changed before target publication"))?;
-    source
-        .revalidate()
-        .map_err(|_| anyhow!("named broker source changed before target publication"))?;
-    publish(input)
-}
-
 impl Registry {
     pub(super) fn load(path: &Path) -> Result<Self> {
         let source = PrivateFile::open(path, MAX_CONFIG_BYTES)
@@ -468,7 +305,6 @@ impl Registry {
             .map_err(|_| anyhow!("invalid private broker configuration"))?;
         let mut start_profiles = BTreeMap::new();
         let mut presence_profiles = BTreeMap::new();
-        let mut legacy_named_sources = BTreeMap::new();
         let mut native_launch_sources = BTreeMap::new();
         let mut gateway_ca_paths = BTreeMap::new();
         let mut relay_profiles = BTreeMap::new();
@@ -489,15 +325,13 @@ impl Registry {
                 for mut profile in wire.profiles {
                     if profile.owned_execution {
                         // The first native slice: owned presence; no runner
-                        // key, provider or manual credential, named Legacy
-                        // source, relay, egress or managed client; network
-                        // none.
+                        // key, provider or manual credential, relay, egress or
+                        // managed client; network none.
                         ensure!(
                             profile.runner_token_file.is_none()
                                 && profile.presence_file.is_some()
                                 && profile.providers_file.is_none()
                                 && profile.manual_credential_file.is_none()
-                                && profile.legacy_named_sources.is_empty()
                                 && profile.relay.is_none()
                                 && profile.egress.is_none()
                                 && !profile.managed_clients
@@ -515,12 +349,6 @@ impl Registry {
                             profile.launch_sources.is_empty(),
                             "native launch sources require an owned execution profile"
                         );
-                    }
-                    if !profile.legacy_named_sources.is_empty() {
-                        let sources = LegacyNamedSourceV1::resolve(std::mem::take(
-                            &mut profile.legacy_named_sources,
-                        ))?;
-                        legacy_named_sources.insert(profile.id.clone(), sources);
                     }
                     if let Some(path) = &profile.gateway_ca_bundle_file {
                         gateway_ca_paths.insert(profile.id.clone(), normalized(path)?);
@@ -625,17 +453,6 @@ impl Registry {
                     );
                 }
             }
-            if let Some(sources) = legacy_named_sources.get(&profile.id) {
-                for source in sources.values() {
-                    ensure!(
-                        profile
-                            .source_roots
-                            .iter()
-                            .any(|root| source.starts_with(root)),
-                        "named broker source is outside the profile source roots"
-                    );
-                }
-            }
             if let Some(relay) = relay_profiles.get(&profile.id) {
                 for operation in &relay.workload_operations {
                     for root in profile.source_roots.iter().chain(&profile.export_roots) {
@@ -692,7 +509,6 @@ impl Registry {
             data,
             start_profiles,
             presence_profiles,
-            legacy_named_sources,
             native_launch_sources,
             gateway_trust,
             relay_profiles,
@@ -728,121 +544,6 @@ impl Registry {
             "broker scope does not match the operator profile"
         );
         Ok(profile)
-    }
-
-    #[cfg(test)]
-    fn open_legacy_named_source(
-        &self,
-        scope: &JournalScopeV1,
-        target: SessionLaunchTargetSelectionV1,
-    ) -> Result<AuthorizedSource> {
-        self.open_legacy_named_source_for_profile(self.profile_for_scope(scope)?, target)
-    }
-
-    fn open_legacy_named_source_for_profile(
-        &self,
-        profile: &ControlProfileV1,
-        target: SessionLaunchTargetSelectionV1,
-    ) -> Result<AuthorizedSource> {
-        let path = self.legacy_named_source_path(profile, target)?;
-        self.source.revalidate()?;
-        self.source_directory.revalidate()?;
-        let source = AuthorizedSource::open(path, &profile.source_roots)
-            .map_err(|_| anyhow!("named broker source is unavailable or unsafe"))?;
-        self.source.revalidate()?;
-        self.source_directory.revalidate()?;
-        Ok(source)
-    }
-
-    fn legacy_named_source_path(
-        &self,
-        profile: &ControlProfileV1,
-        target: SessionLaunchTargetSelectionV1,
-    ) -> Result<&Path> {
-        let key = (target.launch_target_id(), target.expected_target_revision());
-        self.legacy_named_sources
-            .get(&profile.id)
-            .and_then(|sources| sources.get(&key))
-            .map(PathBuf::as_path)
-            .ok_or_else(|| anyhow!("named broker source has no matching target revision"))
-    }
-
-    /// Derive the initial intention and retain the configured source selection
-    /// for the authenticated scope and the broker's retained control root.
-    pub(super) fn prepare_legacy_named_submission(
-        &self,
-        scope: &JournalScopeV1,
-        material: &LegacyConfirmedLaunchSpecV1,
-        broker_root: &Directory,
-    ) -> Result<(PreparedSubmission, LegacyNamedSource), BrokerErrorCodeV1> {
-        let plan = &material.plan;
-        if plan.broker_profile_id != scope.profile_id()
-            || plan.control_namespace_uuid != scope.control_namespace_uuid().to_string()
-        {
-            return Err(BrokerErrorCodeV1::Forbidden);
-        }
-        material
-            .validate()
-            .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
-        let profile = self
-            .profile_for_scope(scope)
-            .map_err(|_| BrokerErrorCodeV1::Forbidden)?;
-        let launch = &material.launch;
-        // Named intent and its journal cannot carry the Docker launch profile
-        // binding or controlled egress. Keep these operator choices explicit.
-        if self.data.version != 2
-            || self.start_profile(&profile.id) != PrearmedStartProfile::Legacy
-            || self.egress(&profile.id).is_some()
-            || profile.network != NetworkMode::None
-            || launch.network != NetworkV1::None
-            || launch.provider != "generic"
-            || launch.security_preset.is_interactive()
-        {
-            return Err(BrokerErrorCodeV1::IncompatibleControl);
-        }
-        let runtime = match profile.runtime {
-            RuntimeKind::Docker => RuntimeKindV1::Docker,
-            RuntimeKind::Podman => RuntimeKindV1::Podman,
-        };
-        if launch.profile != profile.policy_profile
-            || launch.runtime_kind != runtime
-            || launch.image_ref != profile.image
-            || launch.timeout_seconds > profile.max_timeout_seconds
-            || (launch.capture_output && !profile.allow_capture_output)
-            || broker_root.path() != self.data.root.as_path()
-        {
-            return Err(BrokerErrorCodeV1::Conflict);
-        }
-        let expected_identity = material
-            .source_identity_hash
-            .as_deref()
-            .ok_or(BrokerErrorCodeV1::IncompatibleControl)?;
-        let target =
-            SessionLaunchTargetSelectionV1::new(plan.launch_target_id, plan.target_revision)
-                .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
-        let source_path = self
-            .legacy_named_source_path(profile, target)
-            .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
-        let config = Directory::open_existing(&profile.config_dir)
-            .map_err(|_| BrokerErrorCodeV1::Unavailable)?;
-        let mut options =
-            profile.source_options(source_path, launch.timeout_seconds, launch.capture_output);
-        options.argv = launch.command.argv.clone();
-        let submission =
-            PreparedSubmission::from_legacy_named_launch(options, config.clone(), material)
-                .map_err(|_| BrokerErrorCodeV1::InvalidInput)?;
-        let source = LegacyNamedSource {
-            source_path: source_path.to_owned(),
-            source_roots: profile.source_roots.clone(),
-            identity_hash: expected_identity.to_owned(),
-            manifest_hash: launch.workspace_manifest_digest.clone(),
-            registry_file: self.source.clone(),
-            registry_directory: self.source_directory.clone(),
-            broker_root: broker_root.clone(),
-            config,
-        };
-        source.revalidate()?;
-        Ok((submission, source))
     }
 
     pub(super) fn start_profile(&self, id: &str) -> PrearmedStartProfile {
@@ -1202,351 +903,6 @@ mod tests {
             }],
             "additional_control_secret_files": []
         })
-    }
-
-    async fn check_named_workspace(
-        registry: &Registry,
-        scope: &JournalScopeV1,
-        target_id: Uuid,
-        source: &Path,
-    ) -> Result<()> {
-        use crate::{
-            broker::{
-                journal::{
-                    ControlSecrets, FsExclusions, Journal, JournalError, JournalLimitsV1,
-                    ReserveResult,
-                },
-                writer::WriterClient,
-            },
-            control::{
-                LaunchSpecV1, NetworkV1, RestartPolicyV1, RuntimeKindV1, SecurityPresetV1,
-                session_control::LegacyConfirmedPlanV1,
-            },
-            model::{CommandSpec, Outcome},
-            policy::{Policy, evaluate},
-            workspace::{Fingerprint, Manifest, scan_workspace_archive},
-        };
-        use sha2::{Digest, Sha256};
-        use std::time::Duration;
-
-        let file = source.join("tracked.txt");
-        let contents = b"prepared contents";
-        std::fs::write(&file, contents)?;
-        let private = source.join("private-control");
-        std::fs::create_dir(&private)?;
-        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))?;
-        std::fs::write(private.join("excluded.txt"), b"control fixture")?;
-        let excluded = Directory::open_existing(&private)?;
-        let manifest = Manifest::from([(
-            "tracked.txt".into(),
-            Fingerprint {
-                sha256: hex::encode(Sha256::digest(contents)),
-                bytes: contents.len() as u64,
-                mode: Some(0o644),
-            },
-        )]);
-        let broker_root = Directory::open_or_create(&registry.data.root)?;
-        let profile = registry.profile(scope.profile_id())?;
-        let config = Directory::open_or_create(&profile.config_dir)?;
-        std::fs::write(
-            config.path().join("control.txt"),
-            b"private configuration fixture",
-        )?;
-
-        let session = Uuid::new_v4();
-        let launch = LaunchSpecV1 {
-            version: 1,
-            session_id: session.to_string(),
-            command: CommandSpec {
-                argv: vec!["echo".into(), "sandbox-ok".into()],
-                cwd: "/workspace".into(),
-            },
-            profile: profile.policy_profile.clone(),
-            runtime_kind: RuntimeKindV1::Docker,
-            authority_id: Uuid::new_v4().to_string(),
-            image_ref: "worker:synthetic".into(),
-            image_id: format!("sha256:{}", "b".repeat(64)),
-            network: NetworkV1::None,
-            cpu_millis: 2000,
-            memory_bytes: 1_073_741_824,
-            pids_limit: 256,
-            timeout_seconds: 30,
-            security_preset: SecurityPresetV1::FixedSandboxV2,
-            restart_policy: RestartPolicyV1::No,
-            workspace_manifest_digest: content_hash("ai-guard:workspace-manifest:v1", &manifest)?,
-            workspace_import_policy_version: 1,
-            provider: "generic".into(),
-            capture_output: false,
-            credential_binding_id: None,
-            credential_names: vec![],
-            provider_resolution: None,
-            egress: None,
-        };
-        let selection = SessionLaunchTargetSelectionV1::new(target_id, 1)?;
-        let identity = registry
-            .open_legacy_named_source(scope, selection)?
-            .identity_hash()?;
-        let mut material = LegacyConfirmedLaunchSpecV1 {
-            version: 2,
-            plan: LegacyConfirmedPlanV1 {
-                version: 1,
-                binding_ref: Uuid::new_v4(),
-                control_namespace_uuid: scope.control_namespace_uuid().to_string(),
-                operation_id: Uuid::new_v4(),
-                session_id: session,
-                launch_target_id: target_id,
-                target_revision: 1,
-                broker_profile_id: scope.profile_id().into(),
-                launch_spec_hash: launch.spec_hash()?,
-                expires_at: chrono::DateTime::from_timestamp(4_102_444_800, 0).unwrap(),
-            },
-            launch,
-            source_identity_hash: Some(identity),
-        };
-        let prepare = |material: &LegacyConfirmedLaunchSpecV1| {
-            registry.prepare_legacy_named_submission(scope, material, &broker_root)
-        };
-        let (submission, authorized_source) = prepare(&material)?;
-        let options = submission.intent().initial_options().run_options();
-        assert_eq!(options.project.as_path(), source);
-        assert_eq!(options.config_dir, profile.config_dir);
-        assert_eq!(options.gateway, profile.gateway);
-        assert_eq!(options.runtime, profile.runtime);
-        assert_eq!(
-            options.runtime_program.as_ref(),
-            Some(&profile.runtime_program)
-        );
-        assert_eq!(
-            options.runtime_endpoint.as_ref(),
-            Some(&profile.runtime_endpoint)
-        );
-        assert_eq!(options.profile, material.launch.profile);
-        assert_eq!(options.image, material.launch.image_ref);
-        assert_eq!(options.timeout, u64::from(material.launch.timeout_seconds));
-        assert_eq!(options.capture_output, material.launch.capture_output);
-        assert_eq!(options.network, NetworkMode::None);
-        assert!(options.secret_env_file.is_none());
-        assert_eq!(options.argv, material.launch.command.argv);
-
-        let journal_root = Directory::open_or_create(&broker_root.path().join("named-journal"))?;
-        let journal = Journal::open(
-            &journal_root,
-            scope.clone(),
-            &FsExclusions::new(),
-            JournalLimitsV1::default(),
-            ControlSecrets::new(vec![])?,
-        )?;
-        let writer = WriterClient::start(journal, 8, Duration::from_secs(5))?;
-        let operation = material.plan.operation_id;
-        let binding_ref = material.plan.binding_ref;
-        let ReserveResult::New(ticket) =
-            writer.reserve_legacy_named(operation, binding_ref).await?
-        else {
-            panic!("the confirmed fixture must initially own the reservation");
-        };
-        let accepted = writer
-            .accept_prepared(ticket, submission)
-            .await
-            .map_err(|failure| failure.error())?;
-        let ReserveResult::Accepted(replayed) =
-            writer.reserve_legacy_named(operation, binding_ref).await?
-        else {
-            panic!("an exact replay must carry the retained acceptance");
-        };
-        assert_eq!(replayed.head(), accepted.head());
-        assert!(matches!(
-            writer.reserve_legacy_named(operation, Uuid::new_v4()).await,
-            Err(JournalError::Conflict)
-        ));
-        let (rebuilt, _) = prepare(&material)?;
-        assert_eq!(replayed.intent_hash(), rebuilt.intent().intent_hash()?);
-        let mut divergence = material.clone();
-        divergence.source_identity_hash = Some("d".repeat(64));
-        let (divergent, _) = prepare(&divergence)?;
-        assert_ne!(replayed.intent_hash(), divergent.intent().intent_hash()?);
-
-        // The initial request survives even when collecting the project
-        // would now fail. Decisions use the command confirmed by the gateway.
-        std::fs::write(&file, b"changed contents")?;
-        for (executable, expected) in [("", Outcome::Deny), ("/usr/bin/whoami", Outcome::Review)] {
-            let mut command = material.clone();
-            command.launch.command.argv = vec![executable.into()];
-            command.plan.target_revision = 3;
-            command.plan.launch_spec_hash = command.launch.spec_hash()?;
-            // Revision 3 is configured with a source that cannot be opened.
-            let (initial, source) = prepare(&command)?;
-            assert_eq!(
-                evaluate(&Policy::default(), initial.intent().request_data()).outcome,
-                expected
-            );
-            assert!(matches!(
-                source.collect(std::slice::from_ref(&excluded)),
-                Err(BrokerErrorCodeV1::Unavailable)
-            ));
-        }
-        assert!(matches!(
-            authorized_source.collect(std::slice::from_ref(&excluded)),
-            Err(BrokerErrorCodeV1::Conflict)
-        ));
-        std::fs::write(&file, contents)?;
-        let (_, authorized_source) = prepare(&material)?;
-        let workspace = authorized_source.collect(std::slice::from_ref(&excluded))?;
-        assert_eq!(workspace.manifest(), &manifest);
-
-        // An invalid profile or launch is refused even if its source is
-        // absent, so collecting could not have run before these checks.
-        let mut missing = material.clone();
-        missing.plan.launch_target_id = Uuid::new_v4();
-        let profile_conflicts: [fn(&mut LaunchSpecV1); 5] = [
-            |launch| launch.image_ref = "worker:other".into(),
-            |launch| launch.runtime_kind = RuntimeKindV1::Podman,
-            |launch| launch.timeout_seconds += 1,
-            |launch| launch.capture_output = true,
-            |launch| launch.profile = "strict".into(),
-        ];
-        for change in profile_conflicts {
-            let mut incompatible = missing.clone();
-            change(&mut incompatible.launch);
-            incompatible.plan.launch_spec_hash = incompatible.launch.spec_hash()?;
-            assert!(matches!(
-                prepare(&incompatible),
-                Err(BrokerErrorCodeV1::Conflict)
-            ));
-        }
-        missing.launch.profile = "observe".into();
-        missing.launch.network = NetworkV1::Bridge;
-        missing.plan.launch_spec_hash = missing.launch.spec_hash()?;
-        assert!(matches!(
-            prepare(&missing),
-            Err(BrokerErrorCodeV1::IncompatibleControl)
-        ));
-        material.version = 1;
-        material.source_identity_hash = None;
-        assert!(matches!(
-            prepare(&material),
-            Err(BrokerErrorCodeV1::IncompatibleControl)
-        ));
-        material.version = 2;
-        material.source_identity_hash = Some("d".repeat(64));
-        let (_, source_with_wrong_identity) = prepare(&material)?;
-        assert!(matches!(
-            source_with_wrong_identity.collect(std::slice::from_ref(&excluded)),
-            Err(BrokerErrorCodeV1::Conflict)
-        ));
-        std::fs::write(&file, b"changed contents")?;
-        let (_, workspace) = workspace.into_parts();
-        let retained = scan_workspace_archive(workspace.archive.reopen()?, Limits::default())?;
-        assert_eq!(retained, manifest);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn registry_v2_resolves_only_the_exact_named_source_revision() -> Result<()> {
-        let temporary = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let base = temporary.path().canonicalize()?;
-        let directory = Directory::open_or_create(&base.join("registry"))?;
-        let source_root = base.join("source-not-opened");
-        let first = source_root.join("first");
-        let second = source_root.join("second");
-        let alias = source_root.join("alias");
-        std::fs::create_dir_all(&first)?;
-        std::fs::create_dir_all(&second)?;
-        std::os::unix::fs::symlink(&second, &alias)?;
-
-        let load = |wire: &serde_json::Value| -> Result<Registry> {
-            let name = format!("registry-{}.json", Uuid::new_v4());
-            let file = directory.persistent_create(&name, &serde_json::to_vec(wire)?)?;
-            file.persistent_sync()?;
-            directory.sync()?;
-            Registry::load(file.path())
-        };
-        let target_id = Uuid::new_v4();
-        let binding = |target_revision: u64, source: &Path| {
-            json!({
-                "launch_target_id": target_id,
-                "target_revision": target_revision,
-                "source": source,
-            })
-        };
-        let scope = JournalScopeV1::new(
-            "11111111-1111-4111-8111-111111111111".parse()?,
-            "tenant-launch-profile-test",
-            "http://127.0.0.1:8787",
-            "22222222-2222-4222-8222-222222222222".parse()?,
-            "strict-docker",
-        )?;
-        let select = |revision| SessionLaunchTargetSelectionV1::new(target_id, revision);
-        let mut wire = registry_fixture_v1(&base);
-        assert!(
-            load(&wire)?
-                .open_legacy_named_source(&scope, select(1)?)
-                .is_err()
-        );
-        wire["profiles"][0]["legacy_named_sources"] = json!([binding(1, &first)]);
-        assert!(load(&wire).is_err());
-        wire["version"] = json!(2);
-        wire["profiles"][0]["prearmed_start_profile"] = json!({"version": 1, "mode": "legacy"});
-        wire["profiles"][0]["policy_profile"] = json!("review");
-        wire["profiles"][0]["config_dir"] = json!(first.join("broker-config"));
-        wire["profiles"][0]["legacy_named_sources"] =
-            json!([binding(1, &first), binding(2, &second), binding(3, &alias),]);
-        let registry = load(&wire)?;
-        let retained = registry.open_legacy_named_source(&scope, select(1)?)?;
-        assert_eq!(retained.path(), first.as_path());
-        retained.revalidate()?;
-        check_named_workspace(&registry, &scope, target_id, &first).await?;
-        assert_eq!(
-            registry
-                .open_legacy_named_source(&scope, select(2)?)?
-                .path(),
-            second.as_path()
-        );
-        assert!(
-            registry
-                .open_legacy_named_source(&scope, select(3)?)
-                .is_err()
-        );
-        assert!(
-            registry
-                .open_legacy_named_source(&scope, select(4)?)
-                .is_err()
-        );
-        let foreign = JournalScopeV1::new(
-            scope.installation_id(),
-            scope.tenant_id(),
-            scope.gateway_origin(),
-            Uuid::new_v4(),
-            scope.profile_id(),
-        )?;
-        assert!(
-            registry
-                .open_legacy_named_source(&foreign, select(1)?)
-                .is_err()
-        );
-
-        wire["profiles"][0]["legacy_named_sources"] =
-            json!([binding(1, &first), binding(1, &second)]);
-        assert!(load(&wire).is_err());
-        wire["profiles"][0]["legacy_named_sources"] = json!([binding(1, &base.join("outside"))]);
-        assert!(load(&wire).is_err());
-        wire["profiles"][0]["legacy_named_sources"] = json!([binding(u64::MAX, &first)]);
-        assert!(load(&wire).is_err());
-        wire["profiles"][0]["legacy_named_sources"] = serde_json::Value::Array(
-            (1..=101)
-                .map(|revision| binding(revision, &first))
-                .collect(),
-        );
-        assert!(load(&wire).is_err());
-
-        std::fs::write(registry.source.path(), b"{}")?;
-        assert!(
-            registry
-                .open_legacy_named_source(&scope, select(1)?)
-                .is_err()
-        );
-        Ok(())
     }
 
     #[test]

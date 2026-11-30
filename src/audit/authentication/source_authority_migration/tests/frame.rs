@@ -6,6 +6,7 @@ use super::*;
 use crate::audit::authentication::{durable, source_authority};
 use crate::audit::read_test_observer::{error_class, manifest_revalidations, substitute_inode};
 use crate::control_fs::cost_probe::EXCLUSIVE;
+use anyhow::Context as _;
 
 const MANIFEST: &str = "authority.json";
 

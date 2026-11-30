@@ -1,19 +1,12 @@
 //! Audited supervision on explicitly admitted Store transactions. No automatic migration.
 use super::*;
 use crate::audit::{
-    legacy_session_prepare::{
-        LEGACY_NAMED_ARM_KIND, LEGACY_NAMED_IMPORT_CLAIM_KIND,
-        LEGACY_NAMED_IMPORT_VERIFICATION_ARM_KIND, LEGACY_NAMED_IMPORT_VERIFICATION_CLAIM_KIND,
-        LegacyNamedArmV1, LegacyNamedCancelV1, LegacyNamedImportClaimV1,
-        LegacyNamedImportVerificationClaimV2, legacy_named_import_claim_predecessor,
-    },
     supervision_admission::{self as admission_codec, Binding, receipt_for},
     supervision_genesis,
 };
 use crate::broker_registry::owned_reservation::{
     OwnedReservationAttributionV1, OwnedSettlementV1, OwnedSupervisedReservationRequestV1,
 };
-use crate::control::session_control::LegacyNamedImportObservationRequestV1;
 use std::collections::BTreeSet;
 
 #[path = "supervision/owned_admission.rs"]
@@ -97,41 +90,11 @@ pub(crate) enum Input {
     OwnedSettlement(Box<OwnedSettlementV1>),
     Bind(Box<BindLegacyIntentV1>),
     Arm(Box<ArmV1>),
-    LegacyNamedArm(Box<LegacyNamedArmV1>),
-    LegacyNamedImportVerificationArm(Box<LegacyNamedArmV1>),
-    LegacyNamedCancel(Box<LegacyNamedCancelV1>),
     WorkerClaim(Box<ArmedStartClaimV1>),
     HelperClaim(Box<HelperStartClaimV1>),
-    LegacyNamedImportClaim(Box<LegacyNamedImportClaimV1>),
-    LegacyNamedImportVerificationClaim(Box<LegacyNamedImportVerificationClaimV2>),
     HelperObservation(Box<HelperObservationV1>),
-    LegacyNamedImportObservation(Box<LegacyNamedImportObservationV1>),
     HelperCleanup(Box<HelperCleanupV1>),
     Export(Box<ExportRequestV1>),
-}
-
-const LEGACY_NAMED_IMPORT_OBSERVATION_KIND: &str =
-    "control.execution.helper_observation.legacy_named";
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LegacyNamedImportObservationV1 {
-    pub(in crate::audit) version: u32,
-    pub(in crate::audit) request: LegacyNamedImportObservationRequestV1,
-    pub(in crate::audit) session_id: String,
-    pub(in crate::audit) authorized_at: chrono::DateTime<chrono::Utc>,
-}
-
-impl LegacyNamedImportObservationV1 {
-    fn input_hash(&self) -> anyhow::Result<String> {
-        invalid(
-            self.version == 1
-                && super::workload::canonical_control_time(self.authorized_at)?
-                    == self.authorized_at,
-        )?;
-        uuid(&self.session_id)?;
-        self.request.input_hash()
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,7 +117,6 @@ pub(super) fn worker_snapshot(stored: &StoredEvent) -> anyhow::Result<Option<Wor
 struct ArmEntry {
     request: ArmV1,
     receipt: ArmReceiptV1,
-    legacy_named: bool,
 }
 
 impl Input {
@@ -165,16 +127,9 @@ impl Input {
             Self::OwnedSettlement(r) => &r.request.operation_id,
             Self::Bind(r) => &r.operation_id,
             Self::Arm(r) => &r.operation_id,
-            Self::LegacyNamedArm(r) | Self::LegacyNamedImportVerificationArm(r) => {
-                &r.arm.operation_id
-            }
-            Self::LegacyNamedCancel(r) => &r.request.mutation.operation_id,
             Self::WorkerClaim(r) => &r.operation_id,
             Self::HelperClaim(r) => &r.operation_id,
-            Self::LegacyNamedImportClaim(r) => &r.request.claim.operation_id,
-            Self::LegacyNamedImportVerificationClaim(r) => &r.request.claim.operation_id,
             Self::HelperObservation(r) => &r.operation_id,
-            Self::LegacyNamedImportObservation(r) => &r.request.observation.operation_id,
             Self::HelperCleanup(r) => &r.operation_id,
             Self::Export(r) => &r.operation_id,
         }
@@ -184,18 +139,13 @@ impl Input {
             // The worker snapshot index names this action for both rails.
             Self::Admission(_) | Self::OwnedAdmission(_) => admission_codec::ACTION,
             Self::Bind(_) => "bind_intent",
-            Self::Arm(_) | Self::LegacyNamedImportVerificationArm(_) => "arm",
-            // The existing snapshot index includes this state transition.
-            Self::LegacyNamedArm(_) => "prepare",
-            Self::LegacyNamedCancel(_) => "cancel_reserved",
+            Self::Arm(_) => "arm",
             // A settlement releases quota like a cancellation; the snapshot
             // index names it so.
             Self::OwnedSettlement(_) => "cancel_reserved",
             Self::WorkerClaim(_) => "armed_start_claim",
-            Self::HelperClaim(_)
-            | Self::LegacyNamedImportClaim(_)
-            | Self::LegacyNamedImportVerificationClaim(_) => "helper_start_claim",
-            Self::HelperObservation(_) | Self::LegacyNamedImportObservation(_) => "helper_observe",
+            Self::HelperClaim(_) => "helper_start_claim",
+            Self::HelperObservation(_) => "helper_observe",
             Self::HelperCleanup(_) => "helper_cleanup",
             Self::Export(_) => "export_request",
         }
@@ -203,13 +153,6 @@ impl Input {
     pub(in crate::audit) fn kind(&self) -> &'static str {
         match self {
             Self::Arm(_) => "control.execution.arm",
-            Self::LegacyNamedArm(_) => LEGACY_NAMED_ARM_KIND,
-            Self::LegacyNamedImportVerificationArm(_) => LEGACY_NAMED_IMPORT_VERIFICATION_ARM_KIND,
-            Self::LegacyNamedImportClaim(_) => LEGACY_NAMED_IMPORT_CLAIM_KIND,
-            Self::LegacyNamedImportVerificationClaim(_) => {
-                LEGACY_NAMED_IMPORT_VERIFICATION_CLAIM_KIND
-            }
-            Self::LegacyNamedImportObservation(_) => LEGACY_NAMED_IMPORT_OBSERVATION_KIND,
             _ => admission_codec::KIND,
         }
     }
@@ -220,15 +163,9 @@ impl Input {
             Self::OwnedSettlement(r) => r.input_hash(),
             Self::Bind(r) => r.input_hash(),
             Self::Arm(r) => r.input_hash(),
-            Self::LegacyNamedArm(r) => r.input_hash(),
-            Self::LegacyNamedImportVerificationArm(r) => r.verification_input_hash(),
-            Self::LegacyNamedCancel(r) => r.input_hash(),
             Self::WorkerClaim(r) => r.input_hash(),
             Self::HelperClaim(r) => r.input_hash(),
-            Self::LegacyNamedImportClaim(r) => r.input_hash(),
-            Self::LegacyNamedImportVerificationClaim(r) => r.input_hash(),
             Self::HelperObservation(r) => r.input_hash(),
-            Self::LegacyNamedImportObservation(r) => r.input_hash(),
             Self::HelperCleanup(r) => r.input_hash(),
             Self::Export(r) => r.input_hash(),
         }
@@ -242,21 +179,10 @@ impl Input {
                 .map(|w| w.worker_id.as_str()),
             Self::Bind(r) => Some(&r.worker_id),
             Self::Arm(r) => Some(&r.worker_id),
-            Self::LegacyNamedArm(r) | Self::LegacyNamedImportVerificationArm(r) => {
-                Some(&r.arm.worker_id)
-            }
-            Self::LegacyNamedCancel(r) => Some(&r.request.mutation.worker_id),
             Self::OwnedSettlement(r) => Some(&r.request.worker_id),
             Self::WorkerClaim(r) => Some(&r.worker_id),
             Self::HelperClaim(r) => Some(&r.arm_receipt.worker_id),
-            Self::LegacyNamedImportClaim(r) => Some(&r.request.claim.arm_receipt.worker_id),
-            Self::LegacyNamedImportVerificationClaim(r) => {
-                Some(&r.request.claim.arm_receipt.worker_id)
-            }
             Self::HelperObservation(r) => Some(&r.arm_receipt.worker_id),
-            Self::LegacyNamedImportObservation(r) => {
-                Some(&r.request.observation.arm_receipt.worker_id)
-            }
             Self::HelperCleanup(r) => Some(&r.arm_receipt.worker_id),
             Self::Export(r) => Some(&r.worker_id),
         }
@@ -286,13 +212,7 @@ pub(in crate::audit) fn load_record(
         .map(|stored: StoredEvent| {
             conflict(matches!(
                 stored.event.kind.as_str(),
-                "control.execution.arm"
-                    | LEGACY_NAMED_ARM_KIND
-                    | LEGACY_NAMED_IMPORT_VERIFICATION_ARM_KIND
-                    | LEGACY_NAMED_IMPORT_CLAIM_KIND
-                    | LEGACY_NAMED_IMPORT_VERIFICATION_CLAIM_KIND
-                    | LEGACY_NAMED_IMPORT_OBSERVATION_KIND
-                    | "control.supervision.transition"
+                "control.execution.arm" | "control.supervision.transition"
             ))?;
             let record = admission_codec::record_from(&stored.event.data)?;
             invalid(record.version_matches() && record.input.kind() == stored.event.kind)?;
@@ -346,18 +266,13 @@ fn arm_entry(db: &Connection, id: &str) -> anyhow::Result<Option<ArmEntry>> {
     let Some((stored, record)) = load_record(db, id)? else {
         return Ok(None);
     };
-    let (request, legacy_named) = match record.input {
-        Input::Arm(request) => (*request, false),
-        Input::LegacyNamedArm(request) | Input::LegacyNamedImportVerificationArm(request) => {
-            (request.arm, true)
-        }
-        _ => return Err(ControlFailure::Conflict.into()),
+    let Input::Arm(request) = record.input else {
+        return Err(ControlFailure::Conflict.into());
     };
     let receipt = arm_receipt(&request, &namespace(db)?, &stored)?;
     Ok(Some(ArmEntry {
-        request,
+        request: *request,
         receipt,
-        legacy_named,
     }))
 }
 
@@ -438,7 +353,6 @@ pub(super) struct Replay {
     claims: BTreeMap<String, HelperStartClaimV1>,
     observations: BTreeMap<String, HelperObservationV1>,
     generic_terminals: BTreeMap<String, HelperObservationV1>,
-    named_import_terminals: BTreeMap<String, HelperObservationV1>,
     cleanups: BTreeMap<String, HelperCleanupV1>,
     exports: BTreeMap<String, ExportRequestV1>,
     expected: BTreeMap<&'static str, TableRows>,
@@ -452,9 +366,7 @@ pub(in crate::audit) fn open_helper_claims(db: &Connection) -> anyhow::Result<us
         .claims
         .keys()
         .filter(|helper| {
-            !state.generic_terminals.contains_key(*helper)
-                && !state.named_import_terminals.contains_key(*helper)
-                && !state.cleanups.contains_key(*helper)
+            !state.generic_terminals.contains_key(*helper) && !state.cleanups.contains_key(*helper)
         })
         .count())
 }
@@ -561,7 +473,6 @@ impl Replay {
             claims: BTreeMap::new(),
             observations: BTreeMap::new(),
             generic_terminals: BTreeMap::new(),
-            named_import_terminals: BTreeMap::new(),
             cleanups: BTreeMap::new(),
             exports: BTreeMap::new(),
             expected: QUERIES.iter().map(|(t, _)| (*t, BTreeMap::new())).collect(),
@@ -660,16 +571,11 @@ impl Replay {
     ) -> anyhow::Result<&mut BTreeMap<String, HelperObservationV1>> {
         match event_kind {
             admission_codec::KIND => Ok(&mut self.generic_terminals),
-            LEGACY_NAMED_IMPORT_OBSERVATION_KIND => Ok(&mut self.named_import_terminals),
             _ => Err(ControlFailure::InvalidRequest.into()),
         }
     }
-    fn terminal_for_arm(&self, entry: &ArmEntry, helper_id: &str) -> Option<&HelperObservationV1> {
-        if entry.legacy_named {
-            self.named_import_terminals.get(helper_id)
-        } else {
-            self.generic_terminals.get(helper_id)
-        }
+    fn terminal_for_arm(&self, helper_id: &str) -> Option<&HelperObservationV1> {
+        self.generic_terminals.get(helper_id)
     }
     fn import_verified(&self, parent: &WorkerV1) -> bool {
         let mut found = false;
@@ -688,7 +594,7 @@ impl Replay {
                 continue;
             };
             found = true;
-            let Some(observation) = self.terminal_for_arm(entry, helper_id) else {
+            let Some(observation) = self.terminal_for_arm(helper_id) else {
                 return false;
             };
             if !terminal_helper(&observation.observation)
@@ -709,11 +615,6 @@ impl Replay {
             .get(&given.arm_id)
             .ok_or(ControlFailure::NotFound)?;
         invalid(serde_json::to_value(given)? == serde_json::to_value(&entry.receipt)?)?;
-        Ok(entry)
-    }
-    fn checked_manual_arm(&self, given: &ArmReceiptV1) -> anyhow::Result<&ArmEntry> {
-        let entry = self.checked_arm(given)?;
-        conflict(!entry.legacy_named)?;
         Ok(entry)
     }
     fn permission(
@@ -755,7 +656,7 @@ impl Replay {
                         && manifest_digest == &parent.launch.workspace_manifest_digest,
                 )?;
                 let observation = self
-                    .terminal_for_arm(entry, import_helper_id)
+                    .terminal_for_arm(import_helper_id)
                     .ok_or(ControlFailure::Conflict)?;
                 invalid(
                     observation.operation_id == import_terminal.operation_id
@@ -790,7 +691,6 @@ impl Replay {
         stored: &StoredEvent,
         parent: &WorkerV1,
         request: &ArmV1,
-        legacy_named: bool,
     ) -> anyhow::Result<()> {
         self.bound(parent, &request.intent_hash)?;
         request.validate_for_parent(parent)?;
@@ -827,7 +727,6 @@ impl Replay {
             ArmEntry {
                 request: request.clone(),
                 receipt,
-                legacy_named,
             },
         );
         Ok(())
@@ -839,18 +738,11 @@ impl Replay {
         workers: &BTreeMap<String, WorkerV1>,
         input: &Input,
     ) -> anyhow::Result<()> {
-        let (request, named) = match input {
-            Input::HelperClaim(request) => (request.as_ref(), false),
-            Input::LegacyNamedImportClaim(named) => (&named.request.claim, true),
-            Input::LegacyNamedImportVerificationClaim(named) => (&named.request.claim, true),
-            _ => return Err(ControlFailure::InvalidRequest.into()),
+        let Input::HelperClaim(request) = input else {
+            return Err(ControlFailure::InvalidRequest.into());
         };
         let entry = self.checked_arm(&request.arm_receipt)?;
-        conflict(entry.legacy_named == named)?;
         let parent = self.parent(workers, &entry.request.worker_id)?;
-        if named {
-            legacy_named_import_claim_predecessor(db, stored, input, parent)?;
-        }
         self.bound(parent, &entry.request.intent_hash)?;
         request.validate_for_arm(&entry.request)?;
         entry.request.validate_for_parent(parent)?;
@@ -871,7 +763,7 @@ impl Replay {
                 ],
             );
         self.claims
-            .insert(request.helper_id.clone(), request.clone());
+            .insert(request.helper_id.clone(), request.as_ref().clone());
         Ok(())
     }
 
@@ -889,18 +781,6 @@ impl Replay {
                 == serde_json::to_value(&request.arm_receipt)?,
         )?;
         let entry = self.checked_arm(&request.arm_receipt)?;
-        // Historical generic observations can only predate the named verification rail.
-        conflict(
-            stored.event.kind != admission_codec::KIND
-                || !entry.legacy_named
-                || !matches!(
-                    &entry.request.subject,
-                    ArmSubjectV1::Helper {
-                        purpose: HelperPurposeV1::ImportVerification,
-                        ..
-                    }
-                ),
-        )?;
         invalid(request.observation.inspection == entry.request.inspection)?;
         if let Some(report) = &request.verification {
             let ArmSubjectV1::Helper {
@@ -1036,7 +916,7 @@ impl Replay {
             }
             Input::WorkerClaim(request) => {
                 let parent = self.parent(workers, &request.worker_id)?;
-                let entry = self.checked_manual_arm(&request.arm_receipt)?;
+                let entry = self.checked_arm(&request.arm_receipt)?;
                 self.bound(parent, &entry.request.intent_hash)?;
                 request.validate_for_arm(&entry.request)?;
                 entry.request.validate_for_parent(parent)?;
@@ -1085,59 +965,9 @@ impl Replay {
             Input::Arm(request) => {
                 invalid(record.worker_record.is_none())?;
                 let parent = self.parent(workers, &request.worker_id)?;
-                legacy_session_prepare::protect_manual_at(
-                    db,
-                    &parent.admission_operation_id,
-                    &parent.launch.session_id,
-                    stored.seq,
-                )?;
-                self.record_arm(db, stored, parent, request, false)?;
+                self.record_arm(db, stored, parent, request)?;
             }
-            Input::LegacyNamedArm(request) => {
-                let parent = self.parent(workers, &request.arm.worker_id)?;
-                legacy_session_prepare::legacy_named_arm_predecessor(
-                    db, request, parent, stored.seq,
-                )?;
-                let prepared = record
-                    .worker_record
-                    .as_ref()
-                    .ok_or(ControlFailure::Conflict)?;
-                conflict(
-                    prepared.action == "prepare"
-                        && prepared.operation_id == request.arm.operation_id
-                        && stored.event.session_id.as_deref() == Some(request.session_id.as_str())
-                        && stored.event.coverage == "observed"
-                        && request.authorized_at
-                            <= crate::broker_registry::parse_time(&stored.received_at)?,
-                )?;
-                worker_transition::replay_record(parent, prepared)?;
-                let worker = prepared.worker.as_ref().ok_or(ControlFailure::Conflict)?;
-                self.record_arm(db, stored, worker, &request.arm, true)?;
-            }
-            Input::LegacyNamedImportVerificationArm(request) => {
-                invalid(record.worker_record.is_none())?;
-                let parent = self.parent(workers, &request.arm.worker_id)?;
-                Store::validate_named_import_verification_arm_predecessor(
-                    db, stored, request, parent,
-                )?;
-                self.record_arm(db, stored, parent, &request.arm, true)?;
-            }
-            Input::LegacyNamedCancel(cancel) => {
-                let parent = self.parent(workers, &cancel.request.mutation.worker_id)?;
-                // Every supervised claim resolves an earlier arm. The immutable
-                // original Reserved snapshot also excludes a legacy start.
-                conflict(!self.armed_workers.contains(&parent.worker_id))?;
-                let transition = record
-                    .worker_record
-                    .as_ref()
-                    .ok_or(ControlFailure::Conflict)?;
-                legacy_session_prepare::validate_legacy_named_cancel(
-                    db, stored, cancel, parent, transition,
-                )?;
-            }
-            Input::HelperClaim(_)
-            | Input::LegacyNamedImportClaim(_)
-            | Input::LegacyNamedImportVerificationClaim(_) => {
+            Input::HelperClaim(_) => {
                 invalid(record.worker_record.is_none())?;
                 self.record_helper_claim(db, stored, workers, &record.input)?;
             }
@@ -1145,11 +975,6 @@ impl Replay {
                 invalid(record.worker_record.is_none())?;
                 // Historical observations retain their generic provenance.
                 self.record_helper_observation(stored, request)?;
-            }
-            Input::LegacyNamedImportObservation(named) => {
-                invalid(record.worker_record.is_none())?;
-                Store::validate_named_import_observation_predecessor(db, stored, named)?;
-                self.record_helper_observation(stored, &named.request.observation)?;
             }
             Input::HelperCleanup(request) => {
                 invalid(record.worker_record.is_none())?;
@@ -1460,15 +1285,6 @@ impl Store {
         let input_hash = admission_codec::validate_input(&input, &self.redactor)?;
         require_v3(tx, access)?;
         let namespace = namespace(tx)?;
-        // The named-confirmation fence belongs to the unscoped formats 10 to
-        // 13 only; a scoped source never carries that capability.
-        if let (Input::Admission(request), None) = (&input, access) {
-            super::legacy_session_prepare::protect_manual(
-                tx,
-                &request.admission.operation_id,
-                &request.admission.launch.session_id,
-            )?;
-        }
         if let Some((stored, record)) = load_record(tx, input.operation_id())? {
             admission_codec::require_replay(&record, &input, &input_hash)?;
             return Ok(Persisted {
@@ -1490,26 +1306,6 @@ impl Store {
             )
         {
             return Err(ControlFailure::SupervisionInactive.into());
-        }
-        let manual_arm = match &input {
-            Input::WorkerClaim(request) => Some(&request.arm_receipt.arm_id),
-            Input::HelperClaim(request) => Some(&request.arm_receipt.arm_id),
-            Input::HelperObservation(request) => Some(&request.arm_receipt.arm_id),
-            Input::HelperCleanup(request) => Some(&request.arm_receipt.arm_id),
-            _ => None,
-        };
-        if let Some(id) = manual_arm {
-            let named: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM worker_mutations m JOIN events e ON e.seq=m.event_seq
-                 WHERE m.operation_id=?1 AND e.kind IN (?2,?3))",
-                params![
-                    id,
-                    LEGACY_NAMED_ARM_KIND,
-                    LEGACY_NAMED_IMPORT_VERIFICATION_ARM_KIND
-                ],
-                |row| row.get(0),
-            )?;
-            conflict(!named)?;
         }
         let worker_record = build(tx)?;
         let record = match input {
@@ -1617,14 +1413,7 @@ impl Store {
     ) -> anyhow::Result<ArmResultV1> {
         let saved =
             self.persist_supervision_input(access, Input::Arm(Box::new(request.clone())), |tx| {
-                // Once the named claim exists it will own the corresponding arm path.
-                let worker =
-                    load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
-                super::legacy_session_prepare::protect_manual(
-                    tx,
-                    &worker.admission_operation_id,
-                    &worker.launch.session_id,
-                )?;
+                load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
                 Ok(None)
             })?;
         let Input::Arm(arm) = &saved.record.input else {
@@ -1665,13 +1454,11 @@ impl Store {
             None => self.begin_checked(&mut db)?,
         };
         require_v3(&tx, access)?;
-        let result = arm_entry(&tx, id)?
-            .filter(|entry| !entry.legacy_named)
-            .map(|entry| ArmResultV1 {
-                replayed: true,
-                arm: entry.request,
-                receipt: entry.receipt,
-            });
+        let result = arm_entry(&tx, id)?.map(|entry| ArmResultV1 {
+            replayed: true,
+            arm: entry.request,
+            receipt: entry.receipt,
+        });
         self.commit_checked(tx)?;
         Ok(result)
     }

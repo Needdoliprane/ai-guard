@@ -448,19 +448,6 @@ impl BrokerCheckpointV2 {
         ensure(self.supervision.control_namespace_uuid == namespace)?;
         let context = self.runner.broker_context();
         ensure(!context.legacy_pending && !context.legacy_import)?;
-        let named_intent = intent.legacy_named_plan();
-        if let Some(plan) = named_intent {
-            ensure(
-                self.supervision.helpers.is_empty()
-                    && self.supervision.operations.iter().all(|operation| {
-                        matches!(operation, SupervisionOperationV1::Decision { .. })
-                    })
-                    && self
-                        .supervision
-                        .legacy_named_admission()
-                        .is_none_or(|named| named.plan() == plan),
-            )?;
-        }
         if !self.supervision.helpers.is_empty()
             || context.owned.is_some()
             || self
@@ -826,32 +813,6 @@ impl BrokerCheckpointV2 {
                     worker.revision,
                 )))?;
             }
-        }
-        if let Some(named) = self.supervision.legacy_named_admission() {
-            let request = &named.request().admission;
-            ensure(
-                named.archive_digest().is_some() == named_intent.is_some()
-                    && (named.archive_digest().is_none()
-                        || intent
-                            .legacy_named_launch()
-                            .is_some_and(|material| material.source_identity_hash.is_some()))
-                    && named.plan().broker_profile_id == scope.profile_id()
-                    && equal(&request.admission.decision_request, context.request)?
-                    && context.owned.is_none(),
-            )?;
-            admission_context(request, intent, binding)?;
-            require_admission_decision(&self.supervision.operations, request)?;
-            if let Some(saved) = context.admission {
-                ensure(equal(saved, &request.admission)?)?;
-            }
-            if let Some(worker) = context.worker {
-                let admitted = named
-                    .admission_result()
-                    .and_then(|result| result.worker.as_ref())
-                    .ok_or(JournalError::Conflict)?;
-                ensure(equal(worker, admitted)?)?;
-            }
-            return Ok(());
         }
         if let Some(saved) = context.admission {
             let admission = requested.ok_or(JournalError::Conflict)?;

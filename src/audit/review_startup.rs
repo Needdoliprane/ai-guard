@@ -7,7 +7,7 @@ use crate::control::Source16EgressLimitsV1;
 use crate::control_fs::Directory;
 use crate::human_authority::{
     HumanSourceKindV1, HumanSourcesWriteEpoch, OwnedSourceToken, SourceStorageBindingV1,
-    maintenance::HumanMaintenanceSourceToken, startup::NativeStore16StartupRefusal,
+    startup::NativeStore16StartupRefusal,
 };
 use rusqlite::limits::Limit;
 use std::{
@@ -116,12 +116,10 @@ impl OpeningAuthority<'_> {
         tenant: &str,
     ) -> anyhow::Result<()> {
         let required_format = self.bound_descriptor_format(backing, db, tenant)?;
-        if self.require_native && required_format == 14 {
+        if required_format == 14 {
             return Err(format14_removed_error());
         }
-        if !(matches!(required_format, 14 | 15)
-            || (required_format == 16 && self.admits_native16()))
-        {
+        if !(required_format == 15 || (required_format == 16 && self.admits_native16())) {
             return Err(ReviewAuthorityFailure::Required.into());
         }
         Ok(())
@@ -145,11 +143,11 @@ impl OpeningAuthority<'_> {
     ) -> anyhow::Result<()> {
         self.physical(backing, db, tenant)?;
         let format: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if self.require_native && format == 14 {
+        if format == 14 {
             return Err(format14_removed_error());
         }
         require(
-            matches!(format, 14..=16)
+            matches!(format, 15 | 16)
                 && u32::try_from(format).ok() == Some(self.source.descriptor().required_format),
         )?;
         match contents {
@@ -173,7 +171,7 @@ fn verified_startup_snapshot(
     require_native: bool,
 ) -> anyhow::Result<authority::AuthoritySnapshot> {
     let d = source.descriptor();
-    if require_native && d.required_format == 14 {
+    if d.required_format == 14 {
         return Err(format14_removed_error());
     }
     let snapshot = authority::replay(db)?;
@@ -482,7 +480,7 @@ fn open_review(
     anyhow::ensure!(max_events <= i64::MAX as u64, "invalid audit capacity");
     authority.check()?;
     let (kind, format, ..) = authority.descriptor_fields();
-    if authority.require_native && format == 14 {
+    if format == 14 {
         return Err(format14_removed_error());
     }
     // A native Store16 reaches this writer only from the owned startup, whose
@@ -542,215 +540,10 @@ fn open_review(
     ))
 }
 
-fn offline_migration_removed_error() -> anyhow::Error {
-    anyhow::Error::new(ReviewAuthorityFailure::Required)
-        .context("offline SQLite schema migration and format 14 conversion were removed in V1; create fresh owned Store15 or Store16 instead")
-}
-
 fn format14_removed_error() -> anyhow::Error {
     anyhow::Error::new(ReviewAuthorityFailure::Required).context(
         "SQLite format 14 was removed in V1; create fresh owned Store15 or Store16 instead",
     )
-}
-
-#[derive(Debug)]
-pub(crate) struct LegacySessionPrepareAdoptionRefused;
-
-impl std::fmt::Display for LegacySessionPrepareAdoptionRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Legacy session preparation adoption was removed in V1")
-    }
-}
-
-impl std::error::Error for LegacySessionPrepareAdoptionRefused {}
-
-/// Unconstructible fail-closed witness retained solely until
-/// `human_authority::migration` is removed in the sibling `legacy-removal` lane.
-pub(crate) struct VerifiedReviewSourceBackup<'a> {
-    unreachable: std::convert::Infallible,
-    _marker: std::marker::PhantomData<&'a HumanMaintenanceSourceToken>,
-}
-
-impl VerifiedReviewSourceBackup<'_> {
-    pub(crate) fn migration_id(&self) -> uuid::Uuid {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn backup_binding(
-        &self,
-    ) -> (std::path::PathBuf, crate::control_fs::PrivateEntryIdentity) {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn prefix(&self) -> &(i64, String) {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn event_count(&self) -> u64 {
-        match self.unreachable {}
-    }
-}
-
-impl std::fmt::Debug for VerifiedReviewSourceBackup<'_> {
-    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.unreachable {}
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub(crate) enum ReviewSourceMigrationState {
-    Ordinary13 {
-        prefix_seq: i64,
-        prefix_hash: String,
-    },
-    Converted14 {
-        anchor: AuthorityReceiptV1,
-    },
-}
-
-/// Unconstructible fail-closed wrapper; offline SQLite migrations are removed in V1.
-pub(crate) struct ReviewStoreMaintenance {
-    unreachable: std::convert::Infallible,
-}
-
-/// Unconstructible fail-closed writer; offline SQLite migrations are removed in V1.
-pub(crate) struct ReviewStoreMaintenanceWriter<'a, 'db> {
-    unreachable: std::convert::Infallible,
-    _marker: std::marker::PhantomData<(&'a Store, &'db Connection)>,
-}
-
-impl ReviewStoreMaintenance {
-    pub(crate) fn with_capacity_policy(
-        self,
-        _capacity: AuditCapacityPolicyV1,
-    ) -> anyhow::Result<Self> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn with_review_maintenance_writer<T>(
-        &self,
-        _token: &HumanMaintenanceSourceToken,
-        _work: impl FnOnce(&mut ReviewStoreMaintenanceWriter<'_, '_>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        match self.unreachable {}
-    }
-}
-
-impl ReviewStoreMaintenanceWriter<'_, '_> {
-    pub(crate) fn egress_format15_installed(
-        &self,
-        _token: &HumanMaintenanceSourceToken,
-    ) -> anyhow::Result<bool> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn egress_maintenance_prefix(
-        &self,
-        _token: &HumanMaintenanceSourceToken,
-        _before_install: bool,
-    ) -> anyhow::Result<AuthorityReceiptV1> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn prepare_egress_backup<'t>(
-        &self,
-        _token: &'t HumanMaintenanceSourceToken,
-        _path: &Path,
-    ) -> anyhow::Result<egress::VerifiedEgressSourceBackup<'t>> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn resume_egress_backup<'t>(
-        &self,
-        _token: &'t HumanMaintenanceSourceToken,
-        _path: &Path,
-    ) -> anyhow::Result<egress::VerifiedEgressSourceBackup<'t>> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn install_egress_format15(
-        &mut self,
-        _token: &HumanMaintenanceSourceToken,
-        _backup: &egress::VerifiedEgressSourceBackup<'_>,
-        _limits: &egress::EgressStoreLimitsV1,
-    ) -> anyhow::Result<AuthorityReceiptV1> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn identity_markers_maintenance_prefix(
-        &self,
-        _token: &HumanMaintenanceSourceToken,
-        _before_install: bool,
-    ) -> anyhow::Result<(
-        AuthorityReceiptV1,
-        Vec<identity_markers::InPlaceIdentityMarkerV1>,
-    )> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn identity_markers_committed(
-        &self,
-        _token: &HumanMaintenanceSourceToken,
-    ) -> anyhow::Result<bool> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn prepare_identity_markers_backup<'t>(
-        &self,
-        _token: &'t HumanMaintenanceSourceToken,
-        _path: &Path,
-    ) -> anyhow::Result<egress::VerifiedSourceBackup<'t>> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn resume_identity_markers_backup<'t>(
-        &self,
-        _token: &'t HumanMaintenanceSourceToken,
-        _path: &Path,
-    ) -> anyhow::Result<egress::VerifiedSourceBackup<'t>> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn install_identity_markers(
-        &mut self,
-        _token: &HumanMaintenanceSourceToken,
-        _backup: &egress::VerifiedSourceBackup<'_>,
-        _markers: &[identity_markers::InPlaceIdentityMarkerV1],
-    ) -> anyhow::Result<Vec<identity_markers::IdentityMarkerReceiptV1>> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn inspect(&self) -> anyhow::Result<ReviewSourceMigrationState> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn prepare_backup<'t>(
-        &self,
-        _token: &'t HumanMaintenanceSourceToken,
-        _path: &Path,
-    ) -> anyhow::Result<VerifiedReviewSourceBackup<'t>> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn resume_backup<'t>(
-        &self,
-        _token: &'t HumanMaintenanceSourceToken,
-        _path: &Path,
-    ) -> anyhow::Result<VerifiedReviewSourceBackup<'t>> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn install_format14(
-        &mut self,
-        _token: &HumanMaintenanceSourceToken,
-        _backup: &VerifiedReviewSourceBackup<'_>,
-    ) -> anyhow::Result<AuthorityReceiptV1> {
-        match self.unreachable {}
-    }
-
-    pub(crate) fn commit(&mut self) -> anyhow::Result<()> {
-        match self.unreachable {}
-    }
 }
 
 pub(crate) struct ReviewStoreStartup {
@@ -1071,52 +864,14 @@ impl ReviewStoreStartup {
 }
 
 impl Store {
-    /// Unconstructible fail-closed shim; offline egress migration was removed in V1.
-    pub(crate) fn confirm_egress_format15_with<T>(
-        _token: &HumanMaintenanceSourceToken,
-        _redactor: Redactor,
-        _max_events: u64,
-        _backup_path: &Path,
-        _limits: &egress::EgressStoreLimitsV1,
-        _observe: impl FnOnce(
-            &egress::VerifiedEgressSourceBackup<'_>,
-            AuthorityReceiptV1,
-        ) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        Err(offline_migration_removed_error())
-    }
-
-    pub(crate) fn confirm_identity_markers_with<T>(
-        _token: &HumanMaintenanceSourceToken,
-        _redactor: Redactor,
-        _max_events: u64,
-        _backup_path: &Path,
-        _markers: &[identity_markers::InPlaceIdentityMarkerV1],
-        _observe: impl FnOnce(
-            &egress::VerifiedSourceBackup<'_>,
-            Vec<identity_markers::IdentityMarkerReceiptV1>,
-        ) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        Err(offline_migration_removed_error())
-    }
-
-    pub(crate) fn open_review_maintenance_for_tenant(
-        _path: &Path,
-        _tenant_id: &str,
-        _redactor: Redactor,
-        _max_events: u64,
-        _token: &HumanMaintenanceSourceToken,
-    ) -> anyhow::Result<ReviewStoreMaintenance> {
-        Err(offline_migration_removed_error())
-    }
-
     pub(crate) fn validate_review_startup_profile(
         kind: HumanSourceKindV1,
         required_format: u32,
         limits: Option<Source16EgressLimitsV1>,
     ) -> anyhow::Result<()> {
         match (kind, required_format, limits) {
-            (HumanSourceKindV1::TenantStore, 14 | 15, None) => Ok(()),
+            (HumanSourceKindV1::TenantStore, 14, _) => Err(format14_removed_error()),
+            (HumanSourceKindV1::TenantStore, 15, None) => Ok(()),
             (HumanSourceKindV1::TenantStore, 16, Some(limits)) => limits.validate(),
             (HumanSourceKindV1::TenantStore, 16, None) => {
                 Err(anyhow::Error::new(ReviewAuthorityFailure::Required)
@@ -1245,7 +1000,7 @@ impl Store {
             require_native,
         };
         authority.check()?;
-        if require_native && source.descriptor().required_format == 14 {
+        if source.descriptor().required_format == 14 {
             return Err(format14_removed_error());
         }
         let store = open_review(
@@ -1299,12 +1054,6 @@ impl Store {
             source: source.clone(),
             require_native: true,
         })
-    }
-
-    pub(crate) fn observe_unchanged_review_store(
-        _token: &HumanMaintenanceSourceToken,
-    ) -> anyhow::Result<AuthorityReceiptV1> {
-        Err(offline_migration_removed_error())
     }
 }
 

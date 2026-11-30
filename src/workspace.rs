@@ -14,7 +14,7 @@ mod authorized;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use authorized::AuthorizedExportParent;
 #[cfg(unix)]
-pub(crate) use authorized::{AuthorizedSource, PreparedNamedWorkspace};
+pub(crate) use authorized::AuthorizedSource;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod export_durability_tests;
 

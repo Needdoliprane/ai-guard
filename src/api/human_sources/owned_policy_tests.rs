@@ -562,23 +562,6 @@ async fn policy_scope_body_and_method_failures_keep_existing_boundaries() {
         assert_eq!(policy_snapshot(&state), before);
     }
     policy_drain(&state).await;
-
-    let (_fixture, state, operator, admin_ctx, _, _) = policy_state(14).await;
-    let (status, body) = policy_call(
-        &state,
-        "POST",
-        REPLACE,
-        &operator,
-        Some(&admin_ctx),
-        policy_body(&state),
-    )
-    .await;
-    assert_eq!(status, 409);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
-        "egress_policy_migration_required"
-    );
-    policy_drain(&state).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -586,7 +569,6 @@ async fn policy_role_format_and_declared_size_refuse_before_body_polling() {
     for (format, use_operator, use_personal, length, expected_status) in [
         (15, true, true, None, 403),
         (15, false, false, None, 401),
-        (14, true, false, None, 409),
         (15, true, false, Some("65537"), 413),
     ] {
         let (_fixture, state, operator, admin_ctx, personal_ctx, _) = policy_state(format).await;

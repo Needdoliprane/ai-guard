@@ -441,51 +441,15 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
     let mut projection = Projection::default();
     let mut statement = db.prepare(
         "SELECT seq,received_at,prev_hash,hash,payload FROM events \
-         WHERE kind GLOB 'control.identity.*' OR kind IN (?1,?2,?3,?4,?5) ORDER BY seq",
+         WHERE kind GLOB 'control.identity.*' ORDER BY seq",
     )?;
     let mut seen_genesis = false;
     let mut seen_human_access = false;
     let mut seen_broker_access = false;
     let mut seen_worker_access = false;
     let mut seen_rights_access = false;
-    for row in statement.query_map(
-        [
-            legacy_session_prepare::ADMITTED,
-            legacy_session_prepare::LEGACY_NAMED_ARM_KIND,
-            legacy_session_prepare::LEGACY_NAMED_IMPORT_CLAIM_KIND,
-            legacy_session_prepare::LEGACY_NAMED_IMPORT_VERIFICATION_ARM_KIND,
-            legacy_session_prepare::LEGACY_NAMED_IMPORT_VERIFICATION_CLAIM_KIND,
-        ],
-        row_event,
-    )? {
+    for row in statement.query_map([], row_event)? {
         let stored = row?;
-        if stored.event.kind == legacy_session_prepare::ADMITTED {
-            invalid(seen_rights_access && legacy_session_prepare::format_admits(version))?;
-            legacy_session_prepare::validate_admission_initiator(db, &stored, &projection)?;
-            continue;
-        }
-        if matches!(
-            stored.event.kind.as_str(),
-            legacy_session_prepare::LEGACY_NAMED_ARM_KIND
-                | legacy_session_prepare::LEGACY_NAMED_IMPORT_VERIFICATION_ARM_KIND
-        ) {
-            invalid(seen_rights_access && legacy_session_prepare::format_admits(version))?;
-            legacy_session_prepare::validate_named_arm_initiator(db, &stored, &projection)?;
-            continue;
-        }
-        if matches!(
-            stored.event.kind.as_str(),
-            legacy_session_prepare::LEGACY_NAMED_IMPORT_CLAIM_KIND
-                | legacy_session_prepare::LEGACY_NAMED_IMPORT_VERIFICATION_CLAIM_KIND
-        ) {
-            invalid(seen_rights_access && legacy_session_prepare::format_admits(version))?;
-            legacy_session_prepare::validate_named_import_claim_initiator(
-                db,
-                &stored,
-                &projection,
-            )?;
-            continue;
-        }
         if stored.event.kind == "control.identity.genesis" {
             invalid(!seen_genesis && stored.seq == genesis.seq && stored.hash == genesis.hash)?;
             seen_genesis = true;

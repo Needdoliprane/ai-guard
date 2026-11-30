@@ -6,16 +6,13 @@ use super::*;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use crate::control::MutationReceiptV1;
 use crate::{
-    audit::legacy_session_prepare::LegacyNamedCancelReservationV1,
     broker::{
-        checkpoint::{LegacyNamedAdmissionCheckpoint, SupervisionOperationV1},
-        lifecycle::{LocalCommandRequestV1, LocalCommandV1},
+        checkpoint::SupervisionOperationV1, lifecycle::LocalCommandRequestV1,
         retirement_checkpoint::Full3RegistrationBindingV1,
     },
     control::{
         ArmReceiptV1, ArmSubjectV1, ArmV1, ArmedStartClaimV1, MutationResultV1, RuntimeStatusV1,
-        WorkerMutationV1, WorkerStateV1, WorkerTransitionV1, WorkerV1,
-        session_control::LegacyNamedAdmissionReceiptV1,
+        WorkerStateV1, WorkerTransitionV1, WorkerV1,
     },
     runtime::{OwnedContainerSnapshot, RuntimeAuthority},
 };
@@ -91,7 +88,6 @@ pub struct RecoveredJobV1 {
     outbox_receipts: HashMap<(Uuid, Option<i64>), OutboxReceiptV1>,
     cancel_boundaries: HashMap<Uuid, usize>,
     pending_arms: usize,
-    named_import_arm_revision: Option<u64>,
     metadata: Option<Box<StopMetadata>>,
     retirements: Vec<crate::broker::retirement_checkpoint::RetirementEntryV1>,
 }
@@ -339,113 +335,7 @@ pub struct CancelStopProjectionV1 {
     origin: Option<crate::broker::lifecycle::CancelOriginV1>,
     stops: Vec<RecoveredStopV1>,
     cancel_prefixes: Vec<ConfirmedCancelPrefixV1>,
-    named_reservation: Option<Box<NamedReservationStop>>,
-    named_import: Option<Box<NamedImportStop>>,
     incomplete: bool,
-}
-
-/// A confirmed STOP against a named admission before any preparation intent.
-pub(in crate::broker) struct NamedReservationStop {
-    admission: LegacyNamedAdmissionCheckpoint,
-    cancellation_id: String,
-}
-
-impl NamedReservationStop {
-    pub(in crate::broker) fn admission(&self) -> &LegacyNamedAdmissionCheckpoint {
-        &self.admission
-    }
-
-    pub(in crate::broker) fn cancellation(
-        &self,
-        receipt: LegacyNamedAdmissionReceiptV1,
-    ) -> JournalResult<Option<(LegacyNamedCancelReservationV1, WorkerV1)>> {
-        let confirmed = self.admission.clone().acknowledge(receipt)?;
-        let receipt = confirmed.receipt().ok_or(JournalError::Corrupt)?;
-        let Some(reserved) = &receipt.admission.worker else {
-            // The exact admission was refused. There is no quota to release.
-            return Ok(None);
-        };
-        let request = LegacyNamedCancelReservationV1 {
-            version: 1,
-            binding_ref: confirmed.plan().binding_ref,
-            namespace: confirmed.plan().control_namespace_uuid.clone(),
-            admission: receipt.admission.receipt.clone(),
-            mutation: WorkerMutationV1 {
-                version: 1,
-                operation_id: self.cancellation_id.clone(),
-                worker_id: reserved.worker_id.clone(),
-                attempt_id: reserved.attempt.attempt_id.clone(),
-                expected_revision: reserved.revision,
-                transition: WorkerTransitionV1::CancelReserved,
-            },
-        };
-        request.input_hash().map_err(|_| JournalError::Conflict)?;
-        Ok(Some((request, reserved.clone())))
-    }
-}
-
-/// Facts for a named import whose Created observation and Arm pending record
-/// were retained before STOP. The Arm ACK can be absent. This projection carries no RuntimeAuthority and
-/// cannot be used as a start or runtime-operation capability.
-pub(in crate::broker) struct NamedImportStop {
-    admission: LegacyNamedAdmissionCheckpoint,
-    evidence: crate::broker::checkpoint::LegacyNamedCreatedImportEvidenceV1,
-    arm_pending_head: RevisionRefV1,
-    stop_head: RevisionRefV1,
-    command_id: Uuid,
-}
-
-#[allow(
-    dead_code,
-    reason = "consumed by the named import STOP reconciliation lot"
-)]
-impl NamedImportStop {
-    pub(in crate::broker) fn admission(&self) -> &LegacyNamedAdmissionCheckpoint {
-        &self.admission
-    }
-    pub(in crate::broker) fn evidence(
-        &self,
-    ) -> &crate::broker::checkpoint::LegacyNamedCreatedImportEvidenceV1 {
-        &self.evidence
-    }
-    pub(in crate::broker) fn arm_pending_head(&self) -> &RevisionRefV1 {
-        &self.arm_pending_head
-    }
-    pub(in crate::broker) fn stop_head(&self) -> &RevisionRefV1 {
-        &self.stop_head
-    }
-    pub(in crate::broker) fn command_id(&self) -> Uuid {
-        self.command_id
-    }
-}
-
-/// Facts of one verified named STOP, borrowed from the projection that owns
-/// the reader lease. The packet carries no authority and excludes a Core Arm
-/// receipt, which can arrive after STOP without changing these facts.
-#[derive(Serialize)]
-pub(in crate::broker) struct NamedImportStopFactsV1<'a> {
-    version: u32,
-    scope: &'a JournalScopeV1,
-    operation_id: Uuid,
-    binding_ref: Uuid,
-    arm_pending_head: &'a RevisionRefV1,
-    command_id: Uuid,
-    command_input_hash: &'a str,
-    stop_head: &'a RevisionRefV1,
-    arm_id: &'a str,
-    arm_input_hash: String,
-    owned_snapshot_hash: String,
-    runtime_binding_hash: &'a str,
-}
-
-/// Fingerprint the exact retained Created snapshot using journal canonical JSON.
-pub(in crate::broker) fn named_import_stop_owned_hash(
-    owned: &OwnedContainerSnapshot,
-) -> JournalResult<String> {
-    Ok(digest(
-        "ai-guard:legacy-named-import-stop-owned:v1",
-        &canonical(owned)?,
-    ))
 }
 
 /// Metadata attested by the existing reader's verified revision chain. This
@@ -515,8 +405,6 @@ opaque!(
 
 pub(in crate::broker) mod cold_audit;
 pub mod inventory;
-#[allow(dead_code, reason = "the Stops writer query is a separate integration")]
-pub(in crate::broker) mod legacy_worker_terminal;
 
 impl StopJobSnapshotV1 {
     pub(crate) fn retirements(&self) -> &[crate::broker::retirement_checkpoint::RetirementEntryV1] {
@@ -690,67 +578,6 @@ impl CancelStopProjectionV1 {
             prefix.head(),
             recovered,
         )
-    }
-
-    pub(in crate::broker) fn named_reservation(&self) -> Option<&NamedReservationStop> {
-        self.named_reservation.as_deref()
-    }
-    #[allow(
-        dead_code,
-        reason = "consumed by the named import STOP reconciliation lot"
-    )]
-    pub(in crate::broker) fn named_import(&self) -> Option<&NamedImportStop> {
-        self.named_import.as_deref()
-    }
-
-    /// Derive the wire facts for this command from its verified journal prefix.
-    /// Absence of a projection leaves the native target's status unknown.
-    #[allow(
-        dead_code,
-        reason = "the named guardian STOP transport is composed separately"
-    )]
-    pub(in crate::broker) fn named_import_stop_facts(
-        &self,
-    ) -> JournalResult<Option<NamedImportStopFactsV1<'_>>> {
-        self.revalidate()?;
-        let Some(named) = self.named_import() else {
-            return Ok(None);
-        };
-        let scope = self.scope();
-        let plan = named.admission().plan();
-        let evidence = named.evidence();
-        let arm = evidence.arm();
-        let receipt = self.receipt();
-        let cancel = LocalCommandV1::new(
-            self.operation_id(),
-            &arm.intent_hash,
-            self.command_id(),
-            LocalCommandRequestV1::CancelRequested,
-        )?;
-        if plan.operation_id != self.operation_id()
-            || plan.control_namespace_uuid != scope.control_namespace_uuid().to_string()
-            || plan.broker_profile_id != scope.profile_id()
-            || named.command_id() != receipt.command_id()
-            || named.stop_head() != receipt.head()
-            || receipt.command_id() != cancel.command_id()
-            || receipt.input_hash() != cancel.input_hash()
-        {
-            return Err(JournalError::Conflict);
-        }
-        Ok(Some(NamedImportStopFactsV1 {
-            version: 1,
-            scope,
-            operation_id: self.operation_id(),
-            binding_ref: plan.binding_ref,
-            arm_pending_head: named.arm_pending_head(),
-            command_id: receipt.command_id(),
-            command_input_hash: receipt.input_hash(),
-            stop_head: receipt.head(),
-            arm_id: &arm.operation_id,
-            arm_input_hash: arm.input_hash().map_err(|_| JournalError::Corrupt)?,
-            owned_snapshot_hash: named_import_stop_owned_hash(evidence.owned())?,
-            runtime_binding_hash: evidence.runtime_binding_hash(),
-        }))
     }
 
     pub(crate) fn cancel_prefix_for_stop(&self, index: usize) -> Option<&ConfirmedCancelPrefixV1> {
@@ -1414,14 +1241,12 @@ fn project_cancel(
                 .find(|command| command.command_id() == command_id)
         })
         .and_then(|command| command.origin().copied());
-    let named_import = named_import_stop(&recovered, command_id, &receipt).map(Box::new);
     let cancel_prefixes = recovered
         .stops
         .iter()
         .filter(|stop| stop.birth_index < boundary)
         .map(|stop| recovered.cancel_prefix(stop))
         .collect::<JournalResult<Vec<_>>>()?;
-    let named_reservation = named_reservation_stop(&recovered).map(Box::new);
     let stops = recovered
         .stops
         .into_iter()
@@ -1439,110 +1264,8 @@ fn project_cancel(
         origin,
         stops,
         cancel_prefixes,
-        named_reservation,
-        named_import,
         incomplete,
     }))
-}
-
-fn first_named_import_stop_receipt(job: &RecoveredJobV1) -> Option<(u64, &LocalCommandReceiptV1)> {
-    let arm_revision = job.named_import_arm_revision?;
-    job.cancel_command_ids().iter().find_map(|command| {
-        let receipt = job.cancel_receipt(*command)?;
-        (receipt.head().revision() > arm_revision).then_some((arm_revision, receipt))
-    })
-}
-
-fn named_import_stop(
-    recovered: &RecoveredJobV1,
-    command_id: Uuid,
-    stop_receipt: &LocalCommandReceiptV1,
-) -> Option<NamedImportStop> {
-    let metadata = recovered.metadata.as_ref()?;
-    let admission = metadata
-        .checkpoint
-        .supervised()?
-        .supervision()
-        .legacy_named_admission()?;
-    let plan = admission.plan();
-    if admission.import_creation().is_none()
-        || metadata.intent.legacy_named_plan() != Some(plan)
-        || plan.operation_id != recovered.operation_id
-    {
-        return None;
-    }
-    let arm_revision = recovered.named_import_arm_revision?;
-    let arm_index = usize::try_from(arm_revision).ok()?;
-    // Both births must be independently confirmed by the exact verified
-    // chain. A STOP in the same checkpoint revision is order-ambiguous.
-    if stop_receipt.command_id() != command_id
-        || arm_revision >= stop_receipt.head().revision()
-        || recovered.chain.get(arm_index).is_none()
-        || !recovered
-            .chain
-            .iter()
-            .any(|head| head == stop_receipt.head())
-    {
-        return None;
-    }
-    Some(NamedImportStop {
-        admission: admission.clone(),
-        evidence: admission.created_import_evidence()?,
-        arm_pending_head: recovered.chain.get(arm_index)?.clone(),
-        stop_head: stop_receipt.head().clone(),
-        command_id,
-    })
-}
-
-fn named_reservation_stop(recovered: &RecoveredJobV1) -> Option<NamedReservationStop> {
-    let metadata = recovered.metadata.as_ref()?;
-    let supervision = metadata.checkpoint.supervised()?.supervision();
-    let admission = supervision.legacy_named_admission()?;
-    let first_stop = *recovered.cancel_command_ids.first()?;
-    // Once any preparation or runtime operation is retained, STOP must
-    // use its own recovery path. A lost receipt cannot restore this authority.
-    if metadata.legacy_managed_seen
-        || metadata.intent.legacy_named_plan() != Some(admission.plan())
-        || admission.archive_digest().is_none()
-        || admission.import_creation().is_some()
-        || admission.import_arm().is_some()
-        || admission
-            .admission_result()
-            .is_some_and(|result| !result.accepted)
-        || !supervision.helpers().is_empty()
-        || supervision
-            .operations()
-            .iter()
-            .any(|operation| !matches!(operation, SupervisionOperationV1::Decision { .. }))
-    {
-        return None;
-    }
-    Some(NamedReservationStop {
-        admission: admission.clone(),
-        cancellation_id: reservation_cancellation_id(recovered.operation_id, first_stop),
-    })
-}
-
-fn reservation_cancellation_id(operation: Uuid, first_stop: Uuid) -> String {
-    let domain = format!("ai-guard:legacy-named-cancel-reservation-operation:v1:{operation}");
-    crate::model::bound_event_id(domain.as_bytes(), first_stop)
-}
-
-#[cfg(test)]
-#[test]
-fn named_cancellation_replays_within_its_job_and_separates_jobs() {
-    let stop = Uuid::from_u128(1);
-    let original = Uuid::from_u128(2);
-    let retained = reservation_cancellation_id(original, stop);
-    assert_eq!(retained, reservation_cancellation_id(original, stop));
-    assert_ne!(
-        retained,
-        reservation_cancellation_id(Uuid::from_u128(3), stop)
-    );
-    assert_ne!(
-        retained,
-        reservation_cancellation_id(original, Uuid::from_u128(4))
-    );
 }
 
 /// Count every safely inspected entry even when its schema/name is invalid.
@@ -1859,56 +1582,6 @@ impl StopRecoveryReportV1 {
     }
     pub fn jobs(&self) -> &[RecoveredJobV1] {
         &self.jobs
-    }
-
-    pub(in crate::broker) fn named_import_stop_jobs(&self) -> impl Iterator<Item = usize> + '_ {
-        self.jobs
-            .iter()
-            .enumerate()
-            .filter_map(|(index, job)| first_named_import_stop_receipt(job).map(|_| index))
-    }
-
-    /// Resolve the first confirmed STOP after this report's named Import Arm.
-    /// Reread just the selected job under the same reader and check the
-    /// retained prefix before projecting it across a later checkpoint ACK.
-    pub(in crate::broker) fn named_import_stop_projection(
-        &self,
-        job_index: usize,
-    ) -> JournalResult<Option<CancelStopProjectionV1>> {
-        let retained = self.jobs.get(job_index).ok_or(JournalError::InvalidInput)?;
-        let Some((arm_revision, receipt)) = first_named_import_stop_receipt(retained) else {
-            return Ok(None);
-        };
-
-        let (recovered, rejected, partial) = self.reader.read_job(
-            retained.operation_id(),
-            &mut Usage::default(),
-            &mut RecoveryBlobBytes::default(),
-        )?;
-        let (Some(recovered), None) = (recovered, rejected) else {
-            return Err(JournalError::Conflict);
-        };
-        let floor =
-            usize::try_from(retained.head().revision()).map_err(|_| JournalError::Corrupt)?;
-        if recovered.chain.get(floor) != Some(retained.head())
-            || recovered.named_import_arm_revision != Some(arm_revision)
-        {
-            return Err(JournalError::Conflict);
-        }
-        let projection = project_cancel(
-            Arc::clone(&self.reader),
-            recovered,
-            self.incomplete || partial,
-            receipt.command_id(),
-        )?
-        .ok_or(JournalError::Conflict)?;
-        if projection.receipt().head() != receipt.head()
-            || projection.receipt().input_hash() != receipt.input_hash()
-        {
-            return Err(JournalError::Conflict);
-        }
-        projection.revalidate()?;
-        Ok(projection.named_import().is_some().then_some(projection))
     }
 
     /// Select a Running attempt still confirmed by the latest worker change,
@@ -3197,13 +2870,6 @@ impl RecoveryRead<'_> {
         let mut stops = Vec::new();
         let mut pending_arms = 0_usize;
         if let Some(value) = confirmed.payload.supervised() {
-            if let Some(named) = value.supervision().legacy_named_admission() {
-                let arm = named.import_arm();
-                // A confirmed creation intent may have run. It and the
-                // named Arm lack a native STOP target in this checkpoint.
-                partial |= named.import_creation().is_some() || arm.is_some();
-                pending_arms += usize::from(arm.is_some_and(|arm| arm.receipt().is_none()));
-            }
             for (index, operation) in value.supervision().operations().iter().enumerate() {
                 self.check_budget()?;
                 // WorkerClaim and HelperClaim already require a prior ACKed Arm
@@ -3328,7 +2994,6 @@ impl RecoveryRead<'_> {
                 outbox_receipts: confirmed.outbox_receipts,
                 cancel_boundaries: confirmed.cancel_boundaries,
                 pending_arms,
-                named_import_arm_revision: confirmed.named_import_arm_revision,
                 retirements: confirmed
                     .payload
                     .retirement()

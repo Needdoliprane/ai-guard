@@ -61,17 +61,11 @@ pub enum HumanWorkerRegistryReadProfileV1 {
     OwnedV1,
     Unavailable,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HumanUnavailableReadProfileV1 {
-    Unavailable,
-}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HumanReadProfilesV1 {
     pub broker_registry: HumanBrokerRegistryReadProfileV1,
     pub worker_registry: HumanWorkerRegistryReadProfileV1,
-    pub federation_registry: HumanUnavailableReadProfileV1,
 }
 
 #[cfg(test)]
@@ -79,18 +73,21 @@ mod read_profile_tests {
     use super::*;
     #[test]
     fn read_profiles_are_closed_and_preserve_historical_values() {
-        let value = serde_json::json!({"broker_registry":"human_broker_registry_owned_v1", "worker_registry":"human_worker_registry_owned_v1", "federation_registry":"unavailable"});
+        let value = serde_json::json!({"broker_registry":"human_broker_registry_owned_v1", "worker_registry":"human_worker_registry_owned_v1"});
         let profiles: HumanReadProfilesV1 = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(profiles).unwrap(), value);
         let mut historical = value.clone();
         historical["worker_registry"] = serde_json::json!("unavailable");
         let profiles: HumanReadProfilesV1 = serde_json::from_value(historical.clone()).unwrap();
         assert_eq!(serde_json::to_value(profiles).unwrap(), historical);
-        for field in ["broker_registry", "worker_registry", "federation_registry"] {
+        for field in ["broker_registry", "worker_registry"] {
             let mut unknown = value.clone();
             unknown[field] = serde_json::json!("legacy");
             assert!(serde_json::from_value::<HumanReadProfilesV1>(unknown).is_err());
         }
+        let mut retired = value.clone();
+        retired["federation_registry"] = serde_json::json!("unavailable");
+        assert!(serde_json::from_value::<HumanReadProfilesV1>(retired).is_err());
         let mut unknown = value;
         unknown["future"] = serde_json::json!(true);
         assert!(serde_json::from_value::<HumanReadProfilesV1>(unknown).is_err());

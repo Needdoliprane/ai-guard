@@ -1471,32 +1471,19 @@ mod tests {
             .unwrap()
             .command
         };
-        let target = [
-            "human",
-            "provision-legacy-session-target",
-            "--target-file",
-            "target.json",
-        ];
-        assert!(matches!(
-            parse(&target),
-            Command::Human(HumanArgs {
-                command: HumanCommand::ProvisionLegacySessionTarget(args),
-            }) if args.offline.max_events == 100_000
-        ));
-        let mut explicit = target.to_vec();
-        explicit.extend(["--max-events", "43123"]);
-        assert!(matches!(
-            parse(&explicit),
-            Command::Human(HumanArgs {
-                command: HumanCommand::ProvisionLegacySessionTarget(args),
-            }) if args.offline.max_events == 43_123
-        ));
         assert!(matches!(
             parse(&["human", "apply", "--mutation-file", "mutation.json"]),
             Command::Human(HumanArgs {
                 command: HumanCommand::Apply(args),
             }) if args.offline.max_events == 1_000_000
         ));
+        for removed in [
+            "provision-legacy-session-target",
+            "prepare-legacy-session",
+            "confirm-legacy-session",
+        ] {
+            assert!(Cli::try_parse_from(["agentsandbox", "human", removed]).is_err());
+        }
     }
 
     #[cfg(feature = "mysql-storage")]

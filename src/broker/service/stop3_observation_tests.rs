@@ -297,3 +297,371 @@ async fn full3_stop_ack_precedes_original_guardian_query_and_diagnostic() -> Res
     ensure!(std::fs::read_to_string(calls)? == before);
     Ok(())
 }
+
+#[test]
+fn validate_worker_terminal_observation_rejects_mismatched_and_non_terminal_observations() {
+    use crate::{
+        control::{
+            DecisionPhaseV1, DecisionReceiptV1, LaunchSpecV1, NetworkV1, RestartPolicyV1,
+            RuntimeInspectionV1, RuntimeKindV1, RuntimeObservationV1, RuntimeStatusV1,
+            SecurityPresetV1, WorkerAttemptV1, WorkerV1,
+        },
+        model::CommandSpec,
+        runtime::{
+            ContainerObservation, CpuQuota, ObservedAllocation, ProcessObservation, RuntimeKind,
+        },
+    };
+
+    let operation_id = Uuid::new_v4().to_string();
+    let container_id = "a".repeat(64);
+    let image_id = format!("sha256:{}", "b".repeat(64));
+    let config_fp = "c".repeat(64);
+    let started_at = chrono::DateTime::parse_from_rfc3339("2026-11-30T01:00:00Z").unwrap();
+    let finished_at = started_at + chrono::Duration::seconds(2);
+    let observed_at = (finished_at + chrono::Duration::seconds(1)).with_timezone(&chrono::Utc);
+
+    let inspection = RuntimeInspectionV1 {
+        authority_id: Uuid::new_v4().to_string(),
+        runtime_kind: RuntimeKindV1::Docker,
+        container_id: container_id.clone(),
+        stable_name: "aiguard-w-test".into(),
+        volume_name: "aiguard-v-test".into(),
+        image_id: image_id.clone(),
+        spec_hash: "d".repeat(64),
+        cpu_millis: 1000,
+        memory_bytes: 512 * 1024 * 1024,
+        pids_limit: 128,
+        network: NetworkV1::None,
+        security_preset: SecurityPresetV1::FixedSandboxV2,
+        restart_policy: RestartPolicyV1::No,
+    };
+    let worker = WorkerV1 {
+        worker_id: Uuid::new_v4().to_string(),
+        admission_operation_id: operation_id.clone(),
+        request_id: Uuid::new_v4().to_string(),
+        receipt: DecisionReceiptV1 {
+            version: 1,
+            request_id: Uuid::new_v4().to_string(),
+            request_hash: "e".repeat(64),
+            phase: DecisionPhaseV1::Initial,
+            audit_seq: 1,
+            audit_hash: "f".repeat(64),
+        },
+        launch: LaunchSpecV1 {
+            version: 1,
+            session_id: Uuid::new_v4().to_string(),
+            command: CommandSpec {
+                argv: vec!["echo".into(), "ok".into()],
+                cwd: "/workspace".into(),
+            },
+            profile: "default".into(),
+            runtime_kind: RuntimeKindV1::Docker,
+            authority_id: inspection.authority_id.clone(),
+            image_ref: "example/test@sha256:0000".into(),
+            image_id: image_id.clone(),
+            network: NetworkV1::None,
+            cpu_millis: 1000,
+            memory_bytes: 512 * 1024 * 1024,
+            pids_limit: 128,
+            timeout_seconds: 60,
+            security_preset: SecurityPresetV1::FixedSandboxV2,
+            restart_policy: RestartPolicyV1::No,
+            workspace_manifest_digest: "1".repeat(64),
+            workspace_import_policy_version: 1,
+            provider: "custom".into(),
+            capture_output: false,
+            credential_binding_id: None,
+            credential_names: Vec::new(),
+            provider_resolution: None,
+            egress: None,
+        },
+        spec_hash: inspection.spec_hash.clone(),
+        policy_hash: "2".repeat(64),
+        state: WorkerStateV1::Running,
+        quota_held: true,
+        revision: 4,
+        attempt: WorkerAttemptV1 {
+            attempt_id: Uuid::new_v4().to_string(),
+            stable_name: inspection.stable_name.clone(),
+            volume_name: inspection.volume_name.clone(),
+            container_id: Some(container_id.clone()),
+            created_inspection: Some(inspection.clone()),
+            create_operation_id: Some(Uuid::new_v4().to_string()),
+            start_operation_id: Some(Uuid::new_v4().to_string()),
+            start_emitter_id: Some(Uuid::new_v4().to_string()),
+        },
+        observed_started_at: Some(started_at.to_rfc3339()),
+        allocation_inconsistent: false,
+        last_observation: Some(RuntimeObservationV1 {
+            inspection,
+            observed_at: started_at.to_rfc3339(),
+            status: RuntimeStatusV1::Running,
+            running: Some(true),
+            started_at: Some(started_at.to_rfc3339()),
+            finished_at: None,
+            exit_code: None,
+            oom_killed: Some(false),
+            restart_count: Some(0),
+        }),
+        unknown_reason: None,
+        cleanup_removed: None,
+        cleanup_error: None,
+    };
+    let created = ContainerObservation {
+        id: Some(container_id.clone()),
+        name: worker.attempt.stable_name.clone(),
+        image_id: Some(image_id),
+        restart_count: Some(0),
+        process: ProcessObservation {
+            status: Some("created".into()),
+            running: Some(false),
+            started_at: None,
+            finished_at: None,
+            exit_code: None,
+            oom_killed: Some(false),
+        },
+        allocation: ObservedAllocation {
+            cpu: Some(CpuQuota {
+                quota: 100_000,
+                period: 100_000,
+            }),
+            memory_bytes: Some(512 * 1024 * 1024),
+            pids_limit: Some(128),
+        },
+        configuration_fingerprint: Some(config_fp),
+        configuration_fingerprint_version: Some(1),
+        observed_at: started_at.with_timezone(&chrono::Utc),
+        diagnostics: Vec::new(),
+    };
+    let terminal = ContainerObservation {
+        process: ProcessObservation {
+            status: Some("exited".into()),
+            running: Some(false),
+            started_at: Some(started_at),
+            finished_at: Some(finished_at),
+            exit_code: Some(0),
+            oom_killed: Some(false),
+        },
+        observed_at,
+        ..created.clone()
+    };
+
+    // Positive controls: Docker exited and Podman stopped both pass.
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &terminal,
+        ),
+        Ok(())
+    );
+    let mut podman_stopped = terminal.clone();
+    podman_stopped.process.status = Some("stopped".into());
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Podman,
+            &container_id,
+            &created,
+            &podman_stopped,
+        ),
+        Ok(())
+    );
+    // Docker rejects Podman's "stopped" status as non-terminal.
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &podman_stopped,
+        ),
+        Err(BrokerErrorCodeV1::NeedsReconciliation)
+    );
+
+    // NeedsReconciliation on missing started_at/finished_at/exit_code or running=true.
+    let mut missing_start = terminal.clone();
+    missing_start.process.started_at = None;
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &missing_start,
+        ),
+        Err(BrokerErrorCodeV1::NeedsReconciliation)
+    );
+    let mut missing_finish = terminal.clone();
+    missing_finish.process.finished_at = None;
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &missing_finish,
+        ),
+        Err(BrokerErrorCodeV1::NeedsReconciliation)
+    );
+    let mut missing_exit = terminal.clone();
+    missing_exit.process.exit_code = None;
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &missing_exit,
+        ),
+        Err(BrokerErrorCodeV1::NeedsReconciliation)
+    );
+    let mut still_running = terminal.clone();
+    still_running.process.status = Some("running".into());
+    still_running.process.running = Some(true);
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &still_running,
+        ),
+        Err(BrokerErrorCodeV1::NeedsReconciliation)
+    );
+
+    // Conflict on mismatched admission_operation_id or container_id.
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &Uuid::new_v4().to_string(),
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &terminal,
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &"9".repeat(64),
+            &created,
+            &terminal,
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+
+    // Conflict when claim_observation != claimed_start.
+    let mut mismatched_claim = worker.clone();
+    mismatched_claim
+        .last_observation
+        .as_mut()
+        .unwrap()
+        .started_at = Some((started_at + chrono::Duration::seconds(1)).to_rfc3339());
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &mismatched_claim,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &terminal,
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+
+    // Conflict when observed.process.started_at != worker.observed_started_at.
+    let mut changed_start = terminal.clone();
+    changed_start.process.started_at = Some(started_at + chrono::Duration::seconds(1));
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &changed_start,
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+
+    // Conflict on identity, configuration fingerprint, allocation, or timestamp inversions.
+    let mut changed_cid = terminal.clone();
+    changed_cid.id = Some("9".repeat(64));
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &changed_cid,
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+    let mut changed_cfg = terminal.clone();
+    changed_cfg.configuration_fingerprint = Some("8".repeat(64));
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &changed_cfg,
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+    let mut changed_alloc = terminal.clone();
+    changed_alloc.allocation.memory_bytes = Some(512 * 1024 * 1024 + 1);
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &changed_alloc,
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+    let mut reversed_time = terminal.clone();
+    reversed_time.process.finished_at = Some(started_at - chrono::Duration::seconds(1));
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &reversed_time,
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+    let mut observed_before_finish = terminal.clone();
+    observed_before_finish.observed_at =
+        (finished_at - chrono::Duration::seconds(1)).with_timezone(&chrono::Utc);
+    assert_eq!(
+        validate_worker_terminal_observation(
+            &worker,
+            &operation_id,
+            RuntimeKind::Docker,
+            &container_id,
+            &created,
+            &observed_before_finish,
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
+    );
+}

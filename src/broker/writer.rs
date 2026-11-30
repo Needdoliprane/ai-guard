@@ -15,15 +15,7 @@ use super::{
         JournalStatusV1, RejectionCodeV1, RejectionPhaseV1, RejectionReceiptV1, ReservationMode,
         ReservationTicket, ReserveResult, RevisionRefV1, StopJobSnapshotV1, StopJournal,
         egress_release_fence::{EgressReleaseFenceIssuer, EgressReleaseHeadPermit},
-        recovery::{
-            StopRecoveryReaderV1, StopRecoveryReportV1,
-            inventory::StopInventoryPageV1,
-            legacy_worker_terminal::{
-                ConfirmedLegacyWorkerTerminalObservationV1, LegacyWorkerTerminalEvidenceV1,
-                LegacyWorkerTerminalRecoveryStateV1, ReservedLegacyWorkerTerminalObservationV1,
-                RetainedLegacyWorkerTerminalObservationV1,
-            },
-        },
+        recovery::{StopRecoveryReaderV1, StopRecoveryReportV1, inventory::StopInventoryPageV1},
     },
     lifecycle::{BrokerCheckpointV3, LocalCommandReceiptV1, LocalCommandRequestV1, LocalCommandV1},
     outbox::{BrokerCheckpointV4, OutboxEventV1, OutboxReceiptV1},
@@ -31,7 +23,6 @@ use super::{
 #[cfg(test)]
 use crate::control::egress_decision::EgressChannelOpeningReceiptV1;
 use crate::{
-    control::{MutationResultV1, WorkerMutationV1},
     control_fs::Directory,
     model::Event,
     runner::{broker::PreparedSubmission, egress_release::EgressReleaseIntentV1},
@@ -52,27 +43,6 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 mod cold_audit;
-mod legacy_named_admission;
-#[allow(
-    unused_imports,
-    reason = "the named runtime caller consumes the one-shot Create authorization separately"
-)]
-pub(crate) use legacy_named_admission::AuthorizedLegacyNamedImportCreate;
-#[allow(
-    unused_imports,
-    reason = "the verification Arm caller is composed separately"
-)]
-pub(in crate::broker) use legacy_named_admission::{
-    LegacyNamedImportVerificationArmWrite, RecordedLegacyNamedImportVerificationArm,
-};
-#[allow(
-    unused_imports,
-    reason = "the named Presence caller is composed separately"
-)]
-pub(in crate::broker) use legacy_named_admission::{
-    NamedImportArmWriteFailure, RecordedLegacyNamedImportArm,
-    RecordedLegacyNamedImportVerificationPlan,
-};
 mod queue;
 mod retirement_owners;
 mod status_cache;
@@ -402,35 +372,6 @@ enum Command {
         operation_id: Uuid,
         command_id: Uuid,
         reply: Reply<Option<CancelStopProjectionV1>>,
-    },
-    LegacyWorkerTerminalEvidence {
-        operation_id: Uuid,
-        command_id: Uuid,
-        reply: Reply<LegacyWorkerTerminalEvidenceV1>,
-    },
-    LegacyWorkerTerminalObservation {
-        operation_id: Uuid,
-        reply: Reply<Option<RetainedLegacyWorkerTerminalObservationV1>>,
-    },
-    ReadConfirmedLegacyWorkerTerminalObservation {
-        operation_id: Uuid,
-        expected: Box<(JournalScopeV1, RevisionRefV1)>,
-        reply: Reply<Option<ConfirmedLegacyWorkerTerminalObservationV1>>,
-    },
-    ReadLegacyWorkerTerminalRecoveryState {
-        operation_id: Uuid,
-        expected: Box<(JournalScopeV1, RevisionRefV1)>,
-        reply: Reply<LegacyWorkerTerminalRecoveryStateV1>,
-    },
-    ReserveLegacyWorkerTerminalObservation {
-        input: Box<(LegacyWorkerTerminalEvidenceV1, WorkerMutationV1)>,
-        publication_attempted: Arc<AtomicBool>,
-        reply: Reply<ReservedLegacyWorkerTerminalObservationV1>,
-    },
-    ConfirmLegacyWorkerTerminalObservation {
-        input: Box<(RetainedLegacyWorkerTerminalObservationV1, MutationResultV1)>,
-        publication_attempted: Arc<AtomicBool>,
-        reply: Reply<ConfirmedLegacyWorkerTerminalObservationV1>,
     },
     AppendCancel {
         input: CancelInputV1,
@@ -787,133 +728,6 @@ impl StopWriterClient {
             })
             .await
     }
-    /// Read the exact Legacy Worker and STOP proof from this actor's journal
-    /// scope. The returned head describes the prefix checked by this read.
-    #[allow(
-        dead_code,
-        reason = "the restricted Legacy terminal observer is composed separately"
-    )]
-    pub(in crate::broker) async fn legacy_worker_terminal_evidence(
-        &self,
-        operation_id: Uuid,
-        command_id: Uuid,
-    ) -> JournalResult<LegacyWorkerTerminalEvidenceV1> {
-        self.0
-            .call(move |reply| Command::LegacyWorkerTerminalEvidence {
-                operation_id,
-                command_id,
-                reply,
-            })
-            .await
-    }
-
-    #[allow(
-        dead_code,
-        reason = "the Legacy terminal publisher is composed separately"
-    )]
-    pub(in crate::broker) async fn reserve_legacy_worker_terminal_observation(
-        &self,
-        evidence: LegacyWorkerTerminalEvidenceV1,
-        request: WorkerMutationV1,
-    ) -> Result<ReservedLegacyWorkerTerminalObservationV1, LifecycleWriteFailure> {
-        let publication_attempted = Arc::new(AtomicBool::new(false));
-        let actor_attempted = Arc::clone(&publication_attempted);
-        self.0
-            .call_tracking_enqueue(
-                move |reply| Command::ReserveLegacyWorkerTerminalObservation {
-                    input: Box::new((evidence, request)),
-                    publication_attempted: actor_attempted,
-                    reply,
-                },
-            )
-            .await
-            .map_err(|cause| LifecycleWriteFailure::from_dispatch(cause, &publication_attempted))
-    }
-
-    #[allow(
-        dead_code,
-        reason = "the Legacy terminal publisher is composed separately"
-    )]
-    pub(in crate::broker) async fn legacy_worker_terminal_observation(
-        &self,
-        operation_id: Uuid,
-    ) -> JournalResult<Option<RetainedLegacyWorkerTerminalObservationV1>> {
-        self.0
-            .call(move |reply| Command::LegacyWorkerTerminalObservation {
-                operation_id,
-                reply,
-            })
-            .await
-    }
-
-    #[allow(
-        dead_code,
-        reason = "the Legacy terminal recovery caller is composed separately"
-    )]
-    pub(in crate::broker) async fn confirmed_legacy_worker_terminal_observation(
-        &self,
-        operation_id: Uuid,
-        expected_scope: &JournalScopeV1,
-        ancestor: &RevisionRefV1,
-    ) -> JournalResult<Option<ConfirmedLegacyWorkerTerminalObservationV1>> {
-        let expected = Box::new((expected_scope.clone(), ancestor.clone()));
-        self.0
-            .call(
-                move |reply| Command::ReadConfirmedLegacyWorkerTerminalObservation {
-                    operation_id,
-                    expected,
-                    reply,
-                },
-            )
-            .await
-    }
-
-    #[allow(
-        dead_code,
-        reason = "the Legacy terminal recovery caller is composed separately"
-    )]
-    pub(in crate::broker) async fn legacy_worker_terminal_recovery_state(
-        &self,
-        operation_id: Uuid,
-        expected_scope: &JournalScopeV1,
-        ancestor: &RevisionRefV1,
-    ) -> JournalResult<LegacyWorkerTerminalRecoveryStateV1> {
-        let expected = Box::new((expected_scope.clone(), ancestor.clone()));
-        self.0
-            .call(
-                move |reply| Command::ReadLegacyWorkerTerminalRecoveryState {
-                    operation_id,
-                    expected,
-                    reply,
-                },
-            )
-            .await
-    }
-
-    #[allow(
-        dead_code,
-        reason = "the Legacy terminal publisher is composed separately"
-    )]
-    pub(in crate::broker) async fn confirm_legacy_worker_terminal_observation(
-        &self,
-        pending: &RetainedLegacyWorkerTerminalObservationV1,
-        response: MutationResultV1,
-    ) -> Result<ConfirmedLegacyWorkerTerminalObservationV1, LifecycleWriteFailure> {
-        let publication_attempted = Arc::new(AtomicBool::new(false));
-        let actor_attempted = Arc::clone(&publication_attempted);
-        let input = Box::new(((*pending).clone(), response));
-        self.0
-            .call_tracking_enqueue(
-                move |reply| Command::ConfirmLegacyWorkerTerminalObservation {
-                    input,
-                    publication_attempted: actor_attempted,
-                    reply,
-                },
-            )
-            .await
-            .map_err(|cause| LifecycleWriteFailure::from_dispatch(cause, &publication_attempted))
-    }
-
     pub async fn recovery_status(
         &self,
         operation_id: Uuid,
@@ -1535,22 +1349,6 @@ impl WriterClient {
     ) -> JournalResult<ReserveResult> {
         self.reserve_with_mode(operation_id, submit, ReservationMode::AllowNew(None))
             .await
-    }
-    #[allow(
-        dead_code,
-        reason = "the named launch caller is being composed with source selection"
-    )]
-    pub(crate) async fn reserve_legacy_named(
-        &self,
-        operation_id: Uuid,
-        binding_ref: Uuid,
-    ) -> JournalResult<ReserveResult> {
-        self.reserve_with_mode(
-            operation_id,
-            Vec::new(),
-            ReservationMode::AllowLegacyNamed(binding_ref),
-        )
-        .await
     }
     pub(crate) async fn reserve_with_mode(
         &self,
@@ -2501,139 +2299,6 @@ fn serve_backend(
                     false,
                 );
             }
-            Command::LegacyWorkerTerminalEvidence {
-                operation_id,
-                command_id,
-                reply,
-            } => {
-                let result = match &backend {
-                    Backend::Full(journal) => StopJournal::from_full(journal)
-                        .legacy_worker_terminal_evidence(operation_id, command_id),
-                    Backend::Stops(journal) => {
-                        journal.legacy_worker_terminal_evidence(operation_id, command_id)
-                    }
-                };
-                let _ = respond(
-                    &backend,
-                    &status,
-                    reply,
-                    result,
-                    status_cache::Update::None,
-                    false,
-                );
-            }
-            Command::LegacyWorkerTerminalObservation {
-                operation_id,
-                reply,
-            } => {
-                let result = match &backend {
-                    Backend::Stops(journal) => {
-                        journal.legacy_worker_terminal_observation(operation_id)
-                    }
-                    Backend::Full(_) => Err(JournalError::InvalidInput),
-                };
-                let _ = respond(
-                    &backend,
-                    &status,
-                    reply,
-                    result,
-                    status_cache::Update::None,
-                    false,
-                );
-            }
-            Command::ReadConfirmedLegacyWorkerTerminalObservation {
-                operation_id,
-                expected,
-                reply,
-            } => {
-                let (scope, ancestor) = *expected;
-                let result = match &backend {
-                    Backend::Stops(journal) => journal
-                        .confirmed_legacy_worker_terminal_observation(
-                            operation_id,
-                            &scope,
-                            &ancestor,
-                        ),
-                    Backend::Full(_) => Err(JournalError::InvalidInput),
-                };
-                let _ = respond(
-                    &backend,
-                    &status,
-                    reply,
-                    result,
-                    status_cache::Update::None,
-                    false,
-                );
-            }
-            Command::ReadLegacyWorkerTerminalRecoveryState {
-                operation_id,
-                expected,
-                reply,
-            } => {
-                let (scope, ancestor) = *expected;
-                let result = match &backend {
-                    Backend::Stops(journal) => journal.legacy_worker_terminal_recovery_state(
-                        operation_id,
-                        &scope,
-                        &ancestor,
-                    ),
-                    Backend::Full(_) => Err(JournalError::InvalidInput),
-                };
-                let _ = respond(
-                    &backend,
-                    &status,
-                    reply,
-                    result,
-                    status_cache::Update::None,
-                    false,
-                );
-            }
-            Command::ReserveLegacyWorkerTerminalObservation {
-                input,
-                publication_attempted,
-                reply,
-            } => {
-                let (evidence, request) = *input;
-                let result = match &backend {
-                    Backend::Stops(journal) => journal.reserve_legacy_worker_terminal_observation(
-                        &evidence,
-                        request,
-                        || publication_attempted.store(true, Ordering::Release),
-                    ),
-                    Backend::Full(_) => Err(JournalError::InvalidInput),
-                };
-                let _ = respond(
-                    &backend,
-                    &status,
-                    reply,
-                    result,
-                    status_cache::Update::Clear,
-                    true,
-                );
-            }
-            Command::ConfirmLegacyWorkerTerminalObservation {
-                input,
-                publication_attempted,
-                reply,
-            } => {
-                let (pending, response) = *input;
-                let result = match &backend {
-                    Backend::Stops(journal) => journal.confirm_legacy_worker_terminal_observation(
-                        &pending,
-                        response,
-                        || publication_attempted.store(true, Ordering::Release),
-                    ),
-                    Backend::Full(_) => Err(JournalError::InvalidInput),
-                };
-                let _ = respond(
-                    &backend,
-                    &status,
-                    reply,
-                    result,
-                    status_cache::Update::Clear,
-                    true,
-                );
-            }
             Command::AppendCancel { input, reply } => {
                 let result =
                     match &backend {
@@ -2937,10 +2602,6 @@ fn acknowledge_events(
 #[cfg(all(test, unix))]
 #[path = "writer_inventory_tests.rs"]
 mod inventory_tests;
-
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-#[path = "writer/legacy_worker_terminal_tests.rs"]
-mod legacy_worker_terminal_tests;
 
 #[cfg(all(test, unix))]
 #[path = "writer_cancel_origin_tests.rs"]

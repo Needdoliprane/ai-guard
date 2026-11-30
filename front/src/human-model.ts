@@ -45,7 +45,6 @@ export const OWNED_WORKER_PROFILE = "human_worker_registry_owned_v1";
 export interface HumanReadProfiles {
   broker_registry: "human_broker_registry_owned_v1";
   worker_registry: "unavailable" | typeof OWNED_WORKER_PROFILE;
-  federation_registry?: "unavailable";
 }
 export interface ResourceRef { kind: ResourceKind; resource_id: string }
 export interface HumanResource {
@@ -144,22 +143,13 @@ function validateOperationEntry(entry: unknown, expected: string, mode: HumanCon
   return { granted, permission: entry.permission as OperationPermission, scope: entry.scope as OperationScope | undefined,
     availability: entry.availability as OperationAvailability };
 }
-const RETIRED_FEDERATION_INDEX = 8;
 /**
  * One entry per native operation, in the closed wire order: a missing, extra, duplicated or reordered entry is a
- * contract break, never a partial catalogue. A Rust build that still emits the retired unavailable `federation_read`
- * slot at index 8 is validated strictly as `profile_unavailable` and omitted from the native list.
+ * contract break, never a partial catalogue.
  */
 function operations(value: unknown, mode: HumanContext["mode"]): HumanOperationAccess[] {
-  requireContract(Array.isArray(value));
-  let entries = value;
-  if (value.length === OPERATIONS.length + 1) {
-    const retired = validateOperationEntry(value[RETIRED_FEDERATION_INDEX], "federation_read", mode);
-    requireContract(retired.availability === "profile_unavailable");
-    entries = [...value.slice(0, RETIRED_FEDERATION_INDEX), ...value.slice(RETIRED_FEDERATION_INDEX + 1)];
-  }
-  requireContract(entries.length === OPERATIONS.length);
-  return entries.map((entry, index): HumanOperationAccess => {
+  requireContract(Array.isArray(value) && value.length === OPERATIONS.length);
+  return value.map((entry, index): HumanOperationAccess => {
     const operation = OPERATIONS[index]!;
     const checked = validateOperationEntry(entry, operation, mode);
     return checked.granted ? { operation, permission: "granted", scope: checked.scope!, availability: checked.availability } :
@@ -176,13 +166,11 @@ export function parseHumanIdentity(value: unknown): HumanIdentity {
     (value.authentication.expires_at === null || timestamp(value.authentication.expires_at)) && Array.isArray(value.contexts) && value.contexts.length <= 1000 &&
     typeof value.contexts_complete === "boolean" && Object.hasOwn(value, "read_profiles"));
   const wire = value.read_profiles;
-  const hasRetiredFederation = object(wire) && Object.hasOwn(wire, "federation_registry");
-  closed(wire, hasRetiredFederation ? ["broker_registry", "worker_registry", "federation_registry"] : ["broker_registry", "worker_registry"]);
-  const { broker_registry, worker_registry, federation_registry } = wire;
+  closed(wire, ["broker_registry", "worker_registry"]);
+  const { broker_registry, worker_registry } = wire;
   requireContract(broker_registry === "human_broker_registry_owned_v1" &&
-    (worker_registry === "unavailable" || worker_registry === OWNED_WORKER_PROFILE) &&
-    (!hasRetiredFederation || federation_registry === "unavailable"));
-  const profiles: HumanReadProfiles = { broker_registry, worker_registry, ...(hasRetiredFederation ? { federation_registry: "unavailable" as const } : {}) };
+    (worker_registry === "unavailable" || worker_registry === OWNED_WORKER_PROFILE));
+  const profiles: HumanReadProfiles = { broker_registry, worker_registry };
   const seen = new Set<string>();
   const contexts = value.contexts.map((item): HumanContext => {
     requireContract(object(item) && opaque(item.id) && !seen.has(item.id) && boundedText(item.tenant_id, 128) &&

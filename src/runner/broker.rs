@@ -12,9 +12,7 @@ use crate::{
         intent::ExecutionIntentV1,
         journal::{AcceptedJobV1, BindingInputs, BindingKindV1, JournalError, JournalResult},
     },
-    control::{
-        ArmedStartClaimV1, EgressLaunchV1, WorkerV1, session_control::LegacyConfirmedLaunchSpecV1,
-    },
+    control::{ArmedStartClaimV1, EgressLaunchV1, WorkerV1},
     control_fs::{Directory, PrivateFile},
     model::DecisionRequest,
     runtime::ManagedRuntime,
@@ -23,16 +21,6 @@ use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::{fmt, path::Path};
 use uuid::Uuid;
-
-#[allow(
-    unused_imports,
-    reason = "the private named recovery caller is a separate G04 integration"
-)]
-pub(crate) use super::managed::reopen_legacy_named_archive;
-pub(crate) use super::managed::{
-    LegacyNamedWorkspaceArchiveV1, broker_helper_spec, broker_named_import_verification_spec,
-    reopen_legacy_named_runtime, retain_legacy_named_archive,
-};
 
 /// Control channel of one execution: owned broker binding or runner transport.
 mod control_port;
@@ -46,8 +34,7 @@ pub(crate) use executor::{BatchExecutor, BatchOutcome, deliver_cancellation};
 mod native_launch_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use executor::{
-    ColdRecoverySeed, running_seed_for_cold_terminal_test, terminal_cleanup_jobs_for_test,
-    terminal_pending_seed_for_cold_audit_test,
+    ColdRecoverySeed, terminal_cleanup_jobs_for_test, terminal_pending_seed_for_cold_audit_test,
 };
 
 pub(crate) async fn create_import_volume(
@@ -241,24 +228,6 @@ impl fmt::Debug for PreparedSubmission {
 }
 
 impl PreparedSubmission {
-    pub(crate) fn from_legacy_named_launch(
-        options: RunOptions,
-        config: Directory,
-        launch: &LegacyConfirmedLaunchSpecV1,
-    ) -> Result<Self> {
-        ensure!(
-            options.config_dir == config.path(),
-            "broker configuration changed"
-        );
-        config.revalidate()?;
-        Ok(Self {
-            intent: ExecutionIntentV1::from_legacy_named_launch(options, launch)?,
-            binding: PreparedBinding::None,
-            config,
-            launch: None,
-        })
-    }
-
     pub(crate) fn select_minimal_docker_start_profile(
         &mut self,
         runtime: &crate::runtime::Runtime,

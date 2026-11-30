@@ -40,13 +40,7 @@ const MAX_LEGACY_RETAINED_STOPS: usize = 16_384;
 
 #[path = "client_legacy.rs"]
 mod legacy;
-pub(in crate::broker) use legacy::LegacyNamedImportPrepared;
-use legacy::LegacyTransport;
-#[cfg(test)]
-pub(in crate::broker) use legacy::connect_named_legacy_fixture;
-pub(crate) use legacy::{
-    LegacyNamedProspectiveBind, LegacyNamedProspectiveBindAck, LegacyNamedProspectiveFailure,
-};
+use legacy::{LegacyTransport, ProspectiveAttemptFailure};
 
 #[derive(Clone)]
 pub struct EnforcerClient(Arc<Client>);
@@ -115,7 +109,6 @@ pub(crate) struct ProspectiveArmExchange {
     prospective_hash: String,
     generation: u64,
     original_exchange_nonce: Option<Uuid>,
-    legacy_named_reservation: Option<legacy::LegacyNamedProspectiveReservation>,
 }
 impl ProspectiveArmExchange {
     pub(crate) fn permits_original(&self) -> bool {
@@ -331,9 +324,9 @@ async fn write_request_in_generation(
     stream: &mut UnixStream,
     request: &Request,
     generation: Option<(&CancelGeneration, u64)>,
-) -> Result<(), LegacyNamedProspectiveFailure> {
+) -> Result<(), ProspectiveAttemptFailure> {
     use crate::broker::local_ipc::{IpcError, encode_frame};
-    use LegacyNamedProspectiveFailure::{BeforeSend, OutcomeUnknown};
+    use ProspectiveAttemptFailure::{BeforeSend, OutcomeUnknown};
     use std::io::ErrorKind;
     use tokio::time::{Instant, timeout_at};
 
@@ -399,7 +392,7 @@ async fn stale_named_generation_writes_no_business_frame() -> anyhow::Result<()>
             Some((&generation, expected))
         )
         .await,
-        Err(LegacyNamedProspectiveFailure::BeforeSend(
+        Err(ProspectiveAttemptFailure::BeforeSend(
             EnforcerError::NotReady
         )),
     );
@@ -449,7 +442,7 @@ async fn named_request_invalidated_while_waiting_to_write_sends_no_frame() -> an
     assert!(drained.iter().all(|&byte| byte == filler[0]));
     assert_eq!(
         tokio::time::timeout(IO_TIMEOUT, write).await?,
-        Err(LegacyNamedProspectiveFailure::BeforeSend(
+        Err(ProspectiveAttemptFailure::BeforeSend(
             EnforcerError::NotReady
         )),
     );
@@ -474,7 +467,7 @@ async fn guarded_named_request_keeps_the_existing_frame_bytes() -> anyhow::Resul
         let (mut writer, mut reader) = UnixStream::pair()?;
         write_request_in_generation(&mut writer, &Request::Status {}, generation)
             .await
-            .map_err(LegacyNamedProspectiveFailure::code)?;
+            .map_err(ProspectiveAttemptFailure::code)?;
         drop(writer);
         let mut frame = Vec::new();
         tokio::time::timeout(IO_TIMEOUT, reader.read_to_end(&mut frame)).await??;
@@ -825,7 +818,6 @@ impl EnforcerFullClientV3 {
             prospective_hash: retained.digest.clone(),
             generation: expected,
             original_exchange_nonce,
-            legacy_named_reservation: None,
         })
     }
     pub(crate) async fn bind_prospective(
@@ -834,9 +826,6 @@ impl EnforcerFullClientV3 {
         generation: CancelGeneration,
         exchange: ProspectiveArmExchange,
     ) -> EnforcerResult<EnforcedSlot> {
-        if exchange.legacy_named_reservation.is_some() {
-            return Err(EnforcerError::Unauthorized);
-        }
         let observe_only = !exchange.permits_original();
         {
             let values = self
@@ -1640,13 +1629,8 @@ impl Client {
             Request::ProspectiveCapabilities {}
             | Request::NegotiateReservationMotif {}
             | Request::ReserveProspective { .. }
-            | Request::ReserveNamedProspective { .. }
-            | Request::CheckNamedVerificationProspective { .. }
             | Request::BeginProspectiveArmExchange { .. }
-            | Request::BeginNamedProspectiveArmExchange { .. }
             | Request::BindProspective { .. }
-            | Request::BindNamedProspective { .. }
-            | Request::PrepareNamedImport { .. }
             | Request::CancelProspective { .. }
             | Request::BeginRecovery {} => return Err(EnforcerError::Unauthorized),
             Request::Status {} => FullCommand::Status {},
@@ -2058,7 +2042,7 @@ impl EnforcerClient {
         registration: RegistrationV1,
         generation: CancelGeneration,
     ) -> EnforcerResult<EnforcedSlot> {
-        let active = self.active_with_historical_registration(Some(registration.arm_id()))?;
+        let active = self.active()?;
         active
             .register_current(registration, generation, false)
             .await
@@ -2071,7 +2055,7 @@ impl EnforcerClient {
         registration: RegistrationV1,
         generation: CancelGeneration,
     ) -> EnforcerResult<EnforcedSlot> {
-        let active = self.active_with_historical_registration(Some(registration.arm_id()))?;
+        let active = self.active()?;
         active
             .register_current(registration, generation, true)
             .await
@@ -2091,8 +2075,6 @@ impl EnforcerClient {
         }
         let local = {
             let mut slots = self.0.slots.lock().map_err(|_| EnforcerError::Unhealthy)?;
-            self.0
-                .require_historical_legacy_registration(registration.arm_id())?;
             if self.0.failed.load(Ordering::SeqCst) {
                 return Err(EnforcerError::Unhealthy);
             }
@@ -2350,7 +2332,6 @@ impl EnforcerClient {
                     .slots
                     .lock()
                     .map_err(|_| EnforcerError::Unhealthy)?;
-                current.0.require_historical_legacy_registration(arm_id)?;
                 if let Some(local) = slots.get(arm_id) {
                     if local.digest != digest || !Arc::ptr_eq(&local.generation.0, &generation.0) {
                         return Err(EnforcerError::Conflict);
@@ -2480,16 +2461,9 @@ impl EnforcerClient {
     }
 
     fn active(&self) -> EnforcerResult<Self> {
-        self.active_with_historical_registration(None)
-    }
-
-    fn active_with_historical_registration(&self, arm_id: Option<&str>) -> EnforcerResult<Self> {
         let mut active = self.clone();
         // The same bound as append-only discovery generations.
         for _ in 0..128 {
-            if let Some(arm_id) = arm_id {
-                active.0.require_historical_legacy_registration(arm_id)?;
-            }
             let replacement = active
                 .0
                 .replacement
@@ -2593,7 +2567,7 @@ impl Client {
     async fn request(&self, request: Request, timeout: Duration) -> EnforcerResult<Response> {
         self.request_in_generation(request, timeout, None)
             .await
-            .map_err(LegacyNamedProspectiveFailure::code)
+            .map_err(ProspectiveAttemptFailure::code)
     }
 
     async fn request_in_generation(
@@ -2601,8 +2575,8 @@ impl Client {
         request: Request,
         timeout: Duration,
         generation: Option<(&CancelGeneration, u64)>,
-    ) -> Result<Response, LegacyNamedProspectiveFailure> {
-        use LegacyNamedProspectiveFailure::{BeforeSend, OutcomeUnknown};
+    ) -> Result<Response, ProspectiveAttemptFailure> {
+        use ProspectiveAttemptFailure::{BeforeSend, OutcomeUnknown};
 
         if let SlotAuthorityV1::Full3(full) = &self.authority {
             if generation.is_some() {
@@ -2615,16 +2589,9 @@ impl Client {
         }
         let request = self.adapt_legacy_request(request).map_err(BeforeSend)?;
         #[cfg(test)]
-        let is_bind = matches!(
-            &request,
-            Request::BindProspective { .. } | Request::BindNamedProspective { .. }
-        );
+        let is_bind = matches!(&request, Request::BindProspective { .. });
         #[cfg(test)]
-        let is_begin = matches!(
-            &request,
-            Request::BeginProspectiveArmExchange { .. }
-                | Request::BeginNamedProspectiveArmExchange { .. }
-        );
+        let is_begin = matches!(&request, Request::BeginProspectiveArmExchange { .. });
         #[cfg(test)]
         if is_bind
             && self.legacy.as_ref().is_some_and(|legacy| {
@@ -2710,8 +2677,8 @@ impl Client {
         request: Request,
         timeout: Duration,
         generation: Option<(&CancelGeneration, u64)>,
-    ) -> Result<(Response, bool), LegacyNamedProspectiveFailure> {
-        use LegacyNamedProspectiveFailure::{BeforeSend, OutcomeUnknown};
+    ) -> Result<(Response, bool), ProspectiveAttemptFailure> {
+        use ProspectiveAttemptFailure::{BeforeSend, OutcomeUnknown};
 
         if let SlotAuthorityV1::Full3(full) = &self.authority {
             if generation.is_some() {
@@ -3089,9 +3056,7 @@ impl EnforcedSlot {
         }
         self.local.cancel_durable.store(true, Ordering::SeqCst);
         self.local.stop.send_replace(true);
-        let active = self
-            .client
-            .active_with_historical_registration(Some(self.local.registration.arm_id()))?;
+        let active = self.client.active()?;
         match active
             .0
             .request(
@@ -3658,7 +3623,6 @@ async fn recover_stops(client: Arc<Client>) {
 async fn restore_slot(client: &Arc<Client>, local: Arc<LocalSlot>) -> EnforcerResult<()> {
     {
         let mut slots = client.slots.lock().map_err(|_| EnforcerError::Unhealthy)?;
-        client.require_historical_legacy_registration(local.registration.arm_id())?;
         if slots.len() >= MAX_LEGACY_RETAINED_STOPS
             && !slots.contains_key(&local.registration.arm.operation_id)
         {

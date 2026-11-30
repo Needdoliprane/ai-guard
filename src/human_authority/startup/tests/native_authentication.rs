@@ -235,22 +235,11 @@ fn owned_startup_refuses_v4_authentication_ledger_without_writing() -> Result<()
 #[test]
 fn owned_startup_refuses_converted_auth4_to_auth5_ledger_without_writing() -> Result<()> {
     use crate::audit::authentication::AuthenticationSourceFailure;
-    use crate::human_authority::maintenance::{
-        HumanMaintenanceResolvedViewV1, HumanMaintenanceSourceV1, HumanMaintenanceViewV1,
-        HumanSourcesMaintenanceConfigurationV1, HumanSourcesMaintenanceGuard,
-        HumanSourcesMaintenancePlanV1,
-    };
 
     let (_temp, root) = private_directory()?;
     let auth_dir = root
         .persistent_child("auth-converted", true)?
         .context("auth-converted dir")?;
-    let backup_dir = root
-        .persistent_child("auth-backup", true)?
-        .context("auth-backup dir")?;
-    let maint_config_dir = root
-        .persistent_child("maint-config", true)?
-        .context("maint-config dir")?;
     let installation = Uuid::new_v4();
     let store = fresh_source(&root, "A", installation)?;
     let (policy, plan) = policy_and_capacity();
@@ -267,85 +256,13 @@ fn owned_startup_refuses_converted_auth4_to_auth5_ledger_without_writing() -> Re
 
     let auth_source_id = Uuid::new_v4();
     let auth_binding = observe_human_storage_binding(&auth_path)?;
-    let anchor = {
-        let maint_files = vec![
-            (
-                HumanConfigurationFileKindV1::ControlConfiguration,
-                maint_config_dir.persistent_create("control.json", b"synthetic control")?,
-            ),
-            (
-                HumanConfigurationFileKindV1::OidcConfiguration,
-                maint_config_dir.persistent_create("oidc.json", b"synthetic oidc")?,
-            ),
-            (
-                HumanConfigurationFileKindV1::OidcTrustBundle,
-                maint_config_dir.persistent_create("trust.pem", b"synthetic trust")?,
-            ),
-        ];
-        let config_descriptors = maint_files
-            .iter()
-            .map(|(kind, file)| {
-                Ok(HumanConfigurationFileV1 {
-                    kind: *kind,
-                    storage_binding: observe_human_storage_binding(file.path())?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let maint_config = HumanAuthorityConfigurationV1 {
-            control_config_revision: 1,
-            public_config_digest: "ab".repeat(32),
-            oidc: Some(HumanOidcConfigurationV1 {
-                public_config_digest: "cd".repeat(32),
-                mapping_revision: 1,
-            }),
-            files: config_descriptors,
-        };
-        let view = HumanMaintenanceViewV1 {
-            sources: vec![HumanMaintenanceSourceV1 {
-                source_id: auth_source_id,
-                kind: HumanSourceKindV1::AuthenticationLedger,
-                installation_id: installation,
-                durable_namespace_id: namespace,
-                tenant_id: None,
-                storage_binding: auth_binding.clone(),
-                required_format: 5,
-            }],
-            configuration: maint_config,
-        };
-        let plan_doc = HumanSourcesMaintenancePlanV1 {
-            version: 1,
-            migration_id: Uuid::new_v4(),
-            installation_id: installation,
-            prior: None,
-            target: view.clone(),
-            prior_active_manifest: None,
-            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
-            selected_source_id: None,
-        };
-        let plan_file =
-            root.persistent_create("maint-plan.json", &serde_json::to_vec(&plan_doc)?)?;
-        let resolved =
-            HumanMaintenanceResolvedViewV1::new(view.sources, view.configuration, maint_files)?;
-        let guard = HumanSourcesMaintenanceGuard::acquire(
-            plan_file,
-            HumanSourcesMaintenanceConfigurationV1::new(None, resolved, None),
-        )?;
-        let token = guard.target_source(auth_source_id)?;
-        let maintenance = AuthenticationAudit::open_review_maintenance(
-            &auth_path,
-            installation,
-            policy,
-            Redactor::new(vec![]),
-            &token,
-        )?;
-        maintenance.with_review_maintenance_writer(&token, |writer| {
-            let backup =
-                writer.prepare_backup(&token, &backup_dir.path().join("authentication.sqlite"))?;
-            let receipt = writer.install_format5(&backup)?;
-            writer.commit()?;
-            Ok(receipt)
-        })?
-    };
+    let anchor = AuthenticationAudit::seed_converted_auth4_to_auth5_for_test(
+        &auth_path,
+        installation,
+        auth_source_id,
+        policy,
+        Redactor::new(vec![]),
+    )?;
 
     let converted_descriptor = HumanSourceDescriptorV1 {
         source_id: auth_source_id,

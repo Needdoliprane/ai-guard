@@ -78,7 +78,7 @@ impl BaseFixture {
                 durable_namespace_id: authority::namespace(&store.db.lock().unwrap()).unwrap(),
                 tenant_id: Some((*tenant).into()),
                 storage_binding: binding(&parent, "tenant.sqlite"),
-                required_format: 14,
+                required_format: 15,
             });
             stores.push(store);
         }
@@ -1497,7 +1497,7 @@ impl Store {
         setup: impl FnOnce(&Store),
     ) -> OwnedControlFixture {
         use crate::human_authority::startup::HumanOwnedStartupBundle;
-        assert!(matches!(format, 14 | 15));
+        assert_eq!(format, 15, "SQLite format 14 was removed in V1");
         let base = BaseFixture::new(&["A", "B"]);
         // Test-only causal setup on the actual live legacy A Store, before
         // owned migration/startup deliberately reopen an inactive lease.
