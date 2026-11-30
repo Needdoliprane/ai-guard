@@ -51,8 +51,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::future::BoxFuture;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use journal::{
-    ColdRecoverySeed, running_seed_for_cold_terminal_test, terminal_cleanup_jobs_for_test,
-    terminal_pending_seed_for_cold_audit_test,
+    ColdRecoverySeed, terminal_cleanup_jobs_for_test, terminal_pending_seed_for_cold_audit_test,
 };
 use journal::{operation_key, same};
 use serde::{Deserialize, Serialize};
@@ -144,10 +143,6 @@ struct Draft {
 impl Draft {
     fn from_job(job: &AcceptedJobV1) -> Result<Self> {
         let supervision = job.broker_checkpoint_v2().map(|cp| cp.supervision());
-        ensure!(
-            !job.requires_legacy_named_execution(),
-            "named admission requires the authenticated named execution transport"
-        );
         let context = job.checkpoint().broker_context();
         Ok(Self {
             run: BrokerRunState::from_job(job)?,

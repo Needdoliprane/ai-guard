@@ -110,7 +110,7 @@ impl Stack {
     }
 }
 
-const OPERATIONS: [&str; 28] = [
+const OPERATIONS: [&str; 27] = [
     "resources_read",
     "events_read_metadata",
     "events_read_content",
@@ -119,7 +119,6 @@ const OPERATIONS: [&str; 28] = [
     "summary_read",
     "brokers_read",
     "workers_read",
-    "federation_read",
     "quota_read",
     "usage_read",
     "memberships_read",
@@ -212,7 +211,6 @@ async fn each_context_announces_what_its_mode_and_capabilities_allow() {
     assert_eq!(admin["resources_read"], granted("organization"));
     assert_eq!(admin["brokers_read"], granted("tenant"));
     assert_eq!(admin["workers_read"], granted("tenant"));
-    assert_eq!(admin["federation_read"], granted("tenant"));
     assert_eq!(admin["quota_read"], granted("tenant"));
     assert_eq!(admin["usage_read"], granted("tenant"));
     assert_eq!(admin["summary_read"], granted("tenant"));
@@ -230,7 +228,6 @@ async fn each_context_announces_what_its_mode_and_capabilities_allow() {
     assert_eq!(workers["workers_read"], granted("tenant"));
     assert_eq!(workers["quota_read"], granted("tenant"));
     assert_eq!(workers["brokers_read"], refused("not_granted"));
-    assert_eq!(workers["federation_read"], refused("not_granted"));
     assert_eq!(workers["resources_read"], refused("not_granted"));
     assert_eq!(workers["summary_read"], granted("tenant"));
 }
@@ -258,7 +255,6 @@ async fn availability_names_what_this_build_and_store_serve() {
         "events_stream",
         "brokers_read",
         "workers_read",
-        "federation_read",
         "summary_read",
         "quota_read",
         "usage_read",

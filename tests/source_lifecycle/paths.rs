@@ -260,7 +260,7 @@ fn answer(
         "display_name":"Fixture Operator", "authentication":{"method":"local_credential","credential_id":"193525de-9877-4339-a6fb-57475053b493","expires_at":null},
         "contexts_complete":true,"contexts":[{"id":"fixture","tenant_id":"local","organization_scope":"fixture","mode":"personal",
             "capabilities":["read_metadata"],"membership_revision":"1","authorization_version":"1","expires_at":"2099-01-01T00:00:00Z"}],
-        "read_profiles":{"broker_registry":"human_broker_registry_owned_v1","worker_registry":"human_worker_registry_owned_v1","federation_registry":"unavailable"}}).to_string();
+        "read_profiles":{"broker_registry":"human_broker_registry_owned_v1","worker_registry":"human_worker_registry_owned_v1"}}).to_string();
     let reply = if request != READINESS_REQUEST {
         "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
     } else if authorized {

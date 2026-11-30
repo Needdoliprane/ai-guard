@@ -23,7 +23,6 @@ pub enum HumanOperationV1 {
     SummaryRead,
     BrokersRead,
     WorkersRead,
-    FederationRead,
     QuotaRead,
     UsageRead,
     MembershipsRead,
@@ -45,7 +44,7 @@ pub enum HumanOperationV1 {
     EgressGrantRevoke,
 }
 impl HumanOperationV1 {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 27] = [
         Self::ResourcesRead,
         Self::EventsReadMetadata,
         Self::EventsReadContent,
@@ -54,7 +53,6 @@ impl HumanOperationV1 {
         Self::SummaryRead,
         Self::BrokersRead,
         Self::WorkersRead,
-        Self::FederationRead,
         Self::QuotaRead,
         Self::UsageRead,
         Self::MembershipsRead,
@@ -226,12 +224,6 @@ fn permission(
         O::WorkersRead | O::QuotaRead | O::UsageRead => {
             admin(administration, context, &[C::ReadWorkerRegistry], elsewhere)
         }
-        O::FederationRead => admin(
-            administration,
-            context,
-            &[C::ReadWorkerRegistry, C::ReadBrokerRegistry],
-            elsewhere,
-        ),
         O::MembershipsRead => admin(administration, context, &[C::ReadMemberships], elsewhere),
         O::ConfigurationRead => admin(administration, context, &[C::ReadConfiguration], elsewhere),
         O::MembershipsManage => {
@@ -314,7 +306,6 @@ const fn served(operation: HumanOperationV1, owned_profile: bool) -> bool {
             | O::EventsStream
             | O::BrokersRead
             | O::WorkersRead
-            | O::FederationRead
             | O::SummaryRead
             | O::QuotaRead
             | O::UsageRead
@@ -359,12 +350,7 @@ fn availability(operation: HumanOperationV1, facts: OperationFactsV1) -> Operati
     use OperationAvailabilityV1 as A;
     if !served(operation, facts.owned_profile) {
         A::NotInThisBuild
-    } else if facts.owned_profile
-        && matches!(
-            operation,
-            O::EventsReadContent | O::EventsExport | O::FederationRead
-        )
-    {
+    } else if facts.owned_profile && matches!(operation, O::EventsReadContent | O::EventsExport) {
         // Owned sources serve event metadata (pages and stream) and the two
         // registries' metadata as separate reads; content and export stay closed.
         A::ProfileUnavailable
@@ -407,10 +393,6 @@ mod tests {
                 owned_profile: true,
                 human_rights_marker: true,
             },
-        );
-        assert_eq!(
-            entry(&owned, HumanOperationV1::FederationRead).availability,
-            OperationAvailabilityV1::ProfileUnavailable
         );
         for operation in [
             HumanOperationV1::BrokersRead,

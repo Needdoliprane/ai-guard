@@ -14,7 +14,7 @@ use crate::{
         enforcer::{
             CancelGeneration, EnforcerClient, EnforcerError, EnforcerFullClientV3,
             EnforcerStopClient, ExecutionEnforcerV1, FreshEnforcerOwner, RegistrationV1,
-            RestoreLiveness, deliver_named_import_stop_from_legacy_root,
+            RestoreLiveness,
         },
         journal::{
             AcceptedJobV1, CancelStopProjectionV1, ControlSecrets, FsExclusions, Journal,
@@ -75,16 +75,6 @@ mod retained_audit;
 
 #[path = "checkpoint_source.rs"]
 mod checkpoint_source;
-
-#[allow(dead_code, reason = "the Stops Writer query is composed separately")]
-#[path = "legacy_worker_terminal.rs"]
-mod legacy_worker_terminal;
-
-#[path = "legacy_named_launch.rs"]
-mod legacy_named_launch;
-pub(in crate::broker) use legacy_named_launch::{
-    NamedImportPrepareClaim, PendingLegacyNamedImportClaim,
-};
 
 /// Proposed owned broker-supervision publisher, selected only by a presence
 /// file naming its exact profile. It shares the publication owner above.
@@ -348,14 +338,6 @@ struct Service {
     full_owners: Arc<FullOwners>,
     stopping: Arc<AtomicBool>,
     fenced: Arc<AtomicBool>,
-}
-
-/// Writer retained during the initial Legacy STOP restore, before requests
-/// can open additional profiles.
-struct LegacyTerminalRecoveryProfile {
-    jobs: Arc<ProfileJobs>,
-    writer: StopWriterClient,
-    after: Option<Uuid>,
 }
 
 // Process-local task ownership grants no enforcer or journal capability.
@@ -840,11 +822,79 @@ fn write_bounded_broker_line(mut output: impl std::io::Write, event: &Value) {
     }
 }
 
+fn validate_worker_terminal_observation(
+    worker: &crate::control::WorkerV1,
+    admission_operation_id: &str,
+    runtime_kind: crate::runtime::RuntimeKind,
+    created_container_id: &str,
+    created_observation: &crate::runtime::ContainerObservation,
+    observed: &crate::runtime::ContainerObservation,
+) -> Result<(), BrokerErrorCodeV1> {
+    if worker.admission_operation_id != admission_operation_id
+        || worker.attempt.container_id.as_deref() != Some(created_container_id)
+        || worker
+            .attempt
+            .created_inspection
+            .as_ref()
+            .is_none_or(|inspection| inspection.container_id != created_container_id)
+    {
+        return Err(BrokerErrorCodeV1::Conflict);
+    }
+
+    let terminal_status = observed.process.status.as_deref() == Some("exited")
+        || runtime_kind == crate::runtime::RuntimeKind::Podman
+            && observed.process.status.as_deref() == Some("stopped");
+    if !terminal_status
+        || observed.process.running != Some(false)
+        || observed.process.exit_code.is_none()
+        || observed.process.started_at.is_none()
+        || observed.process.finished_at.is_none()
+    {
+        return Err(BrokerErrorCodeV1::NeedsReconciliation);
+    }
+
+    let claimed_start = worker
+        .observed_started_at
+        .as_deref()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .filter(|value| value.timestamp() > 0)
+        .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+    let claim_observation = worker
+        .last_observation
+        .as_ref()
+        .filter(|observation| {
+            observation.status == crate::control::RuntimeStatusV1::Running
+                && observation.running == Some(true)
+        })
+        .and_then(|observation| observation.started_at.as_deref())
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .filter(|value| value.timestamp() > 0)
+        .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+    if claim_observation != claimed_start {
+        return Err(BrokerErrorCodeV1::Conflict);
+    }
+    if observed.process.started_at != Some(claimed_start) {
+        return Err(BrokerErrorCodeV1::Conflict);
+    }
+
+    observed
+        .validate_terminal(runtime_kind, created_observation)
+        .map_err(|_| BrokerErrorCodeV1::Conflict)?;
+    let finished_at = observed
+        .process
+        .finished_at
+        .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
+    if observed.observed_at < finished_at.with_timezone(&chrono::Utc) {
+        return Err(BrokerErrorCodeV1::Conflict);
+    }
+    Ok(())
+}
+
 fn guardian_terminal_matches(
     evidence: &Full3WorkerTerminalEvidenceV1,
     observed: &crate::runtime::ContainerObservation,
 ) -> bool {
-    legacy_worker_terminal::validate_worker_terminal_observation(
+    validate_worker_terminal_observation(
         evidence.worker(),
         &evidence.operation_id().to_string(),
         evidence.authority().kind,
@@ -1178,9 +1228,7 @@ pub async fn serve_selected_owned(
         stopping: Arc::new(AtomicBool::new(false)),
         fenced: Arc::new(AtomicBool::new(recovery_only)),
     });
-    let recovery_fence = service.restore_stops().await;
-    let legacy_terminal_profiles =
-        service.capture_legacy_terminal_recovery_profiles(&selection, recovery_fence);
+    let _ = service.restore_stops().await;
     let listener_root = if recovery_only {
         lease.listener_root_existing()?
     } else {
@@ -1226,19 +1274,6 @@ pub async fn serve_selected_owned(
             }
             _ => None,
         };
-        let named_control = match &presence {
-            SelectedPresence::Legacy(legacy) => match legacy.named_control() {
-                Ok(control) => Some(control),
-                Err(error) => {
-                    if error.fences_admission() {
-                        service.fenced.store(true, Ordering::SeqCst);
-                    }
-                    log_presence_stopped(&profile, error, &service.material.literals);
-                    continue;
-                }
-            },
-            SelectedPresence::Owned(_) => None,
-        };
         let shutdown = presence_shutdown.subscribe();
         let attempts = Arc::clone(&presence_attempts);
         let io = Arc::clone(&presence_io);
@@ -1260,20 +1295,6 @@ pub async fn serve_selected_owned(
                 continue;
             }
         };
-        if let Some(control) = named_control {
-            let attached = service
-                .profile_jobs(&profile)
-                .is_ok_and(|jobs| jobs.named_control.set(control).is_ok());
-            if !attached {
-                service.fenced.store(true, Ordering::SeqCst);
-                log_presence_stopped(
-                    &profile,
-                    PresenceError::UnsafeState,
-                    &service.material.literals,
-                );
-                publication.stop();
-            }
-        }
         if let Some(channel) = owned_execution {
             owned_executions.insert(profile.clone(), Arc::new(channel));
         }
@@ -1314,9 +1335,7 @@ pub async fn serve_selected_owned(
     // never as a substitute for an unauthenticated user's request.
     let reconciler_service = Arc::clone(&service);
     let reconciler = tokio::spawn(async move {
-        reconciler_service
-            .reconcile_loop_with_legacy_recovery(legacy_terminal_profiles)
-            .await;
+        reconciler_service.reconcile_loop().await;
     });
     let operator_shutdown = loop {
         tokio::select! {
@@ -2813,11 +2832,7 @@ impl Service {
         operation: Uuid,
         profile: &ControlProfileV1,
     ) -> Result<AcceptedJobV1, BrokerErrorCodeV1> {
-        let job = self.load_job(writer, operation, profile).await?;
-        if job.requires_legacy_named_execution() {
-            return Err(BrokerErrorCodeV1::IncompatibleControl);
-        }
-        Ok(job)
+        self.load_job(writer, operation, profile).await
     }
     async fn abandon_before_claim(
         &self,
@@ -3190,53 +3205,14 @@ impl Service {
                         .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)
                 }
             };
-            if projection.named_import().is_some() {
-                let (regular, named) =
-                    tokio::join!(ordinary, self.deliver_named_import_cancel(&projection));
-                regular?;
-                named
-            } else {
-                ordinary.await
-            }
+            ordinary.await
         }
         .await?;
         // Known native targets were attempted even when coverage was incomplete.
         if projection.incomplete() {
             return Err(BrokerErrorCodeV1::NeedsReconciliation);
         }
-        if projection.named_reservation().is_some() {
-            let jobs = self.profile_jobs(scope.profile_id())?;
-            let control = jobs
-                .named_control
-                .get()
-                .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
-            control
-                .cancel_legacy_named_reservation(&projection, &self.blocking)
-                .await
-                .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
-        }
         Ok(receipt)
-    }
-
-    async fn deliver_named_import_cancel(
-        &self,
-        projection: &CancelStopProjectionV1,
-    ) -> Result<(), BrokerErrorCodeV1> {
-        let result = match self.full_enforcer() {
-            Ok(ExecutionEnforcerV1::Legacy(client)) => {
-                client.deliver_named_import_stop(projection).await
-            }
-            _ if self.recovery_only() => {
-                let root = self
-                    .root
-                    .persistent_child("enforcer", false)
-                    .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?
-                    .ok_or(BrokerErrorCodeV1::NeedsReconciliation)?;
-                deliver_named_import_stop_from_legacy_root(&root, projection).await
-            }
-            _ => return Err(BrokerErrorCodeV1::NeedsReconciliation),
-        };
-        result.map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)
     }
 
     async fn resume(
@@ -3563,36 +3539,6 @@ impl Service {
         None
     }
 
-    /// Snapshot startup ownership before the listener can open more Writers.
-    fn capture_legacy_terminal_recovery_profiles(
-        &self,
-        selection: &ServiceEnforcerSelectionV1,
-        recovery_fence: Option<u64>,
-    ) -> Vec<LegacyTerminalRecoveryProfile> {
-        if !matches!(
-            selection,
-            ServiceEnforcerSelectionV1::Recovery { role_name: None }
-        ) || recovery_fence.is_none()
-        {
-            return Vec::new();
-        }
-        self.profiles
-            .values()
-            .filter_map(|jobs| {
-                let writer = jobs
-                    .writer
-                    .get()
-                    .filter(|capabilities| capabilities.is_stop_only())?
-                    .stops();
-                Some(LegacyTerminalRecoveryProfile {
-                    jobs: Arc::clone(jobs),
-                    writer,
-                    after: None,
-                })
-            })
-            .collect()
-    }
-
     async fn restore_profile(
         &self,
         profile: &ControlProfileV1,
@@ -3803,39 +3749,33 @@ impl Service {
         let (restored, mut partial) = if let Some(completed) = completed {
             completed
         } else {
-            let (ordinary, named_partial) = tokio::join!(
-                async {
-                    if progress.split {
-                        let (live_restored, live_partial) = self
-                            .restore_profile_targets_liveness(
-                                profile,
-                                &report,
-                                RestorePass::PendingOnly,
-                                &[RestoreLiveness::LiveOnly],
-                            )
-                            .await?;
-                        let (term_restored, term_partial) = self
-                            .restore_profile_targets_liveness(
-                                profile,
-                                &report,
-                                RestorePass::All,
-                                &[RestoreLiveness::ObservedTerminalOnly],
-                            )
-                            .await?;
-                        Ok((
-                            live_restored.saturating_add(term_restored),
-                            live_partial || term_partial,
-                        ))
-                    } else {
-                        self.restore_profile_targets(profile, &report, RestorePass::All)
-                            .await
-                    }
-                },
-                self.restore_named_import_stops(&report),
-            );
-            let (later_restored, later_partial) = ordinary?;
+            let (later_restored, later_partial) = if progress.split {
+                let (live_restored, live_partial) = self
+                    .restore_profile_targets_liveness(
+                        profile,
+                        &report,
+                        RestorePass::PendingOnly,
+                        &[RestoreLiveness::LiveOnly],
+                    )
+                    .await?;
+                let (term_restored, term_partial) = self
+                    .restore_profile_targets_liveness(
+                        profile,
+                        &report,
+                        RestorePass::All,
+                        &[RestoreLiveness::ObservedTerminalOnly],
+                    )
+                    .await?;
+                (
+                    live_restored.saturating_add(term_restored),
+                    live_partial || term_partial,
+                )
+            } else {
+                self.restore_profile_targets(profile, &report, RestorePass::All)
+                    .await?
+            };
             let restored = progress.restored.saturating_add(later_restored);
-            let partial = progress.partial || report.incomplete() || later_partial || named_partial;
+            let partial = progress.partial || report.incomplete() || later_partial;
             if let Some(owner) = &startup_owner {
                 owner
                     .record_restored(restored, partial)
@@ -4030,33 +3970,6 @@ impl Service {
         let _ = accepted.send(observations);
     }
 
-    async fn restore_named_import_stops(&self, report: &Arc<StopRecoveryReportV1>) -> bool {
-        if !self.recovery_only()
-            && !matches!(self.full_enforcer(), Ok(ExecutionEnforcerV1::Legacy(_)))
-        {
-            return false;
-        }
-        let mut attempts =
-            futures_util::stream::iter(report.named_import_stop_jobs().map(|index| async move {
-                let proof = Arc::clone(report);
-                let projection = self
-                    .filesystem(move || Ok(proof.named_import_stop_projection(index)?))
-                    .await;
-                match projection {
-                    Ok(Some(projection)) => {
-                        self.deliver_named_import_cancel(&projection).await.is_err()
-                    }
-                    Ok(None) | Err(_) => true,
-                }
-            }))
-            .buffer_unordered(16);
-        let mut partial = false;
-        while let Some(failed) = attempts.next().await {
-            partial |= failed;
-        }
-        partial
-    }
-
     async fn restore_profile_targets(
         &self,
         profile: &ControlProfileV1,
@@ -4182,15 +4095,7 @@ impl Service {
         Ok((restored, partial))
     }
 
-    #[cfg(test)]
     async fn reconcile_loop(self: Arc<Self>) {
-        self.reconcile_loop_with_legacy_recovery(Vec::new()).await;
-    }
-
-    async fn reconcile_loop_with_legacy_recovery(
-        self: Arc<Self>,
-        mut legacy_terminal_profiles: Vec<LegacyTerminalRecoveryProfile>,
-    ) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -4205,10 +4110,6 @@ impl Service {
             // starts are fenced or the writer has only its STOP facade.
             if self.validate_registry().await.is_ok() {
                 self.reconcile_retirement_audit().await;
-            }
-            if let Some(profile) = legacy_terminal_profiles.first_mut() {
-                self.reconcile_legacy_terminal_profile(profile).await;
-                legacy_terminal_profiles.rotate_left(1);
             }
             // A recovery fence allows inspection/cancellation but never a new
             // business start, including an autonomous reconciliation.
@@ -4324,52 +4225,6 @@ impl Service {
                 }
             }
         }
-    }
-
-    async fn reconcile_legacy_terminal_profile(&self, profile: &mut LegacyTerminalRecoveryProfile) {
-        let writer = &profile.writer;
-        if self.stopping.load(Ordering::Acquire)
-            || !profile.jobs.admit_reconcile(writer.outstanding())
-        {
-            return;
-        }
-        let Ok(operations) = profile
-            .jobs
-            .legacy_terminal_recovery_batch(&mut profile.after)
-        else {
-            return;
-        };
-        let scope = writer.scope();
-        let Ok(expected_scope) = canonical(scope) else {
-            return;
-        };
-        let expected_scope = expected_scope.as_slice();
-        let mut attempts =
-            futures_util::stream::iter(operations.into_iter().map(|operation| async move {
-                let Ok(Some(snapshot)) = writer.recovery_status(operation).await else {
-                    return;
-                };
-                if snapshot.incomplete()
-                    || snapshot.operation_id() != operation
-                    || !canonical(snapshot.scope())
-                        .is_ok_and(|actual| actual.as_slice() == expected_scope)
-                {
-                    return;
-                }
-                let Some(ancestor) = snapshot
-                    .cancel_receipts()
-                    .last()
-                    .map(|stop| stop.head().clone())
-                else {
-                    return;
-                };
-                drop(snapshot);
-                let _ = self
-                    .reconcile_legacy_worker_terminal(scope, operation, &ancestor)
-                    .await;
-            }))
-            .buffer_unordered(self.registry.data.max_enforcer_slots.clamp(1, 4) as usize);
-        while attempts.next().await.is_some() {}
     }
 
     async fn reconcile_retirement_audit(self: &Arc<Self>) {
@@ -5058,9 +4913,6 @@ async fn restore_recovered_job_pass_liveness(
 }
 
 fn needs_autonomous_reconciliation(job: &AcceptedJobV1) -> bool {
-    if job.requires_legacy_named_execution() {
-        return false;
-    }
     if job.broker_checkpoint_v5().is_some_and(|checkpoint| {
         checkpoint.retirements().iter().any(|entry| {
             *entry.request().identity().reason()

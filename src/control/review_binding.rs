@@ -11,9 +11,6 @@ pub enum ReviewBindingFailureV1 {
     PermissionDenied,
     MigrationRequired,
     NotFound,
-    // Closed Review binding failure contract; production wiring pending.
-    #[allow(dead_code)]
-    Unavailable,
     Integrity,
 }
 impl fmt::Display for ReviewBindingFailureV1 {
@@ -28,7 +25,6 @@ impl fmt::Display for ReviewBindingFailureV1 {
                 "Review runner binding requires the guarded modern tenant format"
             }
             Self::NotFound => "Review runner binding or operation was not found",
-            Self::Unavailable => "Review runner binding is unavailable",
             Self::Integrity => "Review runner binding audit or projection integrity failed",
         })
     }
@@ -47,13 +43,6 @@ pub(crate) fn conflict(valid: bool) -> anyhow::Result<()> {
         Ok(())
     } else {
         Err(ReviewBindingFailureV1::Conflict.into())
-    }
-}
-pub(crate) fn permission(valid: bool) -> anyhow::Result<()> {
-    if valid {
-        Ok(())
-    } else {
-        Err(ReviewBindingFailureV1::PermissionDenied.into())
     }
 }
 fn uuid(value: &str) -> anyhow::Result<()> {
@@ -340,32 +329,6 @@ impl ReviewBindingSnapshotV1 {
         self.validate()?;
         super::content_hash("ai-guard:runner-review-binding-snapshot:v1", self)
     }
-}
-
-validated_dto!(ReviewBindingReceiptV1, ReviewBindingReceiptWire, 4096, {
-    version:u32,operation_id:String,input_hash:String,binding_id:String,
-    binding_revision:u64,audit_seq:i64,audit_hash:String
-});
-// Closed Review binding receipt contract; production wiring pending.
-#[allow(dead_code)]
-impl ReviewBindingReceiptV1 {
-    pub fn validate(&self) -> anyhow::Result<()> {
-        require(self.version == 1 && self.audit_seq > 0)?;
-        uuid(&self.operation_id)?;
-        uuid(&self.binding_id)?;
-        revision(self.binding_revision)?;
-        digest(&self.input_hash)?;
-        digest(&self.audit_hash)
-    }
-}
-// Closed Review binding mutation result contract; production wiring pending.
-#[allow(dead_code)]
-#[derive(Clone, Debug, Serialize)]
-pub struct ReviewBindingMutationResultV1 {
-    pub version: u32,
-    pub receipt: ReviewBindingReceiptV1,
-    pub snapshot: ReviewBindingSnapshotV1,
-    pub replayed: bool,
 }
 
 #[cfg(test)]

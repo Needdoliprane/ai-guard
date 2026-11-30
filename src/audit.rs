@@ -196,10 +196,19 @@ mod human_usage;
 pub(crate) use human_usage::{HumanUsageFrameV1, HumanUsageStorePageV1};
 mod human_workers;
 pub(crate) mod identity;
-pub(crate) mod identity_markers;
 mod kubernetes_admission;
 pub(crate) mod kubernetes_session;
-pub(crate) mod legacy_session_prepare;
+/// Temporary 4-line stub solely for Wave 3-A's untouched
+/// `src/audit/kubernetes_session/mutations.rs:244`; legacy session preparation
+/// was deleted in V1 and no session is ever legacy-fenced.
+pub(crate) mod legacy_session_prepare {
+    pub(super) fn session_is_fenced(
+        _db: &rusqlite::Connection,
+        _session: uuid::Uuid,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+}
 mod metadata;
 pub(crate) mod owned_session_stop;
 mod review_access;
@@ -219,11 +228,7 @@ pub(crate) use review_authority::AuthorityReceiptV1;
 pub(crate) use review_authority::owned_mysql as owned_mysql_authority;
 #[cfg(all(test, feature = "mysql-storage"))]
 pub(crate) use review_binding::review_binding_fixture;
-pub(crate) use review_startup::{
-    LegacySessionPrepareAdoptionRefused, NativeContentsPreflight, ReviewSourceMigrationState,
-    ReviewStoreMaintenance, ReviewStoreMaintenanceWriter, ReviewStoreStartup,
-    VerifiedReviewSourceBackup,
-};
+pub(crate) use review_startup::{NativeContentsPreflight, ReviewStoreStartup};
 #[cfg(test)]
 pub(crate) mod kubernetes_admission_state_tests;
 #[cfg(test)]
@@ -384,8 +389,6 @@ pub struct Store {
     review_authority: Option<review_authority::RetainedReviewAuthority>,
     #[cfg(test)]
     read_test_observer: read_test_observer::ReadTestObserver,
-    #[cfg(test)]
-    named_control_commit_observation: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
 }
 
 struct SupervisionOrigin {
@@ -580,7 +583,6 @@ fn schema_objects(
     retention: bool,
     prepare: bool,
     historical_prepare: Option<session_prepare::catalog::HistoricalCatalog>,
-    legacy_prepare: bool,
 ) -> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> {
     // Format14 inherits the complete, closed13 profile. Its extensions are
     // explicit; no future version can inherit it by a range comparison.
@@ -608,11 +610,6 @@ fn schema_objects(
             session_message::SCHEMA
                 .iter()
                 .filter(move |_| prepare && historical_prepare.is_none()),
-        )
-        .chain(
-            legacy_session_prepare::SCHEMA
-                .iter()
-                .filter(move |_| legacy_prepare),
         )
 }
 
@@ -851,14 +848,6 @@ fn validate_schema_for(
     } else {
         None
     };
-    let legacy_prepare = objects
-        .iter()
-        .any(|(kind, name, _, _)| kind == "table" && name == "events")
-        && legacy_session_prepare::capability_present(db)?;
-    anyhow::ensure!(
-        !legacy_prepare || legacy_session_prepare::format_admits(version),
-        "Legacy session prepare capability requires Store10 through Store13"
-    );
     let inherited = if matches!(version, 14 | 15) {
         13
     } else {
@@ -956,14 +945,8 @@ fn validate_schema_for(
         })
         .collect::<Vec<_>>();
     let inherited_objects = || {
-        schema_objects(
-            version,
-            retention,
-            prepare,
-            historical_prepare,
-            legacy_prepare,
-        )
-        .chain(effect_capability.iter())
+        schema_objects(version, retention, prepare, historical_prepare)
+            .chain(effect_capability.iter())
     };
     let normalize_inherited: fn(&str) -> String = if native16 {
         normalized_native16_inherited_schema
@@ -1031,6 +1014,12 @@ fn validate_schema_for(
                         "relay_messages_retained" | "relay_messages_rate" | "relay_messages_inbox"
                     ) {
                         "relay_messages"
+                    } else if matches!(
+                        name.as_str(),
+                        "runner_review_bindings_active_credential"
+                            | "runner_review_bindings_active_tenant"
+                    ) {
+                        "runner_review_bindings"
                     } else {
                         "events"
                     },
@@ -1063,9 +1052,6 @@ fn validate_schema_for(
     human_workers::validate_capability(db, version)?;
     human_rights::validate_capability(db, version)?;
     session_prepare::validate_capability(db, version, historical_prepare)?;
-    if legacy_prepare {
-        legacy_session_prepare::validate_capability(db, version)?;
-    }
     // Old profiles, including audit-only1, must never contain a future
     // reserved egress family. Exact15's complete replay runs under control.
     if version != 15 {
@@ -1384,8 +1370,6 @@ impl Store {
             review_authority: None,
             #[cfg(test)]
             read_test_observer: read_test_observer::ReadTestObserver::default(),
-            #[cfg(test)]
-            named_control_commit_observation: Mutex::new(None),
         }
     }
     /// Another connection to this live origin; no caller-selected identity or path.

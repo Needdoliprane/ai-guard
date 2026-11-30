@@ -1637,17 +1637,6 @@ impl RunningColdRecoverySeed {
     }
 }
 
-pub(crate) async fn running_seed_for_cold_terminal_test() -> RunningColdRecoverySeed {
-    let driver = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        let fixture = RecoveryFixture::seed(Case::StillRunning, &driver, true, None);
-        assert!(fixture.cancel_present());
-        RunningColdRecoverySeed::from_running(fixture, &driver)
-    })
-    .await
-    .expect("cold Running recovery seed task must join")
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full3_worker_claim_and_stop_survive_journal_reopen() {
     use crate::broker::{

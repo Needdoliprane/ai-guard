@@ -26,7 +26,6 @@ pub(crate) mod maintenance;
 /// binary's `human-sources broker-identity` command; the rest of the
 /// maintenance module stays crate-private.
 pub use maintenance::broker_identity;
-pub mod migration;
 #[cfg(test)]
 pub(crate) mod native_fixture;
 pub mod private_input;

@@ -23,10 +23,7 @@ pub use fresh::FreshAuthenticationSource;
 pub(crate) use source_authority::AuthenticationSourceAccess;
 #[cfg(test)]
 pub(crate) use source_authority::AuthenticationSourceFailure;
-pub(crate) use source_authority_migration::{
-    AuthenticationMaintenanceWriter, AuthenticationReviewMaintenance, AuthenticationReviewStartup,
-    AuthenticationSourceMigrationState, VerifiedAuthenticationSourceBackup,
-};
+pub(crate) use source_authority_migration::AuthenticationReviewStartup;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

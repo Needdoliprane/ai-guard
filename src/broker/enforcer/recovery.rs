@@ -38,9 +38,6 @@ use super::native_stop_failure::NativeStopFailures;
 use recovery_stop_owner::NativeStopWorker;
 pub(super) use recovery_stop_owner::RecoveryAttemptOwner;
 
-#[path = "recovery_legacy_terminal.rs"]
-mod legacy_terminal;
-
 #[cfg(test)]
 #[path = "recovery_affinity_tests.rs"]
 mod affinity_tests;
@@ -1779,6 +1776,17 @@ struct PendingRestore {
     in_flight: Option<u64>,
     retry_at: Instant,
     failures: u32,
+}
+fn acknowledged_restore_for_latch<'a>(
+    cache: &'a StopCache,
+    arm_id: &str,
+) -> EnforcerResult<(Uuid, &'a PendingRestore)> {
+    let epoch = cache.epoch.ok_or(EnforcerError::NotReady)?;
+    let entry = cache.entries.get(arm_id).ok_or(EnforcerError::NotReady)?;
+    if entry.acknowledged != Some((epoch, entry.revision)) {
+        return Err(EnforcerError::NotReady);
+    }
+    Ok((epoch, entry))
 }
 struct RestoreAttempt {
     key: String,

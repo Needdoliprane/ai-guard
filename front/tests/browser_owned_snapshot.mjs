@@ -653,7 +653,7 @@ async function runOwnedWorkers() {
   await heading("Choisir un contexte.").waitFor({ timeout: remaining() });
   must(identity.authentication?.method === "local_credential" && Array.isArray(identity.contexts) &&
     identity.read_profiles?.worker_registry === "human_worker_registry_owned_v1" &&
-    identity.read_profiles?.federation_registry === "unavailable", "OWNED_WORKER_IDENTITY");
+    !Object.hasOwn(identity.read_profiles ?? {}, "federation_registry"), "OWNED_WORKER_IDENTITY");
   const admin = identity.contexts.find((item) => item.tenant_id === "B" && item.mode === "administration");
   const offer = admin?.operations?.find((entry) => entry.operation === "workers_read");
   must(offer?.permission === "granted" && offer.scope === "tenant" && offer.availability === "available", "WORKERS_ADMIN_OFFER");

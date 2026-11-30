@@ -507,63 +507,6 @@ pub fn load_oidc(
     agentsandbox::api::OidcGateway::new(file.gateway, std::sync::Arc::new(audit), ca_bundle_pem)
 }
 
-/// Explicit operator maintenance. No OIDC gateway, discovery, token or provider
-/// request is created. Opening the existing ledger cannot upgrade its format.
-pub fn migrate_authentication(
-    path: &Path,
-    backup: &Path,
-    target_version: u32,
-    redactor: agentsandbox::redaction::Redactor,
-) -> Result<agentsandbox::audit::authentication::AuthenticationVerificationV1> {
-    use agentsandbox::audit::authentication::AuthenticationAudit;
-    anyhow::ensure!(
-        matches!(target_version, 2 | 3 | 4),
-        "Unsupported authentication migration target"
-    );
-    // Discard parser/filesystem chains: operator-controlled inputs may include
-    // sensitive values in unknown fields, malformed types or path references.
-    let prepared = prepare_oidc_file(path).map_err(|_| {
-        anyhow::anyhow!(
-            "Authentication migration configuration invalid or unavailable; check the closed configuration version, private ownership/permissions and local audit/CA references"
-        )
-    })?;
-    anyhow::ensure!(
-        matches!((target_version, prepared.file.version), (2 | 3, 1) | (4, 2)),
-        "Authentication targets2/3 require configuration version1; target4 requires configuration version2 with an explicit capacity plan"
-    );
-    let capacity_plan = prepared.file.authentication_audit.capacity_plan.clone();
-    let audit = AuthenticationAudit::open_existing(
-        &prepared.audit_path,
-        prepared.file.authentication_audit.installation_id,
-        prepared.file.authentication_audit.policy,
-        redactor,
-    )
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "Existing authentication audit cannot be verified; preserve it and check installation identity, unchanged policy, private storage and integrity"
-        )
-    })?;
-    prepared.held.revalidate().map_err(|_| {
-        anyhow::anyhow!(
-            "Authentication configuration changed during preparation; preserve the audit and retry with a stable private configuration"
-        )
-    })?;
-    let migration = match target_version {
-        2 => audit.migrate_verified_initial_v2(backup),
-        3 => audit.migrate_native_logout_v3(backup),
-        4 => audit.migrate_tenant_capacity_v4(
-            backup,
-            capacity_plan.context("Authentication target4 requires a capacity plan")?,
-        ),
-        _ => anyhow::bail!("Unsupported authentication migration target"),
-    };
-    migration.map_err(|_| {
-        anyhow::anyhow!(
-            "Authentication migration refused; requires the verified immediately prior format and a new private backup destination; preserve the audit and any backup, check the explicit target, permissions and stopped controls before retrying"
-        )
-    })
-}
-
 pub fn load(path: &Path) -> Result<Vec<ConfiguredTenant>> {
     let bytes = read_tenant_registry_file(path)?;
     load_registry_bytes(path, &bytes, false, crate::read_token)
@@ -730,6 +673,7 @@ fn mysql_gateway_profiles(
     Ok(profiles)
 }
 
+#[cfg(test)]
 pub(crate) fn load_from_retained_registry(
     file: &agentsandbox::control_fs::PrivateFile,
     load_token: impl FnMut(&Path) -> Result<String>,
@@ -901,6 +845,7 @@ fn load_registry_bytes(
 
 /// Pure validation of every configured tenant before opening/creating a Store
 /// or preparing any backup directory. Defaults come from the Store contract.
+#[cfg(test)]
 pub fn validate_policies(tenants: &[ConfiguredTenant], max_events: u64) -> Result<()> {
     validate_policies_for(
         tenants,

@@ -267,10 +267,6 @@ impl<'a> Execution<'a> {
             .context("job is unavailable")?;
         ensure!(same(job.scope(), context.scope())?, "job scope mismatch");
         ensure!(
-            !job.requires_legacy_named_execution(),
-            "named admission requires the authenticated named execution transport"
-        );
-        ensure!(
             executor.enforcer.full3().is_some()
                 || job
                     .broker_checkpoint_v5()
@@ -865,6 +861,5 @@ mod tests;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use tests::{
-    ColdRecoverySeed, running_seed_for_cold_terminal_test, terminal_cleanup_jobs_for_test,
-    terminal_pending_seed_for_cold_audit_test,
+    ColdRecoverySeed, terminal_cleanup_jobs_for_test, terminal_pending_seed_for_cold_audit_test,
 };

@@ -1,20 +1,11 @@
 use super::native_stop_failure::{CauseTarget, NativeStopFailures};
 use super::recovery::RecoveryAttemptOwner;
 use super::*;
-use super::{
-    legacy_named_stop::NamedImportStopFactsV1,
-    legacy_named_stop_auth::{
-        FirstAuthentication, HANDSHAKE_FRAME, StopsOnlyAuthenticationV1, StopsOnlyResultV1,
-    },
-    legacy_named_stop_ipc::{
-        NamedImportStopCommand, NamedImportStopEndpoint, STOP_COMMAND_FRAME, STOP_EXCHANGE_TIMEOUT,
-    },
-};
 use crate::{
     broker::{
         clock::{HostClock, NativeHostClock},
         discovery::RoleLease,
-        local_ipc::{EndpointRecordV1, PrivateListener, read_frame, write_frame},
+        local_ipc::{PrivateListener, read_frame, write_frame},
     },
     control_fs::Directory,
     runtime::ManagedRuntime,
@@ -45,7 +36,6 @@ struct State {
     _lease: Arc<RoleLease>,
     owners: NativeOwners,
     epoch: Uuid,
-    endpoint: EndpointRecordV1,
     max_slots: u32,
     max_recovery_stop_owners: u32,
     capability: [u8; 32],
@@ -68,7 +58,6 @@ struct Actor {
     _lease: Arc<RoleLease>,
     registration: RegistrationV1,
     digest: String,
-    rail: LegacyProspectiveRailV1,
     state: Mutex<EnforcerSlotStatusV1>,
     usable: AtomicBool,
     stop: AtomicBool,
@@ -187,7 +176,6 @@ async fn run_legacy(
         _lease: Arc::clone(&lease),
         owners: owners.clone(),
         epoch: listener.endpoint().epoch(),
-        endpoint: listener.endpoint().clone(),
         max_slots,
         max_recovery_stop_owners,
         capability: secret,
@@ -329,19 +317,7 @@ async fn serve_connection(mut stream: UnixStream, state: Arc<State>) -> Enforcer
         nonce: Uuid::new_v4(),
     };
     write_frame(&mut stream, &challenge, 1024, IO_TIMEOUT).await?;
-    let authentication: FirstAuthentication =
-        read_frame(&mut stream, HANDSHAKE_FRAME, IO_TIMEOUT).await?;
-    let authentication = match authentication {
-        FirstAuthentication::Legacy(proof) => proof,
-        FirstAuthentication::StopsOnly(authentication) => {
-            return tokio::time::timeout(
-                STOP_EXCHANGE_TIMEOUT,
-                serve_named_stop_connection(&mut stream, &state, &challenge, authentication),
-            )
-            .await
-            .map_err(|_| EnforcerError::Unavailable)?;
-        }
-    };
+    let authentication: Authentication = read_frame(&mut stream, 4096, IO_TIMEOUT).await?;
     let expected = proof(&state.capability, &challenge);
     if authentication.proof.len() != expected.len()
         || authentication
@@ -406,32 +382,6 @@ async fn serve_connection(mut stream: UnixStream, state: Arc<State>) -> Enforcer
     Ok(())
 }
 
-async fn serve_named_stop_connection(
-    stream: &mut UnixStream,
-    state: &State,
-    challenge: &Challenge,
-    authentication: StopsOnlyAuthenticationV1,
-) -> EnforcerResult<()> {
-    state._lease.revalidate()?;
-    let endpoint = NamedImportStopEndpoint::pin(state._lease.root(), Some(&state.endpoint))?;
-    let session = authentication.authenticate(&state.capability, challenge, endpoint.binding())?;
-    let grant = session.grant(&state.capability)?;
-    write_frame(stream, &grant, HANDSHAKE_FRAME, IO_TIMEOUT).await?;
-    let command: NamedImportStopCommand<NamedImportStopFactsV1> =
-        read_frame(stream, STOP_COMMAND_FRAME, IO_TIMEOUT).await?;
-    session.require_request(&command)?;
-    state._lease.revalidate()?;
-    endpoint.revalidate()?;
-    let NamedImportStopCommand::DeliverNamedImportStop { facts } = command;
-    let result = match state.latch_named_import_stop(&facts) {
-        Ok(()) => StopsOnlyResultV1::IntentLatched {},
-        Err(code) => StopsOnlyResultV1::Refused { code },
-    };
-    let ack = session.acknowledge(&state.capability, result)?;
-    write_frame(stream, &ack, HANDSHAKE_FRAME, IO_TIMEOUT).await?;
-    Ok(())
-}
-
 async fn dispatch(
     state: &Arc<State>,
     request: Request,
@@ -485,65 +435,19 @@ async fn dispatch(
             replay_only,
         } => {
             match state
-                .reserve_prospective(
-                    *prospective,
-                    generation,
-                    prospective::LegacyProspectiveSource::Historical { replay_only },
-                )
+                .reserve_prospective(*prospective, generation, replay_only)
                 .await
             {
                 Ok(reservation) => Ok(Response::ProspectiveReserved { reservation }),
                 Err(refusal) => Ok(refusal.into_response(motif_negotiated)),
             }
-        }
-        Request::ReserveNamedProspective {
-            prospective,
-            generation,
-            custody_nonce,
-            birth,
-        } => {
-            match state
-                .reserve_prospective(
-                    *prospective,
-                    generation,
-                    prospective::LegacyProspectiveSource::Named {
-                        custody_nonce,
-                        birth,
-                    },
-                )
-                .await
-            {
-                Ok(reservation) => Ok(Response::ProspectiveReserved { reservation }),
-                Err(refusal) => Ok(refusal.into_response(motif_negotiated)),
-            }
-        }
-        Request::CheckNamedVerificationProspective { request } => {
-            state.check_named_verification_prospective(&request)?;
-            Ok(Response::NamedVerificationProspectiveChecked {
-                epoch: state.epoch,
-                generation: request.generation,
-            })
         }
         Request::BeginProspectiveArmExchange {
             reservation,
             generation,
         } => Ok(Response::ProspectiveArmExchange {
-            original_exchange_nonce: state.begin_prospective_arm_exchange(
-                &reservation,
-                generation,
-                LegacyProspectiveRailV1::Historical,
-            )?,
-        }),
-        Request::BeginNamedProspectiveArmExchange {
-            reservation,
-            generation,
-            custody_nonce,
-        } => Ok(Response::ProspectiveArmExchange {
-            original_exchange_nonce: state.begin_prospective_arm_exchange(
-                &reservation,
-                generation,
-                LegacyProspectiveRailV1::Named(custody_nonce),
-            )?,
+            original_exchange_nonce: state
+                .begin_prospective_arm_exchange(&reservation, generation)?,
         }),
         Request::BindProspective {
             reservation,
@@ -559,30 +463,8 @@ async fn dispatch(
                     generation,
                     observe_only,
                     original_exchange_nonce,
-                    LegacyProspectiveRailV1::Historical,
                 )
                 .await
-        }
-        Request::BindNamedProspective {
-            reservation,
-            registration,
-            generation,
-            original_exchange_nonce,
-            custody_nonce,
-        } => {
-            state
-                .bind_prospective(
-                    reservation,
-                    *registration,
-                    generation,
-                    false,
-                    Some(original_exchange_nonce),
-                    LegacyProspectiveRailV1::Named(custody_nonce),
-                )
-                .await
-        }
-        Request::PrepareNamedImport { request } => {
-            state.prepare_named_import(&request, || state.clock.sample())
         }
         Request::CancelProspective {
             reservation,
@@ -610,7 +492,7 @@ async fn dispatch(
             };
             let values = actors
                 .into_iter()
-                .map(|actor| actor.ok_or(EnforcerError::Conflict)?.snapshot_for_slots())
+                .map(|actor| actor.ok_or(EnforcerError::Conflict)?.snapshot())
                 .collect::<EnforcerResult<Vec<_>>>()?;
             Ok(Response::Slots { values })
         }
@@ -628,7 +510,6 @@ async fn dispatch(
                 .admission
                 .lock()
                 .map_err(|_| EnforcerError::Unhealthy)?;
-            state.require_historical_prospective(&arm_id)?;
             state.check_original(&admitted)?;
             if !state.admission_healthy() {
                 return Err(EnforcerError::Unhealthy);
@@ -670,7 +551,6 @@ async fn dispatch(
                 .admission
                 .lock()
                 .map_err(|_| EnforcerError::Unhealthy)?;
-            state.require_historical_prospective(&arm_id)?;
             let actor = state.actor(&arm_id, &registration_hash)?;
             let mut value = actor.state.lock().map_err(|_| EnforcerError::Unhealthy)?;
             if generation < value.generation {
@@ -721,29 +601,6 @@ impl Actor {
             .map(|value| value.clone())
             .map_err(|_| EnforcerError::Unhealthy)
     }
-
-    fn snapshot_for_slots(&self) -> EnforcerResult<EnforcerSlotStatusV1> {
-        let mut status = self.snapshot()?;
-        status.phase = slot_phase_for_slots(self.rail, status.phase, &self.stop);
-        Ok(status)
-    }
-}
-
-fn slot_phase_for_slots(
-    rail: LegacyProspectiveRailV1,
-    phase: SlotPhaseV1,
-    stop: &AtomicBool,
-) -> SlotPhaseV1 {
-    if matches!(rail, LegacyProspectiveRailV1::Named(_))
-        && matches!(phase, SlotPhaseV1::Ready | SlotPhaseV1::Quarantined)
-        && stop.load(Ordering::SeqCst)
-    {
-        // Readers can observe the latch both before the runtime stop attempt
-        // and after it has quarantined the slot.
-        SlotPhaseV1::Stopping
-    } else {
-        phase
-    }
 }
 
 fn check_runtime_installed(actor: &Actor) -> EnforcerResult<()> {
@@ -778,7 +635,6 @@ async fn register(
             .admission
             .lock()
             .map_err(|_| EnforcerError::Unhealthy)?;
-        state.require_historical_prospective(registration.arm_id())?;
         let mut slots = state.slots.lock().map_err(|_| EnforcerError::Unhealthy)?;
         if state.closing.load(Ordering::SeqCst) {
             return Err(EnforcerError::Unavailable);
@@ -827,7 +683,6 @@ async fn register(
                 }),
                 registration,
                 digest,
-                rail: LegacyProspectiveRailV1::Historical,
                 usable: AtomicBool::new(false),
                 stop: AtomicBool::new(true),
                 runtime_installed: Arc::new(AtomicBool::new(false)),
@@ -996,27 +851,6 @@ fn run_bound_actor(
     run_actor(Arc::clone(actor), clock, runtime, managed);
 }
 
-fn publish_tick_clock(
-    rail: LegacyProspectiveRailV1,
-    published: &mut Option<HostClockSampleV1>,
-    sample: HostClockSampleV1,
-) {
-    // Prepare may publish a newer sample while the sampled tick waits for
-    // the slot lock. The watchdog evaluates every tick independently.
-    if !matches!(rail, LegacyProspectiveRailV1::Named(_))
-        || published.as_ref().is_none_or(|latest| {
-            latest.method == sample.method
-                && latest.boot_id == sample.boot_id
-                && matches!(
-                    (latest.continuous_ns(), sample.continuous_ns()),
-                    (Ok(latest_ns), Ok(sample_ns)) if sample_ns > latest_ns
-                )
-        })
-    {
-        *published = Some(sample);
-    }
-}
-
 fn run_actor(
     actor: Arc<Actor>,
     clock: Arc<NativeHostClock>,
@@ -1044,13 +878,10 @@ fn run_actor(
             }
             Err(_) => false,
         };
-        if !live && matches!(actor.rail, LegacyProspectiveRailV1::Named(_)) {
-            actor.stop.store(true, Ordering::SeqCst);
-        }
         stopping |= !live || actor.stop.load(Ordering::SeqCst);
         if let Ok(mut value) = actor.state.lock() {
             if let Ok(sample) = sample {
-                publish_tick_clock(actor.rail, &mut value.clock, sample);
+                value.clock = Some(sample);
             }
             value.phase = if stopping {
                 SlotPhaseV1::Stopping
@@ -1099,8 +930,6 @@ fn run_actor(
             // CID must remain targeted against an older start arriving later.
             std::thread::sleep(Duration::from_millis(250));
         } else {
-            #[cfg(test)]
-            prospective::hold_ready_tick(actor.registration.arm_id());
             std::thread::sleep(Duration::from_millis(25));
         }
     }
@@ -1111,77 +940,6 @@ mod tests {
     use super::super::recovery::{RecoveryState, serve_connection as serve_recovery_connection};
     use super::*;
     use serde_json::{Value, json};
-
-    #[test]
-    fn named_slots_keep_latched_stop_visible_after_quarantine() {
-        let named = LegacyProspectiveRailV1::Named(Uuid::from_u128(1));
-        let latched = AtomicBool::new(true);
-        let unlatched = AtomicBool::new(false);
-        for phase in [SlotPhaseV1::Ready, SlotPhaseV1::Quarantined] {
-            assert_eq!(
-                slot_phase_for_slots(named, phase, &latched),
-                SlotPhaseV1::Stopping
-            );
-            assert_eq!(slot_phase_for_slots(named, phase, &unlatched), phase);
-            assert_eq!(
-                slot_phase_for_slots(LegacyProspectiveRailV1::Historical, phase, &latched),
-                phase
-            );
-        }
-        assert_eq!(
-            slot_phase_for_slots(named, SlotPhaseV1::Initializing, &latched),
-            SlotPhaseV1::Initializing
-        );
-    }
-
-    #[test]
-    fn named_import_slots_preserve_prepare_clock_after_delayed_tick() {
-        use crate::control::HostClockMethodV1;
-
-        let sample = |ns: u128| HostClockSampleV1 {
-            version: 1,
-            method: HostClockMethodV1::LinuxBoottimeV1,
-            boot_id: Uuid::from_u128(1).to_string(),
-            continuous_ns_decimal: ns.to_string(),
-            observed_utc: None,
-        };
-        let timestamp = |clock: &Option<HostClockSampleV1>| {
-            clock
-                .as_ref()
-                .and_then(|sample| sample.continuous_ns().ok())
-        };
-        let rail = LegacyProspectiveRailV1::Named(Uuid::from_u128(3));
-        let delayed_tick = sample(99);
-        // Prepare publishes after the native tick sampled, while the tick is
-        // still waiting to acquire the status lock.
-        let mut published = Some(sample(100));
-
-        for tick in [
-            delayed_tick.clone(),
-            HostClockSampleV1 {
-                boot_id: Uuid::from_u128(2).to_string(),
-                ..sample(200)
-            },
-            HostClockSampleV1 {
-                method: HostClockMethodV1::DarwinMachContinuousV1,
-                ..sample(300)
-            },
-        ] {
-            publish_tick_clock(rail, &mut published, tick);
-            assert_eq!(timestamp(&published), Some(100));
-        }
-
-        publish_tick_clock(rail, &mut published, sample(101));
-        assert_eq!(timestamp(&published), Some(101));
-
-        let mut historical = Some(sample(100));
-        publish_tick_clock(
-            LegacyProspectiveRailV1::Historical,
-            &mut historical,
-            delayed_tick,
-        );
-        assert_eq!(timestamp(&historical), Some(99));
-    }
 
     #[tokio::test]
     async fn recovery_auth_offers_stops_only_when_admission_closed() {

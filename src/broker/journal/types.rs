@@ -518,13 +518,6 @@ impl AcceptedJobV1 {
     pub fn broker_checkpoint_v2(&self) -> Option<&super::super::checkpoint::BrokerCheckpointV2> {
         self.0.checkpoint.supervised()
     }
-    pub(crate) fn requires_legacy_named_execution(&self) -> bool {
-        self.intent().legacy_named_plan().is_some()
-            || self
-                .broker_checkpoint_v2()
-                .and_then(|checkpoint| checkpoint.supervision().legacy_named_admission())
-                .is_some()
-    }
     pub fn broker_checkpoint_v3(&self) -> Option<&BrokerCheckpointV3> {
         self.0.checkpoint.lifecycle()
     }
@@ -568,7 +561,6 @@ pub enum ReserveResult {
 }
 pub(crate) enum ReservationMode {
     AllowNew(Option<EgressLaunchV1>),
-    AllowLegacyNamed(Uuid),
     ReplayOnly,
 }
 pub enum BindingInputs<'a> {

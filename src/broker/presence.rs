@@ -1,22 +1,9 @@
 //! Authenticated presence of the trusted service, independent of job admission.
 //! Local receipts are immutable recovery evidence, never execution authority.
 use crate::{
-    broker::{
-        enforcer::CancelGeneration, journal::CancelStopProjectionV1,
-        service::PendingLegacyNamedImportClaim, writer::WriterClient,
-    },
     broker_registry::{BrokerAuthorityV1, BrokerRuntimeKindV1},
-    control::{
-        ArmResultV1, HelperClaimResultV1, MutationReceiptV1,
-        session_control::{
-            LegacyConfirmedLaunchSpecV1, LegacyConfirmedPlanV1, LegacyNamedImportClaimRequestV1,
-            LegacyNamedImportObservationPhaseV1, LegacyNamedImportObservationRequestV1,
-            LegacyNamedInitialDecisionV1,
-        },
-    },
     control_fs::{Directory, PrivateFile},
     redaction::Redactor,
-    runner::broker::LegacyNamedWorkspaceArchiveV1,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,10 +29,6 @@ mod hash_tests;
 pub(crate) mod http;
 #[cfg(test)]
 mod http_tests;
-mod legacy_named_admission;
-pub(crate) use legacy_named_admission::{
-    Outcome as LegacyNamedAdmissionOutcome, RecordedLegacyNamedImportArm,
-};
 /// Proposed owned broker-supervision publisher, selected only by its explicit
 /// configuration profile. It never falls back to, adopts or migrates legacy.
 pub(crate) mod owned;
@@ -347,13 +330,6 @@ impl PreparedPresence {
     pub(crate) fn revalidate(&self) -> Result<()> {
         self.authority.revalidate()
     }
-    pub(crate) fn named_control(&self) -> Result<LegacyNamedControl> {
-        if self.stream.is_none() || self.checkpoints_enabled() && self.checkpoint_stream.is_none() {
-            return Err(PresenceError::UnsafeState);
-        }
-        self.revalidate()?;
-        Ok(LegacyNamedControl(Arc::clone(&self.authority)))
-    }
 }
 
 impl PresenceAuthority {
@@ -387,203 +363,6 @@ impl PresenceAuthority {
     }
     fn screen(&self, value: &Value) -> Result<()> {
         screen_with(&self.secrets, value)
-    }
-}
-
-/// The same finalized private identity as the Legacy publisher. This handle
-/// can only make the named control exchanges and cannot publish presence.
-pub(crate) struct LegacyNamedControl(Arc<PresenceAuthority>);
-
-impl LegacyNamedControl {
-    /// Read and validate the plan before the caller records its pending request.
-    #[allow(
-        dead_code,
-        reason = "the broker admission caller is a separate G04 integration"
-    )]
-    pub(crate) async fn read_legacy_confirmed_plan(
-        &self,
-        expected_broker_profile_id: &str,
-        binding_ref: Uuid,
-    ) -> Result<LegacyConfirmedPlanV1> {
-        self.0.revalidate()?;
-        legacy_named_admission::read_plan(&self.0, expected_broker_profile_id, binding_ref).await
-    }
-    /// Read the target's exact launch parameters under the configured broker scope.
-    #[allow(
-        dead_code,
-        reason = "the broker admission caller is a separate G04 integration"
-    )]
-    pub(crate) async fn read_legacy_confirmed_launch_spec(
-        &self,
-        expected_broker_profile_id: &str,
-        binding_ref: Uuid,
-    ) -> Result<LegacyConfirmedLaunchSpecV1> {
-        self.0.revalidate()?;
-        legacy_named_admission::read_launch_spec(&self.0, expected_broker_profile_id, binding_ref)
-            .await
-    }
-    /// Request the Initial decision for this material. To recover a lost
-    /// reply, explicitly call again with the same confirmation and material.
-    #[allow(
-        dead_code,
-        reason = "the broker admission caller is a separate G04 integration"
-    )]
-    pub(crate) async fn legacy_named_initial_decision(
-        &self,
-        writer: &WriterClient,
-        material: &LegacyConfirmedLaunchSpecV1,
-        generation: (&CancelGeneration, u64),
-    ) -> Result<LegacyNamedInitialDecisionV1> {
-        self.0.revalidate()?;
-        legacy_named_admission::initial_decision(&self.0, writer, material, generation).await
-    }
-    /// Send the first admission only after the scoped Writer confirms it.
-    #[allow(
-        dead_code,
-        reason = "the broker admission caller is a separate G04 integration"
-    )]
-    pub(crate) async fn admit_legacy_named(
-        &self,
-        writer: &WriterClient,
-        material: &LegacyConfirmedLaunchSpecV1,
-        archive: (LegacyNamedWorkspaceArchiveV1, Directory),
-        generation: (&CancelGeneration, u64),
-    ) -> Result<LegacyNamedAdmissionOutcome> {
-        self.0.revalidate()?;
-        legacy_named_admission::admit(&self.0, writer, material, archive, generation).await
-    }
-    /// Read a receipt for the exact retained request after a missed reply.
-    #[allow(
-        dead_code,
-        reason = "the broker admission caller is a separate G04 integration"
-    )]
-    pub(crate) async fn reconcile_legacy_named(
-        &self,
-        writer: &WriterClient,
-        operation: Uuid,
-    ) -> Result<Option<LegacyNamedAdmissionOutcome>> {
-        self.0.revalidate()?;
-        legacy_named_admission::reconcile(&self.0, writer, operation).await
-    }
-    /// Retain the exact pending Arm before asking the selected guardian for
-    /// prospective custody. Only this Writer acknowledgement can dispatch it.
-    /// This named rail requires the Legacy guardian's targeted prospective STOP.
-    /// An unknown publication fences new native identities. A historical Arm
-    /// is read through the exact reconciliation request.
-    #[allow(
-        dead_code,
-        reason = "the named import runtime preparation is a separate lot"
-    )]
-    pub(crate) async fn record_legacy_named_import_arm<'enforcer>(
-        &self,
-        enforcer: &'enforcer super::enforcer::ExecutionEnforcerV1,
-        writer: &WriterClient,
-        plan: &LegacyConfirmedPlanV1,
-        archive_digest: &str,
-        target: super::enforcer::ProspectiveRegistrationV1,
-        generation: (&CancelGeneration, u64),
-    ) -> Result<RecordedLegacyNamedImportArm<'enforcer>> {
-        legacy_named_admission::record_import_arm(
-            Arc::clone(&self.0),
-            enforcer,
-            writer,
-            plan,
-            archive_digest,
-            target,
-            generation,
-        )
-        .await
-    }
-
-    /// Dispatch once after the exact original native exchange and return it
-    /// with the durable reply. The caller still owns native binding after ACK.
-    /// A restrictive native exchange cannot dispatch. A replayed reply only
-    /// returns a restrictive exchange for STOP and observation.
-    #[allow(
-        dead_code,
-        reason = "the named import runtime preparation is a separate lot"
-    )]
-    pub(crate) async fn arm_legacy_named_import(
-        &self,
-        pending: RecordedLegacyNamedImportArm<'_>,
-    ) -> Result<(ArmResultV1, super::enforcer::ProspectiveArmExchange)> {
-        legacy_named_admission::arm_import(&self.0, pending).await
-    }
-
-    /// Read back the exact retained Arm after a lost acknowledgement.
-    #[allow(
-        dead_code,
-        reason = "the named import runtime preparation is a separate lot"
-    )]
-    pub(crate) async fn reconcile_legacy_named_import(
-        &self,
-        writer: &WriterClient,
-        operation: Uuid,
-    ) -> Result<Option<ArmResultV1>> {
-        self.0.revalidate()?;
-        legacy_named_admission::reconcile_import_arm(&self.0, writer, operation).await
-    }
-
-    pub(in crate::broker) async fn submit_legacy_named_import_claim(
-        &self,
-        pending: &mut PendingLegacyNamedImportClaim,
-    ) -> Result<(LegacyNamedImportClaimRequestV1, HelperClaimResultV1)> {
-        let (request, acknowledgement) = pending.take_transport().ok_or(PresenceError::Conflict)?;
-        let result = legacy_named_admission::submit_import_claim(
-            &self.0,
-            &request,
-            acknowledgement.registration(),
-            acknowledgement.generation(),
-        )
-        .await?;
-        Ok((request, result))
-    }
-
-    /// Reconcile the exact retained claim and retain its receipt even after STOP.
-    #[allow(
-        dead_code,
-        reason = "the named claim recovery caller is composed separately"
-    )]
-    pub(crate) async fn reconcile_legacy_named_import_claim(
-        &self,
-        writer: &WriterClient,
-        operation: Uuid,
-    ) -> Result<Option<MutationReceiptV1>> {
-        self.0.revalidate()?;
-        legacy_named_admission::reconcile_import_claim(&self.0, writer, operation).await
-    }
-
-    pub(in crate::broker) async fn publish_legacy_named_import_observation(
-        &self,
-        writer: &WriterClient,
-        plan: &LegacyConfirmedPlanV1,
-        request: &LegacyNamedImportObservationRequestV1,
-    ) -> Result<MutationReceiptV1> {
-        legacy_named_admission::publish_import_observation(&self.0, writer, plan, request).await
-    }
-
-    #[allow(
-        dead_code,
-        reason = "the named Import observation recovery caller is composed separately"
-    )]
-    pub(crate) async fn reconcile_legacy_named_import_observation(
-        &self,
-        writer: &WriterClient,
-        operation: Uuid,
-        phase: LegacyNamedImportObservationPhaseV1,
-    ) -> Result<Option<MutationReceiptV1>> {
-        legacy_named_admission::reconcile_import_observation(&self.0, writer, operation, phase)
-            .await
-    }
-
-    /// Reconcile a reservation already frozen by a confirmed broker STOP.
-    pub(crate) async fn cancel_legacy_named_reservation(
-        &self,
-        stop: &Arc<CancelStopProjectionV1>,
-        io: &Arc<Semaphore>,
-    ) -> Result<()> {
-        self.0.revalidate()?;
-        legacy_named_admission::cancel_reserved(&self.0, stop, io).await
     }
 }
 

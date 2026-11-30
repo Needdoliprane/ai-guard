@@ -7,12 +7,6 @@ mod client;
 mod diagnostics;
 mod execution;
 pub(crate) mod ledger;
-mod legacy_named_stop;
-mod legacy_named_stop_auth;
-mod legacy_named_stop_ipc;
-pub(in crate::broker) use legacy_named_stop::NamedImportArmBirthV1;
-use legacy_named_stop::NamedImportVerificationProspectiveFactsV2;
-pub(in crate::broker) use legacy_named_stop_ipc::deliver_named_import_stop_from_legacy_root;
 mod native_stop_failure;
 mod recovery;
 pub(crate) mod retirement;
@@ -22,10 +16,7 @@ mod server;
 mod auth_bootstrap_tests;
 
 use crate::{
-    control::{
-        ArmReceiptV1, ArmSubjectV1, ArmV1, HelperPermissionV1, HelperPurposeV1, HostClockSampleV1,
-        MutationReceiptV1, RuntimeKindV1, session_control::LegacyNamedImportClaimRequestV1,
-    },
+    control::{ArmReceiptV1, ArmSubjectV1, ArmV1, HostClockSampleV1, RuntimeKindV1},
     runtime::{ContainerObservation, OwnedContainerSnapshot, RuntimeAuthority, RuntimeKind},
 };
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
@@ -40,20 +31,10 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(in crate::broker) use client::LegacyNamedImportPrepared;
-#[cfg(test)]
-pub(in crate::broker) use client::connect_named_legacy_fixture;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use client::released_connect_fixture;
 pub use client::{EnforcedSlot, EnforcerClient};
-pub(crate) use client::{EnforcerFullClientV3, FreshEnforcerOwner, ProspectiveArmExchange};
-#[allow(
-    unused_imports,
-    reason = "the named Legacy service caller is composed separately"
-)]
-pub(crate) use client::{
-    LegacyNamedProspectiveBind, LegacyNamedProspectiveBindAck, LegacyNamedProspectiveFailure,
-};
+pub(crate) use client::{EnforcerFullClientV3, FreshEnforcerOwner};
 pub(crate) use diagnostics::EnforcerStageFailure;
 pub(crate) use execution::ExecutionEnforcerV1;
 pub(crate) use recovery::RestoreLiveness;
@@ -66,8 +47,6 @@ pub use retirement::{
     run_internal_full3_existing, run_internal_full3_existing_with_budget, run_internal_full3_fresh,
     run_internal_full3_fresh_with_budget,
 };
-#[cfg(test)]
-pub(crate) use server::test_support::LegacyIpcFixture;
 pub use server::{
     run_internal_enforcer, run_internal_enforcer_with_budget, run_internal_legacy_fresh,
 };
@@ -577,64 +556,6 @@ impl ProspectiveRegistrationV1 {
     }
 }
 
-#[cfg(test)]
-pub(in crate::broker) fn check_verification_prospective_facts_for_test(
-    recorded: Box<crate::broker::writer::RecordedLegacyNamedImportVerificationArm>,
-    target: ProspectiveRegistrationV1,
-    expected_scope: &crate::broker::journal::JournalScopeV1,
-    request: &crate::control::session_control::LegacyNamedImportVerificationArmRequestV2,
-    other_scope: &crate::broker::journal::JournalScopeV1,
-    other_target: &ProspectiveRegistrationV1,
-) -> anyhow::Result<(CancelGeneration, u64)> {
-    use crate::broker::journal::canonical;
-    use legacy_named_stop::{
-        NamedImportVerificationArmBirthV2, NamedImportVerificationProspectiveFactsV2,
-    };
-
-    let expected_head = recorded.job().head().clone();
-    let expected_operation = recorded.job().operation_id();
-    let expected_create_hash = recorded
-        .job()
-        .broker_checkpoint_v2()
-        .and_then(|checkpoint| checkpoint.supervision().legacy_named_admission())
-        .and_then(|named| named.import_verification_create())
-        .ok_or_else(|| anyhow::anyhow!("verification Create prefix missing"))?
-        .facts_hash()?;
-    let (facts, target, generation) =
-        NamedImportVerificationArmBirthV2::from_recorded(recorded, target)?
-            .into_prospective_facts()?;
-    let bytes = canonical(&facts)?;
-    let decoded: NamedImportVerificationProspectiveFactsV2 = serde_json::from_slice(&bytes)?;
-    anyhow::ensure!(
-        canonical(&decoded)? == bytes,
-        "verification facts changed on decode"
-    );
-    let payload = serde_json::to_value(&decoded)?;
-    anyhow::ensure!(
-        payload["operation_id"] == serde_json::to_value(expected_operation)?
-            && payload["arm_pending_head"] == serde_json::to_value(expected_head)?
-            && payload["create_facts_hash"] == serde_json::to_value(expected_create_hash)?
-            && payload["request"] == serde_json::to_value(request)?,
-        "verification facts changed confirmed journal data"
-    );
-    decoded.validate_target(expected_scope, &target)?;
-    anyhow::ensure!(
-        matches!(
-            decoded.validate_target(other_scope, &target),
-            Err(EnforcerError::Conflict)
-        ),
-        "verification facts accepted a different scope"
-    );
-    anyhow::ensure!(
-        matches!(
-            decoded.validate_target(expected_scope, other_target),
-            Err(EnforcerError::Conflict)
-        ),
-        "verification facts accepted a different Created snapshot"
-    );
-    Ok(generation)
-}
-
 /// Acknowledgement from a real native prospective owner, bound to its epoch,
 /// admission generation and exact pending Arm. Serialized bytes never create
 /// an Original grant; the server checks its retained owner on every use.
@@ -839,38 +760,6 @@ struct Authentication {
     proof: String,
 }
 
-/// An immutable distinction at the guardian, independent of the current IPC
-/// connection. Named custody is held by the client that issued the first
-/// reservation and is never returned by a discovery or recovery request.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LegacyProspectiveRailV1 {
-    Historical,
-    Named(Uuid),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NamedImportPrepareV1 {
-    reservation: ProspectiveReservationV1,
-    registration_hash: String,
-    generation: u64,
-    custody_nonce: Uuid,
-    original_exchange_nonce: Uuid,
-    claim: LegacyNamedImportClaimRequestV1,
-    receipt: MutationReceiptV1,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NamedVerificationProspectiveCheckV2 {
-    import_reservation: ProspectiveReservationV1,
-    #[serde(deserialize_with = "crate::broker::retirement::strict_uuid")]
-    import_custody_nonce: Uuid,
-    generation: u64,
-    facts: NamedImportVerificationProspectiveFactsV2,
-    prospective: ProspectiveRegistrationV1,
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
@@ -884,23 +773,9 @@ enum Request {
         generation: u64,
         replay_only: bool,
     },
-    ReserveNamedProspective {
-        prospective: Box<ProspectiveRegistrationV1>,
-        generation: u64,
-        custody_nonce: Uuid,
-        birth: Box<NamedImportArmBirthV1>,
-    },
-    CheckNamedVerificationProspective {
-        request: Box<NamedVerificationProspectiveCheckV2>,
-    },
     BeginProspectiveArmExchange {
         reservation: ProspectiveReservationV1,
         generation: u64,
-    },
-    BeginNamedProspectiveArmExchange {
-        reservation: ProspectiveReservationV1,
-        generation: u64,
-        custody_nonce: Uuid,
     },
     BindProspective {
         reservation: ProspectiveReservationV1,
@@ -909,16 +784,6 @@ enum Request {
         observe_only: bool,
         #[serde(deserialize_with = "deserialize_legacy_optional_uuid")]
         original_exchange_nonce: Option<Uuid>,
-    },
-    BindNamedProspective {
-        reservation: ProspectiveReservationV1,
-        registration: Box<RegistrationV1>,
-        generation: u64,
-        original_exchange_nonce: Uuid,
-        custody_nonce: Uuid,
-    },
-    PrepareNamedImport {
-        request: Box<NamedImportPrepareV1>,
     },
     CancelProspective {
         reservation: ProspectiveReservationV1,
@@ -960,11 +825,6 @@ enum Response {
     },
     ProspectiveReserved {
         reservation: ProspectiveReservationV1,
-    },
-    NamedVerificationProspectiveChecked {
-        #[serde(deserialize_with = "crate::broker::retirement::strict_uuid")]
-        epoch: Uuid,
-        generation: u64,
     },
     /// Refusal of the reservation written on this same negotiated connection.
     /// Unnegotiated historical queries keep receiving `Error { code }` exactly.

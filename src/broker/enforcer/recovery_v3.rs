@@ -2145,10 +2145,9 @@ impl EnforcerStopClient {
         ) else {
             return false;
         };
-        let Ok((epoch, entry)) = super::legacy_terminal::acknowledged_restore_for_latch(
-            cache,
-            &worker.arm().operation_id,
-        ) else {
+        let Ok((epoch, entry)) =
+            super::acknowledged_restore_for_latch(cache, &worker.arm().operation_id)
+        else {
             return false;
         };
         let request = &entry.retained.request;
@@ -2267,8 +2266,7 @@ impl EnforcerStopClient {
             serde_json::to_vec(&Some(binding)).map_err(|_| EnforcerError::InvalidInput)?;
         let (epoch, version, revision, generation, original_request, original_report) = {
             let cache = self.0.cache.lock().map_err(|_| EnforcerError::Unhealthy)?;
-            let (epoch, entry) =
-                super::legacy_terminal::acknowledged_restore_for_latch(&cache, &arm_id)?;
+            let (epoch, entry) = super::acknowledged_restore_for_latch(&cache, &arm_id)?;
             let request = &entry.retained.request;
             if epoch != binding.original_epoch()
                 || request.registration_hash != registration_hash
@@ -2392,8 +2390,7 @@ impl EnforcerStopClient {
             .await
             .map_err(|_| EnforcerError::Unavailable)??;
             let cache = self.0.cache.lock().map_err(|_| EnforcerError::Unhealthy)?;
-            let (latest_epoch, latest) =
-                super::legacy_terminal::acknowledged_restore_for_latch(&cache, &arm_id)?;
+            let (latest_epoch, latest) = super::acknowledged_restore_for_latch(&cache, &arm_id)?;
             if latest_epoch != epoch
                 || cache.observation_version != version
                 || latest.revision != revision

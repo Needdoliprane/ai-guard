@@ -245,9 +245,10 @@ async fn owned_workers_on(format: u32, worker_count: usize) {
         identity["read_profiles"]["worker_registry"],
         "human_worker_registry_owned_v1"
     );
-    assert_eq!(
-        identity["read_profiles"]["federation_registry"],
-        "unavailable"
+    assert!(
+        identity["read_profiles"]
+            .get("federation_registry")
+            .is_none()
     );
     let operations = admin["operations"].as_array().unwrap();
     let worker_access = operations
@@ -256,11 +257,11 @@ async fn owned_workers_on(format: u32, worker_count: usize) {
         .unwrap();
     assert_eq!(worker_access["availability"], "available");
     assert_eq!(worker_access["permission"], "granted");
-    let federation = operations
-        .iter()
-        .find(|entry| entry["operation"] == "federation_read")
-        .unwrap();
-    assert_eq!(federation["availability"], "profile_unavailable");
+    assert!(
+        !operations
+            .iter()
+            .any(|entry| entry["operation"] == "federation_read")
+    );
 
     let database = rusqlite::Connection::open_with_flags(
         source,
@@ -340,17 +341,15 @@ async fn owned_workers_on(format: u32, worker_count: usize) {
         i64::try_from(worker_count).unwrap(),
         "refused reads must not append a receipt"
     );
-    if format == 14 {
-        worker_credential_revoked_after_read_refuses_publication(
-            &state,
-            router,
-            &database,
-            reader,
-            admin.clone(),
-            previous_receipt_seq,
-        )
-        .await;
-    }
+    worker_credential_revoked_after_read_refuses_publication(
+        &state,
+        router,
+        &database,
+        reader,
+        admin.clone(),
+        previous_receipt_seq,
+    )
+    .await;
 }
 
 async fn worker_credential_revoked_after_read_refuses_publication(
@@ -430,11 +429,6 @@ async fn worker_credential_revoked_after_read_refuses_publication(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn owned_workers_format14_returns_registered_metadata_and_durable_receipt() {
-    owned_workers_on(14, 2).await;
-}
-
-#[tokio::test]
 async fn owned_workers_format15_returns_registered_metadata_and_durable_receipt() {
-    owned_workers_on(15, 1).await;
+    owned_workers_on(15, 2).await;
 }

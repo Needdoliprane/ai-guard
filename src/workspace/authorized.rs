@@ -61,23 +61,6 @@ pub(crate) struct AuthorizedSource {
     boundary_index: usize,
 }
 
-/// A collection made through the same source descriptor that proved its
-/// identity. Generic workspace collections cannot supply this evidence.
-pub(crate) struct PreparedNamedWorkspace {
-    identity_hash: String,
-    workspace: PreparedWorkspace,
-}
-
-impl PreparedNamedWorkspace {
-    pub(crate) fn manifest(&self) -> &Manifest {
-        &self.workspace.manifest
-    }
-
-    pub(crate) fn into_parts(self) -> (String, PreparedWorkspace) {
-        (self.identity_hash, self.workspace)
-    }
-}
-
 impl AuthorizedSource {
     pub(crate) fn open(source: &Path, allowed_roots: &[PathBuf]) -> Result<Self> {
         let path = crate::control_fs::absolute_path(source)?;
@@ -215,23 +198,6 @@ impl AuthorizedSource {
         // authority remains in the retained chain, even after a failed check.
         self.revalidate()
             .context("export parent path or ancestry changed during permission checks")
-    }
-
-    pub(crate) fn prepare_named(
-        &self,
-        expected_identity: &str,
-        limits: Limits,
-        excluded_roots: &[&File],
-    ) -> Result<Option<PreparedNamedWorkspace>> {
-        let identity_hash = self.identity_hash()?;
-        if identity_hash != expected_identity {
-            return Ok(None);
-        }
-        let workspace = self.prepare(limits, excluded_roots)?;
-        Ok(Some(PreparedNamedWorkspace {
-            identity_hash,
-            workspace,
-        }))
     }
 
     pub(crate) fn prepare(

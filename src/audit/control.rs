@@ -445,18 +445,6 @@ fn validate_projections(
             super::session_prepare::validate_replay_event(db, &stored)?;
             continue;
         }
-        if stored.event.kind == super::legacy_session_prepare::GENESIS_KIND {
-            super::legacy_session_prepare::validate_capability(db, version)?;
-            continue;
-        }
-        if stored.event.kind == super::legacy_session_prepare::TARGET_KIND {
-            super::legacy_session_prepare::validate_target_event(db, version, &stored)?;
-            continue;
-        }
-        if super::legacy_session_prepare::REFERENCE_KINDS.contains(&stored.event.kind.as_str()) {
-            super::legacy_session_prepare::validate_reference_event(db, version, &stored)?;
-            continue;
-        }
         if stored.event.kind.starts_with("control.session_message.") {
             anyhow::ensure!(
                 super::session_prepare::format_admits(version),
@@ -662,16 +650,6 @@ fn validate_projections(
                         || record.action != worker_transition::OWNED_SETTLEMENT_ACTION,
                     "owned settlement outside its supervision input"
                 );
-                if stored.event.kind == "control.worker.transition"
-                    && matches!(record.action.as_str(), "prepare" | "create_issued")
-                {
-                    super::legacy_session_prepare::protect_manual_at(
-                        db,
-                        &previous.admission_operation_id,
-                        &previous.launch.session_id,
-                        stored.seq,
-                    )?;
-                }
                 worker_transition::replay_record(previous, &record)?;
             } else {
                 anyhow::ensure!(
@@ -1274,11 +1252,6 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_checked(&mut db)?;
         require_control(&tx)?;
-        super::legacy_session_prepare::protect_manual(
-            &tx,
-            &admission.operation_id,
-            &admission.launch.session_id,
-        )?;
         if let Some((stored, old)) = load_operation(&tx, &admission.operation_id)? {
             conflict(old.input_hash == input_hash && old.action == "admit")?;
             self.commit_checked(tx)?;
@@ -1502,7 +1475,7 @@ impl Store {
     fn worker_operation_impl(
         &self,
         id: &str,
-        manual_session: Option<&str>,
+        _manual_session: Option<&str>,
     ) -> anyhow::Result<Option<MutationReceiptV1>> {
         uuid(id)?;
         let mut db = self
@@ -1511,9 +1484,6 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
         let tx = self.begin_checked(&mut db)?;
         require_control(&tx)?;
-        if let Some(session) = manual_session {
-            super::legacy_session_prepare::protect_manual(&tx, id, session)?;
-        }
         let result = supervision::operation_receipt(&tx, id)?;
         self.commit_checked(tx)?;
         Ok(result)
@@ -1682,14 +1652,6 @@ impl Store {
     pub fn migrate_human_rights_v2(&self, backup_path: &Path) -> anyhow::Result<MigrationReportV1> {
         self.backed_up_maintenance(backup_path, Maintenance::HumanRights)
     }
-    /// Install the separate Legacy persistence capability under a verified
-    /// offline backup. This does not authorize a launch or activate a broker.
-    pub fn enable_legacy_session_prepare_v1(
-        &self,
-        backup_path: &Path,
-    ) -> anyhow::Result<MigrationReportV1> {
-        self.backed_up_maintenance(backup_path, Maintenance::LegacySessionPrepare)
-    }
     /// Copy the store into a new private backup, under the caller's DB guard,
     /// and prove that the copy has the same verified schema, quota and chain
     /// head. `admits` checks the preflight snapshot before anything is
@@ -1812,18 +1774,6 @@ impl Store {
                     );
                     Ok(())
                 }
-                Maintenance::LegacySessionPrepare => {
-                    anyhow::ensure!(
-                        super::legacy_session_prepare::format_admits(version)
-                            && super::human_rights::installed(preflight)?,
-                        "Legacy session prepare requires Store10 through Store13 with human rights installed"
-                    );
-                    anyhow::ensure!(
-                        !super::legacy_session_prepare::capability_present(preflight)?,
-                        "the Legacy session prepare capability is already installed"
-                    );
-                    Ok(())
-                }
                 Maintenance::KubernetesSessionEffects => {
                     anyhow::ensure!(
                         (11..=13).contains(&version),
@@ -1841,9 +1791,7 @@ impl Store {
                 from_version,
                 to_version,
             } => (from_version, to_version),
-            Maintenance::HumanRights
-            | Maintenance::LegacySessionPrepare
-            | Maintenance::KubernetesSessionEffects => {
+            Maintenance::HumanRights | Maintenance::KubernetesSessionEffects => {
                 let version = u32::try_from(version)?;
                 (version, version)
             }
@@ -1880,11 +1828,6 @@ impl Store {
                     [super::human_rights::GENESIS_KIND],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?)
-            }
-            Maintenance::LegacySessionPrepare => {
-                conflict(!super::legacy_session_prepare::capability_present(&tx)?)?;
-                let stored = self.initialize_legacy_session_prepare(&tx)?;
-                Some((stored.seq, stored.hash))
             }
             Maintenance::Version { .. } => None,
         };
@@ -1984,20 +1927,7 @@ impl Store {
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&version) {
             require_execution_step(&tx, &mutation.transition)?;
-            if matches!(&mutation.transition, WorkerTransitionV1::Prepare) {
-                super::legacy_session_prepare::protect_manual(
-                    &tx,
-                    &worker.admission_operation_id,
-                    &worker.launch.session_id,
-                )?;
-            }
             if matches!(&mutation.transition, WorkerTransitionV1::CreateIssued) {
-                super::legacy_session_prepare::protect_manual(
-                    &tx,
-                    &worker.admission_operation_id,
-                    &worker.launch.session_id,
-                )
-                .context("check manual ownership before generic worker creation")?;
                 supervision::can_create(&tx, &worker)?;
             }
         }
@@ -2117,25 +2047,7 @@ fn validate_admission_input_at(
         .optional()?
         .context("admission receipt event is missing")?;
     let admission = worker_admission::historical_admission(worker, record, &source, admission_seq)?;
-    let linked = if source
-        .event
-        .data
-        .get(super::decision_codec::LEGACY_NAMED_ORIGIN)
-        .is_some()
-    {
-        anyhow::ensure!(
-            !native_prefix,
-            "legacy named decision on a native E2 tenant"
-        );
-        // The named admission's structural fact separately checks the
-        // confirmation and broker provenance of this exact decision.
-        super::legacy_session_prepare::require_named_admission_link(db, &source, admission_seq)?;
-        super::decision_codec::find_receipt(
-            [source.clone()],
-            &admission.decision_request,
-            &worker.receipt.request_hash,
-        )?
-    } else if native_prefix {
+    let linked = if native_prefix {
         let mut query = db.prepare(
             "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE seq<?1
              AND kind='security.decision' AND json_extract(payload,'$.data.request_id')=?2
@@ -2219,6 +2131,5 @@ fn validate_admission_input_at(
 enum Maintenance {
     Version { from_version: u32, to_version: u32 },
     HumanRights,
-    LegacySessionPrepare,
     KubernetesSessionEffects,
 }

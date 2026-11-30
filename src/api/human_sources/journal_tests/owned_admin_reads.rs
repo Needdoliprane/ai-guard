@@ -301,7 +301,6 @@ async fn owned_sources_serve_the_summary_memberships_and_configuration() {
     ] {
         assert_eq!(availability(operation), "available", "{operation}");
     }
-    assert_eq!(availability("federation_read"), "profile_unavailable");
     let id = context["id"].as_str().unwrap();
 
     let (status, summary) = native_get(&router, "/api/v1/human/summary?window=all", Some(id)).await;
@@ -614,11 +613,6 @@ async fn owned_worker_summary_on(format: u32) {
 }
 
 #[tokio::test]
-async fn owned_worker_summary_format14_counts_only_durable_worker_facts() {
-    owned_worker_summary_on(14).await;
-}
-
-#[tokio::test]
 async fn owned_worker_summary_format15_counts_only_durable_worker_facts() {
     owned_worker_summary_on(15).await;
 }
@@ -767,11 +761,6 @@ async fn owned_accounting_summary_on(format: u32) {
 }
 
 #[tokio::test]
-async fn owned_accounting_summary_format14_reads_quota_and_observed_usage_with_one_receipt() {
-    owned_accounting_summary_on(14).await;
-}
-
-#[tokio::test]
 async fn owned_accounting_summary_format15_reads_quota_and_observed_usage_with_one_receipt() {
     owned_accounting_summary_on(15).await;
 }
@@ -886,18 +875,16 @@ async fn owned_quota_on(format: u32) {
         assert_eq!(refused["error"]["code"], "permission_denied");
         assert!(refused.get("quota").is_none() && refused.get("read_receipt").is_none());
     }
-    if format == 14 {
-        let held = rusqlite::Connection::open_with_flags(
-            &source,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .unwrap();
-        held.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let (status, unavailable) = read(&router, &reader, QUOTA, Some(admin)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(unavailable.get("quota").is_none() && unavailable.get("read_receipt").is_none());
-        held.execute_batch("ROLLBACK").unwrap();
-    }
+    let held = rusqlite::Connection::open_with_flags(
+        &source,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    held.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (status, unavailable) = read(&router, &reader, QUOTA, Some(admin)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(unavailable.get("quota").is_none() && unavailable.get("read_receipt").is_none());
+    held.execute_batch("ROLLBACK").unwrap();
     let count: i64 = database
         .query_row(
             "SELECT COUNT(*) FROM events WHERE kind='control.identity.access' AND json_extract(payload,'$.data.action') IN ('quota','usage')",
@@ -906,11 +893,6 @@ async fn owned_quota_on(format: u32) {
         )
         .unwrap();
     assert_eq!(count, 1, "only the successful quota read leaves a receipt");
-}
-
-#[tokio::test]
-async fn owned_quota_format14_reports_configured_limits_and_durable_reservations() {
-    owned_quota_on(14).await;
 }
 
 #[tokio::test]
@@ -1081,13 +1063,8 @@ async fn owned_usage_on(format: u32, intervals: &[i64]) {
 }
 
 #[tokio::test]
-async fn owned_usage_format14_pages_observed_allocations_and_omits_unknown_duration() {
-    owned_usage_on(14, &[0, 1]).await;
-}
-
-#[tokio::test]
 async fn owned_usage_format15_keeps_terminal_facts_and_audits_the_read() {
-    owned_usage_on(15, &[1]).await;
+    owned_usage_on(15, &[0, 1]).await;
 }
 
 async fn post(

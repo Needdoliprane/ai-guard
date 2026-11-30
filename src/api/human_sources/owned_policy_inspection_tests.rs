@@ -801,41 +801,6 @@ async fn inspection_refuses_role_collisions_and_unreserved_methods_before_body()
     close?;
     drain?;
     outcome?;
-
-    let old = Fixture::new(14);
-    let mut old_server = Server::new(&old.state).await?;
-    let old_outcome: Result<()> = async {
-        let (old_admin_ctx, _) = old_server.admin_context(&old.operator_token, "A").await?;
-        pending_refusal(
-            &old.state,
-            Some(&old.operator_token),
-            Some(&old_admin_ctx),
-            409,
-        )
-        .await?;
-        let (status, _, bytes) = raw(
-            &old_server.origin,
-            "POST",
-            INSPECT,
-            Some(&old.operator_token),
-            Some(&old_admin_ctx),
-            json!({"version": 1, "selector": selector(None)}),
-        )
-        .await?;
-        ensure!(
-            status == 409
-                && serde_json::from_slice::<Value>(&bytes)?["error"]["code"]
-                    == "egress_policy_migration_required",
-            "format14 migrated or misreported"
-        );
-        Ok(())
-    }
-    .await;
-    let close = old_server.close().await;
-    let drain = old.drain().await;
-    close?;
-    drain?;
-    old_outcome?;
     legacy_refusal().await
 }
 

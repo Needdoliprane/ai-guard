@@ -1,26 +1,12 @@
 //! Real private SQLite/FS fixtures; no provider or live OIDC registry.
 use super::*;
+use crate::control_fs::Directory;
 use crate::human_authority::{
     HumanAuthorityConfigurationV1, HumanConfigurationFileKindV1, HumanConfigurationFileV1,
     HumanOidcConfigurationV1, HumanStorageProfileV1, SourceStorageBindingV1,
-    maintenance::{
-        HumanMaintenanceResolvedViewV1, HumanMaintenanceViewV1,
-        HumanSourcesMaintenanceConfigurationV1, HumanSourcesMaintenanceGuard,
-        HumanSourcesMaintenancePlanV1,
-    },
 };
 use std::{ffi::OsStr, os::unix::fs::PermissionsExt};
 
-pub(super) struct Fixture {
-    pub(super) temporary: tempfile::TempDir,
-    pub(super) audit: AuthenticationAudit,
-    pub(super) path: std::path::PathBuf,
-    pub(super) installation: Uuid,
-    pub(super) policy: AuthenticationAuditPolicyV1,
-    pub(super) token: HumanMaintenanceSourceToken,
-    pub(super) configuration: HumanAuthorityConfigurationV1,
-    pub(super) files: Vec<(HumanConfigurationFileKindV1, crate::control_fs::PrivateFile)>,
-}
 fn storage_binding(parent: &Directory, name: &str) -> SourceStorageBindingV1 {
     let (parent_device, parent_inode) = parent.physical_identity().unwrap();
     let (source_device, source_inode) = parent
@@ -102,292 +88,16 @@ fn private_configuration(
     };
     (configuration, files)
 }
-impl Fixture {
-    pub(super) fn new(unscoped_records: u64) -> Self {
-        let temporary = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
-            .unwrap();
-        let root = Directory::open_existing(temporary.path()).unwrap();
-        let source = root.persistent_child("source", true).unwrap().unwrap();
-        let configuration = root
-            .persistent_child("configuration", true)
-            .unwrap()
-            .unwrap();
-        let installation = Uuid::new_v4();
-        let (policy, plan) = policy_and_capacity(unscoped_records);
-        let path = source.path().join("authentication.sqlite");
-        let audit = AuthenticationAudit::init_new_v4(
-            &path,
-            installation,
-            policy.clone(),
-            plan,
-            Redactor::new(vec![]),
-        )
-        .unwrap();
-        let namespace = audit.verify().unwrap().namespace_id;
-        let (configuration, files) = private_configuration(&configuration);
-        let source_id = Uuid::new_v4();
-        let view = HumanMaintenanceViewV1 {
-            sources: vec![
-                crate::human_authority::maintenance::HumanMaintenanceSourceV1 {
-                    source_id,
-                    kind: HumanSourceKindV1::AuthenticationLedger,
-                    installation_id: installation,
-                    durable_namespace_id: namespace,
-                    tenant_id: None,
-                    storage_binding: storage_binding(&source, "authentication.sqlite"),
-                    required_format: 5,
-                },
-            ],
-            configuration,
-        };
-        let plan = HumanSourcesMaintenancePlanV1 {
-            version: 1,
-            migration_id: Uuid::new_v4(),
-            installation_id: installation,
-            prior: None,
-            target: view.clone(),
-            prior_active_manifest: None,
-            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
-            selected_source_id: None,
-        };
-        let file = root
-            .persistent_create("maintenance.json", &serde_json::to_vec(&plan).unwrap())
-            .unwrap();
-        let resolved = HumanMaintenanceResolvedViewV1::new(
-            view.sources,
-            view.configuration.clone(),
-            files.clone(),
-        )
-        .unwrap();
-        let guard = HumanSourcesMaintenanceGuard::acquire(
-            file,
-            HumanSourcesMaintenanceConfigurationV1::new(None, resolved, None),
-        )
-        .unwrap();
-        let token = guard.target_source(source_id).unwrap();
-        Self {
-            temporary,
-            audit,
-            path,
-            installation,
-            policy,
-            token,
-            configuration: view.configuration,
-            files,
-        }
-    }
-    pub(super) fn maintenance(&self) -> AuthenticationReviewMaintenance {
-        AuthenticationAudit::open_review_maintenance(
-            &self.path,
-            self.installation,
-            self.policy.clone(),
-            Redactor::new(vec![]),
-            &self.token,
-        )
-        .unwrap()
-    }
-    pub(super) fn backup(&self) -> std::path::PathBuf {
-        let root = Directory::open_existing(self.temporary.path()).unwrap();
-        root.persistent_child("backup", true)
-            .unwrap()
-            .unwrap()
-            .path()
-            .join("authentication.sqlite")
-    }
-    pub(super) fn migrate(&self) -> AuthenticationReceiptV1 {
-        self.maintenance()
-            .with_review_maintenance_writer(&self.token, |writer| {
-                let backup = if writer.inspect()?.anchor().is_some() {
-                    writer.resume_backup(&self.token, &self.backup())?
-                } else {
-                    writer.prepare_backup(&self.token, &self.backup())?
-                };
-                let receipt = writer.install_format5(&backup)?;
-                writer.commit()?;
-                Ok(receipt)
-            })
-            .unwrap()
-    }
-}
-// Break: conversion is only PRAGMA5, changes historical bytes, or replaces the V4 plan.
-#[test]
-fn real_v4_to_v5_migration_preserves_plan_debts_and_receipts() {
-    let fixture = Fixture::new(8);
-    let b = binding();
-    let initial = AuthenticationRecordV1 {
-        principal: None,
-        ..intention(&b, AuthenticationActionV1::SessionAdmission)
-    };
-    let candidates = AuthenticationTenantCandidatesV1::from_verified_memberships(
-        b.principal.clone(),
-        vec!["A".into()],
-    )
-    .unwrap();
-    let initial_receipt = fixture
-        .audit
-        .begin_verified_initial_scoped(
-            initial.clone(),
-            b.principal.clone(),
-            b.access_fingerprint,
-            candidates,
-        )
-        .unwrap();
-    fixture
-        .audit
-        .admit_session(
-            result(
-                &initial,
-                initial_receipt.receipt,
-                b.principal.clone(),
-                AuthenticationOutcomeV1::Succeeded,
-                AuthenticationReasonV1::Verified,
-            ),
-            b.clone(),
-        )
-        .unwrap();
-    let refresh = intention(&b, AuthenticationActionV1::Refresh);
-    let pending = fixture
-        .audit
-        .refresh_pending(refresh.clone(), b.generation, b.access_fingerprint)
-        .unwrap();
-    let logout = intention(&b, AuthenticationActionV1::Logout);
-    fixture
-        .audit
-        .begin_native_logout_during_refresh(
-            logout,
-            b.clone(),
-            refresh.operation_id,
-            pending.receipt,
-        )
-        .unwrap();
-    let before = fixture.audit.verify().unwrap();
-    let plan = fixture.audit.capacity_plan().unwrap();
-    let anchor = fixture.migrate();
-    let maintenance = fixture.maintenance();
-    maintenance
-        .with_review_maintenance_writer(&fixture.token, |writer| {
-            assert_eq!(writer.inspect()?.anchor(), Some(anchor.clone()));
-            let backup = writer.resume_backup(&fixture.token, &fixture.backup())?;
-            assert_eq!(writer.install_format5(&backup)?, anchor);
-            assert_eq!(writer.verification()?.records, before.records + 1);
-            assert_eq!(writer.capacity_plan()?, plan);
-            writer.commit()
-        })
-        .unwrap();
-    let restored = AuthenticationAudit::open_existing(
-        &fixture.backup(),
-        fixture.installation,
-        fixture.policy.clone(),
-        Redactor::new(vec![]),
-    )
-    .unwrap();
-    assert_eq!(restored.verify().unwrap(), before);
-    assert_eq!(restored.capacity_plan().unwrap(), plan);
-    assert!(matches!(
-        restored
-            .session_current(b.session_id)
-            .unwrap()
-            .unwrap()
-            .state,
-        AuthenticationSessionStateV1::RefreshPending { .. }
-    ));
-    drop(maintenance);
-    let before_startup_refusal = std::fs::read(&fixture.path).unwrap();
-    let (preflight_error, open_error, after_startup_refusal) =
-        fixture.refuse_converted_startup(plan.as_ref().unwrap());
-    assert_eq!(
-        preflight_error.downcast_ref::<AuthenticationSourceFailure>(),
-        Some(&AuthenticationSourceFailure::NativeOriginRequired)
-    );
-    assert_eq!(
-        open_error.downcast_ref::<AuthenticationSourceFailure>(),
-        Some(&AuthenticationSourceFailure::NativeOriginRequired)
-    );
-    assert_eq!(
-        after_startup_refusal, before_startup_refusal,
-        "refused converted Auth4->Auth5 startup must not alter the ledger bytes"
-    );
-}
-// Break: a previously opened legacy handle reaches replay/projection after migration.
-#[test]
-fn preopened_v4_handle_refuses_append_retry_and_projection_after_v5() {
-    let fixture = Fixture::new(8);
-    let b = binding();
-    let record = AuthenticationRecordV1 {
-        principal: None,
-        ..intention(&b, AuthenticationActionV1::SessionAdmission)
-    };
-    let candidates = AuthenticationTenantCandidatesV1::from_verified_memberships(
-        b.principal.clone(),
-        vec!["A".into()],
-    )
-    .unwrap();
-    fixture
-        .audit
-        .begin_verified_initial_scoped(
-            record.clone(),
-            b.principal.clone(),
-            b.access_fingerprint,
-            candidates,
-        )
-        .unwrap();
-    fixture.migrate();
-    let candidates = AuthenticationTenantCandidatesV1::from_verified_memberships(
-        b.principal.clone(),
-        vec!["A".into()],
-    )
-    .unwrap();
-    let retry = fixture
-        .audit
-        .begin_verified_initial_scoped(
-            record.clone(),
-            b.principal,
-            b.access_fingerprint,
-            candidates,
-        )
-        .unwrap_err();
-    assert_eq!(
-        retry.downcast_ref::<AuthenticationSourceFailure>(),
-        Some(&AuthenticationSourceFailure::Required)
-    );
-    assert!(fixture.audit.append_typed(record).is_err());
-    assert!(fixture.audit.verify().is_err());
-    assert!(fixture.audit.format_version().is_err());
-    assert!(fixture.audit.capacity_plan().is_err());
-    assert!(fixture.audit.session_current(Uuid::new_v4()).is_err());
-    fixture
-        .maintenance()
-        .with_review_maintenance_writer(&fixture.token, |writer| {
-            writer.verification()?;
-            writer.commit()
-        })
-        .unwrap();
-}
-// Break: authority borrows a tenant's unused partition or an outstanding terminal ticket.
-#[test]
-fn v5_marker_charge_never_spends_tenant_or_terminal_reserve() {
-    let fixture = Fixture::new(0);
-    let before = fixture.audit.verify().unwrap();
-    fixture
-        .maintenance()
-        .with_review_maintenance_writer(&fixture.token, |writer| {
-            let backup = writer.prepare_backup(&fixture.token, &fixture.backup())?;
-            assert!(writer.install_format5(&backup).is_err());
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(fixture.audit.verify().unwrap(), before);
-    assert_eq!(fixture.audit.format_version().unwrap(), 4);
-    assert!(fixture.backup().exists());
-}
+
 // Break: a trusted marker hash hides a divergent materialized authority/floor.
 #[test]
 fn v5_replay_rejects_marker_projection_and_floor_divergence() {
-    let fixture = Fixture::new(8);
-    fixture.migrate();
-    let db = Connection::open(&fixture.path).unwrap();
+    let fixture = OwnedFixture::native(8);
+    let path = fixture.source.descriptor().storage_binding.path();
+    let installation = fixture.source.descriptor().installation_id;
+    let policy = fixture.audit.inner.policy.clone();
+    drop(fixture.audit);
+    let db = Connection::open(&path).unwrap();
     db.execute(
         "UPDATE authentication_source_authority SET wall_floor='1970-01-01T00:00:00.000000000Z'",
         [],
@@ -395,12 +105,12 @@ fn v5_replay_rejects_marker_projection_and_floor_divergence() {
     .unwrap();
     db.close().unwrap();
     assert!(
-        AuthenticationAudit::open_review_maintenance(
-            &fixture.path,
-            fixture.installation,
-            fixture.policy.clone(),
+        AuthenticationAudit::open_review_startup(
+            &path,
+            installation,
+            policy,
             Redactor::new(vec![]),
-            &fixture.token
+            &fixture.source,
         )
         .is_err()
     );
@@ -482,75 +192,6 @@ impl OwnedFixture {
             source,
             audit,
         }
-    }
-}
-impl Fixture {
-    fn refuse_converted_startup(
-        self,
-        plan: &AuthenticationCapacityPlanV1,
-    ) -> (anyhow::Error, anyhow::Error, Vec<u8>) {
-        use crate::human_authority::{
-            HumanAuthorityClosureV1, HumanAuthorityMarkerReceiptV1, HumanSourceDescriptorV1,
-            HumanSourcesConfigurationV1, OwnedHumanSources,
-        };
-        let anchor = self.migrate();
-        let expected = self.token.descriptor().clone();
-        let source = HumanSourceDescriptorV1 {
-            source_id: expected.source_id,
-            kind: expected.kind,
-            installation_id: expected.installation_id,
-            durable_namespace_id: expected.durable_namespace_id,
-            tenant_id: expected.tenant_id,
-            storage_binding: expected.storage_binding,
-            required_format: expected.required_format,
-            authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
-                seq: anchor.sequence as i64,
-                hash: anchor.hash,
-            },
-        };
-        let mut closure = HumanAuthorityClosureV1 {
-            version: 1,
-            installation_id: self.installation,
-            closure_id: Uuid::new_v4(),
-            closure_revision: 1,
-            closure_digest: String::new(),
-            sources: vec![source.clone()],
-            configuration: self.configuration.clone(),
-            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
-            mysql_sources: Vec::new(),
-        };
-        closure.closure_digest = closure.compute_digest().unwrap();
-        let root = Directory::open_existing(self.temporary.path()).unwrap();
-        let manifest = root
-            .persistent_create("authority.json", &serde_json::to_vec(&closure).unwrap())
-            .unwrap();
-        drop(self.token);
-        let owner = OwnedHumanSources::acquire(
-            manifest,
-            HumanSourcesConfigurationV1::new(vec![source], self.configuration, self.files).unwrap(),
-        )
-        .unwrap();
-        let source = owner.source_token(expected.source_id).unwrap();
-        let preflight_error = AuthenticationAudit::preflight_native_review_startup(
-            &source,
-            &self.policy,
-            plan,
-            &Redactor::new(vec![]),
-        )
-        .unwrap_err();
-        let open_error = AuthenticationAudit::open_review_startup(
-            &self.path,
-            self.installation,
-            self.policy,
-            Redactor::new(vec![]),
-            &source,
-        )
-        .err()
-        .expect("converted Auth4->Auth5 ledger must be refused at owned startup");
-        drop(source);
-        drop(owner);
-        let after = std::fs::read(&self.path).unwrap();
-        (preflight_error, open_error, after)
     }
 }
 fn binding() -> AuthenticationSessionBindingV1 {
@@ -934,103 +575,27 @@ fn new_owner_requires_real_new_incarnation_before_retention() {
     );
 }
 
-// Break: a resumed conversion trusts the existence of the old backup instead of its bytes.
-#[test]
-fn v5_resume_refuses_a_changed_backup_and_keeps_the_anchor() {
-    let fixture = Fixture::new(8);
-    let receipt = fixture.migrate();
-    let db = Connection::open(fixture.backup()).unwrap();
-    db.execute(
-        "UPDATE authentication_entries SET hash=?1 WHERE seq=2",
-        ["00".repeat(32)],
-    )
-    .unwrap();
-    db.close().unwrap();
-    fixture
-        .maintenance()
-        .with_review_maintenance_writer(&fixture.token, |writer| {
-            assert!(
-                writer
-                    .resume_backup(&fixture.token, &fixture.backup())
-                    .is_err()
-            );
-            assert_eq!(writer.inspect()?.anchor(), Some(receipt));
-            writer.commit()
-        })
-        .unwrap();
-}
-
 // Break: using raw SQLite version5 as though it were the logical generation5.
 #[test]
 fn v5_rejects_raw_generation_as_sqlite_user_version() {
-    let fixture = Fixture::new(8);
-    fixture.migrate();
-    let db = Connection::open(&fixture.path).unwrap();
+    let fixture = OwnedFixture::native(8);
+    let path = fixture.source.descriptor().storage_binding.path();
+    let installation = fixture.source.descriptor().installation_id;
+    let policy = fixture.audit.inner.policy.clone();
+    drop(fixture.audit);
+    let db = Connection::open(&path).unwrap();
     db.pragma_update(None, "user_version", 5).unwrap();
     db.close().unwrap();
     assert!(
-        AuthenticationAudit::open_review_maintenance(
-            &fixture.path,
-            fixture.installation,
-            fixture.policy.clone(),
+        AuthenticationAudit::open_review_startup(
+            &path,
+            installation,
+            policy,
             Redactor::new(vec![]),
-            &fixture.token
+            &fixture.source,
         )
         .is_err()
     );
-}
-
-// Break: charging an anchor consumes the already-promised unscoped terminal slot.
-#[test]
-fn authority_charge_preserves_existing_unscoped_terminal_promise() {
-    let fixture = Fixture::new(2);
-    let b = binding();
-    let initial = AuthenticationRecordV1 {
-        principal: None,
-        ..intention(&b, AuthenticationActionV1::SessionAdmission)
-    };
-    let candidates =
-        AuthenticationTenantCandidatesV1::from_verified_memberships(b.principal.clone(), vec![])
-            .unwrap();
-    let pending = fixture
-        .audit
-        .begin_verified_initial_scoped(
-            initial.clone(),
-            b.principal.clone(),
-            b.access_fingerprint,
-            candidates,
-        )
-        .unwrap();
-    let before = fixture.audit.verify().unwrap();
-    fixture
-        .maintenance()
-        .with_review_maintenance_writer(&fixture.token, |writer| {
-            let backup = writer.prepare_backup(&fixture.token, &fixture.backup())?;
-            let error = writer.install_format5(&backup).unwrap_err();
-            assert_eq!(
-                error.downcast_ref::<AuthenticationAuditFailureV1>(),
-                Some(&AuthenticationAuditFailureV1::Capacity)
-            );
-            assert!(
-                writer.commit().is_err(),
-                "a failed install cannot commit a partial conversion"
-            );
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(fixture.audit.verify().unwrap(), before);
-    fixture
-        .audit
-        .append_typed(result(
-            &initial,
-            pending.receipt,
-            b.principal,
-            AuthenticationOutcomeV1::Rejected,
-            AuthenticationReasonV1::NoMembership,
-        ))
-        .unwrap();
-    assert_eq!(fixture.audit.verify().unwrap().records, before.records + 1);
-    assert_eq!(fixture.audit.format_version().unwrap(), 4);
 }
 
 #[path = "tests/review_regressions.rs"]

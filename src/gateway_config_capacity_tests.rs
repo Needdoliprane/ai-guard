@@ -5,12 +5,9 @@ use super::tests::oidc_v1_fixture;
 use super::*;
 use agentsandbox::{
     audit::authentication::{
-        AuthenticationActionV1, AuthenticationAudit, AuthenticationAuditPolicyV1,
-        AuthenticationCapacityPlanV1, AuthenticationCapacityV1, AuthenticationOutcomeV1,
-        AuthenticationPhaseV1, AuthenticationReasonV1, AuthenticationRecordV1,
-        AuthenticationTenantCapacityV1, AuthenticationTokenFingerprintV1,
+        AuthenticationAudit, AuthenticationAuditPolicyV1, AuthenticationCapacityPlanV1,
+        AuthenticationCapacityV1, AuthenticationTenantCapacityV1,
     },
-    identity::PrincipalRefV1,
     redaction::Redactor,
 };
 use serde_json::{Value, json};
@@ -139,135 +136,24 @@ async fn changed_valid_capacity_plan_is_refused_without_mutating_the_ledger() {
 }
 
 #[tokio::test]
-async fn explicit_v3_to_v4_migration_requires_cfg2_and_preserves_history_and_new_backup() {
+async fn v4_configuration_refuses_v3_ledger_without_mutating_it() {
     let (directory, path, config) = oidc_v1_fixture();
     let plan = capacity_plan(&config.authentication_audit.policy);
-    let policy_before = document(&path)["authentication_audit"]["policy"].clone();
     drop(load_oidc(&path, true, Redactor::new(vec![])).unwrap());
     let audit = open_audit(directory.path(), &config);
     assert_eq!(audit.format_version().unwrap(), 3);
-    let operation = uuid::Uuid::new_v4();
-    let principal = PrincipalRefV1::HumanOidc {
-        issuer: config.gateway.provider.issuer.clone(),
-        subject: "synthetic-capacity-config-member".into(),
-    };
-    let intention = AuthenticationRecordV1 {
-        operation_id: operation,
-        action: AuthenticationActionV1::Login,
-        phase: AuthenticationPhaseV1::Intention,
-        issuer: config.gateway.provider.issuer.clone(),
-        client_id: config.gateway.provider.web_client_id.clone(),
-        principal: None,
-        transaction_id: Some(operation),
-        session_id: Some(uuid::Uuid::new_v4()),
-        causal: None,
-    };
-    // Real V3 storage APIs create an actual historical receipt. This test
-    // makes no claim that an OIDC provider verified the synthetic principal.
-    let pending = audit
-        .begin_verified_initial(
-            intention.clone(),
-            principal.clone(),
-            AuthenticationTokenFingerprintV1::access_token("synthetic-config-capacity-proof"),
-        )
-        .unwrap();
-    assert!(pending.inserted);
-    let terminal = AuthenticationRecordV1 {
-        phase: AuthenticationPhaseV1::Result {
-            outcome: AuthenticationOutcomeV1::Rejected,
-            reason: AuthenticationReasonV1::NoMembership,
-        },
-        principal: Some(principal),
-        causal: Some(pending.receipt),
-        ..intention
-    };
-    let historical_receipt = audit.append_typed(terminal.clone()).unwrap();
     let before = audit.verify().unwrap();
-    assert_eq!(before.records, 3);
-    assert_eq!(before.head, historical_receipt);
-    let occupied = directory.path().join("existing-v3-backup.sqlite");
-    assert_eq!(audit.backup_new(&occupied).unwrap(), before);
     drop(audit);
-
-    let backup = directory.path().join("before-capacity-v4.sqlite");
-    assert!(
-        migrate_authentication(&path, &backup, 4, Redactor::new(vec![])).is_err(),
-        "target4 requires configuration2 with its explicit plan"
-    );
-    assert!(!backup.exists());
-    assert_eq!(
-        open_audit(directory.path(), &config).verify().unwrap(),
-        before
-    );
 
     configure_v2(&path, &plan);
     assert!(
         load_oidc(&path, false, Redactor::new(vec![])).is_err(),
-        "normal V4 configuration startup must not upgrade an existing V3 audit"
+        "normal V4 configuration startup must refuse an existing V3 audit without upgrading"
     );
     let still_v3 = open_audit(directory.path(), &config);
     assert_eq!(still_v3.format_version().unwrap(), 3);
     assert_eq!(still_v3.capacity_plan().unwrap(), None);
     assert_eq!(still_v3.verify().unwrap(), before);
-    drop(still_v3);
-
-    assert!(
-        migrate_authentication(&path, &occupied, 4, Redactor::new(vec![])).is_err(),
-        "an existing backup destination must never be overwritten"
-    );
-    assert_eq!(
-        open_audit(directory.path(), &config).verify().unwrap(),
-        before
-    );
-    let existing = AuthenticationAudit::open_existing(
-        &occupied,
-        config.authentication_audit.installation_id,
-        config.authentication_audit.policy.clone(),
-        Redactor::new(vec![]),
-    )
-    .unwrap();
-    assert_eq!(existing.format_version().unwrap(), 3);
-    assert_eq!(existing.verify().unwrap(), before);
-    drop(existing);
-
-    let migrated = migrate_authentication(&path, &backup, 4, Redactor::new(vec![]))
-        .expect("explicit V3 to V4 migration must succeed with a new backup");
-    assert_eq!(migrated.namespace_id, before.namespace_id);
-    assert_eq!(migrated.records, before.records + 1);
-    let current = open_audit(directory.path(), &config);
-    assert_eq!(current.format_version().unwrap(), 4);
-    assert_eq!(current.capacity_plan().unwrap(), Some(plan));
-    assert_eq!(current.verify().unwrap(), migrated);
-    assert_eq!(
-        current.append_typed(terminal.clone()).unwrap(),
-        historical_receipt
-    );
-    assert_eq!(
-        current.verify().unwrap(),
-        migrated,
-        "historical replay is a no-op"
-    );
-    drop(current);
-
-    let saved = AuthenticationAudit::open_existing(
-        &backup,
-        config.authentication_audit.installation_id,
-        config.authentication_audit.policy.clone(),
-        Redactor::new(vec![]),
-    )
-    .unwrap();
-    assert_eq!(saved.format_version().unwrap(), 3);
-    assert_eq!(saved.capacity_plan().unwrap(), None);
-    assert_eq!(saved.verify().unwrap(), before);
-    assert_eq!(saved.append_typed(terminal).unwrap(), historical_receipt);
-    assert_eq!(saved.verify().unwrap(), before);
-    drop(saved);
-    drop(load_oidc(&path, false, Redactor::new(vec![])).unwrap());
-    assert_eq!(
-        document(&path)["authentication_audit"]["policy"],
-        policy_before,
-        "the original global policy is preserved through migration"
-    );
 }
 
 #[tokio::test]
