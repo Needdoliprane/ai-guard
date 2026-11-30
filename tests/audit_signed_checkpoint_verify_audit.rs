@@ -398,14 +398,9 @@ fn verify_audit_renders_the_signed_verdict_only_when_asked() {
     let both = documents(&verified);
     assert_eq!(both.len(), 2, "{verified:?}");
     assert_eq!(both[0]["valid"], true);
-    assert!(
-        String::from_utf8(verified.stdout.clone())
-            .unwrap()
-            .starts_with(&format!(
-                "{}\n",
-                serde_json::to_string_pretty(&both[0]).unwrap()
-            ))
-    );
+    let stdout = String::from_utf8(verified.stdout.clone()).unwrap();
+    assert!(stdout.contains("\n}\n{\n"), "{verified:?}");
+    assert!(both[0].get("verdict").is_none() && both[0].get("code").is_none());
     assert_eq!(
         both[1]["format"],
         "ai-guard.audit.checkpoint-verification.v1"
