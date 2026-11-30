@@ -809,10 +809,250 @@ async fn created_worker_owned(
     Ok(owned)
 }
 
+async fn complete_import_and_prepare_verification_helper(
+    execution: &Execution<'_>,
+    authority: &crate::runtime::RuntimeAuthority,
+) -> Result<(HelperPreparationV1, OwnedContainerSnapshot, String, String)> {
+    let (_, draft) = execution.load().await?;
+    let worker = draft.worker()?.clone();
+    let (import_arm, import_arm_receipt, import_helper_id) = draft
+        .operations
+        .iter()
+        .find_map(|op| match op {
+            Operation::Arm {
+                request,
+                response: Some(response),
+                ..
+            } => match &request.subject {
+                ArmSubjectV1::Helper {
+                    helper_id,
+                    purpose: HelperPurposeV1::Import,
+                    ..
+                } => Some((request.clone(), response.receipt.clone(), helper_id.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .context("acknowledged Import Arm missing")?;
+    let clock_check = NativeHostClock::new()?.sample()?;
+    let (claim_res, _) = boxed_execution_phase(|| {
+        execution.rpc(Operation::HelperClaim {
+            request: HelperStartClaimV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                helper_id: import_helper_id.clone(),
+                emitter_id: Uuid::new_v4().to_string(),
+                arm_receipt: import_arm_receipt.clone(),
+                clock_check,
+            },
+            response: None,
+        })
+    })
+    .await?;
+    ensure!(
+        matches!(
+            claim_res,
+            Operation::HelperClaim {
+                response: Some(_),
+                ..
+            }
+        ),
+        "Import HelperClaim was not acknowledged"
+    );
+    let (obs_res, _) = boxed_execution_phase(|| {
+        execution.rpc(Operation::HelperObservation {
+            request: HelperObservationV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                helper_id: import_helper_id.clone(),
+                arm_receipt: import_arm_receipt.clone(),
+                observation: RuntimeObservationV1 {
+                    inspection: import_arm.inspection.clone(),
+                    observed_at: "2026-10-30T12:00:02Z".into(),
+                    status: RuntimeStatusV1::Exited,
+                    running: Some(false),
+                    started_at: Some("2026-10-30T12:00:00Z".into()),
+                    finished_at: Some("2026-10-30T12:00:01Z".into()),
+                    exit_code: Some(0),
+                    oom_killed: Some(false),
+                    restart_count: Some(0),
+                },
+                verification: None,
+            },
+            response: None,
+        })
+    })
+    .await?;
+    let Operation::HelperObservation {
+        response: Some(import_terminal),
+        ..
+    } = obs_res
+    else {
+        return Err(anyhow!("Import HelperObservation was not acknowledged"));
+    };
+
+    let verify_id = Uuid::new_v4();
+    let verify_policy =
+        helper_execution_policy_v1(&worker, HelperPurposeV1::ImportVerification, verify_id)?;
+    let manifest_digest = worker.launch.workspace_manifest_digest.clone();
+    let verify_permission = HelperPermissionV1::ImportVerification {
+        import_helper_id: import_helper_id.clone(),
+        import_arm: import_arm_receipt,
+        import_terminal,
+        manifest_digest: manifest_digest.clone(),
+    };
+    let prepared =
+        HelperPreparationV1::new(verify_policy.clone(), verify_permission.clone(), None)?;
+    execution
+        .patch(|draft| {
+            draft.helpers.push(prepared.clone());
+            Ok(())
+        })
+        .await?;
+    let cid = format!("{:064x}", verify_id.as_u128());
+    let fp_version = verify_policy
+        .security_preset
+        .configuration_fingerprint_version();
+    let fingerprint = "b".repeat(64);
+    let verify_owned: OwnedContainerSnapshot = serde_json::from_value(serde_json::json!({
+        "handle": {
+            "authority_fingerprint": authority.fingerprint(),
+            "session": worker.launch.session_id,
+            "operation": verify_id,
+            "id": cid,
+            "name": verify_policy.stable_name,
+            "configuration_fingerprint_version": fp_version,
+        },
+        "observation": {
+            "id": cid,
+            "name": verify_policy.stable_name,
+            "image_id": verify_policy.image_id,
+            "restart_count": 0,
+            "process": {
+                "status": "created",
+                "running": false,
+                "started_at": null,
+                "finished_at": null,
+                "exit_code": null,
+                "oom_killed": false,
+            },
+            "allocation": {
+                "cpu": {
+                    "quota": u64::from(verify_policy.cpu_millis) * 100,
+                    "period": 100_000,
+                },
+                "memory_bytes": verify_policy.memory_bytes,
+                "pids_limit": verify_policy.pids_limit,
+            },
+            "configuration_fingerprint": fingerprint,
+            "configuration_fingerprint_version": fp_version,
+            "observed_at": "2026-10-30T12:00:00Z",
+            "diagnostics": [],
+        }
+    }))?;
+    let verify_helper =
+        HelperPreparationV1::new(verify_policy, verify_permission, Some(verify_owned.clone()))?;
+    execution
+        .patch(|draft| {
+            let slot = draft
+                .helpers
+                .iter_mut()
+                .find(|h| h.policy().helper_id == verify_helper.policy().helper_id)
+                .context("prepared ImportVerification helper missing")?;
+            *slot = verify_helper.clone();
+            Ok(())
+        })
+        .await?;
+    Ok((
+        verify_helper,
+        verify_owned,
+        import_helper_id,
+        manifest_digest,
+    ))
+}
+
+async fn seed_verified_import(
+    execution: &Execution<'_>,
+    authority: &crate::runtime::RuntimeAuthority,
+    native: &mut ProspectiveFixture,
+) -> Result<()> {
+    let (verify_helper, verify_owned, import_helper_id, manifest_digest) =
+        complete_import_and_prepare_verification_helper(execution, authority).await?;
+    native.install_for_operation(verify_owned.handle.operation_id());
+    let directive = boxed_execution_phase(|| {
+        execution.arm_and_claim_bound(
+            authority,
+            verify_owned.clone(),
+            Some((verify_helper.policy(), verify_helper.permission())),
+        )
+    })
+    .await?;
+    ensure!(matches!(directive, PrearmedStartDirective::EmitOnce(_)));
+    drop(directive);
+    let (_, after_claim) = execution.load().await?;
+    let (verify_arm, verify_receipt) = after_claim
+        .operations
+        .iter()
+        .find_map(|op| match op {
+            Operation::Arm {
+                request,
+                response: Some(response),
+                ..
+            } if matches!(
+                &request.subject,
+                ArmSubjectV1::Helper { helper_id, .. }
+                    if helper_id == &verify_helper.policy().helper_id
+            ) =>
+            {
+                Some((request.clone(), response.receipt.clone()))
+            }
+            _ => None,
+        })
+        .context("acknowledged ImportVerification Arm missing")?;
+    let (obs_ack, _) = boxed_execution_phase(|| {
+        execution.rpc(Operation::HelperObservation {
+            request: HelperObservationV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                helper_id: verify_helper.policy().helper_id.clone(),
+                arm_receipt: verify_receipt,
+                observation: RuntimeObservationV1 {
+                    inspection: verify_arm.inspection.clone(),
+                    observed_at: "2026-10-30T12:00:02Z".into(),
+                    status: RuntimeStatusV1::Exited,
+                    running: Some(false),
+                    started_at: Some("2026-10-30T12:00:00Z".into()),
+                    finished_at: Some("2026-10-30T12:00:01Z".into()),
+                    exit_code: Some(0),
+                    oom_killed: Some(false),
+                    restart_count: Some(0),
+                },
+                verification: Some(ImportVerificationReportV1 {
+                    import_helper_id,
+                    expected_manifest_digest: manifest_digest.clone(),
+                    observed_manifest_digest: manifest_digest,
+                }),
+            },
+            response: None,
+        })
+    })
+    .await?;
+    ensure!(matches!(
+        obs_ack,
+        Operation::HelperObservation {
+            response: Some(_),
+            ..
+        }
+    ));
+    boxed_execution_phase(|| execution.retire_observed_terminal_arm(&verify_arm.operation_id))
+        .await?;
+    Ok(())
+}
+
 async fn run_pending_worker_claim_case(scenario: PendingClaimScenario) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
-    let fixture = BoundaryFixture::from(live_fixture_with_created_helper_for_prospective(&origin));
+    let fixture = BoundaryFixture::from(live_fixture_with_gateway(&origin, true));
     let posts = Arc::new(Posts::default());
     let gateway = Gateway::start(listener, &fixture, Arc::clone(&posts)).await?;
     let context = context(&fixture, &origin).await?;
@@ -829,8 +1069,11 @@ async fn run_pending_worker_claim_case(scenario: PendingClaimScenario) -> Result
             Arc::new(NativeHostClock::new()?),
         );
         let execution = Execution::open(&executor, operation, &context).await?;
+        seed_verified_import(&execution, &authority, &mut native).await?;
         let owned = created_worker_owned(&execution, &authority, operation).await?;
         let worker_id = execution.load().await?.1.worker()?.worker_id.clone();
+        let arm_base = posts.arm.load(Ordering::SeqCst);
+        let claim_base = posts.claim.load(Ordering::SeqCst);
 
         match scenario {
             PendingClaimScenario::Transient429 | PendingClaimScenario::CancelledBeforeRetry => {
@@ -849,7 +1092,8 @@ async fn run_pending_worker_claim_case(scenario: PendingClaimScenario) -> Result
             "injected claim transport/429 failure must fail the first attempt"
         );
         ensure!(
-            posts.arm.load(Ordering::SeqCst) == 1 && posts.claim.load(Ordering::SeqCst) == 1,
+            posts.arm.load(Ordering::SeqCst) == arm_base + 1
+                && posts.claim.load(Ordering::SeqCst) == claim_base + 1,
             "first attempt must issue exactly one Arm and one WorkerClaim"
         );
         let (_, draft) = execution.load().await?;
@@ -891,7 +1135,7 @@ async fn run_pending_worker_claim_case(scenario: PendingClaimScenario) -> Result
         // reconcile_pending must NOT consume or discard pending WorkerClaim without live readiness.
         boxed_execution_phase(|| execution.reconcile_pending()).await?;
         ensure!(
-            posts.claim.load(Ordering::SeqCst) == 1,
+            posts.claim.load(Ordering::SeqCst) == claim_base + 1,
             "reconcile_pending must not blindly replay pending WorkerClaim without enforcer readiness"
         );
         let (_, after_reconcile) = execution.load().await?;
@@ -915,7 +1159,7 @@ async fn run_pending_worker_claim_case(scenario: PendingClaimScenario) -> Result
                 "cancelled generation must refuse pending claim retry"
             );
             ensure!(
-                posts.claim.load(Ordering::SeqCst) == 1,
+                posts.claim.load(Ordering::SeqCst) == claim_base + 1,
                 "cancelled pending claim retry must not send any HTTP claim"
             );
             let store_worker = fixture
@@ -934,7 +1178,8 @@ async fn run_pending_worker_claim_case(scenario: PendingClaimScenario) -> Result
         })
         .await?;
         ensure!(
-            posts.arm.load(Ordering::SeqCst) == 1 && posts.claim.load(Ordering::SeqCst) == 2,
+            posts.arm.load(Ordering::SeqCst) == arm_base + 1
+                && posts.claim.load(Ordering::SeqCst) == claim_base + 2,
             "retry must reuse the acknowledged Arm and re-POST the exact stored WorkerClaim once"
         );
         let (_, after_retry) = execution.load().await?;
@@ -996,7 +1241,8 @@ async fn run_pending_worker_claim_case(scenario: PendingClaimScenario) -> Result
             "retrying an already acknowledged claim must remain ObserveOnly"
         );
         ensure!(
-            posts.arm.load(Ordering::SeqCst) == 1 && posts.claim.load(Ordering::SeqCst) == 2,
+            posts.arm.load(Ordering::SeqCst) == arm_base + 1
+                && posts.claim.load(Ordering::SeqCst) == claim_base + 2,
             "acknowledged claim replay must emit zero extra Arm or WorkerClaim HTTP requests"
         );
         Ok(())
@@ -1036,31 +1282,28 @@ async fn transient_429_on_helper_claim_recovers_emit_once_without_duplicating_cl
 {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
-    let fixture = BoundaryFixture::from(live_fixture_with_created_helper_for_prospective(&origin));
+    let fixture = BoundaryFixture::from(live_fixture_with_gateway(&origin, true));
     let posts = Arc::new(Posts::default());
     let gateway = Gateway::start(listener, &fixture, Arc::clone(&posts)).await?;
     let context = context(&fixture, &origin).await?;
     let mut native = ProspectiveFixture::start(fixture.journal.scope().installation_id(), 2).await;
     let operation = fixture.intent.operation_id();
     let authority = fixture.registration.prospective()?.authority().clone();
-    let writer = WriterClient::start(fixture.journal.clone(), 16, Duration::from_secs(10))?;
     let full = native.client().await;
     let result = async {
+        let writer = WriterClient::start(fixture.journal.clone(), 16, Duration::from_secs(10))?;
         let executor = BatchExecutor::new(
             writer.clone(),
             ExecutionEnforcerV1::Full3(full.clone()),
             Arc::new(NativeHostClock::new()?),
         );
         let execution = Execution::open(&executor, operation, &context).await?;
-        let (_, draft) = execution.load().await?;
-        let helper = draft
-            .helpers
-            .iter()
-            .find(|helper| helper.owned().is_some())
-            .context("Created helper missing")?
-            .clone();
-        let helper_owned = helper.owned().context("helper ownership missing")?.clone();
+        let (helper, helper_owned, _, _) =
+            complete_import_and_prepare_verification_helper(&execution, &authority).await?;
+        let target_helper_id = helper.policy().helper_id.clone();
         native.install_for_operation(helper_owned.handle.operation_id());
+        let arm_base = posts.arm.load(Ordering::SeqCst);
+        let claim_base = posts.claim.load(Ordering::SeqCst);
 
         posts.reject_next_claim_429.store(true, Ordering::SeqCst);
         let first = boxed_execution_phase(|| {
@@ -1076,7 +1319,8 @@ async fn transient_429_on_helper_claim_recovers_emit_once_without_duplicating_cl
             "injected 429 on HelperClaim must fail the first attempt"
         );
         ensure!(
-            posts.arm.load(Ordering::SeqCst) == 1 && posts.claim.load(Ordering::SeqCst) == 1,
+            posts.arm.load(Ordering::SeqCst) == arm_base + 1
+                && posts.claim.load(Ordering::SeqCst) == claim_base + 1,
             "first helper attempt must issue one Arm and one HelperClaim"
         );
         let (_, after_429) = execution.load().await?;
@@ -1087,14 +1331,14 @@ async fn transient_429_on_helper_claim_recovers_emit_once_without_duplicating_cl
                 Operation::HelperClaim {
                     request,
                     response: None,
-                } => Some(request.clone()),
+                } if request.helper_id == target_helper_id => Some(request.clone()),
                 _ => None,
             })
             .context("pending HelperClaim missing after 429")?;
 
         boxed_execution_phase(|| execution.reconcile_pending()).await?;
         ensure!(
-            posts.claim.load(Ordering::SeqCst) == 1,
+            posts.claim.load(Ordering::SeqCst) == claim_base + 1,
             "reconcile_pending must not blindly replay pending HelperClaim"
         );
 
@@ -1111,7 +1355,8 @@ async fn transient_429_on_helper_claim_recovers_emit_once_without_duplicating_cl
             "retried HelperClaim after transient 429 must recover EmitOnce"
         );
         ensure!(
-            posts.arm.load(Ordering::SeqCst) == 1 && posts.claim.load(Ordering::SeqCst) == 2,
+            posts.arm.load(Ordering::SeqCst) == arm_base + 1
+                && posts.claim.load(Ordering::SeqCst) == claim_base + 2,
             "retried HelperClaim must reuse the acknowledged Arm and POST once"
         );
         let (_, after_retry) = execution.load().await?;
@@ -1119,7 +1364,9 @@ async fn transient_429_on_helper_claim_recovers_emit_once_without_duplicating_cl
             .operations
             .iter()
             .filter_map(|op| match op {
-                Operation::HelperClaim { request, response } => {
+                Operation::HelperClaim { request, response }
+                    if request.helper_id == target_helper_id =>
+                {
                     Some((request.clone(), response.clone()))
                 }
                 _ => None,
@@ -1147,7 +1394,7 @@ async fn transient_429_on_helper_claim_recovers_emit_once_without_duplicating_cl
         .await?;
         ensure!(
             matches!(third, PrearmedStartDirective::ObserveOnly)
-                && posts.claim.load(Ordering::SeqCst) == 2,
+                && posts.claim.load(Ordering::SeqCst) == claim_base + 2,
             "acknowledged HelperClaim retry must stay ObserveOnly with zero extra HTTP"
         );
         Ok(())
@@ -1164,12 +1411,12 @@ async fn observed_terminal_helper_and_worker_retire_local_slots_with_final() -> 
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
-    let fixture = BoundaryFixture::from(live_fixture_with_created_helper_for_prospective(&origin));
+    let fixture = BoundaryFixture::from(live_fixture_with_gateway(&origin, true));
     let posts = Arc::new(Posts::default());
     let gateway = Gateway::start(listener, &fixture, Arc::clone(&posts)).await?;
     let context = context(&fixture, &origin).await?;
     // Strictly ONE enforcer slot: the Worker Arm below can ONLY be admitted if
-    // the completed Helper Arm genuinely retired its slot via ObservedTerminal.
+    // the completed ImportVerification Helper Arm genuinely retired its slot via ObservedTerminal.
     let mut native = ProspectiveFixture::start(fixture.journal.scope().installation_id(), 1).await;
     let operation = fixture.intent.operation_id();
     let authority = fixture.registration.prospective()?.authority().clone();
@@ -1182,21 +1429,15 @@ async fn observed_terminal_helper_and_worker_retire_local_slots_with_final() -> 
             Arc::new(NativeHostClock::new()?),
         );
         let execution = Execution::open(&executor, operation, &context).await?;
-        let (_, draft) = execution.load().await?;
-        let helper = draft
-            .helpers
-            .iter()
-            .find(|helper| helper.owned().is_some())
-            .context("Created helper missing")?
-            .clone();
-        let helper_owned = helper.owned().context("helper ownership missing")?.clone();
+        let (helper, helper_owned, import_helper_id, manifest_digest) =
+            complete_import_and_prepare_verification_helper(&execution, &authority).await?;
         let helper_op = helper_owned.handle.operation_id();
         native.install_for_operation(helper_op);
         if helper_op != operation {
             native.install_for_operation(operation);
         }
 
-        // Phase 1: Helper Arm -> EmitOnce -> gateway-acked terminal HelperObservation -> ObservedTerminal Final.
+        // Phase 1: ImportVerification Helper Arm -> EmitOnce -> gateway-acked terminal HelperObservation -> ObservedTerminal Final.
         let helper_directive = boxed_execution_phase(|| {
             execution.arm_and_claim_bound(
                 &authority,
@@ -1258,7 +1499,11 @@ async fn observed_terminal_helper_and_worker_retire_local_slots_with_final() -> 
                 oom_killed: Some(false),
                 restart_count: Some(0),
             },
-            verification: None,
+            verification: Some(ImportVerificationReportV1 {
+                import_helper_id,
+                expected_manifest_digest: manifest_digest.clone(),
+                observed_manifest_digest: manifest_digest,
+            }),
         };
         let (helper_obs_ack, _) = boxed_execution_phase(|| {
             execution.rpc(Operation::HelperObservation {
@@ -1415,8 +1660,309 @@ async fn observed_terminal_helper_and_worker_retire_local_slots_with_final() -> 
             .await?
             .context("recovery snapshot missing")?;
         ensure!(
-            recovery_snapshot.stops().is_empty() && recovery_snapshot.retirements().len() == 2,
+            !recovery_snapshot.stops().iter().any(|stop| {
+                stop.arm().operation_id == helper_arm.operation_id
+                    || stop.arm().operation_id == worker_arm.operation_id
+            }) && recovery_snapshot
+                .stops()
+                .iter()
+                .all(|stop| stop.observed_terminal())
+                && recovery_snapshot.retirements().len() == 2,
             "recovery must omit finalized ObservedTerminal Arms so completed work never consumes recovery slots"
+        );
+        Ok(())
+    }
+    .await;
+    native.finish().await;
+    gateway.finish().await?;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_observed_terminal_retry_submits_and_finalizes_without_leaking_slot() -> Result<()>
+{
+    use crate::broker::retirement::RetirementReasonV1;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let fixture = BoundaryFixture::from(live_fixture_with_gateway(&origin, true));
+    let posts = Arc::new(Posts::default());
+    let gateway = Gateway::start(listener, &fixture, Arc::clone(&posts)).await?;
+    let context = context(&fixture, &origin).await?;
+    let mut native = ProspectiveFixture::start(fixture.journal.scope().installation_id(), 1).await;
+    let operation = fixture.intent.operation_id();
+    let authority = fixture.registration.prospective()?.authority().clone();
+    let full = native.client().await;
+    let result = async {
+        let writer = WriterClient::start(fixture.journal.clone(), 16, Duration::from_secs(10))?;
+        let executor = BatchExecutor::new(
+            writer.clone(),
+            ExecutionEnforcerV1::Full3(full.clone()),
+            Arc::new(NativeHostClock::new()?),
+        );
+        let execution = Execution::open(&executor, operation, &context).await?;
+        let (helper, helper_owned, import_helper_id, manifest_digest) =
+            complete_import_and_prepare_verification_helper(&execution, &authority).await?;
+        native.install_for_operation(helper_owned.handle.operation_id());
+
+        let directive = boxed_execution_phase(|| {
+            execution.arm_and_claim_bound(
+                &authority,
+                helper_owned.clone(),
+                Some((helper.policy(), helper.permission())),
+            )
+        })
+        .await?;
+        ensure!(matches!(directive, PrearmedStartDirective::EmitOnce(_)));
+        drop(directive);
+        let (_, after_claim) = execution.load().await?;
+        let (helper_arm, helper_receipt) = after_claim
+            .operations
+            .iter()
+            .find_map(|op| match op {
+                Operation::Arm {
+                    request,
+                    response: Some(response),
+                    ..
+                } if matches!(
+                    &request.subject,
+                    ArmSubjectV1::Helper { helper_id, .. } if helper_id == &helper.policy().helper_id
+                ) =>
+                {
+                    Some((request.clone(), response.receipt.clone()))
+                }
+                _ => None,
+            })
+            .context("acknowledged helper Arm missing")?;
+        let (obs_ack, _) = boxed_execution_phase(|| {
+            execution.rpc(Operation::HelperObservation {
+                request: HelperObservationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    helper_id: helper.policy().helper_id.clone(),
+                    arm_receipt: helper_receipt,
+                    observation: RuntimeObservationV1 {
+                        inspection: helper_arm.inspection.clone(),
+                        observed_at: "2026-10-30T12:00:02Z".into(),
+                        status: RuntimeStatusV1::Exited,
+                        running: Some(false),
+                        started_at: Some("2026-10-30T12:00:00Z".into()),
+                        finished_at: Some("2026-10-30T12:00:01Z".into()),
+                        exit_code: Some(0),
+                        oom_killed: Some(false),
+                        restart_count: Some(0),
+                    },
+                    verification: Some(ImportVerificationReportV1 {
+                        import_helper_id,
+                        expected_manifest_digest: manifest_digest.clone(),
+                        observed_manifest_digest: manifest_digest,
+                    }),
+                },
+                response: None,
+            })
+        })
+        .await?;
+        ensure!(matches!(
+            obs_ack,
+            Operation::HelperObservation {
+                response: Some(_),
+                ..
+            }
+        ));
+
+        // Fault injection (B1a): persist durable Pending ObservedTerminal WITHOUT
+        // acknowledging the intention event or submitting RetireTerminal to guardian.
+        let (job, _) = execution.load().await?;
+        let arm_uuid = Uuid::parse_str(&helper_arm.operation_id)?;
+        let retirement_id = Execution::observed_terminal_retirement_id(
+            job.scope(),
+            operation,
+            arm_uuid,
+            full.epoch(),
+        );
+        let witness = full
+            .authorize_terminal_retirement(&helper_arm.operation_id, retirement_id)
+            .await?;
+        let (pending, _) = writer
+            .begin_observed_terminal_retirement(operation, witness)
+            .await?;
+        ensure!(
+            full.query_retirement(pending.identity()).await?.is_none()
+                && full.status().await?.slot_count() == 1
+                && full.has_local_slot(&helper_arm.operation_id)?,
+            "guardian must have no Final receipt and still hold slot 1 before retry"
+        );
+
+        // Retry MUST complete intention ACK -> re-authorize -> RetireTerminal -> Final -> retire_local_slot!
+        boxed_execution_phase(|| execution.retire_observed_terminal_arm(&helper_arm.operation_id))
+            .await?;
+        ensure!(
+            full.status().await?.slot_count() == 0
+                && !full.has_local_slot(&helper_arm.operation_id)?,
+            "Pending ObservedTerminal retry must not silently leak the enforcer slot"
+        );
+        ensure!(
+            full.query_retirement(pending.identity()).await?.is_some(),
+            "guardian must hold durable Final receipt after Pending ObservedTerminal retry"
+        );
+        let (after_retry, _) = execution.load().await?;
+        let retirements = after_retry
+            .broker_checkpoint_v5()
+            .context("V5 checkpoint missing")?
+            .retirements();
+        ensure!(
+            retirements.len() == 1
+                && retirements[0].finalized().is_some()
+                && *retirements[0].request().identity().reason()
+                    == RetirementReasonV1::ObservedTerminal
+                && *retirements[0].request().identity().retirement_id() == retirement_id,
+            "Pending ObservedTerminal retry must finalize the exact durable Pending entry"
+        );
+        Ok(())
+    }
+    .await;
+    native.finish().await;
+    gateway.finish().await?;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observed_terminal_retries_cleanly_after_guardian_latch_without_pending() -> Result<()> {
+    use crate::broker::{enforcer::EnforcerError, retirement::RetirementReasonV1};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let fixture = BoundaryFixture::from(live_fixture_with_gateway(&origin, true));
+    let posts = Arc::new(Posts::default());
+    let gateway = Gateway::start(listener, &fixture, Arc::clone(&posts)).await?;
+    let context = context(&fixture, &origin).await?;
+    let mut native = ProspectiveFixture::start(fixture.journal.scope().installation_id(), 1).await;
+    let operation = fixture.intent.operation_id();
+    let authority = fixture.registration.prospective()?.authority().clone();
+    let full = native.client().await;
+    let result = async {
+        let writer = WriterClient::start(fixture.journal.clone(), 16, Duration::from_secs(10))?;
+        let executor = BatchExecutor::new(
+            writer.clone(),
+            ExecutionEnforcerV1::Full3(full.clone()),
+            Arc::new(NativeHostClock::new()?),
+        );
+        let execution = Execution::open(&executor, operation, &context).await?;
+        let (helper, helper_owned, import_helper_id, manifest_digest) =
+            complete_import_and_prepare_verification_helper(&execution, &authority).await?;
+        native.install_for_operation(helper_owned.handle.operation_id());
+
+        let directive = boxed_execution_phase(|| {
+            execution.arm_and_claim_bound(
+                &authority,
+                helper_owned.clone(),
+                Some((helper.policy(), helper.permission())),
+            )
+        })
+        .await?;
+        ensure!(matches!(directive, PrearmedStartDirective::EmitOnce(_)));
+        drop(directive);
+        let (_, after_claim) = execution.load().await?;
+        let (helper_arm, helper_receipt) = after_claim
+            .operations
+            .iter()
+            .find_map(|op| match op {
+                Operation::Arm {
+                    request,
+                    response: Some(response),
+                    ..
+                } if matches!(
+                    &request.subject,
+                    ArmSubjectV1::Helper { helper_id, .. } if helper_id == &helper.policy().helper_id
+                ) =>
+                {
+                    Some((request.clone(), response.receipt.clone()))
+                }
+                _ => None,
+            })
+            .context("acknowledged helper Arm missing")?;
+        let (obs_ack, _) = boxed_execution_phase(|| {
+            execution.rpc(Operation::HelperObservation {
+                request: HelperObservationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    helper_id: helper.policy().helper_id.clone(),
+                    arm_receipt: helper_receipt,
+                    observation: RuntimeObservationV1 {
+                        inspection: helper_arm.inspection.clone(),
+                        observed_at: "2026-10-30T12:00:02Z".into(),
+                        status: RuntimeStatusV1::Exited,
+                        running: Some(false),
+                        started_at: Some("2026-10-30T12:00:00Z".into()),
+                        finished_at: Some("2026-10-30T12:00:01Z".into()),
+                        exit_code: Some(0),
+                        oom_killed: Some(false),
+                        restart_count: Some(0),
+                    },
+                    verification: Some(ImportVerificationReportV1 {
+                        import_helper_id,
+                        expected_manifest_digest: manifest_digest.clone(),
+                        observed_manifest_digest: manifest_digest,
+                    }),
+                },
+                response: None,
+            })
+        })
+        .await?;
+        ensure!(matches!(
+            obs_ack,
+            Operation::HelperObservation {
+                response: Some(_),
+                ..
+            }
+        ));
+
+        // Fault injection (B1b): latch the guardian with the deterministic retirement_id
+        // and simulate failure BEFORE Pending is written (witness dropped).
+        let (job, _) = execution.load().await?;
+        let arm_uuid = Uuid::parse_str(&helper_arm.operation_id)?;
+        let retirement_id = Execution::observed_terminal_retirement_id(
+            job.scope(),
+            operation,
+            arm_uuid,
+            full.epoch(),
+        );
+        let dropped_witness = full
+            .authorize_terminal_retirement(&helper_arm.operation_id, retirement_id)
+            .await?;
+        drop(dropped_witness);
+        // Prove a random UUID would permanently Conflict against the latched guardian.
+        let random_err = full
+            .authorize_terminal_retirement(&helper_arm.operation_id, Uuid::new_v4())
+            .await
+            .err()
+            .context("different random UUID must Conflict against latched guardian")?;
+        ensure!(
+            random_err == EnforcerError::Conflict,
+            "expected Conflict for mismatched retirement_id, got {random_err:?}"
+        );
+
+        // Retry with retire_observed_terminal_arm derives the exact same deterministic
+        // retirement_id, succeeds idempotently on the guardian, and frees slot 1.
+        boxed_execution_phase(|| execution.retire_observed_terminal_arm(&helper_arm.operation_id))
+            .await?;
+        ensure!(
+            full.status().await?.slot_count() == 0
+                && !full.has_local_slot(&helper_arm.operation_id)?,
+            "deterministic retirement_id retry must cleanly free the enforcer slot"
+        );
+        let (after_retry, _) = execution.load().await?;
+        let retirements = after_retry
+            .broker_checkpoint_v5()
+            .context("V5 checkpoint missing")?
+            .retirements();
+        ensure!(
+            retirements.len() == 1
+                && retirements[0].finalized().is_some()
+                && *retirements[0].request().identity().reason()
+                    == RetirementReasonV1::ObservedTerminal
+                && *retirements[0].request().identity().retirement_id() == retirement_id,
+            "retry must commit Final with the exact deterministic retirement_id"
         );
         Ok(())
     }

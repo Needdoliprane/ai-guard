@@ -493,18 +493,19 @@ impl Execution<'_> {
             }
         }
         // Later mutations still reload and use the writer's strict CAS.
-        if matches!(existing_claim, ArmClaimState::Acknowledged) {
-            return Ok(PrearmedStartDirective::ObserveOnly);
-        }
+        let pending_claim = match existing_claim {
+            ArmClaimState::Acknowledged => return Ok(PrearmedStartDirective::ObserveOnly),
+            ArmClaimState::Pending(pending_claim) => Some(pending_claim),
+            ArmClaimState::None => None,
+        };
         self.generation_current()
             .context(diagnostics::BrokerStep::ReadinessBeforeClaim)?;
         // This is mandatory immediately before the HTTP claim, in addition to
         // the enforcer's consumed guard immediately before the engine spawn.
         slot.check_ready_for_claim_diagnosed(self.generation)
             .context(diagnostics::BrokerStep::ReadinessBeforeClaim)?;
-        let (claim, operation_id, emitter_id) = match existing_claim {
-            ArmClaimState::Acknowledged => return Ok(PrearmedStartDirective::ObserveOnly),
-            ArmClaimState::Pending(pending_claim) => {
+        let (claim, operation_id, emitter_id) = match pending_claim {
+            Some(pending_claim) => {
                 if let Some(full) = self.executor.enforcer.full3() {
                     let step = diagnostics::BrokerStep::PreclaimChoice;
                     let arm_id = Uuid::parse_str(&request.operation_id).context(step)?;
@@ -549,7 +550,7 @@ impl Execution<'_> {
                     .context(diagnostics::BrokerStep::NativeClaimConsume)?;
                 (pending_claim, operation_id, emitter_id)
             }
-            ArmClaimState::None => {
+            None => {
                 if let Some(full) = self.executor.enforcer.full3() {
                     let step = diagnostics::BrokerStep::PreclaimChoice;
                     let arm_id = Uuid::parse_str(&request.operation_id).context(step)?;

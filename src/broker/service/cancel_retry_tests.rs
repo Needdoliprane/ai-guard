@@ -139,70 +139,15 @@ impl Fixture {
     }
     fn with_liveness_priority_jobs() -> (Self, [Uuid; 2]) {
         let completed_ops = [
-            Uuid::from_u128(0x11111111111141118111111111111111),
-            Uuid::from_u128(0x22222222222242228222222222222222),
+            Uuid::from_u128(0x00000000000040008000000000000001),
+            Uuid::from_u128(0x00000000000040008000000000000002),
         ];
-        let fixture = Self::with_manual_arm_count(1);
-        let store = Store::open(
-            &fixture
-                ._temp
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join("audit.sqlite"),
-            Redactor::new(vec![]),
-            1000,
-        )
-        .unwrap();
-        let manual_source = fixture.manual_source.as_deref().unwrap();
-        let gateway = fixture.journal.scope().gateway_origin().to_owned();
-        for op in completed_ops {
-            let session = Uuid::new_v4();
-            let mut job_plan = plan(op);
-            job_plan["session"] = json!(session);
-            job_plan["options"]["gateway"] = json!(gateway);
-            job_plan["options"]["secret_env_file"] = json!(manual_source);
-            job_plan["options"]["profile"] = json!("observe");
-            job_plan["options"]["network"] = json!("bridge");
-            job_plan["request"]["profile"] = json!("observe");
-            job_plan["request"]["request_id"] = json!(Uuid::new_v4().to_string());
-            job_plan["request"]["sandbox_id"] = json!(session.to_string());
-            job_plan["request"]["agent_id"] = json!(format!("generic-{session}"));
-            job_plan["request"]["session_id"] = json!(session.to_string());
-            job_plan["request"]["correlation_id"] = json!(Uuid::new_v4().to_string());
-            job_plan["request"]["trace_id"] = json!(Uuid::new_v4().to_string());
-            let intent =
-                ExecutionIntentV1::from_plan_bytes(&serde_json::to_vec(&job_plan).unwrap())
-                    .unwrap();
-            let source = PrivateFile::open(manual_source, 64 * 1024).unwrap();
-            let ticket = match fixture
-                .journal
-                .reserve(op, br#"{"liveness_priority_completed_test":true}"#)
-                .unwrap()
-            {
-                ReserveResult::New(ticket) => ticket,
-                other => panic!("fresh real journal reservation required: {other:?}"),
-            };
-            let accepted = fixture
-                .journal
-                .accept(
-                    ticket,
-                    &intent,
-                    BindingInputs::Manual { source: &source },
-                    &CheckpointPayloadV1::initial(&intent).unwrap(),
-                )
-                .unwrap();
-            prepare_manual_arm_mode(
-                &fixture.journal,
-                &store,
-                &intent,
-                job_plan,
-                accepted.head(),
-                accepted.binding_manifest(),
-                1,
-                true,
-            );
-        }
+        let fixture = Self::with_manual_binding_and_arm_count_and_identity_and_completed(
+            true,
+            1,
+            None,
+            &completed_ops,
+        );
         (fixture, completed_ops)
     }
 
@@ -222,6 +167,19 @@ impl Fixture {
         manual: bool,
         arm_count: usize,
         identity: Option<(&str, Uuid)>,
+    ) -> Self {
+        Self::with_manual_binding_and_arm_count_and_identity_and_completed(
+            manual,
+            arm_count,
+            identity,
+            &[],
+        )
+    }
+    fn with_manual_binding_and_arm_count_and_identity_and_completed(
+        manual: bool,
+        arm_count: usize,
+        identity: Option<(&str, Uuid)>,
+        extra_completed_ops: &[Uuid],
     ) -> Self {
         assert!(
             arm_count <= 2,
@@ -376,6 +334,59 @@ impl Fixture {
                 accepted.binding_manifest(),
                 arm_count,
             );
+            if !extra_completed_ops.is_empty() {
+                let source_path = manual_source.as_deref().unwrap();
+                for &completed_op in extra_completed_ops {
+                    let session = Uuid::new_v4();
+                    let mut job_plan = self::plan(completed_op);
+                    job_plan["session"] = json!(session);
+                    job_plan["options"]["gateway"] = json!(gateway);
+                    job_plan["options"]["secret_env_file"] = json!(source_path);
+                    job_plan["options"]["profile"] = json!("observe");
+                    job_plan["options"]["network"] = json!("bridge");
+                    job_plan["request"]["profile"] = json!("observe");
+                    job_plan["request"]["request_id"] = json!(Uuid::new_v4().to_string());
+                    job_plan["request"]["sandbox_id"] = json!(session.to_string());
+                    job_plan["request"]["agent_id"] = json!(format!("generic-{session}"));
+                    job_plan["request"]["session_id"] = json!(session.to_string());
+                    job_plan["request"]["correlation_id"] = json!(Uuid::new_v4().to_string());
+                    job_plan["request"]["trace_id"] = json!(Uuid::new_v4().to_string());
+                    let job_intent =
+                        ExecutionIntentV1::from_plan_bytes(&serde_json::to_vec(&job_plan).unwrap())
+                            .unwrap();
+                    let job_source = PrivateFile::open(source_path, 64 * 1024).unwrap();
+                    let job_ticket = match journal
+                        .reserve(
+                            completed_op,
+                            br#"{"liveness_priority_completed_test":true}"#,
+                        )
+                        .unwrap()
+                    {
+                        ReserveResult::New(ticket) => ticket,
+                        other => panic!("fresh real journal reservation required: {other:?}"),
+                    };
+                    let job_accepted = journal
+                        .accept(
+                            job_ticket,
+                            &job_intent,
+                            BindingInputs::Manual {
+                                source: &job_source,
+                            },
+                            &CheckpointPayloadV1::initial(&job_intent).unwrap(),
+                        )
+                        .unwrap();
+                    prepare_manual_arm_mode(
+                        &journal,
+                        store,
+                        &job_intent,
+                        job_plan,
+                        job_accepted.head(),
+                        job_accepted.binding_manifest(),
+                        1,
+                        true,
+                    );
+                }
+            }
         }
         let manual_blob = accepted
             .binding_source()

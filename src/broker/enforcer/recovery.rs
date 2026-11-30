@@ -1762,6 +1762,16 @@ struct StopCache {
     retry_cursor: Option<String>,
     entries: BTreeMap<String, PendingRestore>,
 }
+impl StopCache {
+    fn has_pending_live(&self) -> bool {
+        self.entries.values().any(|entry| {
+            !entry.retained.observed_terminal
+                && self
+                    .epoch
+                    .is_none_or(|epoch| entry.acknowledged != Some((epoch, entry.revision)))
+        })
+    }
+}
 struct PendingRestore {
     retained: RetainedRestore,
     revision: u64,
@@ -2512,6 +2522,13 @@ impl EnforcerStopClient {
         self.0.changed.notify_one();
         (live_keys, terminal_keys, outcome)
     }
+    fn has_pending_live(&self) -> bool {
+        self.0
+            .cache
+            .lock()
+            .map(|cache| cache.has_pending_live())
+            .unwrap_or(true)
+    }
     fn claim(&self, key: &str) -> EnforcerResult<Claim> {
         let mut cache = self.0.cache.lock().map_err(|_| EnforcerError::Unhealthy)?;
         let entry = cache.entries.get(key).ok_or(EnforcerError::Conflict)?;
@@ -2520,6 +2537,13 @@ impl EnforcerStopClient {
             .is_some_and(|epoch| entry.acknowledged == Some((epoch, entry.revision)))
         {
             return Ok(Claim::Acknowledged);
+        }
+        // Never allow an observed_terminal target to steal a bounded enforcer
+        // slot while any live/unobserved target in the cache is still pending
+        // acknowledgement for the current epoch (including across epoch resets,
+        // transient live failures, or concurrent foreground batches).
+        if entry.retained.observed_terminal && cache.has_pending_live() {
+            return Ok(Claim::Busy);
         }
         if cache.epoch.is_none() || entry.in_flight.is_some() || entry.retry_at > Instant::now() {
             return Ok(Claim::Busy);
@@ -2657,12 +2681,9 @@ impl EnforcerStopClient {
         // Run live/unobserved targets to completion BEFORE any unretired
         // observed_terminal target so bounded enforcer slots always prioritize
         // live running workers and their Cancel delivery.
-        for stage in [live_keys, terminal_keys] {
-            if stage.is_empty() {
-                continue;
-            }
+        if !live_keys.is_empty() {
             let mut waiters = tokio::task::JoinSet::new();
-            for key in stage {
+            for key in live_keys {
                 if waiters.len() >= MAX_PENDING_ATTEMPTS
                     && let Some(result) = waiters.join_next().await
                 {
@@ -2673,6 +2694,29 @@ impl EnforcerStopClient {
             }
             while let Some(result) = waiters.join_next().await {
                 outcome.record(result.unwrap_or(Err(EnforcerError::Unavailable)));
+            }
+        }
+        if !terminal_keys.is_empty() {
+            if self.has_pending_live() {
+                // Live targets remain unacknowledged in the cache (e.g. a
+                // transient live failure or concurrent live restore). Keep all
+                // terminal targets retained in cache.entries for monitor_recovery
+                // without stalling REGISTER_TIMEOUT behind claim()'s live guard.
+                outcome.failure.get_or_insert(EnforcerError::Unavailable);
+            } else {
+                let mut waiters = tokio::task::JoinSet::new();
+                for key in terminal_keys {
+                    if waiters.len() >= MAX_PENDING_ATTEMPTS
+                        && let Some(result) = waiters.join_next().await
+                    {
+                        outcome.record(result.unwrap_or(Err(EnforcerError::Unavailable)));
+                    }
+                    let client = self.clone();
+                    waiters.spawn(async move { client.wait_retained_key(key).await });
+                }
+                while let Some(result) = waiters.join_next().await {
+                    outcome.record(result.unwrap_or(Err(EnforcerError::Unavailable)));
+                }
             }
         }
         // Take one current-epoch view for the result as well: E2 may have been
@@ -3042,12 +3086,7 @@ async fn monitor_recovery(weak: std::sync::Weak<StopClient>) {
             .ok()
             .map(|mut cache| {
                 let now = Instant::now();
-                let pending_live = cache.entries.values().any(|entry| {
-                    !entry.retained.observed_terminal
-                        && cache.epoch.is_some_and(|epoch| {
-                            entry.acknowledged != Some((epoch, entry.revision))
-                        })
-                });
+                let pending_live = cache.has_pending_live();
                 let mut eligible = cache
                     .entries
                     .iter()

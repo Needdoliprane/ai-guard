@@ -2877,7 +2877,7 @@ impl EnforcedSlot {
         let failure = |reason, sample: Option<&HostClockSampleV1>| {
             EnforcerStageFailure::from_arm(arm, EnforcerStage::BeforeClaim, reason, sample)
         };
-        if self.local.latch.revoked() {
+        if self.local.latch.is_closed() {
             return Err(failure(EnforcerFailureReason::StopSignalled, None));
         }
         self.client
@@ -2932,7 +2932,7 @@ impl EnforcedSlot {
         let failure = |reason, sample: Option<&HostClockSampleV1>| {
             EnforcerStageFailure::from_arm(arm, EnforcerStage::Prepare, reason, sample)
         };
-        if self.local.latch.revoked() {
+        if self.local.latch.is_closed() {
             return Err(failure(EnforcerFailureReason::StopSignalled, None));
         }
         if permission.arm_id() != arm.operation_id
@@ -3319,7 +3319,7 @@ impl SpawnGuard {
         let failure = |reason, sample: Option<&HostClockSampleV1>| {
             EnforcerStageFailure::from_arm(arm, EnforcerStage::BeforeSpawn, reason, sample)
         };
-        if self.local.latch.revoked() {
+        if self.local.latch.is_closed() {
             return Err(failure(EnforcerFailureReason::StopSignalled, None).into());
         }
         self.client

@@ -1079,46 +1079,26 @@ impl FullState {
                 evidence,
                 audit_ack,
             } => {
-                if *identity.reason()
-                    != crate::broker::retirement::RetirementReasonV1::UnusedPrepareRevoked
-                {
-                    return Err(EnforcerError::Conflict);
-                }
-                let expected = identity.clone();
-                let (receipt, head) = self.retire(*identity, evidence, audit_ack).await?;
-                let accepted = self
-                    .ledger_io(false, move |ledger| ledger.query(&expected))
-                    .await?
-                    .map(|entry| entry.accepted().clone())
-                    .ok_or(EnforcerError::Conflict)?;
-                Ok(FullReply::Retirement {
-                    receipt: Some(Box::new(receipt)),
-                    head,
-                    accepted: Some(Box::new(accepted)),
-                })
+                self.dispatch_retire(
+                    *identity,
+                    evidence,
+                    audit_ack,
+                    crate::broker::retirement::RetirementReasonV1::UnusedPrepareRevoked,
+                )
+                .await
             }
             FullCommand::RetireTerminal {
                 identity,
                 evidence,
                 audit_ack,
             } => {
-                if *identity.reason()
-                    != crate::broker::retirement::RetirementReasonV1::ObservedTerminal
-                {
-                    return Err(EnforcerError::Conflict);
-                }
-                let expected = identity.clone();
-                let (receipt, head) = self.retire(*identity, evidence, audit_ack).await?;
-                let accepted = self
-                    .ledger_io(false, move |ledger| ledger.query(&expected))
-                    .await?
-                    .map(|entry| entry.accepted().clone())
-                    .ok_or(EnforcerError::Conflict)?;
-                Ok(FullReply::Retirement {
-                    receipt: Some(Box::new(receipt)),
-                    head,
-                    accepted: Some(Box::new(accepted)),
-                })
+                self.dispatch_retire(
+                    *identity,
+                    evidence,
+                    audit_ack,
+                    crate::broker::retirement::RetirementReasonV1::ObservedTerminal,
+                )
+                .await
             }
             FullCommand::QueryRetirement { identity } => {
                 let head = self.complete().await?;
@@ -1139,6 +1119,29 @@ impl FullState {
                 })
             }
         }
+    }
+    async fn dispatch_retire(
+        self: &Arc<Self>,
+        identity: RetirementIdentityV1,
+        evidence: RetirementEvidenceV1,
+        audit_ack: RetirementAuditAckV1,
+        expected_reason: crate::broker::retirement::RetirementReasonV1,
+    ) -> EnforcerResult<FullReply> {
+        if *identity.reason() != expected_reason {
+            return Err(EnforcerError::Conflict);
+        }
+        let expected = identity.clone();
+        let (receipt, head) = self.retire(identity, evidence, audit_ack).await?;
+        let accepted = self
+            .ledger_io(false, move |ledger| ledger.query(&expected))
+            .await?
+            .map(|entry| entry.accepted().clone())
+            .ok_or(EnforcerError::Conflict)?;
+        Ok(FullReply::Retirement {
+            receipt: Some(Box::new(receipt)),
+            head,
+            accepted: Some(Box::new(accepted)),
+        })
     }
     pub(super) fn new(
         ledger: Arc<RetirementLedger>,
@@ -1690,30 +1693,50 @@ impl FullActor {
 #[derive(Default)]
 pub(super) struct SlotLatch(AtomicU8);
 impl SlotLatch {
+    const OPEN: u8 = 0;
+    const CLAIM_RESERVED: u8 = 1;
+    const REVOKED: u8 = 2;
+    const TERMINAL_RETIRED: u8 = 3;
+
     pub(super) fn reserve_claim(&self) -> EnforcerResult<()> {
         self.0
-            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(
+                Self::OPEN,
+                Self::CLAIM_RESERVED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
             .map(|_| ())
             .map_err(|_| EnforcerError::Conflict)
     }
     pub(super) fn revoke(&self) -> EnforcerResult<()> {
         self.0
-            .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(
+                Self::OPEN,
+                Self::REVOKED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
             .map(|_| ())
             .map_err(|_| EnforcerError::Conflict)
     }
     pub(super) fn mark_terminal_retired(&self) -> EnforcerResult<()> {
         loop {
             let current = self.0.load(Ordering::SeqCst);
-            if current == 2 {
+            if current == Self::REVOKED {
                 return Err(EnforcerError::Conflict);
             }
-            if current == 3 {
+            if current == Self::TERMINAL_RETIRED {
                 return Ok(());
             }
             if self
                 .0
-                .compare_exchange(current, 3, Ordering::SeqCst, Ordering::SeqCst)
+                .compare_exchange(
+                    current,
+                    Self::TERMINAL_RETIRED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
                 .is_ok()
             {
                 return Ok(());
@@ -1721,13 +1744,19 @@ impl SlotLatch {
         }
     }
     pub(super) fn revoked(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == 2
+        self.0.load(Ordering::SeqCst) == Self::REVOKED
     }
     pub(super) fn claim_reserved(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == 1
+        self.0.load(Ordering::SeqCst) == Self::CLAIM_RESERVED
     }
     pub(super) fn terminal_retired(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == 3
+        self.0.load(Ordering::SeqCst) == Self::TERMINAL_RETIRED
+    }
+    pub(super) fn is_closed(&self) -> bool {
+        matches!(
+            self.0.load(Ordering::SeqCst),
+            Self::REVOKED | Self::TERMINAL_RETIRED
+        )
     }
 }
 

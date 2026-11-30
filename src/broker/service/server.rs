@@ -3639,11 +3639,18 @@ impl Service {
                     )
                 })
             });
-        // Other STOP targets enter their native guardians before any unrelated
-        // Q wait. Pending Arms alone wait for their own Q→F reconciliation.
+        // Other live STOP targets enter their native guardians before any
+        // unrelated Q wait. Pending Arms wait for their own Q→F reconciliation,
+        // and ObservedTerminalOnly targets wait until EVERY live Arm (both
+        // RequiredOnly and PendingOnly) has been restored.
         let (early_restored, early_partial) = if split_restore {
-            self.restore_profile_targets(profile, &report, RestorePass::RequiredOnly)
-                .await?
+            self.restore_profile_targets_liveness(
+                profile,
+                &report,
+                RestorePass::RequiredOnly,
+                &[RestoreLiveness::LiveOnly],
+            )
+            .await?
         } else {
             (0, false)
         };
@@ -3797,15 +3804,33 @@ impl Service {
             completed
         } else {
             let (ordinary, named_partial) = tokio::join!(
-                self.restore_profile_targets(
-                    profile,
-                    &report,
+                async {
                     if progress.split {
-                        RestorePass::PendingOnly
+                        let (live_restored, live_partial) = self
+                            .restore_profile_targets_liveness(
+                                profile,
+                                &report,
+                                RestorePass::PendingOnly,
+                                &[RestoreLiveness::LiveOnly],
+                            )
+                            .await?;
+                        let (term_restored, term_partial) = self
+                            .restore_profile_targets_liveness(
+                                profile,
+                                &report,
+                                RestorePass::All,
+                                &[RestoreLiveness::ObservedTerminalOnly],
+                            )
+                            .await?;
+                        Ok((
+                            live_restored.saturating_add(term_restored),
+                            live_partial || term_partial,
+                        ))
                     } else {
-                        RestorePass::All
-                    },
-                ),
+                        self.restore_profile_targets(profile, &report, RestorePass::All)
+                            .await
+                    }
+                },
                 self.restore_named_import_stops(&report),
             );
             let (later_restored, later_partial) = ordinary?;
@@ -4038,6 +4063,25 @@ impl Service {
         report: &Arc<StopRecoveryReportV1>,
         pass: RestorePass,
     ) -> Result<(usize, bool), BrokerErrorCodeV1> {
+        self.restore_profile_targets_liveness(
+            profile,
+            report,
+            pass,
+            &[
+                RestoreLiveness::LiveOnly,
+                RestoreLiveness::ObservedTerminalOnly,
+            ],
+        )
+        .await
+    }
+
+    async fn restore_profile_targets_liveness(
+        &self,
+        profile: &ControlProfileV1,
+        report: &Arc<StopRecoveryReportV1>,
+        pass: RestorePass,
+        liveness_stages: &[RestoreLiveness],
+    ) -> Result<(usize, bool), BrokerErrorCodeV1> {
         let jobs = self.profile_jobs(&profile.id)?;
         let mut restored = 0_usize;
         let mut partial = report.incomplete();
@@ -4074,10 +4118,7 @@ impl Service {
         // and await completion so unretired terminal Arms cannot consume
         // bounded recovery slots ahead of live running workers.
         let mut fenced = false;
-        for liveness in [
-            RestoreLiveness::LiveOnly,
-            RestoreLiveness::ObservedTerminalOnly,
-        ] {
+        for &liveness in liveness_stages {
             if fenced {
                 break;
             }

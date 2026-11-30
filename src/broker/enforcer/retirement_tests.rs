@@ -1451,18 +1451,23 @@ fn original_gate_and_latch_keep_unused_and_observed_terminal_separate() {
 
     // SlotLatch separates claim-reserved/terminal_retired from unused revoke.
     let claimed_latch = SlotLatch::default();
+    assert!(!claimed_latch.is_closed());
     claimed_latch.reserve_claim().unwrap();
     assert!(claimed_latch.claim_reserved());
+    assert!(!claimed_latch.is_closed());
     claimed_latch.mark_terminal_retired().unwrap();
     assert!(claimed_latch.terminal_retired());
+    assert!(claimed_latch.is_closed());
     assert!(!claimed_latch.revoked());
     claimed_latch.mark_terminal_retired().unwrap();
     assert_eq!(claimed_latch.reserve_claim(), Err(EnforcerError::Conflict));
     assert_eq!(claimed_latch.revoke(), Err(EnforcerError::Conflict));
 
     let revoked_latch = SlotLatch::default();
+    assert!(!revoked_latch.is_closed());
     revoked_latch.revoke().unwrap();
     assert!(revoked_latch.revoked());
+    assert!(revoked_latch.is_closed());
     assert_eq!(
         revoked_latch.mark_terminal_retired(),
         Err(EnforcerError::Conflict)
