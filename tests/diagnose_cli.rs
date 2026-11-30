@@ -443,14 +443,12 @@ fn fresh_historical_directory_is_explained() {
     assert_eq!(report["providers"]["file"]["state"], "absent");
     finding(&report, "identity.sso_not_inspected");
     assert_eq!(report["identity"]["sso"], Value::Null);
-    assert_eq!(
-        report["identity"]["technical_key_references"],
-        json!({"present": 2, "absent": 0, "unknown": 0})
-    );
+    assert_eq!(report["identity"]["technical_key_references"], Value::Null);
+    assert_eq!(report["credential_references"], json!([]));
     finding(&report, "data.offline_inspection_not_available");
     finding(&report, "data.location_not_persisted");
     finding(&report, "engine.state_not_checked");
-    finding(&report, "reference.content_not_checked");
+    assert!(find(&report, "reference.content_not_checked").is_none());
     assert_eq!(json.code, 0, "a fresh installation has no error");
     assert_eq!(report["summary"]["status"], "ok");
     assert!(text.stdout.ends_with("exit 0\n"));
@@ -864,36 +862,7 @@ fn setup_states() {
 fn legacy_command_does_not_read_prepared_layout() {
     let scenario = Scenario::new();
     let prepared = scenario.prepare("prepared", &fixtures::manifest_v2(&["tenant-a"]));
-    let historical = scenario.historical("historical");
     let (text, json, report) = scenario.diagnose_both(["--config-dir", arg(&prepared)]);
-
-    // A real legacy command: it cannot find its key in a prepared layout, and
-    // gets past the key read in a historical directory. It writes nothing.
-    let verify = |directory: &Path| {
-        let before = tree_manifest::take(&scenario.root);
-        let output = scenario.product([
-            "verify-audit",
-            "--config-dir",
-            arg(directory),
-            "--gateway",
-            "http://127.0.0.1:1",
-        ]);
-        tree_manifest::assert_unchanged(
-            &before,
-            &tree_manifest::take(&scenario.root),
-            "verify-audit",
-        );
-        assert_ne!(output.code, Some(0), "no gateway listens on port 1");
-        output.stderr_text()
-    };
-    assert!(
-        verify(&prepared).contains("run agentsandbox init first"),
-        "the legacy command does not read a prepared installation"
-    );
-    assert!(
-        !verify(&historical).contains("run agentsandbox init first"),
-        "positive control: the legacy command reads its key in a historical directory"
-    );
 
     let passed = finding(&report, "layout.prepared_passed_as_config_dir");
     assert_eq!(passed["status"], "error");
@@ -920,7 +889,11 @@ fn init_over_prepared_installation_is_mixed() {
     let mixed = scenario.prepare("mixed", &fixtures::manifest_v2(&["tenant-a"]));
     agentsandbox::operations::initialize_config(&mixed)
         .expect("fixture: the product init accepts an existing private directory");
-    assert!(mixed.join("secrets/runner").is_file() && mixed.join("preparation.json").is_file());
+    assert!(
+        mixed.join("secrets").is_dir()
+            && mixed.join("mounted-secrets").is_dir()
+            && mixed.join("preparation.json").is_file()
+    );
 
     for flag in ["--installation-dir", "--config-dir"] {
         let (text, json, report) = scenario.diagnose_both([flag, arg(&mixed)]);
@@ -1418,7 +1391,7 @@ fn provider_configuration_refusals() {
 fn default_mode_never_reads_credentials() {
     // Provider profiles and the historical keys.
     let scenario = Scenario::new();
-    let config = scenario.historical("config");
+    let config = scenario.historical_with_decision_engine_key("config");
     let credentials = fixtures::provider_credentials(&scenario.path("credentials"));
     fixtures::write_providers(
         &config.join("providers.json"),
@@ -1427,8 +1400,7 @@ fn default_mode_never_reads_credentials() {
     let args = ["--config-dir", arg(&config), "--json"];
     let providers_first = observed_run(&scenario, &args);
     let canary_files = [
-        config.join("secrets/runner"),
-        config.join("secrets/viewer"),
+        config.join("secrets/jev"),
         credentials.codex_api.clone(),
         credentials.claude_api.clone(),
         credentials.codex_subscription.clone(),
@@ -1711,16 +1683,16 @@ fn historical_roles_and_private_rule() {
     let (_, with_key_json, with_key_report) =
         scenario.diagnose_both(["--config-dir", arg(&with_key)]);
 
-    let readable = scenario.historical("readable");
-    agentsandbox::runner::read_token(&readable.join("secrets/runner"))
-        .expect("positive control: the private-file reader accepts the key created by init");
+    let readable = scenario.historical_with_decision_engine_key("readable");
+    agentsandbox::runner::read_token(&readable.join("secrets/jev"))
+        .expect("positive control: the private-file reader accepts the decision-engine key");
     fs::set_permissions(
-        readable.join("secrets/runner"),
+        readable.join("secrets/jev"),
         fs::Permissions::from_mode(0o644),
     )
     .unwrap();
     assert!(
-        agentsandbox::runner::read_token(&readable.join("secrets/runner")).is_err(),
+        agentsandbox::runner::read_token(&readable.join("secrets/jev")).is_err(),
         "the private-file reader refuses a key readable by other accounts"
     );
     let (text, json, report) = scenario.diagnose_both(["--config-dir", arg(&readable)]);
@@ -1734,12 +1706,13 @@ fn historical_roles_and_private_rule() {
             )
         })
         .collect();
+    assert_eq!(
+        roles.len(),
+        2,
+        "only the decision-engine key and its projection are listed; listed: {roles:?}"
+    );
     for expected in [
-        ("runner", "<config>/secrets/runner"),
-        ("viewer", "<config>/secrets/viewer"),
         ("decision_engine", "<config>/secrets/jev"),
-        ("projection", "<config>/mounted-secrets/runner"),
-        ("projection", "<config>/mounted-secrets/viewer"),
         ("projection", "<config>/mounted-secrets/jev"),
     ] {
         assert!(
@@ -1767,7 +1740,7 @@ fn historical_roles_and_private_rule() {
             .contains("  [error] reference.private_rule_violated\n")
     );
     assert_eq!(
-        fs::metadata(readable.join("secrets/runner"))
+        fs::metadata(readable.join("secrets/jev"))
             .unwrap()
             .permissions()
             .mode()
@@ -3860,7 +3833,7 @@ fn provider_file_edge_states() {
     // The option names a key file of an inspected directory: it is not
     // opened. The registry is the file the tool must read in this run.
     let pointed = Scenario::new();
-    let config = pointed.historical("config");
+    let config = pointed.historical_with_decision_engine_key("config");
     let directory = pointed.path("registry");
     fixtures::private_dir(&directory);
     let registry = fixtures::hand_written_registry(&directory, &["tenant-a"]);
@@ -3872,7 +3845,7 @@ fn provider_file_edge_states() {
             "--tenants-file",
             arg(&registry),
             "--providers-file",
-            arg(&config.join("secrets/runner")),
+            arg(&config.join("secrets/jev")),
             "--json",
         ],
     );
@@ -3897,7 +3870,7 @@ fn explicit_trust_inputs() {
     use agentsandbox::jev::{JevTrust, validate_transport_configuration};
     let scenario = Scenario::new();
     // A valid target, so that the exit code is decided by the explicit inputs.
-    let config = scenario.historical("config");
+    let config = scenario.historical_with_decision_engine_key("config");
     let bundles = scenario.path("bundles");
     fixtures::private_dir(&bundles);
     let certificate = fixtures::PUBLIC_TEST_ROOT;
@@ -4191,7 +4164,7 @@ fn explicit_trust_inputs() {
             "--jev-ca-file",
             arg(&private),
             "--gateway-ca-file",
-            arg(&config.join("secrets/viewer")),
+            arg(&config.join("secrets/jev")),
             "--json",
         ],
     );
@@ -4562,7 +4535,7 @@ fn engine_refusal_reasons_follow_the_product_texts() {
 fn engine_program_option_never_hashes_a_reserved_file() {
     use agentsandbox::runtime::{Runtime, RuntimeKind};
     let scenario = Scenario::new();
-    let config = scenario.historical("config");
+    let config = scenario.historical_with_decision_engine_key("config");
     // The profile file is what the tool must read in these runs.
     fixtures::write_providers(
         &config.join("providers.json"),
@@ -4570,7 +4543,7 @@ fn engine_program_option_never_hashes_a_reserved_file() {
     );
     // A key file with an execute bit, and a file beside it that no reference
     // names. The approval of the product asks nothing else of a program.
-    let key = config.join("secrets/runner");
+    let key = config.join("secrets/jev");
     fs::set_permissions(&key, fs::Permissions::from_mode(0o700)).unwrap();
     let spare = config.join("secrets/spare");
     fixtures::write_mode(&spare, fixtures::synthetic_token("spare"), 0o700);
@@ -4670,8 +4643,14 @@ fn key_files_are_reserved_whatever_option_gives_their_directory() {
     let mixed = mixed_scenario.prepare("mixed", &manifest);
     agentsandbox::operations::initialize_config(&mixed)
         .expect("fixture: the product init accepts an existing private directory");
+    fixtures::private_write(
+        &mixed.join("secrets/jev"),
+        fixtures::synthetic_token("mixed-jev"),
+    );
+    agentsandbox::operations::initialize_config(&mixed)
+        .expect("fixture: the product init projects the decision-engine key");
     fixtures::edit_json(&mixed.join("oidc.json"), |oidc| {
-        oidc["ca_bundle_file"] = "secrets/runner".into();
+        oidc["ca_bundle_file"] = "secrets/jev".into();
     });
     let mixed_run = observed_run(
         &mixed_scenario,
@@ -4707,7 +4686,7 @@ fn key_files_are_reserved_whatever_option_gives_their_directory() {
     // The bundle options, with a directory given through the other option.
     let bundle = wrong_option.path("bundle.pem");
     fixtures::private_write(&bundle, fixtures::PUBLIC_TEST_ROOT);
-    let historical = wrong_option.historical("historical");
+    let historical = wrong_option.historical_with_decision_engine_key("historical");
     let option_runs = [
         (
             "a setup record of a prepared installation given as a config directory",
@@ -4735,7 +4714,7 @@ fn key_files_are_reserved_whatever_option_gives_their_directory() {
                     "--jev-ca-file",
                     arg(&bundle),
                     "--gateway-ca-file",
-                    arg(&historical.join("secrets/viewer")),
+                    arg(&historical.join("secrets/jev")),
                     "--json",
                 ],
             ),
@@ -4799,7 +4778,7 @@ fn file_options_that_name_a_key_file_are_never_opened() {
     // The registry and the OIDC file are read as the gateway reads them. A
     // key file of an inspected directory given in their place is not opened.
     let as_registry = Scenario::new();
-    let config = as_registry.historical("config");
+    let config = as_registry.historical_with_decision_engine_key("config");
     let profiles = as_registry.path("profiles.json");
     fixtures::write_providers(&profiles, &json!({"version": 1, "profiles": []}));
     let registry_run = observed_run(
@@ -4808,7 +4787,7 @@ fn file_options_that_name_a_key_file_are_never_opened() {
             "--config-dir",
             arg(&config),
             "--tenants-file",
-            arg(&config.join("secrets/runner")),
+            arg(&config.join("secrets/jev")),
             "--providers-file",
             arg(&profiles),
             "--json",
@@ -4837,7 +4816,7 @@ fn file_options_that_name_a_key_file_are_never_opened() {
     let directory = as_oidc_file.path("registry");
     fixtures::private_dir(&directory);
     let registry = fixtures::hand_written_registry(&directory, &["tenant-a"]);
-    let config = as_oidc_file.historical("config");
+    let config = as_oidc_file.historical_with_decision_engine_key("config");
     let oidc_run = observed_run(
         &as_oidc_file,
         &[
@@ -4846,7 +4825,7 @@ fn file_options_that_name_a_key_file_are_never_opened() {
             "--tenants-file",
             arg(&registry),
             "--oidc-config",
-            arg(&config.join("secrets/viewer")),
+            arg(&config.join("secrets/jev")),
             "--json",
         ],
     );
@@ -8074,12 +8053,12 @@ fn a_credential_refused_for_its_path_is_reported() {
     assert_eq!(json.code, 3);
 
     // The key sources of a historical directory are read by the same reader.
-    let keys = scenario.historical("config-keys");
-    agentsandbox::runner::read_token(&keys.join("secrets/runner"))
-        .expect("positive control: the private-file reader accepts the key created by init");
+    let keys = scenario.historical_with_decision_engine_key("config-keys");
+    agentsandbox::runner::read_token(&keys.join("secrets/jev"))
+        .expect("positive control: the private-file reader accepts the decision-engine key");
     set_mode(&keys.join("secrets"), 0o770);
     assert!(
-        agentsandbox::runner::read_token(&keys.join("secrets/runner")).is_err(),
+        agentsandbox::runner::read_token(&keys.join("secrets/jev")).is_err(),
         "the private-file reader refuses a key below a directory that its group can write"
     );
     let (_, json, report) = scenario.diagnose_both(["--config-dir", arg(&keys)]);
@@ -8091,7 +8070,7 @@ fn a_credential_refused_for_its_path_is_reported() {
     );
     assert_eq!(json.code, 3);
     set_mode(&keys.join("secrets"), 0o755);
-    agentsandbox::runner::read_token(&keys.join("secrets/runner"))
+    agentsandbox::runner::read_token(&keys.join("secrets/jev"))
         .expect("control: the private-file reader accepts a key below a 0755 directory");
     let (_, json, report) = scenario.diagnose_both(["--config-dir", arg(&keys)]);
     assert!(find(&report, "reference.private_rule_violated").is_none());
@@ -8601,44 +8580,6 @@ fn an_absent_directory_says_to_check_the_path_first() {
         text_of(finding(&report, "layout.target_absent"), "action")
             .starts_with("If an installation exists elsewhere, pass it with --config-dir DIR or --installation-dir DIR.")
     );
-}
-
-#[test]
-fn a_missing_key_of_a_historical_directory_names_init() {
-    let scenario = Scenario::new();
-    let config = scenario.historical("config");
-    let viewer = fs::read(config.join("secrets/viewer")).unwrap();
-    fs::remove_file(config.join("secrets/runner")).unwrap();
-    let (_, json, report) = scenario.diagnose_both(["--config-dir", arg(&config)]);
-    let absent = finding(&report, "reference.absent");
-    let action = text_of(absent, "action");
-    assert!(
-        action.contains("agentsandbox init --config-dir \"<config>\"")
-            && action.contains("preserves the existing ones"),
-        "the action names the command that recreates a missing key: {action}"
-    );
-    assert_eq!(json.code, 3);
-    // The product does what the action says, on a copy.
-    let copy = scenario.path("config-copy");
-    fixtures::copy_tree(&config, &copy);
-    let init = scenario.product(["init", "--config-dir", arg(&copy)]);
-    assert_eq!(init.code, Some(0), "{}", init.stderr_text());
-    assert!(
-        copy.join("secrets/runner").is_file(),
-        "init recreates the missing key"
-    );
-    assert_eq!(
-        fs::read(copy.join("secrets/viewer")).unwrap(),
-        viewer,
-        "init preserves the existing key"
-    );
-    // A registry reference has no such command.
-    let directory = scenario.path("registry");
-    fixtures::private_dir(&directory);
-    let registry = fixtures::hand_written_registry(&directory, &["tenant-a"]);
-    fs::remove_file(directory.join("tenant-a/runner")).unwrap();
-    let (_, _, report) = scenario.diagnose_both(["--tenants-file", arg(&registry)]);
-    assert!(!text_of(finding(&report, "reference.absent"), "action").contains("agentsandbox init"));
 }
 
 #[test]
@@ -10123,7 +10064,8 @@ fn audit_guidance_is_scoped_to_the_diagnostic() {
         if option == "--installation-dir" {
             let layouts = finding(&report, "layout.legacy_commands_do_not_read_this_layout");
             assert!(text_of(layouts, "message").contains("verify-audit"));
-            assert!(text_of(layouts, "action").contains("--viewer-token-file"));
+            assert!(text_of(layouts, "action").contains("--credential-file"));
+            assert!(!text_of(layouts, "action").contains("--viewer-token-file"));
             assert!(
                 !text_of(layouts, "message").contains("None of them reads a prepared installation")
             );

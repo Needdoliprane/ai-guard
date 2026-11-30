@@ -212,7 +212,6 @@ pub(crate) fn report_registry(
                         owner: RawOwner::tenant(&tenant.tenant_id),
                         role,
                         input: source.input,
-                        init_target: None,
                     },
                 );
             }

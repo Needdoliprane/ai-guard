@@ -25,7 +25,7 @@ Il ne remplace pas les diagnostics existants. Il indique lequel lancer ensuite :
 | `agentsandbox providers status` | Montre les profils configurés par le CLI du produit, sans chemins privés ni valeurs de credentials. |
 | `agentsandbox providers check` | Résout le choix du fournisseur et affiche l’état des métadonnées de la référence sélectionnée. [Diagnostic fournisseur](../providers/README.fr.md#diagnostiquer-les-problèmes-fournisseur) |
 | `agentsandbox healthcheck --url URL` | Demande son état de santé à un service en cours d'exécution. |
-| `agentsandbox verify-audit` | Demande au gateway sa vérification locale de chaîne. En ligne : le défaut lit le fichier viewer historique ; `--viewer-token-file FILE --gateway URL` sélectionne explicitement celui d’un tenant préparé. Cette lecture n’établit pas la continuité anti-rollback indépendante. |
+| `agentsandbox verify-audit` | Demande au gateway sa vérification locale de chaîne. En ligne : `--credential-file FILE --gateway URL` s’authentifie avec un credential opérateur nominatif disposant de `ReadTenantMetadata`. Cette lecture n’établit pas la continuité anti-rollback indépendante. |
 | `ai-guard-audit-checkpoint verify` | Vérification hors ligne explicite des checkpoints signés d’un tenant avec une ancre tenue indépendamment ; comparaison facultative à la base décrite dans le [guide des checkpoints](../audit-signatures/README.fr.md). Cette commande séparée n’est jamais appelée par le diagnostic. |
 | `agentsandbox kubernetes doctor` | Inspecte une autorité Kubernetes explicite en HTTPS. Elle n'admet aucun worker. |
 | `agentsandbox broker recovery-status` | Lit les métadonnées de reprise confirmées du broker local. |
@@ -99,19 +99,25 @@ mode       offline; nothing written; no file named as a credential was read; no 
 read       no file content
 inspected  config directory "<config>" (from --config-dir)
 inspected  provider profiles "<config>/providers.json" (default; in the config directory)
-result     OK - 0 error, 0 unknown, 0 warning; 9 not checked, 13 not available
+result     OK - 0 error, 0 unknown, 0 warning; 8 not checked, 13 not available
 ```
 
-Chaque fichier de clé est décrit par ses métadonnées et par la règle de la commande qui le lit. Son contenu n'est jamais lu :
+`agentsandbox init` crée les répertoires privés de contrôle (`secrets`, `mounted-secrets`, `sessions` et `pending`) sans clés partagées historiques runner/viewer. Lorsqu'une clé optionnelle du moteur de décision (`secrets/jev`) ou un credential fournisseur est déclaré, il est décrit par ses seules métadonnées et n'est jamais ouvert :
 
 ```text
-CREDENTIAL REFERENCES
-  runner of installation  "<config>/secrets/runner"
-          present; regular file; mode 0600; owned by the inspecting account; single link; private
-          rule satisfied; reader private file reader; content not read
+LAYOUT
+  config directory "<config>"  historical config dir
+  [info] layout.historical_config_dir
+          This directory has the historical layout created by agentsandbox init: private control
+          directories (secrets, mounted-secrets, sessions and pending) and optional decision-engine
+          projections.
+          scope    input config_dir
+          basis    observed
+          action   No action is needed. The commands init, up, down, run, worker-status,
+                   worker-resume, worker-stop, export-workspace and providers read this layout.
 ```
 
-`OK` signifie que rien n'a été refusé parmi ce qui a été contrôlé : ici la disposition et la posture des fichiers de clés. Les neuf éléments non vérifiés comprennent les services en cours d'exécution, les arguments du gateway, l'état du moteur et le contenu des clés. Les sorties complètes sont [report.local-fresh.txt](examples/report.local-fresh.txt) et [report.local-fresh.json](examples/report.local-fresh.json).
+`OK` signifie que rien n'a été refusé parmi ce qui a été contrôlé : ici la disposition et la posture du répertoire de contrôle. Les huit éléments non vérifiés comprennent les services en cours d'exécution, les arguments du gateway, l'état du moteur et la configuration OIDC. Les sorties complètes sont [report.local-fresh.txt](examples/report.local-fresh.txt) et [report.local-fresh.json](examples/report.local-fresh.json).
 
 ### Une installation préparée, sur l'hôte qui l'a préparée
 
@@ -584,15 +590,15 @@ Les neuf derniers sont des limites du build. Ils figurent dans la section `limit
 
 ## Dispositions et commandes qui les lisent
 
-Les commandes historiques lisent la disposition historique. Le gateway lit une installation préparée par son registre et son fichier OIDC. Le contrôle en ligne `verify-audit` accepte aussi un fichier viewer explicite pour un tenant préparé.
+Les commandes historiques lisent la disposition historique. Le gateway lit une installation préparée par son registre et son fichier OIDC. Le contrôle en ligne `verify-audit` s’authentifie avec un `--credential-file` opérateur nominatif disposant de `ReadTenantMetadata`.
 
 | Disposition | Créée par | Reconnue par | Lue par |
 |---|---|---|---|
-| Répertoire de configuration historique | `agentsandbox init` | `secrets` ou `mounted-secrets` | `init`, `up`, `down`, `run`, `worker-status`, `worker-resume`, `worker-stop`, `export-workspace`, `verify-audit` et `providers` |
+| Répertoire de configuration historique | `agentsandbox init` | `secrets` ou `mounted-secrets` | `init`, `up`, `down`, `run`, `worker-status`, `worker-resume`, `worker-stop`, `export-workspace` et `providers` |
 | Installation préparée | `agentsandbox setup prepare` | `preparation.json` ou `completion.json` | Le gateway, par `--tenants-file` et `--oidc-config` |
 | Installation OIDC HTTPS native | `agentsandbox setup prepare` avec un manifeste V2 et un bundle d’AC explicite | Le marqueur privé `native-oidc-setup` | Le gateway en mode `owned_sources`, avec le manifeste de clôture, l’enveloppe des credentials techniques, le registre et la configuration OIDC |
 
-Un gateway démarré sans registre sert un seul tenant, nommé `local`. Conserver un répertoire de configuration historique distinct pour les commandes historiques. Pour un tenant préparé, suivre le [guide local](../local/README.fr.md) et `agentsandbox verify-audit --viewer-token-file FILE --gateway URL` ; cette voie en ligne lit le fichier viewer explicite, pas le registre préparé. Un registre donné seul par `--tenants-file` est rapporté comme `hand_written_registry`.
+Un gateway démarré sans registre sert un seul tenant, nommé `local`. Conserver un répertoire de configuration historique distinct pour les commandes historiques. Pour un contrôle d’audit tenant en ligne, suivre le [guide local](../local/README.fr.md) et `agentsandbox verify-audit --credential-file FILE --gateway URL` ; cette voie en ligne s’authentifie avec un credential opérateur nominatif disposant de `ReadTenantMetadata`, pas par le registre préparé. Un registre donné seul par `--tenants-file` est rapporté comme `hand_written_registry`.
 
 `ai-guard-diagnose` n’ouvre jamais de connexion SQLite. Pour vérifier hors ligne les preuves signées d’un tenant, lancer volontairement `ai-guard-audit-checkpoint verify` avec une ancre tenue indépendamment selon le [guide des checkpoints](../audit-signatures/README.fr.md). La comparaison facultative à la base ouvre un instantané cohérent en lecture seule et peut créer des sidecars SQLite et le fichier de verrou d’ouverture réservé. Ces effets appartiennent à cette opération explicite, pas au diagnostic. Chaîne locale, checkpoint signé et continuité anti-rollback indépendante sont trois contrôles distincts.
 
@@ -982,7 +988,7 @@ Un code a un seul statut, un seul axe et une seule base. Certains codes ont un s
 
 | Code | Statut | Axe | Base | Sens |
 |---|---|---|---|---|
-| `reference.absent` | `error` | `credential_references` | `observed` | Un fichier référencé n'existe pas à son chemin enregistré, dans le répertoire inspecté. Pour une clé d'un répertoire de configuration historique, l'action nomme `agentsandbox init`, qui crée la clé manquante et préserve les clés existantes. |
+| `reference.absent` | `error` | `credential_references` | `observed` | Un fichier référencé n'existe pas à son chemin enregistré, dans le répertoire inspecté ou à côté du registre. |
 | `reference.not_found_from_here` | `unknown` | `credential_references` | `observed` | Un chemin référencé hors du répertoire inspecté n'a pas été trouvé depuis ici. |
 | `reference.not_a_regular_file` | `error` | `credential_references` | `observed` | Un chemin référencé est un lien symbolique ou n'est pas un fichier régulier. |
 | `reference.private_rule_violated` | `error` | `credential_references` | `inferred` | Un fichier lu par la règle du fichier privé a un autre mode que 0600, plusieurs liens, ou des droits accordés à un autre compte ; ou son lecteur refuse un répertoire qui y mène. |

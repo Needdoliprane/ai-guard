@@ -25,7 +25,7 @@ It does not replace the existing diagnostics. It tells which one to run next:
 | `agentsandbox providers status` | Shows the configured profiles through the product CLI, without private paths or credential values. |
 | `agentsandbox providers check` | Resolves the planned provider and reports file metadata for its selected credential reference. [Provider diagnostics](../providers/README.md#diagnose-provider-problems) |
 | `agentsandbox healthcheck --url URL` | Asks a running service for its health. |
-| `agentsandbox verify-audit` | Asks the running gateway for its local hash-chain check. Online: the default reads the historical viewer file; `--viewer-token-file FILE --gateway URL` explicitly selects the viewer file of a prepared tenant. It does not establish independent rollback continuity. |
+| `agentsandbox verify-audit` | Asks the running gateway for its local hash-chain check. Online: `--credential-file FILE --gateway URL` authenticates with a nominative operator credential holding `ReadTenantMetadata`. It does not establish independent rollback continuity. |
 | `ai-guard-audit-checkpoint verify` | Explicit offline verification of signed tenant checkpoints with an independently held anchor; optional database comparison is documented in the [signed-checkpoint guide](../audit-signatures/README.md). This is a separate command, never invoked by this diagnostic. |
 | `agentsandbox kubernetes doctor` | Inspects an explicit Kubernetes authority over HTTPS. It admits no worker. |
 | `agentsandbox broker recovery-status` | Reads the confirmed recovery metadata of the local broker. |
@@ -99,19 +99,25 @@ mode       offline; nothing written; no file named as a credential was read; no 
 read       no file content
 inspected  config directory "<config>" (from --config-dir)
 inspected  provider profiles "<config>/providers.json" (default; in the config directory)
-result     OK - 0 error, 0 unknown, 0 warning; 9 not checked, 13 not available
+result     OK - 0 error, 0 unknown, 0 warning; 8 not checked, 13 not available
 ```
 
-Each key file is described by its metadata and by the rule of the command that reads it. Its content is never read:
+`agentsandbox init` creates the private control directories (`secrets`, `mounted-secrets`, `sessions` and `pending`) without legacy shared runner/viewer keys. When an optional decision-engine key (`secrets/jev`) or a provider credential is declared, it is described by its metadata only and never opened:
 
 ```text
-CREDENTIAL REFERENCES
-  runner of installation  "<config>/secrets/runner"
-          present; regular file; mode 0600; owned by the inspecting account; single link; private
-          rule satisfied; reader private file reader; content not read
+LAYOUT
+  config directory "<config>"  historical config dir
+  [info] layout.historical_config_dir
+          This directory has the historical layout created by agentsandbox init: private control
+          directories (secrets, mounted-secrets, sessions and pending) and optional decision-engine
+          projections.
+          scope    input config_dir
+          basis    observed
+          action   No action is needed. The commands init, up, down, run, worker-status,
+                   worker-resume, worker-stop, export-workspace and providers read this layout.
 ```
 
-`OK` means that nothing was refused among what was checked: here the layout and the posture of the key files. The nine items not checked include the running services, the gateway arguments, the engine state and the content of the keys. The complete outputs are [report.local-fresh.txt](examples/report.local-fresh.txt) and [report.local-fresh.json](examples/report.local-fresh.json).
+`OK` means that nothing was refused among what was checked: here the layout and the posture of the control directory. The eight items not checked include the running services, the gateway arguments, the engine state and the OIDC configuration. The complete outputs are [report.local-fresh.txt](examples/report.local-fresh.txt) and [report.local-fresh.json](examples/report.local-fresh.json).
 
 ### A prepared installation, on the host that prepared it
 
@@ -584,15 +590,15 @@ The last nine are limits of the build. They are in the `limits` section of every
 
 ## Layouts and the commands that read them
 
-The legacy commands read the historical layout. The gateway reads a prepared installation through its registry and OIDC file. Online `verify-audit` also accepts an explicit viewer file for a prepared tenant.
+The legacy commands read the historical layout. The gateway reads a prepared installation through its registry and OIDC file. Online `verify-audit` authenticates with a nominative operator `--credential-file` holding `ReadTenantMetadata`.
 
 | Layout | Created by | Recognised by | Read by |
 |---|---|---|---|
-| Historical config directory | `agentsandbox init` | `secrets` or `mounted-secrets` | `init`, `up`, `down`, `run`, `worker-status`, `worker-resume`, `worker-stop`, `export-workspace`, `verify-audit` and `providers` |
+| Historical config directory | `agentsandbox init` | `secrets` or `mounted-secrets` | `init`, `up`, `down`, `run`, `worker-status`, `worker-resume`, `worker-stop`, `export-workspace` and `providers` |
 | Prepared installation | `agentsandbox setup prepare` | `preparation.json` or `completion.json` | The gateway, through `--tenants-file` and `--oidc-config` |
 | Native HTTPS OIDC installation | `agentsandbox setup prepare` with manifest V2 and an explicit CA bundle | The private `native-oidc-setup` marker | The owned-sources gateway, with the closure manifest, technical credentials envelope, registry and OIDC configuration |
 
-A gateway started without a registry serves one tenant, named `local`. Keep a separate historical config directory for the legacy commands. For a prepared tenant, use the [local guide](../local/README.md) and `agentsandbox verify-audit --viewer-token-file FILE --gateway URL`; this online path reads the explicit viewer file, not the prepared registry. A registry given alone with `--tenants-file` is reported as `hand_written_registry`.
+A gateway started without a registry serves one tenant, named `local`. Keep a separate historical config directory for the legacy commands. For an online tenant audit check, use the [local guide](../local/README.md) and `agentsandbox verify-audit --credential-file FILE --gateway URL`; this online path authenticates with a nominative operator credential holding `ReadTenantMetadata`, not the prepared registry. A registry given alone with `--tenants-file` is reported as `hand_written_registry`.
 
 `ai-guard-diagnose` never opens a SQLite connection. To verify signed tenant evidence offline, deliberately run `ai-guard-audit-checkpoint verify` with an independently held anchor, following the [signed-checkpoint guide](../audit-signatures/README.md). Optional database comparison opens a consistent read-only snapshot and may create SQLite sidecars and the reserved open-lock file. Those effects belong to that explicit operation, not to this diagnostic. A local hash chain, a signed checkpoint and independent anti-rollback continuity are distinct checks.
 
@@ -982,7 +988,7 @@ One code has one status, one axis and one basis. Some codes have a second messag
 
 | Code | Status | Axis | Basis | Meaning |
 |---|---|---|---|---|
-| `reference.absent` | `error` | `credential_references` | `observed` | A referenced file does not exist at its recorded path, inside the inspected directory. For a key of a historical config directory, the action names `agentsandbox init`, which creates the missing key and preserves the existing ones. |
+| `reference.absent` | `error` | `credential_references` | `observed` | A referenced file does not exist at its recorded path, inside the inspected directory or beside the registry. |
 | `reference.not_found_from_here` | `unknown` | `credential_references` | `observed` | A referenced path outside the inspected directory was not found from here. |
 | `reference.not_a_regular_file` | `error` | `credential_references` | `observed` | A referenced path is a symbolic link or is not a regular file. |
 | `reference.private_rule_violated` | `error` | `credential_references` | `inferred` | A file read through the private-file rule has another mode than 0600, several links, or rights granted to another account; or its reader refuses a directory that leads to it. |

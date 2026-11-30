@@ -10,13 +10,13 @@ result     OK - 0 error, 0 unknown, 1 warning; 11 not checked, 13 not available
 LAYOUT
   config directory "<config>"  historical config dir
   [info] layout.historical_config_dir
-          This directory has the historical layout created by agentsandbox init: private key
-          sources, their read-only projections, sessions and pending operations.
+          This directory has the historical layout created by agentsandbox init: private control
+          directories (secrets, mounted-secrets, sessions and pending) and optional decision-engine
+          projections.
           scope    input config_dir
           basis    observed
           action   No action is needed. The commands init, up, down, run, worker-status,
-                   worker-resume, worker-stop, export-workspace, verify-audit and providers read
-                   this layout.
+                   worker-resume, worker-stop, export-workspace and providers read this layout.
 
 TOPOLOGY
   tenant model  single local; 1 tenant
@@ -28,25 +28,10 @@ TOPOLOGY
           action   No action is needed. For several tenants, start the gateway with a tenant
                    registry.
 
-IDENTITY
-  technical key references  2 present, 0 absent, 0 unknown
-
 CREDENTIAL REFERENCES
   provider of profile "codex-subscription"
           "provider reference #4 (codex_auth_file, inside the directory of the profile file)"
           absent; private rule not evaluated; reader private file reader; content not read
-  runner of installation  "<config>/secrets/runner"
-          present; regular file; mode 0600; owned by the inspecting account; single link; private
-          rule satisfied; reader private file reader; content not read
-  viewer of installation  "<config>/secrets/viewer"
-          present; regular file; mode 0600; owned by the inspecting account; single link; private
-          rule satisfied; reader private file reader; content not read
-  projection of installation  "<config>/mounted-secrets/runner"
-          present; regular file; mode 0444; owned by the inspecting account; single link; private
-          rule not evaluated; reader compose projection; content not read
-  projection of installation  "<config>/mounted-secrets/viewer"
-          present; regular file; mode 0444; owned by the inspecting account; single link; private
-          rule not evaluated; reader compose projection; content not read
   provider of profile "claude-api"
           "provider reference #1 (api_env_file, inside the directory of the profile file)"
           present; regular file; mode 0600; owned by the inspecting account; single link; private
@@ -235,8 +220,9 @@ NOT AVAILABLE IN THIS BUILD
   [not_available] data.offline_inspection_not_available
           This diagnostic never opens SQLite connections to tenant stores or authentication audits:
           schema, tenant binding, audit format and integrity are not examined here. The online
-          command agentsandbox verify-audit --config-dir DIR --gateway URL asks the running gateway
-          for its local hash-chain check and reads the viewer file.
+          command agentsandbox verify-audit --credential-file FILE --gateway URL asks the running
+          gateway for its local hash-chain check using a nominative operator credential holding
+          ReadTenantMetadata.
           scope    input config_dir
           basis    observed
           action   For tenant audit evidence, use the signed-checkpoint guide as a separate explicit
