@@ -162,16 +162,9 @@ async fn operate(
                 serde_json::from_slice(&bytes).map_err(|_| Code::InvalidRequest)?;
             let page = work
                 .run(move |store, access, window, facts, broker| {
-                    let check =
-                        |principal: &crate::identity::PrincipalRefV1,
-                         session: &crate::control::session_control::OidcInitiatorSessionV1,
-                         cap: crate::identity::HumanCapabilityV1| {
-                            oidc.as_ref().is_some_and(|g| {
-                                g.initiator_session_admits(principal, session, cap)
-                            })
-                        };
-                    let check = oidc.as_ref().map(|_| &check as _);
-                    store.owned_launch_inbox(access, window, facts, broker, &request, check)
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store.owned_launch_inbox(access, window, facts, broker, &request, check)
+                    })
                 })
                 .await?;
             published(route, &page)

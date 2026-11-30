@@ -1077,10 +1077,16 @@ async fn broker_subject(
 async fn broker_authority(router: &Router, bearer: &str) -> anyhow::Result<String> {
     let (status, body) = exchange(router, "GET", "/api/v1/owned/brokers/self", bearer, None).await;
     assert_eq!(status, StatusCode::OK, "broker self: {body}");
-    Ok(body["broker"]["authorities"][0]["authority_id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("broker authority_id missing: {body}"))?
-        .to_owned())
+    let self_view: crate::broker_registry::owned_supervision::OwnedBrokerSelfViewV2 =
+        serde_json::from_value(body)?;
+    Ok(self_view
+        .view
+        .broker
+        .authorities
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("broker authority_id missing"))?
+        .authority_id
+        .clone())
 }
 
 async fn reserve_launch_via_http(

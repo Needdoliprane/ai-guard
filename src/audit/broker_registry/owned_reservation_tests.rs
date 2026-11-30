@@ -2606,8 +2606,11 @@ fn native_store16_admits_reservation_claim_and_owned_egress_channel_open_preserv
         Refusal::OperationConflict
     );
 
-    // Reopen Store16 cleanly through `open_native_sqlite_with_limits` to prove all
-    // Store16 cold-preflight and inactive-E2 invariants hold after E3 activity.
+    // Drop the `OwnedSourceToken` (which holds `Arc<Owner>` and its POSIX
+    // flock) before closing the bundle and cold-reopening Store16 through
+    // `open_native_sqlite_with_limits` to prove all Store16 cold-preflight and
+    // inactive-E2 invariants hold after E3 activity.
+    drop(source);
     drop(native.bundle.take());
     let reopened = open_store16().unwrap();
     let reopened_store = &reopened.stores[&closure.sources[0].source_id];
@@ -2925,6 +2928,8 @@ fn indoubt_owned_worker_cannot_be_promoted_to_active_or_claimed() {
     {
         let epoch = setup.native.bundle().owner.try_write_epoch().unwrap();
         let access = HumanSourceAccess::write(&epoch, &source).unwrap();
+        let mut declared = settlement(&worker, OwnedSettlementEvidenceV1::Absent);
+        declared.provenance = OwnedSettlementProvenanceV1::Declared;
         assert_eq!(
             store
                 .owned_operator_settle(
@@ -2932,13 +2937,14 @@ fn indoubt_owned_worker_cannot_be_promoted_to_active_or_claimed() {
                     &facts,
                     &setup.native.initiator,
                     HumanCapabilityV1::SettleExecution,
-                    &settlement(&worker, OwnedSettlementEvidenceV1::Absent),
+                    &declared,
                     Some(current_gen.advanced_for_test()),
                     None,
                 )
                 .unwrap_err(),
             Code::SourceRebuildRequired
         );
+        declared.operation_id = Uuid::new_v4().to_string();
         assert_eq!(
             store
                 .owned_operator_settle(
@@ -2946,7 +2952,7 @@ fn indoubt_owned_worker_cannot_be_promoted_to_active_or_claimed() {
                     &facts,
                     &setup.native.initiator,
                     HumanCapabilityV1::SettleExecution,
-                    &settlement(&worker, OwnedSettlementEvidenceV1::Absent),
+                    &declared,
                     Some(current_gen),
                     Some(&Uuid::new_v4().to_string()),
                 )
@@ -3163,10 +3169,16 @@ fn oidc_initiator_admitted_with_live_check_and_refused_on_logout_or_restart() {
     );
     {
         let db = store.db.lock().unwrap();
+        let resource_key = ResourceRefV1 {
+            kind: ResourceKindV1::Session,
+            resource_id: launch.session_id.clone(),
+        }
+        .key()
+        .unwrap();
         let payload: String = db
             .query_row(
                 "SELECT payload_json FROM identity_resources WHERE resource_key=?1",
-                [format!("session:{}", launch.session_id)],
+                [resource_key],
                 |r| r.get(0),
             )
             .unwrap();
