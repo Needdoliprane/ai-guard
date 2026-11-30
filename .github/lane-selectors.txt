@@ -24,6 +24,9 @@ lib api::owned_executions::tests::provider_activity_takes_the_tenant_ingestion_b
 lib api::owned_executions::tests::owned_execution_full_v1_lifecycle_initial_decision_reserve_arm_claim_observe_and_events
 lib api::owned_executions::tests::run2_d2_broker_abandon_before_start_and_operator_settle_close_unclaimed_and_block_claimed
 lib api::owned_executions::tests::owned_native_r5_relay_grant_worker_exchange_retention_revoke_and_isolation
+lib api::owned_executions::tests::owned_supervised_reservation_enforces_configured_stricter_and_higher_g10_tenant_quotas
+lib api::owned_executions::tests::owned_operator_settle_rejects_query_pre_body_authz_and_stale_generation_toctou
+lib api::owned_executions::tests::owned_relay_retention_isolates_intra_tenant_brokers_senders_grants_and_prunable
 
 # Deliverable 2: SessionLaunchTemplateV1.egress (`admits()`) + owned_launch_material_in + E1 egress policy binding/drift
 lib control::session_execution::tests::a_template_produces_exactly_one_launch_per_session_and_workspace_digest
@@ -42,6 +45,7 @@ lib audit::broker_registry::owned_reservation::tests::native_store16_admits_rese
 # Deliverable 4: Live session_stopped recheck + InDoubt non-promotion guard + D2 Store settlement invariants
 lib audit::broker_registry::owned_reservation::tests::session_stopped_refuses_reservation_prepare_arm_create_claim_and_egress_open
 lib audit::broker_registry::owned_reservation::tests::indoubt_owned_worker_cannot_be_promoted_to_active_or_claimed
+lib audit::broker_registry::owned_reservation::tests::helper_claim_export_and_final_scan_refuse_stopped_session_and_logged_out_oidc
 lib audit::control::supervision::owned_claim_tests::native_store15_claim_rereads_the_reservation_receipt_after_reopen
 lib audit::control::supervision::owned_claim_tests::native_store15_revoked_session_closes_the_first_claim
 lib audit::control::supervision::owned_claim_tests::native_store15_withdrawn_initiator_closes_the_first_claim
