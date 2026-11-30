@@ -1,8 +1,53 @@
-# Lane D-1 selectors: native Store15/16 creation, SQLite format 14 & offline
-# migration refusal, relocated genesis modules, and egress/startup regressions.
-# Dropped at integration.
-
-# Native Store15/16 creation, catalog origin, trusted control & framing
+# Lane D-1 selectors (93 exact tests): B1 composition, B2 native session/rights/projection, Gap 1A format-14/offline-migration refusal, Store15/16 & egress.
+lib audit::owned_session_tests::owned_store15_session_prepare_is_durable_idempotent_and_fenced
+lib audit::owned_session_tests::owned_store15_session_launch_is_durable_idempotent_and_fenced
+lib audit::owned_session_tests::owned_store15_session_message_is_durable_idempotent_and_fenced
+lib audit::owned_session_tests::owned_store15_session_message_ack_is_fenced_by_stop
+lib audit::owned_session_tests::owned_store15_session_message_ack_is_fenced_by_rebind
+lib audit::owned_session_tests::owned_store15_session_message_masking_and_capacity
+lib audit::identity::human_rights_native_tests::approval_rights_pass_only_from_a_holder
+lib audit::identity::human_rights_native_tests::organization_administrators_cannot_introduce_control_only_capabilities
+lib audit::identity::human_rights_native_tests::control_only_capabilities_are_kept_or_removed_never_reintroduced_by_an_administrator
+lib audit::identity::human_rights_native_tests::launch_grant_does_not_revoke_unrelated_contexts
+lib audit::identity::human_rights_native_tests::grant_reduction_still_revokes_contexts
+lib audit::identity::human_rights_native_tests::rebinding_a_tombstoned_resource_advances_the_revision
+lib audit::identity::projection_native_tests::local_credential_digest_binding_is_unique_and_revocation_replays
+lib audit::identity::projection_native_tests::operator_resource_binding_retains_organization_across_tombstone
+lib audit::identity::projection_native_tests::exact_schema_and_identity_projection_tampering_are_refused_without_repair
+# B1: Ported native Store15 session_message broker composition tests (20)
+lib audit::session_message::composition_tests::conversation_destination_read_requires_the_owner_and_tracks_the_audited_state
+lib audit::session_message::composition_tests::message_receipt_reconciles_delivery_facts_and_retains_ack_after_stop
+lib audit::session_message::composition_tests::composition_delivers_two_turns_then_stop_closes_right_and_channel
+lib audit::session_message::composition_tests::composition_discordant_id_never_acknowledges_nor_resends
+lib audit::session_message::composition_tests::composition_cut_after_emission_retains_uncertainty
+lib audit::session_message::composition_tests::composition_duplicate_frames_acknowledge_once
+lib audit::session_message::composition_tests::composition_stop_races_dispatch_without_emitting_after_close
+lib audit::session_message::composition_tests::composition_audit_failure_blocks_emission_and_close
+lib audit::session_message::composition_tests::composition_rebind_never_retargets_a_pinned_message
+lib audit::session_message::composition_tests::composition_bind_failure_leaves_no_channel
+lib audit::session_message::composition_tests::composition_refuses_codex_channel_without_native_thread_evidence
+lib audit::session_message::composition_tests::composition_dispatches_on_the_native_thread_returned_by_the_admitted_child
+lib audit::session_message::composition_tests::composition_bind_replay_preserves_current_slot_and_rejects_history
+lib audit::session_message::composition_tests::composition_bind_replay_requires_explicit_rebind_after_restart
+lib audit::session_message::composition_tests::composition_stop_after_issue_before_first_byte
+lib audit::session_message::composition_tests::composition_stop_replay_waits_for_channel_teardown
+lib audit::session_message::composition_tests::composition_stop_interrupts_pending_provider_read
+lib audit::session_message::composition_tests::composition_stop_cancels_pending_ack_while_the_epoch_is_busy
+lib audit::session_message::composition_tests::composition_stop_between_write_chunks
+lib audit::session_message::composition_tests::composition_stop_before_json_terminator_keeps_eof_invalid
+# Format 14 & offline-migration fail-closed refusal + native startup & access (11)
+lib audit::review_startup::tests::native_startup_refuses_format14_preflight_and_open_without_modifying_storage
+lib audit::review_startup::tests::removed_offline_migration_entrypoints_fail_closed_without_modifying_storage
+lib audit::review_startup::tests::startup_requires_current_real_incarnation_before_retention_and_scoped_access
+lib audit::review_startup::tests::startup_refuses_foreign_source_and_tenant_without_poisoning_exact_owner
+lib audit::review_startup::tests::startup_known_commit_floor_survives_late_epoch_expiry_without_ack
+lib audit::review_startup::tests::startup_getters_retain_the_real_head_observed_after_another_wrapper_commits
+lib audit::review_access::tests::legacy_header_refusal_precedes_suspended_recovery_and_cache_publication
+lib audit::review_access::tests::unscoped_storage_and_diagnostic_checks_refuse_header_without_latching
+lib audit::review_access::tests::legacy_commit_rechecks_format_and_rolls_back_without_advancing_floor
+lib audit::review_access::tests::foreign_checked_transaction_refuses_without_invalidating_either_origin
+lib audit::review_access::tests::legacy_authority_helper_rechecks_current_header_before_identity_replay
+# Native Store15/16 fresh tenant genesis, trusted control & catalog origin (14)
 lib audit::fresh_tenant::tests::native_store15_reopens_twice_through_owned_startup
 lib audit::fresh_tenant::tests::existing_or_substituted_tenant_storage_never_becomes_a_fresh_origin
 lib audit::fresh_tenant::tests::native_genesis_failure_rolls_back_catalog_and_keeps_the_reserved_file
@@ -17,21 +62,7 @@ lib audit::fresh_tenant::tests::framing::framed_validation_runs_exactly_two_owne
 lib audit::fresh_tenant::tests::framing::a_manifest_substituted_before_the_call_is_refused_before_any_comparison
 lib audit::fresh_tenant::catalog_origin::tests::catalog_origin_requires_exactly_one_source
 lib audit::fresh_tenant::catalog_origin::tests::fresh_catalog_replay_rejects_a_foreign_receipt_and_a_migrated_marker
-
-# SQLite format 14 refusal, removed offline migration refusal & native startup
-lib audit::review_startup::tests::native_startup_refuses_format14_preflight_and_open_without_modifying_storage
-lib audit::review_startup::tests::removed_offline_migration_entrypoints_fail_closed_without_modifying_storage
-lib audit::review_startup::tests::startup_requires_current_real_incarnation_before_retention_and_scoped_access
-lib audit::review_startup::tests::startup_refuses_foreign_source_and_tenant_without_poisoning_exact_owner
-lib audit::review_startup::tests::startup_known_commit_floor_survives_late_epoch_expiry_without_ack
-lib audit::review_startup::tests::startup_getters_retain_the_real_head_observed_after_another_wrapper_commits
-lib audit::review_access::tests::legacy_header_refusal_precedes_suspended_recovery_and_cache_publication
-lib audit::review_access::tests::unscoped_storage_and_diagnostic_checks_refuse_header_without_latching
-lib audit::review_access::tests::legacy_commit_rechecks_format_and_rolls_back_without_advancing_floor
-lib audit::review_access::tests::foreign_checked_transaction_refuses_without_invalidating_either_origin
-lib audit::review_access::tests::legacy_authority_helper_rechecks_current_header_before_identity_replay
-
-# Native Store15/16 egress policy & prefix replay
+# Native Store15/16 egress policy, A1 & prefix replay (22)
 lib audit::egress::tests::tenant_policy_survives_reopen_and_isolated_other_tenant_remains_empty
 lib audit::egress::tests::exact_retry_is_byte_identical_and_foreign_source_is_refused_before_replay
 lib audit::egress::tests::revoke_is_requested_once_and_exact_retry_never_claims_runtime_application
@@ -57,8 +88,7 @@ lib audit::egress::a1_tests::actual_checked_e1_stale_discovery_refuses_before_a_
 lib audit::egress::policy_prefix_tests::source16_policy_and_session_revisions_use_only_the_prefix_before_the_refusal
 lib audit::egress::policy_prefix_tests::source16_policy_prefix_requires_an_intact_session_grant_from_the_bound_tenant
 lib audit::egress::policy_prefix_tests::source16_policy_prefix_separates_missing_context_from_unknown_or_foreign_history
-
-# Relocated genesis modules (kubernetes_session, broker_registry, kubernetes_admission) & CLI refusal
+# Relocated genesis modules & V1 CLI refusal (8)
 lib audit::kubernetes_session::native_gates_tests::fresh_native_store15_carries_the_kubernetes_v2_capabilities_only_through_the_owned_scope
 lib audit::kubernetes_session::native_gates_tests::fresh_native_store16_admits_the_owned_session_gate_and_reads_its_quota
 lib audit::kubernetes_session::native_gates_tests::a_format16_header_without_native_origin_is_refused_everywhere
