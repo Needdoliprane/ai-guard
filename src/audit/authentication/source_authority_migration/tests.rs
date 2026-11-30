@@ -598,6 +598,356 @@ fn v5_rejects_raw_generation_as_sqlite_user_version() {
     );
 }
 
+type CasAuditRows = Vec<(i64, String, String, String, String)>;
+
+fn cas_audit_rows(db: &rusqlite::Connection, sql: &str) -> CasAuditRows {
+    let mut statement = db.prepare(sql).unwrap();
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AuthCasObservation {
+    projection: String,
+    projection_hash: String,
+    wall_floor: String,
+    audit: CasAuditRows,
+    quota: (i64, i64),
+}
+
+fn observe_auth_cas(db: &rusqlite::Connection) -> AuthCasObservation {
+    let (projection, projection_hash, wall_floor) = db
+        .query_row(
+            "SELECT snapshot_json,snapshot_hash,wall_floor FROM authentication_source_authority WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let audit = cas_audit_rows(
+        db,
+        "SELECT seq,received_at,prev_hash,hash,payload FROM authentication_entries ORDER BY seq",
+    );
+    let quota = db
+        .query_row(
+            "SELECT records,bytes FROM authentication_quota WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    AuthCasObservation {
+        projection,
+        projection_hash,
+        wall_floor,
+        audit,
+        quota,
+    }
+}
+
+fn assert_cas_projection_current(
+    projection: &str,
+    owner: &crate::human_authority::OwnedHumanSources,
+    revision: u64,
+) {
+    let snapshot: serde_json::Value = serde_json::from_str(projection).unwrap();
+    assert_eq!(
+        snapshot["incarnation"][0]["owner_incarnation"],
+        serde_json::json!(owner.incarnation())
+    );
+    assert_eq!(
+        snapshot["incarnation"][0]["revision"],
+        serde_json::json!(revision)
+    );
+}
+
+#[tokio::test]
+async fn auth5_startup_stale_cas_refuses_without_changing_revision_head_incarnation_or_floor() {
+    use crate::human_authority::{
+        HumanAuthorityClosureV1, HumanSourceKindV1, OwnedHumanSources,
+        native_fixture::NativeFixture, startup::HumanOwnedSourceOptions,
+    };
+    let fixture = NativeFixture::new_owned();
+    let mut request = fixture.owned_request();
+    let descriptor = HumanAuthorityClosureV1::from_bytes(request.manifest.bytes())
+        .unwrap()
+        .sources
+        .into_iter()
+        .find(|source| source.kind == HumanSourceKindV1::AuthenticationLedger)
+        .unwrap();
+    assert_eq!(descriptor.required_format, 5);
+    let HumanOwnedSourceOptions::AuthenticationLedger {
+        redactor,
+        policy,
+        capacity_plan,
+    } = request.sources.remove(&descriptor.source_id).unwrap()
+    else {
+        panic!("authentication fixture option required")
+    };
+    let owner = OwnedHumanSources::acquire(request.manifest, request.configuration).unwrap();
+    let source = owner.source_token(descriptor.source_id).unwrap();
+    let startup = AuthenticationAudit::open_review_startup(
+        &descriptor.storage_binding.path(),
+        descriptor.installation_id,
+        policy,
+        redactor,
+        &source,
+    )
+    .unwrap();
+    startup.require_capacity_plan(&capacity_plan).unwrap();
+    let observer = rusqlite::Connection::open_with_flags(
+        descriptor.storage_binding.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let predecessor = {
+        let epoch = owner.try_write_epoch().unwrap();
+        startup
+            .current_incarnation_revision(&epoch, &source)
+            .unwrap()
+    };
+    let accepted = {
+        let epoch = owner.try_write_epoch().unwrap();
+        startup
+            .append_incarnation(&epoch, &source, Uuid::new_v4(), predecessor)
+            .unwrap()
+    };
+    let current = predecessor.checked_add(1).unwrap();
+    let before = observe_auth_cas(&observer);
+    let floor = startup.durable_wall_floor().unwrap();
+    assert_eq!(
+        (
+            u64::try_from(before.audit.last().unwrap().0).unwrap(),
+            before.audit.last().unwrap().3.as_str()
+        ),
+        (accepted.sequence, accepted.hash.as_str())
+    );
+    assert_cas_projection_current(&before.projection, &owner, current);
+    let stale_operation = Uuid::new_v4();
+    {
+        let epoch = owner.try_write_epoch().unwrap();
+        epoch.validate_source(&source).unwrap();
+        assert_eq!(
+            startup
+                .current_incarnation_revision(&epoch, &source)
+                .unwrap(),
+            current
+        );
+        let refusal = startup
+            .append_incarnation(&epoch, &source, stale_operation, predecessor)
+            .unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "authentication source authority differs from durable source"
+        );
+        assert!(
+            refusal
+                .downcast_ref::<crate::human_authority::HumanAuthorityFailure>()
+                .is_none()
+        );
+        epoch.validate_source(&source).unwrap();
+    }
+    assert_eq!(observe_auth_cas(&observer), before);
+    assert_eq!(startup.durable_wall_floor().unwrap(), floor);
+    {
+        let epoch = owner.try_write_epoch().unwrap();
+        assert_eq!(
+            startup
+                .current_incarnation_revision(&epoch, &source)
+                .unwrap(),
+            current
+        );
+        let corrected = startup
+            .append_incarnation(&epoch, &source, stale_operation, current)
+            .unwrap();
+        assert!(corrected.sequence > accepted.sequence);
+        assert_eq!(
+            startup
+                .current_incarnation_revision(&epoch, &source)
+                .unwrap(),
+            current + 1
+        );
+    }
+    drop(startup);
+    drop(observer);
+    owner.begin_close();
+    owner.drain().await.unwrap();
+}
+
+// Break: charging an authority incarnation consumes the already-promised unscoped terminal slot.
+#[test]
+fn authority_charge_preserves_existing_unscoped_terminal_promise() {
+    use crate::human_authority::{HumanSourcesConfigurationV1, OwnedHumanSources};
+
+    // Unscoped capacity = 4: 1 native anchor + 1 rev-1 incarnation + 1 unscoped initial
+    // + 1 reserved terminal promise leaves zero spare slots for another incarnation.
+    let fixture = OwnedFixture::native(4);
+    let path = fixture.source.descriptor().storage_binding.path();
+    let installation = fixture.source.descriptor().installation_id;
+    let policy = fixture.audit.inner.policy.clone();
+    let b = binding();
+    let initial = AuthenticationRecordV1 {
+        principal: None,
+        ..intention(&b, AuthenticationActionV1::SessionAdmission)
+    };
+    let candidates =
+        AuthenticationTenantCandidatesV1::from_verified_memberships(b.principal.clone(), vec![])
+            .unwrap();
+    let epoch = fixture.owner.try_write_epoch().unwrap();
+    let pending = fixture
+        .audit
+        .begin_verified_initial_with_candidates_owned(
+            &epoch,
+            &fixture.source,
+            initial.clone(),
+            b.principal.clone(),
+            b.access_fingerprint,
+            candidates,
+        )
+        .unwrap();
+    let access = AuthenticationSourceAccess::write(&epoch, &fixture.source).unwrap();
+    let before = fixture.audit.verify_owned(&access).unwrap();
+    drop(access);
+    drop(fixture.audit);
+
+    let startup = AuthenticationAudit::open_review_startup(
+        &path,
+        installation,
+        policy,
+        Redactor::new(vec![]),
+        &fixture.source,
+    )
+    .unwrap();
+    let error = startup
+        .append_incarnation(&epoch, &fixture.source, Uuid::new_v4(), 1)
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<AuthenticationAuditFailureV1>(),
+        Some(&AuthenticationAuditFailureV1::Capacity)
+    );
+    let audit = startup.retain(&epoch, &fixture.source).unwrap();
+    let access = AuthenticationSourceAccess::write(&epoch, &fixture.source).unwrap();
+    assert_eq!(audit.verify_owned(&access).unwrap(), before);
+    drop(access);
+    audit
+        .append_typed_owned(
+            &epoch,
+            &fixture.source,
+            result(
+                &initial,
+                pending.receipt,
+                b.principal,
+                AuthenticationOutcomeV1::Rejected,
+                AuthenticationReasonV1::NoMembership,
+            ),
+        )
+        .unwrap();
+    let access = AuthenticationSourceAccess::write(&epoch, &fixture.source).unwrap();
+    assert_eq!(
+        audit.verify_owned(&access).unwrap().records,
+        before.records + 1
+    );
+    assert_eq!(audit.format_version_owned(&access).unwrap(), 5);
+    drop(access);
+    drop(epoch);
+    drop(audit);
+
+    // Reopening under a brand-new owner while an unscoped terminal promise is pending
+    // must likewise refuse append_incarnation with Capacity without mutating SQLite.
+    let reopen_fixture = OwnedFixture::native(4);
+    let closure = reopen_fixture.source.closure().clone();
+    let reopen_path = closure.sources[0].storage_binding.path();
+    let reopen_installation = closure.installation_id;
+    let reopen_policy = reopen_fixture.audit.inner.policy.clone();
+    let b2 = binding();
+    let initial2 = AuthenticationRecordV1 {
+        principal: None,
+        ..intention(&b2, AuthenticationActionV1::SessionAdmission)
+    };
+    let candidates2 =
+        AuthenticationTenantCandidatesV1::from_verified_memberships(b2.principal.clone(), vec![])
+            .unwrap();
+    {
+        let epoch2 = reopen_fixture.owner.try_write_epoch().unwrap();
+        reopen_fixture
+            .audit
+            .begin_verified_initial_with_candidates_owned(
+                &epoch2,
+                &reopen_fixture.source,
+                initial2,
+                b2.principal,
+                b2.access_fingerprint,
+                candidates2,
+            )
+            .unwrap();
+    }
+    let observer = rusqlite::Connection::open_with_flags(
+        &reopen_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let before_reopen = observe_auth_cas(&observer);
+    let root = Directory::open_existing(reopen_fixture._temporary.path()).unwrap();
+    let manifest = root
+        .persistent_read("authority.json", 512 * 1024, &[])
+        .unwrap()
+        .unwrap();
+    let files = closure
+        .configuration
+        .files
+        .iter()
+        .map(|descriptor| {
+            let parent = Directory::open_existing(&descriptor.storage_binding.parent_path).unwrap();
+            (
+                descriptor.kind,
+                parent
+                    .persistent_read(&descriptor.storage_binding.file_name, 1_048_576, &[])
+                    .unwrap()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    let actual = HumanSourcesConfigurationV1::new(
+        closure.sources.clone(),
+        closure.configuration.clone(),
+        files,
+    )
+    .unwrap();
+    drop(reopen_fixture.audit);
+    drop(reopen_fixture.source);
+    drop(reopen_fixture.owner);
+    let new_owner = OwnedHumanSources::acquire(manifest, actual).unwrap();
+    let new_source = new_owner
+        .source_token(closure.sources[0].source_id)
+        .unwrap();
+    let new_epoch = new_owner.try_write_epoch().unwrap();
+    let new_startup = AuthenticationAudit::open_review_startup(
+        &reopen_path,
+        reopen_installation,
+        reopen_policy,
+        Redactor::new(vec![]),
+        &new_source,
+    )
+    .unwrap();
+    let reopen_err = new_startup
+        .append_incarnation(&new_epoch, &new_source, Uuid::new_v4(), 1)
+        .unwrap_err();
+    assert_eq!(
+        reopen_err.downcast_ref::<AuthenticationAuditFailureV1>(),
+        Some(&AuthenticationAuditFailureV1::Capacity)
+    );
+    assert_eq!(observe_auth_cas(&observer), before_reopen);
+}
+
 #[path = "tests/review_regressions.rs"]
 mod review_regressions;
 

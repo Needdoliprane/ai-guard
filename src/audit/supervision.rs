@@ -574,7 +574,7 @@ impl Replay {
             _ => Err(ControlFailure::InvalidRequest.into()),
         }
     }
-    fn terminal_for_arm(&self, _entry: &ArmEntry, helper_id: &str) -> Option<&HelperObservationV1> {
+    fn terminal_for_arm(&self, helper_id: &str) -> Option<&HelperObservationV1> {
         self.generic_terminals.get(helper_id)
     }
     fn import_verified(&self, parent: &WorkerV1) -> bool {
@@ -594,7 +594,7 @@ impl Replay {
                 continue;
             };
             found = true;
-            let Some(observation) = self.terminal_for_arm(entry, helper_id) else {
+            let Some(observation) = self.terminal_for_arm(helper_id) else {
                 return false;
             };
             if !terminal_helper(&observation.observation)
@@ -616,9 +616,6 @@ impl Replay {
             .ok_or(ControlFailure::NotFound)?;
         invalid(serde_json::to_value(given)? == serde_json::to_value(&entry.receipt)?)?;
         Ok(entry)
-    }
-    fn checked_manual_arm(&self, given: &ArmReceiptV1) -> anyhow::Result<&ArmEntry> {
-        self.checked_arm(given)
     }
     fn permission(
         &self,
@@ -659,7 +656,7 @@ impl Replay {
                         && manifest_digest == &parent.launch.workspace_manifest_digest,
                 )?;
                 let observation = self
-                    .terminal_for_arm(entry, import_helper_id)
+                    .terminal_for_arm(import_helper_id)
                     .ok_or(ControlFailure::Conflict)?;
                 invalid(
                     observation.operation_id == import_terminal.operation_id
@@ -919,7 +916,7 @@ impl Replay {
             }
             Input::WorkerClaim(request) => {
                 let parent = self.parent(workers, &request.worker_id)?;
-                let entry = self.checked_manual_arm(&request.arm_receipt)?;
+                let entry = self.checked_arm(&request.arm_receipt)?;
                 self.bound(parent, &entry.request.intent_hash)?;
                 request.validate_for_arm(&entry.request)?;
                 entry.request.validate_for_parent(parent)?;
@@ -1416,8 +1413,7 @@ impl Store {
     ) -> anyhow::Result<ArmResultV1> {
         let saved =
             self.persist_supervision_input(access, Input::Arm(Box::new(request.clone())), |tx| {
-                let _worker =
-                    load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
+                load_worker(tx, &request.worker_id)?.ok_or(ControlFailure::NotFound)?;
                 Ok(None)
             })?;
         let Input::Arm(arm) = &saved.record.input else {

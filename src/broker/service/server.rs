@@ -1228,7 +1228,7 @@ pub async fn serve_selected_owned(
         stopping: Arc::new(AtomicBool::new(false)),
         fenced: Arc::new(AtomicBool::new(recovery_only)),
     });
-    let _ = service.restore_stops().await;
+    service.restore_stops().await;
     let listener_root = if recovery_only {
         lease.listener_root_existing()?
     } else {
@@ -2826,14 +2826,6 @@ impl Service {
         jobs::require_profile(&job, profile)?;
         Ok(job)
     }
-    async fn load_generic_execution_job(
-        &self,
-        writer: &WriterClient,
-        operation: Uuid,
-        profile: &ControlProfileV1,
-    ) -> Result<AcceptedJobV1, BrokerErrorCodeV1> {
-        self.load_job(writer, operation, profile).await
-    }
     async fn abandon_before_claim(
         &self,
         request: AuthorizedRequest,
@@ -2957,9 +2949,7 @@ impl Service {
             jobs,
         } = request;
         check_ids(operation, command)?;
-        let durable = self
-            .load_generic_execution_job(&writer, operation, &profile)
-            .await?;
+        let durable = self.load_job(&writer, operation, &profile).await?;
         reject_event_command_reuse(&durable, command)?;
         self.reject_export_command_reuse(&durable, command).await?;
         if let Some(existing) = durable
@@ -2993,9 +2983,7 @@ impl Service {
         let identity = jobs.identity_gate().await?;
         let job = jobs.job(operation)?;
         let running = job.enter()?;
-        let durable = self
-            .load_generic_execution_job(&writer, operation, &profile)
-            .await?;
+        let durable = self.load_job(&writer, operation, &profile).await?;
         reject_event_command_reuse(&durable, command)?;
         self.reject_export_command_reuse(&durable, command).await?;
         let (actual, receipt) = jobs::review(&durable).ok_or(BrokerErrorCodeV1::Conflict)?;
@@ -3193,19 +3181,16 @@ impl Service {
             if let Some(result) = cancel_retry_tests::delivery(operation, cancel.current()) {
                 return result;
             }
-            let ordinary = async {
-                if let Some(enforcer) = &self.stop_enforcer {
-                    enforcer
-                        .deliver_projection(Arc::clone(&projection), cancel.current())
-                        .await
-                        .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)
-                } else {
-                    deliver_cancellation(self.full_enforcer()?, scope, &projection, cancel)
-                        .await
-                        .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)
-                }
-            };
-            ordinary.await
+            if let Some(enforcer) = &self.stop_enforcer {
+                enforcer
+                    .deliver_projection(Arc::clone(&projection), cancel.current())
+                    .await
+                    .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)
+            } else {
+                deliver_cancellation(self.full_enforcer()?, scope, &projection, cancel)
+                    .await
+                    .map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)
+            }
         }
         .await?;
         // Known native targets were attempted even when coverage was incomplete.
@@ -3229,14 +3214,11 @@ impl Service {
         } = request;
         self.require_starts().await?;
         check_ids(operation, command)?;
-        self.load_generic_execution_job(&writer, operation, &profile)
-            .await?;
+        self.load_job(&writer, operation, &profile).await?;
         let job = jobs.job(operation)?;
         let running = job.enter()?;
         let identity = jobs.identity_gate().await?;
-        let durable = self
-            .load_generic_execution_job(&writer, operation, &profile)
-            .await?;
+        let durable = self.load_job(&writer, operation, &profile).await?;
         self.reject_export_command_reuse(&durable, command).await?;
         if durable
             .broker_checkpoint_v3()
@@ -3325,14 +3307,11 @@ impl Service {
         } = request;
         self.require_starts().await?;
         check_ids(operation, command)?;
-        self.load_generic_execution_job(&writer, operation, &profile)
-            .await?;
+        self.load_job(&writer, operation, &profile).await?;
         let job = jobs.job(operation)?;
         let _running = job.enter()?;
         let identity = jobs.identity_gate().await?;
-        let durable = self
-            .load_generic_execution_job(&writer, operation, &profile)
-            .await?;
+        let durable = self.load_job(&writer, operation, &profile).await?;
         reject_event_command_reuse(&durable, command)?;
         if durable
             .broker_checkpoint_v3()
@@ -3400,8 +3379,7 @@ impl Service {
 
     /// No authentication backend is needed to retain a previously authorized
     /// stop. This phase never emits a decision, admission, claim, copy or start.
-    /// A returned generation identifies the STOP guardian's BeginRecovery ACK.
-    async fn restore_stops(&self) -> Option<u64> {
+    async fn restore_stops(&self) {
         let mut restored = 0_usize;
         if let Ok(ExecutionEnforcerV1::Legacy(client)) = self.full_enforcer() {
             // Only the actual spawning caller can hold this native-correlated
@@ -3422,7 +3400,7 @@ impl Service {
                     // No recovery reader/scan is opened on this genuine first
                     // installation. Later profile creation uses its normal
                     // durable writer; this never reopens a recovery gate.
-                    return None;
+                    return;
                 }
             }
             // Existing/cold is already fenced by its child constructor. A
@@ -3436,22 +3414,18 @@ impl Service {
                 eprintln!(
                     "broker recovery: Legacy native admission fence unavailable; new starts remain refused"
                 );
-                return None;
+                return;
             }
         }
-        let recovery_fence = match &self.stop_enforcer {
-            Some(stop) => match stop.begin_recovery().await {
-                Ok(generation) => Some(generation),
-                Err(_) => {
-                    self.fenced.store(true, Ordering::SeqCst);
-                    eprintln!(
-                        "broker recovery: native admission fence is unavailable; source transfer refused"
-                    );
-                    return None;
-                }
-            },
-            None => None,
-        };
+        if let Some(stop) = &self.stop_enforcer
+            && stop.begin_recovery().await.is_err()
+        {
+            self.fenced.store(true, Ordering::SeqCst);
+            eprintln!(
+                "broker recovery: native admission fence is unavailable; source transfer refused"
+            );
+            return;
+        }
         if !self.material.complete {
             self.fenced.store(true, Ordering::SeqCst);
             if let Some(stop) = &self.stop_enforcer {
@@ -3518,13 +3492,13 @@ impl Service {
             }
             // This explicitly restricted epoch cannot promote into Full.
             self.fenced.store(true, Ordering::SeqCst);
-            return recovery_fence;
+            return;
         }
         let status = match self.full_enforcer() {
             Ok(enforcer) => enforcer.status().await,
             Err(_) => {
                 self.fenced.store(true, Ordering::SeqCst);
-                return None;
+                return;
             }
         };
         match status {
@@ -3536,7 +3510,6 @@ impl Service {
                 );
             }
         }
-        None
     }
 
     async fn restore_profile(

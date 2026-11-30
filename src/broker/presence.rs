@@ -51,7 +51,6 @@ pub(crate) enum PresenceError {
     Clock,
     Protocol,
     Transport,
-    AdmissionOutcomeUnknown,
     Unavailable,
     Stopped,
     /// Closed owned-profile state. It never carries remote prose or a secret.
@@ -59,10 +58,7 @@ pub(crate) enum PresenceError {
 }
 impl PresenceError {
     pub(crate) fn fences_admission(self) -> bool {
-        matches!(
-            self,
-            Self::InvalidConfig | Self::UnsafeFilesystem | Self::AdmissionOutcomeUnknown
-        )
+        matches!(self, Self::InvalidConfig | Self::UnsafeFilesystem)
     }
 }
 impl fmt::Display for PresenceError {
@@ -80,9 +76,6 @@ impl fmt::Display for PresenceError {
             Self::Clock => "broker presence control clock requires operator reconciliation",
             Self::Protocol => "broker presence response failed validation",
             Self::Transport => "broker presence transport attempts were exhausted",
-            Self::AdmissionOutcomeUnknown => {
-                "named admission outcome is unknown; preserve and reconcile the exact request"
-            }
             Self::Unavailable => "broker presence is unavailable",
             Self::Stopped => "broker presence was stopped",
             Self::Owned(block) => return fmt::Display::fmt(block, f),

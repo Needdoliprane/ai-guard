@@ -1467,16 +1467,6 @@ impl Store {
         Ok(())
     }
     pub fn worker_operation(&self, id: &str) -> anyhow::Result<Option<MutationReceiptV1>> {
-        self.worker_operation_impl(id, None)
-    }
-    pub(crate) fn manual_admission_replay(&self, id: &str, session: &str) -> anyhow::Result<bool> {
-        Ok(self.worker_operation_impl(id, Some(session))?.is_some())
-    }
-    fn worker_operation_impl(
-        &self,
-        id: &str,
-        _manual_session: Option<&str>,
-    ) -> anyhow::Result<Option<MutationReceiptV1>> {
         uuid(id)?;
         let mut db = self
             .db
@@ -1487,6 +1477,9 @@ impl Store {
         let result = supervision::operation_receipt(&tx, id)?;
         self.commit_checked(tx)?;
         Ok(result)
+    }
+    pub(crate) fn manual_admission_replay(&self, id: &str, _session: &str) -> anyhow::Result<bool> {
+        Ok(self.worker_operation(id)?.is_some())
     }
     pub fn worker(&self, id: &str) -> anyhow::Result<Option<WorkerV1>> {
         uuid(id)?;

@@ -1025,7 +1025,31 @@ async fn inspection_never_publishes_unhealthy_busy_or_stale_observations() -> Re
             store.owned_control_busy_timeout_for_test()? == 713,
             "FULL timeout restoration"
         );
-        let (status, _, bytes) = raw(
+        // While disk-full persists, a second audited write still fails with
+        // SQLITE_FULL, keeps the store suspended, and mutates zero evidence.
+        let Err(second_full) = audited() else {
+            anyhow::bail!("repeated audited write under page cap must fail");
+        };
+        ensure!(
+            second_full.chain().any(|cause| matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(code, _))
+                    if code.code == rusqlite::ErrorCode::DiskFull
+                        && code.extended_code == rusqlite::ffi::SQLITE_FULL
+            )) && snapshot(&fixture)? == rollback
+                && !store.healthy()
+                && store.owned_control_busy_timeout_for_test()? == 713,
+            "repeated SQLITE_FULL leaked evidence or cleared suspension"
+        );
+        // SQLITE_FULL is a recoverable suspension (Wave 3-B V3): restoring
+        // capacity alone leaves the store suspended until a subsequent access
+        // completes full schema, metadata, hash-chain and control revalidation.
+        page_limit.restore()?;
+        ensure!(
+            !store.healthy(),
+            "fixture capacity restoration alone must not clear SQLITE_FULL suspension"
+        );
+        let (status, _, _) = raw(
             &server.origin,
             "POST",
             INSPECT,
@@ -1034,12 +1058,17 @@ async fn inspection_never_publishes_unhealthy_busy_or_stale_observations() -> Re
             json!({"version": 1, "selector": selector(None)}),
         )
         .await?;
-        ensure!(status == 503, "unhealthy inspection accepted");
-        no_report(&bytes)?;
-        page_limit.restore()?;
+        ensure!(
+            status == 200 && store.healthy() && store.owned_control_busy_timeout_for_test()? == 713,
+            "inspection did not recover cleanly after SQLITE_FULL capacity restoration"
+        );
+        // Permanent integrity latch refuses inspection fail-closed with 503 and
+        // never publishes a report or mutates durable evidence.
+        let before_latch = snapshot(&fixture)?;
+        store.latch_integrity_failure_for_test();
         ensure!(
             !store.healthy(),
-            "fixture capacity restoration cleared unhealthy latch"
+            "integrity latch must mark store unhealthy"
         );
         let (status, _, bytes) = raw(
             &server.origin,
@@ -1052,7 +1081,7 @@ async fn inspection_never_publishes_unhealthy_busy_or_stale_observations() -> Re
         .await?;
         ensure!(
             status == 503
-                && snapshot(&fixture)? == rollback
+                && snapshot(&fixture)? == before_latch
                 && store.owned_control_busy_timeout_for_test()? == 713,
             "latched refusal changed evidence"
         );

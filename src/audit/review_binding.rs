@@ -26,11 +26,6 @@ const PROVISION_KIND: &str = "control.review_binding.provisioned";
 const REVOKE_KIND: &str = "control.review_binding.revoked";
 pub(crate) const MAX_REVIEW_BINDING_RECORD_BYTES: usize = 120 * 1024;
 
-fn require_modern(db: &Connection) -> anyhow::Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    require_modern_format(version)
-}
-
 fn require_modern_format(version: i64) -> anyhow::Result<()> {
     if matches!(version, 14 | 15) {
         Ok(())
@@ -229,6 +224,7 @@ impl Projection {
 
     /// Replay Review binding markers already verified as audit chain links.
     /// The source and namespace come from the verified creation anchor.
+    #[cfg(all(test, feature = "mysql-storage"))]
     pub(crate) fn observe_for_source(
         &mut self,
         stored: &StoredEvent,
@@ -245,18 +241,6 @@ impl Projection {
                 && record.snapshot.binding.control_namespace_uuid == namespace.to_string(),
         )?;
         self.apply(&record, stored.seq, tenant)
-    }
-
-    pub(in crate::audit) fn snapshot_at_prefix(
-        &self,
-        id: &str,
-    ) -> Option<&ReviewBindingSnapshotV1> {
-        self.snapshots.get(id).map(|(snapshot, _)| snapshot)
-    }
-
-    #[cfg(feature = "mysql-storage")]
-    pub(crate) fn row_count(&self) -> usize {
-        self.snapshots.len()
     }
 
     fn apply(&mut self, record: &BindingRecordV1, seq: i64, tenant: &str) -> anyhow::Result<()> {
@@ -310,12 +294,6 @@ fn decode(event: &Event, tenant: &str) -> anyhow::Result<BindingRecordV1> {
     record.validate(tenant)?;
     require(event.id == record.change.operation_id() && event.kind == record.change.kind())?;
     Ok(record)
-}
-
-/// Strict descriptive dispatch for the parent control replay. Recognizing this
-/// closed marker never constructs a runner identity or source authority.
-pub(super) fn marker(event: &Event, tenant: &str) -> anyhow::Result<()> {
-    decode(event, tenant).map(|_| ())
 }
 
 fn record(stored: &StoredEvent, tenant: &str) -> anyhow::Result<BindingRecordV1> {

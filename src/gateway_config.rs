@@ -500,7 +500,7 @@ pub fn load_oidc(
             "Authentication capacity plan differs from the durable plan; preserve the audit and its configuration"
         ),
         _ => anyhow::bail!(
-            "Authentication audit migration required: stop all consumers and migrate one explicit version at a time with a new private backup; target4 requires version2 configuration with its capacity plan; never initialize a replacement audit"
+            "Authentication audit format does not match the OIDC configuration version (format 4 requires version 2 configuration with its capacity plan); preserve the existing ledger and never initialize a replacement over it"
         ),
     }
     held.revalidate()?;

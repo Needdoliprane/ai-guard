@@ -475,13 +475,6 @@ impl EnforcerClient {
 }
 
 impl Client {
-    pub(super) fn require_historical_legacy_registration(
-        &self,
-        _arm_id: &str,
-    ) -> EnforcerResult<()> {
-        Ok(())
-    }
-
     pub(super) fn legacy_observe_only(
         &self,
         registration: &RegistrationV1,

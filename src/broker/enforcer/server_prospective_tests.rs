@@ -1,7 +1,6 @@
 //! Software-only native regressions. Each parent owns one libtest child and
 //! private filesystem namespace. The unavailable-runtime cases have no
-//! executable; the named reconnect case uses the existing Rust runtime fixture.
-//! Native threads/contexts and IPC are real.
+//! executable; native threads/contexts and IPC are real.
 use super::*;
 use crate::broker::{clock::checked_deadline, discovery::load_endpoint};
 use crate::control::{

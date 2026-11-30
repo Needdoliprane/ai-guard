@@ -7,15 +7,19 @@
 //! prepare any new main inode exclusively before its first SQLite opener, and
 //! hold actual writer transactions/backup/migration evidence separately.
 
+#[cfg(test)]
 use super::{
     HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanAuthorityFailure,
-    HumanAuthorityMarkerReceiptV1, HumanConfigurationFileKindV1, HumanSourceDescriptorV1,
-    HumanSourceKindV1, HumanStorageProfileV1, OwnerFilesystemFailure, RetainedConfigurationFile,
-    RetainedParent, SourceStorageBindingV1, acquire_parent_lock, bound_entry, bound_source_entry,
+    HumanConfigurationFileKindV1, HumanSourceDescriptorV1, HumanSourceKindV1,
+    HumanStorageProfileV1, OwnerFilesystemFailure, RetainedConfigurationFile, RetainedParent,
+    SourceStorageBindingV1, acquire_parent_lock, bound_entry, bound_source_entry,
     check_open_deadline, manifest::valid_digest, open_bound_parent,
 };
+#[cfg(test)]
 use crate::control_fs::{Directory, PrivateEntryIdentity, PrivateFile};
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -26,17 +30,22 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(test)]
 use uuid::Uuid;
 
 /// Proposed offline owned broker identity lifecycle (decision D1). It opens
 /// no route, admits no credential at runtime and qualifies nothing.
 pub mod broker_identity;
 
+#[cfg(test)]
 const MAX_SOURCES_PER_VIEW: usize = 256;
+#[cfg(test)]
 const MAX_MAINTENANCE_PLAN_BYTES: usize = 512 * 1024;
+#[cfg(test)]
 const MAX_MAINTENANCE_OPEN_TIME: Duration = Duration::from_secs(10);
 
 /// Expected identity and format, not a SQLite observation or migration receipt.
+#[cfg(test)]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HumanMaintenanceSourceV1 {
@@ -49,6 +58,7 @@ pub(crate) struct HumanMaintenanceSourceV1 {
     pub required_format: u32,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HumanMaintenanceViewV1 {
@@ -57,6 +67,7 @@ pub(crate) struct HumanMaintenanceViewV1 {
 }
 
 /// Optional real *prior* active closure. Initial/legacy maintenance has none.
+#[cfg(test)]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HumanMaintenanceActiveManifestV1 {
@@ -66,6 +77,7 @@ pub(crate) struct HumanMaintenanceActiveManifestV1 {
     pub closure_digest: String,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HumanSourcesMaintenancePlanV1 {
@@ -83,37 +95,8 @@ pub(crate) struct HumanSourcesMaintenancePlanV1 {
     pub selected_source_id: Option<Uuid>,
 }
 
+#[cfg(test)]
 impl HumanSourcesMaintenancePlanV1 {
-    /// In-place maintenance of an adopted union: prior and target are both
-    /// the published active closure, which is also the retained prior active
-    /// manifest. No source format, binding or configuration changes.
-    pub(crate) fn in_place(
-        migration_id: Uuid,
-        closure: &HumanAuthorityClosureV1,
-        manifest_binding: SourceStorageBindingV1,
-        selected_source_id: Uuid,
-    ) -> Self {
-        let view = HumanMaintenanceViewV1 {
-            sources: closure.sources.iter().map(from_active_source).collect(),
-            configuration: closure.configuration.clone(),
-        };
-        Self {
-            version: 1,
-            migration_id,
-            installation_id: closure.installation_id,
-            prior: Some(view.clone()),
-            target: view,
-            prior_active_manifest: Some(HumanMaintenanceActiveManifestV1 {
-                storage_binding: manifest_binding,
-                closure_id: closure.closure_id,
-                closure_revision: closure.closure_revision,
-                closure_digest: closure.closure_digest.clone(),
-            }),
-            supported_storage_profile: closure.supported_storage_profile,
-            selected_source_id: Some(selected_source_id),
-        }
-    }
-
     fn from_bytes(bytes: &[u8]) -> Result<Self, HumanAuthorityFailure> {
         if bytes.is_empty() || bytes.len() > MAX_MAINTENANCE_PLAN_BYTES {
             return Err(HumanAuthorityFailure::InvalidManifest);
@@ -173,6 +156,7 @@ impl HumanSourcesMaintenancePlanV1 {
     }
 }
 
+#[cfg(test)]
 impl HumanMaintenanceViewV1 {
     fn validate(&self, installation: Uuid) -> Result<(), HumanAuthorityFailure> {
         if installation.is_nil()
@@ -231,6 +215,7 @@ impl HumanMaintenanceViewV1 {
     }
 }
 
+#[cfg(test)]
 fn same_logical_source(left: &HumanMaintenanceSourceV1, right: &HumanMaintenanceSourceV1) -> bool {
     left.source_id == right.source_id
         && left.kind == right.kind
@@ -239,6 +224,7 @@ fn same_logical_source(left: &HumanMaintenanceSourceV1, right: &HumanMaintenance
         && left.tenant_id == right.tenant_id
 }
 
+#[cfg(test)]
 pub(super) fn from_active_source(source: &HumanSourceDescriptorV1) -> HumanMaintenanceSourceV1 {
     // Copy expectations from the real retained old manifest; fabricate no receipt.
     HumanMaintenanceSourceV1 {
@@ -254,11 +240,13 @@ pub(super) fn from_active_source(source: &HumanSourceDescriptorV1) -> HumanMaint
 
 /// Independently resolved server configuration plus actual retained private
 /// files. Runtime loader input only; it has no Deserialize/plan conversion.
+#[cfg(test)]
 pub(crate) struct HumanMaintenanceResolvedViewV1 {
     view: HumanMaintenanceViewV1,
     files: BTreeMap<HumanConfigurationFileKindV1, PrivateFile>,
 }
 
+#[cfg(test)]
 impl HumanMaintenanceResolvedViewV1 {
     pub(crate) fn new(
         sources: Vec<HumanMaintenanceSourceV1>,
@@ -300,12 +288,14 @@ impl HumanMaintenanceResolvedViewV1 {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct HumanSourcesMaintenanceConfigurationV1 {
     prior: Option<HumanMaintenanceResolvedViewV1>,
     target: HumanMaintenanceResolvedViewV1,
     prior_active_manifest: Option<PrivateFile>,
 }
 
+#[cfg(test)]
 impl HumanSourcesMaintenanceConfigurationV1 {
     pub(crate) fn new(
         prior: Option<HumanMaintenanceResolvedViewV1>,
@@ -320,11 +310,13 @@ impl HumanSourcesMaintenanceConfigurationV1 {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct HumanSourcesMaintenanceGuard {
     owner: Arc<MaintenanceOwner>,
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct HumanMaintenanceSourceToken {
     owner: Arc<MaintenanceOwner>,
@@ -332,6 +324,7 @@ pub(crate) struct HumanMaintenanceSourceToken {
     identity: PrivateEntryIdentity,
 }
 
+#[cfg(test)]
 struct MaintenanceOwner {
     plan: HumanSourcesMaintenancePlanV1,
     sources: Vec<RetainedMaintenanceSource>,
@@ -343,28 +336,32 @@ struct MaintenanceOwner {
     invalid: AtomicBool,
 }
 
+#[cfg(test)]
 struct RetainedMaintenanceSource {
     descriptor: HumanMaintenanceSourceV1,
     parent: Directory,
     identity: PrivateEntryIdentity,
 }
 
+#[cfg(test)]
 struct RetainedDocument {
     file: PrivateFile,
     parent: Directory,
     identity: PrivateEntryIdentity,
 }
 
+#[cfg(test)]
 struct RetainedActiveManifest {
     file: RetainedConfigurationFile,
-    sources: Vec<HumanSourceDescriptorV1>,
 }
 
+#[cfg(test)]
 macro_rules! private_debug {
     ($($name:ty),+) => {$(impl fmt::Debug for $name {
         fn fmt(&self,f:&mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(concat!(stringify!($name),"(<retained private maintenance>)")) }
     })+};
 }
+#[cfg(test)]
 private_debug!(
     HumanMaintenanceResolvedViewV1,
     HumanSourcesMaintenanceConfigurationV1,
@@ -372,6 +369,7 @@ private_debug!(
     HumanMaintenanceSourceToken
 );
 
+#[cfg(test)]
 impl HumanSourcesMaintenanceGuard {
     /// Files must already be private and admitted by Root without opening any
     /// SQLite main/SHM inode as a configuration file. No main is created here.
@@ -510,7 +508,7 @@ impl HumanSourcesMaintenanceGuard {
             &actual.prior_active_manifest,
             prior_active_sources,
         ) {
-            (Some(expected), Some(file), Some(sources)) => {
+            (Some(expected), Some(file), Some(_sources)) => {
                 let parent = open_bound_parent(&expected.storage_binding)?;
                 let identity = bound_entry(&parent, &expected.storage_binding)?;
                 if protected.contains(&identity) || file.path() != expected.storage_binding.path() {
@@ -525,7 +523,6 @@ impl HumanSourcesMaintenanceGuard {
                         parent,
                         file: file.clone(),
                     },
-                    sources,
                 })
             }
             (None, None, None) => None,
@@ -589,6 +586,7 @@ impl HumanSourcesMaintenanceGuard {
     }
 }
 
+#[cfg(test)]
 impl HumanMaintenanceSourceToken {
     pub(crate) fn check(&self) -> Result<(), HumanAuthorityFailure> {
         self.owner.revalidate()?;
@@ -615,55 +613,12 @@ impl HumanMaintenanceSourceToken {
         &self.owner.sources[self.owner.targets[&self.source_id]].descriptor
     }
 
-    /// Expected receipt for this in-place source; the caller still checks the
-    /// live token and verifies the receipt against durable replay.
-    pub(crate) fn prior_active_anchor(
-        &self,
-        prior_format: u32,
-    ) -> Result<Option<&HumanAuthorityMarkerReceiptV1>, HumanAuthorityFailure> {
-        let Some(prior) = &self.owner.prior_active else {
-            return Ok(None);
-        };
-        let index = prior
-            .sources
-            .binary_search_by_key(&self.source_id, |source| source.source_id)
-            .map_err(|_| HumanAuthorityFailure::SourceMismatch)?;
-        let source = &prior.sources[index];
-        if source.required_format != prior_format
-            || source.storage_binding != self.descriptor().storage_binding
-        {
-            return Err(HumanAuthorityFailure::SourceMismatch);
-        }
-        Ok(Some(&source.authority_marker_receipt))
-    }
-
-    /// Active anchor of a source that this plan leaves unchanged in place:
-    /// the complete prior view equals the target view and the retained prior
-    /// active manifest lists the source at the same format and binding. Every
-    /// format-changing or initial plan returns `None`. Descriptive only; the
-    /// opener still compares the receipt with durable replay.
-    pub(crate) fn in_place_anchor(
-        &self,
-    ) -> Result<Option<&HumanAuthorityMarkerReceiptV1>, HumanAuthorityFailure> {
-        let plan = &self.owner.plan;
-        if plan.prior.as_ref() != Some(&plan.target) || self.owner.prior_active.is_none() {
-            return Ok(None);
-        }
-        self.prior_active_anchor(self.descriptor().required_format)
-    }
-
     pub(crate) fn migration_id(&self) -> Uuid {
         self.owner.plan.migration_id
     }
-
-    /// Descriptive plan binding. The caller still checks the live token.
-    pub(in crate::human_authority) fn retained_plan(
-        &self,
-    ) -> (&HumanSourcesMaintenancePlanV1, &str) {
-        (&self.owner.plan, self.owner.plan_file.file.digest())
-    }
 }
 
+#[cfg(test)]
 impl MaintenanceOwner {
     fn revalidate(&self) -> Result<(), HumanAuthorityFailure> {
         if self.invalid.load(Ordering::Acquire) {
