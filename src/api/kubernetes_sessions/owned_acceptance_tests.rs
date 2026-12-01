@@ -265,3 +265,138 @@ async fn owned_port_holds_quota_after_declared_exit_and_settles_one_attempt_exac
     assert_eq!(durable(&served.database).unwrap(), after);
     Ok(())
 }
+
+/// C12 K4 HTTP acceptance: exercises both newly wired owned HTTP endpoints
+/// (`POST .../abandonments` and `POST .../uncertain-resolutions`) end-to-end
+/// through the real `/control` gate and owned Store transactions.
+#[tokio::test]
+async fn owned_http_routes_close_before_effect_and_resolve_uncertain_create() -> anyhow::Result<()>
+{
+    use crate::control::kubernetes_session::{
+        KubernetesSessionReservationCloseReasonV2, KubernetesSessionReservationCloseV2,
+        KubernetesSessionReservationStateV2,
+        effects::{
+            KubernetesSessionEffectOutcomeV2, KubernetesSessionEffectResultV2,
+            KubernetesSessionUncertainResolutionKindV2, KubernetesSessionUncertainResolutionV2,
+        },
+    };
+    let served = serve().await?;
+    let client = &served.client;
+
+    // Case 1: 0-step owned reservation abandoned before effect releases quota.
+    let (intent1, _) = fixture::intent(served.installation, served.namespace, &served.broker)?;
+    client.reserve(&intent1).await.unwrap();
+    assert_eq!(durable(&served.database)?.1, 1);
+    let close = KubernetesSessionReservationCloseV2 {
+        version: 2,
+        operation_id: Uuid::new_v4().to_string(),
+        reservation_id: intent1.reservation_id().into(),
+        reservation_input_hash: intent1.input_hash(TENANT)?,
+        expected_revision: 1,
+        reason: KubernetesSessionReservationCloseReasonV2::PreparationAbandoned,
+    };
+    let closed = client.abandon(&intent1, &close).await.unwrap();
+    assert_eq!(
+        closed.snapshot.state.state,
+        KubernetesSessionReservationStateV2::ClosedBeforeEffect
+    );
+    assert!(!closed.snapshot.state.quota_held);
+    assert_eq!(durable(&served.database)?.1, 0, "abandon released quota");
+    // Exact replay returns the same receipt.
+    let replayed_close = client.abandon(&intent1, &close).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&replayed_close.receipt)?,
+        serde_json::to_value(&closed.receipt)?
+    );
+
+    // Case 2: Uncertain Create step cannot settle until resolved via POST .../uncertain-resolutions.
+    let intent2 = &served.intent;
+    client.reserve(intent2).await.unwrap();
+    client.confirm(intent2).await.unwrap();
+    let mut chain = Chain {
+        served: &served,
+        step: 0,
+    };
+    let claim_digest = KubernetesSessionClaimRequestV2::render(intent2, &storage())?
+        .target()
+        .request_sha256()
+        .to_owned();
+    let claim_req = KubernetesSessionEffectRequestV2 {
+        storage: Some(storage()),
+        ..chain.request(Subject::WorkspaceClaim, Action::Create, claim_digest)?
+    };
+    chain.applied(claim_req, CLAIM_UID).await?;
+
+    let (_, pod_digest) = effectful_request_bytes(intent2, SessionPodPurposeV2::Session)?;
+    let create_req = chain.request(Subject::SessionPod, Action::Create, pod_digest)?;
+    let create_ack = client.claim_effect(&create_req).await.unwrap();
+    assert_eq!(
+        create_ack.disposition,
+        KubernetesSessionEffectDispositionV2::EmitOnce
+    );
+    let uncertain_op_id = Uuid::new_v4().to_string();
+    let after_uncertain = client
+        .record_effect_result(&KubernetesSessionEffectResultV2 {
+            version: 1,
+            operation_id: uncertain_op_id.clone(),
+            reservation_id: intent2.reservation_id().into(),
+            step: create_req.step,
+            claim_operation_id: create_req.operation_id.clone(),
+            request_sha256: create_req.request_sha256.clone(),
+            outcome: KubernetesSessionEffectOutcomeV2::Uncertain {
+                http_status: Some(504),
+            },
+            observed_at: STAMP.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_uncertain.unresolved_uncertain_steps, 1);
+
+    // Abandon after effects exist must fail closed with Conflict.
+    let late_close = KubernetesSessionReservationCloseV2 {
+        version: 2,
+        operation_id: Uuid::new_v4().to_string(),
+        reservation_id: intent2.reservation_id().into(),
+        reservation_input_hash: intent2.input_hash(TENANT)?,
+        expected_revision: 1,
+        reason: KubernetesSessionReservationCloseReasonV2::PreparationAbandoned,
+    };
+    assert_eq!(
+        client.abandon(intent2, &late_close).await.unwrap_err(),
+        SessionControlErrorV2::Conflict
+    );
+
+    // Resolve uncertain Create over HTTP, then settle and verify quota returns to 0.
+    let resolution = KubernetesSessionUncertainResolutionV2 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        reservation_id: intent2.reservation_id().into(),
+        step: create_req.step,
+        uncertain_result_operation_id: uncertain_op_id,
+        resolution: KubernetesSessionUncertainResolutionKindV2::ObservedAbsent,
+        observed_at: "2026-11-21T19:01:00.000Z".into(),
+    };
+    let resolved = client.resolve_uncertain(&resolution).await.unwrap();
+    assert_eq!(resolved.unresolved_uncertain_steps, 0);
+    // Replay is idempotent.
+    assert_eq!(
+        client.resolve_uncertain(&resolution).await.unwrap(),
+        resolved
+    );
+
+    let settle = KubernetesSessionSettlementV2 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        reservation_id: intent2.reservation_id().into(),
+        reservation_input_hash: intent2.input_hash(TENANT)?,
+        expected_last_step: create_req.step,
+    };
+    let settled = client.settle(&settle).await.unwrap();
+    assert!(settled.settled);
+    assert_eq!(
+        durable(&served.database)?.1,
+        0,
+        "resolved uncertain create settled and released quota"
+    );
+    Ok(())
+}

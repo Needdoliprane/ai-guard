@@ -802,10 +802,7 @@ async fn owned_sources_require_the_unimplemented_native_broker_port_before_body(
         .await
         .unwrap();
     let value: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        value["error"]["code"],
-        "session_lifecycle_native17_unavailable"
-    );
+    assert_eq!(value["error"]["code"], "identity_unavailable");
 }
 
 async fn change_confirmation_nonce(

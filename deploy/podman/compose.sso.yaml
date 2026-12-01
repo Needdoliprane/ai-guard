@@ -1,4 +1,4 @@
-# Standalone opt-in SSO stack; do not merge with the legacy compose.yaml.
+# Standalone opt-in SSO stack; keep isolated from the local compose.yaml.
 # Prepare once from public stdin under --profile sso-prepare; normal up reopens.
 name: ai-guard-sso
 services:
@@ -30,7 +30,7 @@ services:
   gateway:
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
     pull_policy: never
-    command: ["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788", "--container-listen", "--human-source-mode", "legacy", "--tenants-file", "/data/installation/tenants.json", "--oidc-config", "/data/installation/oidc.json", "--policy", "/app/policies/default.json"]
+    command: ["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788", "--container-listen", "--human-source-mode", "owned_sources", "--tenants-file", "/data/installation/tenants.json", "--human-sources-manifest", "/data/installation/closure/manifest.json", "--human-control-config-revision", "1", "--human-oidc-mapping-revision", "1", "--oidc-config", "/data/installation/oidc.json", "--policy", "/app/policies/default.json"]
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -51,7 +51,7 @@ services:
   dashboard:
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
     pull_policy: never
-    command: ["dashboard", "--listen", "0.0.0.0:4000", "--container-listen", "--upstream", "http://gateway:8787", "--human-source-mode", "legacy", "--shared-tenants", "--oidc-web-origin", "http://127.0.0.1:4000", "--front-dir", "/app/front"]
+    command: ["dashboard", "--listen", "0.0.0.0:4000", "--container-listen", "--upstream", "http://gateway:8787", "--human-source-mode", "owned_sources", "--shared-tenants", "--oidc-web-origin", "http://127.0.0.1:4000", "--front-dir", "/app/front"]
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]

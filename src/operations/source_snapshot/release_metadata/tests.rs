@@ -1205,10 +1205,18 @@ fn provider_version_rule_is_the_intersection_with_the_worker_recipe() {
     check_before_install(&codex_check, r#""@openai/codex@$CODEX_VERSION""#);
     let claude_check = concat!(
         "/usr/local/bin/ai-guard-provider check-claude-image-profile ",
-        r#""$CLAUDE_CODE_VERSION" "$CLAUDE_ACTIVITY_PROFILE";"#,
+        r#""$CLAUDE_CODE_VERSION" "$CLAUDE_ACTIVITY_PROFILE""#,
     );
     check_before_install(
         claude_check,
+        r#""@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION""#,
+    );
+    let claude_semver_check = format!(
+        r#"&& printf '%s' "$CLAUDE_CODE_VERSION" | grep -Eq '{}';"#,
+        declared::RECIPE_VERSION_PATTERN
+    );
+    check_before_install(
+        &claude_semver_check,
         r#""@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION""#,
     );
     let facts = declared::read(CARGO_TOML, TOOLCHAIN, &repository_recipes());

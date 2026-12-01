@@ -334,16 +334,12 @@ pub(crate) fn resolved_oidc(
         prepared.file.version == 2 && mapping_revision > 0,
         "owned OIDC requires explicit mapping revision and version2 capacity configuration"
     );
-    let trust = prepared
-        .trust
-        .as_ref()
-        .context("owned OIDC requires an explicit retained public trust bundle")?;
-    let public = ResolvedHumanOidcPublicV1::from_retained_trust(
+    let public = ResolvedHumanOidcPublicV1::from_retained(
         &prepared.file.gateway,
         &prepared.file.authentication_audit.policy,
         prepared.file.authentication_audit.capacity_plan.as_ref(),
         mapping_revision,
-        trust,
+        prepared.trust.as_ref(),
     )?;
     prepared.held.revalidate()?;
     Ok(public)
@@ -504,10 +500,6 @@ pub(crate) fn resolve_owned_gateway_sources(
                     .filter(|revision| *revision > 0)
                     .context("explicit OIDC mapping closure revision required")?;
                 let public = resolved_oidc(&prepared, revision, &redactor)?;
-                let trust = prepared
-                    .trust
-                    .clone()
-                    .context("owned OIDC trust bundle required")?;
                 let capacity_tenants = public
                     .capacity_plan()
                     .tenants
@@ -526,7 +518,9 @@ pub(crate) fn resolve_owned_gateway_sources(
                     HumanConfigurationFileKindV1::OidcConfiguration,
                     prepared.held,
                 ));
-                files.push((HumanConfigurationFileKindV1::OidcTrustBundle, trust));
+                if let Some(trust) = prepared.trust {
+                    files.push((HumanConfigurationFileKindV1::OidcTrustBundle, trust));
+                }
                 let capacity_plan = public.capacity_plan().clone();
                 (
                     Some(public),
@@ -606,8 +600,8 @@ pub(crate) fn resolve_owned_gateway_sources(
                         (true, 16, None) => anyhow::bail!(
                             "SQLite16 requires explicit E2 limits for every tenant Store"
                         ),
-                        (false, 14 | 15, None) => {}
-                        (false, 14 | 15, Some(_)) => {
+                        (false, 15, None) => {}
+                        (false, 15, Some(_)) => {
                             anyhow::bail!("E2 limits require a SQLite16 tenant Store")
                         }
                         _ => anyhow::bail!(

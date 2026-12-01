@@ -666,10 +666,15 @@ async fn real_transition_and_claim_receipts_survive_both_public_budgets() {
         let mut released = released.clone();
         async move {
             let stream = async_stream::stream! {
-                yield Ok::<_, std::io::Error>(Bytes::from_static(b"held"));
+                yield Ok::<_, std::io::Error>(Bytes::from_static(b"he"));
                 while !*released.borrow_and_update() { if released.changed().await.is_err() { break; } }
+                yield Ok::<_, std::io::Error>(Bytes::from_static(b"ld"));
             };
-            axum::response::Response::new(Body::from_stream(stream))
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(axum::http::header::CONTENT_LENGTH, "4")
+                .body(Body::from_stream(stream))
+                .unwrap()
         }
     }))).await;
     let relay =
@@ -694,7 +699,7 @@ async fn real_transition_and_claim_receipts_survive_both_public_budgets() {
     .await;
     let mut uploads = tokio::task::JoinSet::new();
     let (reading, mut entered) = tokio::sync::mpsc::unbounded_channel();
-    for _ in 0..16 {
+    for index in 0..16 {
         let mut reading = Some(reading.clone());
         let stream = stream::poll_fn(move |_| {
             if let Some(reading) = reading.take() {
@@ -704,16 +709,22 @@ async fn real_transition_and_claim_receipts_survive_both_public_budgets() {
         });
         let relay = relay.clone();
         uploads.spawn(async move {
-            relay
-                .oneshot(
-                    Request::builder()
-                        .method(Method::POST)
-                        .uri("/api/v1/events")
-                        .body(Body::from_stream(stream))
-                        .unwrap(),
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/events")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer public-upload-slot-{index}"),
                 )
-                .await
-                .unwrap()
+                .body(Body::from_stream(stream))
+                .unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                std::net::SocketAddr::from((
+                    [127, 0, 10, 1 + (index / 4) as u8],
+                    40000 + index as u16,
+                )),
+            ));
+            relay.oneshot(request).await.unwrap()
         });
     }
     drop(reading);

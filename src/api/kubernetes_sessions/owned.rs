@@ -20,10 +20,12 @@ use crate::{
     },
     broker_registry::owned_supervision::OwnedSupervisionErrorCodeV2 as Code,
     control::kubernetes_session::{
+        KubernetesSessionReservationCloseReasonV2, KubernetesSessionReservationCloseV2,
         KubernetesSessionReservationFailureV2, KubernetesSessionReservationIntentV2,
         effects::{
             KubernetesSessionEffectRequestV2, KubernetesSessionEffectResultV2,
             KubernetesSessionSettlementV2, KubernetesSessionTerminalV2,
+            KubernetesSessionUncertainResolutionV2,
         },
         lifecycle::{
             MAX_RESPONSE_BYTES, SessionConfirmationRequestV2, SessionConfirmationResponseV2,
@@ -40,11 +42,16 @@ pub(super) fn routes() -> Router<GatewayState> {
         .route(Operation::Reserve.router_path(), post(reserve))
         .route(Operation::Observe.router_path(), get(observe))
         .route(Operation::Confirm.router_path(), post(confirm))
+        .route(Operation::Abandon.router_path(), post(abandon))
         .route(
             Operation::ClaimEffect.router_path(),
             post(claim_effect).get(effect_state),
         )
         .route(Operation::EffectResult.router_path(), post(effect_result))
+        .route(
+            Operation::ResolveUncertain.router_path(),
+            post(resolve_uncertain),
+        )
         .route(Operation::Terminal.router_path(), post(terminal))
         .route(Operation::Settle.router_path(), post(settle))
 }
@@ -488,6 +495,63 @@ async fn settle(request: Request) -> Response {
         Operation::Settle,
         |_| StatusCode::OK,
         move |store, scope, _| store.owned_settle_kubernetes_session(scope, &settlement),
+    )
+    .await
+}
+
+async fn abandon(request: Request) -> Response {
+    let json = json_content(&request);
+    let admitted = match admit(Operation::Abandon, request).await {
+        Ok(admitted) => admitted,
+        Err(response) => return *response,
+    };
+    let id = match reservation(&admitted) {
+        Ok(id) => id,
+        Err(response) => return *response,
+    };
+    let close: KubernetesSessionReservationCloseV2 = match input(&admitted, json) {
+        Ok(close) => close,
+        Err(response) => return *response,
+    };
+    if close.validate().is_err()
+        || close.reservation_id != id
+        || close.reason != KubernetesSessionReservationCloseReasonV2::PreparationAbandoned
+    {
+        return invalid().into_response();
+    }
+    serve(
+        admitted,
+        Operation::Abandon,
+        |_| StatusCode::OK,
+        move |store, scope, _| store.owned_close_kubernetes_session_before_effect(scope, &close),
+    )
+    .await
+}
+
+async fn resolve_uncertain(request: Request) -> Response {
+    let json = json_content(&request);
+    let admitted = match admit(Operation::ResolveUncertain, request).await {
+        Ok(admitted) => admitted,
+        Err(response) => return *response,
+    };
+    let id = match reservation(&admitted) {
+        Ok(id) => id,
+        Err(response) => return *response,
+    };
+    let resolution: KubernetesSessionUncertainResolutionV2 = match input(&admitted, json) {
+        Ok(resolution) => resolution,
+        Err(response) => return *response,
+    };
+    if resolution.validate().is_err() || resolution.reservation_id != id {
+        return invalid().into_response();
+    }
+    serve(
+        admitted,
+        Operation::ResolveUncertain,
+        |_| StatusCode::OK,
+        move |store, scope, _| {
+            store.owned_resolve_kubernetes_session_uncertain_create(scope, &resolution)
+        },
     )
     .await
 }

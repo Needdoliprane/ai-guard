@@ -1873,7 +1873,7 @@ impl GatewayState {
                 .ok_or_else(|| anyhow::anyhow!("owned OIDC requires Auth5"))?;
             let epoch = bundle.owner.try_read_epoch()?;
             let access = AuthenticationSourceAccess::read(&epoch, source)?;
-            let gateway = OidcGateway::new_owned(&public, &trust, audit, &access)?;
+            let gateway = OidcGateway::new_owned(&public, trust.as_ref(), audit, &access)?;
             epoch.check()?;
             Some(Arc::new(gateway))
         } else {
@@ -2146,6 +2146,10 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
         &["GET", "HEAD"],
     ),
     (
+        "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/abandonments",
+        &["POST"],
+    ),
+    (
         "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/confirmations",
         &["POST"],
     ),
@@ -2163,6 +2167,10 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/terminals",
+        &["POST"],
+    ),
+    (
+        "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/uncertain-resolutions",
         &["POST"],
     ),
     ("/api/v1/owned/brokers/launch-inbox", &["POST"]),

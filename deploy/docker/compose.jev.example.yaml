@@ -7,7 +7,7 @@ services:
       JEV_URL: ${JEV_URL:?Set an explicit HTTPS Jev endpoint}
       JEV_MODEL: ${JEV_MODEL:?Set an explicit supported model}
       JEV_API_KEY_FILE: /run/secrets/jev
-    secrets: [runner, viewer, jev]
+    secrets: [jev]
     networks: [control, jev_egress]
 networks:
   jev_egress:

@@ -873,11 +873,18 @@ mod tests {
         // neither consumes nor depends on this unrelated tenant's read slots.
         rejected_before_body_and_control_admitted(&app, StatusCode::UNAUTHORIZED).await;
         drop(source);
-        let shared: Vec<_> = (0..32)
+        // Saturating shared human Read slots never starves workload discovery
+        // on the isolated ControlAuth lane.
+        let shared_reads: Vec<_> = (0..32)
             .map(|_| state.io.admit(store_io::Lane::Read, false).unwrap())
             .collect();
+        rejected_before_body_and_control_admitted(&app, StatusCode::UNAUTHORIZED).await;
+        drop(shared_reads);
+        let shared_auth: Vec<_> = (0..16)
+            .map(|_| state.io.admit(store_io::Lane::ControlAuth, false).unwrap())
+            .collect();
         rejected_before_body_and_control_admitted(&app, StatusCode::TOO_MANY_REQUESTS).await;
-        drop(shared);
+        drop(shared_auth);
     }
 
     #[test]

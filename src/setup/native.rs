@@ -36,7 +36,7 @@ pub(super) fn selected(manifest: &SetupManifest) -> bool {
     manifest.version == 2
         && matches!(
             manifest.gateway.provider.transport,
-            OidcTransportModeV1::HttpsOnly
+            OidcTransportModeV1::HttpsOnly | OidcTransportModeV1::IsolatedDemoHttp { .. }
         )
 }
 
@@ -46,10 +46,16 @@ fn redactor(_material: &SecretMaterial) -> Redactor {
 
 pub(super) fn preflight(preparation: &Preparation, material: &SecretMaterial) -> Result<()> {
     let manifest = &preparation.manifest;
-    ensure!(
-        manifest.ca_bundle_pem.is_some(),
-        "V2 HTTPS setup requires an explicit public CA bundle in ca_bundle_pem"
-    );
+    match manifest.gateway.provider.transport {
+        OidcTransportModeV1::HttpsOnly => ensure!(
+            manifest.ca_bundle_pem.is_some(),
+            "V2 HTTPS setup requires an explicit public CA bundle in ca_bundle_pem"
+        ),
+        OidcTransportModeV1::IsolatedDemoHttp { .. } => ensure!(
+            manifest.ca_bundle_pem.is_none(),
+            "V2 isolated demo HTTP setup refuses a TLS CA bundle in ca_bundle_pem"
+        ),
+    }
     ensure!(
         selected(manifest) && manifest.tenants.len() < MAX_HUMAN_SOURCES,
         "invalid native OIDC source union"
@@ -152,19 +158,22 @@ fn check_output_sizes(preparation: &Preparation) -> Result<()> {
         3,
     )?);
     use HumanConfigurationFileKindV1::*;
-    let files = [
+    let mut file_specs = vec![
         (ControlConfiguration, "tenants.json"),
         (OidcConfiguration, "oidc.json"),
-        (OidcTrustBundle, "ca-bundle.pem"),
-    ]
-    .into_iter()
-    .map(|(kind, name)| {
-        Ok(HumanConfigurationFileV1 {
-            kind,
-            storage_binding: binding_size_bound(&root.join(name))?,
+    ];
+    if preparation.manifest.ca_bundle_pem.is_some() {
+        file_specs.push((OidcTrustBundle, "ca-bundle.pem"));
+    }
+    let files = file_specs
+        .into_iter()
+        .map(|(kind, name)| {
+            Ok(HumanConfigurationFileV1 {
+                kind,
+                storage_binding: binding_size_bound(&root.join(name))?,
+            })
         })
-    })
-    .collect::<Result<_>>()?;
+        .collect::<Result<_>>()?;
     let mut closure = serde_json::to_value(HumanAuthorityClosureV1 {
         version: 1,
         installation_id: preparation.installation_id,
@@ -241,12 +250,17 @@ fn write_configuration(root: &Directory, preparation: &Preparation) -> Result<()
         "tenants.json",
         &bytes(&installation::registry(preparation))?,
     )?;
-    let pem = preparation
-        .manifest
-        .ca_bundle_pem
-        .as_deref()
-        .context("native OIDC requires explicit public trust")?;
-    save(root, "ca-bundle.pem", pem.as_bytes())?;
+    if let Some(pem) = preparation.manifest.ca_bundle_pem.as_deref() {
+        save(root, "ca-bundle.pem", pem.as_bytes())?;
+    } else {
+        ensure!(
+            matches!(
+                preparation.manifest.gateway.provider.transport,
+                OidcTransportModeV1::IsolatedDemoHttp { .. }
+            ),
+            "native HTTPS OIDC requires explicit public trust"
+        );
+    }
     save(
         root,
         "oidc.json",
@@ -258,7 +272,7 @@ fn write_configuration(root: &Directory, preparation: &Preparation) -> Result<()
 struct Inputs {
     registry: PrivateFile,
     oidc: PrivateFile,
-    trust: PrivateFile,
+    trust: Option<PrivateFile>,
     public: ResolvedHumanControlPublicV1,
     redactor: Redactor,
 }
@@ -282,21 +296,20 @@ impl Inputs {
             "oidc.json",
             &bytes(&installation::oidc_configuration(preparation)?)?,
         )?;
-        let pem = manifest
-            .ca_bundle_pem
-            .as_deref()
-            .context("native OIDC trust missing")?;
-        let trust = exact_file(root, "ca-bundle.pem", pem.as_bytes())?;
+        let trust = match manifest.ca_bundle_pem.as_deref() {
+            Some(pem) => Some(exact_file(root, "ca-bundle.pem", pem.as_bytes())?),
+            None => None,
+        };
         let redactor = redactor(material);
         manifest
             .authentication_policy
             .validate_for_installation(preparation.installation_id, &redactor)?;
-        let oidc_public = ResolvedHumanOidcPublicV1::from_retained_trust(
+        let oidc_public = ResolvedHumanOidcPublicV1::from_retained(
             &manifest.gateway,
             &manifest.authentication_policy,
             manifest.capacity_plan.as_ref(),
             native.mapping_revision,
-            &trust,
+            trust.as_ref(),
         )?;
         let public = ResolvedHumanControlPublicV1::resolve(
             native.control_revision,
@@ -335,11 +348,14 @@ impl Inputs {
 
     fn files(&self) -> Vec<(HumanConfigurationFileKindV1, PrivateFile)> {
         use HumanConfigurationFileKindV1::*;
-        vec![
+        let mut files = vec![
             (ControlConfiguration, self.registry.clone()),
             (OidcConfiguration, self.oidc.clone()),
-            (OidcTrustBundle, self.trust.clone()),
-        ]
+        ];
+        if let Some(trust) = &self.trust {
+            files.push((OidcTrustBundle, trust.clone()));
+        }
+        files
     }
 
     fn configuration(&self, preparation: &Preparation) -> Result<HumanAuthorityConfigurationV1> {

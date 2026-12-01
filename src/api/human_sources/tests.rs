@@ -1182,14 +1182,53 @@ fn workload_discovery_retains_its_nonzero_source_index_without_neighbor_sql() {
         .unwrap()
         .source_id;
     let digest = [0x73; 32];
+    let unregistered_digest = [0x74; 32];
     {
         let source = bundle.owner.source_token(source_id).unwrap();
         let epoch = bundle.owner.try_write_epoch().unwrap();
         let access = HumanSourceAccess::write(&epoch, &source).unwrap();
-        bundle
-            .stores
-            .get(&source_id)
-            .unwrap()
+        let broker_id = uuid::Uuid::new_v4().to_string();
+        let incarnation_id = uuid::Uuid::new_v4().to_string();
+        let credential_id = uuid::Uuid::new_v4().to_string();
+        let not_after = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+        let store = bundle.stores.get(&source_id).unwrap();
+        store
+            .issue_workload_binding_scoped(
+                &access,
+                &crate::workload::WorkloadBindingIssueV1 {
+                    version: 1,
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    credential_id: credential_id.clone(),
+                    expected_revision: 0,
+                    subject: crate::workload::WorkloadSubjectV1::Broker {
+                        broker_id: broker_id.clone(),
+                        incarnation_id: incarnation_id.clone(),
+                    },
+                    sha256_digest: hex::encode(digest),
+                    expires_at: not_after.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .mutate_broker_grant_scoped(
+                &access,
+                &crate::broker_registry::BrokerGrantMutationV1 {
+                    version: 1,
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    broker_id,
+                    expected_revision: None,
+                    credential_id,
+                    incarnation_id,
+                    authorities: vec![crate::broker_registry::BrokerAuthorityV1 {
+                        authority_id: "docker:local".into(),
+                        runtime_kind: crate::broker_registry::BrokerRuntimeKindV1::Docker,
+                    }],
+                    lease_seconds: 60,
+                    not_after: not_after.clone(),
+                },
+            )
+            .unwrap();
+        store
             .issue_workload_binding_scoped(
                 &access,
                 &crate::workload::WorkloadBindingIssueV1 {
@@ -1201,8 +1240,8 @@ fn workload_discovery_retains_its_nonzero_source_index_without_neighbor_sql() {
                         broker_id: uuid::Uuid::new_v4().to_string(),
                         incarnation_id: uuid::Uuid::new_v4().to_string(),
                     },
-                    sha256_digest: hex::encode(digest),
-                    expires_at: (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339(),
+                    sha256_digest: hex::encode(unregistered_digest),
+                    expires_at: not_after,
                 },
             )
             .unwrap();
@@ -1240,6 +1279,10 @@ fn workload_discovery_retains_its_nonzero_source_index_without_neighbor_sql() {
         Some([Candidate::Workload(index)]) if *index == expected
     ));
     assert_eq!(owned.broker_source(&digest).unwrap(), expected);
+    assert_eq!(
+        owned.broker_source(&unregistered_digest),
+        Err(crate::broker_registry::owned_supervision::OwnedSupervisionErrorCodeV2::Forbidden)
+    );
     assert_eq!(owned.source(&digest).unwrap(), None);
     assert!(
         observers

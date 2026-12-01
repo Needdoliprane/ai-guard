@@ -1584,20 +1584,19 @@ fn registry_references_follow_the_gateway_reader() {
         fs::remove_file(directory.join("tenant-a/runner")).unwrap();
     });
 
-    // The gateway accepts what its token reader accepts, whatever the mode.
+    // The gateway enforces PrivateFile (0600, single link, effective UID) on secret files.
+    assert!(
+        private.2.listening(),
+        "the gateway starts with tokens of private mode 0600: {}",
+        private.2.describe()
+    );
     for (name, (_, _, gateway)) in [
-        ("private", &private),
         ("mode 0644", &group_readable),
         ("mode 0444", &projected),
         ("hard link", &hard_linked),
+        ("symbolic link", &linked),
+        ("removed", &removed),
     ] {
-        assert!(
-            gateway.listening(),
-            "the gateway starts with tokens of {name}: {}",
-            gateway.describe()
-        );
-    }
-    for (name, (_, _, gateway)) in [("symbolic link", &linked), ("removed", &removed)] {
         assert_gateway_refuses(
             gateway,
             "Impossible de lire le fichier de secret configuré",

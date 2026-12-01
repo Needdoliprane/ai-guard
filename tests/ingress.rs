@@ -270,11 +270,15 @@ async fn streams_sse_immediately_and_disconnect_releases_a_slot_and_upstream_bod
     let ingress = serve(ingress_router(&upstream.url).unwrap()).await;
     let client = client();
     let mut held = Vec::new();
-    for _ in 0..SSE_LIMIT {
+    for idx in 0..SSE_LIMIT {
         let mut response = tokio::time::timeout(
             Duration::from_secs(2),
             client
                 .get(format!("{}/stream", ingress.url))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer sse-tenant-{}", idx % 3),
+                )
                 .header("last-event-id", "27")
                 .send(),
         )
@@ -295,6 +299,7 @@ async fn streams_sse_immediately_and_disconnect_releases_a_slot_and_upstream_bod
     assert_eq!(
         client
             .get(format!("{}/stream", ingress.url))
+            .header(header::AUTHORIZATION, "Bearer sse-tenant-overflow")
             .send()
             .await
             .unwrap()
@@ -322,6 +327,10 @@ async fn streams_sse_immediately_and_disconnect_releases_a_slot_and_upstream_bod
     .unwrap();
     let mut replacement = client
         .get(format!("{}/stream", ingress.url))
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer sse-tenant-{}", (SSE_LIMIT - 1) % 3),
+        )
         .send()
         .await
         .unwrap();

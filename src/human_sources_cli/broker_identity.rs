@@ -449,7 +449,7 @@ mod native_cli_tests {
             fs::create_dir(dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
-        let backup = agentsandbox::operations::backup_owned_tenant_store(
+        let backup = crate::owned_enrollment_support::backup_owned_tenant_store(
             &database,
             &backups.join("tenant.sqlite"),
         )?;

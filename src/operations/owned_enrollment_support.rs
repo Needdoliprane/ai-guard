@@ -3,7 +3,7 @@
 //! then an enrollment request with one canonical UUID authority. It performs
 //! no enrollment itself and grants nothing; the maintenance entry verifies
 //! the backup again before its first mutation.
-use crate::{
+use agentsandbox::{
     broker_registry::BrokerRuntimeKindV1,
     human_authority::broker_identity::{
         BrokerEnrollmentRequestV1, BrokerIdentityBackupV1, BrokerSelectionV1,

@@ -240,14 +240,16 @@ impl HumanAuthorityConfigurationV1 {
             previous = Some(file.kind);
         }
         let mut required = BTreeSet::from([HumanConfigurationFileKindV1::ControlConfiguration]);
+        let mut allowed = required.clone();
         if let Some(oidc) = &self.oidc {
             if oidc.mapping_revision == 0 || !valid_digest(&oidc.public_config_digest) {
                 return Err(HumanAuthorityFailure::InvalidManifest);
             }
             required.insert(HumanConfigurationFileKindV1::OidcConfiguration);
-            required.insert(HumanConfigurationFileKindV1::OidcTrustBundle);
+            allowed.insert(HumanConfigurationFileKindV1::OidcConfiguration);
+            allowed.insert(HumanConfigurationFileKindV1::OidcTrustBundle);
         }
-        if kinds != required {
+        if !required.is_subset(&kinds) || !kinds.is_subset(&allowed) {
             return Err(HumanAuthorityFailure::InvalidManifest);
         }
         Ok(())

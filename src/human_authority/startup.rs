@@ -202,7 +202,7 @@ pub struct HumanOwnedStartupBundle {
         ),
     >,
     pub(crate) authentication: Option<AuthenticationAudit>,
-    pub(crate) gateway_oidc: Option<(ResolvedHumanOidcPublicV1, PrivateFile)>,
+    pub(crate) gateway_oidc: Option<(ResolvedHumanOidcPublicV1, Option<PrivateFile>)>,
     pub(crate) transferred: bool,
 }
 
@@ -231,16 +231,22 @@ impl HumanOwnedStartupBundle {
         let trust_binding = configuration
             .files
             .iter()
-            .find(|file| file.kind == HumanConfigurationFileKindV1::OidcTrustBundle)
-            .ok_or(HumanAuthorityFailure::ConfigurationMismatch)?;
-        let trust = self
-            .owner
-            .owner
-            .configuration_files
-            .iter()
-            .find(|held| held.binding == trust_binding.storage_binding)
-            .ok_or(HumanAuthorityFailure::ConfigurationMismatch)?;
-        self.gateway_oidc = Some((public, trust.file.clone()));
+            .find(|file| file.kind == HumanConfigurationFileKindV1::OidcTrustBundle);
+        let trust = match (public.requires_trust_bundle(), trust_binding) {
+            (true, Some(binding)) => {
+                let held = self
+                    .owner
+                    .owner
+                    .configuration_files
+                    .iter()
+                    .find(|held| held.binding == binding.storage_binding)
+                    .ok_or(HumanAuthorityFailure::ConfigurationMismatch)?;
+                Some(held.file.clone())
+            }
+            (false, None) => None,
+            _ => return Err(HumanAuthorityFailure::ConfigurationMismatch.into()),
+        };
+        self.gateway_oidc = Some((public, trust));
         Ok(self)
     }
 

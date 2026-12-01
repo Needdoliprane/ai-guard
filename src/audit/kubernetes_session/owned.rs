@@ -196,7 +196,6 @@ impl Store {
     /// has been claimed or recorded, releasing its tenant quota slot and
     /// restoring quiescence across restarts (C12). Refuses with `Conflict`
     /// whenever any effect row exists in `kubernetes_session_effects` (C11).
-    #[allow(dead_code)]
     pub(crate) fn owned_close_kubernetes_session_before_effect(
         &self,
         scope: &OwnedSessionScope<'_>,
@@ -228,7 +227,6 @@ impl Store {
     /// Audited resolution of a previously recorded `Uncertain` `Create` step on
     /// an owned Kubernetes session (C12), allowing subsequent settlement and
     /// quota release once object absence or presence is observed.
-    #[allow(dead_code)]
     pub(crate) fn owned_resolve_kubernetes_session_uncertain_create(
         &self,
         scope: &OwnedSessionScope<'_>,

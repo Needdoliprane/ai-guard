@@ -33,6 +33,9 @@ mod gateway_config;
 mod human_sources_cli;
 #[cfg(feature = "mysql-storage")]
 mod mysql_prepare_cli;
+#[cfg(all(test, unix))]
+#[path = "operations/owned_enrollment_support.rs"]
+mod owned_enrollment_support;
 
 #[derive(Parser)]
 #[command(

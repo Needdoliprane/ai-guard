@@ -261,17 +261,21 @@ async fn active_owners_preserve_both_slot_partitions_and_principal_four_without_
     }
     for index in 0..ANONYMOUS_WEB_START_SLOTS {
         reset_start_window(oidc);
+        let mut req = Request::post("/auth/oidc/start")
+            .header("content-type", "application/json")
+            .header("origin", "http://127.0.0.1:18100")
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "cors")
+            .header(header::USER_AGENT, format!("slots-web-{}", index % 5))
+            .body(Body::from(json!({"version":1}).to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 4, 1 + (index % 5) as u8],
+                44321,
+            ))));
         let response = gateway_router(fixture.state.clone())
-            .oneshot(
-                Request::post("/auth/oidc/start")
-                    .header("content-type", "application/json")
-                    .header("origin", "http://127.0.0.1:18100")
-                    .header("sec-fetch-site", "same-origin")
-                    .header("sec-fetch-mode", "cors")
-                    .header(header::USER_AGENT, format!("slots-web-{}", index % 5))
-                    .body(Body::from(json!({"version":1}).to_string()))
-                    .unwrap(),
-            )
+            .oneshot(req)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);

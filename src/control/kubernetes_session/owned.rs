@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 /// Gateway-root prefix after the control relay removed exactly `/control`.
 pub(crate) const OWNED_PREFIX: &str = "/api/v1/owned/brokers/kubernetes";
 
-/// Closed operation set of the owned Kubernetes session port. Same-incarnation
-/// abandonment and successor recovery are not part of this first tranche.
+/// Closed operation set of the owned Kubernetes session port, including
+/// same-incarnation pre-effect abandonment and audited uncertain-create resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OwnedKubernetesSessionOperationV2 {
@@ -23,9 +23,11 @@ pub(crate) enum OwnedKubernetesSessionOperationV2 {
     Reserve,
     Observe,
     Confirm,
+    Abandon,
     ClaimEffect,
     EffectState,
     EffectResult,
+    ResolveUncertain,
     Terminal,
     Settle,
 }
@@ -40,14 +42,16 @@ pub(crate) struct OwnedKubernetesSessionTargetV2 {
 
 impl OwnedKubernetesSessionOperationV2 {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Protocol,
         Self::Reserve,
         Self::Observe,
         Self::Confirm,
+        Self::Abandon,
         Self::ClaimEffect,
         Self::EffectState,
         Self::EffectResult,
+        Self::ResolveUncertain,
         Self::Terminal,
         Self::Settle,
     ];
@@ -57,8 +61,10 @@ impl OwnedKubernetesSessionOperationV2 {
             Self::Protocol | Self::Observe | Self::EffectState => "GET",
             Self::Reserve
             | Self::Confirm
+            | Self::Abandon
             | Self::ClaimEffect
             | Self::EffectResult
+            | Self::ResolveUncertain
             | Self::Terminal
             | Self::Settle => "POST",
         }
@@ -71,11 +77,15 @@ impl OwnedKubernetesSessionOperationV2 {
             Self::Reserve => "/owned/brokers/kubernetes/session-reservations",
             Self::Observe => "/owned/brokers/kubernetes/session-reservations/{id}",
             Self::Confirm => "/owned/brokers/kubernetes/session-reservations/{id}/confirmations",
+            Self::Abandon => "/owned/brokers/kubernetes/session-reservations/{id}/abandonments",
             Self::ClaimEffect | Self::EffectState => {
                 "/owned/brokers/kubernetes/session-reservations/{id}/effects"
             }
             Self::EffectResult => {
                 "/owned/brokers/kubernetes/session-reservations/{id}/effect-results"
+            }
+            Self::ResolveUncertain => {
+                "/owned/brokers/kubernetes/session-reservations/{id}/uncertain-resolutions"
             }
             Self::Terminal => "/owned/brokers/kubernetes/session-reservations/{id}/terminals",
             Self::Settle => "/owned/brokers/kubernetes/session-reservations/{id}/settlements",
@@ -92,7 +102,13 @@ impl OwnedKubernetesSessionOperationV2 {
     pub(crate) const fn mutating(self) -> bool {
         matches!(
             self,
-            Self::Reserve | Self::ClaimEffect | Self::EffectResult | Self::Terminal | Self::Settle
+            Self::Reserve
+                | Self::Abandon
+                | Self::ClaimEffect
+                | Self::EffectResult
+                | Self::ResolveUncertain
+                | Self::Terminal
+                | Self::Settle
         )
     }
 
@@ -102,8 +118,10 @@ impl OwnedKubernetesSessionOperationV2 {
             Self::Protocol | Self::Observe | Self::EffectState => 0,
             Self::Reserve
             | Self::Confirm
+            | Self::Abandon
             | Self::ClaimEffect
             | Self::EffectResult
+            | Self::ResolveUncertain
             | Self::Terminal
             | Self::Settle => MAX_REQUEST_BYTES,
         }
@@ -119,10 +137,14 @@ impl OwnedKubernetesSessionOperationV2 {
             ("POST", ["session-reservations"]) => (Self::Reserve, None),
             ("GET", ["session-reservations", id]) => (Self::Observe, Some(*id)),
             ("POST", ["session-reservations", id, "confirmations"]) => (Self::Confirm, Some(*id)),
+            ("POST", ["session-reservations", id, "abandonments"]) => (Self::Abandon, Some(*id)),
             ("POST", ["session-reservations", id, "effects"]) => (Self::ClaimEffect, Some(*id)),
             ("GET", ["session-reservations", id, "effects"]) => (Self::EffectState, Some(*id)),
             ("POST", ["session-reservations", id, "effect-results"]) => {
                 (Self::EffectResult, Some(*id))
+            }
+            ("POST", ["session-reservations", id, "uncertain-resolutions"]) => {
+                (Self::ResolveUncertain, Some(*id))
             }
             ("POST", ["session-reservations", id, "terminals"]) => (Self::Terminal, Some(*id)),
             ("POST", ["session-reservations", id, "settlements"]) => (Self::Settle, Some(*id)),
@@ -174,7 +196,7 @@ mod tests {
             format!("{OWNED_PREFIX}/session-reservations/{}", ID.to_uppercase()),
             format!("{OWNED_PREFIX}/session-reservations/00000000-0000-0000-0000-000000000000"),
             format!("{OWNED_PREFIX}/session-reservations/{ID}/"),
-            format!("{OWNED_PREFIX}/session-reservations/{ID}/abandonments"),
+            format!("{OWNED_PREFIX}/session-reservations/{ID}/unknown-member"),
             format!("{OWNED_PREFIX}/session-reservations/%7B{ID}%7D"),
             format!("{OWNED_PREFIX}/session-reservations/../{ID}"),
             format!("{OWNED_PREFIX}//session-reservations"),

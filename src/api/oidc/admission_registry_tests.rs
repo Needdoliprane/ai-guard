@@ -354,17 +354,21 @@ async fn anonymous_web_pressure(fixture: &Fixture) {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get("set-cookie").is_none());
+        let mut req = Request::post("/auth/oidc/start")
+            .header("content-type", "application/json")
+            .header("origin", "http://127.0.0.1:18100")
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "cors")
+            .header(header::USER_AGENT, format!("web-pressure-{}", index % 5))
+            .body(Body::from(json!({"version":1}).to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 5, 1 + (index % 5) as u8],
+                44321,
+            ))));
         let response = gateway_router(fixture.state.clone())
-            .oneshot(
-                Request::post("/auth/oidc/start")
-                    .header("content-type", "application/json")
-                    .header("origin", "http://127.0.0.1:18100")
-                    .header("sec-fetch-site", "same-origin")
-                    .header("sec-fetch-mode", "cors")
-                    .header(header::USER_AGENT, format!("web-pressure-{}", index % 5))
-                    .body(Body::from(json!({"version":1}).to_string()))
-                    .unwrap(),
-            )
+            .oneshot(req)
             .await
             .unwrap();
         assert_eq!(

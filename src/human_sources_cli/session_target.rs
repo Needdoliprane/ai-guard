@@ -177,7 +177,7 @@ mod tests {
             not_after: chrono::DateTime<chrono::Utc>,
         ) -> Result<()> {
             let (maintenance, backup, plans) = self.maintenance(label)?;
-            maintenance.enroll(agentsandbox::operations::owned_enrollment_request(
+            maintenance.enroll(crate::owned_enrollment_support::owned_enrollment_request(
                 TENANT,
                 broker_id,
                 runtime,
@@ -214,7 +214,7 @@ mod tests {
         )> {
             let backups = self.root.path().join(format!("backups-{label}"));
             private_directory(&backups)?;
-            let backup = agentsandbox::operations::backup_owned_tenant_store(
+            let backup = crate::owned_enrollment_support::backup_owned_tenant_store(
                 &self.database,
                 &backups.join("tenant.sqlite"),
             )?;

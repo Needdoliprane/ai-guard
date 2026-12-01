@@ -1540,14 +1540,18 @@ async fn disabled_automatic_prune_keeps_bodies_until_the_runner_prunes() {
     let (status, answer) = relay_send(&w.app, &w.token_a1, &fourth).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
 
-    // Releasing is idempotent: neither a replay nor a second prune of the same
-    // message credits capacity twice.
+    // Releasing is idempotent on replay, and a second distinct prune operation
+    // on an already-pruned message conflicts without crediting capacity twice.
     let (status, answer) = runner_prune(&w.app, &prune, &sent[0].operation_id).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["replayed"], true);
     let (status, answer) =
         runner_prune(&w.app, &Uuid::new_v4().to_string(), &sent[0].operation_id).await;
-    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        (status, code(&answer)),
+        (StatusCode::CONFLICT, "relay_conflict"),
+        "{answer}"
+    );
     assert_eq!(released(&path), 1);
     assert_eq!(retained(&path).0, 3);
     let (status, answer) = relay_send(&w.app, &w.token_a1, &message(&tasks, 60, "fifth")).await;

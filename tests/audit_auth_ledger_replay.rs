@@ -283,19 +283,21 @@ fn diagnostic_provider_requests(issuer: &ControlledIssuer) -> (usize, usize, usi
     )
 }
 
-/// The gateway paces anonymous native intents to `ANONYMOUS_STARTS` (8) per
-/// one-second `START_WINDOW` (src/api/oidc/gateway.rs). A scenario that needs
-/// more than eight anonymous intents must wait for a fresh window. This paces
-/// the test client like a real caller; it never relaxes the product's
+/// The gateway paces anonymous native intents to `ANONYMOUS_STARTS` (8 global)
+/// and `ANONYMOUS_BUCKET_STARTS` (4 per caller bucket) per one-second
+/// `START_WINDOW` (src/api/oidc/gateway.rs). A single-bucket scenario that
+/// needs more than four anonymous intents must wait for a fresh window. This
+/// paces the test client like a real caller; it never relaxes the product's
 /// anti-abuse boundary, nor any ledger/subject capacity assertion.
 async fn fresh_anonymous_start_window() {
     tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
 }
 
 async fn admit(router: &Router, token: &str) -> (StatusCode, Value) {
-    // Each burst stays within the gateway's anonymous start window; scenarios
-    // needing more than eight intents call fresh_anonymous_start_window().
-    // An unexpected setup refusal is not an authentication-ledger RED.
+    // Each single-bucket burst stays within the gateway's per-bucket anonymous
+    // start window; scenarios needing more than four intents call
+    // fresh_anonymous_start_window(). An unexpected setup refusal is not an
+    // authentication-ledger RED.
     let (status, intent) = post(
         router,
         "/auth/oidc/native-intent",
@@ -342,7 +344,11 @@ async fn refused_verified_proof_replay_preserves_shared_ledger_for_another_subje
     );
 
     let mut trace = Vec::new();
-    for _ in 0..7 {
+    for index in 0..7 {
+        if index == 3 {
+            // 1 initial + 3 replays consumed this caller bucket's 4 anonymous starts.
+            fresh_anonymous_start_window().await;
+        }
         let (status, body) = admit(router, &token).await;
         trace.push((
             status.as_u16(),
@@ -412,6 +418,10 @@ async fn fresh_tokens_for_one_refused_subject_cannot_spend_the_shared_ledger() {
     let after_first = f.audit.verify().unwrap().records;
     let mut refusals = Vec::new();
     for index in 0..7 {
+        if index == 3 {
+            // 1 initial + 3 fresh proofs consumed this caller bucket's 4 anonymous starts.
+            fresh_anonymous_start_window().await;
+        }
         let token = f.issuer.token(
             "cli-public",
             "unapproved",
@@ -526,6 +536,8 @@ async fn concurrent_refused_proof_is_reserved_once() {
     // With all four requests complete, retry each consumed intent using a new
     // nonce and the same proof. Every replay must now conflict without another
     // ledger write or provider fetch, including earlier capacity refusals.
+    // The 4 concurrent attempts above already consumed this caller bucket's 4 starts.
+    fresh_anonymous_start_window().await;
     for _ in 0..4 {
         let (status, body) = admit(&f.router, &token).await;
         assert_eq!(

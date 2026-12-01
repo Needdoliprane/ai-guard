@@ -361,7 +361,7 @@ impl OidcGateway {
 
     pub(super) fn new_owned(
         public: &crate::human_authority::ResolvedHumanOidcPublicV1,
-        trust: &crate::control_fs::PrivateFile,
+        trust: Option<&crate::control_fs::PrivateFile>,
         audit: &Arc<AuthenticationAudit>,
         access: &crate::audit::authentication::AuthenticationSourceAccess<'_>,
     ) -> anyhow::Result<Self> {
@@ -370,9 +370,8 @@ impl OidcGateway {
             .filter(|plan| plan == public.capacity_plan())
             .ok_or_else(|| anyhow::anyhow!("owned OIDC authentication capacity differs"))?;
         let (config, ca) = public.gateway_with_trust(trust)?;
-        let provider = Self::configured_provider(&config, Some(&ca))?;
-        let gateway =
-            Self::from_verified_plan(config, provider, audit.clone(), Some(ca), Some(plan))?;
+        let provider = Self::configured_provider(&config, ca.as_deref())?;
+        let gateway = Self::from_verified_plan(config, provider, audit.clone(), ca, Some(plan))?;
         // No session of a previous process is re-admitted: each one still
         // durably Active is owed its close before its tenant admits again.
         gateway::owe_startup_closes(&gateway, audit.active_sessions_owned(access)?);

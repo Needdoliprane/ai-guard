@@ -1,3 +1,6 @@
+#[cfg(test)]
+extern crate self as agentsandbox;
+
 pub mod activity_channel;
 pub mod adapters;
 pub mod api;

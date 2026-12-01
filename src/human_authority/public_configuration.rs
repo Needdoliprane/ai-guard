@@ -21,14 +21,17 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// The five public values covered by the V1 OIDC configuration fingerprint.
+/// The public values covered by the V1 OIDC configuration fingerprint.
+/// HTTPS providers carry a mandatory retained trust bundle SHA-256;
+/// opt-in `isolated_demo_http` loopback demo providers carry none.
 #[derive(Clone, Serialize)]
 pub struct ResolvedHumanOidcPublicV1 {
     gateway: OidcGatewayConfigV1,
     authentication_policy: AuthenticationAuditPolicyV1,
     capacity_plan: AuthenticationCapacityPlanV1,
     mapping_revision: u64,
-    trust_bundle_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust_bundle_sha256: Option<String>,
 }
 
 impl ResolvedHumanOidcPublicV1 {
@@ -44,7 +47,37 @@ impl ResolvedHumanOidcPublicV1 {
         mapping_revision: u64,
         trust: &PrivateFile,
     ) -> Result<Self> {
-        trust.revalidate()?;
+        Self::from_retained(
+            gateway,
+            authentication_policy,
+            capacity_plan,
+            mapping_revision,
+            Some(trust),
+        )
+    }
+
+    /// Resolve public OIDC configuration for either HTTPS (`Some(trust)` required)
+    /// or explicit `isolated_demo_http` (`None` required).
+    pub fn from_retained(
+        gateway: &OidcGatewayConfigV1,
+        authentication_policy: &AuthenticationAuditPolicyV1,
+        capacity_plan: Option<&AuthenticationCapacityPlanV1>,
+        mapping_revision: u64,
+        trust: Option<&PrivateFile>,
+    ) -> Result<Self> {
+        let trust_bundle_sha256 = match (&gateway.provider.transport, trust) {
+            (crate::oidc::OidcTransportModeV1::HttpsOnly, Some(file)) => {
+                file.revalidate()?;
+                Some(file.digest().to_owned())
+            }
+            (crate::oidc::OidcTransportModeV1::IsolatedDemoHttp { .. }, None) => None,
+            (crate::oidc::OidcTransportModeV1::HttpsOnly, None) => {
+                anyhow::bail!("owned HTTPS OIDC requires an explicit retained public trust bundle")
+            }
+            (crate::oidc::OidcTransportModeV1::IsolatedDemoHttp { .. }, Some(_)) => {
+                anyhow::bail!("isolated demo HTTP OIDC refuses a TLS trust bundle")
+            }
+        };
         let public = Self {
             gateway: gateway.clone(),
             authentication_policy: authentication_policy.clone(),
@@ -52,10 +85,14 @@ impl ResolvedHumanOidcPublicV1 {
                 .cloned()
                 .context("owned OIDC capacity plan required")?,
             mapping_revision,
-            trust_bundle_sha256: trust.digest().to_owned(),
+            trust_bundle_sha256,
         };
         public_oidc_digest_v1(&public)?;
         Ok(public)
+    }
+
+    pub fn requires_trust_bundle(&self) -> bool {
+        self.trust_bundle_sha256.is_some()
     }
 
     pub fn capacity_plan(&self) -> &AuthenticationCapacityPlanV1 {
@@ -68,17 +105,29 @@ impl ResolvedHumanOidcPublicV1 {
 
     pub(crate) fn gateway_with_trust(
         &self,
-        trust: &PrivateFile,
-    ) -> Result<(OidcGatewayConfigV1, String)> {
-        trust.revalidate()?;
-        ensure!(
-            trust.digest() == self.trust_bundle_sha256,
-            "owned OIDC trust bundle differs"
-        );
-        Ok((
-            self.gateway.clone(),
-            std::str::from_utf8(trust.bytes())?.to_owned(),
-        ))
+        trust: Option<&PrivateFile>,
+    ) -> Result<(OidcGatewayConfigV1, Option<String>)> {
+        match (
+            &self.gateway.provider.transport,
+            &self.trust_bundle_sha256,
+            trust,
+        ) {
+            (crate::oidc::OidcTransportModeV1::HttpsOnly, Some(expected), Some(file)) => {
+                file.revalidate()?;
+                ensure!(
+                    file.digest() == expected.as_str(),
+                    "owned OIDC trust bundle differs"
+                );
+                Ok((
+                    self.gateway.clone(),
+                    Some(std::str::from_utf8(file.bytes())?.to_owned()),
+                ))
+            }
+            (crate::oidc::OidcTransportModeV1::IsolatedDemoHttp { .. }, None, None) => {
+                Ok((self.gateway.clone(), None))
+            }
+            _ => anyhow::bail!("owned OIDC trust bundle differs from configured transport"),
+        }
     }
 }
 
@@ -278,13 +327,21 @@ pub fn canonical_public_json_v1(value: Value) -> Result<Vec<u8>> {
 pub fn public_oidc_digest_v1(input: &ResolvedHumanOidcPublicV1) -> Result<String> {
     input.gateway.validate()?;
     input.capacity_plan.validate()?;
+    let trust_valid = match (
+        &input.gateway.provider.transport,
+        &input.trust_bundle_sha256,
+    ) {
+        (crate::oidc::OidcTransportModeV1::HttpsOnly, Some(digest)) => {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }
+        (crate::oidc::OidcTransportModeV1::IsolatedDemoHttp { .. }, None) => true,
+        _ => false,
+    };
     ensure!(
-        input.mapping_revision > 0
-            && input.trust_bundle_sha256.len() == 64
-            && input
-                .trust_bundle_sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        input.mapping_revision > 0 && trust_valid,
         "invalid public OIDC configuration"
     );
     crate::control::content_hash(

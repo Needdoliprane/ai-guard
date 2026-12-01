@@ -364,7 +364,13 @@ fn recovery_helper_command(helper_root: &Path) -> Command {
     command
         .args(["__broker-enforcer", "--root"])
         .arg(helper_root)
-        .args(["--max-slots", "8", "--recovery-only"])
+        .args([
+            "--max-slots",
+            "8",
+            "--max-recovery-stop-owners",
+            "4",
+            "--recovery-only",
+        ])
         .env_clear()
         .current_dir("/")
         .stdin(Stdio::null())

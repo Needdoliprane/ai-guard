@@ -23,13 +23,16 @@ pub const HTTPS_ISSUER: &str = "https://login.example.invalid/realms/company";
 pub const PUBLIC_TEST_ROOT: &str = include_str!("fixtures/public-test-root.pem");
 /// The documented version 2 manifest with one tenant.
 pub const LOCAL_DEMO_MANIFEST: &str = include_str!("../../docs/setup/sso/examples/local-demo.json");
+const DEFAULT_POLICY: &str = include_str!("../../policies/default.json");
 
 /// One private parent directory for a whole scenario.
 pub struct Scenario {
     _guard: tempfile::TempDir,
+    _policy_guard: tempfile::TempDir,
     pub root: PathBuf,
     /// The children's working directory, inside the root.
     pub work: PathBuf,
+    policy_file: PathBuf,
 }
 
 /// One run of the real `ai-guard-diagnose`.
@@ -92,10 +95,19 @@ impl Scenario {
         let root = guard.path().canonicalize().unwrap();
         let work = root.join("work");
         private_dir(&work);
+        let policy_guard = super::private_tempdir();
+        let policy_file = policy_guard
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("default.json");
+        private_write(&policy_file, DEFAULT_POLICY);
         Self {
             _guard: guard,
+            _policy_guard: policy_guard,
             root,
             work,
+            policy_file,
         }
     }
 
@@ -306,7 +318,7 @@ impl Scenario {
                 "legacy",
                 "--policy",
             ])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"))
+            .arg(&self.policy_file)
             .arg("--tenants-file")
             .arg(tenants_file);
         if let Some(oidc_config) = oidc_config {

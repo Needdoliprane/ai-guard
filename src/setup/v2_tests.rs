@@ -1,12 +1,10 @@
 //! Real private preparation/reopen regressions; no IdP, provider or runtime.
 use super::*;
-#[path = "v2_contract_tests.rs"]
-mod contract_tests;
 use crate::audit::authentication::{
     AuthenticationAudit, AuthenticationCapacityPlanV1, AuthenticationCapacityV1,
     AuthenticationTenantCapacityV1,
 };
-use crate::setup::storage::{Preparation, SecretMaterial};
+use crate::setup::storage::Preparation;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 /// Private (0700) parent on the canonical temporary path: the control walk
@@ -129,89 +127,127 @@ fn v1_origin_and_replay_keep_their_exact_meaning() {
 }
 
 #[test]
-fn v2_bootstrap_retry_fault_cuts_preserve_binding_receipts_and_credentials() {
-    for cut in [
-        installation::AuthenticationFault::CreationBinding,
-        installation::AuthenticationFault::Bootstrap,
-        installation::AuthenticationFault::Origin,
-    ] {
+fn v2_wire_rejects_missing_plan_unknown_fields_and_version_mixing() {
+    for case in 0..4 {
         let root = parent();
-        let output = root.path().join("new");
-        installation::AUTHENTICATION_FAULT.with(|hook| hook.set(Some(cut)));
-        assert!(storage::prepare(manifest(), &output).is_err());
-        let stage = fs::read_dir(root.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.is_dir())
-            .unwrap();
-        let preparation: Preparation =
-            serde_json::from_slice(&fs::read(stage.join("preparation.json")).unwrap()).unwrap();
-        let secrets = fs::read(stage.join("secret-material.json")).unwrap();
-        let creation = fs::read(stage.join("authentication-creation.json")).unwrap();
-        let raw: SecretMaterial = serde_json::from_slice(&secrets).unwrap();
-        let identity = storage::NativeIdentity::entry(
-            &crate::control_fs::Directory::open_existing(&stage).unwrap(),
-            "authentication.sqlite",
-        )
-        .unwrap();
-        storage::resume(&stage).unwrap();
-        assert_eq!(
-            fs::read(output.join("secret-material.json")).unwrap(),
-            secrets
-        );
-        assert_eq!(
-            fs::read(output.join("authentication-creation.json")).unwrap(),
-            creation
-        );
-        let db = audit(&output, &preparation);
-        assert_eq!(db.format_version().unwrap(), 4);
-        let verified = db.verify().unwrap();
-        assert_eq!(verified.records, 2);
-        assert_eq!(
-            verified.namespace_id,
-            preparation.authentication_namespace_id.unwrap()
-        );
-        assert!(
-            storage::NativeIdentity::entry(
-                &crate::control_fs::Directory::open_existing(&output).unwrap(),
-                "authentication.sqlite"
-            )
-            .unwrap()
-                == identity
-        );
-        let origin: serde_json::Value =
-            serde_json::from_slice(&fs::read(output.join("authentication-origin.json")).unwrap())
-                .unwrap();
-        assert_eq!(origin["version"], 2);
-        assert_eq!(origin["bootstrap"]["sequence"], 2);
-        for tenant in raw.tenants {
-            assert_eq!(
-                fs::read_to_string(
-                    output
-                        .join("tenants")
-                        .join(&tenant.tenant_id)
-                        .join("runner")
-                )
-                .unwrap()
-                .trim(),
-                tenant.runner
-            );
-            assert_eq!(
-                fs::read_to_string(
-                    output
-                        .join("tenants")
-                        .join(&tenant.tenant_id)
-                        .join("viewer")
-                )
-                .unwrap()
-                .trim(),
-                tenant.viewer
-            );
+        let input_file = root.path().join("input.json");
+        let output = root.path().join("installation");
+        let mut value = serde_json::to_value(manifest()).unwrap();
+        match case {
+            0 => {
+                value.as_object_mut().unwrap().remove("capacity_plan");
+            }
+            1 => {
+                value["unexpected"] = true.into();
+            }
+            2 => {
+                value["version"] = 1.into();
+            }
+            _ => {
+                value["capacity_plan"]["unexpected"] = true.into();
+            }
         }
-        drop(db);
-        storage::resume(&output).unwrap();
-        assert_eq!(audit(&output, &preparation).verify().unwrap(), verified);
+        fs::write(&input_file, serde_json::to_vec(&value).unwrap()).unwrap();
+        fs::set_permissions(&input_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = entries(root.path());
+        assert!(
+            execute(SetupArgs {
+                command: SetupCommand::Prepare(PrepareArgs {
+                    input: input_file,
+                    output_dir: output.clone(),
+                    demo_defaults: false,
+                })
+            })
+            .is_err()
+        );
+        assert_eq!(entries(root.path()), before);
+        assert!(!output.exists());
     }
+}
+
+#[tokio::test]
+async fn v2_isolated_demo_http_prepares_native_owned_closure_without_legacy_tokens_or_ca() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let root = parent();
+    let output = root.path().join("demo-native");
+    let demo: SetupManifestV2 = serde_json::from_str(include_str!(
+        "../../docs/setup/sso/examples/local-demo.json"
+    ))
+    .unwrap();
+    let expected_issuer = demo.gateway.provider.issuer.clone();
+    let expected_origin = demo.gateway.web_origin.clone();
+
+    // An isolated_demo_http V2 manifest with a TLS CA bundle is refused before creation.
+    let mut bad = demo.clone();
+    bad.ca_bundle_pem =
+        Some(include_str!("../../tests/diagnose_support/fixtures/public-test-root.pem").to_owned());
+    assert!(storage::prepare(bad, &output).is_err());
+    assert!(!output.exists());
+
+    // Valid isolated_demo_http V2 produces a native owned closure (Store15 + Auth5),
+    // zero legacy runner/viewer tokens, and zero ca-bundle.pem.
+    storage::prepare(demo, &output).unwrap();
+    assert!(output.join("closure/manifest.json").is_file());
+    assert!(output.join("tenants.json").is_file());
+    assert!(output.join("oidc.json").is_file());
+    assert!(!output.join("ca-bundle.pem").exists());
+    assert!(!output.join("tenants/ai-guard-demo/runner").exists());
+    assert!(!output.join("tenants/ai-guard-demo/viewer").exists());
+
+    // Resume on the completed installation is idempotent.
+    storage::resume(&output).unwrap();
+
+    // Opening the prepared installation through the native owned gateway fixture serves live OIDC.
+    // Owned gateways intentionally refuse /auth/oidc/status and serve /auth/oidc/cli-profile.
+    let state = native::open_owned_gateway_fixture(&output).unwrap();
+    let router = crate::api::gateway_router(state);
+    let status_response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/auth/oidc/status")
+                .header("origin", &expected_origin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let profile_response = router
+        .oneshot(
+            Request::builder()
+                .uri("/auth/oidc/cli-profile")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(profile_response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &profile_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(body["enabled"], serde_json::Value::Bool(true));
+    assert_eq!(
+        body["provider"]["issuer"],
+        serde_json::Value::String(expected_issuer)
+    );
+    assert_eq!(
+        body["provider"]["transport"]["kind"],
+        serde_json::Value::String("isolated_demo_http".to_owned())
+    );
 }
 
 mod native_oidc {

@@ -589,20 +589,21 @@ async fn anonymous_start_flood_evicts_oldest_unverified_entry_and_admits_fresh_l
     let web_flood_count = ANONYMOUS_WEB_START_SLOTS + 5;
     for index in 0..web_flood_count {
         reset_start_window(oidc);
-        let response = router
-            .clone()
-            .oneshot(
-                Request::post("/auth/oidc/start")
-                    .header("content-type", "application/json")
-                    .header("origin", WEB_ORIGIN)
-                    .header("sec-fetch-site", "same-origin")
-                    .header("sec-fetch-mode", "cors")
-                    .header(header::USER_AGENT, format!("web-flood-{}", index % 5))
-                    .body(Body::from(json!({"version":1}).to_string()))
-                    .unwrap(),
-            )
-            .await
+        let mut start_req = Request::post("/auth/oidc/start")
+            .header("content-type", "application/json")
+            .header("origin", WEB_ORIGIN)
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "cors")
+            .header(header::USER_AGENT, format!("web-flood-{}", index % 5))
+            .body(Body::from(json!({"version":1}).to_string()))
             .unwrap();
+        start_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 1, 1 + (index % 5) as u8],
+                44321,
+            ))));
+        let response = router.clone().oneshot(start_req).await.unwrap();
         assert_eq!(
             response.status(),
             StatusCode::OK,
@@ -672,20 +673,21 @@ async fn anonymous_start_flood_evicts_oldest_unverified_entry_and_admits_fresh_l
 
     // A legitimate fresh web login completes end-to-end while web slots are at cap.
     reset_start_window(oidc);
-    let fresh_start = router
-        .clone()
-        .oneshot(
-            Request::post("/auth/oidc/start")
-                .header("content-type", "application/json")
-                .header("origin", WEB_ORIGIN)
-                .header("sec-fetch-site", "same-origin")
-                .header("sec-fetch-mode", "cors")
-                .header(header::USER_AGENT, "legitimate-web-client")
-                .body(Body::from(json!({"version":1}).to_string()))
-                .unwrap(),
-        )
-        .await
+    let mut fresh_req = Request::post("/auth/oidc/start")
+        .header("content-type", "application/json")
+        .header("origin", WEB_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "cors")
+        .header(header::USER_AGENT, "legitimate-web-client")
+        .body(Body::from(json!({"version":1}).to_string()))
         .unwrap();
+    fresh_req
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 2, 1],
+            44321,
+        ))));
+    let fresh_start = router.clone().oneshot(fresh_req).await.unwrap();
     assert_eq!(fresh_start.status(), StatusCode::OK);
     let fresh_cookie = fresh_start.headers()[header::SET_COOKIE]
         .to_str()
@@ -846,20 +848,18 @@ async fn anonymous_flood_never_evicts_authenticated_refresh_or_non_evictable_slo
         reset_start_window(oidc);
         let agent = format!("mixed-flood-{}", index % 10);
         if index % 2 == 0 {
-            let res = router
-                .clone()
-                .oneshot(
-                    Request::post("/auth/oidc/start")
-                        .header("content-type", "application/json")
-                        .header("origin", WEB_ORIGIN)
-                        .header("sec-fetch-site", "same-origin")
-                        .header("sec-fetch-mode", "cors")
-                        .header(header::USER_AGENT, &agent)
-                        .body(Body::from(json!({"version":1}).to_string()))
-                        .unwrap(),
-                )
-                .await
+            let mut web_req = Request::post("/auth/oidc/start")
+                .header("content-type", "application/json")
+                .header("origin", WEB_ORIGIN)
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "cors")
+                .header(header::USER_AGENT, &agent)
+                .body(Body::from(json!({"version":1}).to_string()))
                 .unwrap();
+            web_req.extensions_mut().insert(axum::extract::ConnectInfo(
+                std::net::SocketAddr::from(([127, 0, 3, 1 + (index % 10) as u8], 44321)),
+            ));
+            let res = router.clone().oneshot(web_req).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK);
         } else {
             let (st, _) =

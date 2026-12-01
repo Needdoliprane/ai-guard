@@ -586,7 +586,8 @@ async fn cli_rejects_backup_root_overlapping_configured_credential_directory_bef
             "synthetic-viewer-token-b-0123456789abcdef",
         ),
     ] {
-        std::fs::write(path, value).unwrap();
+        std::fs::write(&path, value).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     let registry = root.join("tenants.json");
     std::fs::write(
@@ -600,7 +601,10 @@ async fn cli_rejects_backup_root_overlapping_configured_credential_directory_bef
         }).to_string(),
     )
     .unwrap();
-    let policy = Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json");
+    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let policy = root.join("policy.json");
+    std::fs::write(&policy, include_str!("../policies/default.json")).unwrap();
+    std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let overlap_cases = vec![
         ("same-directory-a", secrets_a.clone()),

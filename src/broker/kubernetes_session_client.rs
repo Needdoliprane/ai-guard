@@ -372,10 +372,6 @@ impl SessionControlClientV2 {
         {
             return Err(SessionControlErrorV2::InvalidInput);
         }
-        if self.owned {
-            // Abandonment is not on the owned port yet: refuse before sending.
-            return Err(SessionControlErrorV2::Unavailable);
-        }
         let bytes = self.transport.request_bytes(close)?;
         let before = self.protocol().await?.identity;
         let (status, response): (_, KubernetesSessionReservationMutationResponseV2) = self
@@ -400,6 +396,30 @@ impl SessionControlClientV2 {
             return Err(SessionControlErrorV2::Protocol);
         }
         Ok(response)
+    }
+
+    /// Audited resolution of an `Uncertain` `Create` step on the owned port.
+    #[cfg(test)]
+    pub(crate) async fn resolve_uncertain(
+        &self,
+        resolution: &crate::control::kubernetes_session::effects::KubernetesSessionUncertainResolutionV2,
+    ) -> Result<crate::control::kubernetes_session::effects::KubernetesSessionEffectStateV2> {
+        resolution
+            .validate()
+            .map_err(|_| SessionControlErrorV2::InvalidInput)?;
+        if !self.owned {
+            return Err(SessionControlErrorV2::Unavailable);
+        }
+        self.effect_state_exchange(
+            &format!(
+                "{}/{}/uncertain-resolutions",
+                self.reservations(),
+                resolution.reservation_id
+            ),
+            &resolution.reservation_id,
+            resolution,
+        )
+        .await
     }
     /// Central claim of one exact effect request. `EmitOnce` comes back once;
     /// a replay of a lost answer returns the historical `ObserveOnly`.
