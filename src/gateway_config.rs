@@ -4,13 +4,15 @@ use agentsandbox::control::kubernetes_session::{
     KubernetesSessionControlRecoveryPolicyV2, KubernetesSessionRecoveryPolicyV2,
     KubernetesSessionReservationPolicyV2,
 };
+#[cfg(test)]
+use agentsandbox::diagnostics::gateway_files::read_tenant_registry_file;
 #[cfg(feature = "mysql-storage")]
 use agentsandbox::diagnostics::gateway_files::{
     MAX_REGISTRY_BYTES, MySqlAuthenticationFiles, MySqlOwnedSourceFiles, MySqlStorageFiles,
     TenantRegistryFiles, TenantStorageFiles,
 };
 use agentsandbox::diagnostics::gateway_files::{
-    SelectedTenantStorage, decode_tenant_registry, read_tenant_registry_file, storage_for_gateway,
+    SelectedTenantStorage, decode_tenant_registry, storage_for_gateway,
 };
 #[cfg(feature = "mysql-storage")]
 use agentsandbox::mysql_storage::MysqlOwnedPreparationRequest;
@@ -30,7 +32,9 @@ use std::{
 /// 29 November).
 #[derive(Clone)]
 pub struct TechnicalTokens {
+    #[cfg(test)]
     pub runner_token_file: PathBuf,
+    #[cfg(test)]
     pub viewer_token_file: PathBuf,
     pub runner_token: String,
     pub viewer_token: String,
@@ -80,6 +84,7 @@ pub struct ConfiguredTenant {
 
 /// Refusal of an operation that needs the runner/viewer credentials of an
 /// owned MySQL tenant, which has none.
+#[cfg(test)]
 pub const NO_TECHNICAL_CREDENTIALS: &str =
     "This operation uses the tenant's runner/viewer credentials; an owned MySQL tenant has none";
 
@@ -90,22 +95,6 @@ impl ConfiguredTenant {
     pub fn technical(&self) -> Result<&TechnicalTokens> {
         self.technical.as_ref().context(NO_TECHNICAL_CREDENTIALS)
     }
-}
-
-/// The runner/viewer secrets of the tenants that still have them, for the
-/// redaction dictionary and the credential separation checks. An owned MySQL
-/// tenant contributes none.
-pub fn technical_secrets(tenants: &[ConfiguredTenant]) -> Vec<String> {
-    tenants
-        .iter()
-        .flat_map(|tenant| tenant.technical.iter())
-        .flat_map(|technical| {
-            [
-                technical.runner_token.clone(),
-                technical.viewer_token.clone(),
-            ]
-        })
-        .collect()
 }
 
 /// The tenant's selected audit backend with its private material, already read.
@@ -391,6 +380,7 @@ pub(crate) struct PreparedOidcFile {
     pub(crate) held: agentsandbox::control_fs::PrivateFile,
     pub(crate) file: OidcFile,
     pub(crate) audit_path: PathBuf,
+    #[cfg(test)]
     pub(crate) ca_bundle_pem: Option<String>,
     pub(crate) trust: Option<agentsandbox::control_fs::PrivateFile>,
 }
@@ -441,7 +431,7 @@ pub(crate) fn prepare_oidc_from_retained(
         .as_ref()
         .map(|path| load_ca(&resolve(path.clone())?))
         .transpose()?;
-    let ca_bundle_pem = trust
+    let _ca_bundle_pem = trust
         .as_ref()
         .map(|ca| -> Result<String> {
             let pem =
@@ -460,12 +450,14 @@ pub(crate) fn prepare_oidc_from_retained(
         held,
         file,
         audit_path,
-        ca_bundle_pem,
+        #[cfg(test)]
+        ca_bundle_pem: _ca_bundle_pem,
         trust,
     })
 }
 
 /// A separate explicit operator file. Existing tenant registry format stays closed.
+#[cfg(test)]
 pub fn load_oidc(
     path: &Path,
     initialize_new: bool,
@@ -518,6 +510,7 @@ pub fn load_oidc(
     agentsandbox::api::OidcGateway::new(file.gateway, std::sync::Arc::new(audit), ca_bundle_pem)
 }
 
+#[cfg(test)]
 pub fn load(path: &Path) -> Result<Vec<ConfiguredTenant>> {
     let bytes = read_tenant_registry_file(path)?;
     load_registry_bytes(path, &bytes, false, crate::read_token)
@@ -824,7 +817,9 @@ fn load_registry_bytes(
                     );
                 }
                 Some(TechnicalTokens {
+                    #[cfg(test)]
                     runner_token_file,
+                    #[cfg(test)]
                     viewer_token_file,
                     runner_token,
                     viewer_token,

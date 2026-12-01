@@ -77,46 +77,40 @@ async fn finish(mut child: Child) -> std::process::Output {
 #[tokio::test]
 async fn invalid_later_workload_policy_creates_no_database_or_backup_directory() {
     let directory = support::private_tempdir();
-    let root = directory.path();
-    let credentials = root.join("credentials");
-    std::fs::create_dir(&credentials).unwrap();
-    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for (name, token) in [
-        ("runner-a", "a"),
-        ("viewer-a", "b"),
-        ("runner-b", "c"),
-        ("viewer-b", "d"),
-    ] {
-        write(&credentials.join(name), token.repeat(48));
-    }
+    let root = directory.path().canonicalize().unwrap();
     let good = workload();
     let mut bad = good.clone();
     bad.tenant.events = 41;
     let a = root.join("a.sqlite");
     let b = root.join("b.sqlite");
-    let backups = root.join("backups");
+    let manifest = root.join("missing-manifest.json");
     let registry = root.join("tenants.json");
     let decisions = root.join("decisions.json");
-    write(&registry,serde_json::to_vec(&json!({"version":1,"tenants":[
-        {"tenant_id":"tenant-a","data":a,"runner_token_file":credentials.join("runner-a"),"viewer_token_file":credentials.join("viewer-a"),"workload_audit_policy":good},
-        {"tenant_id":"tenant-b","data":b,"runner_token_file":credentials.join("runner-b"),"viewer_token_file":credentials.join("viewer-b"),"workload_audit_policy":bad}
-    ]})).unwrap());
+    write(
+        &registry,
+        serde_json::to_vec(&json!({"version":1,"tenants":[
+            {"tenant_id":"tenant-a","data":a,"workload_audit_policy":good},
+            {"tenant_id":"tenant-b","data":b,"workload_audit_policy":bad}
+        ]}))
+        .unwrap(),
+    );
     write(&decisions, serde_json::to_vec(&Policy::default()).unwrap());
-    let mut gateway = command(root);
+    let mut gateway = command(&root);
     gateway
         .args([
             "gateway",
             "--listen",
             "127.0.0.1:0",
             "--human-source-mode",
-            "legacy",
+            "owned_sources",
             "--max-events",
             "64",
             "--tenants-file",
         ])
         .arg(&registry)
-        .arg("--initialize-supervised-stores")
-        .arg(&backups)
+        .arg("--human-sources-manifest")
+        .arg(&manifest)
+        .args(["--human-control-config-revision", "1"])
         .arg("--policy")
         .arg(&decisions);
     let output = finish(gateway.spawn().unwrap()).await;
@@ -126,10 +120,7 @@ async fn invalid_later_workload_policy_creates_no_database_or_backup_directory()
         stderr.contains("workload audit policy must preserve"),
         "{stderr}"
     );
-    assert!(!a.exists() && !b.exists() && !backups.exists());
-    for token in ["a", "b", "c", "d"] {
-        assert!(!stderr.contains(&token.repeat(48)));
-    }
+    assert!(!a.exists() && !b.exists() && !manifest.exists());
 }
 
 #[tokio::test]

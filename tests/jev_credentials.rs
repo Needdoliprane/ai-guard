@@ -28,8 +28,8 @@ struct GatewayFixture {
     databases: Vec<PathBuf>,
 }
 
-fn gateway_fixture(reused_role: Option<&str>) -> GatewayFixture {
-    let mut fixture = gateway_control_fixture(reused_role);
+fn gateway_fixture() -> GatewayFixture {
+    let mut fixture = gateway_control_fixture();
     add_typesafe_options(&mut fixture.command, fixture.provider.local_addr().unwrap());
     fixture
 }
@@ -45,49 +45,76 @@ fn add_typesafe_options(command: &mut Command, address: SocketAddr) {
     ]);
 }
 
-fn gateway_control_fixture(reused_role: Option<&str>) -> GatewayFixture {
+fn gateway_control_fixture() -> GatewayFixture {
     let directory = support::private_tempdir();
+    let root = directory.path().canonicalize().unwrap();
     let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     provider.set_nonblocking(true).unwrap();
-    let mut credentials = Vec::new();
-    let mut tenants = Vec::new();
-    let mut databases = Vec::new();
+    let installation_dir = root.join("installation");
+    let init = std::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "human-sources",
+            "initialize-native",
+            "--tenant-id",
+            "tenant-a",
+            "--initial-operator-name",
+            "Fixture Operator",
+            "--initial-operator-organization",
+            "fixture",
+            "--output-dir",
+        ])
+        .arg(&installation_dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn human-sources initialize-native");
+    assert!(
+        init.status.success(),
+        "native init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let installed: serde_json::Value = serde_json::from_slice(&init.stdout).unwrap();
+    let tenants_file = installed["tenants_file"].as_str().unwrap().to_owned();
+    let manifest = installed["human_sources_manifest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let revision = installed["human_control_config_revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let operator_cred = std::fs::read_to_string(
+        installed["initial_operator"]["credential_file"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let key = format!("fixture-jev-distinct-{}", "j".repeat(40));
     use std::os::unix::fs::PermissionsExt;
-    for tenant in ['a', 'b'] {
-        for role in ["runner", "viewer"] {
-            let value = format!("fixture-tenant-{tenant}-{role}-{}", "x".repeat(40));
-            let path = directory.path().join(format!("{tenant}-{role}"));
-            std::fs::write(&path, &value).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            credentials.push(value);
-        }
-        databases.push(directory.path().join(format!("{tenant}.sqlite")));
-        tenants.push(json!({
-            "tenant_id": format!("tenant-{tenant}"),
-            "data": format!("{tenant}.sqlite"),
-            "runner_token_file": format!("{tenant}-runner"),
-            "viewer_token_file": format!("{tenant}-viewer")
-        }));
-    }
-    let key = if let Some(role) = reused_role {
-        std::fs::read_to_string(directory.path().join(format!("b-{role}"))).unwrap()
-    } else {
-        format!("fixture-jev-distinct-{}", "j".repeat(40))
-    };
-    let jev_path = directory.path().join("jev");
+    let jev_path = root.join("jev");
     std::fs::write(&jev_path, &key).unwrap();
     std::fs::set_permissions(&jev_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    credentials.push(key);
+    let credentials = vec![operator_cred, key];
+    let databases = vec![installation_dir.join("events.sqlite")];
     let mut command = Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
     command
         .env_clear()
-        .current_dir(directory.path())
+        .current_dir(&root)
         .args([
             "gateway",
             "--listen",
             "127.0.0.1:0",
             "--human-source-mode",
-            "legacy",
+            "owned_sources",
+            "--tenants-file",
+            &tenants_file,
+            "--human-sources-manifest",
+            &manifest,
+            "--human-control-config-revision",
+            &revision,
             "--policy",
         ])
         .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"))
@@ -96,12 +123,6 @@ fn gateway_control_fixture(reused_role: Option<&str>) -> GatewayFixture {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    std::fs::write(
-        directory.path().join("tenants.json"),
-        json!({"version": 1, "tenants": tenants}).to_string(),
-    )
-    .unwrap();
-    command.args(["--tenants-file", "tenants.json"]);
     GatewayFixture {
         _directory: directory,
         provider,
@@ -124,55 +145,15 @@ fn assert_no_provider_contact(provider: &std::net::TcpListener) {
     );
 }
 
-async fn assert_reuse_rejected(role: &str) {
-    let mut fixture = gateway_fixture(Some(role));
-    let mut child = fixture.command.spawn().unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
-    let mut diagnostic = String::new();
-    tokio::time::timeout(Duration::from_secs(10), stderr.read_line(&mut diagnostic))
-        .await
-        .unwrap()
-        .unwrap();
-    let served = diagnostic.starts_with("Gateway ");
-    if served {
-        child.start_kill().unwrap();
-    }
-    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
-        .await
-        .unwrap()
-        .unwrap();
-    stderr.read_to_string(&mut diagnostic).await.unwrap();
-    diagnostic.push_str(&String::from_utf8_lossy(&output.stdout));
-    assert_no_credentials(&diagnostic, &fixture.credentials);
-    assert_no_provider_contact(&fixture.provider);
-    assert!(!served, "gateway served with Jev/control credential reuse");
-    assert!(!output.status.success());
-    assert!(diagnostic.contains("Jev") && diagnostic.contains("distinct"));
-    assert!(
-        fixture.databases.iter().all(|path| !path.exists()),
-        "rejected credentials must not initialize tenant databases"
-    );
-}
-
-#[tokio::test]
-async fn registry_gateway_refuses_jev_runner_reuse_from_the_second_tenant() {
-    assert_reuse_rejected("runner").await;
-}
-
-#[tokio::test]
-async fn registry_gateway_refuses_jev_viewer_reuse_from_the_second_tenant() {
-    assert_reuse_rejected("viewer").await;
-}
-
 #[tokio::test]
 async fn distinct_jev_key_allows_gateway_startup_without_contacting_the_provider() {
-    assert_gateway_starts_without_provider_contact(gateway_fixture(None)).await;
+    assert_gateway_starts_without_provider_contact(gateway_fixture()).await;
 }
 
 #[tokio::test]
 async fn explicit_local_jev_rejects_typesafe_options_before_database_or_provider_contact() {
     let local_fixture = || {
-        let mut fixture = gateway_control_fixture(None);
+        let mut fixture = gateway_control_fixture();
         let address = fixture.provider.local_addr().unwrap();
         fixture.command.args([
             "--jev-backend",
@@ -198,7 +179,6 @@ async fn explicit_local_jev_rejects_typesafe_options_before_database_or_provider
     assert_no_credentials(&String::from_utf8_lossy(&output.stdout), &mixed.credentials);
     assert!(!output.status.success());
     assert!(diagnostic.contains("Incomplete or mixed Jev backend configuration"));
-    assert!(mixed.databases.iter().all(|path| !path.exists()));
     assert_no_provider_contact(&mixed.provider);
     assert_no_provider_contact(&typesafe);
 

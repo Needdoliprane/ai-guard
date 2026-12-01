@@ -1,6 +1,7 @@
+#[cfg(test)]
+use agentsandbox::{api::TenantGateway, audit::Store};
 use agentsandbox::{
-    api::{self, GatewayState, TenantGateway},
-    audit::Store,
+    api::{self, GatewayState},
     control_fs::{Directory, absolute_path},
     gateway_server::GatewayServer,
     jev::{
@@ -11,20 +12,18 @@ use agentsandbox::{
     operations::{self, OperatorCommand},
     policy::Policy,
     redaction::Redactor,
-    tenant_store::TenantStore,
 };
 use anyhow::{Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, parser::ValueSource};
 use futures_util::FutureExt;
-use sha2::{Digest, Sha256};
 #[cfg(not(unix))]
 use std::io::Read;
+#[cfg(test)]
+use std::sync::Arc;
 use std::{
     future::Future,
     net::SocketAddr,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 mod audit_retention_owned;
@@ -126,7 +125,7 @@ struct GatewayArgs {
     /// Require the exact native volume identity retained by the local Compose operator.
     #[arg(long, requires = "human_sources_manifest")]
     require_native_compose_binding: bool,
-    /// Explicit human source protocol; legacy preserves the existing gateway.
+    /// Explicit human source protocol; V1 operates exclusively in owned_sources mode.
     #[arg(long,value_parser=["legacy","owned_sources"])]
     human_source_mode: Option<String>,
     /// Existing private closure manifest; never creates or migrates a source.
@@ -148,30 +147,12 @@ struct GatewayArgs {
     control_listen: Option<SocketAddr>,
     #[arg(long)]
     container_listen: bool,
-    /// Versioned registry of tenant database and credential file references.
-    #[arg(long, conflicts_with_all = ["data", "runner_token_file", "viewer_token_file", "worker_limit", "worker_cpu_millis", "worker_memory_bytes", "worker_max_seconds"])]
+    /// Versioned registry of owned tenant storage and policy configurations.
+    #[arg(long, conflicts_with_all = ["runner_token_file", "viewer_token_file"])]
     tenants_file: Option<PathBuf>,
-    /// Private, versioned audit budgets for the local tenant; never resets usage.
-    #[arg(long, conflicts_with = "tenants_file")]
-    audit_capacity_file: Option<PathBuf>,
-    /// Private workload audit budgets; preserve control/identity reserves and cumulative usage.
-    #[arg(long, conflicts_with = "tenants_file")]
-    workload_audit_file: Option<PathBuf>,
-    /// Private relay retention budgets for the local tenant; never deletes retained content.
-    #[arg(long, conflicts_with = "tenants_file")]
-    relay_retention_file: Option<PathBuf>,
-    /// Private operator egress policy of the local tenant (exact name:port
-    /// destinations, grantable class, grant ceiling). Absent means deny all.
-    #[arg(long, conflicts_with = "tenants_file")]
-    egress_policy_file: Option<PathBuf>,
     /// Explicit private OIDC gateway configuration; absent means no SSO/IdP calls.
     #[arg(long)]
     oidc_config: Option<PathBuf>,
-    /// Initialize an exclusively new operator-private authentication audit.
-    #[arg(long, requires = "oidc_config")]
-    initialize_oidc_audit: bool,
-    #[arg(long, default_value = ".agentsandbox/audit.sqlite")]
-    data: PathBuf,
     /// Removed legacy shared runner token flag (explicitly refused).
     #[arg(long, hide = true)]
     runner_token_file: Option<PathBuf>,
@@ -186,17 +167,6 @@ struct GatewayArgs {
     /// cap lengthens every full validation; MySQL keeps 256 MiB.
     #[arg(long, default_value_t = agentsandbox::audit::DEFAULT_PHYSICAL_BYTES)]
     audit_max_bytes: u64,
-    /// Create only new supervised stores, with private verified schema2 backups.
-    #[arg(long, value_name = "BACKUP_ROOT")]
-    initialize_supervised_stores: Option<PathBuf>,
-    #[arg(long, default_value_t = 3)]
-    worker_limit: u32,
-    #[arg(long, default_value_t = 6000)]
-    worker_cpu_millis: u32,
-    #[arg(long, default_value_t = 3 * 1024 * 1024 * 1024)]
-    worker_memory_bytes: u64,
-    #[arg(long, default_value_t = 3600)]
-    worker_max_seconds: u32,
     /// Decision veto: typesafe, rust-rules or local-openai. JEV_BACKEND is the fallback.
     #[arg(long)]
     jev_backend: Option<String>,
@@ -506,87 +476,6 @@ async fn serve_http(
     Ok(())
 }
 
-fn prepare_supervised_backups(root: &Path, credential_files: &[&Path]) -> Result<Directory> {
-    let mut credential_directories = Vec::with_capacity(credential_files.len());
-    for credential_file in credential_files {
-        let path = absolute_path(credential_file)
-            .context("supervised backup credential reference is unsafe")?;
-        let parent = path
-            .parent()
-            .context("supervised backup credential reference has no parent")?;
-        credential_directories.push(
-            Directory::open_existing(parent)
-                .context("supervised backup requires private credential directories")?,
-        );
-    }
-    let root = Directory::open_or_create(&absolute_path(root)?)
-        .context("supervised backup root is missing or unsafe")?;
-    let identity = |path: &Path| -> Result<(u64, u64)> {
-        let metadata = std::fs::metadata(path)
-            .context("supervised backup credential directory identity is unavailable")?;
-        anyhow::ensure!(
-            metadata.is_dir(),
-            "supervised backup credential directory identity is invalid"
-        );
-        Ok((metadata.dev(), metadata.ino()))
-    };
-    root.revalidate()?;
-    let root_identity = identity(root.path())?;
-    for directory in credential_directories {
-        directory.revalidate()?;
-        let credential_identity = identity(directory.path())?;
-        // Compare directory identities along both validated chains. Lexical
-        // paths alone miss ordinary aliases on case-insensitive filesystems.
-        for ancestor in root.path().ancestors() {
-            anyhow::ensure!(
-                identity(ancestor)? != credential_identity,
-                "supervised backup root overlaps a configured credential directory"
-            );
-        }
-        for ancestor in directory.path().ancestors() {
-            anyhow::ensure!(
-                identity(ancestor)? != root_identity,
-                "supervised backup root overlaps a configured credential directory"
-            );
-        }
-        directory.revalidate()?;
-        root.revalidate()?;
-    }
-    Ok(root)
-}
-
-/// Build the tenant's MySQL Store from its private material. Nothing is read
-/// from the database here: the first handshake, the schema, tenant and
-/// namespace binding and the audit chain are verified by the gateway state
-/// before any listener is bound, with no fallback to another backend.
-#[cfg(feature = "mysql-storage")]
-fn open_mysql_tenant(
-    tenant_id: &str,
-    target: &gateway_config::MysqlTarget,
-    redactor: &Redactor,
-    max_events: u64,
-    capacity_policy: Option<agentsandbox::audit::AuditCapacityPolicyV1>,
-) -> Result<TenantStore> {
-    use agentsandbox::{mysql_storage::audit::MysqlAuditStore, tenant_store::MysqlTenant};
-    let mut store = MysqlAuditStore::new(
-        target.endpoint(),
-        target.credentials(),
-        tenant_id,
-        target.namespace,
-        redactor.union(&Redactor::new(
-            std::iter::once(target.password.clone()).collect(),
-        )),
-        i64::try_from(max_events).context("invalid audit capacity")?,
-    )?;
-    if let Some(policy) = capacity_policy {
-        store = store.with_capacity_policy(policy)?;
-    }
-    Ok(TenantStore::Mysql(std::sync::Arc::new(MysqlTenant::new(
-        store,
-        tokio::runtime::Handle::current(),
-    ))))
-}
-
 fn validate_removed_gateway_flags(args: &GatewayArgs) -> Result<()> {
     anyhow::ensure!(
         args.human_credentials_envelope.is_none(),
@@ -609,16 +498,14 @@ fn validate_dashboard_args(args: &DashboardArgs) -> Result<()> {
         "--viewer-token-file is removed: dashboard viewer token login is forbidden; authenticate with a nominative operator identity"
     );
     anyhow::ensure!(
-        args.human_source_mode != "owned_sources" || args.shared_tenants,
+        args.human_source_mode == "owned_sources",
+        "--human-source-mode legacy is removed in V1: dashboard operates exclusively in owned_sources mode with --shared-tenants"
+    );
+    anyhow::ensure!(
+        args.shared_tenants,
         "owned human dashboard requires --shared-tenants; no viewer fallback"
     );
     Ok(())
-}
-
-fn configured_local_tenant(_args: &GatewayArgs) -> Result<gateway_config::ConfiguredTenant> {
-    anyhow::bail!(
-        "local shared runner/viewer token mode is removed: configure owned sources with --human-source-mode owned_sources --tenants-file <FILE> --human-sources-manifest <FILE> --human-control-config-revision <N>"
-    )
 }
 
 #[derive(Default)]
@@ -823,8 +710,6 @@ async fn run() -> Result<()> {
                 args.human_sources_manifest.as_deref(),
                 args.human_credentials_envelope.as_deref(),
                 args.tenants_file.as_deref(),
-                args.initialize_supervised_stores.is_some(),
-                args.initialize_oidc_audit,
             )?;
             validate_bind(args.listen, args.container_listen)?;
             if let Some(control) = args.control_listen {
@@ -845,31 +730,12 @@ async fn run() -> Result<()> {
             };
             let selected_jev = select_jev(&args, backend_environment.as_deref())?;
             let jev_trust = preflight_jev(&args, selected_jev)?;
-            let owned_sources = human_source_mode == "owned_sources";
-            let tenants = if let Some(path) = &args.tenants_file {
-                if owned_sources {
-                    gateway_config::load_owned_tenants(path)?
-                } else {
-                    gateway_config::load(path)?
-                }
-            } else {
-                vec![configured_local_tenant(&args)?]
-            };
-            #[cfg(feature = "mysql-storage")]
-            if tenants.iter().any(|tenant| {
-                matches!(&tenant.storage, gateway_config::ConfiguredStorage::Mysql(_))
-            }) {
-                anyhow::ensure!(
-                    args.initialize_supervised_stores.is_none(),
-                    "--initialize-supervised-stores creates SQLite origins; a MySQL target is prepared by its operator"
-                );
-                // Owned startup names its own refusal for OIDC.
-                anyhow::ensure!(
-                    owned_sources || args.oidc_config.is_none(),
-                    "legacy OIDC source separation is not available on a MySQL tenant"
-                );
-            }
-            let mut secrets = gateway_config::technical_secrets(&tenants);
+            let tenants_path = args
+                .tenants_file
+                .as_deref()
+                .context("owned human tenant configuration required")?;
+            let tenants = gateway_config::load_owned_tenants(tenants_path)?;
+            let mut secrets = Vec::new();
             let jev = match selected_jev {
                 SelectedJev::Disabled => None,
                 SelectedJev::TypeSafe(source) => {
@@ -935,249 +801,8 @@ async fn run() -> Result<()> {
             }
             let policy: Policy = serde_json::from_slice(&read_trusted_policy_file(&args.policy)?)
                 .context("Politique locale invalide")?;
-            // Validate the complete registry before preparing backups or any
-            // fresh origin: a later tenant must not strand an earlier one.
             gateway_config::validate_policies_for(&tenants, args.max_events, args.audit_max_bytes)?;
-            if owned_sources {
-                return serve_owned_human_gateway(&args, tenants, policy, jev, redactor).await;
-            }
-            let session_policies = GatewaySessionPolicies::from_tenants(&tenants);
-            let backup_root = if let Some(root) = args.initialize_supervised_stores.as_deref() {
-                let mut credential_files: Vec<&Path> = tenants
-                    .iter()
-                    .flat_map(|tenant| tenant.technical.iter())
-                    .flat_map(|technical| {
-                        [
-                            technical.runner_token_file.as_path(),
-                            technical.viewer_token_file.as_path(),
-                        ]
-                    })
-                    .collect();
-                if let Some(path) = args.jev_key_file.as_deref() {
-                    credential_files.push(path);
-                }
-                if let Some(path) = args.jev_local_key_file.as_deref() {
-                    credential_files.push(path);
-                }
-                if let Some(path) = args.jev_rules_catalog.as_deref() {
-                    credential_files.push(path);
-                }
-                Some(prepare_supervised_backups(root, &credential_files)?)
-            } else {
-                None
-            };
-            let mut gateways = Vec::new();
-            let mut quotas = Vec::new();
-            let mut held_create_policies = Vec::new();
-            let mut sqlite_event_count = 0_u64;
-            let mut capacity_diagnostics = Vec::with_capacity(tenants.len());
-            for tenant in tenants {
-                quotas.push((tenant.tenant_id.clone(), tenant.worker_quota));
-                if let Some(held_create_policy) = tenant.held_create_policy {
-                    held_create_policies.push((tenant.tenant_id.clone(), held_create_policy));
-                }
-                #[cfg(feature = "mysql-storage")]
-                if let gateway_config::ConfiguredStorage::Mysql(target) = &tenant.storage {
-                    let store = open_mysql_tenant(
-                        &tenant.tenant_id,
-                        target,
-                        &redactor,
-                        args.max_events,
-                        tenant.audit_capacity_policy,
-                    )?;
-                    capacity_diagnostics.push(redactor.text(&format!(
-                        "Storage tenant={} backend=mysql host={} port={} database={} server_tls=verified client_certificate={}",
-                        tenant.tenant_id,
-                        target.host,
-                        target.port,
-                        target.database,
-                        if target.client_identity.is_some() { "required" } else { "absent" },
-                    )));
-                    let technical = tenant
-                        .technical
-                        .context(gateway_config::NO_TECHNICAL_CREDENTIALS)?;
-                    gateways.push(TenantGateway {
-                        tenant_id: tenant.tenant_id,
-                        store,
-                        runner_token: technical.runner_token,
-                        viewer_token: technical.viewer_token,
-                    });
-                    continue;
-                }
-                let data = tenant.storage.sqlite_path()?;
-                let store = if let Some(root) = &backup_root {
-                    root.revalidate()?;
-                    let name = format!(
-                        "tenant-{}-v2.sqlite",
-                        hex::encode(Sha256::digest(tenant.tenant_id.as_bytes()))
-                    );
-                    Store::create_supervised_for_tenant(
-                        data,
-                        &tenant.tenant_id,
-                        redactor.clone(),
-                        args.max_events,
-                        &root.path().join(name),
-                    )?
-                } else {
-                    Store::open_for_tenant(
-                        data,
-                        &tenant.tenant_id,
-                        redactor.clone(),
-                        args.max_events,
-                    )?
-                };
-                let store = store.with_physical_bytes(args.audit_max_bytes)?;
-                let capacity_source = if tenant.audit_capacity_policy.is_some() {
-                    "explicit_operator_policy"
-                } else {
-                    "derived_defaults"
-                };
-                let store = if let Some(policy) = tenant.audit_capacity_policy {
-                    store.with_capacity_policy(policy)?
-                } else {
-                    store
-                };
-                let workload_source = if tenant.workload_audit_policy.is_some() {
-                    if args.tenants_file.is_some() {
-                        "tenant_registry"
-                    } else {
-                        "private_policy_file"
-                    }
-                } else {
-                    "derived_defaults"
-                };
-                let store = if let Some(policy) = tenant.workload_audit_policy {
-                    store.with_workload_audit_policy(policy)?
-                } else {
-                    store
-                };
-                let relay_source = match (&tenant.relay_retention_policy, &args.tenants_file) {
-                    (None, _) => "derived_defaults",
-                    (Some(_), Some(_)) => "tenant_registry",
-                    (Some(_), None) => "private_policy_file",
-                };
-                let store = if let Some(policy) = tenant.relay_retention_policy {
-                    store.with_relay_retention_policy(policy)?
-                } else {
-                    store
-                };
-                let store = if let Some(policy) = &tenant.egress_policy {
-                    store.with_egress_policy(policy)?
-                } else {
-                    store
-                };
-                let egress = store.egress_policy();
-                capacity_diagnostics.push(redactor.text(&format!(
-                    "Egress policy tenant={} source={:?} revision={} digest={}",
-                    store.tenant_id(),
-                    egress.source,
-                    egress.revision,
-                    egress.digest.as_str()
-                )));
-                capacity_diagnostics.push(redactor.text(&format!(
-                    "Relay retention tenant={} source={} release_on_ack={} policy={} fingerprint={}",
-                    store.tenant_id(),
-                    relay_source,
-                    if store.relay_retention_policy().release_on_ack {
-                        "enabled_history_unreadable_by_earlier_binaries"
-                    } else {
-                        "disabled"
-                    },
-                    serde_json::to_string(store.relay_retention_policy())?,
-                    store.relay_retention_policy_fingerprint()?,
-                )));
-                capacity_diagnostics.push(redactor.text(&format!(
-                    "Audit capacity tenant={} source={} human_read_policy={} policy={} fingerprint={}",
-                    store.tenant_id(),
-                    capacity_source,
-                    if store.capacity_policy().human_reads_enabled() {
-                        "enabled"
-                    } else {
-                        "human_reads_disabled_insufficient_capacity"
-                    },
-                    serde_json::to_string(store.capacity_policy())?,
-                    store.capacity_policy_fingerprint()?,
-                )));
-                capacity_diagnostics.push(redactor.text(&format!(
-                    "Workload audit capacity tenant={} source={} admission_budget={} policy={} fingerprint={}",
-                    store.tenant_id(),workload_source,
-                    if store.workload_audit_policy().enabled() { "enabled" } else { "workload_audit_disabled_insufficient_capacity" },
-                    serde_json::to_string(store.workload_audit_policy())?,store.workload_audit_policy_fingerprint()?,
-                )));
-                let store = Arc::new(store);
-                let check = store.integrity()?;
-                anyhow::ensure!(
-                    check.valid,
-                    "Audit altéré : le collecteur refuse de démarrer"
-                );
-                sqlite_event_count = sqlite_event_count
-                    .checked_add(check.event_count)
-                    .context("Nombre d'événements hors limite")?;
-                let technical = tenant
-                    .technical
-                    .context(gateway_config::NO_TECHNICAL_CREDENTIALS)?;
-                gateways.push(TenantGateway {
-                    tenant_id: tenant.tenant_id,
-                    store: TenantStore::from(store),
-                    runner_token: technical.runner_token,
-                    viewer_token: technical.viewer_token,
-                });
-            }
-            let tenant_count = gateways.len();
-            let sqlite_tenant_count = gateways
-                .iter()
-                .filter(|tenant| matches!(&tenant.store, TenantStore::Sqlite(_)))
-                .count();
-            let oidc = args
-                .oidc_config
-                .as_ref()
-                .map(|path| {
-                    gateway_config::load_oidc(path, args.initialize_oidc_audit, redactor.clone())
-                })
-                .transpose()?;
-            let mut state =
-                GatewayState::for_tenant_stores_with_backend(gateways, policy, jev, redactor)?;
-            // Own retirement before any fallible setup after state creation.
-            let server = GatewayServer::new(state.control_recovery_retirement());
-            state = state
-                .with_worker_quotas(quotas)?
-                .with_kubernetes_held_create_policies(held_create_policies)?;
-            state = session_policies.apply(state)?;
-            if let Some(oidc) = oidc {
-                state = state.with_oidc(oidc)?;
-            }
-            let control_router = args
-                .control_listen
-                .map(|_| api::gateway_control_router(state.clone()));
-            let router = api::gateway_router(state);
-            let shutdown = shutdown_signal()?;
-            let control = args.control_listen.zip(control_router);
-            server
-                .serve(
-                    (args.listen, router),
-                    control,
-                    shutdown,
-                    move |listen, _control| {
-                        let audit_counts = match sqlite_tenant_count {
-                            0 => "nombre d’événements MySQL non relevé".into(),
-                            count if count == tenant_count => {
-                                format!("{sqlite_event_count} événements dans les chaînes SQLite")
-                            }
-                            count => format!(
-                                "{sqlite_event_count} événements dans les chaînes SQLite ({count} tenant(s)), nombre d’événements MySQL non relevé"
-                            ),
-                        };
-                        eprintln!(
-                            "Gateway {} — {} tenant(s), audit vérifié, {}",
-                            listen, tenant_count, audit_counts
-                        );
-                        for diagnostic in capacity_diagnostics {
-                            eprintln!("{diagnostic}");
-                        }
-                        Ok(())
-                    },
-                )
-                .await?;
+            return serve_owned_human_gateway(&args, tenants, policy, jev, redactor).await;
         }
         Command::Dashboard(args) => {
             validate_bind(args.listen, args.container_listen)?;
@@ -1191,7 +816,7 @@ async fn run() -> Result<()> {
                 None,
                 args.front_dir,
                 args.oidc_web_origin,
-                args.human_source_mode == "owned_sources",
+                true,
             )?;
             let shutdown = shutdown_signal()?;
             let listener = tokio::net::TcpListener::bind(args.listen).await?;
@@ -1753,42 +1378,44 @@ mod tests {
     }
 
     #[test]
-    fn gateway_audit_capacity_file_conflicts_with_tenant_registry() {
+    fn v1_gateway_and_dashboard_refuse_legacy_mode_and_removed_local_flags() {
+        for flag in [
+            "--audit-capacity-file",
+            "--workload-audit-file",
+            "--relay-retention-file",
+            "--egress-policy-file",
+            "--initialize-supervised-stores",
+            "--data",
+        ] {
+            let Err(error) = Cli::try_parse_from(["agentsandbox", "gateway", flag, "value"]) else {
+                panic!("removed legacy gateway flag accepted: {flag}");
+            };
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
         assert!(
-            Cli::try_parse_from([
-                "agentsandbox",
-                "gateway",
-                "--audit-capacity-file",
-                "capacity.json"
-            ])
-            .is_ok()
+            Cli::try_parse_from(["agentsandbox", "gateway", "--initialize-oidc-audit"]).is_err()
         );
         assert!(
-            Cli::try_parse_from([
-                "agentsandbox",
-                "gateway",
-                "--audit-capacity-file",
-                "capacity.json",
-                "--tenants-file",
-                "tenants.json"
-            ])
-            .is_err()
+            gateway_config::validate_human_mode("legacy", None, None, None).is_err(),
+            "gateway --human-source-mode legacy must be refused in V1"
         );
-    }
-
-    #[test]
-    fn gateway_local_egress_policy_refuses_tenant_registry() {
-        let policy = ["--egress-policy-file", "egress.json"];
-        assert_eq!(
-            gateway_arguments(&policy).egress_policy_file.as_deref(),
-            Some(Path::new("egress.json"))
+        let legacy_dashboard = match Cli::try_parse_from([
+            "agentsandbox",
+            "dashboard",
+            "--human-source-mode",
+            "legacy",
+            "--shared-tenants",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Dashboard(args) => args,
+            _ => unreachable!(),
+        };
+        assert!(
+            validate_dashboard_args(&legacy_dashboard).is_err(),
+            "dashboard --human-source-mode legacy must fail closed in V1"
         );
-        let options = ["agentsandbox", "gateway", "--tenants-file", "tenants.json"];
-        assert!(Cli::try_parse_from(options).is_ok());
-        let error = Cli::try_parse_from(options.into_iter().chain(policy))
-            .err()
-            .expect("local egress policy must conflict with the tenant registry");
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -2459,8 +2086,6 @@ mod tests {
                 gateway.human_sources_manifest.as_deref(),
                 gateway.human_credentials_envelope.as_deref(),
                 gateway.tenants_file.as_deref(),
-                gateway.initialize_supervised_stores.is_some(),
-                gateway.initialize_oidc_audit,
             )
             .is_err(),
             "default owned_sources mode must require an explicit closure manifest"

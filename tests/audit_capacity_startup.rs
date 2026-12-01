@@ -18,21 +18,10 @@ fn private_write(path: &Path, bytes: impl AsRef<[u8]>) {
 #[tokio::test]
 async fn invalid_later_tenant_capacity_policy_creates_no_database_or_supervised_backup() {
     let files = support::private_tempdir();
-    let root = files.path();
-    let credentials = root.join("credentials");
+    let root = files.path().canonicalize().unwrap();
     let data = root.join("data");
-    for path in [&credentials, &data] {
-        std::fs::create_dir(path).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    for (name, token) in [
-        ("runner-a", "a"),
-        ("viewer-a", "b"),
-        ("runner-b", "c"),
-        ("viewer-b", "d"),
-    ] {
-        private_write(&credentials.join(name), token.repeat(48));
-    }
+    std::fs::create_dir(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
     let valid = AuditCapacityPolicyV1 {
         version: 1,
         human_tenant: AuditCapacityV1 {
@@ -58,44 +47,47 @@ async fn invalid_later_tenant_capacity_policy_creates_no_database_or_supervised_
     assert!(invalid.validate(64).is_err());
     let db_a = data.join("a.sqlite");
     let db_b = data.join("b.sqlite");
-    let backups = root.join("backups");
+    let manifest = root.join("missing-manifest.json");
     let registry = root.join("tenants.json");
-    private_write(&registry, serde_json::to_vec(&json!({
-        "version": 1,
-        "tenants": [
-            {"tenant_id":"tenant-a", "data":db_a, "runner_token_file":credentials.join("runner-a"),
-             "viewer_token_file":credentials.join("viewer-a"), "audit_capacity_policy":valid},
-            {"tenant_id":"tenant-b", "data":db_b, "runner_token_file":credentials.join("runner-b"),
-             "viewer_token_file":credentials.join("viewer-b"), "audit_capacity_policy":invalid}
-        ]
-    })).unwrap());
+    private_write(
+        &registry,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "tenants": [
+                {"tenant_id":"tenant-a", "data":db_a, "audit_capacity_policy":valid},
+                {"tenant_id":"tenant-b", "data":db_b, "audit_capacity_policy":invalid}
+            ]
+        }))
+        .unwrap(),
+    );
     let decision_policy = root.join("decisions.json");
     private_write(
         &decision_policy,
         serde_json::to_vec(&Policy::default()).unwrap(),
     );
-    assert!(!db_a.exists() && !db_b.exists() && !backups.exists());
+    assert!(!db_a.exists() && !db_b.exists() && !manifest.exists());
 
     // Empty child environment prevents inherited JEV/provider configuration.
     // If it unexpectedly starts serving, the wall guard kills/reaps this child
     // only. The guard is a harness failure, never the expected behavioral RED.
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
         .env_clear()
-        .env("TMPDIR", root)
-        .current_dir(root)
+        .env("TMPDIR", &root)
+        .current_dir(&root)
         .args([
             "gateway",
             "--listen",
             "127.0.0.1:0",
             "--human-source-mode",
-            "legacy",
+            "owned_sources",
             "--max-events",
             "64",
             "--tenants-file",
         ])
         .arg(&registry)
-        .arg("--initialize-supervised-stores")
-        .arg(&backups)
+        .arg("--human-sources-manifest")
+        .arg(&manifest)
+        .args(["--human-control-config-revision", "1"])
         .arg("--policy")
         .arg(&decision_policy)
         .stdin(Stdio::null())
@@ -134,28 +126,13 @@ async fn invalid_later_tenant_capacity_policy_creates_no_database_or_supervised_
         stderr.contains("unsupported audit capacity policy version"),
         "fixture must reach B's policy validation; CLI stderr: {stderr}"
     );
-    let backup_entries = if backups.exists() {
-        std::fs::read_dir(&backups).unwrap().count()
-    } else {
-        0
-    };
-    println!(
-        "F_STARTUP exit={:?} database_a={} database_b={} backup_root={} backup_entries={backup_entries}",
-        status.code(),
-        db_a.exists(),
-        db_b.exists(),
-        backups.exists()
-    );
-
-    // FIRST expected RED: the current per-tenant loop has already created A
-    // and its schema2 backup, then migrated A to3 before discovering invalid B.
     assert!(
         !db_a.exists(),
         "invalid B policy left a fresh tenant A origin behind"
     );
     assert!(!db_b.exists(), "invalid B policy created its database");
     assert!(
-        !backups.exists(),
-        "invalid policy must be refused before backup-root preparation"
+        !manifest.exists(),
+        "invalid policy must be refused before opening sources"
     );
 }

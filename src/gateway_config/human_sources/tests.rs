@@ -682,30 +682,18 @@ fn owned_mysql_selection_refusals_are_named_before_any_file_is_opened() {
 
 #[test]
 fn mode_selection_refuses_ambiguous_or_missing_inputs_without_opening_sources() {
-    assert!(
-        validate_human_mode(
-            "legacy",
-            Some(Path::new("/manifest")),
-            None,
-            None,
-            false,
-            false
-        )
-        .is_err()
-    );
-    assert!(validate_human_mode("owned_sources", None, None, None, false, false).is_err());
+    assert!(validate_human_mode("legacy", Some(Path::new("/manifest")), None, None).is_err());
+    assert!(validate_human_mode("legacy", None, None, None).is_err());
+    assert!(validate_human_mode("owned_sources", None, None, None).is_err());
     assert!(
         validate_human_mode(
             "owned_sources",
             Some(Path::new("/manifest")),
             Some(Path::new("/envelope")),
             Some(Path::new("/registry")),
-            true,
-            false
         )
         .is_err()
     );
-    assert!(validate_human_mode("legacy", None, None, None, false, false).is_ok());
 }
 
 #[test]
@@ -776,8 +764,6 @@ fn owned_tenants_refuse_runner_and_viewer_token_files_and_load_without_them() {
             Some(Path::new("/manifest")),
             Some(Path::new("/envelope")),
             Some(Path::new("/registry")),
-            false,
-            false
         )
         .is_err(),
         "passing --human-credentials-envelope must fail closed"
@@ -788,8 +774,6 @@ fn owned_tenants_refuse_runner_and_viewer_token_files_and_load_without_them() {
             Some(Path::new("/manifest")),
             None,
             Some(Path::new("/registry")),
-            false,
-            false
         )
         .is_ok()
     );

@@ -300,46 +300,40 @@ impl Scenario {
     pub fn gateway_with_arguments(
         &self,
         tenants_file: &Path,
+        oidc_config: Option<&Path>,
         arguments: &[&str],
     ) -> child::GatewayStart {
-        let mut command = self.gateway_command(tenants_file, None);
+        let mut command = self.gateway_command(tenants_file, oidc_config);
         command.args(arguments);
         child::gateway_start(command, &self.work)
     }
 
     fn gateway_command(&self, tenants_file: &Path, oidc_config: Option<&Path>) -> Command {
         let mut command = self.product_command();
-        let native_manifest = tenants_file
+        let manifest = tenants_file
             .parent()
             .map(|dir| dir.join("closure").join("manifest.json"))
-            .filter(|path| path.is_file());
+            .unwrap_or_else(|| self.path("missing-closure-manifest.json"));
         command
             .args([
                 "gateway",
                 "--listen",
                 "127.0.0.1:0",
                 "--human-source-mode",
-                if native_manifest.is_some() {
-                    "owned_sources"
-                } else {
-                    "legacy"
-                },
+                "owned_sources",
                 "--policy",
             ])
             .arg(&self.policy_file)
             .arg("--tenants-file")
-            .arg(tenants_file);
-        if let Some(manifest) = &native_manifest {
-            command
-                .arg("--human-sources-manifest")
-                .arg(manifest)
-                .args(["--human-control-config-revision", "1"]);
-        }
+            .arg(tenants_file)
+            .arg("--human-sources-manifest")
+            .arg(&manifest)
+            .args(["--human-control-config-revision", "1"]);
         if let Some(oidc_config) = oidc_config {
-            command.arg("--oidc-config").arg(oidc_config);
-            if native_manifest.is_some() {
-                command.args(["--human-oidc-mapping-revision", "1"]);
-            }
+            command
+                .arg("--oidc-config")
+                .arg(oidc_config)
+                .args(["--human-oidc-mapping-revision", "1"]);
         }
         command
     }

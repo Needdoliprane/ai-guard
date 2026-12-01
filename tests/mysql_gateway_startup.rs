@@ -52,18 +52,20 @@ async fn ambiguous_mysql_selection_refuses_before_credentials_or_storage_effects
     assert_storage_startup_refused(
         mysql_storage(json!({"mode":"password"})),
         Some("b.sqlite"),
-        "Error: Déclarer exactement une référence data ou un profil storage",
+        "Owned human tenant configuration invalid or unavailable",
     )
     .await;
 }
 
 #[tokio::test]
 async fn valid_mysql_profiles_refuse_before_credentials_or_storage_effects() {
-    // MySQL builds resolve the SQL references before reading gateway credentials.
+    // Owned MySQL tenants without an explicit owned_source descriptor (or with
+    // absent password/CA files, or without mysql-storage) refuse before any
+    // filesystem side-effects.
     #[cfg(feature = "mysql-storage")]
-    let expected = "Error: MySQL password reference is not a private regular file";
+    let expected = "owned_source";
     #[cfg(not(feature = "mysql-storage"))]
-    let expected = "Error: Ce gateway refuse le profil MySQL tant que les transactions nécessaires sont indisponibles";
+    let expected = "Owned human tenant configuration invalid or unavailable";
 
     for authentication in [
         json!({"mode":"password"}),
@@ -79,15 +81,13 @@ async fn valid_mysql_profiles_refuse_before_credentials_or_storage_effects() {
 
 async fn assert_storage_startup_refused(mysql: Value, data: Option<&str>, expected: &str) {
     let fixture = support::private_tempdir();
-    let root = fixture.path();
+    let root = fixture.path().canonicalize().unwrap();
     let registry = root.join("tenants.json");
-    let backups = root.join("backups");
+    let manifest = root.join("missing-manifest.json");
     let policy = root.join("decisions.json");
     let mut tenant_b = json!({
         "tenant_id":"tenant-b",
-        "storage":mysql,
-        "runner_token_file":"absent-runner-b",
-        "viewer_token_file":"absent-viewer-b"
+        "storage":mysql
     });
     if let Some(data) = data {
         tenant_b["data"] = json!(data);
@@ -99,9 +99,7 @@ async fn assert_storage_startup_refused(mysql: Value, data: Option<&str>, expect
             "tenants":[
                 {
                     "tenant_id":"tenant-a",
-                    "storage":{"backend":"sqlite","path":"a.sqlite"},
-                    "runner_token_file":"absent-runner-a",
-                    "viewer_token_file":"absent-viewer-a"
+                    "storage":{"backend":"sqlite","path":"a.sqlite"}
                 },
                 tenant_b
             ]
@@ -109,7 +107,7 @@ async fn assert_storage_startup_refused(mysql: Value, data: Option<&str>, expect
         .unwrap(),
     );
     private_write(&policy, &serde_json::to_vec(&Policy::default()).unwrap());
-    let before = entries(root);
+    let before = entries(&root);
     assert_eq!(
         before,
         [
@@ -120,19 +118,20 @@ async fn assert_storage_startup_refused(mysql: Value, data: Option<&str>, expect
 
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
         .env_clear()
-        .env("TMPDIR", root)
-        .current_dir(root)
+        .env("TMPDIR", &root)
+        .current_dir(&root)
         .args([
             "gateway",
             "--listen",
             "127.0.0.1:0",
             "--human-source-mode",
-            "legacy",
+            "owned_sources",
             "--tenants-file",
         ])
         .arg(&registry)
-        .arg("--initialize-supervised-stores")
-        .arg(&backups)
+        .arg("--human-sources-manifest")
+        .arg(&manifest)
+        .args(["--human-control-config-revision", "1"])
         .arg("--policy")
         .arg(&policy)
         .stdin(Stdio::null())
@@ -167,11 +166,12 @@ async fn assert_storage_startup_refused(mysql: Value, data: Option<&str>, expect
         }
     };
     assert!(status.code().is_some_and(|code| code != 0));
-    // An attempt to open A's absent runner credential would have ended the
-    // loader with a file error instead, before proceeding to the next tenant.
-    assert!(stderr.lines().any(|line| line == expected));
+    assert!(
+        stderr.contains(expected),
+        "expected refusal containing {expected:?}, got: {stderr}"
+    );
     assert!(!stderr.contains("Impossible de lire le fichier de secret configuré"));
     // Also catches fallback stores and SQLite sidecars under any name at this
-    // fixture root, in addition to the two chosen paths and the backup root.
-    assert_eq!(entries(root), before);
+    // fixture root, in addition to the two chosen paths and the manifest path.
+    assert_eq!(entries(&root), before);
 }

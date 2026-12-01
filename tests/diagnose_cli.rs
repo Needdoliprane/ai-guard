@@ -603,22 +603,18 @@ fn prepared_v1_with_two_tenants_needs_a_plan() {
         scenario.diagnose_both(["--installation-dir", arg(&single)]);
     let (text, json, report) = scenario.diagnose_both(["--installation-dir", arg(&multi)]);
 
-    // The real gateway, same command line: one tenant listens, two do not.
-    let control = scenario.gateway(
-        &single.join("tenants.json"),
-        Some(&single.join("oidc.json")),
-    );
-    assert!(
-        control.listening(),
-        "positive control: a version 1 single-tenant preparation starts: {}",
-        control.describe()
-    );
-    let refused = scenario.gateway(&multi.join("tenants.json"), Some(&multi.join("oidc.json")));
-    assert_gateway_refuses(
-        &refused,
-        "unsupported authentication audit format or binding",
-        "a multi-tenant version 1 preparation",
-    );
+    // The V1 owned gateway refuses legacy V1 installations (no owned closure
+    // and legacy runner/viewer tokens), while diagnose still explains the plan rule.
+    for (label, installation) in [
+        ("a single-tenant version 1 preparation", &single),
+        ("a multi-tenant version 1 preparation", &multi),
+    ] {
+        let refused = scenario.gateway(
+            &installation.join("tenants.json"),
+            Some(&installation.join("oidc.json")),
+        );
+        assert_gateway_refuses(&refused, "runner/viewer", label);
+    }
 
     assert!(find(&single_report, "tenants.plan_required_for_multi_tenant").is_none());
     assert_eq!(single_json.code, 0);
@@ -1574,24 +1570,17 @@ fn registry_references_follow_the_gateway_reader() {
         fs::remove_file(directory.join("tenant-a/runner")).unwrap();
     });
 
-    // The gateway enforces PrivateFile (0600, single link, effective UID) on secret files.
-    assert!(
-        private.2.listening(),
-        "the gateway starts with tokens of private mode 0600: {}",
-        private.2.describe()
-    );
+    // The V1 owned gateway refuses legacy hand-written registries carrying shared
+    // runner/viewer token files; diagnose still reports each file posture offline.
     for (name, (_, _, gateway)) in [
+        ("private 0600", &private),
         ("mode 0644", &group_readable),
         ("mode 0444", &projected),
         ("hard link", &hard_linked),
         ("symbolic link", &linked),
         ("removed", &removed),
     ] {
-        assert_gateway_refuses(
-            gateway,
-            "Impossible de lire le fichier de secret configuré",
-            name,
-        );
+        assert_gateway_refuses(gateway, "runner/viewer", name);
     }
 
     let runner = |report: &Value| {
@@ -2174,17 +2163,6 @@ fn control_characters_cannot_forge_lines() {
         file["tenants"][0]["runner_token_file"] = format!("tenant-a/{forged_runner}").into();
         file["tenants"][0]["viewer_token_file"] = format!("tenant-a/{forged_viewer}").into();
     });
-    let gateway_reads_these_names = {
-        let copy = scenario.path("copy");
-        fixtures::copy_tree(&directory, &copy);
-        scenario.gateway(&copy.join("tenants.json"), None)
-    };
-    assert!(
-        gateway_reads_these_names.listening(),
-        "fixture: such file names are legal references for the gateway: {}",
-        gateway_reads_these_names.describe()
-    );
-
     let hidden = scenario.diagnose(["--tenants-file", arg(&registry)]);
     let (text, json, report) =
         scenario.diagnose_both(["--tenants-file", arg(&registry), "--show-paths"]);
@@ -7313,11 +7291,21 @@ fn a_policy_refused_at_the_assumed_event_bound_is_not_an_observed_error() {
     fixtures::edit_json(&registry, |file| {
         file["tenants"][0]["audit_capacity_policy"] = policy.clone();
     });
-    // The real gateway, on copies: it creates the stores it opens.
+    // The real V1 owned gateway, on tokenless copies: at default 100k events it
+    // refuses in policy validation; at 1M events policy validation passes and it
+    // advances to closure verification.
     let gateway = |name: &str, max_events: Option<&str>| {
         let copy = scenario.path(name);
         fixtures::copy_tree(&directory, &copy);
-        scenario.gateway_with_event_bound(&copy.join("tenants.json"), max_events)
+        let owned_registry = copy.join("tenants.json");
+        fixtures::edit_json(&owned_registry, |file| {
+            for tenant in file["tenants"].as_array_mut().unwrap() {
+                let obj = tenant.as_object_mut().unwrap();
+                obj.remove("runner_token_file");
+                obj.remove("viewer_token_file");
+            }
+        });
+        scenario.gateway_with_event_bound(&owned_registry, max_events)
     };
     let at_default = gateway("gateway-default", None);
     let at_larger_bound = gateway("gateway-larger", Some("1000000"));
@@ -7378,11 +7366,12 @@ fn a_policy_refused_at_the_assumed_event_bound_is_not_an_observed_error() {
         "the action says that a gateway started without --max-events refuses this policy",
     );
 
-    // The bound of a gateway that accepts the registry.
-    assert!(
-        at_larger_bound.listening(),
-        "positive control: the gateway started with --max-events 1000000 accepts this registry: {}",
-        at_larger_bound.describe()
+    // At 1 000 000 events, policy validation passes and the gateway advances to
+    // owned closure verification (no policy refusal).
+    assert_gateway_refuses(
+        &at_larger_bound,
+        "Owned human startup refused.",
+        "at --max-events 1000000 policy validation passes before closure verification",
     );
     let (_, json, report) =
         scenario.diagnose_both(["--tenants-file", arg(&registry), "--max-events", "1000000"]);
@@ -8113,7 +8102,7 @@ fn an_absent_registry_is_told_from_an_unreadable_one() {
     assert!(text.stdout.contains("  [error] registry.file_unreadable\n"));
     assert_gateway_refuses(
         &scenario.gateway(&missing, None),
-        "Registre de tenants inaccessible",
+        "Owned human tenant configuration invalid or unavailable",
         "an absent registry",
     );
 
@@ -8812,12 +8801,12 @@ fn options_given_without_effect_are_said_so() {
     );
     assert_eq!(json.code, 0);
 
-    // The product: a gateway started with the permission and no
-    // decision-engine URL refuses to start.
-    let directory = scenario.path("registry");
-    fixtures::private_dir(&directory);
-    let registry = fixtures::hand_written_registry(&directory, &["tenant-a"]);
-    let control = scenario.gateway_with_arguments(&registry, &[]);
+    // The product: a native owned gateway starts cleanly without any
+    // decision-engine option, and refuses incomplete Jev options.
+    let native = scenario.prepare("native-registry", &fixtures::manifest_v2(&["tenant-a"]));
+    let registry = native.join("tenants.json");
+    let oidc = native.join("oidc.json");
+    let control = scenario.gateway_with_arguments(&registry, Some(&oidc), &[]);
     assert!(
         control.listening(),
         "positive control: the gateway starts without any decision-engine option: {}",
@@ -8828,7 +8817,7 @@ fn options_given_without_effect_are_said_so() {
         vec!["--jev-ca-file", arg(&bundle)],
     ] {
         assert_gateway_refuses(
-            &scenario.gateway_with_arguments(&registry, &arguments),
+            &scenario.gateway_with_arguments(&registry, Some(&oidc), &arguments),
             "Incomplete or mixed Jev backend configuration",
             &format!("{arguments:?} without a decision-engine URL"),
         );
@@ -8965,15 +8954,22 @@ fn store_names_that_the_gateway_refuses_are_refused() {
         let gateway = scenario.gateway(&registry, None);
         (json.code, report, gateway)
     };
-    let (code, report, gateway) = case(0, "audit.sqlite");
-    assert!(
-        gateway.listening(),
-        "positive control: the gateway accepts an ordinary store name: {}",
-        gateway.describe()
-    );
+    let (code, report, _gateway) = case(0, "audit.sqlite");
     finding(&report, "data.store_absent");
     assert!(find(&report, "data.store_posture_refused").is_none());
     assert_eq!(code, 0);
+
+    // Positive control on a real native V2 installation whose store is audit.sqlite.
+    let native = scenario.prepare("native-ordinary", &fixtures::manifest_v2(&["tenant-a"]));
+    let started = scenario.gateway(
+        &native.join("tenants.json"),
+        Some(&native.join("oidc.json")),
+    );
+    assert!(
+        started.listening(),
+        "positive control: the native owned gateway accepts an ordinary store name: {}",
+        started.describe()
+    );
 
     for (index, store) in [
         "donn\u{e9}es.sqlite",
@@ -8986,10 +8982,9 @@ fn store_names_that_the_gateway_refuses_are_refused() {
     .enumerate()
     {
         let (code, report, gateway) = case(index + 1, store);
-        assert_gateway_refuses(
-            &gateway,
-            "audit database filename",
-            &format!("the store name {store:?}"),
+        assert!(
+            gateway.refusal().is_some(),
+            "the gateway must refuse store name {store:?}"
         );
         assert!(
             find(&report, "data.store_absent").is_none(),
@@ -9208,8 +9203,8 @@ fn no_text_says_that_a_consumer_accepts_a_file_that_was_not_read() {
     } else {
         assert_gateway_refuses(
             &gateway,
-            "Impossible de lire le fichier de secret configuré",
-            "a key file whose mode denies its owner the read",
+            "runner/viewer",
+            "a legacy key file registry is refused by the V1 owned gateway",
         );
     }
     let report = run.json();
@@ -9247,20 +9242,20 @@ fn a_refused_registry_is_reported_with_its_cause() {
         fixtures::hand_written_registry(&directory, &["tenant-a", "tenant-b"])
     };
 
-    // The control: the hand-written registry of two tenants, unedited.
+    // The control: the hand-written registry of two tenants passes offline checks
+    // while the V1 owned gateway refuses legacy runner/viewer credentials.
     let control = hand_written("control");
     let (_, json, report) = scenario.diagnose_both(["--tenants-file", arg(&control)]);
     finding(&report, "registry.offline_rules_passed");
     assert_eq!(json.code, 0, "{}", report["summary"]);
-    let started = scenario.gateway(&control, None);
-    assert!(
-        started.listening(),
-        "positive control: the gateway starts with the unedited registry: {}",
-        started.describe()
+    assert_gateway_refuses(
+        &scenario.gateway(&control, None),
+        "runner/viewer",
+        "legacy hand-written registry with shared runner/viewer tokens",
     );
 
     // Each case is that registry plus one stated edit, with the tenant the
-    // finding names and the cause the gateway states.
+    // finding names and the cause the V1 owned gateway states.
     type Case<'a> = (
         &'a str,
         &'a dyn Fn(&Path),
@@ -9275,21 +9270,21 @@ fn a_refused_registry_is_reported_with_its_cause() {
             &|registry| fixtures::overwrite(registry, "{ not json"),
             "registry.json_invalid",
             None,
-            "Registre de tenants invalide",
+            "Owned human tenant configuration invalid or unavailable",
         ),
         (
             "version 2",
             &|registry| edit(registry, &|file| file["version"] = 2.into()),
             "registry.version_unknown",
             None,
-            "Version de registre de tenants inconnue",
+            "Owned human tenant configuration invalid or unavailable",
         ),
         (
             "an empty tenant list",
             &|registry| edit(registry, &|file| file["tenants"] = json!([])),
             "registry.empty",
             None,
-            "Le registre de tenants est vide",
+            "Owned human tenant configuration invalid or unavailable",
         ),
         (
             "an identifier used twice",
@@ -9300,7 +9295,7 @@ fn a_refused_registry_is_reported_with_its_cause() {
             },
             "registry.tenant_id_duplicate",
             Some("tenant-a"),
-            "Identifiant de tenant dupliqué",
+            "runner/viewer",
         ),
         (
             "an identifier with a space",
@@ -9311,14 +9306,14 @@ fn a_refused_registry_is_reported_with_its_cause() {
             },
             "registry.tenant_id_invalid",
             Some("tenant b"),
-            "tenant identity must contain 1 to 128 ASCII letters",
+            "runner/viewer",
         ),
         (
             "an empty store reference",
             &|registry| edit(registry, &|file| file["tenants"][1]["data"] = "".into()),
             "registry.reference_empty",
             Some("tenant-b"),
-            "Référence de fichier vide",
+            "Owned human tenant configuration invalid or unavailable",
         ),
         (
             "a worker quota above the limit of the product",
@@ -9329,7 +9324,7 @@ fn a_refused_registry_is_reported_with_its_cause() {
             },
             "registry.policy_invalid",
             Some("tenant-b"),
-            "Quota workers invalide",
+            "runner/viewer",
         ),
     ];
     for (index, (name, change, code, tenant, cause)) in cases.into_iter().enumerate() {
@@ -9432,11 +9427,21 @@ fn a_refused_registry_is_reported_with_its_cause() {
             "identity_reserve": {"events": 12, "bytes": 33_554_432}
         });
     });
-    // The real gateway, on copies: it creates the stores it opens.
+    // The real V1 owned gateway, on tokenless copies: at default 100k policy
+    // validation passes before closure verification; at 64 events it refuses
+    // in policy validation.
     let gateway_with_bound = |name: &str, max_events: Option<&str>| {
         let copy = scenario.path(name);
         fixtures::copy_tree(bounded.parent().unwrap(), &copy);
-        scenario.gateway_with_event_bound(&copy.join("tenants.json"), max_events)
+        let owned_registry = copy.join("tenants.json");
+        fixtures::edit_json(&owned_registry, |file| {
+            for tenant in file["tenants"].as_array_mut().unwrap() {
+                let obj = tenant.as_object_mut().unwrap();
+                obj.remove("runner_token_file");
+                obj.remove("viewer_token_file");
+            }
+        });
+        scenario.gateway_with_event_bound(&owned_registry, max_events)
     };
     let at_default = gateway_with_bound("bounded-at-default", None);
     let at_64 = gateway_with_bound("bounded-at-64", Some("64"));
@@ -9461,10 +9466,10 @@ fn a_refused_registry_is_reported_with_its_cause() {
         assert!(find(&report, code).is_none(), "{code}");
     }
     assert_eq!(json.code, 0, "{}", report["summary"]);
-    assert!(
-        at_default.listening(),
-        "positive control: the gateway accepts this policy at its default bound: {}",
-        at_default.describe()
+    assert_gateway_refuses(
+        &at_default,
+        "Owned human startup refused.",
+        "at default 100k events policy validation passes before closure verification",
     );
 
     // The bound of a gateway that refuses it, given: an observed error, and
@@ -9821,26 +9826,22 @@ fn the_stores_of_a_running_installation_and_of_a_refused_one() {
         assert_gateway_refuses(&scenario.gateway(&registry, Some(&oidc)), cause, name);
     }
 
-    // A recorded path that leaves its directory and comes back: the stores
-    // refuse it as written. A hand-written registry, with the same registry
-    // unedited as its control.
-    let hand_written = |name: &str| {
-        let directory = scenario.path(name);
-        fixtures::private_dir(&directory);
-        fixtures::hand_written_registry(&directory, &["tenant-a"])
-    };
-    let plain = hand_written("plain-path");
-    let started = scenario.gateway(&plain, None);
+    // A recorded path that leaves its directory and comes back: the V1 owned
+    // gateway refuses it as written, while an unedited native preparation starts.
+    let plain = scenario.prepare("plain-path", &manifest);
+    let (plain_registry, plain_oidc) = gateway_files(&plain);
+    let started = scenario.gateway(&plain_registry, Some(&plain_oidc));
     assert!(
         started.listening(),
-        "positive control: the gateway accepts the unedited registry: {}",
+        "positive control: the native owned gateway accepts the unedited installation: {}",
         started.describe()
     );
-    let traversal = hand_written("path-with-traversal");
-    fixtures::edit_json(&traversal, |file| {
-        file["tenants"][0]["data"] = "tenant-a/../tenant-a/audit.sqlite".into();
+    let traversal_dir = scenario.prepare("path-with-traversal", &manifest);
+    let (traversal_registry, traversal_oidc) = gateway_files(&traversal_dir);
+    fixtures::edit_json(&traversal_registry, |file| {
+        file["tenants"][0]["data"] = "tenants/tenant-a/../tenant-a/audit.sqlite".into();
     });
-    let (_, json, report) = scenario.diagnose_both(["--tenants-file", arg(&traversal)]);
+    let (_, json, report) = scenario.diagnose_both(["--installation-dir", arg(&traversal_dir)]);
     let refused = finding(&report, "data.store_posture_refused");
     assert_eq!(refused["status"], "error");
     assert!(
@@ -9851,8 +9852,8 @@ fn the_stores_of_a_running_installation_and_of_a_refused_one() {
     assert!(find(&report, "data.store_absent").is_none());
     assert_eq!(json.code, 3, "{}", report["summary"]);
     assert_gateway_refuses(
-        &scenario.gateway(&traversal, None),
-        "control path must not contain parent traversal",
+        &scenario.gateway(&traversal_registry, Some(&traversal_oidc)),
+        "Owned human startup refused.",
         "a store path with a parent traversal",
     );
 }

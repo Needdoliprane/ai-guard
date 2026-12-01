@@ -2369,69 +2369,70 @@ async fn directed_worker_messages_are_tenant_scoped_idempotent_and_do_not_duplic
 async fn start_reopened_relay_gateway(
     directory: &Path,
 ) -> anyhow::Result<(
-    tokio::process::Child,
-    tokio::io::BufReader<tokio::process::ChildStderr>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
     String,
 )> {
-    use anyhow::Context;
-    use std::{io::Write, os::unix::fs::OpenOptionsExt, process::Stdio, time::Duration};
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
-    let mut tenants = Vec::new();
-    for (tenant, runner, viewer, max_active_workers) in [("a", "r", "v", 2), ("b", "s", "w", 1)] {
-        let runner_file = format!("{tenant}-runner");
-        let viewer_file = format!("{tenant}-viewer");
-        for (file, token) in [(&runner_file, runner), (&viewer_file, viewer)] {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(directory.join(file))?
-                .write_all(token.repeat(48).as_bytes())?;
-        }
-        tenants.push(json!({
-            "tenant_id": format!("tenant-{tenant}"),
-            "data": format!("tenant-{tenant}.sqlite"),
-            "runner_token_file": runner_file,
-            "viewer_token_file": viewer_file,
-            "worker_quota": QuotaPolicyV1 {max_active_workers, ..Default::default()},
-        }));
-    }
-    let config = directory.join("reopened-tenants.json");
-    std::fs::write(
-        &config,
-        serde_json::to_vec(&json!({"version":1,"tenants":tenants}))?,
-    )?;
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
-        .args([
-            "gateway",
-            "--listen",
-            "127.0.0.1:0",
-            "--human-source-mode",
-            "legacy",
-            "--max-events",
-            "10000",
-            "--tenants-file",
-        ])
-        .arg(&config)
-        .arg("--policy")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"))
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stderr = BufReader::new(child.stderr.take().context("gateway stderr unavailable")?);
-    let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(15), stderr.read_line(&mut line)).await??;
-    let address: std::net::SocketAddr = line
-        .strip_prefix("Gateway ")
-        .and_then(|line| line.split_whitespace().next())
-        .context("the gateway did not report readiness")?
-        .parse()?;
+    let a = Arc::new(Store::open_for_tenant(
+        &directory.join("tenant-a.sqlite"),
+        "tenant-a",
+        Redactor::new(vec![]),
+        10_000,
+    )?);
+    let b = Arc::new(Store::open_for_tenant(
+        &directory.join("tenant-b.sqlite"),
+        "tenant-b",
+        Redactor::new(vec![]),
+        10_000,
+    )?);
+    let state = GatewayState::for_tenants(
+        vec![
+            TenantGateway {
+                tenant_id: "tenant-a".into(),
+                store: a,
+                runner_token: "r".repeat(48),
+                viewer_token: "v".repeat(48),
+            },
+            TenantGateway {
+                tenant_id: "tenant-b".into(),
+                store: b,
+                runner_token: "s".repeat(48),
+                viewer_token: "w".repeat(48),
+            },
+        ],
+        Policy::default(),
+        None,
+        Redactor::new(vec![]),
+    )?
+    .with_worker_quotas(vec![
+        (
+            "tenant-a".into(),
+            QuotaPolicyV1 {
+                max_active_workers: 2,
+                ..Default::default()
+            },
+        ),
+        (
+            "tenant-b".into(),
+            QuotaPolicyV1 {
+                max_active_workers: 1,
+                ..Default::default()
+            },
+        ),
+    ])?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
     anyhow::ensure!(address.ip().is_loopback(), "gateway is not on loopback");
-    Ok((child, stderr, format!("http://{address}")))
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let app = gateway_router(state);
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    Ok((shutdown, handle, format!("http://{address}")))
 }
 
 async fn read_reopened_gateway(
@@ -2583,7 +2584,8 @@ async fn reopened_gateway_keeps_three_worker_quotas_terminal_usage_and_directed_
     drop(a);
     drop(b);
 
-    let (mut child, _stderr, origin) = start_reopened_relay_gateway(directory.path()).await?;
+    let (reopened_shutdown, reopened_handle, origin) =
+        start_reopened_relay_gateway(directory.path()).await?;
     for (token, workers, held) in [
         ("v".repeat(48), vec![&a1, &a2], vec![&a1, &a2]),
         ("w".repeat(48), vec![&first_terminal.worker], vec![]),
@@ -2713,7 +2715,8 @@ async fn reopened_gateway_keeps_three_worker_quotas_terminal_usage_and_directed_
             assert!(!exported.contains(&hidden.worker_id));
         }
     }
-    child.kill().await?;
+    let _ = reopened_shutdown.send(());
+    tokio::time::timeout(Duration::from_secs(15), reopened_handle).await???;
     assert_eq!(
         rows(
             &directory.path().join("tenant-a.sqlite"),

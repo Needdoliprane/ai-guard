@@ -106,21 +106,18 @@ pub fn validate_human_mode(
     manifest: Option<&Path>,
     envelope: Option<&Path>,
     tenants: Option<&Path>,
-    initialize_stores: bool,
-    initialize_oidc: bool,
 ) -> Result<()> {
     anyhow::ensure!(
         envelope.is_none(),
         "Technical credentials envelopes (--human-credentials-envelope) have been removed in V1; owned gateways authenticate operators via nominative identities only"
     );
     match mode {
-        "legacy" => anyhow::ensure!(
-            manifest.is_none(),
-            "owned human references require explicit owned_sources mode"
+        "legacy" => anyhow::bail!(
+            "--human-source-mode legacy is removed in V1; configure owned sources with --human-source-mode owned_sources --tenants-file <FILE> --human-sources-manifest <FILE> --human-control-config-revision <N>"
         ),
         "owned_sources" => {
             anyhow::ensure!(
-                manifest.is_some() && tenants.is_some() && !initialize_stores && !initialize_oidc,
+                manifest.is_some() && tenants.is_some(),
                 "owned human sources require an existing manifest and tenant registry; initialization and automatic migration are refused"
             )
         }
