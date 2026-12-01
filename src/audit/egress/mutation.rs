@@ -148,6 +148,14 @@ impl Store {
             };
             actor.validate()?;
             let projection = replay(&tx)?;
+            require_session(
+                &tx,
+                change.selector(),
+                None,
+                self.tenant_id(),
+                Some(current.organization_scope()),
+                false,
+            )?;
             let input_hash = MutationRecord::input_hash(self.tenant_id(), &actor, &change)?;
             if let Some((action, hash, json, _)) = projection.operations.get(&change.id()) {
                 cas(action == change.action() && hash == &input_hash)?;
@@ -165,6 +173,16 @@ impl Store {
                 epoch.validate_source(source)?;
                 return Ok(receipt);
             }
+            if matches!(change, Change::Replace { .. }) {
+                require_session(
+                    &tx,
+                    change.selector(),
+                    None,
+                    self.tenant_id(),
+                    Some(current.organization_scope()),
+                    true,
+                )?;
+            }
             let record = MutationRecord {
                 version: 1,
                 tenant_id: self.tenant_id().into(),
@@ -180,9 +198,6 @@ impl Store {
             };
             let at = u64::try_from(clock.at().timestamp_millis())?;
             let mut head = projection.preflight(&record, at)?;
-            if matches!(record.change, Change::Replace { .. }) {
-                require_session(&tx, record.change.selector(), None, self.tenant_id())?;
-            }
             let mut event = Event::new(record.change.kind());
             event.id = record.change.id().to_string();
             event.timestamp = crate::broker_registry::format_time(clock.at());

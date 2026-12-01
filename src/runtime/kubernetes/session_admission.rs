@@ -104,6 +104,7 @@ pub(crate) struct KubernetesSessionAdmissionV2 {
     pub(crate) version: u32,
     pub(crate) authority_fingerprint: String,
     pub(crate) namespace_uid: String,
+    pub(crate) network_policy_name: String,
     pub(crate) network_policy_uid: String,
     pub(crate) network_policy_resource_version: String,
     pub(crate) storage_class_name: String,
@@ -208,11 +209,46 @@ impl KubernetesRuntime {
             version: 1,
             authority_fingerprint: self.binding.fingerprint(),
             namespace_uid: namespace_identity.metadata.uid,
+            network_policy_name: activation.network_policy_name.clone(),
             network_policy_uid,
             network_policy_resource_version,
             storage_class_name: class_name.clone(),
             csi_driver: provisioner,
         })
+    }
+
+    /// Re-reads the tenant namespace's NetworkPolicies and verifies that the
+    /// exact default-deny policy admitted for this session still holds the same
+    /// UID and resourceVersion. Refuses fail-closed on any drift or extra policy.
+    pub(crate) async fn verify_network_policy(
+        &self,
+        admission: &KubernetesSessionAdmissionV2,
+    ) -> Admission<()> {
+        if admission.version != 1
+            || admission.authority_fingerprint != self.binding.fingerprint()
+            || admission.namespace_uid != self.binding.namespace_uid()
+            || !valid_dns_label(&admission.network_policy_name)
+            || !valid_uid(&admission.network_policy_uid)
+            || admission.network_policy_resource_version.is_empty()
+            || admission.network_policy_resource_version.len() > 128
+        {
+            return Err(KubernetesSessionAdmissionError::NetworkPolicyNotDefaultDeny);
+        }
+        let namespace = self.binding.namespace();
+        let policies: Value = self
+            .transport
+            .get_unique(&format!(
+                "/apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies"
+            ))
+            .await?;
+        let (uid, resource_version) =
+            default_deny(&policies, namespace, &admission.network_policy_name)?;
+        if uid != admission.network_policy_uid
+            || resource_version != admission.network_policy_resource_version
+        {
+            return Err(KubernetesSessionAdmissionError::NetworkPolicyNotDefaultDeny);
+        }
+        Ok(())
     }
 
     /// Self reviews of this broker identity only: they show neither what

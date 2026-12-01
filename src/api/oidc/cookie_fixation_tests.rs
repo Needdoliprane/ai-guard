@@ -403,6 +403,7 @@ async fn reap_evicts_expired_browser_states_carrying_correlation_token_digests()
                 session_id: Uuid::new_v4(),
                 created: expired_tx,
                 admission_order: 0,
+                caller_bucket: [0u8; 16],
             },
         );
         registry.exchanging.insert(

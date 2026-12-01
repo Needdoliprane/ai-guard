@@ -325,12 +325,55 @@ const NATIVE_PRINCIPAL_STARTS: u8 = 2;
 
 /// One shared monotonic window. Only successfully admitted, verified native
 /// refreshes may add principal keys; at most eight keys can exist per window.
+/// Unauthenticated starts are additionally partitioned per caller bucket
+/// (`ANONYMOUS_BUCKET_STARTS` inside `ANONYMOUS_STARTS`).
 #[derive(Clone)]
 pub(super) struct StartWindow {
     started: Instant,
     anonymous: u8,
+    anonymous_buckets: HashMap<[u8; 16], u8>,
     authenticated: HashMap<String, u8>,
     tenants: HashMap<RegistryTenantKey, u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnonymousChannel {
+    Web,
+    Native,
+}
+
+fn anonymous_caller_bucket(request: &Request) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    if let Some(axum::extract::ConnectInfo(addr)) = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    {
+        hasher.update(b"oidc-anon-ip-v1:");
+        match addr.ip() {
+            std::net::IpAddr::V4(ip) => hasher.update(ip.octets()),
+            std::net::IpAddr::V6(ip) => hasher.update(ip.octets()),
+        }
+    } else {
+        // Never key anonymous fairness on attacker-rotatable headers like
+        // User-Agent; when ConnectInfo is absent (in-process oneshot tests),
+        // fall back strictly to Host/Origin so header rotation cannot evade
+        // per-bucket rate or slot ceilings.
+        hasher.update(b"oidc-anon-origin-v1:");
+        for name in [header::HOST, header::ORIGIN] {
+            if let Some(value) = request.headers().get(name) {
+                let bytes = value.as_bytes();
+                let len = bytes.len().min(256);
+                hasher.update((len as u32).to_le_bytes());
+                hasher.update(&bytes[..len]);
+            } else {
+                hasher.update(0u32.to_le_bytes());
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut bucket = [0u8; 16];
+    bucket.copy_from_slice(&digest[..16]);
+    bucket
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct NativeCloseChoice {
@@ -425,6 +468,7 @@ fn next_window(
         .unwrap_or_else(|| StartWindow {
             started: now,
             anonymous: 0,
+            anonymous_buckets: HashMap::new(),
             authenticated: HashMap::new(),
             tenants: HashMap::new(),
         });
@@ -468,18 +512,90 @@ fn next_window(
     Ok(window)
 }
 
-enum UnverifiedAnonymousKey {
-    Transaction([u8; 32]),
-    NativeLogin(Uuid),
+fn next_anonymous_window(
+    registry: &Registry,
+    bucket: [u8; 16],
+    now: Instant,
+) -> ApiResult<StartWindow> {
+    let mut window = registry
+        .rate
+        .as_ref()
+        .filter(|rate| now.saturating_duration_since(rate.started) < START_WINDOW)
+        .cloned()
+        .unwrap_or_else(|| StartWindow {
+            started: now,
+            anonymous: 0,
+            anonymous_buckets: HashMap::new(),
+            authenticated: HashMap::new(),
+            tenants: HashMap::new(),
+        });
+    if window.total() >= STARTS_PER_WINDOW || window.anonymous >= ANONYMOUS_STARTS {
+        return Err(capacity());
+    }
+    let bucket_count = window.anonymous_buckets.get(&bucket).copied().unwrap_or(0);
+    if bucket_count >= ANONYMOUS_BUCKET_STARTS
+        || bucket_count == 0 && window.anonymous_buckets.len() >= usize::from(ANONYMOUS_STARTS)
+    {
+        return Err(capacity());
+    }
+    window.anonymous += 1;
+    *window.anonymous_buckets.entry(bucket).or_default() += 1;
+    Ok(window)
 }
 
-pub(super) fn unverified_anonymous_count(registry: &Registry) -> usize {
-    registry.transactions.len()
-        + registry
+fn channel_slots(registry: &Registry, channel: AnonymousChannel) -> usize {
+    match channel {
+        AnonymousChannel::Web => {
+            registry.transactions.len() + registry.deliveries.len() + registry.exchanging.len()
+        }
+        AnonymousChannel::Native => registry
+            .native
+            .values()
+            .filter(|intent| intent.previous.is_none())
+            .count(),
+    }
+}
+
+fn channel_cap(channel: AnonymousChannel) -> usize {
+    match channel {
+        AnonymousChannel::Web => ANONYMOUS_WEB_START_SLOTS,
+        AnonymousChannel::Native => ANONYMOUS_NATIVE_START_SLOTS,
+    }
+}
+
+fn unverified_channel_count(registry: &Registry, channel: AnonymousChannel) -> usize {
+    match channel {
+        AnonymousChannel::Web => registry.transactions.len(),
+        AnonymousChannel::Native => registry
             .native
             .values()
             .filter(|intent| intent.previous.is_none() && intent.intention.is_none())
-            .count()
+            .count(),
+    }
+}
+
+fn bucket_channel_count(registry: &Registry, channel: AnonymousChannel, bucket: [u8; 16]) -> usize {
+    match channel {
+        AnonymousChannel::Web => registry
+            .transactions
+            .values()
+            .filter(|entry| entry.caller_bucket == bucket)
+            .count(),
+        AnonymousChannel::Native => registry
+            .native
+            .values()
+            .filter(|intent| {
+                intent.previous.is_none()
+                    && intent.intention.is_none()
+                    && intent.caller_bucket == bucket
+            })
+            .count(),
+    }
+}
+
+pub(super) fn unverified_anonymous_count(registry: &Registry) -> usize {
+    unverified_channel_count(registry, AnonymousChannel::Web)
+        + unverified_channel_count(registry, AnonymousChannel::Native)
 }
 
 fn pending_new_sessions(registry: &Registry) -> usize {
@@ -493,82 +609,105 @@ fn pending_new_sessions(registry: &Registry) -> usize {
             .count()
 }
 
-/// Evict the single oldest unverified anonymous pending start (`transactions`
-/// or `native` with `previous = None` and `intention = None`). Authenticated
-/// refreshes (`previous = Some(...)`), in-flight exchanges (`exchanging`),
-/// completed deliveries (`deliveries`) and admitted sessions are strictly
-/// immune from anonymous eviction.
-fn evict_oldest_unverified_anonymous(registry: &mut Registry) -> bool {
-    let oldest_tx = registry
-        .transactions
-        .iter()
-        .min_by_key(|(_, entry)| (entry.created, entry.admission_order))
-        .map(|(key, entry)| {
-            (
-                (entry.created, entry.admission_order),
-                UnverifiedAnonymousKey::Transaction(*key),
-            )
-        });
-    let oldest_native = registry
-        .native
-        .iter()
-        .filter(|(_, entry)| entry.previous.is_none() && entry.intention.is_none())
-        .min_by_key(|(_, entry)| (entry.created, entry.admission_order))
-        .map(|(key, entry)| {
-            (
-                (entry.created, entry.admission_order),
-                UnverifiedAnonymousKey::NativeLogin(*key),
-            )
-        });
-    let target = match (oldest_tx, oldest_native) {
-        (Some((tx_age, tx_key)), Some((native_age, native_key))) => {
-            if tx_age <= native_age {
-                Some(tx_key)
-            } else {
-                Some(native_key)
+/// Evict one unverified anonymous pending start strictly within `channel`
+/// (Web never evicts Native and Native never evicts Web). When multiple caller
+/// buckets share the channel, prefer evicting the oldest entry belonging to the
+/// most-occupied bucket so noisy callers cannot displace low-volume logins.
+/// Authenticated refreshes, in-flight exchanges, completed deliveries and
+/// admitted sessions remain strictly immune from anonymous eviction.
+fn evict_unverified_in_channel(registry: &mut Registry, channel: AnonymousChannel) -> bool {
+    let mut counts: HashMap<[u8; 16], usize> = HashMap::new();
+    match channel {
+        AnonymousChannel::Web => {
+            for entry in registry.transactions.values() {
+                *counts.entry(entry.caller_bucket).or_default() += 1;
             }
+            let target = registry
+                .transactions
+                .iter()
+                .min_by_key(|(_, entry)| {
+                    let occupancy = counts.get(&entry.caller_bucket).copied().unwrap_or(0);
+                    (
+                        std::cmp::Reverse(occupancy),
+                        entry.created,
+                        entry.admission_order,
+                    )
+                })
+                .map(|(key, _)| *key);
+            target.is_some_and(|key| registry.transactions.remove(&key).is_some())
         }
-        (Some((_, key)), None) | (None, Some((_, key))) => Some(key),
-        (None, None) => None,
-    };
-    match target {
-        Some(UnverifiedAnonymousKey::Transaction(key)) => {
-            registry.transactions.remove(&key).is_some()
+        AnonymousChannel::Native => {
+            for entry in registry
+                .native
+                .values()
+                .filter(|intent| intent.previous.is_none() && intent.intention.is_none())
+            {
+                *counts.entry(entry.caller_bucket).or_default() += 1;
+            }
+            let target = registry
+                .native
+                .iter()
+                .filter(|(_, entry)| entry.previous.is_none() && entry.intention.is_none())
+                .min_by_key(|(_, entry)| {
+                    let occupancy = counts.get(&entry.caller_bucket).copied().unwrap_or(0);
+                    (
+                        std::cmp::Reverse(occupancy),
+                        entry.created,
+                        entry.admission_order,
+                    )
+                })
+                .map(|(key, _)| *key);
+            target.is_some_and(|key| registry.native.remove(&key).is_some())
         }
-        Some(UnverifiedAnonymousKey::NativeLogin(key)) => registry.native.remove(&key).is_some(),
-        None => false,
     }
 }
 
-fn reserve_anonymous(oidc: &OidcGateway, registry: &mut Registry) -> ApiResult<u64> {
+fn reserve_anonymous(
+    oidc: &OidcGateway,
+    registry: &mut Registry,
+    channel: AnonymousChannel,
+    bucket: [u8; 16],
+) -> ApiResult<u64> {
+    // Reject noisy caller buckets with 429 before allowing them to churn or
+    // displace legitimate users' pending logins.
+    if bucket_channel_count(registry, channel, bucket) >= ANONYMOUS_BUCKET_SLOTS {
+        return Err(capacity());
+    }
     let anonymous = anonymous_slots(registry);
+    let in_channel = channel_slots(registry, channel);
+    let cap = channel_cap(channel);
     let native = native_owners(registry).count();
-    let unverified_anonymous = unverified_anonymous_count(registry);
+    let unverified_channel = unverified_channel_count(registry, channel);
+    let unverified_total = unverified_anonymous_count(registry);
     let new_sessions = pending_new_sessions(registry);
-    let needed = (anonymous + 1)
-        .saturating_sub(ANONYMOUS_START_SLOTS)
+    let needed = (in_channel + 1)
+        .saturating_sub(cap)
+        .max((anonymous + 1).saturating_sub(ANONYMOUS_START_SLOTS))
         .max((anonymous + native + 1).saturating_sub(VOLATILE_START_SLOTS))
         .max((new_sessions + 1).saturating_sub(REGISTRY_SESSION_CAPACITY));
     // Fail closed when non-evictable entries (verified deliveries, in-flight
-    // exchanges, authenticated refreshes or admitted sessions) occupy the bound.
-    if needed > unverified_anonymous {
+    // exchanges, authenticated refreshes or admitted sessions) or the opposite
+    // channel occupy the bound.
+    if needed > unverified_channel || needed > unverified_total {
         return Err(capacity());
     }
-    // Enforce the anonymous start rate limit BEFORE evicting any pending entry,
-    // so rate-limited callers cannot churn legitimate in-flight logins.
-    let rate = next_window(registry, None, None, oidc.admission_now())?;
+    // Enforce both the global and per-bucket anonymous rate limits BEFORE
+    // evicting any pending entry, so rate-limited callers cannot churn logins.
+    let rate = next_anonymous_window(registry, bucket, oidc.admission_now())?;
     let order = registry
         .next_anonymous_order
         .checked_add(1)
         .ok_or_else(audit_unavailable)?;
     for _ in 0..needed {
-        if !evict_oldest_unverified_anonymous(registry) {
+        if !evict_unverified_in_channel(registry, channel) {
             return Err(capacity());
         }
     }
+    let remaining_channel = channel_slots(registry, channel);
     let remaining_anonymous = anonymous_slots(registry);
     let remaining_new_sessions = pending_new_sessions(registry);
-    if remaining_anonymous >= ANONYMOUS_START_SLOTS
+    if remaining_channel >= cap
+        || remaining_anonymous >= ANONYMOUS_START_SLOTS
         || remaining_anonymous + native >= VOLATILE_START_SLOTS
         || remaining_new_sessions >= REGISTRY_SESSION_CAPACITY
     {
@@ -1866,6 +2005,7 @@ pub(super) async fn start(
     let oidc = configured(&state)?;
     web(&oidc, request.headers())?;
     correlation_cookie(request.headers(), oidc.secure_cookie())?;
+    let caller_bucket = anonymous_caller_bucket(&request);
     let body: Version = json_body(request).await?;
     if body.version != 1 {
         return Err(invalid_request());
@@ -1891,7 +2031,8 @@ pub(super) async fn start(
             {
                 return Err(conflict());
             }
-            let admission_order = reserve_anonymous(&oidc, &mut registry)?;
+            let admission_order =
+                reserve_anonymous(&oidc, &mut registry, AnonymousChannel::Web, caller_bucket)?;
             // A caller-created correlation cookie is ignored and replaced.
             // The durable intention is created only by install after verification.
             registry.transactions.insert(
@@ -1905,13 +2046,14 @@ pub(super) async fn start(
                     session_id: session,
                     created: Instant::now(),
                     admission_order,
+                    caller_bucket,
                 },
             );
             Ok((fresh_cookie, correlation_token, key))
         })
         .await?;
     let pending = async {
-        oidc.provider.discover().await?;
+        oidc.provider.ensure_ready().await?;
         oidc.provider
             .begin_login(OidcClientKind::Web, &oidc.config.provider.web_redirect_uri)
             .await
@@ -2211,6 +2353,7 @@ pub(super) async fn native_intent(
     let oidc = configured(&state)?;
     native(request.headers())?;
     let bearer = human_bearer(request.headers()).map(str::to_owned);
+    let caller_bucket = anonymous_caller_bucket(&request);
     let body: NativeRequest = json_body(request).await?;
     if body.version != 1 {
         return Err(invalid_request());
@@ -2222,10 +2365,10 @@ pub(super) async fn native_intent(
                     return Err(human_sources::unavailable());
                 }
                 return owned.with_verified_authentication(|| {
-                    native_intent_sync(&state, oidc, bearer, body)
+                    native_intent_sync(&state, oidc, bearer, caller_bucket, body)
                 });
             }
-            native_intent_sync(&state, oidc, bearer, body)
+            native_intent_sync(&state, oidc, bearer, caller_bucket, body)
         })
         .await
 }
@@ -2233,6 +2376,7 @@ fn native_intent_sync(
     state: &GatewayState,
     oidc: Arc<OidcGateway>,
     bearer: Option<String>,
+    caller_bucket: [u8; 16],
     body: NativeRequest,
 ) -> ApiResult<Json<Value>> {
     match body.action {
@@ -2249,7 +2393,12 @@ fn native_intent_sync(
             } else {
                 reap(&oidc, &mut registry)?;
             }
-            let admission_order = reserve_anonymous(&oidc, &mut registry)?;
+            let admission_order = reserve_anonymous(
+                &oidc,
+                &mut registry,
+                AnonymousChannel::Native,
+                caller_bucket,
+            )?;
             registry.native.insert(
                 intent_id,
                 NativeIntent {
@@ -2260,6 +2409,7 @@ fn native_intent_sync(
                     previous: None,
                     created: Instant::now(),
                     admission_order,
+                    caller_bucket,
                     native_close: None,
                     registry_tenant: None,
                 },
@@ -2333,6 +2483,7 @@ fn native_intent_sync(
                     previous: Some(previous.binding.clone()),
                     created: previous.created,
                     admission_order: 0,
+                    caller_bucket: [0u8; 16],
                     native_close: None,
                     registry_tenant,
                 },

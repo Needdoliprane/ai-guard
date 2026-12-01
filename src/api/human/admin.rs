@@ -546,13 +546,7 @@ pub(super) async fn change_owned_grant(
     let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
     let headers = parts.headers.clone();
     let (_, change) = grant_change_body(Request::from_parts(parts, body)).await?;
-    change_grant(
-        VerifiedWriterHuman(proof),
-        State(state),
-        headers,
-        Ok(Json(change)),
-    )
-    .await
+    change_grant_parsed(proof, state, headers, change).await
 }
 
 /// `POST /api/v1/human/admin/grants`: a delegated replacement of the shares
@@ -562,9 +556,18 @@ pub(super) async fn change_grant(
     VerifiedWriterHuman(proof): VerifiedWriterHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    body: Result<Json<HumanGrantChangeV1>, axum::extract::rejection::JsonRejection>,
+    request: Request,
 ) -> ApiResult<Json<HumanGrantChangeReceiptV1>> {
-    let Json(change) = body.map_err(|_| invalid_grant_request())?;
+    let (_, change) = grant_change_body(request).await?;
+    change_grant_parsed(proof, state, headers, change).await
+}
+
+async fn change_grant_parsed(
+    proof: VerifiedHuman,
+    state: GatewayState,
+    headers: HeaderMap,
+    change: HumanGrantChangeV1,
+) -> ApiResult<Json<HumanGrantChangeReceiptV1>> {
     let expected_revision: u64 = change
         .expected_revision
         .parse()
@@ -685,7 +688,7 @@ pub(super) async fn owned_operator_settle(
     }
     let selected = headers.clone();
     run_human_writer(&state, &proof, Some(&selected), move |state, proof| {
-        let (_, tenant, scope) = selected_context_for_writer(&state, &proof, &headers)?;
+        let (context, tenant, scope) = selected_context_for_writer(&state, &proof, &headers)?;
         if scope.mode() != ContextModeV1::Administration
             || !scope.has_capability(HumanCapabilityV1::SettleExecution)
         {
@@ -704,9 +707,10 @@ pub(super) async fn owned_operator_settle(
         let result = owned.operator_settle(
             source,
             store,
-            &proof.credential.principal,
+            &scope,
             &proof.credential.credential_id,
             &settlement,
+            &|| session_still_authorized(&state, &proof, &context),
         )?;
         reauthenticate_for_writer(&state, &proof)?;
         unredacted(&proof, &result)?;

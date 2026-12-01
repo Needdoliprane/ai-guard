@@ -497,7 +497,14 @@ fn start_bootstrap_test_gateway(
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
     command
-        .args(["gateway", "--listen", "127.0.0.1:0", "--tenants-file"])
+        .args([
+            "gateway",
+            "--listen",
+            "127.0.0.1:0",
+            "--human-source-mode",
+            "legacy",
+            "--tenants-file",
+        ])
         .arg(registry);
     if let Some(backup_root) = backup_root {
         command
@@ -627,7 +634,14 @@ async fn cli_rejects_backup_root_overlapping_configured_credential_directory_bef
     for (label, backup_root) in overlap_cases {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
         command
-            .args(["gateway", "--listen", "127.0.0.1:0", "--tenants-file"])
+            .args([
+                "gateway",
+                "--listen",
+                "127.0.0.1:0",
+                "--human-source-mode",
+                "legacy",
+                "--tenants-file",
+            ])
             .arg(&registry)
             .arg("--initialize-supervised-stores")
             .arg(&backup_root)
@@ -765,7 +779,14 @@ async fn cli_rejects_backup_root_overlapping_configured_credential_directory_bef
     std::fs::set_permissions(&retry_backup_root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut retry_command = Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
     retry_command
-        .args(["gateway", "--listen", "127.0.0.1:0", "--tenants-file"])
+        .args([
+            "gateway",
+            "--listen",
+            "127.0.0.1:0",
+            "--human-source-mode",
+            "legacy",
+            "--tenants-file",
+        ])
         .arg(&registry)
         .arg("--initialize-supervised-stores")
         .arg(&retry_backup_root)

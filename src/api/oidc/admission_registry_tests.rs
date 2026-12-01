@@ -340,9 +340,9 @@ async fn finish(fixture: &Fixture, reader: &Admitted, intent: Uuid) {
 async fn anonymous_web_pressure(fixture: &Fixture) {
     let oidc = fixture.state.oidc.as_ref().unwrap();
     let before = oidc.audit.verify().unwrap();
-    for _ in 0..224 {
-        // Only setup's anonymous rate window is advanced. The 224 transactions
-        // are produced by status+start, never inserted into the private map.
+    for index in 0..ANONYMOUS_WEB_START_SLOTS {
+        // Only setup's anonymous rate window is advanced. The 112 web
+        // transactions are produced by status+start across distinct buckets.
         reset_start_window(oidc);
         let response = gateway_router(fixture.state.clone())
             .oneshot(
@@ -361,6 +361,7 @@ async fn anonymous_web_pressure(fixture: &Fixture) {
                     .header("origin", "http://127.0.0.1:18100")
                     .header("sec-fetch-site", "same-origin")
                     .header("sec-fetch-mode", "cors")
+                    .header(header::USER_AGENT, format!("web-pressure-{}", index % 5))
                     .body(Body::from(json!({"version":1}).to_string()))
                     .unwrap(),
             )
@@ -385,6 +386,16 @@ async fn anonymous_web_pressure(fixture: &Fixture) {
         let correlation_token = value["correlation_token"].as_str().unwrap();
         assert_eq!(correlation_token.len(), 64);
     }
+    for index in 0..ANONYMOUS_NATIVE_START_SLOTS {
+        reset_start_window(oidc);
+        let agent = format!("native-pressure-{}", index % 5);
+        assert_eq!(
+            request_as(&fixture.state, json!({"kind":"login"}), None, Some(&agent))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
     assert_eq!(
         oidc.audit.verify().unwrap(),
         before,
@@ -392,8 +403,8 @@ async fn anonymous_web_pressure(fixture: &Fixture) {
     );
     {
         let registry = oidc.registry.lock().unwrap();
-        assert_eq!(registry.transactions.len(), 224);
-        assert_eq!(anonymous_slots(&registry), 224);
+        assert_eq!(registry.transactions.len(), ANONYMOUS_WEB_START_SLOTS);
+        assert_eq!(anonymous_slots(&registry), ANONYMOUS_START_SLOTS);
         assert!(
             registry
                 .transactions
@@ -405,9 +416,14 @@ async fn anonymous_web_pressure(fixture: &Fixture) {
     }
     reset_start_window(oidc);
     assert_eq!(
-        request(&fixture.state, json!({"kind":"login"}), None)
-            .await
-            .0,
+        request_as(
+            &fixture.state,
+            json!({"kind":"login"}),
+            None,
+            Some("native-pressure-extra"),
+        )
+        .await
+        .0,
         StatusCode::OK
     );
     assert_eq!(

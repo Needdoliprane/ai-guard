@@ -19,6 +19,7 @@ impl Store {
     pub(in crate::audit) fn egress_policy_inspection_checked(
         &self,
         tx: &CheckedTransaction<'_>,
+        current: &crate::identity::AuthorizedScopeV1,
         request: &EgressPolicyInspectionRequestV1,
         clock: &workload::AuthorizedControlTimeV1,
     ) -> anyhow::Result<EgressPolicyInspectionV1> {
@@ -29,20 +30,31 @@ impl Store {
             .map_err(|_| EgressStoreFailure::Invalid)?;
         let projection = replay(tx)?;
         let selector = request.selector();
-        let head = match projection.heads.get(selector) {
-            Some(head) => HeadObservation::Present {
-                revision: head.policy.revision(),
-                epoch: head.epoch,
-                state: head.state,
-            },
-            None => HeadObservation::Absent,
-        };
         let (ceiling, resource) = match selector {
             EgressPolicySelectorV1::Tenant => (
                 CeilingObservation::NotApplicable,
                 ResourceObservation::NotApplicable,
             ),
             EgressPolicySelectorV1::Session(id) => {
+                let resource = crate::identity::ResourceRefV1 {
+                    kind: crate::identity::ResourceKindV1::Session,
+                    resource_id: id.clone(),
+                };
+                let presence = match current_session_grant(tx, &resource)? {
+                    None => ResourceObservation::Absent,
+                    Some(grant) => {
+                        grant.validate()?;
+                        ensure(grant.tenant_id == self.tenant_id() && grant.resource == resource)?;
+                        if grant.organization_scope != current.organization_scope() {
+                            return Err(EgressStoreFailure::Permission.into());
+                        }
+                        if grant.active {
+                            ResourceObservation::Active
+                        } else {
+                            ResourceObservation::Inactive
+                        }
+                    }
+                };
                 let ceiling = match projection.heads.get(&EgressPolicySelectorV1::Tenant) {
                     None => CeilingObservation::Absent,
                     Some(head) if head.state == EgressPolicyStateV1::Active => {
@@ -57,24 +69,16 @@ impl Store {
                         epoch: head.epoch,
                     },
                 };
-                let resource = crate::identity::ResourceRefV1 {
-                    kind: crate::identity::ResourceKindV1::Session,
-                    resource_id: id.clone(),
-                };
-                let presence = match current_session_grant(tx, &resource)? {
-                    None => ResourceObservation::Absent,
-                    Some(grant) => {
-                        grant.validate()?;
-                        ensure(grant.tenant_id == self.tenant_id() && grant.resource == resource)?;
-                        if grant.active {
-                            ResourceObservation::Active
-                        } else {
-                            ResourceObservation::Inactive
-                        }
-                    }
-                };
                 (ceiling, presence)
             }
+        };
+        let head = match projection.heads.get(selector) {
+            Some(head) => HeadObservation::Present {
+                revision: head.policy.revision(),
+                epoch: head.epoch,
+                state: head.state,
+            },
+            None => HeadObservation::Absent,
         };
         let namespace = crate::audit::control::supervision::namespace(tx)?;
         let scope = EgressPolicyExpectedScopeV1::new(self.tenant_id(), &namespace)

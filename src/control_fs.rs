@@ -927,10 +927,11 @@ fn same_file_state(left: &Metadata, right: &Metadata) -> bool {
         && left.ctime_nsec() == right.ctime_nsec()
 }
 
-/// Read an explicitly projected TLS file without weakening private-file rules.
-/// The namespace is protected from unrelated UIDs; root and the control UID
-/// remain trusted. Returned bytes are a snapshot, not an immutable pathname.
-pub(crate) fn read_trusted_projected_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+/// Read an explicitly projected trusted file (TLS material or security policy)
+/// without weakening private-file rules. The namespace is protected from
+/// unrelated UIDs; root and the control UID remain trusted. Returned bytes are
+/// a snapshot, not an immutable pathname.
+pub fn read_trusted_projected_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     ensure!(
         max_bytes <= MAX_PRIVATE_FILE_BYTES,
         "projected file limit invalid"

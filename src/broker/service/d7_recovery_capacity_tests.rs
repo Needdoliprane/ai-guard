@@ -54,7 +54,8 @@ enum NativeCase17 {
     Running,
     Retained(Box<NativeWork17>),
 }
-static NATIVE_CASES17: std::sync::Mutex<[NativeCase17; 7]> = std::sync::Mutex::new([
+static NATIVE_CASES17: std::sync::Mutex<[NativeCase17; 8]> = std::sync::Mutex::new([
+    NativeCase17::Vacant,
     NativeCase17::Vacant,
     NativeCase17::Vacant,
     NativeCase17::Vacant,
@@ -1007,5 +1008,375 @@ async fn d7_claim_blocks_observed_terminal_while_live_unacknowledged_across_epoc
     temporary.observed();
     drop(root);
     role_temp.observed();
+    native.complete();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn d7_multi_profile_restore_stops_prioritizes_profile_b_live_ahead_of_profile_a_terminal() {
+    assert!(
+        EnforcerStopClient::take_created_clients_for_test().is_extinct(),
+        "D7 multi-profile test thread already has an unrelated live STOP client"
+    );
+    let mut native = NativeGuard17::new(7);
+    let temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    for name in [
+        "root",
+        "root/journals",
+        "root/journals/profile_a",
+        "root/journals/profile_b",
+        "config-a",
+        "config-b",
+        "sources",
+        "exports",
+    ] {
+        fs::create_dir(base.join(name)).unwrap();
+        fs::set_permissions(base.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let installation = Uuid::from_u128(0x44444444444444448444444444444444);
+    let gateway = "http://127.0.0.1:8787";
+    let store_a = Store::open(&base.join("audit-a.sqlite"), Redactor::new(vec![]), 1000).unwrap();
+    store_a
+        .migrate_control_v3(&base.join("migration-a.sqlite"))
+        .unwrap();
+    let ns_a = Uuid::parse_str(
+        store_a
+            .supervision_state()
+            .unwrap()
+            .control_namespace_uuid
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    let store_b = Store::open(&base.join("audit-b.sqlite"), Redactor::new(vec![]), 1000).unwrap();
+    store_b
+        .migrate_control_v3(&base.join("migration-b.sqlite"))
+        .unwrap();
+    let ns_b = Uuid::parse_str(
+        store_b
+            .supervision_state()
+            .unwrap()
+            .control_namespace_uuid
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    let scope_a =
+        JournalScopeV1::new(installation, "tenant-profile-a", gateway, ns_a, "profile_a").unwrap();
+    let scope_b =
+        JournalScopeV1::new(installation, "tenant-profile-b", gateway, ns_b, "profile_b").unwrap();
+
+    let manual_path = base.join("manual-multi-profile.env");
+    fs::write(&manual_path, b"FIXTURE_KEY=synthetic-multi-profile-123\n").unwrap();
+    fs::set_permissions(&manual_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let make_plan = |op: Uuid| {
+        let session = Uuid::new_v4();
+        let mut p = plan(op);
+        p["session"] = json!(session);
+        p["options"]["gateway"] = json!(gateway);
+        p["options"]["secret_env_file"] = json!(&manual_path);
+        p["options"]["profile"] = json!("observe");
+        p["options"]["network"] = json!("bridge");
+        p["request"]["profile"] = json!("observe");
+        p["request"]["request_id"] = json!(Uuid::new_v4().to_string());
+        p["request"]["sandbox_id"] = json!(session.to_string());
+        p["request"]["agent_id"] = json!(format!("generic-{session}"));
+        p["request"]["session_id"] = json!(session.to_string());
+        p["request"]["correlation_id"] = json!(Uuid::new_v4().to_string());
+        p["request"]["trace_id"] = json!(Uuid::new_v4().to_string());
+        p
+    };
+
+    // Profile A: 0 live jobs, 1 unretired ObservedTerminal Arm.
+    let term_op = Uuid::from_u128(0x00000000000040008000000000000010);
+    {
+        let journal_a = Journal::open(
+            &Directory::open_existing(&base.join("root/journals/profile_a")).unwrap(),
+            scope_a.clone(),
+            &FsExclusions::new(),
+            JournalLimitsV1::default(),
+            ControlSecrets::new(Vec::new()).unwrap(),
+        )
+        .unwrap();
+        let p = make_plan(term_op);
+        let intent = ExecutionIntentV1::from_plan_bytes(&serde_json::to_vec(&p).unwrap()).unwrap();
+        let source = PrivateFile::open(&manual_path, 64 * 1024).unwrap();
+        let ReserveResult::New(ticket) = journal_a
+            .reserve(term_op, br#"{"profile_a_terminal":true}"#)
+            .unwrap()
+        else {
+            panic!("fresh profile A reservation required");
+        };
+        let accepted = journal_a
+            .accept(
+                ticket,
+                &intent,
+                BindingInputs::Manual { source: &source },
+                &CheckpointPayloadV1::initial(&intent).unwrap(),
+            )
+            .unwrap();
+        prepare_manual_arm_mode(
+            &journal_a,
+            &store_a,
+            &intent,
+            p,
+            accepted.head(),
+            accepted.binding_manifest(),
+            1,
+            true,
+        );
+    }
+
+    // Profile B: 2 completed jobs plus 1 LIVE Arm with durable Cancel.
+    let live_op = Uuid::from_u128(0x00000000000040008000000000000020);
+    let live_cancel = Uuid::new_v4();
+    {
+        let journal_b = Journal::open(
+            &Directory::open_existing(&base.join("root/journals/profile_b")).unwrap(),
+            scope_b.clone(),
+            &FsExclusions::new(),
+            JournalLimitsV1::default(),
+            ControlSecrets::new(Vec::new()).unwrap(),
+        )
+        .unwrap();
+        for extra_op in [
+            Uuid::from_u128(0x00000000000040008000000000000011),
+            Uuid::from_u128(0x00000000000040008000000000000012),
+        ] {
+            let p = make_plan(extra_op);
+            let intent =
+                ExecutionIntentV1::from_plan_bytes(&serde_json::to_vec(&p).unwrap()).unwrap();
+            let source = PrivateFile::open(&manual_path, 64 * 1024).unwrap();
+            let ReserveResult::New(ticket) = journal_b
+                .reserve(extra_op, br#"{"profile_b_completed":true}"#)
+                .unwrap()
+            else {
+                panic!("fresh profile B completed reservation required");
+            };
+            let accepted = journal_b
+                .accept(
+                    ticket,
+                    &intent,
+                    BindingInputs::Manual { source: &source },
+                    &CheckpointPayloadV1::initial(&intent).unwrap(),
+                )
+                .unwrap();
+            prepare_manual_arm_mode(
+                &journal_b,
+                &store_b,
+                &intent,
+                p,
+                accepted.head(),
+                accepted.binding_manifest(),
+                1,
+                true,
+            );
+        }
+        let p = make_plan(live_op);
+        let intent = ExecutionIntentV1::from_plan_bytes(&serde_json::to_vec(&p).unwrap()).unwrap();
+        let source = PrivateFile::open(&manual_path, 64 * 1024).unwrap();
+        let ReserveResult::New(ticket) = journal_b
+            .reserve(live_op, br#"{"profile_b_live":true}"#)
+            .unwrap()
+        else {
+            panic!("fresh profile B live reservation required");
+        };
+        let accepted = journal_b
+            .accept(
+                ticket,
+                &intent,
+                BindingInputs::Manual { source: &source },
+                &CheckpointPayloadV1::initial(&intent).unwrap(),
+            )
+            .unwrap();
+        prepare_manual_arm_mode(
+            &journal_b,
+            &store_b,
+            &intent,
+            p,
+            accepted.head(),
+            accepted.binding_manifest(),
+            1,
+            false,
+        );
+        let stops_b = crate::broker::journal::recovery::StopJournal::from_full(&journal_b);
+        let projection = stops_b.append_cancel(live_op, live_cancel).unwrap();
+        assert_eq!(projection.stops().len(), 1);
+        assert!(!projection.stops()[0].observed_terminal());
+    }
+
+    // Read expected arm identities once and release both journal leases before
+    // invoking production Service::restore_stops().
+    let root_dir = Directory::open_existing(&base.join("root")).unwrap();
+    let empty_material = Arc::new(Material {
+        literals: Vec::new(),
+        files: Vec::new(),
+        parents: Vec::new(),
+        exclusions: FsExclusions::new(),
+        complete: true,
+    });
+    let (term_arm, term_hash) = {
+        let (report_a, incomplete_a) = super::super::super::recover_existing_profile(
+            &root_dir,
+            scope_a.clone(),
+            &empty_material,
+        )
+        .unwrap();
+        assert!(!incomplete_a);
+        let report_a = report_a.unwrap();
+        let target = &report_a.jobs()[0].stops()[0];
+        assert!(target.observed_terminal());
+        let (_, hash) = recovery_registration(report_a.scope(), target);
+        (target.arm().operation_id.clone(), hash)
+    };
+    let (live_arm, live_hash) = {
+        let (report_b, incomplete_b) = super::super::super::recover_existing_profile(
+            &root_dir,
+            scope_b.clone(),
+            &empty_material,
+        )
+        .unwrap();
+        assert!(!incomplete_b);
+        let report_b = report_b.unwrap();
+        let live_job = report_b
+            .jobs()
+            .iter()
+            .find(|job| job.operation_id() == live_op)
+            .expect("profile B live job");
+        let target = &live_job.stops()[0];
+        assert!(!target.observed_terminal());
+        let (_, hash) = recovery_registration(report_b.scope(), target);
+        (target.arm().operation_id.clone(), hash)
+    };
+
+    // Configure strict 1-slot capacity with 0 recovery stop owners so Profile A
+    // and Profile B contend for a single enforcer slot.
+    let config_path = base.join("multi-profile-registry.json");
+    fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "installation_id": installation,
+            "root": base.join("root"),
+            "max_enforcer_slots": 1,
+            "max_recovery_stop_owners": 0,
+            "profiles": [
+                {
+                    "id": "profile_a",
+                    "gateway": gateway,
+                    "tenant_id": "tenant-profile-a",
+                    "control_namespace_uuid": ns_a,
+                    "config_dir": base.join("config-a"),
+                    "runner_token_file": base.join("config-a/never-read.token"),
+                    "runtime": "docker",
+                    "runtime_program": "/usr/bin/false",
+                    "runtime_endpoint": "unix:///never-used",
+                    "image": "never-used:test",
+                    "policy_profile": "observe",
+                    "network": "bridge",
+                    "allow_rootful_runtime": false,
+                    "max_timeout_seconds": 30,
+                    "allow_capture_output": false,
+                    "managed_clients": false,
+                    "source_roots": [base.join("sources")],
+                    "export_roots": [base.join("exports")]
+                },
+                {
+                    "id": "profile_b",
+                    "gateway": gateway,
+                    "tenant_id": "tenant-profile-b",
+                    "control_namespace_uuid": ns_b,
+                    "config_dir": base.join("config-b"),
+                    "runner_token_file": base.join("config-b/never-read.token"),
+                    "runtime": "docker",
+                    "runtime_program": "/usr/bin/false",
+                    "runtime_endpoint": "unix:///never-used",
+                    "image": "never-used:test",
+                    "policy_profile": "observe",
+                    "network": "bridge",
+                    "allow_rootful_runtime": false,
+                    "max_timeout_seconds": 30,
+                    "allow_capture_output": false,
+                    "managed_clients": false,
+                    "source_roots": [base.join("sources")],
+                    "export_roots": [base.join("exports")]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let registry = Arc::new(Registry::load(&config_path).unwrap());
+    assert_eq!(registry.data.max_recovery_stop_owners, 0);
+
+    let (role_tmp, role_root) = recovery_role_fixture();
+    let role_temp = RetainedTemp17(Some(role_tmp));
+    native.work().journal_path = Some(base.clone());
+    native.spawn_child(&role_root, 1, 0);
+    native.observe_endpoint(&role_root).await;
+    let client = client17(&role_root, 1, 0).await;
+    let client_owners = EnforcerStopClient::take_created_clients_for_test();
+
+    let jobs_a = Arc::new(ProfileJobs::new());
+    let jobs_b = Arc::new(ProfileJobs::new());
+    let recovery_service = Service {
+        full_owners: FullOwners::new(1).unwrap(),
+        cold_owners: retained_audit::ColdOwners::new(1).unwrap(),
+        registry,
+        root: root_dir,
+        material: empty_material,
+        profiles: BTreeMap::from([
+            ("profile_a".to_owned(), Arc::clone(&jobs_a)),
+            ("profile_b".to_owned(), Arc::clone(&jobs_b)),
+        ]),
+        enforcer: None,
+        stop_enforcer: Some(client.clone()),
+        blocking: Arc::new(Semaphore::new(4)),
+        preparation: Arc::new(Semaphore::new(2)),
+        execution: Arc::new(Semaphore::new(1)),
+        stopping: Arc::new(AtomicBool::new(false)),
+        fenced: Arc::new(AtomicBool::new(false)),
+    };
+    tokio::time::timeout(Duration::from_secs(20), recovery_service.restore_stops())
+        .await
+        .expect("multi-profile Service::restore_stops timed out");
+
+    let delivered =
+        wait_for_cancel_without_business_retry(&client, &live_arm, &live_hash, live_cancel).await;
+    let live_slot = client.query_stop(&live_arm, &live_hash).await.expect(
+        "Profile B live Arm must win the sole enforcer slot ahead of Profile A terminal Arm",
+    );
+    assert!(
+        delivered && live_slot.cancel_command_id() == Some(live_cancel),
+        "Profile B live Arm must receive durable Cancel without starvation by Profile A"
+    );
+    assert_eq!(
+        client.query_stop(&term_arm, &term_hash).await.err(),
+        Some(EnforcerError::Conflict),
+        "Profile A ObservedTerminal Arm must not occupy the sole slot ahead of Profile B live Arm"
+    );
+    assert!(jobs_a.writer.get().is_some());
+    assert!(jobs_b.writer.get().is_some());
+
+    let status = client.status().await.unwrap();
+    assert_eq!(status.slot_count(), 1);
+    drop(recovery_service);
+    drop(jobs_a);
+    drop(jobs_b);
+    drop(client);
+    let expires = std::time::Instant::now() + Duration::from_secs(5);
+    while !client_owners.is_extinct() && std::time::Instant::now() < expires {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(client_owners.is_extinct());
+    native.close_child_observed().await;
+    drop(role_root);
+    role_temp.observed();
+    drop(temp);
     native.complete();
 }

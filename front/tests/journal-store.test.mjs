@@ -409,11 +409,18 @@ test("le Journal ne relit rien par période : une relecture remplace celle en vo
   store.close();
 });
 
-test("par le client nominatif réel, un refus du direct sans corps conforme est un refus, jamais une déconnexion relancée", async (t) => {
+test("par le client nominatif réel, un refus 403 du direct retire immédiatement la page et ne relance jamais", async (t) => {
   present();
-  // What an intermediary answers in place of the control: a 403 without the error contract, as a response or as a stream frame.
-  const refusals = [["réponse 403 sans corps conforme", () => Response.json({}, { status: 403 })],
-    ["trame d’erreur non conforme", () => new Response("event: error\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } })]];
+  // An intermediary 403 without the error contract, a structured 403 permission_denied, or a malformed SSE error frame
+  // (which HumanApiClient maps fail-closed to 403) must never retry AND must immediately withdraw displayed items.
+  const refusals = [
+    ["réponse 403 sans corps conforme", () => Response.json({}, { status: 403 })],
+    [
+      "réponse 403 permission_denied du contrôle",
+      () => Response.json({ error: { code: "permission_denied", message: "Refus permission_denied", retry_action: "review_permissions" } }, { status: 403 }),
+    ],
+    ["trame d’erreur non conforme", () => new Response("event: error\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } })],
+  ];
   for (const [name, refuse] of refusals) {
     let streams = 0;
     const api = new HumanApiClient("fixture-human-secret-123456789", { onAuthentication: () => {}, onContextInvalidated: () => {} }, async (path) => {
@@ -426,11 +433,11 @@ test("par le client nominatif réel, un refus du direct sans corps conforme est 
     const time = clock(); const store = new module.JournalStore(api, time, () => {});
     await store.open();
     for (let turn = 0; turn < 50 && store.state.live === "connecting"; turn++) await tick();
-    assert.equal(store.state.live, "refused", `${name} : un refus n’est pas une déconnexion`);
     assert.equal(time.timers.size, 0, `${name} : aucune relance n’est programmée`);
     assert.equal(streams, 1, `${name} : le flux n’est demandé qu’une fois`);
-    assert.match(store.state.liveMessage, /^Consultation refusée/, `${name} : le motif dit un refus`);
-    assert.equal(store.state.items.length, 5, `${name} : la page lue reste affichée`);
+    assert.equal(store.state.phase, "forbidden", `${name} : un 403 sur le direct bascule le journal en interdit`);
+    assert.equal(store.state.live, "off", `${name} : le direct est fermé après retrait`);
+    assert.equal(store.state.items.length, 0, `${name} : les événements affichés sont retirés sur 403`);
     store.close(); api.close();
   }
 });

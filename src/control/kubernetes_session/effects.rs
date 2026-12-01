@@ -345,6 +345,56 @@ impl KubernetesSessionTerminalV2 {
     }
 }
 
+/// Audited resolution of a previously recorded `Uncertain` `Create` step once
+/// the broker or recovery observes whether the Kubernetes object is absent
+/// (allowing quota settlement) or present with an exact UID (binding the UID
+/// so normal terminal observation and cleanup proceed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum KubernetesSessionUncertainResolutionKindV2 {
+    ObservedAbsent,
+    ObservedPresent { object_uid: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesSessionUncertainResolutionV2 {
+    pub version: u32,
+    pub operation_id: String,
+    pub reservation_id: String,
+    pub step: u32,
+    pub uncertain_result_operation_id: String,
+    pub resolution: KubernetesSessionUncertainResolutionKindV2,
+    pub observed_at: String,
+}
+impl KubernetesSessionUncertainResolutionV2 {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        require(
+            self.version == 1
+                && (1..=MAX_EFFECT_STEPS).contains(&self.step)
+                && self.operation_id != self.uncertain_result_operation_id
+                && self.operation_id != self.reservation_id
+                && exact_utc_millis(&self.observed_at),
+        )?;
+        uuid(&self.operation_id)?;
+        uuid(&self.reservation_id)?;
+        uuid(&self.uncertain_result_operation_id)?;
+        if let KubernetesSessionUncertainResolutionKindV2::ObservedPresent { object_uid } =
+            &self.resolution
+        {
+            uuid(object_uid)?;
+        }
+        Ok(())
+    }
+    pub fn input_hash(&self) -> anyhow::Result<String> {
+        self.validate()?;
+        digest(
+            b"ai-guard:kubernetes-session-uncertain-resolution:v1\0",
+            self,
+        )
+    }
+}
+
 /// Release of the attempt's quota once every created Pod has an observed
 /// end and no claimed CREATE remains uncertain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

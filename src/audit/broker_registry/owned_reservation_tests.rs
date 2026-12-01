@@ -63,10 +63,15 @@ pub(crate) struct NativeOwnedForTest {
     pub(crate) installation: Uuid,
     pub(crate) initiator: PrincipalRefV1,
     membership_id: String,
+    max_events: u64,
 }
 
 impl NativeOwnedForTest {
     pub(crate) fn new() -> Self {
+        Self::with_max_events(MAX_EVENTS)
+    }
+
+    pub(crate) fn with_max_events(max_events: u64) -> Self {
         let directory = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
@@ -83,8 +88,8 @@ impl NativeOwnedForTest {
                     tenant,
                     installation,
                     Redactor::new(vec![]),
-                    MAX_EVENTS,
-                    AuditCapacityPolicyV1::resolved(MAX_EVENTS),
+                    max_events,
+                    AuditCapacityPolicyV1::resolved(max_events),
                 )
                 .unwrap()
             })
@@ -136,6 +141,7 @@ impl NativeOwnedForTest {
                 account_id: Uuid::new_v4().to_string(),
             },
             membership_id: Uuid::new_v4().to_string(),
+            max_events,
         };
         native.open();
         native.enroll_initiator();
@@ -147,18 +153,19 @@ impl NativeOwnedForTest {
     }
 
     fn try_open(&mut self) -> anyhow::Result<()> {
+        let max_events = self.max_events;
         let sources = self
             .closure
             .sources
             .iter()
             .map(|source| {
-                let capacity = AuditCapacityPolicyV1::resolved(MAX_EVENTS);
+                let capacity = AuditCapacityPolicyV1::resolved(max_events);
                 (
                     source.source_id,
                     HumanOwnedSourceOptions::TenantStore {
                         redactor: Redactor::new(vec![]),
-                        max_events: MAX_EVENTS,
-                        workload: WorkloadAuditPolicyV1::resolved(MAX_EVENTS, &capacity),
+                        max_events,
+                        workload: WorkloadAuditPolicyV1::resolved(max_events, &capacity),
                         capacity,
                         retention: Default::default(),
                     },
@@ -2093,6 +2100,7 @@ fn native_store16_admits_reservation_claim_and_owned_egress_channel_open_preserv
             account_id: Uuid::new_v4().to_string(),
         },
         membership_id: Uuid::new_v4().to_string(),
+        max_events: MAX_EVENTS,
     };
     native.enroll_initiator();
     native.set_capabilities(
@@ -4033,4 +4041,1360 @@ fn helper_claim_export_and_final_scan_refuse_stopped_session_and_logged_out_oidc
             );
         }
     }
+}
+
+/// C03 regression: `Store::owned_operator_settle_scoped` enforces the caller's
+/// selected `AuthorizedScopeV1` (Administration mode + `SettleExecution` +
+/// exact `organization_scope` match against the worker's session grant).
+/// An Org-B operator holding `SettleExecution` cannot settle an Org-A worker,
+/// nor can a Personal-mode Org-A scope; an Org-A Admin scope succeeds.
+#[test]
+fn c03_owned_operator_settle_scoped_rejects_cross_organization_and_personal_mode_and_allows_same_org()
+ {
+    use crate::identity::ContextModeV1;
+
+    let (mut setup, reserved) = Store::owned_reservation_reserved_for_test();
+    let worker = reserved.admission.worker.clone().unwrap();
+    setup.reincarnate_for_test(REINCARNATED_BEARER);
+
+    // Enroll an Org-B admin with SettleExecution strictly in organization-B.
+    let org_b_admin = PrincipalRefV1::HumanLocal {
+        installation_id: setup.native.installation.to_string(),
+        account_id: Uuid::new_v4().to_string(),
+    };
+    let org_b_membership = Uuid::new_v4().to_string();
+    setup.native.mutate(
+        "A",
+        IdentityChangeV1::Account {
+            expected_revision: 0,
+            account: HumanAccountV1 {
+                version: 1,
+                principal: org_b_admin.clone(),
+                display_name: "Org B Admin".into(),
+                revision: 1,
+                active: true,
+            },
+        },
+    );
+    setup.native.mutate(
+        "A",
+        IdentityChangeV1::Membership {
+            expected_revision: 0,
+            membership: MembershipV1 {
+                version: 1,
+                membership_id: org_b_membership.clone(),
+                principal: org_b_admin.clone(),
+                tenant_id: "A".into(),
+                organization_scope: "organization-B".into(),
+                revision: 1,
+                active: true,
+                capabilities: [HumanCapabilityV1::SettleExecution].into_iter().collect(),
+            },
+        },
+    );
+    // Grant SettleExecution to the Org-A initiator too.
+    setup.native.set_capabilities(
+        2,
+        &[
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::SettleExecution,
+        ],
+    );
+
+    let source = setup.native.source("A");
+    let store = setup.native.store("A");
+    let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+
+    let (org_b_scope, org_a_personal, org_a_admin) = {
+        let epoch = setup.native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        let b = store
+            .modern_authorize_human_context(
+                &access,
+                &org_b_admin,
+                &org_b_membership,
+                1,
+                ContextModeV1::Administration,
+            )
+            .unwrap();
+        let a_personal = store
+            .modern_authorize_human_context(
+                &access,
+                &setup.native.initiator,
+                &setup.native.membership_id,
+                2,
+                ContextModeV1::Personal,
+            )
+            .unwrap();
+        let a_admin = store
+            .modern_authorize_human_context(
+                &access,
+                &setup.native.initiator,
+                &setup.native.membership_id,
+                2,
+                ContextModeV1::Administration,
+            )
+            .unwrap();
+        (b, a_personal, a_admin)
+    };
+
+    let mut declared = settlement(&worker, OwnedSettlementEvidenceV1::Absent);
+    declared.provenance = OwnedSettlementProvenanceV1::Declared;
+
+    // 1. Cross-organization Org-B admin MUST be refused with Forbidden.
+    {
+        let epoch = setup.native.bundle().owner.try_write_epoch().unwrap();
+        let access = HumanSourceAccess::write(&epoch, &source).unwrap();
+        assert_eq!(
+            store
+                .owned_operator_settle_scoped(
+                    &access,
+                    &facts,
+                    &org_b_scope,
+                    HumanCapabilityV1::SettleExecution,
+                    &declared,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Forbidden
+        );
+    }
+
+    // 2. Personal mode in Org-A MUST be refused with Forbidden.
+    declared.operation_id = Uuid::new_v4().to_string();
+    {
+        let epoch = setup.native.bundle().owner.try_write_epoch().unwrap();
+        let access = HumanSourceAccess::write(&epoch, &source).unwrap();
+        assert_eq!(
+            store
+                .owned_operator_settle_scoped(
+                    &access,
+                    &facts,
+                    &org_a_personal,
+                    HumanCapabilityV1::SettleExecution,
+                    &declared,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Forbidden
+        );
+    }
+
+    // 3. Same-organization Org-A Administration scope succeeds and releases quota.
+    declared.operation_id = Uuid::new_v4().to_string();
+    let settled = {
+        let epoch = setup.native.bundle().owner.try_write_epoch().unwrap();
+        let access = HumanSourceAccess::write(&epoch, &source).unwrap();
+        store
+            .owned_operator_settle_scoped(
+                &access,
+                &facts,
+                &org_a_admin,
+                HumanCapabilityV1::SettleExecution,
+                &declared,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(settled.worker.state, WorkerStateV1::Cancelled);
+    assert!(!settled.worker.quota_held);
+    drop(source);
+    let _ = store;
+    setup.native.reopen();
+    setup.native.activate();
+}
+
+/// C07 helper regression: `Store::modern_visit_active_broker_candidates` emits
+/// ONLY active, non-revoked, unexpired broker credential digests and excludes
+/// revoked brokers even though their historical digests remain in `workload_digests`.
+#[test]
+fn c07_modern_visit_active_broker_candidates_excludes_revoked_and_expired_brokers() {
+    let native = NativeOwnedForTest::new();
+    native.activate();
+    let active_broker = enroll(
+        &native,
+        "A",
+        grant(&Uuid::new_v4().to_string(), BrokerRuntimeKindV1::Docker),
+        BEARER,
+    );
+    let revoked_broker = enroll(
+        &native,
+        "A",
+        grant(&Uuid::new_v4().to_string(), BrokerRuntimeKindV1::Docker),
+        OTHER_BEARER,
+    );
+    let source = native.source("A");
+    let store = native.store("A");
+    {
+        let epoch = native.bundle().owner.try_write_epoch().unwrap();
+        store
+            .owned_broker_revoke(
+                &epoch,
+                &source,
+                &BrokerRevocationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    broker_id: revoked_broker.grant.broker_id.clone(),
+                    expected_revision: 1,
+                },
+            )
+            .unwrap();
+    }
+    let active_digest: [u8; 32] = Sha256::digest(BEARER.as_bytes()).into();
+    let revoked_digest: [u8; 32] = Sha256::digest(OTHER_BEARER.as_bytes()).into();
+    let mut visited = Vec::new();
+    {
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .modern_visit_active_broker_candidates(&access, |digest| {
+                visited.push(digest);
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert!(
+        visited.contains(&active_digest),
+        "active broker {} must be indexed",
+        active_broker.grant.broker_id
+    );
+    assert!(
+        !visited.contains(&revoked_digest),
+        "revoked broker {} must be excluded from active candidates",
+        revoked_broker.grant.broker_id
+    );
+}
+
+/// C09 regression: `Store::owned_execution_event` (1) appends via ordinary
+/// capacity so flooding `broker.retirement.final` NEVER exhausts `control_reserve`
+/// or blocks mandatory `owned_session_stop`; (2) derives `event.id` server-side
+/// so a broker cannot pre-claim `owned-initial-decision` IDs; (3) rejects spoofed
+/// `agent_id` and stamps `source="broker"` / `provenance="declared"`.
+#[test]
+fn c09_owned_execution_event_protects_control_reserve_and_prevents_event_id_and_provenance_spoofing()
+ {
+    use crate::{control::session_stop::SessionStopRequestV1, identity::ContextModeV1};
+
+    let native = NativeOwnedForTest::with_max_events(80);
+    native.activate();
+    let authority_uuid = Uuid::new_v4();
+    let authority = authority_uuid.to_string();
+    let broker = enroll(
+        &native,
+        "A",
+        grant(&authority, BrokerRuntimeKindV1::Docker),
+        BEARER,
+    );
+    let broker_id = Uuid::parse_str(&broker.grant.broker_id).unwrap();
+    let (launch, template) = commit_owned_launch(
+        &native,
+        &native.initiator,
+        &native.membership_id,
+        1,
+        broker_id,
+        None,
+        &crate::audit::session_prepare::LaunchInitiator::LOCAL,
+    );
+    let source = native.source("A");
+    let store = native.store("A");
+    let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+    let material = {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_launch_material(
+                &access,
+                &OwnedBrokerWindow::new(generation, BEARER),
+                &facts,
+                &id,
+                launch.operation_id,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let hash = material.material_hash().unwrap();
+    let dec = produce_owned_decision(&native, BEARER, launch.operation_id, &hash, None);
+    let spec = template
+        .launch_spec(material.session_id, authority_uuid, &"b".repeat(64))
+        .unwrap();
+    let mut res_req = request(
+        engaged_subject(&native, "A", BEARER),
+        AdmissionV1 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            decision_request: material.decision_request().unwrap(),
+            receipt: dec.receipt,
+            launch: spec,
+        },
+    );
+    res_req.launch_operation_id = Some(launch.operation_id);
+    res_req.launch_material_hash = Some(hash);
+    let reserved = {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_supervised_reservation(
+                &access,
+                &OwnedBrokerWindow::new(generation, BEARER),
+                &facts,
+                &id,
+                &res_req,
+                &Redactor::new(vec![BEARER.to_owned()]),
+                &policy::Policy::default(),
+                &QuotaPolicyV1::default(),
+                None,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let worker = reserved.admission.worker.unwrap();
+
+    // Part A: Spoofed agent_id is refused; target initial-decision ID cannot be
+    // pre-claimed and source/provenance are stamped server-side.
+    let target_launch_b = Uuid::new_v4();
+    let target_decision_id =
+        crate::model::bound_event_id(b"ai-guard:owned-initial-decision:v1", target_launch_b)
+            .to_string();
+    {
+        let mut spoofed = Event::new("broker.batch.result");
+        spoofed.id = Uuid::new_v4().to_string();
+        spoofed.session_id = Some(worker.launch.session_id.clone());
+        spoofed.agent_id = Some("spoofed-broker-b-agent".into());
+        spoofed.data = serde_json::json!({"ok": true});
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        assert_eq!(
+            store
+                .owned_execution_event(
+                    &access,
+                    &OwnedBrokerWindow::new(generation, BEARER),
+                    &facts,
+                    &id,
+                    &worker.worker_id,
+                    &OwnedExecutionEventRequestV1 {
+                        version: 1,
+                        worker_id: worker.worker_id.clone(),
+                        attempt_id: worker.attempt.attempt_id.clone(),
+                        event: spoofed,
+                    },
+                )
+                .unwrap()
+                .unwrap_err(),
+            Refusal::InvalidRequest
+        );
+    }
+    let mut preclaim = Event::new("broker.batch.result");
+    preclaim.id = target_decision_id.clone();
+    preclaim.source = "gateway".into();
+    preclaim.provenance = "observed".into();
+    preclaim.session_id = Some(worker.launch.session_id.clone());
+    preclaim.data = serde_json::json!({"status": "ok"});
+    let preclaim_req = OwnedExecutionEventRequestV1 {
+        version: 1,
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        event: preclaim,
+    };
+    let fresh = {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_execution_event(
+                &access,
+                &OwnedBrokerWindow::new(generation, BEARER),
+                &facts,
+                &id,
+                &worker.worker_id,
+                &preclaim_req,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    assert!(!fresh.replayed);
+    assert_ne!(
+        fresh.event_id, target_decision_id,
+        "server must derive event.id in a dedicated domain"
+    );
+    let replayed = {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_execution_event(
+                &access,
+                &OwnedBrokerWindow::new(generation, BEARER),
+                &facts,
+                &id,
+                &worker.worker_id,
+                &preclaim_req,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    assert!(replayed.replayed);
+    assert_eq!(replayed.event_id, fresh.event_id);
+    assert_eq!(replayed.audit_seq, fresh.audit_seq);
+    {
+        let db = store.db.lock().unwrap();
+        let preclaimed_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE id=?1",
+                [&target_decision_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(preclaimed_count, 0);
+        let payload: String = db
+            .query_row(
+                "SELECT payload FROM events WHERE seq=?1",
+                [fresh.audit_seq],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored: Event = serde_json::from_str(&payload).unwrap();
+        assert_eq!(stored.source, "broker");
+        assert_eq!(stored.provenance, "declared");
+    }
+
+    // Part B: Flood `broker.retirement.final` via `owned_execution_event` until
+    // ordinary capacity stops it; `control_reserve` MUST remain intact so
+    // `owned_session_stop` still commits cleanly.
+    let mut hit_capacity = false;
+    for i in 0..100 {
+        let mut ev = Event::new("broker.retirement.final");
+        ev.id = Uuid::new_v4().to_string();
+        ev.session_id = Some(worker.launch.session_id.clone());
+        ev.data = serde_json::json!({"n": i});
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        match store.owned_execution_event(
+            &access,
+            &OwnedBrokerWindow::new(generation, BEARER),
+            &facts,
+            &id,
+            &worker.worker_id,
+            &OwnedExecutionEventRequestV1 {
+                version: 1,
+                worker_id: worker.worker_id.clone(),
+                attempt_id: worker.attempt.attempt_id.clone(),
+                event: ev,
+            },
+        ) {
+            Ok(Ok(_)) => {}
+            Err(Code::AuditUnavailable) => {
+                hit_capacity = true;
+                break;
+            }
+            other => panic!("unexpected outcome while flooding execution events: {other:?}"),
+        }
+    }
+    assert!(
+        hit_capacity,
+        "ordinary capacity ceiling must engage before control_reserve"
+    );
+
+    let (personal_scope, discovery_gen) = {
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        let scope = store
+            .modern_authorize_human_context(
+                &access,
+                &native.initiator,
+                &native.membership_id,
+                1,
+                ContextModeV1::Personal,
+            )
+            .unwrap();
+        let discovery_gen = store.modern_discovery_generation(&access).unwrap();
+        (scope, discovery_gen)
+    };
+    let write = native.bundle().owner.try_write_epoch().unwrap();
+    let launch_session_uuid = Uuid::parse_str(&launch.session_id).unwrap();
+    let (stop_receipt, _) = store
+        .owned_session_stop(
+            &write,
+            &source,
+            &personal_scope,
+            launch_session_uuid,
+            &SessionStopRequestV1 {
+                version: 1,
+                operation_id: Uuid::new_v4(),
+            },
+            discovery_gen,
+            |_| Ok(()),
+        )
+        .expect("owned_session_stop must still succeed on protected control_reserve");
+    assert_eq!(stop_receipt.session_id, launch_session_uuid);
+}
+
+/// Helper: advance an owned reserved worker on tenant A through Import ->
+/// Verify -> CreateIssued -> Created -> Arm -> StartClaim -> Observe(Running).
+fn drive_owned_worker_to_running_for_test(
+    native: &NativeOwnedForTest,
+    bearer: &str,
+    reserved: &OwnedSupervisedReservationResultV1,
+    intent_hash: &str,
+) -> (WorkerV1, crate::control::RuntimeInspectionV1) {
+    use crate::control::{
+        ArmSubjectV1, HelperPermissionV1, HelperPurposeV1, ImportVerificationReportV1,
+        RuntimeInspectionV1, RuntimeObservationV1, RuntimeStatusV1, WorkerTransitionV1,
+        helper_execution_policy_v1,
+    };
+    let source = native.source("A");
+    let store = native.store("A");
+    let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+    let clock_at = |monotonic_ns: u128| crate::control::HostClockSampleV1 {
+        version: 1,
+        method: crate::control::HostClockMethodV1::DarwinMachContinuousV1,
+        boot_id: "11111111-1111-4111-8111-111111111111".into(),
+        continuous_ns_decimal: monotonic_ns.to_string(),
+        observed_utc: Some((chrono::Utc::now() - chrono::Duration::seconds(2)).to_rfc3339()),
+    };
+    let step_worker = |worker: &WorkerV1, transition: WorkerTransitionV1| -> WorkerV1 {
+        let (generation, id) = authenticated(native, "A", bearer).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_mutate_worker(
+                &access,
+                &OwnedBrokerWindow::new(generation, bearer),
+                &facts,
+                &id,
+                &WorkerMutationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    worker_id: worker.worker_id.clone(),
+                    attempt_id: worker.attempt.attempt_id.clone(),
+                    expected_revision: worker.revision,
+                    transition,
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap()
+            .worker
+    };
+    let arm_once = |arm: &ArmV1| {
+        let (generation, id) = authenticated(native, "A", bearer).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_arm_execution(
+                &access,
+                &OwnedBrokerWindow::new(generation, bearer),
+                &facts,
+                &id,
+                arm,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let mut worker = step_worker(
+        reserved.admission.worker.as_ref().unwrap(),
+        WorkerTransitionV1::Prepare,
+    );
+    let import_id = Uuid::new_v4();
+    let import_policy =
+        helper_execution_policy_v1(&worker, HelperPurposeV1::Import, import_id).unwrap();
+    let import_inspection = RuntimeInspectionV1 {
+        authority_id: import_policy.authority_id.clone(),
+        runtime_kind: import_policy.runtime_kind,
+        container_id: format!("{:064x}", import_id.as_u128()),
+        stable_name: import_policy.stable_name.clone(),
+        volume_name: import_policy.volume_name.clone(),
+        image_id: import_policy.image_id.clone(),
+        spec_hash: import_policy.spec_hash().unwrap(),
+        cpu_millis: import_policy.cpu_millis,
+        memory_bytes: import_policy.memory_bytes,
+        pids_limit: import_policy.pids_limit,
+        network: import_policy.network,
+        security_preset: import_policy.security_preset,
+        restart_policy: import_policy.restart_policy,
+    };
+    let import_armed = arm_once(&ArmV1 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        intent_hash: intent_hash.into(),
+        subject: ArmSubjectV1::Helper {
+            helper_id: import_id.to_string(),
+            purpose: HelperPurposeV1::Import,
+            policy_version: 1,
+            permission: Box::new(HelperPermissionV1::Admission {
+                receipt: reserved.admission.receipt.clone(),
+            }),
+        },
+        inspection: import_inspection.clone(),
+        authority_binding_hash: "aa".repeat(32),
+        configuration_fingerprint_version: 2,
+        configuration_fingerprint: "cc".repeat(32),
+        clock: clock_at(100_000_000_000),
+        timeout_seconds: 120,
+        deadline_ns_decimal: (100_000_000_000_u128 + 120 * 1_000_000_000).to_string(),
+    });
+    {
+        let (generation, id) = authenticated(native, "A", bearer).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_claim_helper_start(
+                &access,
+                &OwnedBrokerWindow::new(generation, bearer),
+                &facts,
+                &id,
+                &HelperStartClaimV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    helper_id: import_id.to_string(),
+                    emitter_id: Uuid::new_v4().to_string(),
+                    arm_receipt: import_armed.receipt.clone(),
+                    clock_check: clock_at(100_000_000_001),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let import_terminal = {
+        let (generation, id) = authenticated(native, "A", bearer).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_observe_helper(
+                &access,
+                &OwnedBrokerWindow::new(generation, bearer),
+                &facts,
+                &id,
+                &HelperObservationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    helper_id: import_id.to_string(),
+                    arm_receipt: import_armed.receipt.clone(),
+                    observation: RuntimeObservationV1 {
+                        inspection: import_inspection,
+                        observed_at: "2026-10-30T12:00:02Z".into(),
+                        status: RuntimeStatusV1::Exited,
+                        running: Some(false),
+                        started_at: Some("2026-10-30T12:00:00Z".into()),
+                        finished_at: Some("2026-10-30T12:00:01Z".into()),
+                        exit_code: Some(0),
+                        oom_killed: Some(false),
+                        restart_count: Some(0),
+                    },
+                    verification: None,
+                },
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let verify_id = Uuid::new_v4();
+    let verify_policy =
+        helper_execution_policy_v1(&worker, HelperPurposeV1::ImportVerification, verify_id)
+            .unwrap();
+    let verify_inspection = RuntimeInspectionV1 {
+        authority_id: verify_policy.authority_id.clone(),
+        runtime_kind: verify_policy.runtime_kind,
+        container_id: format!("{:064x}", verify_id.as_u128()),
+        stable_name: verify_policy.stable_name.clone(),
+        volume_name: verify_policy.volume_name.clone(),
+        image_id: verify_policy.image_id.clone(),
+        spec_hash: verify_policy.spec_hash().unwrap(),
+        cpu_millis: verify_policy.cpu_millis,
+        memory_bytes: verify_policy.memory_bytes,
+        pids_limit: verify_policy.pids_limit,
+        network: verify_policy.network,
+        security_preset: verify_policy.security_preset,
+        restart_policy: verify_policy.restart_policy,
+    };
+    let verify_armed = arm_once(&ArmV1 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        intent_hash: intent_hash.into(),
+        subject: ArmSubjectV1::Helper {
+            helper_id: verify_id.to_string(),
+            purpose: HelperPurposeV1::ImportVerification,
+            policy_version: 1,
+            permission: Box::new(HelperPermissionV1::ImportVerification {
+                import_helper_id: import_id.to_string(),
+                import_arm: import_armed.receipt,
+                import_terminal,
+                manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+            }),
+        },
+        inspection: verify_inspection.clone(),
+        authority_binding_hash: "aa".repeat(32),
+        configuration_fingerprint_version: 2,
+        configuration_fingerprint: "cc".repeat(32),
+        clock: clock_at(100_000_000_002),
+        timeout_seconds: 120,
+        deadline_ns_decimal: (100_000_000_002_u128 + 120 * 1_000_000_000).to_string(),
+    });
+    {
+        let (generation, id) = authenticated(native, "A", bearer).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_claim_helper_start(
+                &access,
+                &OwnedBrokerWindow::new(generation, bearer),
+                &facts,
+                &id,
+                &HelperStartClaimV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    helper_id: verify_id.to_string(),
+                    emitter_id: Uuid::new_v4().to_string(),
+                    arm_receipt: verify_armed.receipt.clone(),
+                    clock_check: clock_at(100_000_000_003),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+    }
+    {
+        let (generation, id) = authenticated(native, "A", bearer).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_observe_helper(
+                &access,
+                &OwnedBrokerWindow::new(generation, bearer),
+                &facts,
+                &id,
+                &HelperObservationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    helper_id: verify_id.to_string(),
+                    arm_receipt: verify_armed.receipt,
+                    observation: RuntimeObservationV1 {
+                        inspection: verify_inspection,
+                        observed_at: "2026-10-30T12:00:02Z".into(),
+                        status: RuntimeStatusV1::Exited,
+                        running: Some(false),
+                        started_at: Some("2026-10-30T12:00:00Z".into()),
+                        finished_at: Some("2026-10-30T12:00:01Z".into()),
+                        exit_code: Some(0),
+                        oom_killed: Some(false),
+                        restart_count: Some(0),
+                    },
+                    verification: Some(ImportVerificationReportV1 {
+                        import_helper_id: import_id.to_string(),
+                        expected_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+                        observed_manifest_digest: worker.launch.workspace_manifest_digest.clone(),
+                    }),
+                },
+            )
+            .unwrap()
+            .unwrap();
+    }
+    worker = step_worker(&worker, WorkerTransitionV1::CreateIssued);
+    let worker_inspection = RuntimeInspectionV1 {
+        authority_id: worker.launch.authority_id.clone(),
+        runtime_kind: worker.launch.runtime_kind,
+        container_id: format!("{:064x}", Uuid::new_v4().as_u128()),
+        stable_name: worker.attempt.stable_name.clone(),
+        volume_name: worker.attempt.volume_name.clone(),
+        image_id: worker.launch.image_id.clone(),
+        spec_hash: worker.spec_hash.clone(),
+        cpu_millis: worker.launch.cpu_millis,
+        memory_bytes: worker.launch.memory_bytes,
+        pids_limit: worker.launch.pids_limit,
+        network: worker.launch.network,
+        security_preset: worker.launch.security_preset,
+        restart_policy: worker.launch.restart_policy,
+    };
+    worker = step_worker(
+        &worker,
+        WorkerTransitionV1::Created {
+            inspection: worker_inspection.clone(),
+        },
+    );
+    let worker_armed = arm_once(&ArmV1 {
+        version: 1,
+        operation_id: Uuid::new_v4().to_string(),
+        worker_id: worker.worker_id.clone(),
+        attempt_id: worker.attempt.attempt_id.clone(),
+        expected_revision: worker.revision,
+        intent_hash: intent_hash.into(),
+        subject: ArmSubjectV1::Worker,
+        inspection: worker_inspection.clone(),
+        authority_binding_hash: "aa".repeat(32),
+        configuration_fingerprint_version: 2,
+        configuration_fingerprint: "bb".repeat(32),
+        clock: clock_at(100_000_000_010),
+        timeout_seconds: worker.launch.timeout_seconds,
+        deadline_ns_decimal: (100_000_000_010_u128
+            + u128::from(worker.launch.timeout_seconds) * 1_000_000_000)
+            .to_string(),
+    });
+    let claimed = {
+        let (generation, id) = authenticated(native, "A", bearer).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_claim_armed_start(
+                &access,
+                &OwnedBrokerWindow::new(generation, bearer),
+                &facts,
+                &id,
+                &ArmedStartClaimV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    worker_id: worker.worker_id.clone(),
+                    attempt_id: worker.attempt.attempt_id.clone(),
+                    expected_revision: worker.revision,
+                    emitter_id: Uuid::new_v4().to_string(),
+                    arm_receipt: worker_armed.receipt,
+                    clock_check: clock_at(100_000_000_011),
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let running = step_worker(
+        &claimed.worker,
+        WorkerTransitionV1::Observe {
+            observation: RuntimeObservationV1 {
+                inspection: worker_inspection.clone(),
+                observed_at: "2026-10-30T12:00:05Z".into(),
+                status: RuntimeStatusV1::Running,
+                running: Some(true),
+                started_at: Some("2026-10-30T12:00:03Z".into()),
+                finished_at: None,
+                exit_code: None,
+                oom_killed: Some(false),
+                restart_count: Some(0),
+            },
+        },
+    );
+    assert_eq!(running.state, WorkerStateV1::Running);
+    (running, worker_inspection)
+}
+
+/// C18 regression: (1) repeating `owned_relay_revoke` on an already-revoked
+/// grant with a fresh `operation_id` is rejected with `OperationConflict`
+/// without appending any event; (2) flooding `owned_relay_grant`/`owned_relay_revoke`
+/// on fresh grants is bounded by ordinary capacity so `control_reserve` and
+/// `identity_reserve` remain intact and operator `owned_broker_revoke` succeeds.
+#[test]
+fn c18_owned_relay_revoke_rejects_repeat_and_protects_control_and_identity_reserves() {
+    use crate::relay::{RelayEndpointV1, RelayGrantV1, RelayRevokeV1};
+
+    let native = NativeOwnedForTest::with_max_events(160);
+    native.activate();
+    let authority = Uuid::new_v4().to_string();
+    let broker = enroll(
+        &native,
+        "A",
+        grant(&authority, BrokerRuntimeKindV1::Docker),
+        BEARER,
+    );
+    let source = native.source("A");
+    let store = native.store("A");
+    let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+
+    // Reserve and start two running workers for the same broker.
+    let mut workers = Vec::new();
+    for tag in ["1", "2"] {
+        let adm = native.seed_decision(&authority);
+        native.session_grant(&adm.launch.session_id, 1, true);
+        let req = request(engaged_subject(&native, "A", BEARER), adm);
+        let res = recorded(reserve(&native, "A", BEARER, &req));
+        let (running, _) = drive_owned_worker_to_running_for_test(
+            &native,
+            BEARER,
+            &res,
+            &req.admission.intent_hash,
+        );
+        let w_bearer = format!("aigw1_{}", tag.repeat(64));
+        {
+            let write = native.bundle().owner.try_write_epoch().unwrap();
+            let access = HumanSourceAccess::write(&write, &source).unwrap();
+            store
+                .issue_workload_binding_scoped(
+                    &access,
+                    &WorkloadBindingIssueV1 {
+                        version: 1,
+                        operation_id: Uuid::new_v4().to_string(),
+                        credential_id: Uuid::new_v4().to_string(),
+                        expected_revision: 0,
+                        subject: WorkloadSubjectV1::Worker {
+                            worker_id: running.worker_id.clone(),
+                            attempt_id: running.attempt.attempt_id.clone(),
+                            generation: 1,
+                        },
+                        sha256_digest: hex::encode(Sha256::digest(w_bearer.as_bytes())),
+                        expires_at: (chrono::Utc::now() + chrono::Duration::minutes(30))
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    },
+                )
+                .unwrap();
+        }
+        workers.push(running);
+    }
+    let w1 = &workers[0];
+    let w2 = &workers[1];
+    let expires = (chrono::Utc::now() + chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    // 1. Grant + first revoke succeed; second revoke on same grant_id with fresh
+    //    operation_id MUST fail with OperationConflict without growing head.
+    let grant_id = Uuid::new_v4().to_string();
+    {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_relay_grant(
+                &access,
+                &OwnedBrokerWindow::new(generation, BEARER),
+                &facts,
+                &id,
+                &RelayGrantV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    grant_id: grant_id.clone(),
+                    source: RelayEndpointV1 {
+                        worker_id: w1.worker_id.clone(),
+                        attempt_id: w1.attempt.attempt_id.clone(),
+                        generation: 1,
+                    },
+                    destination: RelayEndpointV1 {
+                        worker_id: w2.worker_id.clone(),
+                        attempt_id: w2.attempt.attempt_id.clone(),
+                        generation: 1,
+                    },
+                    channel: "handoff".into(),
+                    expires_at: expires.clone(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+    }
+    {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_relay_revoke(
+                &access,
+                &OwnedBrokerWindow::new(generation, BEARER),
+                &facts,
+                &id,
+                &RelayRevokeV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    grant_id: grant_id.clone(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let head_after_first_revoke = state(store).0;
+    {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        assert_eq!(
+            store
+                .owned_relay_revoke(
+                    &access,
+                    &OwnedBrokerWindow::new(generation, BEARER),
+                    &facts,
+                    &id,
+                    &RelayRevokeV1 {
+                        version: 1,
+                        operation_id: Uuid::new_v4().to_string(),
+                        grant_id,
+                    },
+                )
+                .unwrap()
+                .unwrap_err(),
+            ExecutionCode::OperationConflict
+        );
+    }
+    assert_eq!(state(store).0, head_after_first_revoke);
+
+    // 2. Flood distinct grant/revoke pairs until ordinary capacity refuses;
+    //    `control_reserve` and `identity_reserve` MUST remain intact so operator
+    //    `owned_broker_revoke` still succeeds.
+    let mut hit_ordinary_cap = false;
+    for i in 0..200 {
+        let gid = Uuid::new_v4().to_string();
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        match store.owned_relay_grant(
+            &access,
+            &OwnedBrokerWindow::new(generation, BEARER),
+            &facts,
+            &id,
+            &RelayGrantV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                grant_id: gid.clone(),
+                source: RelayEndpointV1 {
+                    worker_id: w1.worker_id.clone(),
+                    attempt_id: w1.attempt.attempt_id.clone(),
+                    generation: 1,
+                },
+                destination: RelayEndpointV1 {
+                    worker_id: w2.worker_id.clone(),
+                    attempt_id: w2.attempt.attempt_id.clone(),
+                    generation: 1,
+                },
+                channel: format!("ch-{i}"),
+                expires_at: expires.clone(),
+            },
+        ) {
+            Ok(Ok(_)) => {}
+            Ok(Err(ExecutionCode::ExecutionUnavailable)) | Err(Code::AuditUnavailable) => {
+                hit_ordinary_cap = true;
+                break;
+            }
+            other => panic!("unexpected relay grant outcome: {other:?}"),
+        }
+        let _ = access;
+        drop(epoch);
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        match store.owned_relay_revoke(
+            &access,
+            &OwnedBrokerWindow::new(generation, BEARER),
+            &facts,
+            &id,
+            &RelayRevokeV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                grant_id: gid,
+            },
+        ) {
+            Ok(Ok(_)) => {}
+            Ok(Err(ExecutionCode::ExecutionUnavailable)) | Err(Code::AuditUnavailable) => {
+                hit_ordinary_cap = true;
+                break;
+            }
+            other => panic!("unexpected relay revoke outcome: {other:?}"),
+        }
+    }
+    assert!(
+        hit_ordinary_cap,
+        "owned relay grants/revokes must stop at ordinary capacity before draining reserves"
+    );
+
+    let write = native.bundle().owner.try_write_epoch().unwrap();
+    let outcome = store
+        .owned_broker_revoke(
+            &write,
+            &source,
+            &BrokerRevocationV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                broker_id: broker.grant.broker_id,
+                expected_revision: 1,
+            },
+        )
+        .expect("operator owned_broker_revoke must still succeed on protected reserves");
+    assert!(outcome.revocation.broker.revoked);
+}
+
+/// V15 regression: (1) on owned Store15, a post-`StartClaim` worker that enters
+/// `InDoubt` with latched `allocation_inconsistent` cannot be settled by its
+/// broker (`StateConflict`), CAN be settled by an Org-A Admin operator holding
+/// `SettleExecution` (`owned_operator_settle_scoped`), releases its quota slot,
+/// and replays cleanly across reopen; (2) on a supervised legacy schema-3 store,
+/// `Store::mutate_worker` refuses promoting an `InDoubt` worker to `Preparing`.
+#[test]
+fn v15_post_startclaim_indoubt_operator_settlement_releases_quota_and_legacy_indoubt_cannot_promote()
+ {
+    use crate::{
+        control::{RuntimeObservationV1, RuntimeStatusV1, WorkerTransitionV1},
+        identity::ContextModeV1,
+    };
+
+    // Part 1: Owned Store15 post-StartClaim InDoubt operator settlement.
+    let mut native = NativeOwnedForTest::new();
+    native.activate();
+    native.set_capabilities(
+        2,
+        &[
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::SettleExecution,
+        ],
+    );
+    let authority = Uuid::new_v4().to_string();
+    let _broker = enroll(
+        &native,
+        "A",
+        grant(&authority, BrokerRuntimeKindV1::Docker),
+        BEARER,
+    );
+    let quota_one = QuotaPolicyV1 {
+        max_active_workers: 1,
+        ..Default::default()
+    };
+    let adm1 = native.seed_decision(&authority);
+    native.session_grant(&adm1.launch.session_id, 1, true);
+    let req1 = request(engaged_subject(&native, "A", BEARER), adm1);
+    let source = native.source("A");
+    let store = native.store("A");
+    let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+    let res1 = {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_supervised_reservation(
+                &access,
+                &OwnedBrokerWindow::new(generation, BEARER),
+                &facts,
+                &id,
+                &req1,
+                &Redactor::new(vec![BEARER.to_owned()]),
+                &policy::Policy::default(),
+                &quota_one,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let (running, mut bad_inspection) =
+        drive_owned_worker_to_running_for_test(&native, BEARER, &res1, &req1.admission.intent_hash);
+    // Record a mismatched observation so `allocation_inconsistent = true` and state = `InDoubt`.
+    bad_inspection.cpu_millis /= 2;
+    let in_doubt = {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_mutate_worker(
+                &access,
+                &OwnedBrokerWindow::new(generation, BEARER),
+                &facts,
+                &id,
+                &WorkerMutationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    worker_id: running.worker_id.clone(),
+                    attempt_id: running.attempt.attempt_id.clone(),
+                    expected_revision: running.revision,
+                    transition: WorkerTransitionV1::Observe {
+                        observation: RuntimeObservationV1 {
+                            inspection: bad_inspection,
+                            observed_at: "2026-10-30T12:00:10Z".into(),
+                            status: RuntimeStatusV1::Exited,
+                            running: Some(false),
+                            started_at: Some("2026-10-30T12:00:03Z".into()),
+                            finished_at: Some("2026-10-30T12:00:09Z".into()),
+                            exit_code: Some(0),
+                            oom_killed: Some(false),
+                            restart_count: Some(0),
+                        },
+                    },
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap()
+            .worker
+    };
+    assert_eq!(in_doubt.state, WorkerStateV1::InDoubt);
+    assert!(in_doubt.allocation_inconsistent);
+    assert!(in_doubt.quota_held);
+    assert!(in_doubt.attempt.start_operation_id.is_some());
+
+    // Broker settlement MUST still be refused for a post-StartClaim worker.
+    {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        assert_eq!(
+            store
+                .owned_settle_unclaimed(
+                    &access,
+                    &OwnedBrokerWindow::new(generation, BEARER),
+                    &facts,
+                    &id,
+                    &settlement(&in_doubt, OwnedSettlementEvidenceV1::Removed),
+                )
+                .unwrap()
+                .unwrap_err(),
+            Refusal::StateConflict
+        );
+    }
+
+    // Org-A Admin operator settlement releases quota into Cancelled.
+    let admin_scope = {
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .modern_authorize_human_context(
+                &access,
+                &native.initiator,
+                &native.membership_id,
+                2,
+                ContextModeV1::Administration,
+            )
+            .unwrap()
+    };
+    let mut op_req = settlement(&in_doubt, OwnedSettlementEvidenceV1::Removed);
+    op_req.provenance = OwnedSettlementProvenanceV1::Declared;
+    let settled = {
+        let epoch = native.bundle().owner.try_write_epoch().unwrap();
+        let access = HumanSourceAccess::write(&epoch, &source).unwrap();
+        store
+            .owned_operator_settle_scoped(
+                &access,
+                &facts,
+                &admin_scope,
+                HumanCapabilityV1::SettleExecution,
+                &op_req,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(settled.worker.state, WorkerStateV1::Cancelled);
+    assert!(!settled.worker.quota_held);
+
+    // Reopen + replay + reactivate succeeds, and the freed quota slot admits a new worker.
+    drop(source);
+    native.reopen();
+    native.activate();
+    let adm2 = native.seed_decision(&authority);
+    native.session_grant(&adm2.launch.session_id, 1, true);
+    let req2 = request(engaged_subject(&native, "A", BEARER), adm2);
+    let source2 = native.source("A");
+    let store2 = native.store("A");
+    let facts2 = OwnedRetainedSourceFacts::from_token(&source2).unwrap();
+    let res2 = {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source2).unwrap();
+        store2
+            .owned_supervised_reservation(
+                &access,
+                &OwnedBrokerWindow::new(generation, BEARER),
+                &facts2,
+                &id,
+                &req2,
+                &Redactor::new(vec![BEARER.to_owned()]),
+                &policy::Policy::default(),
+                &quota_one,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    assert!(res2.admission.accepted);
+    assert!(res2.admission.worker.is_some());
+
+    // Part 2: Supervised legacy schema-3 Store::mutate_worker refuses InDoubt -> Prepare.
+    let legacy_dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+        .unwrap();
+    let db_path = legacy_dir.path().join("legacy.sqlite");
+    let legacy_store = Store::open(&db_path, Redactor::new(vec![]), 1000).unwrap();
+    let backup_path = legacy_dir.path().join("backup-v2.sqlite");
+    legacy_store.migrate_control_v3(&backup_path).unwrap();
+    let mut legacy_adm: AdmissionV1 = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/control/admission-fixed-sandbox-v1.json"
+    ))
+    .unwrap();
+    let legacy_sid = Uuid::new_v4().to_string();
+    legacy_adm.operation_id = Uuid::new_v4().to_string();
+    legacy_adm.decision_request.request_id = Uuid::new_v4().to_string();
+    legacy_adm.decision_request.session_id = Some(legacy_sid.clone());
+    legacy_adm.launch.session_id = legacy_sid;
+    legacy_adm.launch.authority_id = Uuid::new_v4().to_string();
+    legacy_adm.launch.security_preset = SecurityPresetV1::FixedSandboxV2;
+    let dec_stored = legacy_store
+        .decision(
+            &legacy_adm.decision_request,
+            Some((
+                policy::evaluate(&policy::Policy::default(), &legacy_adm.decision_request),
+                Value::Null,
+            )),
+        )
+        .unwrap()
+        .unwrap();
+    legacy_adm.receipt = DecisionReceiptV1 {
+        version: 1,
+        request_id: legacy_adm.decision_request.request_id.clone(),
+        request_hash: policy::request_hash(&legacy_adm.decision_request),
+        phase: DecisionPhaseV1::Initial,
+        audit_seq: dec_stored.seq,
+        audit_hash: dec_stored.hash,
+    };
+    let sup_req = SupervisedAdmissionV1 {
+        version: 1,
+        protocol: SupervisionProtocolV1::BrokerSupervisionV1,
+        intent_hash: "aa".repeat(32),
+        admission: legacy_adm,
+    };
+    let legacy_worker = legacy_store
+        .admit_supervised(
+            &sup_req,
+            &policy::Policy::default(),
+            policy::evaluate(
+                &policy::Policy::default(),
+                &sup_req.admission.decision_request,
+            ),
+            Value::Null,
+            &QuotaPolicyV1::default(),
+        )
+        .unwrap()
+        .worker
+        .unwrap();
+    let legacy_in_doubt = legacy_store
+        .mutate_worker(&WorkerMutationV1 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            worker_id: legacy_worker.worker_id.clone(),
+            attempt_id: legacy_worker.attempt.attempt_id.clone(),
+            expected_revision: legacy_worker.revision,
+            transition: WorkerTransitionV1::Unknown {
+                reason: "legacy crash".into(),
+            },
+        })
+        .unwrap()
+        .worker;
+    assert_eq!(legacy_in_doubt.state, WorkerStateV1::InDoubt);
+    assert_eq!(
+        legacy_store
+            .mutate_worker(&WorkerMutationV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                worker_id: legacy_in_doubt.worker_id,
+                attempt_id: legacy_in_doubt.attempt.attempt_id,
+                expected_revision: legacy_in_doubt.revision,
+                transition: WorkerTransitionV1::Prepare,
+            })
+            .unwrap_err()
+            .downcast_ref::<ControlFailure>(),
+        Some(&ControlFailure::Conflict)
+    );
 }

@@ -28,7 +28,8 @@ impl Store {
                 return Err(egress::EgressStoreFailure::DiscoveryStale.into());
             }
             let clock = workload::capture_control_time(tx)?;
-            let observation = self.egress_policy_inspection_checked(tx, request, &clock)?;
+            let observation =
+                self.egress_policy_inspection_checked(tx, &current, request, &clock)?;
             // These checks precede the true commit in with_modern_read. They
             // never grant mutation authority or advance a durable clock floor.
             let rechecked = identity::revalidate_scope_checked(tx, scope, self.tenant_id())?;

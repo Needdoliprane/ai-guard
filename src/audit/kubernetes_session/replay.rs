@@ -212,6 +212,9 @@ pub(super) fn validate_historical(
     if record.authorization.control().is_some() {
         return control_recovery::validate_historical(db, stored, record, tenant);
     }
+    if record.authorization.revocation().is_some() {
+        return control_recovery::validate_revocation_historical(db, stored, record, tenant);
+    }
     let authorization = record.authorization.broker()?;
     let actor = record.actor.identity()?;
     let identity = actor.identity()?;
@@ -408,6 +411,13 @@ pub(super) fn validate(db: &Connection) -> anyhow::Result<()> {
                 &record.intent,
                 true,
             )?;
+        } else {
+            // C11: CloseBeforeEffect must never coexist with any recorded
+            // effect for the same reservation.
+            conflict(!super::effects::has_effects_in_journal(
+                db,
+                record.intent.reservation_id(),
+            )?)?;
         }
     }
     let states = prefix(db, i64::MAX)?;

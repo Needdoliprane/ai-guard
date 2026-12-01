@@ -30,7 +30,7 @@ pub(in crate::api) async fn authenticate(
     let outcome = store_io::run(
         shared,
         Some(tenant),
-        store_io::Lane::Read,
+        store_io::Lane::ControlAuth,
         true,
         move || Ok(presented.verify()),
     )

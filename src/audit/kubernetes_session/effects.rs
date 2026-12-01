@@ -30,6 +30,7 @@ pub(crate) const GENESIS_KIND: &str = "control.kubernetes.session_effect.genesis
 pub(crate) const PREFIX: &str = "control.kubernetes.session_effect.";
 const CLAIMED: &str = "control.kubernetes.session_effect.claimed";
 const RESULT: &str = "control.kubernetes.session_effect.result";
+const UNCERTAIN_RESOLVED: &str = "control.kubernetes.session_effect.uncertain_resolved";
 const TERMINAL: &str = "control.kubernetes.session_effect.terminal";
 const SETTLED: &str = "control.kubernetes.session_effect.settled";
 
@@ -151,6 +152,44 @@ pub(crate) fn enabled(db: &Connection) -> anyhow::Result<bool> {
     )?)
 }
 
+/// True when `reservation_id` has ANY row in `kubernetes_session_effects` or
+/// `kubernetes_session_effect_states`. Before-effect confirmation and
+/// `CloseBeforeEffect` MUST fail closed whenever any effect has been recorded.
+pub(super) fn has_any_effects(db: &Connection, reservation_id: &str) -> anyhow::Result<bool> {
+    if !enabled(db)? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM kubernetes_session_effects WHERE reservation_id=?1)
+             OR EXISTS(SELECT 1 FROM kubernetes_session_effect_states WHERE reservation_id=?1)",
+        [reservation_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// True when `reservation_id` has ANY non-genesis effect event in the audit
+/// journal (`control.kubernetes.session_effect.*`), used during reopen replay
+/// to ensure `CloseBeforeEffect` never coexists with recorded effects.
+pub(super) fn has_effects_in_journal(
+    db: &Connection,
+    reservation_id: &str,
+) -> anyhow::Result<bool> {
+    if !enabled(db)? {
+        return Ok(false);
+    }
+    let mut statement = db.prepare(
+        "SELECT seq,received_at,prev_hash,hash,payload FROM events WHERE kind GLOB 'control.kubernetes.session_effect.*' AND kind<>?1 ORDER BY seq",
+    )?;
+    let mut rows = statement.query([GENESIS_KIND])?;
+    while let Some(row) = rows.next()? {
+        let stored = row_event(row)?;
+        if stored.event.correlation_id.as_deref() == Some(reservation_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Genesis {
@@ -181,6 +220,9 @@ enum Change {
     Result {
         result: KubernetesSessionEffectResultV2,
     },
+    ResolveUncertain {
+        resolution: KubernetesSessionUncertainResolutionV2,
+    },
     Terminal {
         terminal: KubernetesSessionTerminalV2,
     },
@@ -205,6 +247,7 @@ impl Change {
         match self {
             Self::Claim { .. } => CLAIMED,
             Self::Result { .. } => RESULT,
+            Self::ResolveUncertain { .. } => UNCERTAIN_RESOLVED,
             Self::Terminal { .. } => TERMINAL,
             Self::Settle { .. } => SETTLED,
         }
@@ -213,6 +256,7 @@ impl Change {
         match self {
             Self::Claim { request, .. } => &request.operation_id,
             Self::Result { result } => &result.operation_id,
+            Self::ResolveUncertain { resolution } => &resolution.operation_id,
             Self::Terminal { terminal } => &terminal.operation_id,
             Self::Settle { settlement } => &settlement.operation_id,
         }
@@ -221,6 +265,7 @@ impl Change {
         match self {
             Self::Claim { request, .. } => request.input_hash(),
             Self::Result { result } => result.input_hash(),
+            Self::ResolveUncertain { resolution } => resolution.input_hash(),
             Self::Terminal { terminal } => terminal.input_hash(),
             Self::Settle { settlement } => settlement.input_hash(),
         }
@@ -916,6 +961,94 @@ impl Store {
         .map(|(_, record, _, _)| record.post_state)
     }
 
+    /// Audited resolution of a previously recorded `Uncertain` `Create` step
+    /// once absence (`ObservedAbsent`) or presence (`ObservedPresent`) is
+    /// observed. Decrements `unresolved_uncertain_steps` exactly once per
+    /// uncertain Create step so settlement can proceed cleanly without
+    /// stranding tenant quota.
+    #[allow(dead_code)]
+    pub(crate) fn resolve_kubernetes_session_uncertain_create(
+        &self,
+        identity: &BrokerIdentityV1,
+        resolution: &KubernetesSessionUncertainResolutionV2,
+    ) -> anyhow::Result<KubernetesSessionEffectStateV2> {
+        self.resolve_uncertain_in_scope(SessionScope::Unscoped, identity, resolution)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn resolve_uncertain_in_scope(
+        &self,
+        scope: SessionScope<'_>,
+        identity: &BrokerIdentityV1,
+        resolution: &KubernetesSessionUncertainResolutionV2,
+    ) -> anyhow::Result<KubernetesSessionEffectStateV2> {
+        resolution.validate()?;
+        let input_hash = resolution.input_hash()?;
+        self.mutate(
+            scope,
+            identity,
+            &resolution.reservation_id,
+            &resolution.operation_id,
+            &input_hash,
+            true,
+            false,
+            |tx, _, state, steps, _| {
+                conflict(!state.settled && state.unresolved_uncertain_steps > 0)?;
+                let step = steps
+                    .iter()
+                    .find(|step| step.step == resolution.step)
+                    .ok_or(Failure::NotFound)?;
+                conflict(
+                    step.action == Action::Create
+                        && matches!(
+                            step.outcome,
+                            Some(KubernetesSessionEffectOutcomeV2::Uncertain { .. })
+                        ),
+                )?;
+                let row: Option<(String, Option<i64>)> = tx
+                    .query_row(
+                        "SELECT state,result_seq FROM kubernetes_session_effects WHERE reservation_id=?1 AND step=?2",
+                        params![resolution.reservation_id, resolution.step],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((effect_state, Some(result_seq))) = row else {
+                    return Err(Failure::Conflict.into());
+                };
+                conflict(effect_state == "uncertain")?;
+                let result_op_id: String = tx.query_row(
+                    "SELECT id FROM events WHERE seq=?1",
+                    [result_seq],
+                    |row| row.get(0),
+                )?;
+                conflict(result_op_id == resolution.uncertain_result_operation_id)?;
+                let mut post = state.clone();
+                post.unresolved_uncertain_steps = state
+                    .unresolved_uncertain_steps
+                    .checked_sub(1)
+                    .ok_or(Failure::Conflict)?;
+                if let KubernetesSessionUncertainResolutionKindV2::ObservedPresent { object_uid } =
+                    &resolution.resolution
+                {
+                    let slot = match step.subject {
+                        Subject::WorkspaceClaim => &mut post.workspace_claim_uid,
+                        Subject::SessionPod => &mut post.session_pod_uid,
+                        Subject::ExportPod => &mut post.export_pod_uid,
+                    };
+                    conflict(slot.is_none())?;
+                    *slot = Some(object_uid.clone());
+                }
+                Ok((
+                    Change::ResolveUncertain {
+                        resolution: resolution.clone(),
+                    },
+                    post,
+                ))
+            },
+        )
+        .map(|(_, record, _, _)| record.post_state)
+    }
+
     /// Runtime-observed end of one Pod, by its exact UID.
     pub(crate) fn record_kubernetes_session_terminal(
         &self,
@@ -1215,6 +1348,35 @@ fn write_projection(
                 }
             }
         }
+        Change::ResolveUncertain { resolution } => {
+            let next_state = match &resolution.resolution {
+                KubernetesSessionUncertainResolutionKindV2::ObservedAbsent => "not_applied",
+                KubernetesSessionUncertainResolutionKindV2::ObservedPresent { .. } => "applied",
+            };
+            conflict(
+                tx.execute(
+                    "UPDATE kubernetes_session_effects SET state=?3 WHERE reservation_id=?1 AND step=?2 AND state='uncertain'",
+                    params![record.reservation_id, resolution.step, next_state],
+                )? == 1,
+            )?;
+            if let KubernetesSessionUncertainResolutionKindV2::ObservedPresent { object_uid } =
+                &resolution.resolution
+                && record.post_state.workspace_claim_uid.as_deref() == Some(object_uid.as_str())
+            {
+                let fresh: bool = tx.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM kubernetes_session_claims WHERE reservation_id=?1)",
+                    [&record.reservation_id],
+                    |row| row.get(0),
+                )?;
+                if fresh {
+                    tx.execute(
+                        "INSERT INTO kubernetes_session_claims(claim_uid,reservation_id,bound_seq) VALUES(?1,?2,?3)",
+                        params![object_uid, record.reservation_id, stored.seq],
+                    )
+                    .map_err(|_| Failure::Conflict)?;
+                }
+            }
+        }
         Change::Terminal { .. } | Change::Settle { .. } => {}
     }
     let json = String::from_utf8(crate::control::kubernetes_session::validation::canonical(
@@ -1294,8 +1456,23 @@ pub(crate) fn validate(db: &Connection) -> anyhow::Result<()> {
         // Each change only moves the projection the way its kind allows.
         conflict(match &record.change {
             Change::Claim { request, .. } => record.post_state.last_step == request.step,
+            Change::ResolveUncertain { .. } => {
+                record.post_state.last_step == before.last_step
+                    && record.post_state.unresolved_uncertain_steps.checked_add(1)
+                        == Some(before.unresolved_uncertain_steps)
+            }
             _ => record.post_state.last_step == before.last_step,
         })?;
+        // A reservation that recorded effects must never coexist with a
+        // ClosedBeforeEffect reservation state (C11).
+        let reservation_state: Option<String> = db
+            .query_row(
+                "SELECT state FROM kubernetes_session_reservations WHERE reservation_id=?1",
+                [&record.reservation_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        conflict(reservation_state.as_deref() == Some("reserved"))?;
         states.insert(
             record.reservation_id.clone(),
             (record.post_state.clone(), stored.seq),

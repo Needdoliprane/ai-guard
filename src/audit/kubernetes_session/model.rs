@@ -72,6 +72,12 @@ pub(super) enum Actor {
         request_auth_id: String,
         authenticated_at: String,
     },
+    BrokerRevocation {
+        tenant_id: String,
+        broker_id: String,
+        revocation_operation_id: String,
+        revocation_event_seq: i64,
+    },
 }
 impl Actor {
     pub(super) fn broker(identity: &IdentityEvidence) -> Self {
@@ -101,14 +107,16 @@ impl Actor {
                 binding_revision: *binding_revision,
                 grant_revision: *grant_revision,
             }),
-            Self::ControlSharedRunner { .. } => Err(Failure::PermissionDenied.into()),
+            Self::ControlSharedRunner { .. } | Self::BrokerRevocation { .. } => {
+                Err(Failure::PermissionDenied.into())
+            }
         }
     }
     pub(super) fn tenant_id(&self) -> &str {
         match self {
-            Self::Broker { tenant_id, .. } | Self::ControlSharedRunner { tenant_id, .. } => {
-                tenant_id
-            }
+            Self::Broker { tenant_id, .. }
+            | Self::ControlSharedRunner { tenant_id, .. }
+            | Self::BrokerRevocation { tenant_id, .. } => tenant_id,
         }
     }
 }
@@ -280,6 +288,10 @@ pub(super) fn record(event: &Event) -> anyhow::Result<Record> {
     record.post_state.validate()?;
     if record.authorization.control().is_some() {
         control_recovery::validate_record(&record)?;
+        return Ok(record);
+    }
+    if record.authorization.revocation().is_some() {
+        control_recovery::validate_revocation_record(&record)?;
         return Ok(record);
     }
     let actor = record.actor.identity()?;

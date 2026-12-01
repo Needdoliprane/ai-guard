@@ -1023,6 +1023,23 @@ impl Store {
         mutation: &IdentityMutationV1,
         origin: &crate::audit::fresh_tenant::TenantOrigin,
     ) -> anyhow::Result<IdentityReceiptV1> {
+        self.persist_identity_mutation_with_class(
+            tx,
+            mutation,
+            origin,
+            capacity::Class::IdentityMaintenance,
+        )
+    }
+    /// Same as `persist_identity_mutation_from`, charging the caller-selected
+    /// audit capacity class so user-triggered personal session launches never
+    /// consume `control_reserve` or `identity_reserve`.
+    pub(super) fn persist_identity_mutation_with_class(
+        &self,
+        tx: &CheckedTransaction<'_>,
+        mutation: &IdentityMutationV1,
+        origin: &crate::audit::fresh_tenant::TenantOrigin,
+        class: capacity::Class<'_>,
+    ) -> anyhow::Result<IdentityReceiptV1> {
         // Keep the class/epoch check at the narrow mutation helper as well:
         // Deref to a raw SQLite transaction must not bypass Write authority.
         tx.require_identity_authority()?;
@@ -1068,7 +1085,7 @@ impl Store {
         let original = serde_json::to_value(&event)?;
         let (event, payload) = self.prepare_event(event)?;
         invalid(serde_json::to_value(&event)? == original)?;
-        let stored = self.append_identity_in_transaction(tx, event, payload)?;
+        let stored = self.append_with_capacity_class(tx, event, payload, class)?;
         conflict(stored.seq == next_seq)?;
         persist_change(tx, mutation, stored.seq)?;
         tx.execute(

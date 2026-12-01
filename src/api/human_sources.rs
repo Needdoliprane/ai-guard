@@ -81,6 +81,13 @@ impl CandidateIndex {
     }
 }
 
+#[derive(Default)]
+struct ActiveBrokerCandidates {
+    entries: HashMap<[u8; 32], Vec<usize>>,
+    sqlite_source_count: usize,
+    populated: bool,
+}
+
 pub(super) struct OwnedHumanGateway {
     #[cfg(test)]
     pub(super) admission_observation:
@@ -93,6 +100,7 @@ pub(super) struct OwnedHumanGateway {
     mysql_revisions: HashMap<usize, u64>,
     discovery_generations: Vec<arc_swap::ArcSwap<HumanDiscoveryGeneration>>,
     candidates: std::sync::RwLock<CandidateIndex>,
+    active_broker_candidates: std::sync::RwLock<ActiveBrokerCandidates>,
     authentication: Option<(Arc<AuthenticationAudit>, OwnedSourceToken)>,
     coverage: AtomicUsize,
     usages: AtomicUsize,
@@ -338,7 +346,7 @@ impl OwnedHumanGateway {
             bundle: self.clone(),
         }))
     }
-    fn check(&self) -> ApiResult<()> {
+    pub(super) fn check(&self) -> ApiResult<()> {
         if self.coverage.load(Ordering::Acquire) != COMPLETE {
             return Err(unavailable());
         }
@@ -1064,12 +1072,22 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         request: &crate::control::session_control::SessionMessageRequestV1,
+        still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> ApiResult<crate::control::session_control::SessionMessageReceiptV1> {
         self.change_delegated_identity(
             index,
             human::session_message_failure,
             |epoch, source, expected| {
-                store.modern_session_message_send(epoch, source, scope, request, expected)
+                // Fence context revocation/logout right before SQLite COMMIT
+                // (and replay publication) inside the write epoch (C16).
+                store.modern_session_message_send_guarded(
+                    epoch,
+                    source,
+                    scope,
+                    request,
+                    expected,
+                    |_| still_authorized(),
+                )
             },
         )
     }
@@ -1085,6 +1103,7 @@ impl OwnedHumanGateway {
         scope: &AuthorizedScopeV1,
         session_id: uuid::Uuid,
         request: &crate::control::session_stop::SessionStopRequestV1,
+        still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> ApiResult<crate::control::session_stop::SessionStopReceiptV1> {
         self.change_delegated_identity(
             index,
@@ -1097,7 +1116,7 @@ impl OwnedHumanGateway {
                     session_id,
                     request,
                     expected,
-                    |_| Ok(()),
+                    |_| still_authorized(),
                 )
             },
         )
@@ -1228,6 +1247,18 @@ impl OwnedHumanGateway {
         Ok(receipt)
     }
 
+    #[cfg(test)]
+    pub(in crate::api) fn set_active_broker_candidates_for_test(
+        &self,
+        entries: HashMap<[u8; 32], Vec<usize>>,
+    ) {
+        if let Ok(mut guard) = self.active_broker_candidates.write() {
+            guard.entries = entries;
+            guard.sqlite_source_count = self.sources.len();
+            guard.populated = true;
+        }
+    }
+
     /// Nominative operator settlement of a never-claimed owned worker whose
     /// attributed incarnation is retired (revoked or replaced by a later grant).
     /// Runs under the source's exclusive write epoch and passes both the
@@ -1238,9 +1269,10 @@ impl OwnedHumanGateway {
         &self,
         index: usize,
         store: &Store,
-        operator: &PrincipalRefV1,
+        scope: &AuthorizedScopeV1,
         credential_id: &str,
         request: &crate::broker_registry::owned_reservation::OwnedSettlementRequestV1,
+        still_authorized: &dyn Fn() -> anyhow::Result<()>,
     ) -> ApiResult<crate::control::MutationResultV1> {
         use crate::broker_registry::owned_reservation::OwnedReservationRefusalV1 as Refusal;
         self.check()?;
@@ -1253,13 +1285,14 @@ impl OwnedHumanGateway {
             .map_err(|_| unavailable())?;
         let epoch = writer_epoch(&self.owner).map_err(epoch_failure)?;
         self.check()?;
+        still_authorized().map_err(human::store_failure)?;
         let access = HumanSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
         let expected = **generation.load();
         let outcome = store
-            .owned_operator_settle(
+            .owned_operator_settle_scoped(
                 &access,
                 &facts,
-                operator,
+                scope,
                 HumanCapabilityV1::SettleExecution,
                 request,
                 Some(expected),
@@ -1748,6 +1781,11 @@ impl GatewayState {
             tenants.iter().map(|tenant| tenant.tenant_id.as_str()),
         )?);
         let mut candidates = CandidateIndex::default();
+        let mut active_broker_candidates = ActiveBrokerCandidates {
+            entries: HashMap::new(),
+            sqlite_source_count: sqlite_count,
+            populated: true,
+        };
         let mut discovery_generations = Vec::new();
         for (i, tenant) in tenants.iter().enumerate().take(sqlite_count) {
             let epoch = bundle.owner.try_read_epoch()?;
@@ -1764,6 +1802,19 @@ impl GatewayState {
                 )
             })?;
             discovery_generations.push(arc_swap::ArcSwap::from_pointee(revision));
+            let active_revision =
+                store.modern_visit_active_broker_candidates(&access, |digest| {
+                    active_broker_candidates
+                        .entries
+                        .entry(digest)
+                        .or_default()
+                        .push(i);
+                    Ok(())
+                })?;
+            anyhow::ensure!(
+                active_revision == revision,
+                "active broker discovery generation diverged"
+            );
             epoch.check()?;
         }
         #[cfg(feature = "mysql-storage")]
@@ -1839,6 +1890,7 @@ impl GatewayState {
             mysql_revisions,
             discovery_generations,
             candidates: std::sync::RwLock::new(candidates),
+            active_broker_candidates: std::sync::RwLock::new(active_broker_candidates),
             authentication,
             coverage: AtomicUsize::new(COMPLETE),
             usages: AtomicUsize::new(0),
@@ -1887,6 +1939,14 @@ mod owned_policy_tests;
 pub(super) mod tests;
 
 const HUMAN_EVENT_DETAIL_PATH: &str = "/api/v1/human/events/{id}";
+const HUMAN_SESSION_PREPARE_PATH: &str = "/api/v1/human/owned/sessions/prepare";
+const HUMAN_SESSION_LAUNCH_PATH: &str = "/api/v1/human/owned/sessions/launch";
+const HUMAN_SESSION_PREPARATION_PATH: &str =
+    "/api/v1/human/owned/sessions/preparations/{operation_id}";
+const HUMAN_SESSION_STOP_PATH: &str = "/api/v1/human/owned/sessions/{session_id}/stop";
+const HUMAN_SESSION_MESSAGE_SEND_PATH: &str = "/api/v1/human/owned/sessions/messages";
+const HUMAN_SESSION_MESSAGE_RECEIPT_PATH: &str =
+    "/api/v1/human/owned/sessions/messages/{operation_id}";
 const HUMAN_SESSION_CONVERSATION_PATH: &str =
     "/api/v1/human/owned/sessions/{session_id}/conversation";
 pub(super) const HUMAN_GRANT_CHANGE_PATH: &str = "/api/v1/human/admin/grants";
@@ -1988,8 +2048,42 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
         "/api/v1/brokers/kubernetes/held-creates/{create_id}/results",
         &["POST"],
     ),
+    (
+        "/api/v1/brokers/kubernetes/session-reservation-protocol",
+        &["GET", "HEAD"],
+    ),
+    ("/api/v1/brokers/kubernetes/session-reservations", &["POST"]),
+    (
+        "/api/v1/brokers/kubernetes/session-reservations/{id}",
+        &["GET", "HEAD"],
+    ),
+    (
+        "/api/v1/brokers/kubernetes/session-reservations/{id}/abandonments",
+        &["POST"],
+    ),
+    (
+        "/api/v1/brokers/kubernetes/session-reservations/{id}/confirmations",
+        &["POST"],
+    ),
+    (
+        "/api/v1/brokers/kubernetes/session-reservations/{id}/effect-results",
+        &["POST"],
+    ),
+    (
+        "/api/v1/brokers/kubernetes/session-reservations/{id}/effects",
+        &["GET", "POST", "HEAD"],
+    ),
+    (
+        "/api/v1/brokers/kubernetes/session-reservations/{id}/settlements",
+        &["POST"],
+    ),
+    (
+        "/api/v1/brokers/kubernetes/session-reservations/{id}/terminals",
+        &["POST"],
+    ),
     ("/api/v1/brokers/self", &["GET", "HEAD"]),
     ("/api/v1/brokers/{id}/revoke", &["POST"]),
+    ("/api/v1/control/capabilities", &["GET", "HEAD"]),
     ("/api/v1/control/events", &["POST"]),
     ("/api/v1/control/protocol", &["GET", "HEAD"]),
     ("/api/v1/decide", &["POST"]),
@@ -1998,8 +2092,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/export", &["GET", "HEAD"]),
     ("/api/v1/federation/workers", &["GET", "HEAD"]),
     ("/api/v1/human/admin/configuration", &["GET", "HEAD"]),
-    // The S6 POST on this path still uses the existing mutation handler.
-    (HUMAN_GRANT_CHANGE_PATH, &["GET", "HEAD"]),
+    (HUMAN_GRANT_CHANGE_PATH, &["GET", "POST", "HEAD"]),
     ("/api/v1/human/admin/integrity", &["GET", "HEAD"]),
     ("/api/v1/human/admin/memberships", &["GET", "HEAD"]),
     (HUMAN_MEMBERSHIP_CHANGE_PATH, &["POST"]),
@@ -2016,6 +2109,12 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     (HUMAN_OWNED_MEMBERSHIP_CHANGE_PATH, &["POST"]),
     (HUMAN_OWNED_WORKER_SETTLE_PATH, &["POST"]),
     ("/api/v1/human/owned/brokers", &["GET", "HEAD"]),
+    (HUMAN_SESSION_PREPARE_PATH, &["POST"]),
+    (HUMAN_SESSION_LAUNCH_PATH, &["POST"]),
+    (HUMAN_SESSION_PREPARATION_PATH, &["GET", "HEAD"]),
+    (HUMAN_SESSION_STOP_PATH, &["POST"]),
+    (HUMAN_SESSION_MESSAGE_SEND_PATH, &["POST"]),
+    (HUMAN_SESSION_MESSAGE_RECEIPT_PATH, &["GET", "HEAD"]),
     (HUMAN_SESSION_CONVERSATION_PATH, &["GET", "HEAD"]),
     ("/api/v1/human/resources", &["GET", "HEAD"]),
     ("/api/v1/human/stream", &["GET", "HEAD"]),
@@ -2036,7 +2135,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/owned/brokers/identity", &["GET", "HEAD"]),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservation-protocol",
-        &["GET"],
+        &["GET", "HEAD"],
     ),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservations",
@@ -2044,7 +2143,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservations/{id}",
-        &["GET"],
+        &["GET", "HEAD"],
     ),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/confirmations",
@@ -2056,7 +2155,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/effects",
-        &["GET", "POST"],
+        &["GET", "POST", "HEAD"],
     ),
     (
         "/api/v1/owned/brokers/kubernetes/session-reservations/{id}/settlements",
@@ -2163,7 +2262,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/auth/oidc/start", &["POST"]),
     ("/auth/oidc/status", &["GET", "HEAD"]),
     ("/auth/oidc/tokens", &["POST"]),
-    ("/healthz", &["GET", "HEAD", "HEAD"]),
+    ("/healthz", &["GET", "HEAD"]),
 ];
 
 /// Runs only on a matched existing route, before extractors or body polling.
@@ -2175,15 +2274,20 @@ pub(super) async fn route_gate(
     let Some(owned) = &state.owned_human else {
         return next.run(request).await;
     };
-    let template = request
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map(|path| path.as_str());
-    let known =
-        template.and_then(|template| REGISTERED_ROUTES.iter().find(|(path, _)| *path == template));
-    if !known.is_some_and(|(_, methods)| methods.contains(&request.method().as_str())) {
+    let template = super::control_transport::matched_template(&request);
+    let Some(template) = template else {
+        return next.run(request).await;
+    };
+    let Some((_, methods)) = REGISTERED_ROUTES.iter().find(|(path, _)| *path == template) else {
+        return unavailable().into_response();
+    };
+    if !methods.contains(&request.method().as_str()) {
+        if request.method() == axum::http::Method::HEAD {
+            return unavailable().into_response();
+        }
         return next.run(request).await;
     }
+    let template = Some(template);
     if let Some(membership_template) = template.filter(|path| {
         request.method() == "POST"
             && matches!(
@@ -2196,7 +2300,11 @@ pub(super) async fn route_gate(
         }
         return next.run(request).await;
     }
-    if template == Some(HUMAN_OWNED_GRANT_CHANGE_PATH) && request.method() == "POST" {
+    if matches!(
+        template,
+        Some(HUMAN_GRANT_CHANGE_PATH | HUMAN_OWNED_GRANT_CHANGE_PATH)
+    ) && request.method() == "POST"
+    {
         if request.uri().query().is_some() {
             return human::invalid_grant_request().into_response();
         }
@@ -2215,6 +2323,23 @@ pub(super) async fn route_gate(
         || super::control_transport::owned_kubernetes_session_request(&request)
         || super::control_transport::owned_execution_request(&request)
         || super::control_transport::owned_worker_relay_request(&request)
+        || request.method() == "POST"
+            && request.uri().query().is_none()
+            && matches!(
+                template,
+                Some(
+                    HUMAN_SESSION_PREPARE_PATH
+                        | HUMAN_SESSION_LAUNCH_PATH
+                        | HUMAN_SESSION_STOP_PATH
+                        | HUMAN_SESSION_MESSAGE_SEND_PATH
+                )
+            )
+        || request.method() == "GET"
+            && request.uri().query().is_none()
+            && matches!(
+                template,
+                Some(HUMAN_SESSION_PREPARATION_PATH | HUMAN_SESSION_MESSAGE_RECEIPT_PATH)
+            )
         || request.method() == "POST"
             && request.uri().query().is_none()
             && matches!(

@@ -92,13 +92,15 @@ pub(super) fn current_session_grant(
     )
 }
 
-/// A real active identity Session resource, selected only inside this Store.
+/// A real identity Session resource, selected only inside this Store.
 /// Historical replay reads its last typed identity mutation before the policy.
 pub(super) fn require_session(
     db: &Connection,
     selector: &EgressPolicySelectorV1,
     before_seq: Option<i64>,
     tenant: &str,
+    organization_scope: Option<&str>,
+    require_active: bool,
 ) -> anyhow::Result<()> {
     use crate::identity::{IdentityChangeV1, ResourceGrantV1, ResourceKindV1, ResourceRefV1};
     let EgressPolicySelectorV1::Session(id) = selector else {
@@ -129,7 +131,9 @@ pub(super) fn require_session(
     };
     let grant = grant.ok_or(EgressStoreFailure::Permission)?;
     grant.validate()?;
-    if grant.active && grant.tenant_id == tenant && grant.resource == resource {
+    let active_ok = !require_active || grant.active;
+    let org_ok = organization_scope.is_none_or(|scope| grant.organization_scope == scope);
+    if active_ok && org_ok && grant.tenant_id == tenant && grant.resource == resource {
         Ok(())
     } else {
         Err(EgressStoreFailure::Permission.into())
@@ -311,7 +315,14 @@ fn policy_receipts_from_rows(
             Change::Replace { .. } | Change::Revoke { .. } => None,
         };
     }
-    match require_session(db, &session, Some(before_seq), &genesis.tenant_id) {
+    match require_session(
+        db,
+        &session,
+        Some(before_seq),
+        &genesis.tenant_id,
+        None,
+        true,
+    ) {
         Ok(()) => Ok(tenant_head.zip(session_head)),
         Err(error) if error.downcast_ref() == Some(&EgressStoreFailure::Permission) => Ok(None),
         Err(error) => Err(error),
@@ -423,14 +434,14 @@ impl Projection {
             chrono::DateTime::parse_from_rfc3339(&stored.received_at)?.timestamp_millis(),
         )?;
         let mut next = self.preflight(&record, at)?;
-        if matches!(record.change, Change::Replace { .. }) {
-            require_session(
-                db,
-                record.change.selector(),
-                Some(stored.seq),
-                &record.tenant_id,
-            )?;
-        }
+        require_session(
+            db,
+            record.change.selector(),
+            Some(stored.seq),
+            &record.tenant_id,
+            Some(&record.actor.organization_scope),
+            matches!(record.change, Change::Replace { .. }),
+        )?;
         let genesis = &self
             .genesis
             .as_ref()

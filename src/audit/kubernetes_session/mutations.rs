@@ -34,6 +34,7 @@ fn prepared(
     let creator = match change {
         Change::Reserve => Creator::ThisReserve,
         Change::CloseBeforeEffect { .. } => {
+            conflict(!effects::has_any_effects(db, intent.reservation_id())?)?;
             let (stored, original) =
                 replay::reservation(db, intent.reservation_id(), &evidence.actor.tenant_id)?;
             conflict(original.intent.same(intent)?)?;
@@ -284,7 +285,22 @@ impl Store {
                 ..
             }
         ))?;
-        self.observe_session_with_evidence(identity, &authorization.evidence, id, false)
+        self.observe_session_with_evidence(identity, &authorization.evidence, id, false, false)
+    }
+    pub(super) fn observe_kubernetes_session_before_effect(
+        &self,
+        identity: &BrokerIdentityV1,
+        authorization: &KubernetesSessionReservationAuthorizationV2,
+        id: &str,
+    ) -> anyhow::Result<KubernetesSessionReservationCurrentV2> {
+        permission(matches!(
+            authorization.evidence.basis,
+            Basis::Reconcile {
+                action: Action::Observe,
+                ..
+            }
+        ))?;
+        self.observe_session_with_evidence(identity, &authorization.evidence, id, false, true)
     }
     // Closed Kubernetes session recovery target; production wiring pending.
     #[allow(dead_code)]
@@ -304,7 +320,7 @@ impl Store {
             return Err(Failure::PermissionDenied.into());
         };
         permission(*policy_hash == policy.policy_hash()?)?;
-        self.observe_session_with_evidence(identity, &authorization.evidence, id, true)
+        self.observe_session_with_evidence(identity, &authorization.evidence, id, true, true)
     }
     fn observe_session_with_evidence(
         &self,
@@ -312,18 +328,21 @@ impl Store {
         evidence: &Evidence,
         id: &str,
         reserved: bool,
+        before_effect: bool,
     ) -> anyhow::Result<KubernetesSessionReservationCurrentV2> {
         uuid(id)?;
         let mut db = self.db.lock().map_err(|_| Failure::Unavailable)?;
         let tx = self.begin_checked(&mut db)?;
         require_schema(&tx)?;
         let clock = workload::capture_control_time(&tx)?;
-        let current = self.observe_in(&tx, &clock, identity, evidence, id, reserved)?;
+        let current =
+            self.observe_in(&tx, &clock, identity, evidence, id, reserved, before_effect)?;
         self.commit_authorized(tx, &clock)?;
         Ok(current)
     }
     /// Current reservation read inside the caller's checked transaction,
     /// after its schema gate, under the authorization's exact target.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn observe_in(
         &self,
         tx: &CheckedTransaction<'_>,
@@ -332,6 +351,7 @@ impl Store {
         evidence: &Evidence,
         id: &str,
         reserved: bool,
+        before_effect: bool,
     ) -> anyhow::Result<KubernetesSessionReservationCurrentV2> {
         uuid(id)?;
         workload::revalidate_broker_identity_checked(tx, identity, clock.at())?;
@@ -356,6 +376,9 @@ impl Store {
                 && (!reserved
                     || snapshot.state.state == KubernetesSessionReservationStateV2::Reserved),
         )?;
+        if before_effect {
+            conflict(!effects::has_any_effects(tx, id)?)?;
+        }
         let hash: String = tx.query_row("SELECT hash FROM events WHERE seq=?1", [seq], |row| {
             row.get(0)
         })?;

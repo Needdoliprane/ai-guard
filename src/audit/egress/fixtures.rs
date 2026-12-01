@@ -1142,6 +1142,215 @@ impl Fixture {
             shares: vec![],
         }
     }
+    pub(super) fn create_session_in_org(
+        &self,
+        selector: &EgressPolicySelectorV1,
+        organization_scope: &str,
+    ) {
+        let EgressPolicySelectorV1::Session(id) = selector else {
+            panic!("session required")
+        };
+        let owner_principal = if organization_scope == self.membership.organization_scope {
+            self.account.principal.clone()
+        } else {
+            use crate::identity::{
+                HumanAccountV1, HumanCapabilityV1, IdentityChangeV1, MembershipV1, PrincipalRefV1,
+            };
+            let owner_account = HumanAccountV1 {
+                version: 1,
+                principal: PrincipalRefV1::HumanLocal {
+                    installation_id: self.installation_id.to_string(),
+                    account_id: Uuid::new_v4().to_string(),
+                },
+                display_name: format!("Synthetic session owner {organization_scope}"),
+                revision: 1,
+                active: true,
+            };
+            let owner_membership = MembershipV1 {
+                version: 1,
+                membership_id: Uuid::new_v4().to_string(),
+                principal: owner_account.principal.clone(),
+                tenant_id: "A".into(),
+                organization_scope: organization_scope.to_owned(),
+                revision: 1,
+                active: true,
+                capabilities: std::collections::BTreeSet::from([
+                    HumanCapabilityV1::ReadMetadata,
+                    HumanCapabilityV1::LaunchSession,
+                ]),
+            };
+            mutate(
+                &self.owner,
+                &self.sources[0],
+                &self.stores[0],
+                identity_actor(self.native, self.installation_id),
+                IdentityChangeV1::Account {
+                    expected_revision: 0,
+                    account: owner_account.clone(),
+                },
+            );
+            mutate(
+                &self.owner,
+                &self.sources[0],
+                &self.stores[0],
+                identity_actor(self.native, self.installation_id),
+                IdentityChangeV1::Membership {
+                    expected_revision: 0,
+                    membership: owner_membership,
+                },
+            );
+            owner_account.principal
+        };
+        {
+            let epoch = self.owner.try_write_epoch().unwrap();
+            let access = HumanSourceAccess::write(&epoch, &self.sources[0]).unwrap();
+            let store = &self.stores[0];
+            let mut db = store.db.lock().unwrap();
+            let tx = store
+                .begin_checked_scoped(&mut db, &access, StoreOperationClass::Business)
+                .unwrap();
+            let mut event = Event::new("fixture.session_created");
+            event.session_id = Some(id.clone());
+            let (event, payload) = store.prepare_event(event).unwrap();
+            store.append_in_transaction(&tx, event, payload).unwrap();
+            store.commit_checked(tx).unwrap();
+        }
+        let mut grant = self.session_grant(selector, true, 1);
+        grant.organization_scope = organization_scope.to_owned();
+        grant.owner = owner_principal;
+        mutate(
+            &self.owner,
+            &self.sources[0],
+            &self.stores[0],
+            identity_actor(self.native, self.installation_id),
+            crate::identity::IdentityChangeV1::ResourceGrant {
+                expected_revision: 0,
+                grant,
+            },
+        );
+    }
+    pub(super) fn create_org_admin_scope(
+        &self,
+        organization_scope: &str,
+    ) -> crate::identity::AuthorizedScopeV1 {
+        use crate::identity::{
+            ContextModeV1, HumanAccountV1, HumanCapabilityV1, IdentityChangeV1, MembershipV1,
+            PrincipalRefV1,
+        };
+        let account = HumanAccountV1 {
+            version: 1,
+            principal: PrincipalRefV1::HumanLocal {
+                installation_id: self.installation_id.to_string(),
+                account_id: Uuid::new_v4().to_string(),
+            },
+            display_name: format!("Synthetic operator {organization_scope}"),
+            revision: 1,
+            active: true,
+        };
+        let membership = MembershipV1 {
+            version: 1,
+            membership_id: Uuid::new_v4().to_string(),
+            principal: account.principal.clone(),
+            tenant_id: "A".into(),
+            organization_scope: organization_scope.to_owned(),
+            revision: 1,
+            active: true,
+            capabilities: [
+                HumanCapabilityV1::ReadMetadata,
+                HumanCapabilityV1::ReadContent,
+                HumanCapabilityV1::ReadTenantMetadata,
+                HumanCapabilityV1::ApproveEgress,
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let actor = identity_actor(self.native, self.installation_id);
+        for change in [
+            IdentityChangeV1::Account {
+                expected_revision: 0,
+                account: account.clone(),
+            },
+            IdentityChangeV1::Membership {
+                expected_revision: 0,
+                membership: membership.clone(),
+            },
+        ] {
+            mutate(
+                &self.owner,
+                &self.sources[0],
+                &self.stores[0],
+                actor.clone(),
+                change,
+            );
+        }
+        let epoch = self.owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &self.sources[0]).unwrap();
+        self.stores[0]
+            .modern_authorize_human_context(
+                &access,
+                &account.principal,
+                &membership.membership_id,
+                membership.revision,
+                ContextModeV1::Administration,
+            )
+            .unwrap()
+    }
+    pub(super) fn inspect(
+        &self,
+        selector: EgressPolicySelectorV1,
+    ) -> anyhow::Result<crate::control::egress_policy::EgressPolicyInspectionV1> {
+        let epoch = self.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, &self.sources[0])?;
+        let scope = self.current_scope(&access);
+        let generation = self.stores[0].modern_discovery_generation(&access)?;
+        let request =
+            crate::control::egress_policy::EgressPolicyInspectionRequestV1::new(selector)?;
+        self.stores[0].modern_egress_policy_inspection(&access, &scope, generation, &request)
+    }
+    pub(super) fn inspect_as(
+        &self,
+        scope: &crate::identity::AuthorizedScopeV1,
+        selector: EgressPolicySelectorV1,
+    ) -> anyhow::Result<crate::control::egress_policy::EgressPolicyInspectionV1> {
+        let epoch = self.owner.try_read_epoch()?;
+        let access = HumanSourceAccess::read(&epoch, &self.sources[0])?;
+        let generation = self.stores[0].modern_discovery_generation(&access)?;
+        let request =
+            crate::control::egress_policy::EgressPolicyInspectionRequestV1::new(selector)?;
+        self.stores[0].modern_egress_policy_inspection(&access, scope, generation, &request)
+    }
+    pub(super) fn install_as(
+        &self,
+        scope: &crate::identity::AuthorizedScopeV1,
+        request: &EgressReplacePolicyV1,
+    ) -> anyhow::Result<EgressPolicyReceiptV1> {
+        let epoch = self.owner.try_write_epoch()?;
+        let source = &self.sources[0];
+        let access = HumanSourceAccess::write(&epoch, source)?;
+        let generation = self.stores[0].modern_discovery_generation(&access)?;
+        let expected = crate::control::egress_policy::EgressPolicyExpectedScopeV1::new(
+            self.stores[0].tenant_id(),
+            &source.descriptor().durable_namespace_id.to_string(),
+        )?;
+        self.stores[0]
+            .egress_replace_policy_scoped(&epoch, source, scope, &expected, generation, request)
+    }
+    pub(super) fn revoke_as(
+        &self,
+        scope: &crate::identity::AuthorizedScopeV1,
+        request: &EgressRevokePolicyV1,
+    ) -> anyhow::Result<EgressPolicyReceiptV1> {
+        let epoch = self.owner.try_write_epoch()?;
+        let source = &self.sources[0];
+        let access = HumanSourceAccess::write(&epoch, source)?;
+        let generation = self.stores[0].modern_discovery_generation(&access)?;
+        let expected = crate::control::egress_policy::EgressPolicyExpectedScopeV1::new(
+            self.stores[0].tenant_id(),
+            &source.descriptor().durable_namespace_id.to_string(),
+        )?;
+        self.stores[0]
+            .egress_revoke_policy_scoped(&epoch, source, scope, &expected, generation, request)
+    }
     pub(super) fn create_session(&self, selector: &EgressPolicySelectorV1) {
         let EgressPolicySelectorV1::Session(id) = selector else {
             panic!("session required")

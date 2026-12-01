@@ -242,7 +242,9 @@ async fn registry_policy_is_applied_to_its_own_tenant_only() {
         json!({"version":1,"tenants":tenants}).to_string(),
     );
     let mut command = gateway(root);
-    command.arg("--tenants-file").arg(&registry);
+    command
+        .args(["--human-source-mode", "legacy", "--tenants-file"])
+        .arg(&registry);
     let mut running = start(command, 2).await;
 
     let shipped = RelayRetentionPolicyV1::default();
@@ -362,6 +364,7 @@ async fn refused_retention_configuration_stops_the_gateway_before_any_store_exis
     let registry = root.join("tenants.json");
     let mut command = gateway(&root);
     command
+        .args(["--human-source-mode", "legacy"])
         .arg("--relay-retention-file")
         .arg(&valid_file)
         .arg("--tenants-file")
@@ -392,7 +395,9 @@ async fn refused_retention_configuration_stops_the_gateway_before_any_store_exis
         json!({"version":1,"tenants":tenants}).to_string(),
     );
     let mut command = gateway(&root);
-    command.arg("--tenants-file").arg(&registry);
+    command
+        .args(["--human-source-mode", "legacy", "--tenants-file"])
+        .arg(&registry);
     let (status, stderr) = exit_of(command).await;
     assert!(
         !status.success(),

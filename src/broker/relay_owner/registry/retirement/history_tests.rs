@@ -462,6 +462,7 @@ impl Fixture {
             // prefix was read and scoped; no read is inferred from construction.
             handoff_started: AtomicBool::new(true),
             no_channel: AtomicBool::new(false),
+            worker_literal: Mutex::new(None),
         });
         registry
             .entries

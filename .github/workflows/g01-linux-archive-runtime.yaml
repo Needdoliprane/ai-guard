@@ -75,6 +75,13 @@ jobs:
             "$ENGINE" "$SOURCE_SHA" "$GITHUB_SHA" "$TRANSFER_RUN" \
             >"$RUNNER_TEMP/g01-runtime-receipt.txt"
 
+      - name: Check out the dispatched main revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Verify the transfer run
         env:
           GH_REPO: ${{ github.repository }}
@@ -82,16 +89,23 @@ jobs:
         run: |
           set -euo pipefail
           printf 'transfer_run_check=started\n' >>"$RUNNER_TEMP/g01-runtime-receipt.txt"
-          gh api "repos/$GH_REPO/actions/runs/$TRANSFER_RUN" |
-            jq -e '.status == "completed" and .conclusion == "success" and .path == ".github/workflows/g12-transfer.yaml" and .head_branch == "main"' >/dev/null
-          printf 'transfer_run_check=PASS\n' >>"$RUNNER_TEMP/g01-runtime-receipt.txt"
-
-      - name: Check out the dispatched main revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
+          run_json=$(gh api "repos/$GH_REPO/actions/runs/$TRANSFER_RUN")
+          jq -e --arg repo "$GH_REPO" '
+            .status == "completed"
+            and .conclusion == "success"
+            and .path == ".github/workflows/g12-transfer.yaml"
+            and .event == "workflow_dispatch"
+            and .head_branch == "main"
+            and .head_repository.id != null
+            and .head_repository.id == .repository.id
+            and .head_repository.full_name == $repo
+          ' <<<"$run_json" >/dev/null
+          transfer_head_sha=$(jq -er '.head_sha | strings' <<<"$run_json")
+          [[ "$transfer_head_sha" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$transfer_head_sha" origin/main
+          git merge-base --is-ancestor "$transfer_head_sha" HEAD
+          printf 'transfer_head_sha=%s\ntransfer_run_check=PASS\n' "$transfer_head_sha" \
+            >>"$RUNNER_TEMP/g01-runtime-receipt.txt"
 
       - name: Select and record the qualified source
         run: |

@@ -487,11 +487,15 @@ pub(in crate::audit) fn require_presenter(
 /// revoked span at `before_seq`, strictly after `reservation_seq` (its
 /// latest registry operation before `before_seq`, whose result is revoked);
 /// or a local operator once that incarnation could no longer present before
-/// `before_seq`. The operator's membership is revalidated in the settling
-/// transaction only, like the session grant of a reservation.
+/// `before_seq` (or when a post-`StartClaim` worker entered `InDoubt` with a
+/// permanently latched `allocation_inconsistent` history so the broker can
+/// never produce a clean terminal observation). The operator's membership is
+/// revalidated in the settling transaction only, like the session grant of a
+/// reservation.
 pub(in crate::audit) fn require_settlement_presenter(
     db: &Connection,
     settlement: &OwnedSettlementV1,
+    worker: &WorkerV1,
     attribution: &OwnedReservationAttributionV1,
     reservation_seq: i64,
     before_seq: i64,
@@ -525,7 +529,10 @@ pub(in crate::audit) fn require_settlement_presenter(
                 principal,
                 crate::identity::PrincipalRefV1::HumanLocal { .. }
             ) && principal.validate().is_ok()
-                && incarnation_retired(db, attribution, before_seq)?,
+                && (incarnation_retired(db, attribution, before_seq)?
+                    || (worker.state == WorkerStateV1::InDoubt
+                        && worker.attempt.start_operation_id.is_some()
+                        && worker.allocation_inconsistent)),
         ),
     }
 }
@@ -542,11 +549,71 @@ pub(in crate::audit) fn incarnation_retired(
     Ok(broker.revoked || broker.incarnation_id != attribution.incarnation_id)
 }
 
+/// Revalidate the operator's selected `AuthorizedScopeV1` in the settling
+/// transaction: an active local account (`HumanLocal`), Administration mode,
+/// active membership holding `SettleExecution`, and matching
+/// `authorization_revision`. Maps `IdentityFailureV1` refusals to
+/// `BrokerRegistryFailureV1::PermissionDenied`.
+pub(in crate::audit) fn require_operator_scope(
+    tx: &CheckedTransaction<'_>,
+    tenant: &str,
+    scope: &crate::identity::AuthorizedScopeV1,
+) -> anyhow::Result<crate::identity::AuthorizedScopeV1> {
+    permission(matches!(
+        scope.principal(),
+        crate::identity::PrincipalRefV1::HumanLocal { .. }
+    ))?;
+    let current =
+        crate::audit::identity::revalidate_scope_checked(tx, scope, tenant).map_err(|error| {
+            if error.is::<crate::identity::IdentityFailureV1>() {
+                anyhow::Error::from(BrokerRegistryFailureV1::PermissionDenied)
+            } else {
+                error
+            }
+        })?;
+    permission(
+        current.mode() == crate::identity::ContextModeV1::Administration
+            && current.has_capability(HumanCapabilityV1::SettleExecution),
+    )?;
+    Ok(current)
+}
+
+/// Enforce that `session_id`'s resource grant belongs to `tenant` and matches
+/// the operator's selected `organization_scope`. Preserves same-organization
+/// settlement even if the session grant was later deactivated, while refusing
+/// missing grants or cross-organization settlements with `PermissionDenied`.
+pub(in crate::audit) fn require_worker_organization_scope(
+    db: &Connection,
+    tenant: &str,
+    session_id: &str,
+    organization_scope: &str,
+) -> anyhow::Result<()> {
+    let resource = ResourceRefV1 {
+        kind: ResourceKindV1::Session,
+        resource_id: session_id.to_owned(),
+    };
+    let grant: Option<ResourceGrantV1> = crate::audit::identity::json_row(
+        db,
+        "SELECT payload_json FROM identity_resources WHERE resource_key=?1",
+        &resource.key()?,
+    )?;
+    let Some(grant) = grant else {
+        return Err(BrokerRegistryFailureV1::PermissionDenied.into());
+    };
+    grant.validate()?;
+    permission(
+        grant.tenant_id == tenant
+            && grant.resource == resource
+            && grant.organization_scope == organization_scope,
+    )
+}
+
 /// The nominative operator of a settlement, revalidated in the caller's
 /// transaction: an active local account with an active membership of the
 /// tenant that holds `SettleExecution`. An OIDC operator is refused until the
 /// identity lot can re-check its admitted session (fail-closed). Any refusal
 /// is `PermissionDenied`.
+#[cfg(test)]
 pub(in crate::audit) fn require_operator(
     db: &Connection,
     tenant: &str,

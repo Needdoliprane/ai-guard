@@ -61,6 +61,24 @@ impl OwnedKubernetesSessionRoute {
     }
 }
 
+/// Route template relative to the gateway root, stripping the single `/control`
+/// nest prefix only for requests admitted through `control_transport::gate`.
+pub(super) fn matched_template(request: &Request) -> Option<&str> {
+    let path = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(axum::extract::MatchedPath::as_str)?;
+    if request
+        .extensions()
+        .get::<ControlTransportRequest>()
+        .is_some()
+    {
+        Some(path.strip_prefix("/control").unwrap_or(path))
+    } else {
+        Some(path)
+    }
+}
+
 pub(super) fn owned_kubernetes_session_request(request: &Request) -> bool {
     let Some(route) = request.extensions().get::<OwnedKubernetesSessionRoute>() else {
         return false;
@@ -73,10 +91,7 @@ pub(super) fn owned_kubernetes_session_request(request: &Request) -> bool {
             request.uri().path(),
         )
         .is_some_and(|target| target == route.0)
-        && request
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .is_some_and(|path| path.as_str() == operation.matched_path())
+        && matched_template(request).is_some_and(|path| path == operation.matched_path())
         && request
             .extensions()
             .get::<Arc<auth::owned_broker_supervision::OwnedKubernetesSessionWork>>()
@@ -90,10 +105,7 @@ pub(super) fn owned_broker_request(request: &Request) -> bool {
     let operation = route.operation();
     request.method().as_str() == operation.method()
         && request.uri().query().is_none()
-        && request
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .is_some_and(|path| path.as_str() == operation.path())
+        && matched_template(request).is_some_and(|path| path == operation.path())
         && request
             .extensions()
             .get::<Arc<auth::owned_broker_supervision::OwnedBrokerSupervisionWork>>()
@@ -120,10 +132,7 @@ pub(super) fn owned_execution_request(request: &Request) -> bool {
     let operation = target.operation();
     request.method().as_str() == operation.method()
         && request.uri().query().is_none()
-        && request
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .is_some_and(|path| path.as_str() == operation.gateway_template())
+        && matched_template(request).is_some_and(|path| path == operation.gateway_template())
         && request
             .extensions()
             .get::<Arc<auth::owned_broker_supervision::execution::OwnedBrokerExecutionWork>>()

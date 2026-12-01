@@ -14,6 +14,7 @@
 )]
 use super::{
     KubernetesAuthorityV1, KubernetesError, KubernetesRuntime,
+    session_admission::{KubernetesSessionAdmissionError, KubernetesSessionAdmissionV2},
     session_claim::KubernetesSessionClaimRequestV2,
     session_instance::{
         KubernetesSessionRuntimeError, SessionContainerStateV2, SessionInstanceV2,
@@ -364,11 +365,13 @@ impl KubernetesRuntime {
     /// Gate removal bound by JSON Patch `test` operations.
     ///
     /// `observed` must be a Held observation of this exact instance; the
-    /// patch tests its UID, its observed resourceVersion and the exact gate.
+    /// patch tests its UID, its observed resourceVersion and the exact gate,
+    /// and re-verifies the admitted default-deny NetworkPolicy before sending.
     pub(in crate::runtime::kubernetes) async fn release_session_gate<G: SessionEffectGuardV2>(
         &self,
         instance: &SessionInstanceV2,
         observed: &SessionObservedV2,
+        admission: &KubernetesSessionAdmissionV2,
         guard: G,
         cancelled: &AtomicBool,
     ) -> Outcome<SessionReleaseOutcomeV2> {
@@ -399,6 +402,14 @@ impl KubernetesRuntime {
         self.verify_active_authority()
             .await
             .map_err(KubernetesSessionRuntimeError::Kubernetes)?;
+        self.verify_network_policy(admission)
+            .await
+            .map_err(|error| match error {
+                KubernetesSessionAdmissionError::Kubernetes(error) => {
+                    KubernetesSessionRuntimeError::Kubernetes(error)
+                }
+                _ => KubernetesSessionRuntimeError::NetworkPolicyChanged,
+            })?;
         let effect = SessionHttpEffectV2::ReleaseGate {
             name: target.pod_name(),
             body,

@@ -561,17 +561,83 @@ impl VerifiedHuman {
             OwnedBearer::LocalOnly
         }
     }
-    fn preflight_owned_local_bearer(state: &GatewayState, headers: &HeaderMap) -> ApiResult<()> {
-        let Some(owned) = &state.owned_human else {
-            return Ok(());
-        };
+    fn preflight_owned_local_bearer(
+        state: &GatewayState,
+        headers: &HeaderMap,
+        bearer: OwnedBearer,
+    ) -> ApiResult<()> {
         if !state.valid_credentials {
             return Err(identity_config_unavailable());
         }
-        let Some(token) = super::oidc::human_bearer(headers) else {
+        let Some(owned) = &state.owned_human else {
+            let Some(token) = super::oidc::human_bearer(headers) else {
+                return Err(failure(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_required",
+                    "A human bearer proof is required.",
+                    "authenticate",
+                ));
+            };
+            if !crate::identity::local_credential_format(token) {
+                let Some(oidc) = &state.oidc else {
+                    return Err(failure(
+                        StatusCode::UNAUTHORIZED,
+                        "credential_invalid",
+                        "No admitted human proof matches this bearer.",
+                        "authenticate",
+                    ));
+                };
+                if state.credential_index.lookup(token).is_some() {
+                    return Err(failure(
+                        StatusCode::UNAUTHORIZED,
+                        "credential_invalid",
+                        "A control credential is not a human proof.",
+                        "authenticate",
+                    ));
+                }
+                let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+                if !oidc.has_fresh_session_digest(&digest)? {
+                    return Err(super::oidc::credential_invalid());
+                }
+            }
             return Ok(());
         };
+        owned.check()?;
+        let Some(token) = super::oidc::human_bearer(headers) else {
+            return Err(failure(
+                StatusCode::UNAUTHORIZED,
+                "authentication_required",
+                "A human bearer proof is required.",
+                "authenticate",
+            ));
+        };
         if !crate::identity::local_credential_format(token) {
+            if bearer != OwnedBearer::LocalOrAdmittedOidc {
+                return Err(if owned.owner.closure().configuration.oidc.is_some() {
+                    super::human_sources::unavailable()
+                } else {
+                    not_local_human_credential()
+                });
+            }
+            let Some(oidc) = &state.oidc else {
+                return Err(if owned.owner.closure().configuration.oidc.is_some() {
+                    super::human_sources::unavailable()
+                } else {
+                    failure(
+                        StatusCode::UNAUTHORIZED,
+                        "credential_invalid",
+                        "No admitted human proof matches this bearer.",
+                        "authenticate",
+                    )
+                });
+            };
+            if state.credential_index.lookup(token).is_some() {
+                return Err(super::human_sources::unavailable());
+            }
+            let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+            if !oidc.has_fresh_session_digest(&digest)? || owned.credential_collision(&digest) {
+                return Err(super::oidc::credential_invalid());
+            }
             return Ok(());
         }
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
@@ -584,9 +650,9 @@ impl VerifiedHuman {
         parts: &mut Parts,
         state: &GatewayState,
     ) -> ApiResult<Self> {
-        Self::preflight_owned_local_bearer(state, &parts.headers)?;
-        let headers = parts.headers.clone();
         let bearer = Self::owned_bearer(parts);
+        Self::preflight_owned_local_bearer(state, &parts.headers, bearer)?;
+        let headers = parts.headers.clone();
         state
             .blocking_identity(move |state| authenticate_request(&state, &headers, bearer, true))
             .await
@@ -604,9 +670,9 @@ impl FromRequestParts<GatewayState> for VerifiedWriterHuman {
 impl FromRequestParts<GatewayState> for VerifiedHuman {
     type Rejection = (StatusCode, Json<Value>);
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> ApiResult<Self> {
-        Self::preflight_owned_local_bearer(state, &parts.headers)?;
-        let headers = parts.headers.clone();
         let bearer = Self::owned_bearer(parts);
+        Self::preflight_owned_local_bearer(state, &parts.headers, bearer)?;
+        let headers = parts.headers.clone();
         state
             .blocking_identity(move |state| authenticate_request(&state, &headers, bearer, false))
             .await
@@ -887,6 +953,10 @@ fn authenticate_oidc(state: &GatewayState, token: &str) -> ApiResult<VerifiedHum
     let proof = match owned {
         Some(gateway) => oidc.authenticate_owned(token, gateway)?,
         None => {
+            let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+            if !oidc.has_fresh_session_digest(&digest)? {
+                return Err(super::oidc::credential_invalid());
+            }
             reject_control_collision(state, token, None)?;
             oidc.authenticate(token)?
         }
@@ -1117,7 +1187,7 @@ pub(super) fn owned_context_source(
 /// registered context is still live and, for an OIDC proof, that its exact
 /// admitted session is still registered. A logout landing after the handler's
 /// checks therefore rolls the effect back instead of committing it.
-fn session_still_authorized(
+pub(super) fn session_still_authorized(
     state: &GatewayState,
     proof: &VerifiedHuman,
     context: &RegisteredContext,
@@ -1643,7 +1713,7 @@ pub(super) async fn session_message_send(
     let message = session_message_body(Request::from_parts(parts, body)).await?;
     let selected = headers.clone();
     run_human_writer(&state, &proof, Some(&headers), move |state, proof| {
-        let (_, tenant, scope) = selected_context_for_writer(&state, &proof, &selected)?;
+        let (context, tenant, scope) = selected_context_for_writer(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human
@@ -1652,7 +1722,9 @@ pub(super) async fn session_message_send(
         let HumanProofSource::Local(source) = proof.source else {
             return Err(super::human_sources::unavailable());
         };
-        let receipt = owned.session_message_send(source, store, &scope, &message)?;
+        let receipt = owned.session_message_send(source, store, &scope, &message, &|| {
+            session_still_authorized(&state, &proof, &context)
+        })?;
         Ok(Json(receipt))
     })
     .await
@@ -2457,13 +2529,19 @@ async fn stream(
             if dense {tokio::task::yield_now().await;} else {tokio::time::sleep(Duration::from_secs(1)).await;}
         }
     };
-    Ok(Sse::new(lease.bind(events))
+    let tenant_tag = super::stream_tenant_header_value(&tenant.tenant_id);
+    let mut response = Sse::new(lease.bind(events))
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(10))
                 .text("heartbeat"),
         )
-        .into_response())
+        .into_response();
+    response.headers_mut().insert(
+        header::HeaderName::from_static(super::STREAM_TENANT_HEADER),
+        tenant_tag,
+    );
+    Ok(response)
 }
 
 /// Consecutive owned polls refused 503, about one second apart, before the

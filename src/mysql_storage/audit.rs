@@ -76,6 +76,28 @@ pub use super::supervision::MysqlSupervisionOrigin;
 pub use crate::audit::BatchConflict;
 
 pub const DEADLINE: Duration = Duration::from_secs(8);
+/// Margin subtracted from the outer transaction deadline for owned human-events
+/// batch scanning so partial-page cutoff or clean rollback completes before
+/// `timeout_at(deadline, ...)` cancels preparation and closes the session (V11).
+const OWNED_EVENT_SCAN_MARGIN: Duration = Duration::from_secs(1);
+
+fn owned_events_scan_deadline(outer_deadline: Instant) -> Instant {
+    outer_deadline
+        .checked_sub(OWNED_EVENT_SCAN_MARGIN)
+        .unwrap_or(outer_deadline)
+}
+
+/// Owned human-events scan exhausted its bounded per-request scan budget
+/// before advancing past the requested cursor. Treated as a verified business
+/// refusal so rollback retains the owned MySQL session instead of poisoning it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnedHumanScanBudgetExceeded;
+impl fmt::Display for OwnedHumanScanBudgetExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MySQL owned human events scan budget exceeded before cursor progress")
+    }
+}
+impl std::error::Error for OwnedHumanScanBudgetExceeded {}
 /// Bound on the full verification of an owned source at its opening, outside
 /// any owner epoch. Later operations verify only their delta under
 /// `DEADLINE`.
@@ -542,6 +564,38 @@ async fn require_ownership(
     Ok(())
 }
 
+/// Cumulative tenant and per-principal human read audit usage tracked across
+/// verified chain replays so MySQL enforces the exact same human-read budgets
+/// and control/identity reserve protection as SQLite (V12).
+#[derive(Clone, Default)]
+struct HumanReadUsage {
+    tenant: AuditCapacityV1,
+    principals: BTreeMap<String, AuditCapacityV1>,
+}
+
+impl HumanReadUsage {
+    fn observe(&mut self, event: &Event, payload_bytes: u64) -> Result<()> {
+        let record: HumanReadAuditV1 = serde_json::from_value(event.data.clone())?;
+        record.principal.validate()?;
+        let principal_key = record.principal.key()?;
+        let cost = AuditCapacityV1 {
+            events: 1,
+            bytes: payload_bytes,
+        };
+        self.tenant = self.tenant.checked_add(cost)?;
+        let entry = self.principals.entry(principal_key).or_default();
+        *entry = entry.checked_add(cost)?;
+        Ok(())
+    }
+
+    fn for_principal(&self, principal_key: &str) -> AuditCapacityV1 {
+        self.principals
+            .get(principal_key)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
 /// The accumulators of one chain replay, kept by an owned Store at its last
 /// verified head so that later operations verify only the rows after it.
 /// Memory only; dropped with the session when the epoch closes.
@@ -558,6 +612,7 @@ struct ChainReplay {
     broker_registry: Option<broker_registry::Replay>,
     control_time_floor: Option<DateTime<Utc>>,
     authority: Option<OwnedAuthoritySnapshotV1>,
+    human_reads: HumanReadUsage,
 }
 
 impl ChainReplay {
@@ -574,6 +629,7 @@ impl ChainReplay {
             broker_registry: broker_registry::Replay::open(tx).await?,
             control_time_floor: None,
             authority: None,
+            human_reads: HumanReadUsage::default(),
         })
     }
 }
@@ -600,6 +656,7 @@ struct VerifiedPrefix {
     broker_registry: Option<broker_registry::Verified>,
     /// Review authority replayed from the creation anchor of an owned source.
     authority: Option<OwnedAuthoritySnapshotV1>,
+    human_reads: HumanReadUsage,
 }
 
 type ReadObserver<'a> = dyn FnMut(&StoredEvent, &str) -> Result<()> + Send + 'a;
@@ -809,8 +866,17 @@ pub(crate) fn classify_owned_failure(
         )
         || cause.is::<IdentityFailureV1>()
         || cause.is::<HumanDiscoveryStale>()
-        || cause.downcast_ref::<AuditCapacityFailureV1>()
-            == Some(&AuditCapacityFailureV1::OrdinaryWriteBudgetExhausted);
+        || cause.is::<OwnedHumanScanBudgetExceeded>()
+        || matches!(
+            cause.downcast_ref::<AuditCapacityFailureV1>(),
+            Some(
+                AuditCapacityFailureV1::OrdinaryWriteBudgetExhausted
+                    | AuditCapacityFailureV1::HumanReadBudgetExhausted
+                    | AuditCapacityFailureV1::HumanReadDisabled
+                    | AuditCapacityFailureV1::WorkloadAuditBudgetExhausted
+                    | AuditCapacityFailureV1::WorkloadAuditDisabled
+            )
+        );
     if business {
         OwnedFailureClass::BusinessRefusal
     } else {
@@ -921,8 +987,18 @@ enum AppendKind<'a> {
     RevokeWorkload(Box<workload::Revocation>),
     /// The authority before this incarnation; the event itself extends it.
     OwnedIncarnation(Box<OwnedAuthoritySnapshotV1>),
-    /// Audited `control.identity.access` event for owned MySQL human reads.
-    HumanRead,
+    /// Audited `control.identity.access` event for owned MySQL human reads,
+    /// carrying the authenticated principal's canonical key for per-principal
+    /// capacity accounting (V12).
+    HumanRead(String),
+}
+
+enum PersistCapacity<'a> {
+    Reserved(ReservedWrite),
+    HumanRead {
+        principal_key: &'a str,
+        usage: &'a HumanReadUsage,
+    },
 }
 
 fn build_human_read_event(
@@ -967,6 +1043,7 @@ struct PrepareState<'a> {
     replay: &'a mut Option<Box<ChainReplay>>,
     workload_clock: &'a mut Option<workload::ControlClock>,
     proof_pending: &'a mut bool,
+    deadline: Instant,
 }
 
 impl MysqlAuditStore {
@@ -1326,6 +1403,7 @@ impl MysqlAuditStore {
             broker_registry,
             control_time_floor,
             authority,
+            human_reads,
         } = replay;
         let query = match after {
             None => EVENTS.to_owned(),
@@ -1439,6 +1517,9 @@ impl MysqlAuditStore {
                     .as_mut()
                     .context("MySQL identity event requires a prepared capability")?
                     .observe(&stored, &self.tenant, &self.namespace)?;
+                if stored.event.kind == "control.identity.access" {
+                    human_reads.observe(&stored.event, u64::try_from(payload.len())?)?;
+                }
             } else if stored.event.kind == RETIREMENT_RESUME_EVENT_KIND {
                 ensure!(
                     request_id.is_none() && phase.is_none() && request_hash.is_none(),
@@ -1496,6 +1577,7 @@ impl MysqlAuditStore {
             broker_registry,
             control_time_floor,
             authority,
+            human_reads,
         } = replay;
         ensure!(
             self.owned_source.is_none() || head.seq >= 2,
@@ -1557,6 +1639,7 @@ impl MysqlAuditStore {
             workload,
             broker_registry,
             authority,
+            human_reads,
         };
         if self.owned_source.is_some() {
             prefix.control_projections()?;
@@ -2724,6 +2807,7 @@ impl MysqlAuditStore {
                         replay: &mut retained,
                         workload_clock: &mut workload_clock,
                         proof_pending: &mut proof_pending,
+                        deadline,
                     },
                 )
                 .await?;
@@ -2833,6 +2917,7 @@ impl MysqlAuditStore {
             replay,
             workload_clock,
             proof_pending,
+            deadline,
         } = state;
         let prior = origin.take();
         let control_guard = CONTROL_GUARD.try_with(|digest| *digest).ok();
@@ -2971,7 +3056,7 @@ impl MysqlAuditStore {
                             &mut head,
                             event,
                             payload,
-                            ReservedWrite::Ordinary,
+                            PersistCapacity::Reserved(ReservedWrite::Ordinary),
                             None,
                         )
                         .await?
@@ -3168,7 +3253,7 @@ impl MysqlAuditStore {
                 let (req_id, event) =
                     build_human_read_event(projection, principal, None, "identity", 1, transient)?;
                 *request_id = req_id;
-                (event, AppendKind::HumanRead)
+                (event, AppendKind::HumanRead(principal.key()?))
             }
             Mutation::OwnedHumanResources {
                 expected_revision,
@@ -3205,7 +3290,7 @@ impl MysqlAuditStore {
                 )?;
                 *request_id = req_id;
                 *out = Some((items, position, has_more));
-                (event, AppendKind::HumanRead)
+                (event, AppendKind::HumanRead(current.principal().key()?))
             }
             Mutation::OwnedHumanEvents {
                 expected_revision,
@@ -3232,7 +3317,7 @@ impl MysqlAuditStore {
                 let upper = upper.unwrap_or(head.seq);
                 ensure!(upper >= after, IdentityFailureV1::InvalidRequest);
                 const OWNED_EVENT_BATCH: usize = 128;
-                let scan_deadline = Instant::now() + DEADLINE;
+                let scan_deadline = owned_events_scan_deadline(deadline);
                 let mut items = Vec::new();
                 let mut position = after;
                 let mut bytes = 0usize;
@@ -3297,11 +3382,12 @@ impl MysqlAuditStore {
                     let mut cursor = after;
                     'scan: while cursor < upper {
                         if Instant::now() >= scan_deadline {
-                            if !items.is_empty() {
+                            if !items.is_empty() || cursor > after {
+                                position = cursor;
                                 has_more = true;
                                 break;
                             }
-                            return Err(MysqlProbeError::TimedOut.into());
+                            return Err(OwnedHumanScanBudgetExceeded.into());
                         }
                         let rows: Vec<Row> = tx
                             .exec(
@@ -3385,7 +3471,7 @@ impl MysqlAuditStore {
                 let after_event = if has_more { position } else { upper };
                 *request_id = req_id;
                 *out = Some((items, after_event, upper, has_more));
-                (event, AppendKind::HumanRead)
+                (event, AppendKind::HumanRead(current.principal().key()?))
             }
         };
         let original = matches!(
@@ -3393,7 +3479,7 @@ impl MysqlAuditStore {
             AppendKind::IssueWorkload(_)
                 | AppendKind::RevokeWorkload(_)
                 | AppendKind::OwnedIncarnation(_)
-                | AppendKind::HumanRead
+                | AppendKind::HumanRead(_)
         )
         .then(|| serde_json::to_value(&event))
         .transpose()?;
@@ -3403,7 +3489,7 @@ impl MysqlAuditStore {
             let unchanged = serde_json::to_value(&event)? == original;
             if matches!(
                 &kind,
-                AppendKind::OwnedIncarnation(_) | AppendKind::HumanRead
+                AppendKind::OwnedIncarnation(_) | AppendKind::HumanRead(_)
             ) {
                 ensure!(
                     unchanged,
@@ -3416,7 +3502,7 @@ impl MysqlAuditStore {
         let (decision_key, capacity_class) = match &kind {
             AppendKind::Ordinary => {
                 decision::require_ordinary(&event.kind)?;
-                (None, ReservedWrite::Ordinary)
+                (None, PersistCapacity::Reserved(ReservedWrite::Ordinary))
             }
             AppendKind::ControlDelivery { retirement_resume } => {
                 ensure!(
@@ -3426,7 +3512,7 @@ impl MysqlAuditStore {
                 if *retirement_resume {
                     retirement_resume_record(&event)?;
                 }
-                (None, ReservedWrite::Control)
+                (None, PersistCapacity::Reserved(ReservedWrite::Control))
             }
             AppendKind::Decision { request, hash } => {
                 let expected = decision::DecisionKey::from_request(request, hash);
@@ -3434,31 +3520,45 @@ impl MysqlAuditStore {
                     decision::DecisionKey::from_event(&event)? == expected,
                     DecisionFailure::InvalidRequest
                 );
-                (Some(expected), ReservedWrite::Control)
+                (
+                    Some(expected),
+                    PersistCapacity::Reserved(ReservedWrite::Control),
+                )
             }
             AppendKind::Worker(record) => {
                 worker::require_prepared_event(&event, record, &self.redactor)?;
-                (None, ReservedWrite::Control)
+                (None, PersistCapacity::Reserved(ReservedWrite::Control))
             }
             AppendKind::SupervisedAdmission(record) => {
                 supervision_admission::require_prepared(&event, record, &self.redactor)?;
-                (None, ReservedWrite::Control)
+                (None, PersistCapacity::Reserved(ReservedWrite::Control))
             }
-            AppendKind::IssueWorkload(_) => (None, ReservedWrite::Control),
-            AppendKind::RevokeWorkload(_) => (None, ReservedWrite::IdentityMaintenance),
+            AppendKind::IssueWorkload(_) => {
+                (None, PersistCapacity::Reserved(ReservedWrite::Control))
+            }
+            AppendKind::RevokeWorkload(_) => (
+                None,
+                PersistCapacity::Reserved(ReservedWrite::IdentityMaintenance),
+            ),
             AppendKind::OwnedIncarnation(_) => {
                 ensure!(
                     owned_mysql_authority::is_incarnation(&event.kind),
                     "MySQL Review incarnation kind changed during preparation"
                 );
-                (None, ReservedWrite::Control)
+                (None, PersistCapacity::Reserved(ReservedWrite::Control))
             }
-            AppendKind::HumanRead => {
+            AppendKind::HumanRead(principal_key) => {
                 ensure!(
                     event.kind == "control.identity.access",
                     "MySQL human read audit kind changed during preparation"
                 );
-                (None, ReservedWrite::Control)
+                (
+                    None,
+                    PersistCapacity::HumanRead {
+                        principal_key: principal_key.as_str(),
+                        usage: &prefix.human_reads,
+                    },
+                )
             }
         };
         if let Some(previous) = event_by_id(tx, &event.id).await? {
@@ -3593,7 +3693,14 @@ impl MysqlAuditStore {
             .map_err(|_| anyhow!("invalid MySQL audit genesis"))?;
         self.require_genesis(&event)?;
         let genesis = self
-            .persist_event(tx, &mut head, event, payload, ReservedWrite::Control, None)
+            .persist_event(
+                tx,
+                &mut head,
+                event,
+                payload,
+                PersistCapacity::Reserved(ReservedWrite::Control),
+                None,
+            )
             .await?;
         let stored = if supervised {
             let event = supervision_genesis::event(&self.namespace, genesis.seq, &genesis.hash)?;
@@ -3602,7 +3709,14 @@ impl MysqlAuditStore {
                 .map_err(|_| anyhow!("invalid MySQL supervision genesis"))?;
             ensure!(event.data == original, ControlFailure::InvalidRequest);
             let boundary = self
-                .persist_event(tx, &mut head, event, payload, ReservedWrite::Control, None)
+                .persist_event(
+                    tx,
+                    &mut head,
+                    event,
+                    payload,
+                    PersistCapacity::Reserved(ReservedWrite::Control),
+                    None,
+                )
                 .await?;
             supervision::persist(tx, &boundary).await?;
             boundary
@@ -3632,7 +3746,7 @@ impl MysqlAuditStore {
         head: &mut AuditHead,
         event: Event,
         payload: String,
-        capacity_class: ReservedWrite,
+        capacity_class: PersistCapacity<'_>,
         received_at: Option<DateTime<Utc>>,
     ) -> Result<StoredEvent> {
         ensure!(
@@ -3644,17 +3758,37 @@ impl MysqlAuditStore {
             .to_rfc3339_opts(SecondsFormat::Millis, true);
         let next = head.extended(&received_at, &payload)?;
         let prev_hash = std::mem::replace(head, next).hash;
-        self.capacity_policy.admit_write(
-            AuditCapacityV1 {
-                events: self.max_events as u64,
-                bytes: PHYSICAL_BYTES,
-            },
-            AuditCapacityV1 {
-                events: u64::try_from(head.seq).context("invalid MySQL audit sequence")?,
-                bytes: head.payload_bytes,
-            },
-            capacity_class,
-        )?;
+        let physical = AuditCapacityV1 {
+            events: self.max_events as u64,
+            bytes: PHYSICAL_BYTES,
+        };
+        let next_total = AuditCapacityV1 {
+            events: u64::try_from(head.seq).context("invalid MySQL audit sequence")?,
+            bytes: head.payload_bytes,
+        };
+        let cost = AuditCapacityV1 {
+            events: 1,
+            bytes: u64::try_from(payload.len()).context("invalid MySQL payload length")?,
+        };
+        match capacity_class {
+            PersistCapacity::Reserved(class) => {
+                self.capacity_policy
+                    .admit_write(physical, next_total, class)?;
+            }
+            PersistCapacity::HumanRead {
+                principal_key,
+                usage,
+            } => {
+                let next_tenant = usage.tenant.checked_add(cost)?;
+                let next_principal = usage.for_principal(principal_key).checked_add(cost)?;
+                self.capacity_policy.admit_human_read(
+                    physical,
+                    next_total,
+                    next_tenant,
+                    next_principal,
+                )?;
+            }
+        }
         tx.exec_drop("INSERT INTO ai_guard_audit_event (seq,event_id,received_at,prev_hash,hash,payload) VALUES (?,?,?,?,?,?)",
                      (head.seq, &event.id, &received_at, &prev_hash, &head.hash, &payload)).await.map_err(driver_error)?;
         Ok(StoredEvent {
@@ -4140,6 +4274,183 @@ mod tests {
             assert_eq!(mismatch.sequence, sequence);
             assert_eq!(mismatch.to_string(), reason);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn v11_owned_events_scan_deadline_precedes_outer_deadline_and_cutoff_retains_session() {
+        let now = Instant::now();
+        let outer = now + DEADLINE;
+        let scan = owned_events_scan_deadline(outer);
+        assert!(
+            scan < outer,
+            "inner scan deadline must strictly precede outer transaction deadline"
+        );
+        assert_eq!(outer.duration_since(scan), OWNED_EVENT_SCAN_MARGIN);
+
+        // Scan budget exhaustion (without any SQL/transport timeout) is a
+        // verified business refusal so rollback retains the owned session.
+        let cutoff: anyhow::Error = OwnedHumanScanBudgetExceeded.into();
+        assert_eq!(
+            classify_owned_failure(&cutoff, false),
+            OwnedFailureClass::BusinessRefusal
+        );
+        assert!(is_verified_business_refusal(&cutoff, false));
+        assert!(!is_verified_business_refusal(&cutoff, true));
+        // Genuine transport timeout STILL closes the epoch.
+        let transport: anyhow::Error = MysqlProbeError::TimedOut.into();
+        assert_eq!(
+            classify_owned_failure(&transport, false),
+            OwnedFailureClass::Transport
+        );
+    }
+
+    #[test]
+    fn v12_and_hardening26_human_read_usage_enforces_reserves_and_classifies_all_capacity_refusals()
+    -> Result<()> {
+        // Hardening #26: all AuditCapacityFailureV1 variants classify as BusinessRefusal
+        // once proof_pending is false (and ProofPending while unverified).
+        for variant in [
+            AuditCapacityFailureV1::OrdinaryWriteBudgetExhausted,
+            AuditCapacityFailureV1::HumanReadBudgetExhausted,
+            AuditCapacityFailureV1::HumanReadDisabled,
+            AuditCapacityFailureV1::WorkloadAuditBudgetExhausted,
+            AuditCapacityFailureV1::WorkloadAuditDisabled,
+        ] {
+            let err: anyhow::Error = variant.into();
+            assert_eq!(
+                classify_owned_failure(&err, false),
+                OwnedFailureClass::BusinessRefusal,
+                "{variant:?} must not poison owned MySQL session"
+            );
+            assert_eq!(
+                classify_owned_failure(&err, true),
+                OwnedFailureClass::ProofPending,
+                "{variant:?} before verification must stay ProofPending"
+            );
+        }
+
+        // V12: HumanReadUsage tracks tenant and per-principal cumulative reads
+        // and enforces human_reads_enabled(), human_principal, human_tenant,
+        // and control_reserve + identity_reserve protection.
+        let max_events = 16u64;
+        let policy = AuditCapacityPolicyV1::resolved(max_events);
+        // For max_events=16: human_tenant=8, human_principal=2, control_reserve=4, identity_reserve=2
+        // => non-reserve ceiling = 10.
+        let physical = AuditCapacityV1 {
+            events: max_events,
+            bytes: PHYSICAL_BYTES,
+        };
+        let principal_a = PrincipalRefV1::HumanLocal {
+            installation_id: Uuid::new_v4().to_string(),
+            account_id: Uuid::new_v4().to_string(),
+        };
+        let principal_b = PrincipalRefV1::HumanLocal {
+            installation_id: Uuid::new_v4().to_string(),
+            account_id: Uuid::new_v4().to_string(),
+        };
+        let key_a = principal_a.key()?;
+        let key_b = principal_b.key()?;
+
+        let read_event = |principal: &PrincipalRefV1| -> Result<(Event, u64)> {
+            let mut ev = Event::new("control.identity.access");
+            ev.data = serde_json::to_value(HumanReadAuditV1 {
+                version: 1,
+                request_id: Uuid::new_v4().to_string(),
+                principal: principal.clone(),
+                membership_id: None,
+                mode: None,
+                membership_revision: None,
+                authorization_revision: 1,
+                action: "identity".into(),
+                result_count: 1,
+            })?;
+            let bytes = serde_json::to_vec(&ev)?.len() as u64;
+            Ok((ev, bytes))
+        };
+
+        let mut usage = HumanReadUsage::default();
+        let mut total = AuditCapacityV1 {
+            events: 4,
+            bytes: 1024,
+        };
+        for _ in 0..2 {
+            let (ev, bytes) = read_event(&principal_a)?;
+            let cost = AuditCapacityV1 { events: 1, bytes };
+            policy.admit_human_read(
+                physical,
+                total.checked_add(cost)?,
+                usage.tenant.checked_add(cost)?,
+                usage.for_principal(&key_a).checked_add(cost)?,
+            )?;
+            usage.observe(&ev, bytes)?;
+            total = total.checked_add(cost)?;
+        }
+        // Third read by principal_a exceeds human_principal (2).
+        let (_, bytes) = read_event(&principal_a)?;
+        let cost = AuditCapacityV1 { events: 1, bytes };
+        let err = policy
+            .admit_human_read(
+                physical,
+                total.checked_add(cost)?,
+                usage.tenant.checked_add(cost)?,
+                usage.for_principal(&key_a).checked_add(cost)?,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AuditCapacityFailureV1>(),
+            Some(&AuditCapacityFailureV1::HumanReadBudgetExhausted)
+        );
+        // Principal B can still read within its own share while total <= 10.
+        policy.admit_human_read(
+            physical,
+            total.checked_add(cost)?,
+            usage.tenant.checked_add(cost)?,
+            usage.for_principal(&key_b).checked_add(cost)?,
+        )?;
+        // Once total reaches the non-reserve ceiling (10 = 16 - 4 - 2), even
+        // a fresh principal is refused so control_reserve remains intact!
+        let at_ceiling = AuditCapacityV1 {
+            events: 10,
+            bytes: total.bytes,
+        };
+        let err = policy
+            .admit_human_read(
+                physical,
+                at_ceiling.checked_add(cost)?,
+                usage.tenant.checked_add(cost)?,
+                usage.for_principal(&key_b).checked_add(cost)?,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AuditCapacityFailureV1>(),
+            Some(&AuditCapacityFailureV1::HumanReadBudgetExhausted)
+        );
+        // Meanwhile a Control write still fits inside control_reserve (11 <= 14)!
+        policy.admit_write(
+            physical,
+            at_ceiling.checked_add(cost)?,
+            ReservedWrite::Control,
+        )?;
+
+        // Tiny store with human_reads_enabled() == false fails closed with HumanReadDisabled.
+        let tiny_policy = AuditCapacityPolicyV1::resolved(4);
+        assert!(!tiny_policy.human_reads_enabled());
+        let err = tiny_policy
+            .admit_human_read(
+                AuditCapacityV1 {
+                    events: 4,
+                    bytes: PHYSICAL_BYTES,
+                },
+                AuditCapacityV1 { events: 2, bytes },
+                cost,
+                cost,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AuditCapacityFailureV1>(),
+            Some(&AuditCapacityFailureV1::HumanReadDisabled)
+        );
         Ok(())
     }
 }

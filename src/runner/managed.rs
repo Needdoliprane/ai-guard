@@ -22,6 +22,8 @@ pub(super) struct ManagedCheckpoint {
     pub uncertain: Vec<WorkerMutationV1>,
     pub lock_identity: Option<LockIdentity>,
     pub before: Manifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_directories: Option<std::collections::BTreeSet<String>>,
     pub import: Option<HelperCheckpoint>,
     pub decision: Value,
     pub output_event: Option<Value>,
@@ -192,8 +194,22 @@ mod private_state {
             self.file.sync_all()?;
             Ok(())
         }
-        pub(super) fn copy_archive(&self, name: &str, mut source: fs::File) -> Result<String> {
+        pub(super) fn copy_archive(&self, name: &str, source: &mut fs::File) -> Result<String> {
             self.trusted.revalidate()?;
+            use std::io::{Seek, SeekFrom};
+            let facts = source.metadata()?;
+            anyhow::ensure!(
+                facts.is_file()
+                    && facts.nlink() <= 1
+                    && facts.uid() == unsafe { libc::geteuid() }
+                    && facts.permissions().mode() & 0o7777 == 0o600,
+                "staged workspace archive must be a private, owned regular file without hard links"
+            );
+            anyhow::ensure!(
+                facts.len() <= Limits::default().max_archive_bytes() as u64,
+                "workspace snapshot exceeds its archive bound"
+            );
+            source.seek(SeekFrom::Start(0))?;
             let raw = checked_name(name)?;
             let fd = unsafe {
                 libc::openat(
@@ -573,13 +589,19 @@ pub(super) async fn broker_prepare(input: BrokerPreparation<'_>) -> Result<Manag
     let archive_name = format!("{}.tar", plan.operation_id);
     // O_EXCL is the authority here. An orphan, including a partial file, is
     // preserved and cannot cause the original project to be copied again.
+    // Never reopen the ambient $TMPDIR pathname: duplicate and rewind the
+    // already-open descriptor inside the blocking copy task.
+    let workspace = input.workspace;
+    let staged_archive = workspace.archive;
+    let manifest = workspace.manifest;
+    let directories = workspace.directories;
     let config = plan.options.config_dir.clone();
     let name = archive_name.clone();
-    let archive = input.workspace.archive.reopen()?;
     let archive_digest = tokio::task::spawn_blocking(move || {
+        let mut source = staged_archive.as_file().try_clone()?;
         Directory::root(&config)?
             .child("sessions")?
-            .copy_archive(&name, archive)
+            .copy_archive(&name, &mut source)
     })
     .await??;
     let launch = LaunchSpecV1 {
@@ -598,10 +620,7 @@ pub(super) async fn broker_prepare(input: BrokerPreparation<'_>) -> Result<Manag
         timeout_seconds: u32::try_from(plan.options.timeout)?,
         security_preset: SecurityPresetV1::FixedSandboxV2,
         restart_policy: RestartPolicyV1::No,
-        workspace_manifest_digest: content_hash(
-            "ai-guard:workspace-manifest:v1",
-            &input.workspace.manifest,
-        )?,
+        workspace_manifest_digest: content_hash("ai-guard:workspace-manifest:v1", &manifest)?,
         workspace_import_policy_version: 1,
         provider: plan.options.provider.clone(),
         capture_output: plan.options.capture_output,
@@ -628,7 +647,8 @@ pub(super) async fn broker_prepare(input: BrokerPreparation<'_>) -> Result<Manag
         pending: None,
         uncertain: Vec::new(),
         lock_identity: None,
-        before: input.workspace.manifest,
+        before: manifest,
+        before_directories: Some(directories),
         import: None,
         decision: serde_json::to_value(input.answer.decision())?,
         output_event: None,
@@ -649,6 +669,7 @@ pub(super) fn broker_archive(checkpoint: &ManagedCheckpoint) -> Result<fs::File>
         &checkpoint.archive_name,
         &checkpoint.archive_digest,
         Some(&checkpoint.before),
+        checkpoint.before_directories.as_ref(),
         &checkpoint.admission.launch.workspace_manifest_digest,
     )
 }
@@ -658,10 +679,12 @@ fn open_verified_workspace_archive(
     archive_name: &str,
     archive_digest: &str,
     recorded_manifest: Option<&Manifest>,
+    recorded_directories: Option<&std::collections::BTreeSet<String>>,
     expected_manifest_digest: &str,
 ) -> Result<fs::File> {
     let mut archive = sessions.archive(archive_name, archive_digest)?;
-    let mut manifest = workspace::scan_workspace_archive(&mut archive, Limits::default())?;
+    let (mut manifest, observed_directories) =
+        workspace::scan_workspace_archive_with_directories(&mut archive, Limits::default())?;
     if let Some(expected) = recorded_manifest {
         // Old checkpoints did not observe modes. Preserve their recorded coverage.
         manifest = workspace::manifest_at_recorded_coverage(expected, &manifest);
@@ -673,6 +696,12 @@ fn open_verified_workspace_archive(
         anyhow::ensure!(
             manifest.values().all(|file| file.mode.is_some()),
             "immutable archive has incomplete mode coverage"
+        );
+    }
+    if let Some(expected_dirs) = recorded_directories {
+        anyhow::ensure!(
+            &observed_directories == expected_dirs,
+            "immutable archive directories differ from the admitted workspace"
         );
     }
     anyhow::ensure!(
@@ -1140,6 +1169,95 @@ mod credential_digest_tests {
         assert_eq!(
             credential_digest(Some(&credential)).unwrap(),
             Some(expected)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_workspace_copy_ignores_replaced_temp_path_and_rejects_unmanifested_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let project = root.join("project");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src/main.rs"), b"fn main() {}\n").unwrap();
+
+        let staging = root.join("staging");
+        fs::create_dir(&staging).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let prepared =
+            workspace::prepare_workspace_in(&project, &staging, Limits::default()).unwrap();
+        let temp_path = prepared.archive.path().to_path_buf();
+        let sentinel = root.join("host-secret.txt");
+        fs::write(&sentinel, b"HOST_SENTINEL_NEVER_COPIED").unwrap();
+        // Unlink the staged path and replace it with a symlink to a host file.
+        fs::remove_file(&temp_path).unwrap();
+        std::os::unix::fs::symlink(&sentinel, &temp_path).unwrap();
+
+        let config_dir = root.join("private-config");
+        let _control = crate::control_fs::Directory::open_or_create(&config_dir).unwrap();
+        let sessions = Directory::root(&config_dir)
+            .unwrap()
+            .child("sessions")
+            .unwrap();
+        let mut source = prepared.archive.as_file().try_clone().unwrap();
+        let digest = sessions.copy_archive("original.tar", &mut source).unwrap();
+        let manifest_digest =
+            content_hash("ai-guard:workspace-manifest:v1", &prepared.manifest).unwrap();
+        let mut verified = open_verified_workspace_archive(
+            &sessions,
+            "original.tar",
+            &digest,
+            Some(&prepared.manifest),
+            Some(&prepared.directories),
+            &manifest_digest,
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        verified.read_to_end(&mut bytes).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("HOST_SENTINEL_NEVER_COPIED"));
+
+        // Now craft a tar with identical file manifest plus an extra unmanifested directory.
+        let mut crafted = tempfile::NamedTempFile::new_in(&staging).unwrap();
+        {
+            let mut builder = tar::Builder::new(crafted.as_file_mut());
+            for dir in ["src", "injected-extra-dir"] {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Directory);
+                h.set_size(0);
+                h.set_mode(0o755);
+                h.set_cksum();
+                builder.append_data(&mut h, dir, std::io::empty()).unwrap();
+            }
+            let content = b"fn main() {}\n";
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(content.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            builder
+                .append_data(&mut h, "src/main.rs", content.as_slice())
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        crafted.as_file_mut().flush().unwrap();
+        let mut crafted_fd = crafted.as_file().try_clone().unwrap();
+        let crafted_digest = sessions
+            .copy_archive("crafted.tar", &mut crafted_fd)
+            .unwrap();
+        let err = open_verified_workspace_archive(
+            &sessions,
+            "crafted.tar",
+            &crafted_digest,
+            Some(&prepared.manifest),
+            Some(&prepared.directories),
+            &manifest_digest,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("directories differ"),
+            "expected directory mismatch error, got: {err:#}"
         );
     }
 }

@@ -24,6 +24,11 @@ use std::{
 use uuid::Uuid;
 
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+pub(super) const DEFAULT_MAX_RECOVERY_STOP_OWNERS: u32 = 4;
+
+const fn default_max_recovery_stop_owners() -> u32 {
+    DEFAULT_MAX_RECOVERY_STOP_OWNERS
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +39,7 @@ pub(super) struct RegistryWireV1 {
     pub(super) max_enforcer_slots: u32,
     /// Additional native recovery cells. A positive budget reserves one cell
     /// for bounded catch-up, leaving W-1 for permanently accepted STOP owners.
-    #[serde(default)]
+    #[serde(default = "default_max_recovery_stop_owners")]
     pub(super) max_recovery_stop_owners: u32,
     pub(super) profiles: Vec<ControlProfileV1>,
     #[serde(default)]
@@ -111,7 +116,7 @@ struct RegistryWireV2 {
     installation_id: Uuid,
     root: PathBuf,
     max_enforcer_slots: u32,
-    #[serde(default)]
+    #[serde(default = "default_max_recovery_stop_owners")]
     max_recovery_stop_owners: u32,
     profiles: Vec<ControlProfileV2>,
     /// Private installation-wide approval and exact control IP exclusions.
@@ -925,7 +930,10 @@ mod tests {
             "the V1 positive control must expose its configured profile"
         );
         assert!(legacy.start_profile("strict-docker") == PrearmedStartProfile::Legacy);
-        assert_eq!(legacy.data.max_recovery_stop_owners, 0);
+        assert_eq!(
+            legacy.data.max_recovery_stop_owners,
+            DEFAULT_MAX_RECOVERY_STOP_OWNERS
+        );
 
         let mut v2 = v1;
         v2["version"] = json!(2);
@@ -952,7 +960,10 @@ mod tests {
             "the V2 registry must expose its configured profile"
         );
         assert!(strict.start_profile("strict-docker") == PrearmedStartProfile::DockerMinimal);
-        assert_eq!(strict.data.max_recovery_stop_owners, 0);
+        assert_eq!(
+            strict.data.max_recovery_stop_owners,
+            DEFAULT_MAX_RECOVERY_STOP_OWNERS
+        );
         assert!(legacy.egress("strict-docker").is_none());
         assert!(strict.egress("strict-docker").is_none());
         assert!(legacy.egress_resolver().is_none());

@@ -248,6 +248,103 @@ async fn egress_resolve_bounds_time_count_and_empty_answers() {
     );
 }
 
+#[tokio::test]
+async fn timed_out_blocking_lookup_retains_semaphore_slot_until_completion() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct BlockingLookup {
+        release: Arc<(Mutex<bool>, Condvar)>,
+        started: Arc<AtomicUsize>,
+    }
+
+    impl HostLookup for BlockingLookup {
+        fn lookup(&self, _name: String, port: u16) -> LookupFuture {
+            let addr = SocketAddr::new("93.184.216.34".parse().unwrap(), port);
+            Box::pin(async move { Ok(vec![addr]) })
+        }
+
+        fn lookup_with_slot(
+            &self,
+            _name: String,
+            port: u16,
+            slot: OwnedSemaphorePermit,
+        ) -> LookupFuture {
+            let release = Arc::clone(&self.release);
+            let started = Arc::clone(&self.started);
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (lock, cvar) = &*release;
+                    let mut ready = lock.lock().unwrap();
+                    while !*ready {
+                        ready = cvar.wait(ready).unwrap();
+                    }
+                    Ok(vec![SocketAddr::new(
+                        "93.184.216.34".parse().unwrap(),
+                        port,
+                    )])
+                })
+                .await
+                .map_err(|_| io::Error::other("join"))?
+            })
+        }
+    }
+
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let started = Arc::new(AtomicUsize::new(0));
+    let lookup = Arc::new(BlockingLookup {
+        release: Arc::clone(&release),
+        started: Arc::clone(&started),
+    });
+    let resolver = Resolver::new(lookup, vec![], vec![]).unwrap();
+
+    for index in 0..MAX_CONCURRENT_LOOKUPS {
+        assert_eq!(
+            resolver
+                .resolve(
+                    &authority(&format!("slow-{index}.example.com"), 443),
+                    Instant::now() + Duration::from_millis(20),
+                )
+                .await,
+            Err(ResolveError::Timeout)
+        );
+    }
+
+    // All slots remain occupied by the still-running blocking tasks, so an
+    // additional resolve must fail closed with Capacity instead of spawning
+    // unbounded blocking getaddrinfo threads.
+    assert_eq!(
+        resolver
+            .resolve(&authority("overflow.example.com", 443), soon())
+            .await,
+        Err(ResolveError::Capacity)
+    );
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match resolver
+            .resolve(&authority("recovered.example.com", 443), soon())
+            .await
+        {
+            Ok(resolution) => {
+                assert_eq!(resolution.source, ResolutionSource::HostResolver);
+                break;
+            }
+            Err(ResolveError::Capacity) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other => panic!("expected recovery after blocking tasks release slots, got {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn egress_resolve_refuses_internal_services_that_alias_control_addresses() {
     let control: IpAddr = "127.0.0.1".parse().unwrap();

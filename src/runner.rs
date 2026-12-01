@@ -374,9 +374,11 @@ impl AuditClient {
         })
     }
     pub fn with_secrets(mut self, secrets: Vec<String>) -> Self {
-        let mut secrets = secrets;
-        secrets.push(self.token.clone());
-        self.redactor = Redactor::new(secrets);
+        self.redactor = self.redactor.with_secrets(
+            secrets
+                .into_iter()
+                .chain(std::iter::once(self.token.clone())),
+        );
         self
     }
     async fn response(&self, request: reqwest::RequestBuilder) -> Result<Value> {
@@ -2146,17 +2148,7 @@ pub(crate) fn prepare_manual_credentials(source: &[u8]) -> Result<PreparedCreden
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
             || key.as_bytes()[0].is_ascii_digit()
-            || [
-                "PATH",
-                "HOME",
-                "LD_PRELOAD",
-                "LD_LIBRARY_PATH",
-                "NODE_OPTIONS",
-                "PYTHONPATH",
-                "BASH_ENV",
-                "ENV",
-            ]
-            .contains(&key)
+            || crate::control::forbidden_manual_credential_name(key)
             || value.len() < 8
             || value.chars().any(char::is_control)
         {
@@ -3005,5 +2997,70 @@ mod tests {
         assert_eq!(serde_json::to_vec(&plan.request).unwrap(), before_request);
         assert_eq!(crate::policy::request_hash(&plan.request), before_hash);
         assert_eq!(serde_json::to_vec(resolution).unwrap(), before_resolution);
+    }
+
+    #[test]
+    fn audit_client_with_secrets_preserves_existing_control_and_presence_redactions() {
+        let broker_ctrl = "broker-extra-control-literal-9876";
+        let presence = "aigw1_presence_bearer_fixture_0123456789";
+        let runner_tok = "runner-a-token-value-1234567890";
+        let job_secret = "job-provider-secret-value-0001";
+        let base = AuditClient::new("http://127.0.0.1:1", runner_tok)
+            .unwrap()
+            .with_secrets(vec![broker_ctrl.into(), presence.into()]);
+        let sample =
+            format!("ctrl={broker_ctrl} pres={presence} runner={runner_tok} job={job_secret}");
+
+        let empty_after = base.clone().with_secrets(vec![]);
+        let after_empty_text = empty_after.redactor.text(&sample);
+        assert!(!after_empty_text.contains(broker_ctrl));
+        assert!(!after_empty_text.contains(presence));
+        assert!(!after_empty_text.contains(runner_tok));
+
+        let after_job = base.with_secrets(vec![job_secret.into()]);
+        let after_job_text = after_job.redactor.text(&sample);
+        let after_job_capture = after_job.redactor.captured_text(sample.as_bytes(), false);
+        for masked in [after_job_text, after_job_capture] {
+            assert!(!masked.contains(broker_ctrl));
+            assert!(!masked.contains(presence));
+            assert!(!masked.contains(runner_tok));
+            assert!(!masked.contains(job_secret));
+        }
+    }
+
+    #[test]
+    fn prepare_manual_credentials_denies_reserved_ai_guard_and_override_vars() {
+        for forbidden in [
+            "AI_GUARD_PROVIDER_BOOTSTRAP",
+            "AI_GUARD_EGRESS_PROXY",
+            "AI_GUARD_EGRESS_HELD_V1",
+            "AI_GUARD_HELD_CHALLENGE",
+            "AI_GUARD_FUTURE_INTERNAL",
+            "PYTHONSTARTUP",
+            "PERL5OPT",
+            "RUBYOPT",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "GIT_SSH_COMMAND",
+        ] {
+            let secret = "synthetic-secret-value-123456";
+            let raw = format!("{forbidden}={secret}\n");
+            let err = prepare_manual_credentials(raw.as_bytes())
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for {forbidden}"));
+            assert!(
+                !err.to_string().contains(secret),
+                "error leaked secret for {forbidden}"
+            );
+        }
+        let ok =
+            prepare_manual_credentials(b"OPENAI_API_KEY=synthetic-secret-value-123456\n").unwrap();
+        assert_eq!(ok.names, ["OPENAI_API_KEY"]);
     }
 }

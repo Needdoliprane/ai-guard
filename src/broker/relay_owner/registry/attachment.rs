@@ -145,15 +145,7 @@ impl RelayRegistry {
             .map_err(|_| RelayOwnerError::InvalidMaterial)?
             .trim_end_matches('\n')
             .to_owned();
-        {
-            let mut literals = tenant
-                .literals
-                .lock()
-                .map_err(|_| RelayOwnerError::Unavailable)?;
-            if !literals.contains(&literal) {
-                literals.push(literal);
-            }
-        }
+        entry.register_worker_literal(&tenant, literal)?;
         self.check_source(entry, &source)?;
         self.while_active(entry, &source, io.check_binding(binding.clone()))
             .await?
@@ -487,13 +479,19 @@ impl RelayRegistry {
             bridge.abort();
             let _ = (&mut bridge).await;
         }
-        let joined_transport = match retained.transport.as_mut() {
-            Some(transport) => transport.close_and_join().await.local_joined,
-            None => true,
-        };
-        let joined_io = tokio::time::timeout(Duration::from_secs(5), retained.io.join_pending())
-            .await
-            .is_ok_and(|result| result.is_ok());
+        let (joined_transport, joined_io) = tokio::join!(
+            async {
+                match retained.transport.as_mut() {
+                    Some(transport) => transport.close_and_join().await.local_joined,
+                    None => true,
+                }
+            },
+            async {
+                tokio::time::timeout(Duration::from_secs(5), retained.io.join_pending())
+                    .await
+                    .is_ok_and(|result| result.is_ok())
+            }
+        );
         if let Ok(view) = entry.view.lock()
             && let Some(fact) = view.as_ref()
         {

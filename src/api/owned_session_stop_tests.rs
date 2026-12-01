@@ -633,3 +633,162 @@ async fn an_administration_context_cannot_stop_a_session() -> anyhow::Result<()>
     assert_eq!(fixture.events_of_kind(TENANT_A, STOP_EVENT_KIND)?, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn c16_session_stop_aborts_before_commit_when_context_closes_mid_flight() -> anyhow::Result<()>
+{
+    let fixture = NativeBrokerFixture::with(FollowUp::LocalSessions)?;
+    let local = fixture.local.as_ref().expect("local sessions");
+    let human = crate::api::gateway_router(fixture.state.clone());
+    let session = local.a_launch.session_id.clone();
+    let context = personal_context(&human, &local.a_launcher, TENANT_A).await;
+    let human_state = Arc::clone(&fixture.state.human);
+    *fixture.state.human.before_session_commit.lock().unwrap() = Some(Box::new(move || {
+        human_state.close_contexts();
+    }));
+    let (status, body) = call(
+        &human,
+        "POST",
+        &stop_path(&session),
+        &local.a_launcher.bearer,
+        Some(&context),
+        Some(json!({"version": 1, "operation_id": uuid::Uuid::new_v4()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "context_revoked", "{body}");
+    assert_eq!(fixture.events_of_kind(TENANT_A, STOP_EVENT_KIND)?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn c16_session_message_send_aborts_before_commit_when_context_closes_mid_flight()
+-> anyhow::Result<()> {
+    use super::fixture::Catalogue;
+    use crate::control::session_control::{
+        BindSessionConversationV1, SessionConversationChannelV1,
+    };
+    use crate::identity::HumanCapabilityV1::{LaunchSession, ReadMetadata, SendSessionMessage};
+    let files = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let (root, _) = super::fixture::prepare_root(files.path())?;
+    let (launcher, session, input_epoch) = {
+        let (bundle, _technical) = crate::setup::open_owned_maintenance_fixture(&root)?;
+        let tenant = Catalogue {
+            bundle: &bundle,
+            tenant: TENANT_A,
+            principal: serde_json::from_value(json!({
+                "kind": "human_local",
+                "installation_id": uuid::Uuid::new_v4().to_string(),
+                "account_id": uuid::Uuid::new_v4().to_string(),
+            }))?,
+        };
+        let launcher = tenant.provision_local(
+            "c16 message sender",
+            &[LaunchSession, SendSessionMessage, ReadMetadata],
+        )?;
+        let owner = Catalogue {
+            bundle: &bundle,
+            tenant: TENANT_A,
+            principal: launcher.principal.clone(),
+        };
+        let target = uuid::Uuid::new_v4();
+        owner.provision(target, 1, None)?;
+        let launch = owner.launch(target, 1)?;
+        let (token, store) = owner.source()?;
+        let binding = {
+            let epoch = bundle.owner.try_write_epoch()?;
+            store.bind_session_conversation_scoped(
+                &epoch,
+                &token,
+                &BindSessionConversationV1 {
+                    version: 1,
+                    operation_id: uuid::Uuid::new_v4(),
+                    session_id: launch.session_id.clone(),
+                    expected_input_epoch: 0,
+                    channel: SessionConversationChannelV1 {
+                        broker_id: "fixture-broker".into(),
+                        broker_incarnation: "fixture-incarnation".into(),
+                        worker_id: "fixture-worker".into(),
+                        attempt_id: "fixture-attempt".into(),
+                        runtime_instance: "fixture-runtime".into(),
+                        provider: "codex".into(),
+                        protocol: "codex-app-server-v2".into(),
+                    },
+                },
+            )?
+        };
+        (launcher, launch.session_id, binding.input_epoch)
+    };
+    let state = crate::setup::open_owned_gateway_fixture(&root)?;
+    let human = crate::api::gateway_router(state.clone());
+    let context = personal_context(&human, &launcher, TENANT_A).await;
+    let human_state = Arc::clone(&state.human);
+    *state.human.before_session_commit.lock().unwrap() = Some(Box::new(move || {
+        human_state.close_contexts();
+    }));
+    let (status, body) = call(
+        &human,
+        "POST",
+        "/api/v1/human/owned/sessions/messages",
+        &launcher.bearer,
+        Some(&context),
+        Some(json!({
+            "version": 1,
+            "operation_id": uuid::Uuid::new_v4(),
+            "session_id": session,
+            "expected_input_epoch": input_epoch,
+            "content": "synthetic fixture instruction",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "context_revoked", "{body}");
+    let db = rusqlite::Connection::open_with_flags(
+        root.join("tenants").join(TENANT_A).join("audit.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let persisted: i64 = db.query_row("SELECT count(*) FROM session_messages", [], |r| r.get(0))?;
+    assert_eq!(
+        persisted, 0,
+        "aborted message commit must persist zero rows"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn c17_session_stop_survives_concurrent_write_epoch_contention() -> anyhow::Result<()> {
+    let fixture = NativeBrokerFixture::with(FollowUp::LocalSessions)?;
+    let local = fixture.local.as_ref().expect("local sessions");
+    let human = crate::api::gateway_router(fixture.state.clone());
+    let session = local.a_launch.session_id.clone();
+    let context = personal_context(&human, &local.a_launcher, TENANT_A).await;
+    let owner = fixture
+        .state
+        .owned_human
+        .as_ref()
+        .expect("owned gateway")
+        .owner
+        .clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _epoch = owner.try_write_epoch().expect("exclusive write epoch");
+        held_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+    });
+    held_rx.recv().unwrap();
+    let (status, body) = call(
+        &human,
+        "POST",
+        &stop_path(&session),
+        &local.a_launcher.bearer,
+        Some(&context),
+        Some(json!({"version": 1, "operation_id": uuid::Uuid::new_v4()})),
+    )
+    .await;
+    holder.join().unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.events_of_kind(TENANT_A, STOP_EVENT_KIND)?, 1);
+    Ok(())
+}

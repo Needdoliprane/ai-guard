@@ -264,6 +264,7 @@ impl Fixture {
             retained: AsyncMutex::new(None),
             handoff_started: AtomicBool::new(false),
             no_channel: AtomicBool::new(false),
+            worker_literal: Mutex::new(None),
         });
         registry
             .entries

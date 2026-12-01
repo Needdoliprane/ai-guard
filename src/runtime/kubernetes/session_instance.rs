@@ -46,6 +46,9 @@ pub(crate) enum KubernetesSessionRuntimeError {
     EffectRefusedBeforeSend,
     /// The exact instance is being deleted; its gate is never released.
     InstanceDeleting,
+    /// The tenant namespace's admitted default-deny NetworkPolicy changed or
+    /// was removed before releasing the Pod scheduling gate.
+    NetworkPolicyChanged,
     /// The attach upgrade was initiated and its answer was not the exact
     /// accepted `101`: no stream is held.
     AttachHandshakeRefused,
@@ -89,6 +92,9 @@ impl fmt::Display for KubernetesSessionRuntimeError {
             ),
             Self::InstanceDeleting => f.write_str(
                 "Kubernetes session Pod deletion is requested; its gate is not released",
+            ),
+            Self::NetworkPolicyChanged => f.write_str(
+                "Kubernetes tenant default-deny NetworkPolicy changed or is missing; gate release refused",
             ),
             Self::AttachHandshakeRefused => f.write_str(
                 "Kubernetes session attach upgrade was refused or was not the exact v5 channel handshake",

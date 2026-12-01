@@ -281,7 +281,13 @@ impl Gateway {
     async fn start_tenants(registry: &Path, policy: &Path) -> Result<Self> {
         let mut command = cli("gateway");
         command
-            .args(["--listen", "127.0.0.1:0", "--tenants-file"])
+            .args([
+                "--listen",
+                "127.0.0.1:0",
+                "--human-source-mode",
+                "legacy",
+                "--tenants-file",
+            ])
             .arg(registry)
             .arg("--policy")
             .arg(policy);

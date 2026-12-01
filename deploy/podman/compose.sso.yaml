@@ -5,6 +5,7 @@ services:
   setup:
     profiles: [sso-prepare]
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
+    pull_policy: never
     command: ["setup", "prepare", "--input", "-", "--output-dir", "/data/installation", "--demo-defaults"]
     # Public advertised values are validation inputs, not configurable endpoints.
     environment:
@@ -28,7 +29,8 @@ services:
     restart: "no"
   gateway:
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
-    command: ["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788", "--container-listen", "--tenants-file", "/data/installation/tenants.json", "--oidc-config", "/data/installation/oidc.json", "--policy", "/app/policies/default.json"]
+    pull_policy: never
+    command: ["gateway", "--listen", "0.0.0.0:8787", "--control-listen", "0.0.0.0:8788", "--container-listen", "--human-source-mode", "legacy", "--tenants-file", "/data/installation/tenants.json", "--oidc-config", "/data/installation/oidc.json", "--policy", "/app/policies/default.json"]
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -48,7 +50,8 @@ services:
       start_period: 10s
   dashboard:
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
-    command: ["dashboard", "--listen", "0.0.0.0:4000", "--container-listen", "--upstream", "http://gateway:8787", "--shared-tenants", "--oidc-web-origin", "http://127.0.0.1:4000", "--front-dir", "/app/front"]
+    pull_policy: never
+    command: ["dashboard", "--listen", "0.0.0.0:4000", "--container-listen", "--upstream", "http://gateway:8787", "--human-source-mode", "legacy", "--shared-tenants", "--oidc-web-origin", "http://127.0.0.1:4000", "--front-dir", "/app/front"]
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -70,6 +73,7 @@ services:
       start_period: 10s
   ingress:
     image: ${AI_GUARD_CONTROL_IMAGE:-agentsandbox-control:local}
+    pull_policy: never
     command: ["ingress", "--gateway-listen", "0.0.0.0:8787", "--dashboard-listen", "0.0.0.0:4000", "--container-listen", "--gateway-upstream", "http://gateway:8787", "--control-upstream", "http://gateway:8788", "--dashboard-upstream", "http://dashboard:4000"]
     user: "1000:1000"
     read_only: true

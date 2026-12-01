@@ -108,6 +108,8 @@ async fn invalid_later_workload_policy_creates_no_database_or_backup_directory()
             "gateway",
             "--listen",
             "127.0.0.1:0",
+            "--human-source-mode",
+            "legacy",
             "--max-events",
             "64",
             "--tenants-file",

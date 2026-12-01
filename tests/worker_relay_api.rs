@@ -2407,6 +2407,8 @@ async fn start_reopened_relay_gateway(
             "gateway",
             "--listen",
             "127.0.0.1:0",
+            "--human-source-mode",
+            "legacy",
             "--max-events",
             "10000",
             "--tenants-file",

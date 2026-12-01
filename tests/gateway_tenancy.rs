@@ -24,7 +24,14 @@ async fn start(config: &Path, max_events: u64) -> Gateway {
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentsandbox"))
         .env_clear()
         .current_dir(config.parent().unwrap())
-        .args(["gateway", "--listen", "127.0.0.1:0", "--tenants-file"])
+        .args([
+            "gateway",
+            "--listen",
+            "127.0.0.1:0",
+            "--human-source-mode",
+            "legacy",
+            "--tenants-file",
+        ])
         .arg(config)
         .arg("--max-events")
         .arg(max_events.to_string())
@@ -59,9 +66,14 @@ async fn start(config: &Path, max_events: u64) -> Gateway {
 fn tenant_registry(root: &Path, a_quota: Option<&QuotaPolicyV1>) -> std::path::PathBuf {
     let config = root.join("tenants.json");
     let mut tenants = Vec::new();
+    use std::os::unix::fs::PermissionsExt;
     for (tenant, runner, viewer) in [("a", "r", "v"), ("b", "s", "w")] {
-        std::fs::write(root.join(format!("{tenant}-runner")), runner.repeat(48)).unwrap();
-        std::fs::write(root.join(format!("{tenant}-viewer")), viewer.repeat(48)).unwrap();
+        let runner_path = root.join(format!("{tenant}-runner"));
+        let viewer_path = root.join(format!("{tenant}-viewer"));
+        std::fs::write(&runner_path, runner.repeat(48)).unwrap();
+        std::fs::write(&viewer_path, viewer.repeat(48)).unwrap();
+        std::fs::set_permissions(&runner_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&viewer_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut settings = json!({"tenant_id":format!("tenant-{tenant}"),"data":format!("{tenant}.sqlite"),
             "runner_token_file":format!("{tenant}-runner"),"viewer_token_file":format!("{tenant}-viewer")});
         if tenant == "a"

@@ -896,6 +896,7 @@ impl Replay {
                 owned_admission::require_settlement_presenter(
                     db,
                     settlement,
+                    parent,
                     attribution,
                     reservation_event.seq,
                     stored.seq,
@@ -905,14 +906,32 @@ impl Replay {
                     .worker_record
                     .as_ref()
                     .ok_or(ControlFailure::InvalidRequest)?;
+                let post_start_operator = matches!(
+                    settlement.presenter,
+                    crate::broker_registry::owned_reservation::OwnedSettlementPresenterV1::Operator {
+                        ..
+                    }
+                ) && parent.attempt.start_operation_id.is_some();
+                let expected_action = if post_start_operator {
+                    worker_transition::OWNED_INDOUBT_SETTLEMENT_ACTION
+                } else {
+                    worker_transition::OWNED_SETTLEMENT_ACTION
+                };
                 invalid(
-                    legacy.action == worker_transition::OWNED_SETTLEMENT_ACTION
+                    legacy.action == expected_action
                         && legacy.operation_id == request.operation_id
                         && legacy.input_hash == settlement.input_hash()?,
                 )?;
                 // The evidence is admitted for the parent; the result itself
                 // is compared by the worker journal replay.
-                worker_transition::settle_unclaimed(&mut parent.clone(), request.evidence)?;
+                if post_start_operator {
+                    worker_transition::settle_indoubt_operator(
+                        &mut parent.clone(),
+                        request.evidence,
+                    )?;
+                } else {
+                    worker_transition::settle_unclaimed(&mut parent.clone(), request.evidence)?;
+                }
             }
             Input::WorkerClaim(request) => {
                 let parent = self.parent(workers, &request.worker_id)?;
@@ -1753,11 +1772,23 @@ impl Store {
                 owned_admission::worker_attribution(tx, &worker)?
                     .ok_or(ControlFailure::Conflict)?;
                 owned_admission::require_presenter(settlement, &worker)?;
-                worker_transition::settle_unclaimed(&mut worker, request.evidence)?;
+                let action = if matches!(
+                    settlement.presenter,
+                    crate::broker_registry::owned_reservation::OwnedSettlementPresenterV1::Operator {
+                        ..
+                    }
+                ) && worker.attempt.start_operation_id.is_some()
+                {
+                    worker_transition::settle_indoubt_operator(&mut worker, request.evidence)?;
+                    worker_transition::OWNED_INDOUBT_SETTLEMENT_ACTION
+                } else {
+                    worker_transition::settle_unclaimed(&mut worker, request.evidence)?;
+                    worker_transition::OWNED_SETTLEMENT_ACTION
+                };
                 Ok(Some(ControlRecord {
                     version: 1,
                     operation_id: request.operation_id.clone(),
-                    action: worker_transition::OWNED_SETTLEMENT_ACTION.into(),
+                    action: action.into(),
                     input_hash: settlement.input_hash()?,
                     previous_revision: Some(request.expected_revision),
                     snapshot_hash: Some(content_hash("ai-guard:worker-snapshot:v1", &worker)?),

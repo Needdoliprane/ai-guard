@@ -462,6 +462,35 @@ pub fn content_hash<T: Serialize>(domain: &str, value: &T) -> anyhow::Result<Str
     digest.update(serde_json::to_vec(value)?);
     Ok(hex::encode(digest.finalize()))
 }
+pub(crate) fn forbidden_manual_credential_name(name: &str) -> bool {
+    name.starts_with("AI_GUARD_")
+        || matches!(
+            name,
+            "JEV_API_KEY"
+                | "JEV_API_KEY_FILE"
+                | "PATH"
+                | "HOME"
+                | "LD_PRELOAD"
+                | "LD_LIBRARY_PATH"
+                | "NODE_OPTIONS"
+                | "PYTHONPATH"
+                | "PYTHONSTARTUP"
+                | "PERL5OPT"
+                | "RUBYOPT"
+                | "NODE_EXTRA_CA_CERTS"
+                | "SSL_CERT_FILE"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+                | "CLAUDE_CONFIG_DIR"
+                | "CODEX_HOME"
+                | "GIT_SSH_COMMAND"
+                | "BASH_ENV"
+                | "ENV"
+        )
+}
+
 impl LaunchSpecV1 {
     pub fn spec_hash(&self) -> anyhow::Result<String> {
         content_hash("ai-guard:launch:v1", self)
@@ -510,6 +539,13 @@ impl LaunchSpecV1 {
                     && (self.network == NetworkV1::Bridge
                         || (self.network == NetworkV1::None && self.egress.is_some())),
             )?;
+        } else {
+            invalid(
+                self.command
+                    .argv
+                    .first()
+                    .is_none_or(|program| !crate::policy::is_bootstrap_program(program)),
+            )?;
         }
         invalid(self.credential_names.len() <= 64)?;
         if let Some(binding) = &self.credential_binding_id {
@@ -528,9 +564,96 @@ impl LaunchSpecV1 {
                     && seen.insert(name)
                     && name.bytes().enumerate().all(|(i, b)| {
                         b.is_ascii_uppercase() || b == b'_' || (i > 0 && b.is_ascii_digit())
-                    }),
+                    })
+                    && (self.provider_resolution.is_some()
+                        || !forbidden_manual_credential_name(name)),
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod manual_credential_validation_tests {
+    use super::*;
+
+    fn manual_launch(argv: Vec<&str>, credential_names: Vec<&str>) -> LaunchSpecV1 {
+        LaunchSpecV1 {
+            version: 1,
+            session_id: "00000000-0000-4000-8000-000000000001".into(),
+            command: CommandSpec {
+                argv: argv.into_iter().map(str::to_owned).collect(),
+                cwd: "/workspace".into(),
+            },
+            profile: "observe".into(),
+            runtime_kind: RuntimeKindV1::Docker,
+            authority_id: "local-docker".into(),
+            image_ref: "agentsandbox-worker:local".into(),
+            image_id: format!("sha256:{}", "a".repeat(64)),
+            network: NetworkV1::None,
+            cpu_millis: 2000,
+            memory_bytes: 1_073_741_824,
+            pids_limit: 256,
+            timeout_seconds: 60,
+            security_preset: SecurityPresetV1::FixedSandboxV2,
+            restart_policy: RestartPolicyV1::No,
+            workspace_manifest_digest: "b".repeat(64),
+            workspace_import_policy_version: 1,
+            provider: "generic".into(),
+            capture_output: false,
+            credential_binding_id: (!credential_names.is_empty())
+                .then(|| "00000000-0000-4000-8000-000000000002".into()),
+            credential_names: credential_names.into_iter().map(str::to_owned).collect(),
+            provider_resolution: None,
+            egress: None,
+        }
+    }
+
+    #[test]
+    fn launch_spec_without_provider_resolution_rejects_reserved_and_override_manual_env_names() {
+        assert!(
+            manual_launch(vec!["/usr/bin/id"], vec!["OPENAI_API_KEY"])
+                .validate()
+                .is_ok()
+        );
+
+        for forbidden in [
+            "AI_GUARD_PROVIDER_BOOTSTRAP",
+            "AI_GUARD_EGRESS_PROXY",
+            "AI_GUARD_EGRESS_HELD_V1",
+            "AI_GUARD_HELD_CHALLENGE",
+            "AI_GUARD_CUSTOM_INTERNAL",
+            "PYTHONSTARTUP",
+            "PERL5OPT",
+            "RUBYOPT",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "GIT_SSH_COMMAND",
+        ] {
+            assert!(
+                manual_launch(vec!["/usr/bin/id"], vec![forbidden])
+                    .validate()
+                    .is_err(),
+                "expected LaunchSpecV1::validate to reject manual credential {forbidden}"
+            );
+        }
+
+        for program in [
+            "/usr/local/bin/ai-guard-provider",
+            "ai-guard-provider",
+            "/usr/local/bin//ai-guard-provider",
+            "/usr/local/bin/./ai-guard-provider",
+        ] {
+            assert!(
+                manual_launch(vec![program], vec![]).validate().is_err(),
+                "expected LaunchSpecV1::validate to reject manual bootstrap invocation {program}"
+            );
+        }
     }
 }

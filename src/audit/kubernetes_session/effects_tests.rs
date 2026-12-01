@@ -621,3 +621,181 @@ fn a_reopened_store_revalidates_the_capability_family() {
     assert!(settled.settled);
     assert_eq!(reopen_state().unwrap(), settled);
 }
+
+/// C11 regression (`RUN3_REPRO_17`): once effects exist in
+/// `kubernetes_session_effects`, before-effect confirmation and
+/// `CloseBeforeEffect` MUST fail closed with `Failure::Conflict`, keeping
+/// tenant quota held so a sibling reservation cannot bypass `max_active_workers`.
+#[test]
+fn c11_effects_block_before_effect_confirmation_and_close_before_effect() {
+    let f = Fixture::new();
+    prepare(&f);
+    enable(&f);
+    let quota = QuotaPolicyV1 {
+        max_active_workers: 1,
+        ..Default::default()
+    };
+    let s1 = reserve(&f, &quota);
+    let mut chain = Chain::new(&f, s1.clone());
+    chain.applied(chain.claim_request(), CLAIM_UID);
+    chain.applied(chain.pod_create(), POD_UID);
+    chain.applied(chain.release(POD_UID), POD_UID);
+    chain.applied(chain.attach(POD_UID), POD_UID);
+
+    let observe_auth = f
+        .store
+        .authorize_kubernetes_session_reconciliation(&f.identity, s1.reservation_id(), None)
+        .unwrap();
+    assert_eq!(
+        failure(
+            f.store
+                .confirm_kubernetes_session_before_effect(
+                    &f.identity,
+                    &observe_auth,
+                    s1.reservation_id(),
+                )
+                .err()
+                .expect("confirm_before_effect must refuse after effects")
+        ),
+        Failure::Conflict
+    );
+
+    let close = KubernetesSessionReservationCloseV2 {
+        version: 2,
+        operation_id: Uuid::new_v4().to_string(),
+        reservation_id: s1.reservation_id().into(),
+        reservation_input_hash: s1.input_hash("tenant-a").unwrap(),
+        expected_revision: 1,
+        reason: KubernetesSessionReservationCloseReasonV2::PreparationAbandoned,
+    };
+    assert_eq!(
+        failure(
+            f.store
+                .authorize_kubernetes_session_reconciliation(
+                    &f.identity,
+                    s1.reservation_id(),
+                    Some(&close),
+                )
+                .err()
+                .expect("CloseBeforeEffect must refuse after effects")
+        ),
+        Failure::Conflict
+    );
+    assert_eq!(f.store.worker_quota(&quota).unwrap().held_workers, 1);
+
+    let s2 = session_intent(&f, Uuid::new_v4());
+    let s2_policy = policy(&s2);
+    let s2_auth = f
+        .store
+        .authorize_kubernetes_session_reservation(&f.identity, &s2, &s2_policy, &quota)
+        .unwrap();
+    assert_eq!(
+        failure(
+            f.store
+                .reserve_kubernetes_session(&f.identity, &s2_auth, &s2, &s2_policy, &quota)
+                .expect_err("quota must remain held while s1 pod is unsettled")
+        ),
+        Failure::QuotaExceeded
+    );
+    assert!(f.store.integrity().unwrap().valid);
+}
+
+/// C12 Case 1 regression: an `Uncertain` `Create` step blocks settlement until
+/// explicitly resolved via `resolve_kubernetes_session_uncertain_create`, after
+/// which `unresolved_uncertain_steps` drops to 0, re-resolving is rejected,
+/// settlement releases quota, and the reopened store validates cleanly.
+#[test]
+fn c12_uncertain_create_resolution_restores_settlement_and_replays() {
+    let f = Fixture::new();
+    prepare(&f);
+    enable(&f);
+    let quota = QuotaPolicyV1 {
+        max_active_workers: 1,
+        ..Default::default()
+    };
+    let mut chain = Chain::new(&f, reserve(&f, &quota));
+    chain.applied(chain.claim_request(), CLAIM_UID);
+    let create = chain.claim(&chain.pod_create()).unwrap();
+    let uncertain_op_id = Uuid::new_v4().to_string();
+    let state = f
+        .store
+        .record_kubernetes_session_effect_result(
+            &f.identity,
+            &KubernetesSessionEffectResultV2 {
+                version: 1,
+                operation_id: uncertain_op_id.clone(),
+                reservation_id: chain.intent.reservation_id().into(),
+                step: create.request.step,
+                claim_operation_id: create.request.operation_id.clone(),
+                request_sha256: create.request.request_sha256.clone(),
+                outcome: KubernetesSessionEffectOutcomeV2::Uncertain { http_status: None },
+                observed_at: STAMP.into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(state.unresolved_uncertain_steps, 1);
+    assert_eq!(failure(chain.settle().unwrap_err()), Failure::Conflict);
+
+    // Resolve the uncertain Create as ObservedAbsent.
+    let resolved = f
+        .store
+        .resolve_kubernetes_session_uncertain_create(
+            &f.identity,
+            &KubernetesSessionUncertainResolutionV2 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                reservation_id: chain.intent.reservation_id().into(),
+                step: create.request.step,
+                uncertain_result_operation_id: uncertain_op_id.clone(),
+                resolution: KubernetesSessionUncertainResolutionKindV2::ObservedAbsent,
+                observed_at: "2026-11-21T19:01:00.000Z".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(resolved.unresolved_uncertain_steps, 0);
+    assert_eq!(resolved.session_pod_uid, None);
+
+    // Resolving the same step a second time with a fresh operation_id is refused.
+    assert_eq!(
+        failure(
+            f.store
+                .resolve_kubernetes_session_uncertain_create(
+                    &f.identity,
+                    &KubernetesSessionUncertainResolutionV2 {
+                        version: 1,
+                        operation_id: Uuid::new_v4().to_string(),
+                        reservation_id: chain.intent.reservation_id().into(),
+                        step: create.request.step,
+                        uncertain_result_operation_id: uncertain_op_id,
+                        resolution: KubernetesSessionUncertainResolutionKindV2::ObservedAbsent,
+                        observed_at: "2026-11-21T19:01:01.000Z".into(),
+                    },
+                )
+                .unwrap_err()
+        ),
+        Failure::Conflict
+    );
+
+    let settled = chain.settle().unwrap();
+    assert!(settled.settled);
+    assert_eq!(f.store.worker_quota(&quota).unwrap().held_workers, 0);
+
+    // Reopen validates journal + projections and the freed slot admits a new reservation.
+    let path = f._directory.path().join("tenant.sqlite");
+    let reopened = Store::open_existing_for_tenant(
+        &path,
+        "tenant-a",
+        crate::redaction::Redactor::new(vec![]),
+        10_000,
+    )
+    .unwrap();
+    assert!(reopened.integrity().unwrap().valid);
+    assert_eq!(
+        reopened
+            .kubernetes_session_effect_state(&f.identity, chain.intent.reservation_id())
+            .unwrap(),
+        settled
+    );
+    reserve(&f, &quota);
+    assert_eq!(f.store.worker_quota(&quota).unwrap().held_workers, 1);
+}

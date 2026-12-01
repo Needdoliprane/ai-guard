@@ -5,13 +5,14 @@ use crate::api::AuthenticatedControlRecoveryV2;
 use model::{Change, Creator, Record};
 use std::time::{Duration, Instant};
 
-/// Preserve the exact broker evidence wire shape while adding a separate
-/// closed control variant. Deserialization restores descriptive facts only.
+/// Preserve the exact broker evidence wire shape while adding closed control
+/// and broker-revocation variants. Deserialization restores descriptive facts only.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(super) enum JournalAuthorization {
     Broker(authorization::Evidence),
     Control(ControlEvidence),
+    Revocation(RevocationEvidence),
 }
 impl From<authorization::Evidence> for JournalAuthorization {
     fn from(value: authorization::Evidence) -> Self {
@@ -22,15 +23,120 @@ impl JournalAuthorization {
     pub(super) fn broker(&self) -> anyhow::Result<&authorization::Evidence> {
         match self {
             Self::Broker(value) => Ok(value),
-            Self::Control(_) => Err(Failure::PermissionDenied.into()),
+            Self::Control(_) | Self::Revocation(_) => Err(Failure::PermissionDenied.into()),
         }
     }
     pub(super) fn control(&self) -> Option<&ControlEvidence> {
         match self {
             Self::Control(value) => Some(value),
-            Self::Broker(_) => None,
+            Self::Broker(_) | Self::Revocation(_) => None,
         }
     }
+    pub(super) fn revocation(&self) -> Option<&RevocationEvidence> {
+        match self {
+            Self::Revocation(value) => Some(value),
+            Self::Broker(_) | Self::Control(_) => None,
+        }
+    }
+}
+
+/// Durable proof that a 0-step owned Kubernetes session reservation was closed
+/// before any effect because its creating broker was durably revoked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RevocationEvidence {
+    pub version: u32,
+    pub tenant_id: String,
+    pub broker_id: String,
+    pub revocation_operation_id: String,
+    pub revocation_event_seq: i64,
+    pub reservation_seq: i64,
+    pub reservation_hash: String,
+    pub target_hash: String,
+}
+
+pub(super) fn validate_revocation_record(record: &Record) -> anyhow::Result<()> {
+    let rev = record
+        .authorization
+        .revocation()
+        .ok_or(Failure::PermissionDenied)?;
+    crate::tenancy::validate_tenant_id(&rev.tenant_id)?;
+    uuid(&rev.broker_id)?;
+    uuid(&rev.revocation_operation_id)?;
+    hash(&rev.reservation_hash)?;
+    hash(&rev.target_hash)?;
+    let Change::CloseBeforeEffect { close } = &record.change else {
+        return Err(Failure::Conflict.into());
+    };
+    close.validate()?;
+    let (res_seq, res_hash, creator_actor) = original_creator(&record.creator)?;
+    let ids = record.intent.ids()?;
+    conflict(
+        rev.version == 1
+            && rev.revocation_event_seq > 0
+            && rev.reservation_seq > 0
+            && rev.reservation_seq == res_seq
+            && rev.reservation_hash == res_hash
+            && rev.reservation_seq < rev.revocation_event_seq
+            && rev.target_hash == close.input_hash()?
+            && record.previous_revision == 1
+            && creator_actor.tenant_id == rev.tenant_id
+            && creator_actor.broker_id == rev.broker_id
+            && creator_actor.broker_id == ids.broker_id.to_string()
+            && creator_actor.incarnation_id == ids.incarnation_id.to_string()
+            && record.actor
+                == model::Actor::BrokerRevocation {
+                    tenant_id: rev.tenant_id.clone(),
+                    broker_id: rev.broker_id.clone(),
+                    revocation_operation_id: rev.revocation_operation_id.clone(),
+                    revocation_event_seq: rev.revocation_event_seq,
+                },
+    )
+}
+
+pub(super) fn validate_revocation_historical(
+    db: &Connection,
+    stored: &StoredEvent,
+    record: &Record,
+    tenant: &str,
+) -> anyhow::Result<()> {
+    validate_revocation_record(record)?;
+    let rev = record
+        .authorization
+        .revocation()
+        .ok_or(Failure::PermissionDenied)?;
+    permission(
+        rev.tenant_id == tenant
+            && rev.reservation_seq < rev.revocation_event_seq
+            && rev.revocation_event_seq < stored.seq,
+    )?;
+    let (res_stored, res_record) = replay::reservation(db, record.intent.reservation_id(), tenant)?;
+    let (res_seq, res_hash, creator_actor) = original_creator(&record.creator)?;
+    permission(
+        res_stored.seq == res_seq
+            && res_stored.hash == res_hash
+            && res_record.actor.identity()? == *creator_actor
+            && res_record.intent.same(&record.intent)?,
+    )?;
+    let row: Option<(String, i64, String)> = db
+        .query_row(
+            "SELECT operation_id,event_seq,result_json FROM broker_registry_operations
+             WHERE broker_id=?1 AND event_seq<?2 ORDER BY event_seq DESC LIMIT 1",
+            params![&rev.broker_id, stored.seq],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let (latest_op, latest_seq, result) = row.ok_or(Failure::PermissionDenied)?;
+    let broker: BrokerV1 = serde_json::from_str(&result)?;
+    permission(
+        latest_op == rev.revocation_operation_id
+            && latest_seq == rev.revocation_event_seq
+            && broker.revoked,
+    )?;
+    conflict(!effects::has_effects_in_journal(
+        db,
+        record.intent.reservation_id(),
+    )?)
 }
 
 /// Observed shared-control authentication, never a person or broker identity.
@@ -542,6 +648,10 @@ impl Store {
             } => {
                 permission(*reservation_input_hash == snapshot.input_hash)?;
                 reserved(&snapshot)?;
+                conflict(!effects::has_any_effects(
+                    &tx,
+                    snapshot.intent.reservation_id(),
+                )?)?;
                 (
                     ControlAction::ObserveReserved,
                     reservation_input_hash.clone(),
@@ -559,6 +669,10 @@ impl Store {
                     )
                 } else {
                     reserved(&snapshot)?;
+                    conflict(!effects::has_any_effects(
+                        &tx,
+                        snapshot.intent.reservation_id(),
+                    )?)?;
                     (ControlAction::CloseReserved, close.input_hash()?, None)
                 }
             }
@@ -699,6 +813,10 @@ impl Store {
         )?;
         permission(snapshot.input_hash == cap.evidence.target_hash)?;
         reserved(&snapshot)?;
+        conflict(!effects::has_any_effects(
+            &tx,
+            snapshot.intent.reservation_id(),
+        )?)?;
         let hash: String = tx.query_row("SELECT hash FROM events WHERE seq=?1", [seq], |row| {
             row.get(0)
         })?;
@@ -755,6 +873,7 @@ impl Store {
             return Ok(response);
         }
         reserved(&snapshot)?;
+        conflict(!effects::has_any_effects(&tx, &close.reservation_id)?)?;
         replay::ensure_no_legacy_identity(&tx, &snapshot.intent)?;
         // Global operation identity collision is checked before append too.
         conflict(replay::operation(&tx, &close.operation_id)?.is_none())?;

@@ -18,6 +18,27 @@ ENV AI_GUARD_VERSION=${AI_GUARD_VERSION} \
     AI_GUARD_WORKER_CLAUDE_VERSION=${CLAUDE_CODE_VERSION}
 RUN cargo build --release --locked --bin ai-guard-provider --bin ai-guard-relay --bin ai-guard-activity
 
+# Install optional npm provider CLIs in an isolated stage without lifecycle
+# scripts and without any trusted worker helpers or managed hook templates.
+FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS provider-npm
+ARG CODEX_VERSION=""
+ARG CLAUDE_CODE_VERSION=""
+ARG CLAUDE_ACTIVITY_PROFILE=""
+COPY --from=provider-build /build/target/release/ai-guard-provider /usr/local/bin/ai-guard-provider
+RUN mkdir -p /opt/ai-guard-providers/bin /opt/ai-guard-providers/lib \
+    && if [ -n "$CLAUDE_CODE_VERSION" ]; then \
+      /usr/local/bin/ai-guard-provider check-claude-image-profile "$CLAUDE_CODE_VERSION" "$CLAUDE_ACTIVITY_PROFILE" \
+      && printf '%s' "$CLAUDE_CODE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; \
+    fi \
+    && if [ -n "$CODEX_VERSION" ]; then \
+      printf '%s' "$CODEX_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' \
+      && npm install --global --prefix /opt/ai-guard-providers --ignore-scripts --no-audit --no-fund "@openai/codex@$CODEX_VERSION"; \
+    fi \
+    && if [ -n "$CLAUDE_CODE_VERSION" ]; then \
+      npm install --global --prefix /opt/ai-guard-providers --ignore-scripts --no-audit --no-fund "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"; \
+    fi \
+    && npm cache clean --force
+
 FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
 ARG CODEX_VERSION=""
 ARG CLAUDE_CODE_VERSION=""
@@ -37,10 +58,21 @@ RUN apt-get update \
     && chown 1000:1000 /workspace /home/agent
 COPY --from=rust-toolchain /usr/local/cargo/ /usr/local/cargo/
 COPY --from=rust-toolchain /usr/local/rustup/ /usr/local/rustup/
+# Optional providers are staged in `provider-npm` and linked only to their own
+# binary paths before the immutable product binaries and hook configs are copied.
+COPY --from=provider-npm /opt/ai-guard-providers /opt/ai-guard-providers
+RUN if [ -n "$CODEX_VERSION" ]; then \
+      test -x /opt/ai-guard-providers/bin/codex \
+      && ln -s /opt/ai-guard-providers/bin/codex /usr/local/bin/codex; \
+    fi \
+    && if [ -n "$CLAUDE_CODE_VERSION" ]; then \
+      test -x /opt/ai-guard-providers/bin/claude \
+      && ln -s /opt/ai-guard-providers/bin/claude /usr/local/bin/claude; \
+    fi
 # Builder and final image both use Debian bookworm (glibc 2.36). The bootstrap
 # is a native Rust binary; its source and credential configuration stay outside
 # the worker image, and credentials arrive only through the private handoff.
-COPY --from=provider-build /build/target/release/ai-guard-provider /usr/local/bin/ai-guard-provider
+COPY --from=provider-build --chown=0:0 --chmod=0555 /build/target/release/ai-guard-provider /usr/local/bin/ai-guard-provider
 # The relay helper is immutable product code on the readonly image root. It
 # receives no workload proof, provider credential or control-network access.
 COPY --from=provider-build --chown=0:0 --chmod=0555 /build/target/release/ai-guard-relay /usr/local/bin/ai-guard-relay
@@ -51,19 +83,6 @@ COPY --chown=0:0 --chmod=0444 images/provider-activity/claude-code/managed-setti
 COPY --chown=0:0 --chmod=0444 images/provider-activity/codex/requirements.toml /usr/share/ai-guard/provider-activity/codex/
 COPY LICENSE /usr/share/licenses/ai-guard/LICENSE
 RUN chmod -R a+rX /usr/share/licenses/ai-guard
-# Optional providers are absent unless an exact operator-chosen version is set.
-# No credentials, provider configuration, or mutable "latest" version is baked in.
-RUN if [ -n "$CLAUDE_CODE_VERSION" ]; then \
-      /usr/local/bin/ai-guard-provider check-claude-image-profile "$CLAUDE_CODE_VERSION" "$CLAUDE_ACTIVITY_PROFILE"; \
-    fi \
-    && if [ -n "$CODEX_VERSION" ]; then \
-      printf '%s' "$CODEX_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' \
-      && npm install --global --no-audit --no-fund "@openai/codex@$CODEX_VERSION"; \
-    fi \
-    && if [ -n "$CLAUDE_CODE_VERSION" ]; then \
-      npm install --global --no-audit --no-fund "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"; \
-    fi \
-    && npm cache clean --force
 # Each installed client gets its managed hook configuration, root-owned and
 # read-only; the provider bootstrap refuses to start a client without it.
 RUN if [ -n "$CLAUDE_CODE_VERSION" ]; then \

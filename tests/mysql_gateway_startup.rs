@@ -122,7 +122,14 @@ async fn assert_storage_startup_refused(mysql: Value, data: Option<&str>, expect
         .env_clear()
         .env("TMPDIR", root)
         .current_dir(root)
-        .args(["gateway", "--listen", "127.0.0.1:0", "--tenants-file"])
+        .args([
+            "gateway",
+            "--listen",
+            "127.0.0.1:0",
+            "--human-source-mode",
+            "legacy",
+            "--tenants-file",
+        ])
         .arg(&registry)
         .arg("--initialize-supervised-stores")
         .arg(&backups)

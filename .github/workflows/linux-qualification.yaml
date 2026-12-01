@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        engine: ${{ fromJSON(inputs.engine == 'both' && '["docker","podman"]' || format('["{0}"]', inputs.engine)) }}
+        engine: ${{ fromJSON(inputs.engine == 'both' && '["docker","podman"]' || inputs.engine == 'docker' && '["docker"]' || inputs.engine == 'podman' && '["podman"]' || '[]') }}
     env:
       ENGINE: ${{ matrix.engine }}
       RELEASE_TAG: ${{ inputs.release_tag }}
@@ -54,6 +54,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Validate the selected engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$ENGINE" in
+            docker|podman) ;;
+            *)
+              echo "::error::engine must be docker or podman"
+              exit 1
+              ;;
+          esac
 
       - name: Prepare the evidence directory and record the host
         shell: bash

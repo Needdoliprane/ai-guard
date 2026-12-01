@@ -3454,18 +3454,45 @@ impl Service {
             }
             eprintln!("broker recovery: unknown or unsafe journal profile; new starts fenced");
         }
-        // Registry validation caps profiles at 32. Poll every retained profile
-        // owner independently, so an unrelated Q wait cannot serialize STOPs
-        // in a later profile. Each profile still transfers exactly one factory.
-        let mut profiles = futures_util::stream::iter(
+        // Registry validation caps profiles at 32. Run a cross-profile LiveOnly
+        // pass across EVERY configured profile before ANY profile submits
+        // ObservedTerminalOnly arms, so an idle profile cannot consume shared
+        // enforcer slots ahead of another profile's live containers.
+        let mut prepared = Vec::new();
+        let mut live_phase = futures_util::stream::iter(
             self.registry
                 .data
                 .profiles
                 .iter()
-                .map(|profile| self.restore_profile(profile)),
+                .map(|profile| self.prepare_profile_live(profile)),
         )
         .buffer_unordered(32);
-        while let Some(result) = profiles.next().await {
+        while let Some(result) = live_phase.next().await {
+            match result {
+                Ok(PreparedProfileRestore::Done(count)) => {
+                    restored = restored.saturating_add(count);
+                }
+                Ok(PreparedProfileRestore::PendingTerminal(pending)) => {
+                    prepared.push(pending);
+                }
+                Err(_) => {
+                    self.fenced.store(true, Ordering::SeqCst);
+                    if let Some(stop) = &self.stop_enforcer {
+                        stop.mark_recovery_incomplete().await;
+                    }
+                    eprintln!(
+                        "broker recovery: a configured journal could not be completely restored; new starts fenced"
+                    );
+                }
+            }
+        }
+        let mut terminal_phase = futures_util::stream::iter(
+            prepared
+                .into_iter()
+                .map(|pending| self.finish_prepared_profile_terminal(pending)),
+        )
+        .buffer_unordered(32);
+        while let Some(result) = terminal_phase.next().await {
             match result {
                 Ok(count) => restored = restored.saturating_add(count),
                 Err(_) => {
@@ -3512,17 +3539,19 @@ impl Service {
         }
     }
 
-    async fn restore_profile(
+    async fn prepare_profile_live<'a>(
         &self,
-        profile: &ControlProfileV1,
-    ) -> Result<usize, BrokerErrorCodeV1> {
+        profile: &'a ControlProfileV1,
+    ) -> Result<PreparedProfileRestore<'a>, BrokerErrorCodeV1> {
         let jobs = self.profile_jobs(&profile.id)?;
         if let Some(owner) = jobs
             .retirement_startup
             .retained()
             .map_err(jobs::journal_error)?
         {
-            return self.resume_startup_profile(profile, &jobs, owner).await;
+            return self
+                .prepare_startup_profile_live(profile, jobs, owner)
+                .await;
         }
         let scope = JournalScopeV1::new(
             self.registry.data.installation_id,
@@ -3541,7 +3570,7 @@ impl Service {
             self.fenced.store(true, Ordering::SeqCst);
         }
         let Some(report) = report else {
-            return Ok(0);
+            return Ok(PreparedProfileRestore::Done(0));
         };
         let has_full3 = self.enforcer.as_ref().is_some_and(|_| {
             self.full_enforcer()
@@ -3560,8 +3589,8 @@ impl Service {
             });
         // Other live STOP targets enter their native guardians before any
         // unrelated Q wait. Pending Arms wait for their own Q→F reconciliation,
-        // and ObservedTerminalOnly targets wait until EVERY live Arm (both
-        // RequiredOnly and PendingOnly) has been restored.
+        // and ObservedTerminalOnly targets wait until EVERY profile's live Arms
+        // have been restored.
         let (early_restored, early_partial) = if split_restore {
             self.restore_profile_targets_liveness(
                 profile,
@@ -3575,16 +3604,7 @@ impl Service {
         };
         // Complete the exact guardian result before restoring that same Arm.
         // Keep the reader's lease/core; no business blob is read.
-        if self
-            .enforcer
-            .as_ref()
-            .and_then(|_| {
-                self.full_enforcer()
-                    .ok()
-                    .and_then(ExecutionEnforcerV1::full3)
-            })
-            .is_some()
-        {
+        if has_full3 {
             let owned =
                 Arc::try_unwrap(report).map_err(|_| BrokerErrorCodeV1::NeedsReconciliation)?;
             let owner = jobs
@@ -3598,20 +3618,30 @@ impl Service {
                     },
                 )
                 .map_err(jobs::journal_error)?;
-            return self.resume_startup_profile(profile, &jobs, owner).await;
+            return self
+                .prepare_startup_profile_live(profile, jobs, owner)
+                .await;
         }
-        self.finish_profile_handoff(
-            profile,
-            &jobs,
-            report,
-            None,
-            super::retirement_startup::RestoreProgress {
-                restored: early_restored,
-                partial: incomplete || early_partial,
-                split: split_restore,
+        let (live_restored, live_partial) = self
+            .restore_profile_targets_liveness(
+                profile,
+                &report,
+                RestorePass::All,
+                &[RestoreLiveness::LiveOnly],
+            )
+            .await?;
+        Ok(PreparedProfileRestore::PendingTerminal(Box::new(
+            PendingTerminalRestore {
+                profile,
+                jobs,
+                report,
+                startup_owner: None,
+                _continuation: None,
+                restored: early_restored.saturating_add(live_restored),
+                partial: incomplete || early_partial || live_partial,
+                completed_recorded: false,
             },
-        )
-        .await
+        )))
     }
 
     async fn resume_startup_profile(
@@ -3620,7 +3650,24 @@ impl Service {
         jobs: &Arc<ProfileJobs>,
         owner: Arc<super::retirement_startup::StartupOwner>,
     ) -> Result<usize, BrokerErrorCodeV1> {
-        let _continuation = owner.enter().map_err(jobs::journal_error)?;
+        match self
+            .prepare_startup_profile_live(profile, Arc::clone(jobs), owner)
+            .await?
+        {
+            PreparedProfileRestore::Done(count) => Ok(count),
+            PreparedProfileRestore::PendingTerminal(pending) => {
+                self.finish_prepared_profile_terminal(pending).await
+            }
+        }
+    }
+
+    async fn prepare_startup_profile_live<'a>(
+        &self,
+        profile: &'a ControlProfileV1,
+        jobs: Arc<ProfileJobs>,
+        owner: Arc<super::retirement_startup::StartupOwner>,
+    ) -> Result<PreparedProfileRestore<'a>, BrokerErrorCodeV1> {
+        let continuation = owner.enter().map_err(jobs::journal_error)?;
         let full = self
             .full_enforcer()?
             .full3()
@@ -3651,7 +3698,7 @@ impl Service {
             jobs.retirement_startup
                 .release_after_factory(&owner)
                 .map_err(jobs::journal_error)?;
-            return Ok(count);
+            return Ok(PreparedProfileRestore::Done(count));
         }
         let report = if let Ok(report) = owner.completed_report() {
             report
@@ -3704,58 +3751,80 @@ impl Service {
             }
             owner.completed_report().map_err(jobs::journal_error)?
         };
+        if let Some((count, partial)) = owner.restored() {
+            return Ok(PreparedProfileRestore::PendingTerminal(Box::new(
+                PendingTerminalRestore {
+                    profile,
+                    jobs,
+                    report,
+                    startup_owner: Some(owner),
+                    _continuation: Some(continuation),
+                    restored: count,
+                    partial,
+                    completed_recorded: true,
+                },
+            )));
+        }
         let progress = owner.restore_progress();
-        self.finish_profile_handoff(profile, jobs, report, Some(owner), progress)
-            .await
+        let live_pass = if progress.split {
+            RestorePass::PendingOnly
+        } else {
+            RestorePass::All
+        };
+        let (live_restored, live_partial) = self
+            .restore_profile_targets_liveness(
+                profile,
+                &report,
+                live_pass,
+                &[RestoreLiveness::LiveOnly],
+            )
+            .await?;
+        Ok(PreparedProfileRestore::PendingTerminal(Box::new(
+            PendingTerminalRestore {
+                profile,
+                jobs,
+                report,
+                startup_owner: Some(owner),
+                _continuation: Some(continuation),
+                restored: progress.restored.saturating_add(live_restored),
+                partial: progress.partial || live_partial,
+                completed_recorded: false,
+            },
+        )))
     }
 
-    async fn finish_profile_handoff(
+    async fn finish_prepared_profile_terminal(
         &self,
-        profile: &ControlProfileV1,
-        jobs: &Arc<ProfileJobs>,
-        report: Arc<StopRecoveryReportV1>,
-        startup_owner: Option<Arc<super::retirement_startup::StartupOwner>>,
-        progress: super::retirement_startup::RestoreProgress,
+        pending: Box<PendingTerminalRestore<'_>>,
     ) -> Result<usize, BrokerErrorCodeV1> {
+        let PendingTerminalRestore {
+            profile,
+            jobs,
+            report,
+            startup_owner,
+            _continuation,
+            mut restored,
+            mut partial,
+            completed_recorded,
+        } = *pending;
         let scope = report.scope().clone();
-        let completed = startup_owner.as_ref().and_then(|owner| owner.restored());
-        let (restored, mut partial) = if let Some(completed) = completed {
-            completed
-        } else {
-            let (later_restored, later_partial) = if progress.split {
-                let (live_restored, live_partial) = self
-                    .restore_profile_targets_liveness(
-                        profile,
-                        &report,
-                        RestorePass::PendingOnly,
-                        &[RestoreLiveness::LiveOnly],
-                    )
-                    .await?;
-                let (term_restored, term_partial) = self
-                    .restore_profile_targets_liveness(
-                        profile,
-                        &report,
-                        RestorePass::All,
-                        &[RestoreLiveness::ObservedTerminalOnly],
-                    )
-                    .await?;
-                (
-                    live_restored.saturating_add(term_restored),
-                    live_partial || term_partial,
+        if !completed_recorded {
+            let (term_restored, term_partial) = self
+                .restore_profile_targets_liveness(
+                    profile,
+                    &report,
+                    RestorePass::All,
+                    &[RestoreLiveness::ObservedTerminalOnly],
                 )
-            } else {
-                self.restore_profile_targets(profile, &report, RestorePass::All)
-                    .await?
-            };
-            let restored = progress.restored.saturating_add(later_restored);
-            let partial = progress.partial || report.incomplete() || later_partial;
+                .await?;
+            restored = restored.saturating_add(term_restored);
+            partial |= report.incomplete() || term_partial;
             if let Some(owner) = &startup_owner {
                 owner
                     .record_restored(restored, partial)
                     .map_err(jobs::journal_error)?;
             }
-            (restored, partial)
-        };
+        }
         if partial {
             self.fenced.store(true, Ordering::SeqCst);
         }
@@ -3764,8 +3833,8 @@ impl Service {
             .filesystem(move || Ok(proof.revalidate()?))
             .await
             .is_err();
-        if completed.is_none() && !partial && restored != 0 {
-            self.observe_recovered_full3_terminals(jobs, &report).await;
+        if !completed_recorded && !partial && restored != 0 {
+            self.observe_recovered_full3_terminals(&jobs, &report).await;
         }
         // One factory inherits the retained reader/core after both passes.
         let proof = Arc::clone(&report);
@@ -3778,7 +3847,7 @@ impl Service {
             || startup_owner
                 .as_ref()
                 .is_some_and(|owner| owner.had_uncertainty());
-        let factory_jobs = Arc::clone(jobs);
+        let factory_jobs = Arc::clone(&jobs);
         let factory_scope = scope.clone();
         match self
             .filesystem(move || {
@@ -3943,6 +4012,7 @@ impl Service {
         let _ = accepted.send(observations);
     }
 
+    #[cfg(test)]
     async fn restore_profile_targets(
         &self,
         profile: &ControlProfileV1,
@@ -4748,6 +4818,22 @@ enum RestorePass {
     All,
     RequiredOnly,
     PendingOnly,
+}
+
+struct PendingTerminalRestore<'a> {
+    profile: &'a ControlProfileV1,
+    jobs: Arc<ProfileJobs>,
+    report: Arc<StopRecoveryReportV1>,
+    startup_owner: Option<Arc<super::retirement_startup::StartupOwner>>,
+    _continuation: Option<tokio::sync::OwnedMutexGuard<()>>,
+    restored: usize,
+    partial: bool,
+    completed_recorded: bool,
+}
+
+enum PreparedProfileRestore<'a> {
+    Done(usize),
+    PendingTerminal(Box<PendingTerminalRestore<'a>>),
 }
 
 #[cfg(test)]

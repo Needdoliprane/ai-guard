@@ -709,7 +709,7 @@ impl Store {
             serde_json::to_value(&event)? == original,
             "session preparation requires redaction"
         );
-        let stored = self.append_authorized_in_transaction(&tx, event, payload, &clock)?;
+        let stored = self.append_authorized_ordinary_in_transaction(&tx, event, payload, &clock)?;
         tx.execute(
             "INSERT INTO session_preparations(operation_id,input_hash,principal_key,membership_id,organization_scope,launch_target_id,target_revision,expires_at,event_seq,event_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
@@ -944,7 +944,7 @@ impl Store {
             serde_json::to_value(&event)? == original,
             "session launch requires redaction"
         );
-        let stored = self.append_authorized_in_transaction(&tx, event, payload, &clock)?;
+        let stored = self.append_authorized_ordinary_in_transaction(&tx, event, payload, &clock)?;
         // The real nominative session grant through the existing grant producer.
         // The owner is the authenticated initiator; ownership binds the session
         // to that human (a share never names the owner). The trusted control is
@@ -986,7 +986,12 @@ impl Store {
                 grant,
             },
         };
-        let grant_receipt = self.persist_identity_mutation_from(&tx, &mutation, &origin)?;
+        let grant_receipt = self.persist_identity_mutation_with_class(
+            &tx,
+            &mutation,
+            &origin,
+            capacity::Class::OrdinaryWrite,
+        )?;
         let receipt = SessionLaunchReceiptV1 {
             version: 1,
             operation_id: request.operation_id,

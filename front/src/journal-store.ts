@@ -169,6 +169,9 @@ export class JournalStore {
       this.#publish();
     }).catch((error: unknown) => {
       if (!current() || this.#settled(error, generation)) return;
+      if (error instanceof HumanApiError && error.status === 403) {
+        this.#withdraw(); state.phase = "forbidden"; this.#publish(); return;
+      }
       this.#markLiveGap();
       if (error instanceof HumanApiError && error.retryAction === "retry") { this.#retryLive(generation, sourceError(error).message); return; }
       state.live = "refused";

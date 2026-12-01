@@ -17,7 +17,7 @@ use crate::{
     workload_cli::broker_binding::RetainedWorkerBinding,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{
         Mutex,
@@ -34,14 +34,61 @@ mod retirement;
 
 type TenantIoInitHandle = JoinHandle<Result<Arc<TenantRelayIo>>>;
 
+const MAX_CLOSED_STATUSES: usize = 512;
+
 struct TenantState {
     scope: JournalScopeV1,
     init: Arc<AsyncMutex<Option<TenantIoInitHandle>>>,
     io: Mutex<Option<Arc<TenantRelayIo>>>,
+    base_literals: Vec<String>,
+    worker_literals: Mutex<BTreeMap<String, usize>>,
     literals: Mutex<Vec<String>>,
     bytes: Arc<Semaphore>,
     slots: Arc<Semaphore>,
     poisoned: AtomicBool,
+}
+impl TenantState {
+    fn register_worker_literal(&self, literal: &str) -> Result<()> {
+        let mut worker = self
+            .worker_literals
+            .lock()
+            .map_err(|_| RelayOwnerError::Unavailable)?;
+        *worker.entry(literal.to_owned()).or_insert(0) += 1;
+        let mut literals = self
+            .literals
+            .lock()
+            .map_err(|_| RelayOwnerError::Unavailable)?;
+        if !literals.iter().any(|existing| existing == literal) {
+            literals.push(literal.to_owned());
+        }
+        Ok(())
+    }
+
+    fn release_worker_literal(&self, literal: &str) -> Result<()> {
+        let mut worker = self
+            .worker_literals
+            .lock()
+            .map_err(|_| RelayOwnerError::Unavailable)?;
+        let remove = match worker.get_mut(literal) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                worker.remove(literal);
+                true
+            }
+            None => false,
+        };
+        if remove && !self.base_literals.iter().any(|base| base == literal) {
+            let mut literals = self
+                .literals
+                .lock()
+                .map_err(|_| RelayOwnerError::Unavailable)?;
+            literals.retain(|existing| existing != literal);
+        }
+        Ok(())
+    }
 }
 struct Entry {
     source: Arc<Source>,
@@ -52,6 +99,37 @@ struct Entry {
     retained: AsyncMutex<Option<Retained>>,
     handoff_started: AtomicBool,
     no_channel: AtomicBool,
+    worker_literal: Mutex<Option<(Arc<TenantState>, String)>>,
+}
+impl Entry {
+    fn register_worker_literal(&self, tenant: &Arc<TenantState>, literal: String) -> Result<()> {
+        tenant.register_worker_literal(&literal)?;
+        let previous = self
+            .worker_literal
+            .lock()
+            .map_err(|_| RelayOwnerError::Unavailable)?
+            .replace((tenant.clone(), literal));
+        if let Some((prev_tenant, prev_literal)) = previous {
+            let _ = prev_tenant.release_worker_literal(&prev_literal);
+        }
+        Ok(())
+    }
+
+    fn release_worker_literal(&self) {
+        let held = self
+            .worker_literal
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some((tenant, literal)) = held {
+            let _ = tenant.release_worker_literal(&literal);
+        }
+    }
+}
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.release_worker_literal();
+    }
 }
 struct Source {
     scope: JournalScopeV1,
@@ -80,6 +158,8 @@ struct Retained {
     terminal_observed: bool,
 }
 
+type ClosedStatusEntry = ((String, Uuid), Vec<u8>, RelayStatusV1);
+
 pub(crate) struct RelayRegistry {
     root: Directory,
     role: Arc<RoleLease>,
@@ -87,6 +167,7 @@ pub(crate) struct RelayRegistry {
     literals: Vec<String>,
     tenants: Mutex<BTreeMap<String, Arc<TenantState>>>,
     entries: Mutex<BTreeMap<(String, Uuid), Arc<Entry>>>,
+    closed_statuses: Mutex<VecDeque<ClosedStatusEntry>>,
     global_bytes: Arc<Semaphore>,
     global_io: Arc<Semaphore>,
     stopping: AtomicBool,
@@ -132,6 +213,7 @@ impl RelayRegistry {
             literals,
             tenants: Mutex::new(BTreeMap::new()),
             entries: Mutex::new(BTreeMap::new()),
+            closed_statuses: Mutex::new(VecDeque::new()),
             global_bytes: Arc::new(Semaphore::new(128 * 1024 * 1024)),
             global_io: Arc::new(Semaphore::new(16)),
             stopping: AtomicBool::new(false),
@@ -166,6 +248,8 @@ impl RelayRegistry {
             scope: shared,
             init: Arc::new(AsyncMutex::new(None)),
             io: Mutex::new(None),
+            base_literals: self.literals.clone(),
+            worker_literals: Mutex::new(BTreeMap::new()),
             literals: Mutex::new(self.literals.clone()),
             bytes: Arc::new(Semaphore::new(32 * 1024 * 1024)),
             slots: Arc::new(Semaphore::new(4)),
@@ -384,6 +468,36 @@ impl RelayRegistry {
         self.attach(context, &job, None, clock, true).await?;
         self.worker_terminal(&job).await
     }
+    fn evict_finished_entries(&self, entries: &mut BTreeMap<(String, Uuid), Arc<Entry>>) {
+        let evictable: Vec<(String, Uuid)> = entries
+            .iter()
+            .filter_map(|(k, entry)| {
+                let task_done = entry
+                    .task
+                    .try_lock()
+                    .is_ok_and(|task| task.as_ref().is_none_or(|h| h.is_finished()));
+                let retained_empty = entry.retained.try_lock().is_ok_and(|r| r.is_none());
+                let closed = entry.no_channel.load(Ordering::SeqCst)
+                    || entry.view.lock().is_ok_and(|view| {
+                        view.as_ref()
+                            .is_some_and(|fact| fact.phase == AttachmentPhase::Closed)
+                    });
+                (task_done && retained_empty && closed).then(|| k.clone())
+            })
+            .collect();
+        for evict_key in evictable {
+            if let Some(evicted) = entries.remove(&evict_key) {
+                evicted.release_worker_literal();
+                if let Ok(status) =
+                    self.status_for_entry(&evicted.source.scope, evict_key.1, Some(&evicted))
+                    && let Ok(canonical_scope) =
+                        super::super::journal::canonical(&evicted.source.scope)
+                {
+                    self.cache_closed_status(evict_key, canonical_scope, status);
+                }
+            }
+        }
+    }
     async fn attach(
         self: &Arc<Self>,
         context: &AuthenticatedBatchContext,
@@ -459,15 +573,18 @@ impl RelayRegistry {
                 }
                 return Ok(());
             }
+            if entries.len() >= 4096 {
+                self.evict_finished_entries(&mut entries);
+            }
             if entries.len() >= 4096
                 || entries
                     .iter()
                     .filter(|((tenant, _), entry)| {
                         tenant == &key.0
                             && !entry.no_channel.load(Ordering::SeqCst)
-                            && entry.view.lock().map_or(true, |view| {
+                            && !entry.view.lock().is_ok_and(|view| {
                                 view.as_ref()
-                                    .is_none_or(|fact| fact.phase != AttachmentPhase::Closed)
+                                    .is_some_and(|fact| fact.phase == AttachmentPhase::Closed)
                             })
                     })
                     .count()
@@ -488,6 +605,7 @@ impl RelayRegistry {
                 // enable this process's pre-handoff join path.
                 handoff_started: AtomicBool::new(true),
                 no_channel: AtomicBool::new(false),
+                worker_literal: Mutex::new(None),
             });
             // Install the retained handle before publishing the entry. Shutdown
             // and terminal observers must never see a spawned but unowned task.
@@ -540,6 +658,18 @@ impl RelayRegistry {
             Err(error) => {
                 if let Ok(mut status) = entry.error.lock() {
                     *status = Some(error);
+                }
+                // Reap any blocking IO handle left behind if while_active
+                // cancelled or expired prepare_entry so sibling workers on
+                // the same tenant are never left facing an unjoined handle.
+                let io = self
+                    .tenants
+                    .lock()
+                    .ok()
+                    .and_then(|tenants| tenants.get(source.scope.tenant_id()).cloned())
+                    .and_then(|tenant| tenant.io.lock().ok().and_then(|guard| guard.clone()));
+                if let Some(io) = io {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), io.join_pending()).await;
                 }
             }
         }
@@ -995,5 +1125,251 @@ mod retention_tests {
         drop(retained);
         assert!(weak.upgrade().is_none());
         assert!(RoleLease::acquire(&root).is_ok());
+    }
+
+    #[tokio::test]
+    async fn retired_worker_literals_are_evicted_below_secrets_limit() {
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root = Directory::open_existing(temporary.path()).unwrap();
+        let role = Arc::new(RoleLease::acquire(&root).unwrap());
+        let base_literals: Vec<String> = (0..16)
+            .map(|i| format!("broker-control-literal-{i:02}-0123456789abcdef"))
+            .collect();
+        let registry = RelayRegistry::new(root, role, BTreeMap::new(), base_literals.clone());
+        let scope = JournalScopeV1::new(
+            Uuid::from_u128(1),
+            "tenant-a",
+            "http://127.0.0.1:9",
+            Uuid::from_u128(2),
+            "fixture",
+        )
+        .unwrap();
+        let tenant = registry.tenant(&scope).unwrap();
+        let io = registry.tenant_io(&tenant).await.unwrap();
+
+        // Simulate 600 sequential workers (exceeding Secrets::check's 512 limit
+        // if worker literals were never evicted on retirement).
+        for i in 0..600usize {
+            let literal = format!("aigw1_worker_literal_{i:04}_0123456789abcdef");
+            tenant.register_worker_literal(&literal).unwrap();
+            assert_eq!(tenant.literals.lock().unwrap().len(), 17);
+            tenant.release_worker_literal(&literal).unwrap();
+            assert_eq!(tenant.literals.lock().unwrap().len(), 16);
+        }
+
+        // Overlapping refcounts keep a shared literal until the last worker retires,
+        // and permanent broker control literals are never evicted.
+        let shared = "aigw1_shared_worker_literal_0123456789abcdef";
+        tenant.register_worker_literal(shared).unwrap();
+        tenant.register_worker_literal(shared).unwrap();
+        tenant.release_worker_literal(shared).unwrap();
+        assert!(tenant.literals.lock().unwrap().iter().any(|v| v == shared));
+        tenant.release_worker_literal(shared).unwrap();
+        assert!(!tenant.literals.lock().unwrap().iter().any(|v| v == shared));
+
+        tenant.register_worker_literal(&base_literals[0]).unwrap();
+        tenant.release_worker_literal(&base_literals[0]).unwrap();
+        assert!(
+            tenant
+                .literals
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v == &base_literals[0])
+        );
+
+        // Channel journal writes continue to pass Secrets::check (<= 512 literals).
+        let arm = super::super::tests::arm();
+        let operation = Uuid::new_v4();
+        let fact = ChannelFact {
+            version: 1,
+            job_id: operation,
+            source_profile_id: scope.profile_id().into(),
+            endpoint: RelayEndpointV1 {
+                worker_id: arm.worker_id,
+                attempt_id: arm.attempt_id,
+                generation: 1,
+            },
+            source_head_revision: 1,
+            source_head_hash: "a".repeat(64),
+            arm_id: arm.operation_id,
+            original_clock: arm.clock,
+            original_deadline_ns_decimal: arm.deadline_ns_decimal,
+            phase: AttachmentPhase::AwaitingIssuedWorkload,
+            observed_at: "2026-11-30T00:00:00Z".into(),
+            error: None,
+            admission: None,
+            claim: None,
+            core: None,
+            transition: None,
+            local_joined: false,
+        };
+        let literals = tenant.literals.lock().unwrap().clone();
+        io.save_channel(fact, literals).await.unwrap();
+        registry.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finished_entries_are_evicted_before_global_4096_cap_starves_other_tenants() {
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root = Directory::open_existing(temporary.path()).unwrap();
+        let role = Arc::new(RoleLease::acquire(&root).unwrap());
+        let mut configured = BTreeMap::new();
+        for t in 0..17usize {
+            configured.insert(format!("profile-{t}"), Vec::new());
+        }
+        let registry = RelayRegistry::new(
+            root,
+            role,
+            configured,
+            vec!["software-private-proof-not-persisted".into()],
+        );
+        let arm = super::super::tests::arm();
+        let worker: WorkerV1 = serde_json::from_value(serde_json::json!({
+            "worker_id": arm.worker_id,
+            "admission_operation_id": Uuid::new_v4(),
+            "request_id": Uuid::new_v4(),
+            "receipt": {
+                "version": 1,
+                "request_id": Uuid::new_v4(),
+                "request_hash": "a".repeat(64),
+                "phase": "initial",
+                "audit_seq": 1,
+                "audit_hash": "b".repeat(64)
+            },
+            "launch": {
+                "version": 1,
+                "session_id": Uuid::new_v4(),
+                "command": {"argv": ["/usr/bin/id"], "cwd": "/workspace"},
+                "profile": "strict",
+                "runtime_kind": "docker",
+                "authority_id": "local-docker",
+                "image_ref": "worker:test",
+                "image_id": format!("sha256:{}", "c".repeat(64)),
+                "network": "none",
+                "cpu_millis": 2000,
+                "memory_bytes": 1_073_741_824u64,
+                "pids_limit": 256,
+                "timeout_seconds": 60,
+                "security_preset": "fixed_sandbox_v2",
+                "restart_policy": "no",
+                "workspace_manifest_digest": "d".repeat(64),
+                "workspace_import_policy_version": 1,
+                "provider": "generic",
+                "capture_output": false,
+                "credential_binding_id": null,
+                "credential_names": []
+            },
+            "spec_hash": "e".repeat(64),
+            "policy_hash": "f".repeat(64),
+            "state": "terminal",
+            "quota_held": false,
+            "revision": 2,
+            "attempt": {
+                "attempt_id": arm.attempt_id,
+                "stable_name": "worker-test",
+                "volume_name": "vol-test",
+                "container_id": null,
+                "created_inspection": null,
+                "create_operation_id": null,
+                "start_operation_id": null,
+                "start_emitter_id": null
+            },
+            "observed_started_at": null,
+            "allocation_inconsistent": false,
+            "last_observation": null,
+            "unknown_reason": null,
+            "cleanup_removed": null,
+            "cleanup_error": null
+        }))
+        .unwrap();
+        let handle: crate::runtime::ContainerHandle = serde_json::from_value(serde_json::json!({
+            "authority_fingerprint": "a".repeat(64),
+            "session": Uuid::new_v4(),
+            "operation": Uuid::new_v4(),
+            "id": "container-id",
+            "name": "worker-test",
+            "configuration_fingerprint_version": 2
+        }))
+        .unwrap();
+        let clock: Arc<dyn HostClock> =
+            Arc::new(crate::broker::clock::NativeHostClock::new().unwrap());
+
+        // Insert 4,096 completed no_channel entries across 16 noisy tenants.
+        let mut last_scope_and_job = None;
+        for t in 0..16usize {
+            let tenant_id = format!("tenant-{t}");
+            let scope = JournalScopeV1::new(
+                Uuid::from_u128(1),
+                &tenant_id,
+                "http://127.0.0.1:9",
+                Uuid::from_u128(2),
+                &format!("profile-{t}"),
+            )
+            .unwrap();
+            for j in 0..256usize {
+                let job_id = Uuid::from_u128(((t as u128 + 1) << 32) | (j as u128 + 1));
+                let cancel = CancelGeneration::new();
+                let source = Arc::new(Source {
+                    scope: scope.clone(),
+                    job_id,
+                    head_revision: 1,
+                    head_hash: "2".repeat(64),
+                    worker: worker.clone(),
+                    handle: handle.clone(),
+                    deadline: Arc::new(WorkerRelayDeadline {
+                        clock: clock.clone(),
+                        generation: cancel.current(),
+                        cancel,
+                        last_ns: Mutex::new(arm.clock.continuous_ns().unwrap()),
+                        arm: arm.clone(),
+                    }),
+                    execution: None,
+                    client: AuditClient::new("http://127.0.0.1:9", "runner-token-fixture").unwrap(),
+                    gateway_trust: crate::tls::ClientTrust::default(),
+                });
+                let (stop, _) = watch::channel(true);
+                let entry = Arc::new(Entry {
+                    source,
+                    view: Mutex::new(None),
+                    error: Mutex::new(None),
+                    stop,
+                    task: AsyncMutex::new(None),
+                    retained: AsyncMutex::new(None),
+                    handoff_started: AtomicBool::new(false),
+                    no_channel: AtomicBool::new(true),
+                    worker_literal: Mutex::new(None),
+                });
+                registry
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .insert((tenant_id.clone(), job_id), entry);
+                last_scope_and_job = Some((scope.clone(), job_id));
+            }
+        }
+        assert_eq!(registry.entries.lock().unwrap().len(), 4096);
+
+        // Eviction reclaims all 4,096 finished entries while preserving recent
+        // Closed status visibility in the bounded closed_statuses ring buffer.
+        {
+            let mut entries = registry.entries.lock().unwrap();
+            registry.evict_finished_entries(&mut entries);
+            assert_eq!(entries.len(), 0);
+        }
+        let (recent_scope, recent_job) = last_scope_and_job.unwrap();
+        let status = registry.status(&recent_scope, recent_job).unwrap();
+        assert_eq!(status.phase, None);
+        assert_eq!(
+            registry.closed_statuses.lock().unwrap().len(),
+            MAX_CLOSED_STATUSES
+        );
+        registry.shutdown().await.unwrap();
     }
 }

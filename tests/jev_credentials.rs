@@ -52,10 +52,13 @@ fn gateway_control_fixture(reused_role: Option<&str>) -> GatewayFixture {
     let mut credentials = Vec::new();
     let mut tenants = Vec::new();
     let mut databases = Vec::new();
+    use std::os::unix::fs::PermissionsExt;
     for tenant in ['a', 'b'] {
         for role in ["runner", "viewer"] {
             let value = format!("fixture-tenant-{tenant}-{role}-{}", "x".repeat(40));
-            std::fs::write(directory.path().join(format!("{tenant}-{role}")), &value).unwrap();
+            let path = directory.path().join(format!("{tenant}-{role}"));
+            std::fs::write(&path, &value).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             credentials.push(value);
         }
         databases.push(directory.path().join(format!("{tenant}.sqlite")));
@@ -71,13 +74,22 @@ fn gateway_control_fixture(reused_role: Option<&str>) -> GatewayFixture {
     } else {
         format!("fixture-jev-distinct-{}", "j".repeat(40))
     };
-    std::fs::write(directory.path().join("jev"), &key).unwrap();
+    let jev_path = directory.path().join("jev");
+    std::fs::write(&jev_path, &key).unwrap();
+    std::fs::set_permissions(&jev_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     credentials.push(key);
     let mut command = Command::new(env!("CARGO_BIN_EXE_agentsandbox"));
     command
         .env_clear()
         .current_dir(directory.path())
-        .args(["gateway", "--listen", "127.0.0.1:0", "--policy"])
+        .args([
+            "gateway",
+            "--listen",
+            "127.0.0.1:0",
+            "--human-source-mode",
+            "legacy",
+            "--policy",
+        ])
         .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"))
         .arg("--jev-allow-local-http")
         .stdin(Stdio::null())

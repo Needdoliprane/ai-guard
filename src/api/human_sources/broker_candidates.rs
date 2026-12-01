@@ -77,15 +77,30 @@ impl OwnedHumanGateway {
     /// the ownership ambiguous until the operator resolves it and restarts.
     pub(in crate::api) fn broker_source(&self, digest: &[u8; 32]) -> OwnedChecked<usize> {
         self.owned_coverage()?;
-        let candidates = self
-            .candidates
+        let source = {
+            let candidates = self
+                .candidates
+                .read()
+                .map_err(|_| Code::SupervisionUnavailable)?;
+            match candidates.entries.get(digest).map(Vec::as_slice) {
+                None => return Err(Code::AuthenticationRequired),
+                Some([Candidate::Workload(source)]) if *source < self.sources.len() => *source,
+                Some([Candidate::Local(_)]) => return Err(Code::Forbidden),
+                Some(_) => return Err(Code::CredentialAmbiguous),
+            }
+        };
+        let active = self
+            .active_broker_candidates
             .read()
             .map_err(|_| Code::SupervisionUnavailable)?;
-        match candidates.entries.get(digest).map(Vec::as_slice) {
-            None => Err(Code::AuthenticationRequired),
-            Some([Candidate::Workload(source)]) if *source < self.sources.len() => Ok(*source),
-            Some([Candidate::Local(_)]) => Err(Code::Forbidden),
-            Some(_) => Err(Code::CredentialAmbiguous),
+        if active.populated && source < active.sqlite_source_count {
+            match active.entries.get(digest).map(Vec::as_slice) {
+                Some([active_source]) if *active_source == source => Ok(source),
+                None => Err(Code::Forbidden),
+                Some(_) => Err(Code::CredentialAmbiguous),
+            }
+        } else {
+            Ok(source)
         }
     }
 

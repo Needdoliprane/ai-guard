@@ -121,23 +121,37 @@ pub(super) fn validate_context(
     }
 }
 
+pub(super) fn sqlite_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|error| {
+                matches!(
+                    error,
+                    rusqlite::Error::SqliteFailure(code, _)
+                        if matches!(
+                            code.code,
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                )
+            })
+    })
+}
+
 // These are operation refusals, not assertions of a damaged durable origin.
 // Owner/source validators retain their own narrowly typed permanent latch.
-pub(super) fn admission_refusal(error: &anyhow::Error, scoped: bool) -> bool {
+pub(super) fn admission_refusal(error: &anyhow::Error, _scoped: bool) -> bool {
     error.downcast_ref::<ReviewAccessFailure>().is_some()
         || error.downcast_ref::<HumanAuthorityFailure>().is_some()
         || matches!(
             error.downcast_ref::<ReviewAuthorityFailure>(),
-            Some(ReviewAuthorityFailure::Required | ReviewAuthorityFailure::ForeignTransaction
-                | ReviewAuthorityFailure::Unavailable)
+            Some(
+                ReviewAuthorityFailure::Required
+                    | ReviewAuthorityFailure::ForeignTransaction
+                    | ReviewAuthorityFailure::Unavailable
+            )
         )
-        || (scoped
-            && error.chain().any(|cause| {
-                cause.downcast_ref::<rusqlite::Error>().is_some_and(|error| {
-                    matches!(error, rusqlite::Error::SqliteFailure(code, _)
-                        if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
-                })
-            }))
+        || sqlite_busy(error)
 }
 
 impl CheckedTransaction<'_> {

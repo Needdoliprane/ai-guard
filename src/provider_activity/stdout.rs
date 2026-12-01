@@ -196,6 +196,22 @@ pub struct PumpOutcome {
     pub overflow_bytes: u64,
 }
 
+async fn record_stalled(collector: &ActivityCollector, outcome: &mut PumpOutcome) {
+    if !outcome.stalled {
+        outcome.stalled = true;
+        collector.set_stalled(true);
+        let collector_ref = collector.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            collector_ref.channel_state(
+                ActivityChannel::Stdout,
+                "stalled",
+                Some("audit_unavailable"),
+            )
+        })
+        .await;
+    }
+}
+
 /// Consume the tap until the capture side closes it.
 pub async fn pump(collector: ActivityCollector, tap: TapReceiver) -> PumpOutcome {
     let TapReceiver { mut chunks, state } = tap;
@@ -218,21 +234,26 @@ pub async fn pump(collector: ActivityCollector, tap: TapReceiver) -> PumpOutcome
                             break;
                         }
                         // Audit outage: stop consuming; retry the same record.
-                        if !outcome.stalled {
-                            outcome.stalled = true;
-                            collector.set_stalled(true);
-                            let _ = collector.channel_state(
-                                ActivityChannel::Stdout,
-                                "stalled",
-                                Some("audit_unavailable"),
-                            );
-                        }
+                        record_stalled(&collector, &mut outcome).await;
                         tokio::time::sleep(STALL_POLL).await;
                     }
                 }
                 Framed::Oversized => {
                     outcome.oversized += 1;
-                    let _ = collector.stdout_unframed("oversized_record");
+                    loop {
+                        let collector_ref = collector.clone();
+                        let admission = tokio::task::spawn_blocking(move || {
+                            collector_ref.stdout_unframed("oversized_record")
+                        })
+                        .await
+                        .unwrap_or(Admission::Unavailable);
+                        if admission != Admission::Unavailable {
+                            break;
+                        }
+                        // Audit outage: stop consuming; retry the oversized marker.
+                        record_stalled(&collector, &mut outcome).await;
+                        tokio::time::sleep(STALL_POLL).await;
+                    }
                 }
             }
         }
@@ -244,11 +265,20 @@ pub async fn pump(collector: ActivityCollector, tap: TapReceiver) -> PumpOutcome
             .get()
             .copied()
             .unwrap_or(StdoutLossReason::NotForwarded);
-        let _ = collector.record_stdout_loss(outcome.overflow_bytes, reason);
+        let collector_ref = collector.clone();
+        let overflow_bytes = outcome.overflow_bytes;
+        let _ = tokio::task::spawn_blocking(move || {
+            collector_ref.record_stdout_loss(overflow_bytes, reason)
+        })
+        .await;
     }
     if framer.unterminated() {
         outcome.unterminated_final_record = true;
-        let _ = collector.stdout_unframed("unterminated_final_record");
+        let collector_ref = collector.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            collector_ref.stdout_unframed("unterminated_final_record")
+        })
+        .await;
     }
     outcome
 }

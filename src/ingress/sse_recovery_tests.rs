@@ -837,8 +837,11 @@ async fn human_sse_reader_releases_permits_and_resumes_from_last_read_cursor() -
         origin: upstream_origin(&gateway.url)?,
         client: reqwest::Client::builder().no_proxy().build()?,
         uploads: Arc::new(tokio::sync::Semaphore::new(MAX_UPLOADS)),
+        unauthenticated_uploads: Arc::new(tokio::sync::Semaphore::new(MAX_UNAUTHENTICATED_UPLOADS)),
+        upload_fairness: Arc::new(StreamFairness::new(MAX_UPLOADS_PER_CALLER)),
         concurrency: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
         streams: Arc::new(tokio::sync::Semaphore::new(MAX_SSE_EXCHANGES)),
+        stream_fairness: Arc::new(StreamFairness::new(MAX_STREAMS_PER_KEY)),
         timeouts: Timeouts::default(),
     };
     let ingress = OwnedIngress::start(

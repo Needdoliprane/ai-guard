@@ -3,7 +3,12 @@
 use super::*;
 
 pub(super) const VOLATILE_START_SLOTS: usize = 256;
-pub(super) const ANONYMOUS_START_SLOTS: usize = 224;
+pub(super) const ANONYMOUS_WEB_START_SLOTS: usize = 112;
+pub(super) const ANONYMOUS_NATIVE_START_SLOTS: usize = 112;
+pub(super) const ANONYMOUS_START_SLOTS: usize =
+    ANONYMOUS_WEB_START_SLOTS + ANONYMOUS_NATIVE_START_SLOTS;
+pub(super) const ANONYMOUS_BUCKET_SLOTS: usize = 28;
+pub(super) const ANONYMOUS_BUCKET_STARTS: u8 = 4;
 pub(super) const NATIVE_START_SLOTS: usize = 32;
 pub(super) const NATIVE_STARTS: u8 = 8;
 

@@ -154,6 +154,9 @@ pub(super) fn workload_audit_identity(
         return Ok(None);
     }
     let record = model::record(event)?;
+    if record.authorization.revocation().is_some() {
+        return Ok(None);
+    }
     let broker_id = match &record.creator {
         model::Creator::ThisReserve => record.actor.identity()?.broker_id,
         model::Creator::Reservation { actor, .. } => actor.broker_id.clone(),

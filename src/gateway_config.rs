@@ -1105,8 +1105,16 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, PathBuf, serde_json::Value) {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("runner"), "r".repeat(48)).unwrap();
-        std::fs::write(dir.path().join("viewer"), "v".repeat(48)).unwrap();
+        let runner = dir.path().join("runner");
+        let viewer = dir.path().join("viewer");
+        std::fs::write(&runner, "r".repeat(48)).unwrap();
+        std::fs::write(&viewer, "v".repeat(48)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&viewer, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let path = dir.path().join("tenants.json");
         let value = json!({"version":1,"tenants":[{"tenant_id":"tenant-a","data":"a.sqlite","runner_token_file":"runner","viewer_token_file":"viewer"}]});
         (dir, path, value)

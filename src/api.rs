@@ -1682,6 +1682,7 @@ async fn stream(
                 .max(0))
         })
         .await?;
+    let tenant_tag = stream_tenant_header_value(&tenant.tenant_id);
     let events = async_stream::stream! {
         let _permit=permit;
         loop {
@@ -1697,13 +1698,18 @@ async fn stream(
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     };
-    Ok(Sse::new(events)
+    let mut response = Sse::new(events)
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(10))
                 .text("heartbeat"),
         )
-        .into_response())
+        .into_response();
+    response.headers_mut().insert(
+        header::HeaderName::from_static(STREAM_TENANT_HEADER),
+        tenant_tag,
+    );
+    Ok(response)
 }
 
 async fn export(
@@ -1762,6 +1768,7 @@ async fn export(
                 .map_or("none", |last| last.manifest_sha256.as_str())
         )
     });
+    let tenant_tag = stream_tenant_header_value(&tenant.tenant_id);
     let body = async_stream::stream! {
         let mut first=true;
         if json_format{yield Ok::<_,std::io::Error>("[".to_string());}
@@ -1776,6 +1783,10 @@ async fn export(
         if json_format{yield Ok("]".to_string());}
     };
     let mut response = Response::new(Body::from_stream(body));
+    response.headers_mut().insert(
+        header::HeaderName::from_static(STREAM_TENANT_HEADER),
+        tenant_tag,
+    );
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(if json_format {
@@ -1801,6 +1812,47 @@ async fn export(
     Ok(response)
 }
 
+/// Internal opaque tenant tag attached to streaming responses for ingress
+/// per-tenant fairness. Stripped by `ingress` on both inbound and outbound edges.
+pub(crate) const STREAM_TENANT_HEADER: &str = "x-aiguard-stream-tenant";
+
+pub(super) fn stream_tenant_header_value(tenant_id: &str) -> HeaderValue {
+    let mut hasher = Sha256::new();
+    hasher.update(b"aiguard-stream-tenant-v1:");
+    hasher.update(tenant_id.as_bytes());
+    let digest = hasher.finalize();
+    let encoded = hex::encode(&digest[..16]);
+    HeaderValue::from_str(&encoded).unwrap_or_else(|_| HeaderValue::from_static("0"))
+}
+
+const MAX_DASHBOARD_STREAMS: usize = 48;
+const DASHBOARD_UNARY_TIMEOUT: Duration = Duration::from_secs(15);
+const DASHBOARD_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const DASHBOARD_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const DASHBOARD_STREAM_MAX_LIFETIME: Duration = Duration::from_secs(305);
+const DASHBOARD_MAX_UNARY_RESPONSE_BYTES: u64 = 262_144;
+
+#[derive(Clone)]
+struct DashboardProxyBounds {
+    unary_timeout: Duration,
+    stream_header_timeout: Duration,
+    stream_idle_timeout: Duration,
+    stream_max_lifetime: Duration,
+    streams: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for DashboardProxyBounds {
+    fn default() -> Self {
+        Self {
+            unary_timeout: DASHBOARD_UNARY_TIMEOUT,
+            stream_header_timeout: DASHBOARD_STREAM_HEADER_TIMEOUT,
+            stream_idle_timeout: DASHBOARD_STREAM_IDLE_TIMEOUT,
+            stream_max_lifetime: DASHBOARD_STREAM_MAX_LIFETIME,
+            streams: Arc::new(tokio::sync::Semaphore::new(MAX_DASHBOARD_STREAMS)),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct DashboardState {
     upstream: reqwest::Url,
@@ -1808,6 +1860,7 @@ struct DashboardState {
     client: reqwest::Client,
     oidc_web_origin: Option<String>,
     owned_sources: bool,
+    proxy: DashboardProxyBounds,
 }
 pub fn dashboard_router(
     upstream: &str,
@@ -1849,6 +1902,24 @@ pub fn dashboard_router_with_human_mode(
     oidc_web_origin: Option<String>,
     owned_sources: bool,
 ) -> anyhow::Result<Router> {
+    dashboard_router_with_bounds(
+        upstream,
+        viewer_token,
+        front,
+        oidc_web_origin,
+        owned_sources,
+        DashboardProxyBounds::default(),
+    )
+}
+
+fn dashboard_router_with_bounds(
+    upstream: &str,
+    viewer_token: Option<String>,
+    front: PathBuf,
+    oidc_web_origin: Option<String>,
+    owned_sources: bool,
+    proxy: DashboardProxyBounds,
+) -> anyhow::Result<Router> {
     anyhow::ensure!(
         !owned_sources || viewer_token.is_none(),
         "owned human dashboard requires shared presentation without viewer fallback"
@@ -1886,6 +1957,7 @@ pub fn dashboard_router_with_human_mode(
         viewer_token,
         oidc_web_origin,
         owned_sources,
+        proxy,
         client: reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .redirect(reqwest::redirect::Policy::none())
@@ -2391,18 +2463,30 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             url.set_query(request.uri().query());
         }
     }
+    let stream_route = matches!(
+        canonical_path.as_str(),
+        "/api/stream" | "/api/human/stream" | "/api/export" | "/api/human/export"
+    );
+    let mut stream_permit = if stream_route {
+        Some(acquire_dashboard_stream(&s, human_path)?)
+    } else {
+        None
+    };
+    let header_timeout = if stream_route {
+        s.proxy.stream_header_timeout
+    } else {
+        s.proxy.unary_timeout
+    };
     let mut call = s
         .client
         .request(request.method().clone(), url)
-        .bearer_auth(&token);
+        .bearer_auth(&token)
+        .timeout(if stream_route {
+            s.proxy.stream_max_lifetime
+        } else {
+            s.proxy.unary_timeout
+        });
     if human_path {
-        call = call.timeout(Duration::from_secs(
-            if canonical_path == "/api/human/stream" {
-                305
-            } else {
-                15
-            },
-        ));
         let mut contexts = request.headers().get_all("x-aiguard-context").iter();
         if let Some(context) = contexts.next() {
             if contexts.next().is_some()
@@ -2451,25 +2535,83 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
     } else if let Some(cursor) = request.headers().get("last-event-id") {
         call = call.header("last-event-id", cursor);
     }
-    let upstream = call.send().await.map_err(|_| {
-        if human_path {
-            human::failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "identity_unavailable",
-                "The human gateway is unavailable.",
-                "retry",
-            )
-        } else {
-            error(StatusCode::BAD_GATEWAY, "Collecteur indisponible.")
-        }
-    })?;
+    let upstream = tokio::time::timeout(header_timeout, call.send())
+        .await
+        .map_err(|_| {
+            if human_path {
+                human::failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity_unavailable",
+                    "The human gateway is unavailable.",
+                    "retry",
+                )
+            } else {
+                error(StatusCode::GATEWAY_TIMEOUT, "Collecteur indisponible.")
+            }
+        })?
+        .map_err(|err| {
+            if human_path {
+                human::failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity_unavailable",
+                    "The human gateway is unavailable.",
+                    "retry",
+                )
+            } else if err.is_timeout() {
+                error(StatusCode::GATEWAY_TIMEOUT, "Collecteur indisponible.")
+            } else {
+                error(StatusCode::BAD_GATEWAY, "Collecteur indisponible.")
+            }
+        })?;
     let status = upstream.status();
     let headers = upstream.headers().clone();
-    let mut response = Response::new(Body::from_stream(
-        upstream
-            .bytes_stream()
-            .map(|r| r.map_err(std::io::Error::other)),
-    ));
+    let is_sse = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"));
+    let streaming_response = stream_route
+        || is_sse
+        || upstream
+            .content_length()
+            .is_none_or(|len| len > DASHBOARD_MAX_UNARY_RESPONSE_BYTES);
+    if streaming_response && stream_permit.is_none() {
+        stream_permit = Some(acquire_dashboard_stream(&s, human_path)?);
+    }
+    let idle_timeout = if streaming_response {
+        s.proxy.stream_idle_timeout
+    } else {
+        s.proxy.unary_timeout
+    };
+    let max_lifetime = if streaming_response {
+        s.proxy.stream_max_lifetime
+    } else {
+        s.proxy.unary_timeout
+    };
+    let body = async_stream::stream! {
+        let _permit = stream_permit;
+        let deadline = tokio::time::Instant::now() + max_lifetime;
+        let mut chunks = upstream.bytes_stream();
+        loop {
+            let step = std::cmp::min(tokio::time::Instant::now() + idle_timeout, deadline);
+            match tokio::time::timeout_at(step, chunks.next()).await {
+                Ok(Some(Ok(bytes))) => yield Ok::<_, std::io::Error>(bytes),
+                Ok(Some(Err(err))) => {
+                    yield Err(std::io::Error::other(err));
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    yield Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "dashboard upstream timed out",
+                    ));
+                    break;
+                }
+            }
+        }
+    };
+    let mut response = Response::new(Body::from_stream(body));
     *response.status_mut() = status;
     for key in [
         header::CONTENT_TYPE,
@@ -2480,7 +2622,36 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             response.headers_mut().insert(key, v.clone());
         }
     }
+    if let Some(v) = headers.get(STREAM_TENANT_HEADER) {
+        response.headers_mut().insert(
+            header::HeaderName::from_static(STREAM_TENANT_HEADER),
+            v.clone(),
+        );
+    }
     Ok(response)
+}
+
+fn acquire_dashboard_stream(
+    state: &DashboardState,
+    human_path: bool,
+) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+    state
+        .proxy
+        .streams
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            if human_path {
+                human::failure(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "capacity_exhausted",
+                    "Too many concurrent dashboard streams.",
+                    "retry",
+                )
+            } else {
+                error(StatusCode::TOO_MANY_REQUESTS, "Trop de flux simultanés.")
+            }
+        })
 }
 
 /// Validate the transport as a bounded JSON object and retain its exact body
@@ -3166,5 +3337,152 @@ mod storage_refusal_tests {
         assert_eq!(mapped, body);
         let (status, _) = unavailable(anyhow::anyhow!("other"));
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
+#[cfg(test)]
+mod dashboard_proxy_bounds_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn v01_legacy_dashboard_proxy_enforces_timeouts_and_stream_subpool_while_healthz_stays_live()
+     {
+        let stub = Router::new()
+            .route(
+                "/api/v1/identity",
+                get(|| async { Json(json!({"role": "viewer", "tenant_id": "tenant-a"})) }),
+            )
+            .route(
+                "/api/v1/overview",
+                get(|| async { futures_util::future::pending::<Response>().await }),
+            )
+            .route(
+                "/api/v1/stream",
+                get(|| async {
+                    let body = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b": open\n\n"));
+                        futures_util::future::pending::<()>().await;
+                    };
+                    let mut response = Response::new(Body::from_stream(body));
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    );
+                    response
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, stub).await;
+        });
+
+        let front = tempfile::tempdir().unwrap();
+        std::fs::write(front.path().join("index.html"), "<title>test</title>").unwrap();
+        let router = dashboard_router_with_bounds(
+            &format!("http://{addr}"),
+            Some("viewer-token".into()),
+            front.path().to_path_buf(),
+            None,
+            false,
+            DashboardProxyBounds {
+                unary_timeout: Duration::from_millis(150),
+                stream_header_timeout: Duration::from_millis(150),
+                stream_idle_timeout: Duration::from_millis(250),
+                stream_max_lifetime: Duration::from_secs(2),
+                streams: Arc::new(tokio::sync::Semaphore::new(2)),
+            },
+        )
+        .unwrap();
+
+        // 1. Stalled legacy unary upstream times out instead of hanging indefinitely.
+        let stalled = tokio::time::timeout(
+            Duration::from_secs(2),
+            router.clone().oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/overview")
+                    .header(header::AUTHORIZATION, "Bearer viewer-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("legacy unary timeout must fire")
+        .unwrap();
+        assert_eq!(stalled.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        // 2. Saturate the 2-slot streaming sub-pool with live SSE streams.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/v1/stream")
+                        .header(header::AUTHORIZATION, "Bearer viewer-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            held.push(response);
+        }
+
+        // 3. A 3rd stream is refused 429 while /healthz remains responsive.
+        let rejected = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/stream")
+                    .header(header::AUTHORIZATION, "Bearer viewer-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let health = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // 4. Dropping held streams releases their sub-pool permits, and a
+        //    mid-body stall terminates at stream_idle_timeout.
+        drop(held);
+        let recovered = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/stream")
+                    .header(header::AUTHORIZATION, "Bearer viewer-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
+        let mut chunks = recovered.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(2), chunks.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&first[..], b": open\n\n");
+        let timed_out = tokio::time::timeout(Duration::from_secs(2), chunks.next())
+            .await
+            .expect("idle stream chunk timeout must fire");
+        assert!(matches!(timed_out, Some(Err(_)) | None));
+
+        server.abort();
     }
 }

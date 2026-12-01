@@ -416,6 +416,58 @@ pub fn verify_audit_backup(
     Ok(report)
 }
 
+fn reject_sqlite_sidecars(directory: &Directory) -> Result<(), RetentionFailure> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let name = format!("{DATABASE_FILE}{suffix}");
+        match directory.private_entry(std::ffi::OsStr::new(&name)) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err(refused(
+                    code::BACKUP_INVALID,
+                    "the backup directory contains an unhashed SQLite sidecar",
+                )
+                .with("sidecar", name));
+            }
+            Err(error) => {
+                return Err(refused(
+                    code::BACKUP_INVALID,
+                    "the backup directory contains an invalid or unreadable SQLite sidecar entry",
+                )
+                .with("sidecar", name)
+                .with("cause", error.to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_rollback_journal_header(directory: &Directory) -> Result<(), RetentionFailure> {
+    let (mut file, _) = directory
+        .open_private_stream(DATABASE_FILE)
+        .map_err(|error| {
+            refused(
+                code::BACKUP_UNAVAILABLE,
+                "the backup database could not be read",
+            )
+            .with("cause", error.to_string())
+        })?;
+    let mut header = [0_u8; 100];
+    file.read_exact(&mut header).map_err(|error| {
+        refused(
+            code::BACKUP_INVALID,
+            "the backup database header is truncated or unreadable",
+        )
+        .with("cause", error.to_string())
+    })?;
+    if &header[..16] != b"SQLite format 3\0" || header[18..20] != [1, 1] {
+        return Err(refused(
+            code::BACKUP_INVALID,
+            "the backup database must use rollback journal mode (DELETE)",
+        ));
+    }
+    Ok(())
+}
+
 fn verify_in(
     backup_dir: &Path,
     tenant_id: &str,
@@ -459,6 +511,7 @@ fn verify_in(
         )
         .with("backup_tenant_id", manifest.tenant_id.clone()));
     }
+    reject_sqlite_sidecars(&directory)?;
     let digest = |stage: &str| {
         digest_file(&directory, DATABASE_FILE).map_err(|error| {
             unavailable("the backup database could not be read", &error).with("stage", stage)
@@ -472,13 +525,34 @@ fn verify_in(
         )
         .with("database_sha256", sha256));
     }
+    require_rollback_journal_header(&directory)?;
+    let database_uri = crate::audit::workload::owned_broker_identity::immutable_uri(
+        &directory.path().join(DATABASE_FILE),
+    )
+    .map_err(|error| unavailable("the backup database URI is not usable", &error))?;
     let db = Connection::open_with_flags(
-        directory.path().join(DATABASE_FILE),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        database_uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|error| unavailable("the backup database could not be opened", &error))?;
-    db.execute_batch("PRAGMA trusted_schema=OFF")
+    db.busy_timeout(Duration::ZERO)
         .map_err(|error| unavailable("the backup database could not be configured", &error))?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
+        .map_err(|error| unavailable("the backup database could not be configured", &error))?;
+    let journal_mode: String = db
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(|error| {
+            unavailable("the backup database journal mode could not be read", &error)
+        })?;
+    if !journal_mode.eq_ignore_ascii_case("delete") {
+        return Err(refused(
+            code::BACKUP_INVALID,
+            "the backup database must use rollback journal mode (DELETE)",
+        )
+        .with("journal_mode", journal_mode));
+    }
     let proven =
         prove_copy(&db, tenant_id).map_err(|error| match super::failure::refusal(&error) {
             Some(failure) => failure.clone(),
@@ -486,6 +560,7 @@ fn verify_in(
                 .with("cause", format!("{error:#}")),
         })?;
     drop(db);
+    reject_sqlite_sidecars(&directory)?;
     let bound = Heads {
         store_format: manifest.store_format,
         head_seq: manifest.head_seq,
@@ -532,4 +607,214 @@ fn verify_in(
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod c06_tests {
+    use super::*;
+    use crate::{audit::AuditCapacityPolicyV1, redaction::Redactor};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn c06_verify_refuses_wal_shm_and_journal_sidecars_and_wal_header() {
+        let tmp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let live_path = tmp.path().join("live.sqlite");
+        let installation_id = uuid::Uuid::new_v4();
+        let desc = Store::create_fresh_owned_tenant(
+            &live_path,
+            "tenant-a",
+            installation_id,
+            Redactor::new(vec![]),
+            10_000,
+            AuditCapacityPolicyV1::resolved(10_000),
+        )
+        .unwrap();
+        let root_dir = Directory::open_existing(tmp.path()).unwrap();
+        let control_file = root_dir
+            .persistent_create("control.json", b"synthetic control")
+            .unwrap();
+        let config_files = vec![crate::human_authority::HumanConfigurationFileV1 {
+            kind: crate::human_authority::HumanConfigurationFileKindV1::ControlConfiguration,
+            storage_binding: crate::human_authority::startup::observe_human_storage_binding(
+                control_file.path(),
+            )
+            .unwrap(),
+        }];
+        let mut closure = crate::human_authority::HumanAuthorityClosureV1 {
+            version: 1,
+            installation_id,
+            closure_id: uuid::Uuid::new_v4(),
+            closure_revision: 1,
+            closure_digest: String::new(),
+            sources: vec![desc.clone()],
+            mysql_sources: Vec::new(),
+            configuration: crate::human_authority::HumanAuthorityConfigurationV1 {
+                control_config_revision: 1,
+                public_config_digest: "ab".repeat(32),
+                oidc: None,
+                files: config_files,
+            },
+            supported_storage_profile:
+                crate::human_authority::HumanStorageProfileV1::LocalPosixFlockV1,
+        };
+        closure.closure_digest = closure.compute_digest().unwrap();
+        let manifest_file = root_dir
+            .persistent_create("manifest.json", &serde_json::to_vec(&closure).unwrap())
+            .unwrap();
+        let cap = AuditCapacityPolicyV1::resolved(10_000);
+        let opts = crate::human_authority::startup::HumanOwnedSourceOptions::TenantStore {
+            redactor: Redactor::new(vec![]),
+            max_events: 10_000,
+            workload: crate::audit::WorkloadAuditPolicyV1::resolved(10_000, &cap),
+            capacity: cap,
+            retention: Default::default(),
+        };
+        let bundle = crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite(
+            crate::human_authority::startup::HumanOwnedStartupRequest {
+                manifest: manifest_file,
+                configuration: crate::human_authority::HumanSourcesConfigurationV1::new(
+                    closure.sources,
+                    closure.configuration,
+                    vec![(
+                        crate::human_authority::HumanConfigurationFileKindV1::ControlConfiguration,
+                        control_file,
+                    )],
+                )
+                .unwrap(),
+                sources: std::collections::BTreeMap::from([(desc.source_id, opts)]),
+            },
+        )
+        .unwrap();
+        let store = &bundle.stores[&desc.source_id];
+        let token = bundle.owner.source_token(desc.source_id).unwrap();
+        {
+            let db = store.db.lock().unwrap();
+            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+                .unwrap();
+        }
+        {
+            let epoch = bundle.owner.try_write_epoch().unwrap();
+            store
+                .mutate_identity_scoped(
+                    &epoch,
+                    &token,
+                    &crate::identity::IdentityMutationV1 {
+                        version: 1,
+                        operation_id: uuid::Uuid::new_v4().to_string(),
+                        actor: crate::identity::PrincipalRefV1::trusted_control(
+                            installation_id,
+                            crate::identity::TrustedControlComponentV1::Installer,
+                        ),
+                        change: crate::identity::IdentityChangeV1::Account {
+                            expected_revision: 0,
+                            account: crate::identity::HumanAccountV1 {
+                                version: 1,
+                                principal: crate::identity::PrincipalRefV1::HumanLocal {
+                                    installation_id: installation_id.to_string(),
+                                    account_id: uuid::Uuid::new_v4().to_string(),
+                                },
+                                display_name: "WAL Only Account".into(),
+                                revision: 1,
+                                active: true,
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        let wal_head = {
+            let db = store.db.lock().unwrap();
+            audit_head(&db).unwrap()
+        };
+        let wal_file = tmp.path().join("live.sqlite-wal");
+        assert!(wal_file.exists() && std::fs::metadata(&wal_file).unwrap().len() > 0);
+        let backup_dir = tmp.path().join("backup-wal");
+        std::fs::create_dir(&backup_dir).unwrap();
+        std::fs::set_permissions(&backup_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let copy_db = backup_dir.join(DATABASE_FILE);
+        let copy_wal = backup_dir.join("tenant.sqlite-wal");
+        std::fs::copy(&live_path, &copy_db).unwrap();
+        std::fs::copy(&wal_file, &copy_wal).unwrap();
+        let db_bytes = std::fs::read(&copy_db).unwrap();
+        let db_sha256 = hex::encode(Sha256::digest(&db_bytes));
+        let manifest = AuditBackupManifestV1 {
+            format: BACKUP_FORMAT.into(),
+            tenant_id: "tenant-a".into(),
+            installation_id: installation_id.to_string(),
+            source_id: desc.source_id.to_string(),
+            store_format: 15,
+            created_at: format_time(Utc::now()),
+            head_seq: wal_head.0,
+            head_hash: wal_head.1,
+            stored_events: wal_head.0,
+            archived_through_seq: 0,
+            retention_segments: 0,
+            database_file: DATABASE_FILE.into(),
+            database_bytes: db_bytes.len() as u64,
+            database_sha256: db_sha256,
+        };
+        let manifest_path = backup_dir.join(MANIFEST_FILE);
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&copy_db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&copy_wal, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Unhashed -wal sidecar must be refused with backup_invalid.
+        let with_wal = verify_audit_backup(&backup_dir, "tenant-a").unwrap();
+        assert_eq!(with_wal.verdict, "refused");
+        assert_eq!(
+            with_wal.failure.as_ref().map(|f| f.code),
+            Some(code::BACKUP_INVALID)
+        );
+
+        // Even after removing -wal, a WAL-headered tenant.sqlite (bytes 18..20 == [2, 2]) is refused.
+        std::fs::remove_file(&copy_wal).unwrap();
+        let wal_header_only = verify_audit_backup(&backup_dir, "tenant-a").unwrap();
+        assert_eq!(wal_header_only.verdict, "refused");
+        assert_eq!(
+            wal_header_only.failure.as_ref().map(|f| f.code),
+            Some(code::BACKUP_INVALID)
+        );
+
+        // Also verify a genuine DELETE-mode backup refuses any injected -shm or -journal sidecar.
+        let clean_dir = tmp.path().join("backup-clean");
+        let epochs = OwnedEpochs {
+            owner: &bundle.owner,
+            source: &token,
+        };
+        store
+            .create_audit_backup_scoped(&epochs, &clean_dir)
+            .unwrap();
+        assert_eq!(
+            verify_audit_backup(&clean_dir, "tenant-a").unwrap().verdict,
+            "verified"
+        );
+        for sidecar in [
+            "tenant.sqlite-wal",
+            "tenant.sqlite-shm",
+            "tenant.sqlite-journal",
+        ] {
+            let path = clean_dir.join(sidecar);
+            std::fs::write(&path, b"sidecar").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let report = verify_audit_backup(&clean_dir, "tenant-a").unwrap();
+            assert_eq!(report.verdict, "refused", "expected refusal for {sidecar}");
+            assert_eq!(
+                report.failure.as_ref().map(|f| f.code),
+                Some(code::BACKUP_INVALID)
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(
+            verify_audit_backup(&clean_dir, "tenant-a").unwrap().verdict,
+            "verified"
+        );
+    }
 }

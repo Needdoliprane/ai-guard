@@ -603,6 +603,7 @@ impl Store {
                 policy_snapshot: policy,
             }
         } else {
+            conflict(!effects::has_any_effects(&tx, reservation_id)?)?;
             Basis::RecoverBeforeEffect {
                 action: if close.is_some() {
                     RecoveryAction::CloseReserved

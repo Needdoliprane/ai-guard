@@ -654,3 +654,251 @@ fn generation_of(
 ) -> anyhow::Result<crate::audit::HumanDiscoveryGeneration> {
     store.modern_discovery_generation(access)
 }
+
+/// C11 + C12 regression on native owned Store15:
+/// 1. Once an effect is recorded, `owned_confirm_kubernetes_session` and
+///    `owned_close_kubernetes_session_before_effect` both fail closed (`Conflict`).
+/// 2. An `Uncertain` Create step can be resolved via
+///    `owned_resolve_kubernetes_session_uncertain_create`, allowing settlement
+///    to release quota and restore quiescence on reopen.
+/// 3. A 0-step owned reservation can be closed via
+///    `owned_close_kubernetes_session_before_effect` even while inactive after
+///    restart, releasing quota and restoring quiescence.
+/// 4. Revoking a broker with a 0-step owned Kubernetes session reservation
+///    settles it automatically via `owned_broker_revoke` /
+///    `owned_settle_revoked_reservations`, releasing quota and restoring quiescence.
+#[test]
+fn c11_c12_owned_effects_block_confirm_uncertain_create_resolves_and_zero_step_closes_and_revokes()
+-> anyhow::Result<()> {
+    use crate::broker_registry::BrokerRevocationV1;
+    use crate::control::kubernetes_session::effects::{
+        KubernetesSessionEffectActionV2 as Action, KubernetesSessionEffectOutcomeV2,
+        KubernetesSessionEffectRequestV2, KubernetesSessionEffectResultV2,
+        KubernetesSessionEffectSubjectV2 as Subject, KubernetesSessionSettlementV2,
+        KubernetesSessionUncertainResolutionKindV2, KubernetesSessionUncertainResolutionV2,
+    };
+    use crate::runtime::kubernetes::{
+        session_claim::{KubernetesSessionClaimRequestV2, KubernetesSessionStorageRequestV2},
+        session_pod::{SessionPodPurposeV2, effectful_request_bytes},
+    };
+
+    let native = Native::create()?;
+    let source = native.descriptor.source_id;
+    let bundle = native.open()?;
+    bundle.activate_native_execution_outcomes()?;
+    let broker = enroll(&bundle, source)?;
+    let quota = QuotaPolicyV1 {
+        max_active_workers: 1,
+        ..Default::default()
+    };
+
+    // --- Case 1: C11 + C12 Uncertain Create ---
+    let (intent1, policy1) = intent(
+        native.descriptor.installation_id,
+        native.descriptor.durable_namespace_id,
+        &broker,
+    )?;
+    let eff_policy1 = effect_policy(&intent1);
+    online(&bundle, source, |store, scope| {
+        store.owned_reserve_kubernetes_session(scope, &intent1, &policy1, &quota)
+    })?;
+    let storage = KubernetesSessionStorageRequestV2 {
+        version: 1,
+        storage_class_name: "ai-guard-rwop".into(),
+        capacity_mib: 1024,
+    };
+    let claim_digest = KubernetesSessionClaimRequestV2::render(&intent1, &storage)?
+        .target()
+        .request_sha256()
+        .to_owned();
+    let workspace = KubernetesSessionEffectRequestV2 {
+        storage: Some(storage),
+        ..effect(
+            &intent1,
+            1,
+            Subject::WorkspaceClaim,
+            Action::Create,
+            claim_digest,
+        )?
+    };
+    applied(&bundle, source, &workspace, &eff_policy1)?;
+
+    // Claim Pod Create and record Uncertain.
+    let (_, pod_digest) = effectful_request_bytes(&intent1, SessionPodPurposeV2::Session)?;
+    let pod_req = effect(&intent1, 2, Subject::SessionPod, Action::Create, pod_digest)?;
+    let pod_ack = online(&bundle, source, |store, scope| {
+        store.owned_claim_kubernetes_session_effect(scope, &pod_req, Some(&eff_policy1))
+    })?;
+    let uncertain_op_id = Uuid::new_v4().to_string();
+    let uncertain_state = online(&bundle, source, |store, scope| {
+        store.owned_record_kubernetes_session_effect_result(
+            scope,
+            &KubernetesSessionEffectResultV2 {
+                version: 1,
+                operation_id: uncertain_op_id.clone(),
+                reservation_id: intent1.reservation_id().into(),
+                step: 2,
+                claim_operation_id: pod_ack.request.operation_id.clone(),
+                request_sha256: pod_ack.request.request_sha256.clone(),
+                outcome: KubernetesSessionEffectOutcomeV2::Uncertain { http_status: None },
+                observed_at: "2026-11-21T19:00:05.000Z".into(),
+            },
+        )
+    })?;
+    assert_eq!(uncertain_state.unresolved_uncertain_steps, 1);
+
+    // C11: Both confirm_before_effect and CloseBeforeEffect MUST be refused!
+    let confirm_err = online(&bundle, source, |store, scope| {
+        store.owned_confirm_kubernetes_session(
+            scope,
+            intent1.reservation_id(),
+            &intent1.input_hash(TENANT)?,
+        )
+    })
+    .expect_err("owned_confirm_kubernetes_session must refuse after effects");
+    assert_eq!(failure(&confirm_err), Some(Failure::Conflict));
+    let close1_err = online(&bundle, source, |store, scope| {
+        store.owned_close_kubernetes_session_before_effect(
+            scope,
+            &KubernetesSessionReservationCloseV2 {
+                version: 2,
+                operation_id: Uuid::new_v4().to_string(),
+                reservation_id: intent1.reservation_id().into(),
+                reservation_input_hash: intent1.input_hash(TENANT)?,
+                expected_revision: 1,
+                reason: KubernetesSessionReservationCloseReasonV2::PreparationAbandoned,
+            },
+        )
+    })
+    .expect_err("owned_close_kubernetes_session_before_effect must refuse after effects");
+    assert_eq!(failure(&close1_err), Some(Failure::Conflict));
+
+    // C12 Case 1: Settlement refused until Uncertain Create is resolved; then succeeds.
+    let settle1_err = online(&bundle, source, |store, scope| {
+        store.owned_settle_kubernetes_session(
+            scope,
+            &KubernetesSessionSettlementV2 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                reservation_id: intent1.reservation_id().into(),
+                reservation_input_hash: intent1.input_hash(TENANT)?,
+                expected_last_step: 2,
+            },
+        )
+    })
+    .expect_err("settlement must refuse while uncertain step is unresolved");
+    assert_eq!(failure(&settle1_err), Some(Failure::Conflict));
+
+    let resolved = online(&bundle, source, |store, scope| {
+        store.owned_resolve_kubernetes_session_uncertain_create(
+            scope,
+            &KubernetesSessionUncertainResolutionV2 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                reservation_id: intent1.reservation_id().into(),
+                step: 2,
+                uncertain_result_operation_id: uncertain_op_id,
+                resolution: KubernetesSessionUncertainResolutionKindV2::ObservedAbsent,
+                observed_at: "2026-11-21T19:01:00.000Z".into(),
+            },
+        )
+    })?;
+    assert_eq!(resolved.unresolved_uncertain_steps, 0);
+
+    let settled1 = online(&bundle, source, |store, scope| {
+        store.owned_settle_kubernetes_session(
+            scope,
+            &KubernetesSessionSettlementV2 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                reservation_id: intent1.reservation_id().into(),
+                reservation_input_hash: intent1.input_hash(TENANT)?,
+                expected_last_step: 2,
+            },
+        )
+    })?;
+    assert!(settled1.settled);
+
+    // Reopen restores quiescence and activates cleanly.
+    drop(bundle);
+    let bundle = native.open()?;
+    assert!(matches!(
+        bundle.activate_native_execution_outcomes()?.remove(&source),
+        Some(Ok(NativeActivationOutcomeV1::Activated { .. }))
+    ));
+
+    // --- Case 2A: 0-step owned reservation closed via owned_close_kubernetes_session_before_effect ---
+    let (intent2, policy2) = intent(
+        native.descriptor.installation_id,
+        native.descriptor.durable_namespace_id,
+        &broker,
+    )?;
+    online(&bundle, source, |store, scope| {
+        store.owned_reserve_kubernetes_session(scope, &intent2, &policy2, &quota)
+    })?;
+    drop(bundle);
+    let bundle = native.open()?;
+    assert_eq!(
+        bundle.activate_native_execution_outcomes()?.remove(&source),
+        Some(Ok(NativeActivationOutcomeV1::NotQuiescent))
+    );
+    let closed2 = online(&bundle, source, |store, scope| {
+        store.owned_close_kubernetes_session_before_effect(
+            scope,
+            &KubernetesSessionReservationCloseV2 {
+                version: 2,
+                operation_id: Uuid::new_v4().to_string(),
+                reservation_id: intent2.reservation_id().into(),
+                reservation_input_hash: intent2.input_hash(TENANT)?,
+                expected_revision: 1,
+                reason: KubernetesSessionReservationCloseReasonV2::PreparationAbandoned,
+            },
+        )
+    })?;
+    assert_eq!(
+        closed2.snapshot.state.state,
+        KubernetesSessionReservationStateV2::ClosedBeforeEffect
+    );
+    assert!(!closed2.snapshot.state.quota_held);
+    drop(bundle);
+    let bundle = native.open()?;
+    assert!(matches!(
+        bundle.activate_native_execution_outcomes()?.remove(&source),
+        Some(Ok(NativeActivationOutcomeV1::Activated { .. }))
+    ));
+
+    // --- Case 2B: 0-step owned reservation settled automatically on broker revocation ---
+    let (intent3, policy3) = intent(
+        native.descriptor.installation_id,
+        native.descriptor.durable_namespace_id,
+        &broker,
+    )?;
+    online(&bundle, source, |store, scope| {
+        store.owned_reserve_kubernetes_session(scope, &intent3, &policy3, &quota)
+    })?;
+    let outcome = {
+        let token = bundle.owner.source_token(source)?;
+        let store = &bundle.stores[&source];
+        let epoch = bundle.owner.try_write_epoch()?;
+        store.owned_broker_revoke(
+            &epoch,
+            &token,
+            &BrokerRevocationV1 {
+                version: 1,
+                operation_id: Uuid::new_v4().to_string(),
+                broker_id: broker.broker_id.to_string(),
+                expected_revision: 1,
+            },
+        )?
+    };
+    assert_eq!(outcome.settlement, Ok(1));
+
+    // Reopen validates revocation-close replay AND activates cleanly!
+    drop(bundle);
+    let bundle = native.open()?;
+    assert!(matches!(
+        bundle.activate_native_execution_outcomes()?.remove(&source),
+        Some(Ok(NativeActivationOutcomeV1::Activated { .. }))
+    ));
+    Ok(())
+}

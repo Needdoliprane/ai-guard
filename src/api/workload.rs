@@ -168,7 +168,7 @@ fn resolve_sync(state: &GatewayState, token: &str) -> ApiResult<(usize, Authenti
         let tenant = state.tenants.get(source).ok_or_else(ambiguous)?;
         let identity = state
             .io_scope
-            .with_store(tenant, store_io::Lane::Read, true, |store| {
+            .with_store(tenant, store_io::Lane::ControlAuth, true, |store| {
                 owned.authenticate_worker(source, store, token)
             })??
             .ok_or_else(unauthorized)?;
@@ -249,7 +249,7 @@ fn resolve_sync(state: &GatewayState, token: &str) -> ApiResult<(usize, Authenti
         .io_scope
         .with_store(
             &state.tenants[source],
-            store_io::Lane::Read,
+            store_io::Lane::ControlAuth,
             true,
             |store| store.local_credential_binding(&digest),
         )?
@@ -262,7 +262,7 @@ fn resolve_sync(state: &GatewayState, token: &str) -> ApiResult<(usize, Authenti
         .io_scope
         .with_store(
             &state.tenants[source],
-            store_io::Lane::Read,
+            store_io::Lane::ControlAuth,
             true,
             |store| store.authenticate_workload_token(token),
         )?
@@ -289,7 +289,7 @@ impl Proof {
         store_io::run(
             Arc::clone(&state.io),
             None,
-            store_io::Lane::Read,
+            store_io::Lane::ControlAuth,
             false,
             move || {
                 let (source, identity) = resolve_sync(&state, &token)?;
@@ -321,7 +321,7 @@ impl Proof {
         let shared = Arc::clone(&self.state.io);
         store_io::run(shared, None, lane, false, move || {
             let mut scope = store_io::Scope::default();
-            scope.hold(&tenant, store_io::Lane::Read, true)?;
+            scope.hold(&tenant, store_io::Lane::ControlAuth, true)?;
             let state = self.state.scoped(Arc::new(scope));
             let (source, current) = resolve_sync(&state, &self.token)?;
             if source != self.source || !same_identity(&self.identity, &current) {

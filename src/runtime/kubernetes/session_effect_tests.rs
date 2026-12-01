@@ -25,17 +25,39 @@ use std::{
 
 const TOKEN: &str = "public-session-effect-loopback-fixture-token-000000000000";
 const CHANGED_NAMESPACE_UID: &str = "44444444-4444-4444-8444-444444444444";
+const POLICY_UID: &str = "abababab-abab-4bab-8bab-abababababab";
 const CREATE: &str = "/api/v1/namespaces/tenant-a/pods?fieldValidation=Strict";
+const NETPOL: &str = "GET /apis/networking.k8s.io/v1/namespaces/tenant-a/networkpolicies";
 const ANCHORS: [&str; 2] = [
     "GET /api/v1/namespaces/kube-system",
     "GET /api/v1/namespaces/tenant-a",
 ];
+
+fn default_network_policies() -> Value {
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicyList",
+        "items": [{
+            "metadata": {
+                "name": "ai-guard-default-deny",
+                "namespace": "tenant-a",
+                "uid": POLICY_UID,
+                "resourceVersion": "12"
+            },
+            "spec": {
+                "podSelector": {},
+                "policyTypes": ["Ingress", "Egress"]
+            }
+        }]
+    })
+}
 
 struct Case {
     peer: SessionTestPeer,
     rendered: Rendered,
     runtime: KubernetesRuntime,
     namespace_uid: Arc<Mutex<String>>,
+    policies: Arc<Mutex<Value>>,
 }
 impl Case {
     /// Real reservation and journal for the peer's endpoint and trust.
@@ -56,11 +78,25 @@ impl Case {
         let namespace_uid = Arc::new(Mutex::new(
             rendered.intent.authority().namespace_uid.clone(),
         ));
+        let policies = Arc::new(Mutex::new(default_network_policies()));
         Self {
             peer,
             rendered,
             runtime,
             namespace_uid,
+            policies,
+        }
+    }
+    fn admission(&self) -> KubernetesSessionAdmissionV2 {
+        KubernetesSessionAdmissionV2 {
+            version: 1,
+            authority_fingerprint: self.fingerprint(),
+            namespace_uid: self.rendered.intent.authority().namespace_uid.clone(),
+            network_policy_name: "ai-guard-default-deny".into(),
+            network_policy_uid: POLICY_UID.into(),
+            network_policy_resource_version: "12".into(),
+            storage_class_name: "ai-guard-rwop".into(),
+            csi_driver: "hostpath.csi.k8s.io".into(),
         }
     }
     fn fingerprint(&self) -> String {
@@ -95,6 +131,7 @@ impl Case {
             .cluster_namespace_uid
             .clone();
         let namespace_uid = self.namespace_uid.clone();
+        let policies = self.policies.clone();
         let pod_path = self.pod_path();
         self.peer.respond(move |request: &PeerRequest| {
             if request.method() != "GET" {
@@ -104,6 +141,9 @@ impl Case {
                 "/api/v1/namespaces/kube-system" => namespace_reply("kube-system", &cluster_uid),
                 "/api/v1/namespaces/tenant-a" => {
                     namespace_reply("tenant-a", &namespace_uid.lock().unwrap())
+                }
+                "/apis/networking.k8s.io/v1/namespaces/tenant-a/networkpolicies" => {
+                    PeerReply::json(200, &policies.lock().unwrap())
                 }
                 target if target == pod_path => pod
                     .as_ref()
@@ -437,6 +477,7 @@ async fn release_patch_carries_uid_rv_and_gate_tests_from_the_exact_observation(
             false,
         ),
     ];
+    let admission = case.admission();
     for (reply, expected, rechecked) in cases {
         let start = case.peer.requests().len();
         let mut reply = Some(reply);
@@ -448,6 +489,7 @@ async fn release_patch_carries_uid_rv_and_gate_tests_from_the_exact_observation(
             .release_session_gate(
                 &instance,
                 &observed,
+                &admission,
                 case.guard(SessionEffectKindV2::ReleaseGate, &digest),
                 &AtomicBool::new(false),
             )
@@ -455,17 +497,17 @@ async fn release_patch_carries_uid_rv_and_gate_tests_from_the_exact_observation(
             .unwrap();
         assert_eq!(outcome, expected);
         let seen = case.requests_since(start);
-        let mut expected_lines = vec![ANCHORS[0], ANCHORS[1], patch.as_str()];
+        let mut expected_lines = vec![ANCHORS[0], ANCHORS[1], NETPOL, patch.as_str()];
         if rechecked {
             expected_lines.extend(ANCHORS);
         }
         assert_eq!(lines(&seen), expected_lines, "{expected:?}");
-        assert_eq!(seen[2].body(), body.as_bytes());
+        assert_eq!(seen[3].body(), body.as_bytes());
         assert_eq!(
-            seen[2].header("content-type"),
+            seen[3].header("content-type"),
             Some("application/json-patch+json")
         );
-        let ops: Value = serde_json::from_slice(seen[2].body()).unwrap();
+        let ops: Value = serde_json::from_slice(seen[3].body()).unwrap();
         assert_eq!(
             ops,
             json!([
@@ -491,6 +533,7 @@ async fn release_patch_carries_uid_rv_and_gate_tests_from_the_exact_observation(
             .release_session_gate(
                 &instance,
                 &observed,
+                &admission,
                 case.guard(SessionEffectKindV2::ReleaseGate, &stale),
                 &AtomicBool::new(false),
             )
@@ -498,7 +541,10 @@ async fn release_patch_carries_uid_rv_and_gate_tests_from_the_exact_observation(
             .err(),
         Some(KubernetesSessionRuntimeError::EffectRefusedBeforeSend)
     );
-    assert_eq!(lines(&case.requests_since(start)), ANCHORS);
+    assert_eq!(
+        lines(&case.requests_since(start)),
+        vec![ANCHORS[0], ANCHORS[1], NETPOL]
+    );
     // Only a Held observation can be released; nothing is sent otherwise.
     for (pod, expected) in [
         (
@@ -522,6 +568,7 @@ async fn release_patch_carries_uid_rv_and_gate_tests_from_the_exact_observation(
                 .release_session_gate(
                     &instance,
                     &other,
+                    &admission,
                     case.guard(SessionEffectKindV2::ReleaseGate, &digest),
                     &AtomicBool::new(false),
                 )
@@ -862,6 +909,7 @@ async fn refused_guard_cancellation_or_changed_anchor_sends_zero_effect_requests
     case.respond(Some(held.clone()), |_: &PeerRequest| status(200));
 
     // Release and delete: the same refusals for the exact instance.
+    let admission = case.admission();
     let cancelled = AtomicBool::new(true);
     for (guard, flag) in [
         (
@@ -875,7 +923,7 @@ async fn refused_guard_cancellation_or_changed_anchor_sends_zero_effect_requests
     ] {
         assert_eq!(
             case.runtime
-                .release_session_gate(&instance, &observed, guard, flag)
+                .release_session_gate(&instance, &observed, &admission, guard, flag)
                 .await
                 .err(),
             refused
@@ -913,6 +961,7 @@ async fn refused_guard_cancellation_or_changed_anchor_sends_zero_effect_requests
             .release_session_gate(
                 &instance,
                 &observed,
+                &admission,
                 case.guard(SessionEffectKindV2::ReleaseGate, &release_digest),
                 &not_cancelled,
             )
@@ -1297,4 +1346,43 @@ async fn finalizer_release_is_allowed_for_a_deleted_pod_that_was_never_released(
         Some(KubernetesSessionRuntimeError::EffectRefusedBeforeSend)
     );
     assert_eq!(case.effect_count(), before);
+}
+
+#[tokio::test]
+async fn release_session_gate_refuses_when_network_policy_resource_version_drifts() {
+    let case = Case::new().await;
+    let instance = case.created().await;
+    let mut held = admitted(&case.rendered.request);
+    held["metadata"]["resourceVersion"] = json!("44");
+    let observed = case.observe(&instance, &held).await;
+    let patch_target = format!("{}?fieldValidation=Strict", case.pod_path());
+    let body = release_body("44");
+    let digest = effect_request_sha256(
+        SessionEffectKindV2::ReleaseGate,
+        &case.fingerprint(),
+        "PATCH",
+        &patch_target,
+        body.as_bytes(),
+    );
+    let admission = case.admission();
+    case.policies.lock().unwrap()["items"][0]["metadata"]["resourceVersion"] = json!("13");
+    case.respond(Some(held.clone()), |_: &PeerRequest| status(200));
+    let before = case.effect_count();
+    let err = case
+        .runtime
+        .release_session_gate(
+            &instance,
+            &observed,
+            &admission,
+            case.guard(SessionEffectKindV2::ReleaseGate, &digest),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, KubernetesSessionRuntimeError::NetworkPolicyChanged);
+    assert_eq!(
+        case.effect_count(),
+        before,
+        "PATCH must not be sent on NetworkPolicy drift"
+    );
 }

@@ -47,13 +47,13 @@ pub(super) async fn session_stop(
     if state.owned_human.is_none() {
         return Err(crate::api::human_sources::unavailable());
     }
+    let (mut parts, body) = request.into_parts();
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
     let Path(session) = path.map_err(|_| invalid_session_stop_request())?;
     let session_id = crate::control::session_control::canonical_uuid(&session)
         .ok()
         .filter(|id| !id.is_nil())
         .ok_or_else(invalid_session_stop_request)?;
-    let (mut parts, body) = request.into_parts();
-    let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
     let headers = parts.headers.clone();
     let (_, stop) = delegated_change_body::<SessionStopRequestV1>(
         Request::from_parts(parts, body),
@@ -64,8 +64,8 @@ pub(super) async fn session_stop(
     stop.validate()
         .map_err(|_| invalid_session_stop_request())?;
     let selected = headers.clone();
-    run_human(&state, &proof, Some(&headers), move |state, proof| {
-        let (_, tenant, scope) = selected_context(&state, &proof, &selected)?;
+    run_human_writer(&state, &proof, Some(&headers), move |state, proof| {
+        let (context, tenant, scope) = selected_context_for_writer(&state, &proof, &selected)?;
         let store = tenant.store.sqlite_api()?;
         let owned = state
             .owned_human
@@ -74,7 +74,9 @@ pub(super) async fn session_stop(
         let HumanProofSource::Local(source) = proof.source else {
             return Err(crate::api::human_sources::unavailable());
         };
-        let receipt = owned.session_stop(source, store, &scope, session_id, &stop)?;
+        let receipt = owned.session_stop(source, store, &scope, session_id, &stop, &|| {
+            session_still_authorized(&state, &proof, &context)
+        })?;
         Ok(Json(receipt))
     })
     .await

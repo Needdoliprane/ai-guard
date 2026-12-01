@@ -582,3 +582,63 @@ fn invalid_limits_and_sqlite_integer_overflow_refuse_before_storage() {
     );
     assert!(EgressPolicySelectorV1::session("../other-session").is_err());
 }
+
+#[test]
+fn c02_cross_organization_admin_cannot_inspect_replace_or_revoke_session_egress_policy() {
+    let fixture = Fixture::new(EgressStoreLimitsV1::default());
+    fixture
+        .install(&fixture.replace(
+            EgressPolicySelectorV1::Tenant,
+            0,
+            0,
+            &["api.example.test:443"],
+        ))
+        .unwrap();
+    let org_b_session = EgressPolicySelectorV1::session(&uuid::Uuid::new_v4().to_string()).unwrap();
+    fixture.create_session_in_org(&org_b_session, "org-b");
+    let org_b_admin = fixture.create_org_admin_scope("org-b");
+
+    // Org-A admin (fixture's operator in "synthetic-org") cannot inspect Org-B's session.
+    let inspect_err = fixture.inspect(org_b_session.clone()).unwrap_err();
+    assert_eq!(
+        inspect_err.downcast_ref::<EgressStoreFailure>(),
+        Some(&EgressStoreFailure::Permission)
+    );
+
+    // Org-A admin cannot replace Org-B's session policy.
+    let replace_req = fixture.replace(org_b_session.clone(), 0, 0, &["api.example.test:443"]);
+    let replace_err = fixture.install(&replace_req).unwrap_err();
+    assert_eq!(
+        replace_err.downcast_ref::<EgressStoreFailure>(),
+        Some(&EgressStoreFailure::Permission)
+    );
+
+    // Same-org Org-B admin CAN inspect and replace Org-B's session policy.
+    let org_b_inspect = fixture
+        .inspect_as(&org_b_admin, org_b_session.clone())
+        .unwrap();
+    assert_eq!(
+        org_b_inspect.session_resource(),
+        crate::control::egress_policy::EgressPolicyObservedSessionResourceV1::Active
+    );
+    let installed = fixture.install_as(&org_b_admin, &replace_req).unwrap();
+    assert_eq!(installed.state(), EgressPolicyStateV1::Active);
+
+    // Org-A admin STILL cannot inspect or revoke Org-B's active session policy.
+    let inspect_after_err = fixture.inspect(org_b_session.clone()).unwrap_err();
+    assert_eq!(
+        inspect_after_err.downcast_ref::<EgressStoreFailure>(),
+        Some(&EgressStoreFailure::Permission)
+    );
+    let revoke_req =
+        EgressRevokePolicyV1::new(uuid::Uuid::new_v4(), org_b_session.clone(), 1, 1).unwrap();
+    let revoke_err = fixture.revoke(&revoke_req).unwrap_err();
+    assert_eq!(
+        revoke_err.downcast_ref::<EgressStoreFailure>(),
+        Some(&EgressStoreFailure::Permission)
+    );
+
+    // Same-org Org-B admin CAN revoke Org-B's session policy.
+    let revoked = fixture.revoke_as(&org_b_admin, &revoke_req).unwrap();
+    assert_eq!(revoked.state(), EgressPolicyStateV1::RevokeRequested);
+}

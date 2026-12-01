@@ -7,6 +7,8 @@ use crate::broker::relay_owner::journal::{
 };
 use tokio::{sync::Mutex, task::JoinHandle};
 
+const PENDING_JOIN_BUDGET: Duration = Duration::from_millis(250);
+
 struct IoBudget {
     tenant: Arc<Semaphore>,
     global: Arc<Semaphore>,
@@ -112,17 +114,20 @@ impl IoOwner {
         command: IoCommand,
         reservation: Arc<Reservation>,
     ) -> Result<IoReply, ControlError> {
-        if let Ok(state) = self.state.try_lock() {
-            if state.poisoned {
-                return Err(ControlError::Persistence);
-            }
-            if state.pending.is_some() {
-                return Err(ControlError::NeedsReconciliation);
+        {
+            if let Ok(mut state) = self.state.try_lock() {
+                if state.poisoned {
+                    return Err(ControlError::Persistence);
+                }
+                if state.pending.is_some() {
+                    Self::join_orphaned(&mut state).await?;
+                }
             }
         }
         // Admission bounds queued AND running segments before waiting on the
         // tenant journal mutex. A cancelled prior wait leaves a pending handle
-        // that must be explicitly joined, never an overlapping writer.
+        // that is joined within a short bounded budget before admitting the
+        // next caller, never an overlapping writer.
         let tenant = self
             .budget
             .tenant
@@ -140,7 +145,7 @@ impl IoOwner {
             return Err(ControlError::Persistence);
         }
         if state.pending.is_some() {
-            return Err(ControlError::NeedsReconciliation);
+            Self::join_orphaned(&mut state).await?;
         }
         let mut outbox = state
             .ready
@@ -252,6 +257,27 @@ impl IoOwner {
             Self::join(&mut state).await.map(|_| ())
         } else {
             Ok(())
+        }
+    }
+
+    async fn join_orphaned(state: &mut IoState) -> Result<(), ControlError> {
+        let pending = state
+            .pending
+            .as_mut()
+            .ok_or(ControlError::NeedsReconciliation)?;
+        match tokio::time::timeout(PENDING_JOIN_BUDGET, pending).await {
+            Ok(Ok((outbox, channels, _))) => {
+                state.pending.take();
+                state.ready = Some(outbox);
+                state.channels = channels;
+                Ok(())
+            }
+            Ok(Err(_)) => {
+                state.pending.take();
+                state.poisoned = true;
+                Err(ControlError::NeedsReconciliation)
+            }
+            Err(_) => Err(ControlError::NeedsReconciliation),
         }
     }
 

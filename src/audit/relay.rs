@@ -439,9 +439,13 @@ const INBOX_SQL: &str = "SELECT accepted_event_seq,metadata_json,body FROM relay
 
 /// Why a relay fact is written. Chosen by trusted methods, never by a request field.
 #[derive(Clone, Copy)]
-enum Origin<'a> {
-    /// The authenticated caller's own operation.
+pub(in crate::audit) enum Origin<'a> {
+    /// The authenticated caller's own operation (trusted runner or worker).
     Request,
+    /// Owned broker relay operation (`owned_relay_grant`, `owned_relay_revoke`,
+    /// `owned_relay_prune`): bounded below `control_reserve + identity_reserve`
+    /// so an enrolled broker cannot drain operator control or revocation reserves.
+    OwnedBroker,
     /// Bounded release of an expired body inside an authorized send:
     /// `trigger` is that send's operation and `worker` its verified sender.
     AutomaticPrune { trigger: &'a str, worker: &'a str },
@@ -503,6 +507,10 @@ impl Store {
                 },
                 clock,
             )?
+        } else if matches!(origin, Origin::OwnedBroker) {
+            // Broker-initiated owned relay grant/revoke/prune must never draw on
+            // control_reserve or identity_reserve.
+            self.append_authorized_ordinary_in_transaction(tx, event, payload, clock)?
         } else if record.action == "revoke_grant" {
             // This action is chosen by the trusted runner method, never a worker DTO.
             self.append_authorized_identity_in_transaction(tx, event, payload, clock)?
@@ -582,6 +590,7 @@ impl Store {
         tx: &CheckedTransaction<'_>,
         clock: &super::workload::AuthorizedControlTimeV1,
         input: &RelayGrantV1,
+        origin: Origin<'_>,
     ) -> anyhow::Result<RelayReceiptV1> {
         request(input.version, &input.operation_id)?;
         uuid(&input.grant_id)?;
@@ -602,7 +611,7 @@ impl Store {
         }
         conflict(grant(tx, &input.grant_id)?.is_none())?;
         let record = grant_record_at(input, expires, now, hash)?;
-        self.persist_relay(tx, &record, None, clock, Origin::Request)
+        self.persist_relay(tx, &record, None, clock, origin)
     }
     fn relay_grant_with_access(
         &self,
@@ -629,7 +638,7 @@ impl Store {
         };
         require_relay(&tx)?;
         let clock = super::workload::capture_control_time(&tx)?;
-        let result = self.relay_grant_in(&tx, &clock, input)?;
+        let result = self.relay_grant_in(&tx, &clock, input, Origin::Request)?;
         self.commit_authorized(tx, &clock)?;
         Ok(result)
     }
@@ -650,6 +659,7 @@ impl Store {
         tx: &CheckedTransaction<'_>,
         clock: &super::workload::AuthorizedControlTimeV1,
         input: &RelayRevokeV1,
+        origin: Origin<'_>,
     ) -> anyhow::Result<RelayReceiptV1> {
         request(input.version, &input.operation_id)?;
         uuid(&input.grant_id)?;
@@ -659,6 +669,9 @@ impl Store {
             return Ok(receipt);
         }
         let mut value = grant(tx, &input.grant_id)?.ok_or(RelayFailure::NotFound)?;
+        if value.revoked {
+            return Err(RelayFailure::Conflict.into());
+        }
         value.revoked = true;
         let record = Record {
             version: 1,
@@ -668,7 +681,7 @@ impl Store {
             actor: None,
             resource: Resource::Grant(value),
         };
-        self.persist_relay(tx, &record, None, clock, Origin::Request)
+        self.persist_relay(tx, &record, None, clock, origin)
     }
     fn relay_revoke_with_access(
         &self,
@@ -689,7 +702,7 @@ impl Store {
         };
         require_relay(&tx)?;
         let clock = super::workload::capture_control_time(&tx)?;
-        let result = self.relay_revoke_in(&tx, &clock, input)?;
+        let result = self.relay_revoke_in(&tx, &clock, input, Origin::Request)?;
         self.commit_authorized(tx, &clock)?;
         Ok(result)
     }
@@ -1070,6 +1083,7 @@ impl Store {
         tx: &CheckedTransaction<'_>,
         clock: &super::workload::AuthorizedControlTimeV1,
         input: &RelayPruneV1,
+        origin: Origin<'_>,
     ) -> anyhow::Result<RelayReceiptV1> {
         request(input.version, &input.operation_id)?;
         uuid(&input.message_id)?;
@@ -1080,6 +1094,9 @@ impl Store {
         }
         let now = clock.at();
         let mut value = message(tx, &input.message_id)?.ok_or(RelayFailure::NotFound)?;
+        if value.body_pruned {
+            return Err(RelayFailure::Conflict.into());
+        }
         if timestamp(&value.expires_at)? > now {
             return Err(RelayFailure::Forbidden.into());
         }
@@ -1092,7 +1109,7 @@ impl Store {
             actor: None,
             resource: Resource::Message(value),
         };
-        self.persist_relay(tx, &record, None, clock, Origin::Request)
+        self.persist_relay(tx, &record, None, clock, origin)
     }
     fn relay_prune_with_access(
         &self,
@@ -1113,7 +1130,7 @@ impl Store {
         };
         require_relay(&tx)?;
         let clock = super::workload::capture_control_time(&tx)?;
-        let result = self.relay_prune_in(&tx, &clock, input)?;
+        let result = self.relay_prune_in(&tx, &clock, input, Origin::Request)?;
         self.commit_authorized(tx, &clock)?;
         Ok(result)
     }

@@ -36,11 +36,12 @@ impl RelayRegistry {
         if worker.state != WorkerStateV1::Terminal || worker.quota_held {
             return Err(RelayOwnerError::Scope);
         }
+        let key = (job.scope().tenant_id().to_owned(), job.operation_id());
         let entry = self
             .entries
             .lock()
             .map_err(|_| RelayOwnerError::Unavailable)?
-            .get(&(job.scope().tenant_id().into(), job.operation_id()))
+            .get(&key)
             .cloned();
         let Some(entry) = entry else {
             return Ok(());
@@ -61,11 +62,15 @@ impl RelayRegistry {
         }
         let mut saved = entry.retained.lock().await;
         if entry.no_channel.load(Ordering::SeqCst) {
+            drop(saved);
+            self.retire_and_evict_entry(&key, &entry)?;
             return Ok(());
         }
         if saved.is_none() {
             *saved = self.reload_retained_history(&entry).await?;
             if saved.is_none() {
+                drop(saved);
+                self.retire_and_evict_entry(&key, &entry)?;
                 return Ok(());
             }
         }
@@ -125,6 +130,42 @@ impl RelayRegistry {
         self.retire_confirmed_terminal(&entry, retained, worker, terminal_request, terminal_result)
             .await?;
         saved.take();
+        drop(saved);
+        self.retire_and_evict_entry(&key, &entry)?;
+        Ok(())
+    }
+
+    pub(super) fn cache_closed_status(
+        &self,
+        key: (String, Uuid),
+        canonical_scope: Vec<u8>,
+        status: RelayStatusV1,
+    ) {
+        if let Ok(mut closed) = self.closed_statuses.lock() {
+            closed.retain(|(existing_key, _, _)| existing_key != &key);
+            while closed.len() >= MAX_CLOSED_STATUSES {
+                closed.pop_front();
+            }
+            closed.push_back((key, canonical_scope, status));
+        }
+    }
+
+    fn retire_and_evict_entry(&self, key: &(String, Uuid), entry: &Arc<Entry>) -> Result<()> {
+        entry.release_worker_literal();
+        let status = self.status_for_entry(&entry.source.scope, key.1, Some(entry))?;
+        let canonical_scope = crate::broker::journal::canonical(&entry.source.scope)
+            .map_err(|_| RelayOwnerError::Scope)?;
+        self.cache_closed_status(key.clone(), canonical_scope, status);
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| RelayOwnerError::Unavailable)?;
+        if entries
+            .get(key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, entry))
+        {
+            entries.remove(key);
+        }
         Ok(())
     }
 
@@ -198,21 +239,47 @@ impl RelayRegistry {
     }
 
     pub(crate) fn status(&self, scope: &JournalScopeV1, job: Uuid) -> Result<RelayStatusV1> {
-        let configured = self.configured.contains_key(scope.profile_id());
+        let key = (scope.tenant_id().to_owned(), job);
         let entry = self
             .entries
             .lock()
             .map_err(|_| RelayOwnerError::Unavailable)?
-            .get(&(scope.tenant_id().into(), job))
+            .get(&key)
             .cloned();
-        if let Some(entry) = entry.as_ref()
+        if let Some(entry) = entry.as_ref() {
+            return self.status_for_entry(scope, job, Some(entry));
+        }
+        if let Some((stored_scope, stored_status)) = self
+            .closed_statuses
+            .lock()
+            .map_err(|_| RelayOwnerError::Unavailable)?
+            .iter()
+            .rev()
+            .find(|(existing_key, _, _)| existing_key == &key)
+            .map(|(_, stored_scope, status)| (stored_scope.clone(), status.clone()))
+        {
+            if crate::broker::journal::canonical(scope).ok().as_ref() != Some(&stored_scope) {
+                return Err(RelayOwnerError::Scope);
+            }
+            return Ok(stored_status);
+        }
+        self.status_for_entry(scope, job, None)
+    }
+
+    pub(super) fn status_for_entry(
+        &self,
+        scope: &JournalScopeV1,
+        job: Uuid,
+        entry: Option<&Arc<Entry>>,
+    ) -> Result<RelayStatusV1> {
+        let configured = self.configured.contains_key(scope.profile_id());
+        if let Some(entry) = entry
             && crate::broker::journal::canonical(&entry.source.scope).ok()
                 != crate::broker::journal::canonical(scope).ok()
         {
             return Err(RelayOwnerError::Scope);
         }
         let fact = entry
-            .as_ref()
             .map(|entry| {
                 entry
                     .view
@@ -223,7 +290,6 @@ impl RelayRegistry {
             .transpose()?
             .flatten();
         let error = entry
-            .as_ref()
             .map(|entry| {
                 entry
                     .error
@@ -239,9 +305,7 @@ impl RelayRegistry {
                     .filter(|fact| pending_retirement(fact))
                     .map(|_| RelayOwnerError::Unknown)
             });
-        let no_channel = entry
-            .as_ref()
-            .is_some_and(|entry| entry.no_channel.load(Ordering::SeqCst));
+        let no_channel = entry.is_some_and(|entry| entry.no_channel.load(Ordering::SeqCst));
         Ok(RelayStatusV1 {
             version: 1,
             operation_id: job,
@@ -268,7 +332,7 @@ impl RelayRegistry {
                     .as_ref()
                     .map(|admission| admission.channel_id.clone())
             }),
-            endpoint: entry.as_ref().map(|entry| endpoint(&entry.source.worker)),
+            endpoint: entry.map(|entry| endpoint(&entry.source.worker)),
             epoch: fact
                 .as_ref()
                 .and_then(|fact| fact.admission.as_ref().map(|admission| admission.epoch)),

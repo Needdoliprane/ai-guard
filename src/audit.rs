@@ -1922,7 +1922,7 @@ impl Store {
         ) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                if storage::disk_full(&error) {
+                if storage::disk_full(&error) || review_access::admission_refusal(&error, scoped) {
                     fail_uncommitted_discarding_validation(&mut tx, &error);
                 } else {
                     record_failure(&mut tx.lease, &error);
@@ -2017,6 +2017,25 @@ impl Store {
             event,
             payload,
             capacity::Class::ControlWrite,
+            clock,
+            chrono::Utc::now(),
+        )
+    }
+    /// Authorized write bounded below `control_reserve + identity_reserve`
+    /// (`Class::OrdinaryWrite`), protecting STOP and revocation reserves from
+    /// user-triggered personal session writes or broker execution floods.
+    fn append_authorized_ordinary_in_transaction(
+        &self,
+        tx: &Transaction<'_>,
+        event: Event,
+        payload: String,
+        clock: &workload::AuthorizedControlTimeV1,
+    ) -> anyhow::Result<StoredEvent> {
+        self.append_with_authorized_capacity_class_at(
+            tx,
+            event,
+            payload,
+            capacity::Class::OrdinaryWrite,
             clock,
             chrono::Utc::now(),
         )
@@ -2331,7 +2350,9 @@ impl Store {
             Ok(())
         })();
         if let Err(error) = mutation {
-            if storage::disk_full(&error) {
+            if review_access::admission_refusal(&error, true) {
+                // Transient SQLITE_BUSY/LOCKED rolls back cleanly when tx drops.
+            } else if storage::disk_full(&error) {
                 self.suspend_for_disk_full();
             } else {
                 self.unhealthy.store(true, Ordering::Release);

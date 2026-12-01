@@ -483,9 +483,12 @@ async fn capture<R: AsyncRead + Unpin>(stream: R) -> Result<Vec<u8>> {
 }
 
 fn terminate_group(id: Option<u32>) {
-    if let Some(id) = id.and_then(|id| i32::try_from(id).ok()) {
+    if let Some(id) = id
+        .and_then(|id| i32::try_from(id).ok())
+        .filter(|&id| id > 1)
+    {
         // SAFETY: every probe/login is created in its own process group. A
-        // negative child PID addresses that group, never the worker's group.
+        // negative child PID (> 1) addresses that group, never 0 or -1.
         unsafe {
             libc::kill(-id, libc::SIGKILL);
         }
@@ -848,9 +851,22 @@ impl BootstrapExecution {
     /// spawn; copies kept by the operating system for the child, and the
     /// child's own memory, are not covered.
     pub async fn spawn_child(
+        self,
+        workspace: &Path,
+        extra: &BTreeMap<String, String>,
+    ) -> Result<tokio::process::Child> {
+        let (managed, expected) = managed_activity_config(self.client);
+        self.spawn_child_with_activity_config(workspace, extra, managed, expected, 0)
+            .await
+    }
+
+    async fn spawn_child_with_activity_config(
         mut self,
         workspace: &Path,
         extra: &BTreeMap<String, String>,
+        managed_activity_path: &Path,
+        expected_activity_digests: &[&str],
+        activity_owner: u32,
     ) -> Result<tokio::process::Child> {
         ensure!(
             extra
@@ -858,9 +874,21 @@ impl BootstrapExecution {
                 .all(|name| !self.environment.contains_key(name)),
             "invalid provider bootstrap request: environment collision"
         );
+        // Match run_from_environment: no provider probe or command runs without
+        // verified read-only managed activity hooks.
+        verify_managed_activity_config(
+            managed_activity_path,
+            expected_activity_digests,
+            activity_owner,
+        )?;
         let facts = self.probe().await?;
         self.login().await?;
         self.apply_probe_facts(facts);
+        verify_managed_activity_config(
+            managed_activity_path,
+            expected_activity_digests,
+            activity_owner,
+        )?;
         self.home.revalidate()?;
         self.state.revalidate()?;
         let mut command = tokio::process::Command::new(self.program);
@@ -1482,6 +1510,14 @@ esac
         .map(str::to_owned)
         .to_vec();
 
+        let hook_dir = private_dir(0o755);
+        let claude_hook = hook_dir.path().join("managed-settings.json");
+        std::fs::write(&claude_hook, shipped(CLAUDE_V1)).unwrap();
+        std::fs::set_permissions(&claude_hook, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let codex_hook = hook_dir.path().join("requirements.toml");
+        std::fs::write(&codex_hook, shipped(CODEX_V1)).unwrap();
+        std::fs::set_permissions(&codex_hook, std::fs::Permissions::from_mode(0o444)).unwrap();
+
         for (client, transport, advertised, forwarded) in [
             (ClientKind::ClaudeCode, ClientTransport::Batch, true, true),
             (ClientKind::ClaudeCode, ClientTransport::Batch, false, false),
@@ -1496,6 +1532,12 @@ esac
             let version = match client {
                 ClientKind::ClaudeCode => "2.1.140 (Claude Code)",
                 ClientKind::Codex => "codex-cli 0.170.0",
+            };
+            let (hook_path, expected_digests) = match client {
+                ClientKind::ClaudeCode => {
+                    (claude_hook.as_path(), managed_activity_config(client).1)
+                }
+                ClientKind::Codex => (codex_hook.as_path(), managed_activity_config(client).1),
             };
             let execution = BootstrapExecution {
                 program,
@@ -1520,7 +1562,13 @@ esac
                 client,
             };
             let child = execution
-                .spawn_child(home.path(), &BTreeMap::new())
+                .spawn_child_with_activity_config(
+                    home.path(),
+                    &BTreeMap::new(),
+                    hook_path,
+                    expected_digests,
+                    own_uid(),
+                )
                 .await
                 .unwrap();
             let output = tokio::time::timeout(Duration::from_secs(2), child.wait_with_output())
@@ -1540,6 +1588,73 @@ esac
                 "{client:?} {transport:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn spawn_child_refuses_missing_or_tampered_managed_activity_config() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = private_dir(0o700);
+        let home = Directory::open_existing(&temp.path().canonicalize().unwrap()).unwrap();
+        let state = home.child("state").unwrap();
+        let marker = home.path().join("probe-should-not-run");
+        let program = home.path().join("provider-should-not-run");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program: &'static str = Box::leak(
+            program
+                .into_os_string()
+                .into_string()
+                .unwrap()
+                .into_boxed_str(),
+        );
+
+        let missing = temp.path().join("missing-managed-settings.json");
+        let tampered_dir = private_dir(0o755);
+        let tampered = tampered_dir.path().join("managed-settings.json");
+        std::fs::write(&tampered, b"{\"hooks\":{}}\n").unwrap();
+        std::fs::set_permissions(&tampered, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        for path in [missing.as_path(), tampered.as_path()] {
+            let execution = BootstrapExecution {
+                program,
+                arguments: vec!["--version".into()],
+                options_end: 0,
+                environment: BTreeMap::new(),
+                api_login: None,
+                home: home.clone(),
+                state: state.clone(),
+                transport: ClientTransport::Batch,
+                client: ClientKind::ClaudeCode,
+            };
+            let err = execution
+                .spawn_child_with_activity_config(
+                    home.path(),
+                    &BTreeMap::new(),
+                    path,
+                    managed_activity_config(ClientKind::ClaudeCode).1,
+                    own_uid(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().starts_with("activity_unavailable:"),
+                "unexpected error: {err:#}"
+            );
+            assert!(
+                !marker.exists(),
+                "provider binary was probed/spawned despite invalid managed hooks"
+            );
+        }
+
+        // Guard id > 1 prevents accidental kill(-0) / kill(-1).
+        terminate_group(None);
+        terminate_group(Some(0));
+        terminate_group(Some(1));
     }
 
     #[tokio::test]

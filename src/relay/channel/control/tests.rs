@@ -1031,3 +1031,49 @@ fn corrupt_or_partial_namespace_is_preserved_and_never_repaired() {
     assert!(Outbox::open(&root, &context.scope, &context.secrets).is_err());
     assert!(directory.path().join(partial).is_dir());
 }
+
+#[tokio::test]
+async fn cancelled_worker_pending_io_is_reaped_without_poisoning_sibling_worker() {
+    let (_temporary, root) = private_root();
+    let context = FixtureContext::new("http://127.0.0.1:9", PROOF, endpoint());
+    let outbox = Outbox::create(&root, &context.scope, &context.secrets).unwrap();
+    let role = Arc::new(RoleLease::acquire(&root).unwrap());
+    let tenant_slots = Arc::new(Semaphore::new(4));
+    let global_slots = Arc::new(Semaphore::new(16));
+    let io = IoOwner::fixture(
+        outbox,
+        context.binding.clone(),
+        context.client.clone(),
+        context.secrets.clone(),
+        role,
+        tenant_slots.clone(),
+        global_slots.clone(),
+    );
+
+    // Worker A enters IoOwner::run, is paused, then cancelled (simulating
+    // worker deadline expiration, shutdown, or while_active abort).
+    let (started, ready) = oneshot::channel();
+    let (release, finish) = std::sync::mpsc::channel();
+    io.pause_next(started, finish);
+    let memory = ByteBudget {
+        tenant: context.memory_tenant.clone(),
+        global: context.memory_global.clone(),
+    };
+    let io_a = io.clone();
+    let res_a = Arc::new(memory.reserve().unwrap());
+    let worker_a = tokio::spawn(async move { io_a.run(IoCommand::Check, res_a).await });
+    ready.await.unwrap();
+    worker_a.abort();
+    assert!(worker_a.await.unwrap_err().is_cancelled());
+
+    // Worker A's fast local blocking task completes shortly after cancellation.
+    release.send(()).unwrap();
+
+    // Sibling Worker B on the same tenant shares `io` and must cleanly reap
+    // Worker A's pending handle instead of failing with NeedsReconciliation.
+    let res_b = Arc::new(memory.reserve().unwrap());
+    let reply = io.run(IoCommand::Check, res_b).await;
+    assert_eq!(reply, Ok(IoReply::Unit));
+    assert_eq!(tenant_slots.available_permits(), 4);
+    assert_eq!(global_slots.available_permits(), 16);
+}

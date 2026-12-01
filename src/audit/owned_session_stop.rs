@@ -239,6 +239,7 @@ impl Store {
                 receipt.session_id == session_id && receipt.launch_operation_id == launch,
                 "retained session stop differs from its session"
             );
+            still_authorized(&tx)?;
             receipt.replayed = true;
             return Ok((receipt, None));
         }

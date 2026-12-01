@@ -236,15 +236,31 @@ impl AttemptRequest {
         }
     }
 }
+/// Bounded catch-up channel depth so concurrent overflow submissions are not
+/// immediately discarded after a single queued target.
+const RECOVERY_ATTEMPT_QUEUE_BOUND: usize = 64;
+/// Bounded table of not-yet-due overflowed live targets retained until their
+/// deadline expires or a durable Cancel supersedes them.
+const MAX_DEFERRED_ATTEMPTS: usize = 256;
+
+struct DeferredAttempt {
+    request: Arc<AttemptRequest>,
+    last_ns: Option<u128>,
+}
+
 struct AttemptState {
     sender: SyncSender<Arc<AttemptRequest>>,
     // Keep queued snapshots under the same upper owner after native panic or
     // return. A closure-local Receiver would drop this real queue on unwind.
     receiver: Mutex<mpsc::Receiver<Arc<AttemptRequest>>>,
+    // Retain not-yet-due non-cancelled live targets under the same owner so
+    // deadline enforcement survives overflow and unwind without silent drop.
+    deferred: Mutex<BTreeMap<String, DeferredAttempt>>,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     ready: AtomicBool,
     stopping: AtomicBool,
     outstanding: AtomicU64,
+    overflow_drops: AtomicU64,
     normal_idle_exit: AtomicBool,
     idle_joined: AtomicBool,
     native_failed: Option<Arc<AtomicBool>>,
@@ -264,6 +280,128 @@ struct AttemptState {
     before_attempt_pause: AtomicBool,
     #[cfg(test)]
     native_panic: Mutex<Option<Arc<()>>>,
+}
+
+fn take_due_deferred(
+    worker: &AttemptState,
+    clock: Option<&NativeHostClock>,
+) -> Option<(Arc<AttemptRequest>, Option<u128>)> {
+    let mut deferred = worker.deferred.lock().ok()?;
+    let mut due_key = None;
+    for (key, entry) in deferred.iter_mut() {
+        if entry.request.forced_stop()
+            || stop_due(entry.request.registration(), clock, &mut entry.last_ns)
+        {
+            due_key = Some(key.clone());
+            break;
+        }
+    }
+    let key = due_key?;
+    deferred
+        .remove(&key)
+        .map(|entry| (entry.request, entry.last_ns))
+}
+
+fn execute_or_defer_attempt(
+    worker: &AttemptState,
+    runtime: &tokio::runtime::Runtime,
+    clock: Option<&NativeHostClock>,
+    request: Arc<AttemptRequest>,
+    mut last_ns: Option<u128>,
+    from_deferred: bool,
+) -> bool {
+    // Keep the full exact request/Cancel while all runtime IO
+    // is pending. The control cache retains its original proof.
+    let Ok(mut current) = worker.current.lock() else {
+        return false;
+    };
+    *current = Some(Arc::clone(&request));
+    drop(current);
+    #[cfg(test)]
+    {
+        while worker.before_attempt_pause.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(payload) = worker.native_panic.lock().unwrap().take() {
+            std::panic::panic_any(payload);
+        }
+    }
+    let registration = request.registration();
+    let due = from_deferred || request.forced_stop() || stop_due(registration, clock, &mut last_ns);
+    if !due {
+        if let Ok(mut current) = worker.current.lock() {
+            *current = None;
+        }
+        let arm_id = registration.arm_id().to_owned();
+        if let Ok(mut deferred) = worker.deferred.lock() {
+            if let Some(existing) = deferred.get_mut(&arm_id) {
+                *existing = DeferredAttempt { request, last_ns };
+                worker.outstanding.fetch_sub(1, Ordering::SeqCst);
+            } else if deferred.len() < MAX_DEFERRED_ATTEMPTS {
+                deferred.insert(arm_id, DeferredAttempt { request, last_ns });
+            } else {
+                worker.overflow_drops.fetch_add(1, Ordering::SeqCst);
+                eprintln!(
+                    "broker enforcer: recovery deferred deadline table full; dropping arm {arm_id}"
+                );
+                worker.outstanding.fetch_sub(1, Ordering::SeqCst);
+            }
+        } else {
+            worker.outstanding.fetch_sub(1, Ordering::SeqCst);
+        }
+        return true;
+    }
+    if !from_deferred
+        && let Ok(mut deferred) = worker.deferred.lock()
+        && deferred.remove(registration.arm_id()).is_some()
+    {
+        worker.outstanding.fetch_sub(1, Ordering::SeqCst);
+    }
+    let target = CauseTarget::retained(
+        registration.arm_id(),
+        request.digest(),
+        Arc::clone(&request),
+    );
+    let failed = match worker.cause_history.execute(
+        runtime,
+        target.clone(),
+        crate::runtime::ManagedRuntime::reopen_native(registration.authority.clone()),
+    ) {
+        Some(managed) => match worker.cause_history.execute(
+            runtime,
+            target.clone(),
+            managed
+                .value
+                .stop_snapshot_owned_native(&registration.owned),
+        ) {
+            Some(settled) => {
+                worker
+                    .cause_history
+                    .observed_stop(target.clone(), settled.value.observation);
+                if let Some(cause) = settled.value.kill_failure {
+                    worker
+                        .cause_history
+                        .returned(target.clone(), cause, settled.proof);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        },
+        None => true,
+    };
+    worker.attempts.fetch_add(1, Ordering::SeqCst);
+    if failed {
+        worker.failures.fetch_add(1, Ordering::SeqCst);
+    }
+    // This is reached only after the real runtime future has
+    // returned/collected. It releases an attempt, not an Arm.
+    if let Ok(mut current) = worker.current.lock() {
+        *current = None;
+    }
+    worker.outstanding.fetch_sub(1, Ordering::SeqCst);
+    true
 }
 impl RecoveryAttemptOwner {
     pub(super) fn failure_facts(&self) -> super::super::native_stop_failure::FailureFacts {
@@ -302,14 +440,17 @@ impl RecoveryAttemptOwner {
         clock: Option<Arc<NativeHostClock>>,
         owners: Option<&crate::broker::enforcer::server::lifetime::NativeOwners>,
     ) -> EnforcerResult<Self> {
-        let (sender, receiver) = mpsc::sync_channel::<Arc<AttemptRequest>>(1);
+        let (sender, receiver) =
+            mpsc::sync_channel::<Arc<AttemptRequest>>(RECOVERY_ATTEMPT_QUEUE_BOUND);
         let state = Arc::new(AttemptState {
             sender,
             receiver: Mutex::new(receiver),
+            deferred: Mutex::new(BTreeMap::new()),
             handle: Mutex::new(None),
             ready: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             outstanding: AtomicU64::new(0),
+            overflow_drops: AtomicU64::new(0),
             normal_idle_exit: AtomicBool::new(false),
             idle_joined: AtomicBool::new(false),
             native_failed: owners.map(|owner| owner.failure_latch()),
@@ -365,97 +506,60 @@ impl RecoveryAttemptOwner {
                     loop {
                         if worker.stopping.load(Ordering::SeqCst)
                             && worker.outstanding.load(Ordering::SeqCst) == 0
+                            && worker
+                                .deferred
+                                .lock()
+                                .is_ok_and(|deferred| deferred.is_empty())
                         {
                             break;
                         }
-                        let request = match worker
+                        let next = match worker
                             .receiver
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .recv_timeout(Duration::from_millis(25))
                         {
-                            Ok(request) => request,
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Ok(request) => Some((request, None, false)),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                take_due_deferred(&worker, clock.as_deref())
+                                    .map(|(request, last_ns)| (request, last_ns, true))
+                            }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         };
-                        // Keep the full exact request/Cancel while all runtime IO
-                        // is pending. The control cache retains its original proof.
-                        let Ok(mut current) = worker.current.lock() else {
+                        let Some((request, initial_last_ns, from_deferred)) = next else {
+                            continue;
+                        };
+                        if !execute_or_defer_attempt(
+                            &worker,
+                            &runtime,
+                            clock.as_deref(),
+                            request,
+                            initial_last_ns,
+                            from_deferred,
+                        ) {
                             return;
-                        };
-                        *current = Some(Arc::clone(&request));
-                        drop(current);
-                        #[cfg(test)]
+                        }
+                        while let Some((due_request, due_last_ns)) =
+                            take_due_deferred(&worker, clock.as_deref())
                         {
-                            while worker.before_attempt_pause.load(Ordering::SeqCst) {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
-                            if let Some(payload) = worker.native_panic.lock().unwrap().take() {
-                                std::panic::panic_any(payload);
-                            }
-                        }
-                        let mut last_ns = None;
-                        let registration = request.registration();
-                        let due = request.forced_stop()
-                            || stop_due(registration, clock.as_deref(), &mut last_ns);
-                        let target = CauseTarget::retained(
-                            registration.arm_id(),
-                            request.digest(),
-                            Arc::clone(&request),
-                        );
-                        let failed = if due {
-                            match worker.cause_history.execute(
+                            if !execute_or_defer_attempt(
+                                &worker,
                                 &runtime,
-                                target.clone(),
-                                crate::runtime::ManagedRuntime::reopen_native(
-                                    registration.authority.clone(),
-                                ),
+                                clock.as_deref(),
+                                due_request,
+                                due_last_ns,
+                                true,
                             ) {
-                                Some(managed) => {
-                                    match worker.cause_history.execute(
-                                        &runtime,
-                                        target.clone(),
-                                        managed
-                                            .value
-                                            .stop_snapshot_owned_native(&registration.owned),
-                                    ) {
-                                        Some(settled) => {
-                                            worker.cause_history.observed_stop(
-                                                target.clone(),
-                                                settled.value.observation,
-                                            );
-                                            if let Some(cause) = settled.value.kill_failure {
-                                                worker.cause_history.returned(
-                                                    target.clone(),
-                                                    cause,
-                                                    settled.proof,
-                                                );
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        }
-                                        None => true,
-                                    }
-                                }
-                                None => true,
+                                return;
                             }
-                        } else {
-                            false
-                        };
-                        worker.attempts.fetch_add(1, Ordering::SeqCst);
-                        if failed {
-                            worker.failures.fetch_add(1, Ordering::SeqCst);
                         }
-                        // This is reached only after the real runtime future has
-                        // returned/collected. It releases an attempt, not an Arm.
-                        if let Ok(mut current) = worker.current.lock() {
-                            *current = None;
-                        }
-                        worker.outstanding.fetch_sub(1, Ordering::SeqCst);
                     }
                     if worker.stopping.load(Ordering::SeqCst)
                         && worker.outstanding.load(Ordering::SeqCst) == 0
+                        && worker
+                            .deferred
+                            .lock()
+                            .is_ok_and(|deferred| deferred.is_empty())
                     {
                         worker.normal_idle_exit.store(true, Ordering::SeqCst);
                     }
@@ -520,6 +624,7 @@ impl RecoveryAttemptOwner {
             self.0.outstanding.fetch_sub(1, Ordering::SeqCst);
             return Err(EnforcerError::Unavailable);
         }
+        let arm_id = request.registration().arm_id().to_owned();
         let result = self
             .0
             .sender
@@ -527,17 +632,34 @@ impl RecoveryAttemptOwner {
             .map_err(|_| EnforcerError::Capacity);
         if result.is_err() {
             self.0.outstanding.fetch_sub(1, Ordering::SeqCst);
+            self.0.overflow_drops.fetch_add(1, Ordering::SeqCst);
+            eprintln!(
+                "broker enforcer: recovery catch-up queue saturated; overflowed arm {arm_id}"
+            );
         }
         result
     }
     pub(in crate::broker::enforcer) fn reserve_legacy_idle_shutdown(&self) -> EnforcerResult<()> {
         if !matches!(self.0._lease, AttemptLease::Legacy { .. })
             || self.0.outstanding.load(Ordering::SeqCst) != 0
+            || !self
+                .0
+                .deferred
+                .lock()
+                .map_err(|_| EnforcerError::Unhealthy)?
+                .is_empty()
         {
             return Err(EnforcerError::NotIdle);
         }
         self.0.stopping.store(true, Ordering::SeqCst);
-        if self.0.outstanding.load(Ordering::SeqCst) != 0 {
+        if self.0.outstanding.load(Ordering::SeqCst) != 0
+            || !self
+                .0
+                .deferred
+                .lock()
+                .map_err(|_| EnforcerError::Unhealthy)?
+                .is_empty()
+        {
             return Err(EnforcerError::NotIdle);
         }
         Ok(())
@@ -570,6 +692,12 @@ impl RecoveryAttemptOwner {
                 .lock()
                 .map_err(|_| EnforcerError::Unhealthy)?
                 .is_some()
+            || !self
+                .0
+                .deferred
+                .lock()
+                .map_err(|_| EnforcerError::Unhealthy)?
+                .is_empty()
         {
             return Err(EnforcerError::NotIdle);
         }
@@ -628,8 +756,25 @@ impl RecoveryAttemptOwner {
             && self.0.normal_idle_exit.load(Ordering::SeqCst)
             && self.0.outstanding.load(Ordering::SeqCst) == 0
             && self.0.current.lock().is_ok_and(|current| current.is_none())
+            && self
+                .0
+                .deferred
+                .lock()
+                .is_ok_and(|deferred| deferred.is_empty())
             && self.0.handle.lock().is_ok_and(|handle| handle.is_none())
             && !self.0.cause_history.facts().uncollected_io
+    }
+    #[cfg(test)]
+    pub(in crate::broker::enforcer) fn deferred_count(&self) -> usize {
+        self.0
+            .deferred
+            .lock()
+            .map(|deferred| deferred.len())
+            .unwrap_or(0)
+    }
+    #[cfg(test)]
+    pub(in crate::broker::enforcer) fn overflow_drops(&self) -> u64 {
+        self.0.overflow_drops.load(Ordering::SeqCst)
     }
     #[cfg(test)]
     pub(in crate::broker::enforcer) fn fixture_pause_attempt(&self, pause: bool) {

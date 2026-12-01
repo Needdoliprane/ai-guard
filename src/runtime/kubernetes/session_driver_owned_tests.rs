@@ -42,6 +42,26 @@ use std::{
 use uuid::Uuid;
 
 const PEER_TOKEN: &str = "public-owned-session-driver-peer-token-0000000000000";
+const POLICY_UID: &str = "abababab-abab-4bab-8bab-abababababab";
+
+fn default_network_policies() -> Value {
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicyList",
+        "items": [{
+            "metadata": {
+                "name": "ai-guard-default-deny",
+                "namespace": "tenant-a",
+                "uid": POLICY_UID,
+                "resourceVersion": "12"
+            },
+            "spec": {
+                "podSelector": {},
+                "policyTypes": ["Ingress", "Egress"]
+            }
+        }]
+    })
+}
 
 fn failed(error: impl std::fmt::Debug) -> anyhow::Error {
     anyhow::anyhow!("{error:?}")
@@ -51,11 +71,21 @@ type AttachAnswer = Box<dyn FnOnce(&PeerRequest) -> PeerReply + Send>;
 
 /// What the peer serves, as the test advances it: the Pod at its name and
 /// the queued answers of the attach target, with every attach request seen.
-#[derive(Default)]
 struct World {
     pod: Option<Value>,
+    policies: Value,
     attaches: VecDeque<AttachAnswer>,
     attach_requests: usize,
+}
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            pod: None,
+            policies: default_network_policies(),
+            attaches: VecDeque::new(),
+            attach_requests: 0,
+        }
+    }
 }
 
 /// One confirmed reservation of the owned gateway, its local journal and
@@ -174,6 +204,9 @@ async fn prepare() -> anyhow::Result<Prepared> {
                 ("GET", "/api/v1/namespaces/tenant-a") => {
                     namespace_reply("tenant-a", fixture::NAMESPACE_UID)
                 }
+                ("GET", "/apis/networking.k8s.io/v1/namespaces/tenant-a/networkpolicies") => {
+                    PeerReply::json(200, &world.policies)
+                }
                 ("GET", target) if target == pod_path => world
                     .pod
                     .clone()
@@ -231,6 +264,19 @@ async fn prepare() -> anyhow::Result<Prepared> {
     })
 }
 
+fn admission_for_prepared(prepared: &Prepared) -> KubernetesSessionAdmissionV2 {
+    KubernetesSessionAdmissionV2 {
+        version: 1,
+        authority_fingerprint: prepared.runtime.binding().fingerprint(),
+        namespace_uid: fixture::NAMESPACE_UID.into(),
+        network_policy_name: "ai-guard-default-deny".into(),
+        network_policy_uid: POLICY_UID.into(),
+        network_policy_resource_version: "12".into(),
+        storage_class_name: "ai-guard-rwop".into(),
+        csi_driver: "hostpath.csi.k8s.io".into(),
+    }
+}
+
 fn deadline() -> KubernetesSessionDeadlineArmV2 {
     KubernetesSessionDeadlineArmV2 {
         version: 1,
@@ -265,8 +311,9 @@ async fn owned_driver_creates_and_releases_one_pod_then_settles_its_observed_end
         .map_err(failed)?;
     assert_eq!(prepared.effects(), ["POST"]);
     prepared.set_pod(held.clone());
+    let admission = admission_for_prepared(&prepared);
     driver
-        .release_pod(Subject::SessionPod, &instance, &deadline())
+        .release_pod(Subject::SessionPod, &instance, &admission, &deadline())
         .await
         .map_err(failed)?;
     assert_eq!(prepared.effects(), ["POST", "PATCH"]);
@@ -400,8 +447,9 @@ async fn owned_driver_attaches_once_carries_one_start_frame_then_settles_the_sam
         .await
         .map_err(failed)?;
     prepared.set_pod(held.clone());
+    let admission = admission_for_prepared(&prepared);
     driver
-        .release_pod(Subject::SessionPod, &instance, &deadline())
+        .release_pod(Subject::SessionPod, &instance, &admission, &deadline())
         .await
         .map_err(failed)?;
     assert_eq!(prepared.effects(), ["POST", "PATCH"]);
@@ -666,5 +714,45 @@ async fn owned_driver_attaches_once_carries_one_start_frame_then_settles_the_sam
     assert_eq!(client.settle(&settle).await?, settled);
     assert_eq!(durable(database)?, after);
     assert_eq!(prepared.attach_requests(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_pod_refuses_when_network_policy_drifts_before_gate_release() -> anyhow::Result<()>
+{
+    let prepared = prepare().await?;
+    let (client, intent) = (&prepared.served.client, &prepared.served.intent);
+    let (request, held) = (&prepared.request, &prepared.held);
+    let mut driver = SessionDriverV2::open(
+        &prepared.runtime,
+        client,
+        intent.clone(),
+        TENANT,
+        Prepared::waits(),
+    )
+    .await
+    .map_err(failed)?;
+    let instance = driver
+        .create_pod(Subject::SessionPod, request)
+        .await
+        .map_err(failed)?;
+    assert_eq!(prepared.effects(), ["POST"]);
+    prepared.set_pod(held.clone());
+    // Mutate the namespace's NetworkPolicy list so the default-deny policy is removed.
+    prepared.world.lock().unwrap().policies["items"] = json!([]);
+    let admission = admission_for_prepared(&prepared);
+    let err = driver
+        .release_pod(Subject::SessionPod, &instance, &admission, &deadline())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        SessionDriverErrorV2::Runtime(KubernetesSessionRuntimeError::NetworkPolicyChanged)
+    );
+    assert_eq!(
+        prepared.effects(),
+        ["POST"],
+        "no PATCH gate release may be sent after NetworkPolicy drift"
+    );
     Ok(())
 }

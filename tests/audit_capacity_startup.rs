@@ -87,6 +87,8 @@ async fn invalid_later_tenant_capacity_policy_creates_no_database_or_supervised_
             "gateway",
             "--listen",
             "127.0.0.1:0",
+            "--human-source-mode",
+            "legacy",
             "--max-events",
             "64",
             "--tenants-file",

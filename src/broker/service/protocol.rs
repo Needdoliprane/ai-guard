@@ -295,7 +295,7 @@ pub enum RelayStatusFreshnessV1 {
 }
 /// A distinct closed diagnostic keeps the historical Status/Page V1 shape.
 /// No credential ID, proof, private path or raw remote/runtime error is exposed.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayStatusV1 {
     pub version: u32,

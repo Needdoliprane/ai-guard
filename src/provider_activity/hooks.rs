@@ -5,6 +5,9 @@
 use super::collector::{ActivityChannel, ActivityCollector, Admission};
 use crate::activity_channel::wire::EventV1;
 use crate::adapters::RecordDisposition;
+use std::time::Duration;
+
+const LOSS_UNAVAILABLE_PACE: Duration = Duration::from_millis(25);
 
 /// One frame received from the worker activity helper.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +57,18 @@ pub struct HookPumpOutcome {
     pub transport_error: bool,
 }
 
+async fn record_hook_channel_state(
+    collector: &ActivityCollector,
+    state_name: &'static str,
+    reason: Option<String>,
+) {
+    let collector_ref = collector.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        collector_ref.channel_state(ActivityChannel::Hook, state_name, reason.as_deref())
+    })
+    .await;
+}
+
 /// Pump until the helper stream ends or fails. Helper sequence numbers are
 /// worker-declared; a gap or repeat is reported as an observed anomaly.
 pub async fn pump_hooks<T: HookTransport>(
@@ -62,7 +77,7 @@ pub async fn pump_hooks<T: HookTransport>(
 ) -> HookPumpOutcome {
     let mut outcome = HookPumpOutcome::default();
     let mut expected = 1_u64;
-    let _ = collector.channel_state(ActivityChannel::Hook, "attached", None);
+    record_hook_channel_state(&collector, "attached", None).await;
     loop {
         let frame = match transport.next().await {
             Ok(Some(frame)) => frame,
@@ -77,11 +92,12 @@ pub async fn pump_hooks<T: HookTransport>(
         };
         if seq != expected {
             outcome.sequence_gaps += 1;
-            let _ = collector.channel_state(
-                ActivityChannel::Hook,
+            record_hook_channel_state(
+                &collector,
                 "sequence_gap",
-                Some(&format!("expected {expected}, received {seq}")),
-            );
+                Some(format!("expected {expected}, received {seq}")),
+            )
+            .await;
         }
         expected = seq.saturating_add(1);
         match frame {
@@ -122,18 +138,170 @@ pub async fn pump_hooks<T: HookTransport>(
             }
             HookFrame::Loss { count, reason, .. } => {
                 outcome.declared_losses = outcome.declared_losses.saturating_add(count);
-                let _ = collector.declared_hook_loss(count, &reason);
+                let collector_ref = collector.clone();
+                let admission = tokio::task::spawn_blocking(move || {
+                    collector_ref.declared_hook_loss(count, &reason)
+                })
+                .await
+                .unwrap_or(Admission::Unavailable);
+                if admission == Admission::Unavailable {
+                    outcome.refused = outcome.refused.saturating_add(1);
+                    tokio::time::sleep(LOSS_UNAVAILABLE_PACE).await;
+                }
             }
         }
     }
-    let _ = collector.channel_state(
-        ActivityChannel::Hook,
+    record_hook_channel_state(
+        &collector,
         if outcome.transport_error {
             "failed"
         } else {
             "closed"
         },
         None,
-    );
+    )
+    .await;
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        control_fs::Directory,
+        provider_activity::{
+            ActivityClient, ActivityContext, ActivityLimits, ActivitySpool,
+            stdout::{pump as pump_stdout, stdout_tap_with_stall},
+        },
+        redaction::Redactor,
+    };
+    use std::collections::VecDeque;
+    use uuid::Uuid;
+
+    struct VecTransport(VecDeque<HookFrame>);
+    impl HookTransport for VecTransport {
+        async fn next(&mut self) -> anyhow::Result<Option<HookFrame>> {
+            Ok(self.0.pop_front())
+        }
+        async fn ack(&mut self, _seq: u64, _ack: HookAck) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_collector(limits: ActivityLimits) -> (tempfile::TempDir, ActivityCollector) {
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            Directory::open_or_create(&dir.path().canonicalize().unwrap().join("act")).unwrap();
+        let session = Uuid::new_v4();
+        let spool = ActivitySpool::create(&root, session).unwrap();
+        let collector = ActivityCollector::new(
+            spool,
+            ActivityContext {
+                session,
+                session_id: Some(session.to_string()),
+                project_id: None,
+                sandbox_id: None,
+                agent_id: None,
+                correlation_id: None,
+                trace_id: None,
+                worker_id: None,
+                attempt_id: None,
+                client: ActivityClient::ClaudeCode,
+                interactive: false,
+                client_version_label: None,
+            },
+            Redactor::new(vec![]),
+            limits,
+        )
+        .unwrap();
+        (dir, collector)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loss_and_oversized_storms_respect_backlog_cap_during_outage() {
+        let limits = ActivityLimits {
+            max_events: 200,
+            max_bytes: 1024 * 1024,
+            max_backlog_events: 4,
+            max_backlog_bytes: 64 * 1024,
+        };
+        let (_dir, collector) = test_collector(limits);
+        // Fill backlog to max_backlog_events (4) so audit_unavailable() is true.
+        for index in 0..4 {
+            assert_eq!(
+                collector.declared_hook_loss(1, &format!("seed-{index}")),
+                Admission::Recorded
+            );
+        }
+        assert!(collector.audit_unavailable());
+        assert_eq!(collector.pending(100, usize::MAX).len(), 4);
+
+        // Stream 12 non-consecutive HookFrame::Loss frames (seq 2, 4, ..., 24)
+        // to exercise BOTH declared_hook_loss AND sequence_gap channel_state
+        // outage gating under a single failing-sink backlog saturation.
+        let frames: VecDeque<HookFrame> = (1..=12)
+            .map(|index| HookFrame::Loss {
+                seq: index * 2,
+                count: 1,
+                reason: "worker_flood".into(),
+            })
+            .collect();
+        let outcome = pump_hooks(collector.clone(), VecTransport(frames)).await;
+        assert_eq!(outcome.declared_losses, 12);
+        assert_eq!(outcome.sequence_gaps, 12);
+        assert_eq!(outcome.refused, 12);
+        // Only the two channel lifecycle markers ("attached" + "closed") may
+        // have been added; neither Loss nor sequence_gap bypassed max_backlog_events.
+        let after_hooks = collector.pending(100, usize::MAX).len();
+        assert!(
+            after_hooks <= 6,
+            "HookFrame::Loss / sequence_gap storm bypassed max_backlog_events: pending={after_hooks}"
+        );
+
+        // Now verify stdout Framed::Oversized stalls on Unavailable instead of
+        // growing the spool up to max_events during an outage.
+        let (_dir2, stdout_collector) = test_collector(limits);
+        for index in 0..4 {
+            assert_eq!(
+                stdout_collector.declared_hook_loss(1, &format!("seed-{index}")),
+                Admission::Recorded
+            );
+        }
+        assert!(stdout_collector.audit_unavailable());
+        let (tap, receiver) = stdout_tap_with_stall(Duration::from_millis(50));
+        let pump_task = tokio::spawn(pump_stdout(stdout_collector.clone(), receiver));
+        let huge = vec![b'x'; crate::adapters::MAX_LINE_BYTES + 16];
+        for _ in 0..4 {
+            tap.send(&huge).await;
+            tap.send(b"\n").await;
+        }
+        drop(tap);
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !stdout_collector.summary().unwrap().stalled
+            && tokio::time::Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(stdout_collector.summary().unwrap().stalled);
+        // Must stay stalled at backlog cap (+1 single "stalled" marker), never
+        // spooling the oversized storm.
+        let stalled_pending = stdout_collector.pending(100, usize::MAX).len();
+        assert!(
+            stalled_pending <= 5,
+            "Framed::Oversized bypassed max_backlog_events during outage: pending={stalled_pending}"
+        );
+        // Drain backlog so the stalled pump recovers and finishes cleanly.
+        let last = stdout_collector
+            .pending(100, usize::MAX)
+            .last()
+            .unwrap()
+            .seq;
+        stdout_collector.mark_delivered(last).unwrap();
+        let pump_outcome = tokio::time::timeout(Duration::from_secs(3), pump_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pump_outcome.stalled);
+        assert!(pump_outcome.oversized >= 1);
+    }
 }

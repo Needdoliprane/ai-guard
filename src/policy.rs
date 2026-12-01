@@ -134,6 +134,17 @@ pub fn evaluate(policy: &Policy, req: &DecisionRequest) -> Decision {
     }
 }
 
+pub(crate) fn is_bootstrap_program(program: &str) -> bool {
+    let bootstrap_name = Path::new(crate::provider::BOOTSTRAP_PROGRAM)
+        .file_name()
+        .and_then(|name| name.to_str());
+    program == crate::provider::BOOTSTRAP_PROGRAM
+        || Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| Some(name) == bootstrap_name)
+}
+
 pub(crate) fn valid_provider_context(req: &DecisionRequest) -> bool {
     match &req.provider_resolution {
         Some(resolution) => {
@@ -146,7 +157,7 @@ pub(crate) fn valid_provider_context(req: &DecisionRequest) -> bool {
             .command
             .argv
             .first()
-            .is_none_or(|program| program != crate::provider::BOOTSTRAP_PROGRAM),
+            .is_none_or(|program| !is_bootstrap_program(program)),
     }
 }
 
@@ -221,5 +232,26 @@ mod tests {
             .outcome,
             Outcome::Deny
         );
+    }
+
+    #[test]
+    fn bootstrap_program_path_variants_require_provider_resolution() {
+        let policy = Policy::default();
+        for program in [
+            "/usr/local/bin/ai-guard-provider",
+            "ai-guard-provider",
+            "/usr/local/bin//ai-guard-provider",
+            "/usr/local/bin/./ai-guard-provider",
+            "/usr/bin/ai-guard-provider",
+        ] {
+            let req = request(&[program], "observe");
+            assert!(
+                !valid_provider_context(&req),
+                "expected valid_provider_context to reject {program:?}"
+            );
+            let decision = evaluate(&policy, &req);
+            assert_eq!(decision.outcome, Outcome::Deny);
+            assert_eq!(decision.rule, "invalid_provider_context");
+        }
     }
 }

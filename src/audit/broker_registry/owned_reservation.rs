@@ -114,6 +114,22 @@ fn admission_refusal(store: &Store, error: &anyhow::Error) -> OwnedChecked<Refus
     }
 }
 
+enum OperatorSettlementAuthority<'a> {
+    Scoped(&'a crate::identity::AuthorizedScopeV1),
+    #[cfg(test)]
+    LegacyPrincipal(&'a crate::identity::PrincipalRefV1),
+}
+
+impl<'a> OperatorSettlementAuthority<'a> {
+    fn principal(&self) -> &'a crate::identity::PrincipalRefV1 {
+        match self {
+            Self::Scoped(scope) => scope.principal(),
+            #[cfg(test)]
+            Self::LegacyPrincipal(principal) => principal,
+        }
+    }
+}
+
 /// Failure of an owned worker step inside its transaction: the shared owned
 /// proof code, or a closed refusal. Both roll the transaction back, so a
 /// refusal raised after a write never commits it.
@@ -164,6 +180,57 @@ const OWNED_EXECUTION_EVENT_KINDS: &[&str] = &[
 fn owned_execution_event_kind_allowed(kind: &str) -> bool {
     OWNED_EXECUTION_EVENT_KINDS.contains(&kind)
         || crate::audit::D5_CONTROL_EVENT_KINDS.contains(&kind)
+}
+
+/// Derive a server-owned, domain-separated audit `event.id` for an owned
+/// broker execution event bound to `(broker_id, worker_id, attempt_id,
+/// client_event_id)`. Preserves exact idempotent replay for the same broker
+/// worker attempt while making collisions with `owned-initial-decision` or
+/// sibling brokers' event IDs impossible.
+fn owned_execution_event_id(
+    broker_id: &str,
+    worker_id: &str,
+    attempt_id: &str,
+    client_event_id: &str,
+) -> anyhow::Result<String> {
+    let digest = crate::control::content_hash(
+        "ai-guard:owned-execution-event:v1",
+        &(broker_id, worker_id, attempt_id, client_event_id),
+    )?;
+    let bytes: [u8; 16] = hex::decode(&digest[..32])?
+        .try_into()
+        .map_err(|_| ControlFailure::InvalidRequest)?;
+    Ok(uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string())
+}
+
+/// Load the worker's admitted `security.decision` event from its receipt in the
+/// same transaction so broker execution events inherit verified session and
+/// correlation attributes instead of trusting client-supplied spoofs.
+fn admitted_worker_decision_event(
+    db: &Connection,
+    worker: &crate::control::WorkerV1,
+    session_id: &str,
+) -> anyhow::Result<Event> {
+    let (hash, payload): (String, String) = db
+        .query_row(
+            "SELECT hash,payload FROM events WHERE seq=?1",
+            [worker.receipt.audit_seq],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or(ControlFailure::Conflict)?;
+    let decision: Event = serde_json::from_str(&payload)?;
+    if hash != worker.receipt.audit_hash
+        || decision.kind != crate::audit::decision_codec::KIND
+        || decision.data.get("request_id").and_then(Value::as_str)
+            != Some(worker.request_id.as_str())
+        || decision.session_id.as_deref() != Some(session_id)
+    {
+        return Err(ControlFailure::Conflict.into());
+    }
+    Ok(decision)
 }
 
 /// When the cited durable `security.decision` event carries owned D5/H5 origin
@@ -985,7 +1052,52 @@ impl Store {
                     {
                         return Err(Step::Refused(Refusal::InvalidRequest));
                     }
+                    let worker = crate::audit::control::load_worker(tx, worker_id)
+                        .and_then(|worker| worker.ok_or_else(|| ControlFailure::NotFound.into()))
+                        .map_err(|error| step_failure(self, &error))?;
+                    let decision =
+                        admitted_worker_decision_event(tx, &worker, &attribution.session_id)
+                            .map_err(|error| step_failure(self, &error))?;
+                    let optional_matches =
+                        |incoming: &Option<String>, expected: &Option<String>| {
+                            incoming.is_none() || incoming == expected
+                        };
+                    let sandbox_matches = request.event.sandbox_id.is_none()
+                        || request.event.sandbox_id == decision.sandbox_id
+                        || request.event.sandbox_id.as_deref() == Some(worker_id);
+                    if !optional_matches(&request.event.agent_id, &decision.agent_id)
+                        || !optional_matches(
+                            &request.event.parent_agent_id,
+                            &decision.parent_agent_id,
+                        )
+                        || !optional_matches(&request.event.project_id, &decision.project_id)
+                        || !optional_matches(
+                            &request.event.correlation_id,
+                            &decision.correlation_id,
+                        )
+                        || !optional_matches(&request.event.trace_id, &decision.trace_id)
+                        || !sandbox_matches
+                    {
+                        return Err(Step::Refused(Refusal::InvalidRequest));
+                    }
+                    let derived_id = owned_execution_event_id(
+                        &engaged.broker_id,
+                        worker_id,
+                        &request.attempt_id,
+                        &request.event.id,
+                    )
+                    .map_err(|error| step_failure(self, &error))?;
                     let mut event = request.event.clone();
+                    event.id = derived_id;
+                    event.source = "broker".into();
+                    event.provenance = "declared".into();
+                    event.session_id = Some(attribution.session_id.clone());
+                    event.agent_id = decision.agent_id;
+                    event.parent_agent_id = decision.parent_agent_id;
+                    event.project_id = decision.project_id;
+                    event.correlation_id = decision.correlation_id;
+                    event.trace_id = decision.trace_id;
+                    event.sandbox_id = decision.sandbox_id.or_else(|| Some(worker_id.to_owned()));
                     if let Some(obj) = event.data.as_object_mut() {
                         if obj.contains_key("owned_delivery") {
                             return Err(Step::Refused(Refusal::InvalidRequest));
@@ -997,6 +1109,7 @@ impl Store {
                                 "incarnation_id": engaged.incarnation_id,
                                 "worker_id": worker_id,
                                 "attempt_id": request.attempt_id,
+                                "client_event_id": request.event.id,
                             }),
                         );
                     } else {
@@ -1004,15 +1117,36 @@ impl Store {
                     }
                     let before_id = event.id.clone();
                     let before_kind = event.kind.clone();
+                    let before_source = event.source.clone();
+                    let before_provenance = event.provenance.clone();
                     let before_session = event.session_id.clone();
+                    let before_agent = event.agent_id.clone();
+                    let before_parent_agent = event.parent_agent_id.clone();
+                    let before_project = event.project_id.clone();
+                    let before_sandbox = event.sandbox_id.clone();
+                    let before_correlation = event.correlation_id.clone();
+                    let before_trace = event.trace_id.clone();
                     let before_delivery = event.data.get("owned_delivery").cloned();
                     let (prepared, payload) = self
                         .prepare_event(event)
                         .map_err(|error| step_failure(self, &error))?;
                     if prepared.id != before_id
                         || prepared.kind != before_kind
+                        || prepared.source != before_source
+                        || prepared.provenance != before_provenance
                         || prepared.session_id != before_session
+                        || prepared.agent_id != before_agent
+                        || prepared.parent_agent_id != before_parent_agent
+                        || prepared.project_id != before_project
+                        || prepared.sandbox_id != before_sandbox
+                        || prepared.correlation_id != before_correlation
+                        || prepared.trace_id != before_trace
                         || prepared.data.get("owned_delivery") != before_delivery.as_ref()
+                    {
+                        return Err(Step::Refused(Refusal::InvalidRequest));
+                    }
+                    if prepared.kind == crate::audit::RETIREMENT_RESUME_EVENT_KIND
+                        && crate::audit::retirement_resume_record(&prepared).is_err()
                     {
                         return Err(Step::Refused(Refusal::InvalidRequest));
                     }
@@ -1031,15 +1165,15 @@ impl Store {
                         }
                         (seq, hash, true)
                     } else {
-                        let stored =
-                            self.append_in_transaction(tx, prepared, payload)
-                                .map_err(|error| {
-                                    if error.is::<EventIdConflict>() {
-                                        Step::Refused(Refusal::OperationConflict)
-                                    } else {
-                                        step_failure(self, &error)
-                                    }
-                                })?;
+                        let stored = self
+                            .append_authorized_ordinary_in_transaction(tx, prepared, payload, clock)
+                            .map_err(|error| {
+                                if error.is::<EventIdConflict>() {
+                                    Step::Refused(Refusal::OperationConflict)
+                                } else {
+                                    step_failure(self, &error)
+                                }
+                            })?;
                         (stored.seq, stored.hash, false)
                     };
                     let result = OwnedExecutionEventResultV1 {
@@ -1226,6 +1360,38 @@ impl Store {
     /// operator route), both are re-verified inside the committing SQLite
     /// `Business` transaction before commit so a concurrent credential
     /// revocation or discovery generation advance fails closed without TOCTOU.
+    /// Settlement of an owned worker by a nominative operator whose selected
+    /// `AuthorizedScopeV1` is revalidated inside the committing SQLite
+    /// `Business` transaction: enforces `HumanLocal`, `Administration` mode,
+    /// active membership holding `SettleExecution`, matching
+    /// `authorization_revision`, and exact `organization_scope` match against
+    /// the target worker's session `ResourceGrantV1` before committing
+    /// settlement. Also admits post-`StartClaim` `InDoubt` workers whose
+    /// broker incarnation is retired or whose allocation history latched
+    /// `allocation_inconsistent`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn owned_operator_settle_scoped(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        scope: &crate::identity::AuthorizedScopeV1,
+        capability: crate::identity::HumanCapabilityV1,
+        request: &OwnedSettlementRequestV1,
+        expected_generation: Option<crate::audit::HumanDiscoveryGeneration>,
+        credential_id: Option<&str>,
+    ) -> OwnedChecked<Result<MutationResultV1, Refusal>> {
+        self.owned_operator_settle_body(
+            access,
+            facts,
+            OperatorSettlementAuthority::Scoped(scope),
+            capability,
+            request,
+            expected_generation,
+            credential_id,
+        )
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn owned_operator_settle(
         &self,
@@ -1237,15 +1403,38 @@ impl Store {
         expected_generation: Option<crate::audit::HumanDiscoveryGeneration>,
         credential_id: Option<&str>,
     ) -> OwnedChecked<Result<MutationResultV1, Refusal>> {
+        self.owned_operator_settle_body(
+            access,
+            facts,
+            OperatorSettlementAuthority::LegacyPrincipal(operator),
+            capability,
+            request,
+            expected_generation,
+            credential_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn owned_operator_settle_body(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        facts: &OwnedRetainedSourceFacts,
+        authority: OperatorSettlementAuthority<'_>,
+        capability: crate::identity::HumanCapabilityV1,
+        request: &OwnedSettlementRequestV1,
+        expected_generation: Option<crate::audit::HumanDiscoveryGeneration>,
+        credential_id: Option<&str>,
+    ) -> OwnedChecked<Result<MutationResultV1, Refusal>> {
         request.validate()?;
+        let operator = authority.principal();
         operator.validate().map_err(|_| Code::InvalidRequest)?;
         owned_check(
             capability == crate::identity::HumanCapabilityV1::SettleExecution
                 && request.provenance == OwnedSettlementProvenanceV1::Declared,
             Code::InvalidRequest,
         )?;
-        // No broker proof: the operator's principal is the authority, read
-        // again in this transaction.
+        // No broker proof: the operator's principal/selected scope is the
+        // authority, revalidated again in this transaction.
         step_outcome(self.owned_business_with::<MutationResultV1, Step>(
             access,
             &OwnedProof::Offline,
@@ -1291,15 +1480,42 @@ impl Store {
                         return Err(Step::Code(Code::AuthenticationRequired));
                     }
                 }
-                owned_admission::require_operator(tx, &self.tenant_id, operator).map_err(fail)?;
+                let scoped_org = match authority {
+                    OperatorSettlementAuthority::Scoped(scope) => {
+                        let rechecked =
+                            owned_admission::require_operator_scope(tx, &self.tenant_id, scope)
+                                .map_err(fail)?;
+                        Some(rechecked.organization_scope().to_owned())
+                    }
+                    #[cfg(test)]
+                    OperatorSettlementAuthority::LegacyPrincipal(principal) => {
+                        owned_admission::require_operator(tx, &self.tenant_id, principal)
+                            .map_err(fail)?;
+                        None
+                    }
+                };
                 let worker = crate::audit::control::load_worker(tx, &request.worker_id)
                     .and_then(|worker| worker.ok_or_else(|| ControlFailure::NotFound.into()))
                     .map_err(fail)?;
+                if let Some(organization_scope) = scoped_org.as_deref() {
+                    owned_admission::require_worker_organization_scope(
+                        tx,
+                        &self.tenant_id,
+                        &worker.launch.session_id,
+                        organization_scope,
+                    )
+                    .map_err(fail)?;
+                }
                 let (_, record) = owned_admission::worker_attribution(tx, &worker)
                     .map_err(fail)?
                     .ok_or(Step::Refused(Refusal::StateConflict))?;
                 let (_, _, attribution) = record.owned_admission().map_err(fail)?;
-                if !owned_admission::incarnation_retired(tx, attribution, i64::MAX).map_err(fail)? {
+                let retired = owned_admission::incarnation_retired(tx, attribution, i64::MAX)
+                    .map_err(fail)?;
+                let stranded_in_doubt = worker.state == WorkerStateV1::InDoubt
+                    && worker.attempt.start_operation_id.is_some()
+                    && worker.allocation_inconsistent;
+                if !retired && !stranded_in_doubt {
                     return Err(Step::Refused(Refusal::StateConflict));
                 }
                 let settlement = OwnedSettlementV1 {
@@ -1357,13 +1573,28 @@ impl Store {
         // Candidates are read without a write; each one is checked again in
         // its own settling transaction.
         let candidates = self
-            .settlement_transaction(&access, &facts, |tx| self.revoked_candidates(tx))
+            .settlement_transaction(&access, &facts, |tx, _| self.revoked_candidates(tx))
             .map_err(diagnostic)?;
         let mut settled = 0;
         for worker_id in candidates {
             if self
-                .settlement_transaction(&access, &facts, |tx| {
+                .settlement_transaction(&access, &facts, |tx, _| {
                     self.settle_revoked_in(tx, &access, &worker_id)
+                })
+                .map_err(diagnostic)?
+            {
+                settled += 1;
+            }
+        }
+        let k8s_candidates = self
+            .settlement_transaction(&access, &facts, |tx, _| {
+                self.revoked_kubernetes_session_candidates(tx)
+            })
+            .map_err(diagnostic)?;
+        for reservation_id in k8s_candidates {
+            if self
+                .settlement_transaction(&access, &facts, |tx, clock| {
+                    self.settle_revoked_kubernetes_session_in(tx, clock, &reservation_id)
                 })
                 .map_err(diagnostic)?
             {
@@ -1380,7 +1611,10 @@ impl Store {
         &self,
         access: &HumanSourceAccess<'_>,
         facts: &OwnedRetainedSourceFacts,
-        work: impl FnOnce(&CheckedTransaction<'_>) -> anyhow::Result<T>,
+        work: impl FnOnce(
+            &CheckedTransaction<'_>,
+            &crate::audit::workload::AuthorizedControlTimeV1,
+        ) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         // Never wait on the control mutex while retaining a write epoch.
         let mut db = self
@@ -1390,7 +1624,7 @@ impl Store {
         let tx = self.begin_checked_scoped(&mut db, access, StoreOperationClass::Business)?;
         self.owned_source(&tx, facts)?;
         let clock = crate::audit::workload::capture_control_time(&tx)?;
-        let value = work(&tx)?;
+        let value = work(&tx, &clock)?;
         if value.wrote() {
             self.commit_authorized(tx, &clock)?;
         }
@@ -1604,7 +1838,7 @@ impl Store {
                     return Err(RelayStep::Refused(ExecutionCode::StateConflict));
                 }
                 let result = self
-                    .relay_grant_in(tx, clock, input)
+                    .relay_grant_in(tx, clock, input, crate::audit::relay::Origin::OwnedBroker)
                     .map_err(|error| relay_step_failure(self, &error))?;
                 self.owned_public(&result)?;
                 Ok(result)
@@ -1644,7 +1878,7 @@ impl Store {
                         .map_err(|error| relay_step_failure(self, &error))?;
                 }
                 let result = self
-                    .relay_revoke_in(tx, clock, input)
+                    .relay_revoke_in(tx, clock, input, crate::audit::relay::Origin::OwnedBroker)
                     .map_err(|error| relay_step_failure(self, &error))?;
                 self.owned_public(&result)?;
                 Ok(result)
@@ -1684,7 +1918,7 @@ impl Store {
                         .map_err(|error| relay_step_failure(self, &error))?;
                 }
                 let result = self
-                    .relay_prune_in(tx, clock, input)
+                    .relay_prune_in(tx, clock, input, crate::audit::relay::Origin::OwnedBroker)
                     .map_err(|error| relay_step_failure(self, &error))?;
                 self.owned_public(&result)?;
                 Ok(result)

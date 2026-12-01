@@ -6,14 +6,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub(super) enum Lane {
     Read,
     Control,
+    ControlAuth,
     Discovery,
 }
 
 pub(super) struct Gate {
     reads: Arc<Semaphore>,
     control: Arc<Semaphore>,
+    control_auth: Arc<Semaphore>,
     discovery: Arc<Semaphore>,
     frequency: Mutex<(Instant, u32)>,
+    control_auth_frequency: Mutex<(Instant, u32)>,
 }
 impl Gate {
     pub(super) fn new(shared: bool) -> Self {
@@ -22,8 +25,13 @@ impl Gate {
             // Separate from viewers, including runner polling bursts. These
             // are admission bounds, not a qualification of 100 workers.
             control: Arc::new(Semaphore::new(128)),
+            // Dedicated control-transport authentication lane, strictly
+            // isolated from human reads so revoked/bursting workload auth
+            // cannot starve human Lane::Read permits or rate budgets.
+            control_auth: Arc::new(Semaphore::new(if shared { 16 } else { 4 })),
             discovery: Arc::new(Semaphore::new(if shared { 16 } else { 4 })),
             frequency: Mutex::new((Instant::now(), 0)),
+            control_auth_frequency: Mutex::new((Instant::now(), 0)),
         }
     }
     pub(super) fn admit(&self, lane: Lane, expensive: bool) -> ApiResult<OwnedSemaphorePermit> {
@@ -38,12 +46,21 @@ impl Gate {
         let slots = match lane {
             Lane::Read => &self.reads,
             Lane::Control => &self.control,
+            Lane::ControlAuth => &self.control_auth,
             Lane::Discovery => &self.discovery,
         };
         let permit = slots.clone().try_acquire_owned().map_err(|_| capacity())?;
-        if lane == Lane::Read && expensive {
-            let mut rate = self
-                .frequency
+        let bucket = if expensive {
+            match lane {
+                Lane::Read => Some(&self.frequency),
+                Lane::ControlAuth => Some(&self.control_auth_frequency),
+                Lane::Control | Lane::Discovery => None,
+            }
+        } else {
+            None
+        };
+        if let Some(bucket) = bucket {
+            let mut rate = bucket
                 .lock()
                 .map_err(|_| unavailable(anyhow::anyhow!("read admission unavailable")))?;
             if now.saturating_duration_since(rate.0) >= Duration::from_secs(1) {
@@ -397,6 +414,45 @@ mod tests {
         drop(other_tenant.admit_at(Lane::Read, true, instant).unwrap());
         drop(
             gate.admit_at(Lane::Read, true, instant + Duration::from_secs(1))
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn control_auth_lane_and_frequency_do_not_starve_human_read_lane() {
+        let gate = Gate::new(false);
+        let instant = Instant::now();
+        // Saturate all concurrent ControlAuth permits; human Read stays open.
+        let held_auth: Vec<_> = (0..4)
+            .map(|_| gate.admit_at(Lane::ControlAuth, false, instant).unwrap())
+            .collect();
+        assert_eq!(
+            gate.admit_at(Lane::ControlAuth, false, instant)
+                .unwrap_err()
+                .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let held_reads: Vec<_> = (0..4)
+            .map(|_| gate.admit_at(Lane::Read, true, instant).unwrap())
+            .collect();
+        drop(held_reads);
+        drop(held_auth);
+
+        // Exhaust the 200/s ControlAuth frequency budget; human Read frequency
+        // and Control stay untouched.
+        for _ in 0..200 {
+            drop(gate.admit_at(Lane::ControlAuth, true, instant).unwrap());
+        }
+        assert_eq!(
+            gate.admit_at(Lane::ControlAuth, true, instant)
+                .unwrap_err()
+                .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        drop(gate.admit_at(Lane::Read, true, instant).unwrap());
+        drop(gate.admit_at(Lane::Control, true, instant).unwrap());
+        drop(
+            gate.admit_at(Lane::ControlAuth, true, instant + Duration::from_secs(1))
                 .unwrap(),
         );
     }

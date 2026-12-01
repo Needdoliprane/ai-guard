@@ -11,7 +11,7 @@ fn run(root: &Path, arguments: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn managed_client_without_private_configuration_has_an_actionable_diagnostic() {
+fn direct_run_without_broker_is_refused_in_v1_without_creating_sessions() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap();
     agentsandbox::operations::initialize_config(&root.join(".agentsandbox")).unwrap();
@@ -34,7 +34,10 @@ fn managed_client_without_private_configuration_has_an_actionable_diagnostic() {
     );
     assert!(!output.status.success());
     let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(diagnostic.contains("providers init"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("direct legacy `agentsandbox run` without a broker is removed in V1"),
+        "{diagnostic}"
+    );
     assert!(
         root.join(".agentsandbox/sessions")
             .read_dir()
@@ -48,8 +51,24 @@ fn managed_client_without_private_configuration_has_an_actionable_diagnostic() {
 fn managed_selection_cannot_be_combined_with_manual_provider_argv() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap();
-    agentsandbox::operations::initialize_config(&root.join(".agentsandbox")).unwrap();
-    let output = run(&root, &["run", "--client", "codex", "--", "/usr/bin/id"]);
+    let broker_root = root.join("broker");
+    let token_file = root.join("broker.token");
+    let output = run(
+        &root,
+        &[
+            "run",
+            "--broker-root",
+            broker_root.to_str().unwrap(),
+            "--broker-profile",
+            "demo",
+            "--broker-token-file",
+            token_file.to_str().unwrap(),
+            "--client",
+            "codex",
+            "--",
+            "/usr/bin/id",
+        ],
+    );
     assert!(!output.status.success());
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostic.contains("manual argv"), "{diagnostic}");
@@ -59,11 +78,26 @@ fn managed_selection_cannot_be_combined_with_manual_provider_argv() {
 fn manual_run_still_requires_an_explicit_command() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap();
-    agentsandbox::operations::initialize_config(&root.join(".agentsandbox")).unwrap();
-    let output = run(&root, &["run"]);
+    let broker_root = root.join("broker");
+    let token_file = root.join("broker.token");
+    let output = run(
+        &root,
+        &[
+            "run",
+            "--broker-root",
+            broker_root.to_str().unwrap(),
+            "--broker-profile",
+            "demo",
+            "--broker-token-file",
+            token_file.to_str().unwrap(),
+        ],
+    );
     assert!(!output.status.success());
     let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(diagnostic.contains("manual argv"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("provide a manual command after -- or select --client"),
+        "{diagnostic}"
+    );
 }
 
 #[test]

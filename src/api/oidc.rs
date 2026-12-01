@@ -23,7 +23,10 @@ mod cookie_fixation_tests;
 mod gateway;
 mod registry;
 use gateway::{admit, callback, logout, native_intent, refresh, rotate, start, tokens};
-use registry::{RegistryTenantKey, RegistryTenantLimits, VerifiedRegistryTenants};
+use registry::{
+    ANONYMOUS_BUCKET_SLOTS, ANONYMOUS_BUCKET_STARTS, ANONYMOUS_NATIVE_START_SLOTS,
+    ANONYMOUS_WEB_START_SLOTS, RegistryTenantKey, RegistryTenantLimits, VerifiedRegistryTenants,
+};
 
 #[derive(Clone)]
 pub(super) struct OidcHumanProof {
@@ -98,6 +101,7 @@ struct BrowserTransaction {
     session_id: Uuid,
     created: Instant,
     admission_order: u64,
+    caller_bucket: [u8; 16],
 }
 struct NativeIntent {
     session_id: Uuid,
@@ -109,6 +113,7 @@ struct NativeIntent {
     previous: Option<SessionBinding>,
     created: Instant,
     admission_order: u64,
+    caller_bucket: [u8; 16],
     native_close: Option<gateway::NativeCloseChoice>,
     // Preserve the same operation's accounting even if its Session disappears.
     registry_tenant: Option<RegistryTenantKey>,
@@ -472,9 +477,22 @@ impl OidcGateway {
             cleanup_slots: Arc::new(tokio::sync::Semaphore::new(32)),
         })
     }
+    pub(super) fn has_fresh_session_digest(&self, digest: &[u8; 32]) -> ApiResult<bool> {
+        Ok(self
+            .registry
+            .lock()
+            .map_err(|_| audit_unavailable())?
+            .sessions
+            .values()
+            .any(|session| session.proof.digest == *digest && session_fresh(session)))
+    }
+
     pub(super) fn authenticate(&self, token: &str) -> ApiResult<OidcHumanProof> {
-        self.audit.verify().map_err(|_| audit_unavailable())?;
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        if !self.has_fresh_session_digest(&digest)? {
+            return Err(credential_invalid());
+        }
+        self.audit.verify().map_err(|_| audit_unavailable())?;
         self.authenticate_digest(digest, None)
     }
 
@@ -490,14 +508,7 @@ impl OidcGateway {
         // any source is read. An expired owned session keeps its registry slot
         // until its logout or the expiry sweep of the next owned admission or
         // logout, which owes its close.
-        if !self
-            .registry
-            .lock()
-            .map_err(|_| audit_unavailable())?
-            .sessions
-            .values()
-            .any(|session| session.proof.digest == digest && session_fresh(session))
-        {
+        if !self.has_fresh_session_digest(&digest)? {
             return Err(credential_invalid());
         }
         if owned.credential_collision(&digest) {
@@ -801,7 +812,7 @@ pub(super) fn audit_unavailable() -> (StatusCode, Json<Value>) {
         "contact_operator",
     )
 }
-fn credential_invalid() -> (StatusCode, Json<Value>) {
+pub(super) fn credential_invalid() -> (StatusCode, Json<Value>) {
     human::failure(
         StatusCode::UNAUTHORIZED,
         "credential_invalid",

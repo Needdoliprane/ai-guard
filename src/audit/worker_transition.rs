@@ -15,6 +15,11 @@ use anyhow::{Context, Result};
 /// It is never a `WorkerTransitionV1`: only the supervision input carries it.
 pub(crate) const OWNED_SETTLEMENT_ACTION: &str = "owned_settle_unclaimed";
 
+/// Inner record action of a post-`StartClaim` `InDoubt` operator settlement
+/// (`Input::OwnedSettlement` presented by an operator holding `SettleExecution`).
+/// It is never a `WorkerTransitionV1`: only the supervision input carries it.
+pub(crate) const OWNED_INDOUBT_SETTLEMENT_ACTION: &str = "owned_settle_indoubt";
+
 /// Settlement of a never-claimed owned worker, deterministic and without
 /// runtime effect: admitted while the worker holds quota and its start was
 /// never claimed, from reserved, preparing (also after a durable
@@ -32,6 +37,23 @@ pub(crate) fn settle_unclaimed(
     )
 }
 
+/// Settlement of a post-`StartClaim` owned worker that entered `InDoubt`,
+/// presented by a nominative operator holding `SettleExecution`. Releases
+/// held quota into `cancelled` when a clean runtime terminal observation is
+/// no longer reachable (retired broker incarnation or permanently latched
+/// `allocation_inconsistent`). Never admitted for `StartIssued`, `Running`,
+/// or `Stopping` workers.
+pub(crate) fn settle_indoubt_operator(
+    worker: &mut WorkerV1,
+    evidence: crate::broker_registry::owned_reservation::OwnedSettlementEvidenceV1,
+) -> Result<()> {
+    settle_indoubt(worker)?;
+    invalid(
+        evidence == crate::broker_registry::owned_reservation::OwnedSettlementEvidenceV1::Absent
+            || worker.attempt.create_operation_id.is_some(),
+    )
+}
+
 fn settle(worker: &mut WorkerV1) -> Result<()> {
     conflict(
         worker.quota_held
@@ -43,6 +65,21 @@ fn settle(worker: &mut WorkerV1) -> Result<()> {
                 WorkerStateV1::Created,
             ]
             .contains(&worker.state),
+    )?;
+    worker.state = WorkerStateV1::Cancelled;
+    worker.quota_held = false;
+    worker.revision = worker
+        .revision
+        .checked_add(1)
+        .context("worker revision exhausted")?;
+    Ok(())
+}
+
+fn settle_indoubt(worker: &mut WorkerV1) -> Result<()> {
+    conflict(
+        worker.quota_held
+            && worker.state == WorkerStateV1::InDoubt
+            && worker.attempt.start_operation_id.is_some(),
     )?;
     worker.state = WorkerStateV1::Cancelled;
     worker.quota_held = false;
@@ -351,11 +388,16 @@ pub(crate) fn replay_record(previous: &WorkerV1, record: &ControlRecord) -> Resu
         .worker
         .as_ref()
         .context("worker mutation snapshot missing")?;
-    if record.action == OWNED_SETTLEMENT_ACTION {
+    if record.action == OWNED_SETTLEMENT_ACTION || record.action == OWNED_INDOUBT_SETTLEMENT_ACTION
+    {
         // The supervision replay binds the input hash to the settlement input
         // and admits its evidence; the result is rebuilt here.
         let mut expected = previous.clone();
-        settle(&mut expected)?;
+        if record.action == OWNED_INDOUBT_SETTLEMENT_ACTION {
+            settle_indoubt(&mut expected)?;
+        } else {
+            settle(&mut expected)?;
+        }
         anyhow::ensure!(
             record.previous_revision == Some(previous.revision)
                 && record.observation.is_none()

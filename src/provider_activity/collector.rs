@@ -345,6 +345,15 @@ impl ActivityCollector {
         let Ok(mut state) = self.lock() else {
             return Admission::Unavailable;
         };
+        if state.budget_exhausted || !matches!(state.coverage, CoverageFinalization::Open) {
+            state.hook.declared_losses = state.hook.declared_losses.saturating_add(count);
+            return Admission::Dropped;
+        }
+        if self.unavailable_locked(&state) {
+            state.hook.declared_losses = state.hook.declared_losses.saturating_add(count);
+            state.hook.refused += 1;
+            return Admission::Unavailable;
+        }
         state.hook.declared_losses = state.hook.declared_losses.saturating_add(count);
         let event = self.control_event(
             "activity.loss",
@@ -374,6 +383,21 @@ impl ActivityCollector {
                 state.stdout_failed = true;
             }
             ActivityChannel::Stdout => {}
+        }
+        if state_name == "sequence_gap" {
+            if state.budget_exhausted || !matches!(state.coverage, CoverageFinalization::Open) {
+                if channel == ActivityChannel::Hook {
+                    state.hook_coverage = HookCoverage::Incomplete;
+                }
+                return Admission::Dropped;
+            }
+            if self.unavailable_locked(&state) {
+                if channel == ActivityChannel::Hook {
+                    state.hook.refused += 1;
+                    state.hook_coverage = HookCoverage::Incomplete;
+                }
+                return Admission::Unavailable;
+            }
         }
         let event = self.control_event(
             "activity.channel",
@@ -442,6 +466,19 @@ impl ActivityCollector {
         let Ok(mut state) = self.lock() else {
             return Admission::Unavailable;
         };
+        if state.budget_exhausted || !matches!(state.coverage, CoverageFinalization::Open) {
+            let counts = Self::counts(&mut state, ActivityChannel::Stdout);
+            counts.records += 1;
+            if reason == "oversized_record" {
+                counts.oversized += 1;
+            } else {
+                counts.invalid += 1;
+            }
+            return Admission::Dropped;
+        }
+        if self.unavailable_locked(&state) {
+            return Admission::Unavailable;
+        }
         let counts = Self::counts(&mut state, ActivityChannel::Stdout);
         counts.records += 1;
         if reason == "oversized_record" {

@@ -183,9 +183,10 @@ async fn both_rate_classes_share_one_window_with_eight_verified_principal_keys()
     }
     reset_start_window(oidc);
     let window_started = freeze_admission_clock(oidc);
-    for _ in 0..8 {
+    for index in 0..8 {
+        let agent = format!("rate-anon-{}", index / 4);
         assert_eq!(
-            request(&fixture.state, json!({"kind":"login"}), None)
+            request_as(&fixture.state, json!({"kind":"login"}), None, Some(&agent))
                 .await
                 .0,
             StatusCode::OK
@@ -248,14 +249,32 @@ async fn active_owners_preserve_both_slot_partitions_and_principal_four_without_
     let fifth = issue_session(&fixture, "slots-0", 5).await;
     let outside = issue_session(&fixture, "slots-outside", 0).await;
     freeze_admission_clock(oidc);
-    for _ in 0..224 {
+    for index in 0..ANONYMOUS_NATIVE_START_SLOTS {
         reset_start_window(oidc);
+        let agent = format!("slots-native-{}", index % 5);
         assert_eq!(
-            request(&fixture.state, json!({"kind":"login"}), None)
+            request_as(&fixture.state, json!({"kind":"login"}), None, Some(&agent))
                 .await
                 .0,
             StatusCode::OK
         );
+    }
+    for index in 0..ANONYMOUS_WEB_START_SLOTS {
+        reset_start_window(oidc);
+        let response = gateway_router(fixture.state.clone())
+            .oneshot(
+                Request::post("/auth/oidc/start")
+                    .header("content-type", "application/json")
+                    .header("origin", "http://127.0.0.1:18100")
+                    .header("sec-fetch-site", "same-origin")
+                    .header("sec-fetch-mode", "cors")
+                    .header(header::USER_AGENT, format!("slots-web-{}", index % 5))
+                    .body(Body::from(json!({"version":1}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
     let mut pending = Vec::new();
     for (index, reader) in readers.iter().enumerate() {

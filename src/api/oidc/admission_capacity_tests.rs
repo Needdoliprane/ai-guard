@@ -198,19 +198,48 @@ async fn fixture_with_plan(
 }
 
 async fn request(state: &GatewayState, action: Value, bearer: Option<&str>) -> (StatusCode, Value) {
+    request_from(state, action, bearer, None, None).await
+}
+
+async fn request_as(
+    state: &GatewayState,
+    action: Value,
+    bearer: Option<&str>,
+    client_tag: Option<&str>,
+) -> (StatusCode, Value) {
+    let peer_ip = client_tag.map(|tag| {
+        let digest = Sha256::digest(tag.as_bytes());
+        [127, digest[0].max(1), digest[1], digest[2].max(1)]
+    });
+    request_from(state, action, bearer, peer_ip, client_tag).await
+}
+
+async fn request_from(
+    state: &GatewayState,
+    action: Value,
+    bearer: Option<&str>,
+    peer_ip: Option<[u8; 4]>,
+    user_agent: Option<&str>,
+) -> (StatusCode, Value) {
     let mut request =
         Request::post("/auth/oidc/native-intent").header("content-type", "application/json");
     if let Some(raw) = bearer {
         request = request.header("authorization", format!("Bearer {raw}"));
     }
-    let response = gateway_router(state.clone())
-        .oneshot(
-            request
-                .body(Body::from(json!({"version":1,"action":action}).to_string()))
-                .unwrap(),
-        )
-        .await
+    if let Some(agent) = user_agent {
+        request = request.header(header::USER_AGENT, agent);
+    }
+    let mut built = request
+        .body(Body::from(json!({"version":1,"action":action}).to_string()))
         .unwrap();
+    if let Some(ip) = peer_ip {
+        built
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                ip, 44321,
+            ))));
+    }
+    let response = gateway_router(state.clone()).oneshot(built).await.unwrap();
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 35_000)
         .await
@@ -322,12 +351,14 @@ async fn anonymous_intent_pool_cannot_deny_an_existing_native_session_refresh() 
     let fixture = fixture().await;
     let oidc = fixture.state.oidc.as_ref().unwrap();
     let mut admitted = 0;
-    for _ in 0..256 {
+    for index in 0..256 {
         // Capacity oracle only: advance the existing private rate-window seam
-        // without wall-clock sleeps. This does not measure 256 starts over TCP
-        // or claim that admission/rate limits can be bypassed by a real caller.
+        // without wall-clock sleeps. Distinct caller buckets exercise full
+        // native-channel saturation without hitting the per-bucket 28-slot cap.
         reset_start_window(oidc);
-        let (status, _) = request(&fixture.state, json!({"kind":"login"}), None).await;
+        let agent = format!("native-bucket-{}", index % 8);
+        let (status, _) =
+            request_as(&fixture.state, json!({"kind":"login"}), None, Some(&agent)).await;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -335,14 +366,14 @@ async fn anonymous_intent_pool_cannot_deny_an_existing_native_session_refresh() 
         );
         admitted += 1;
         assert!(
-            anonymous_slots(&oidc.registry.lock().unwrap()) <= ANONYMOUS_START_SLOTS,
-            "anonymous pool must stay strictly bounded at ANONYMOUS_START_SLOTS"
+            anonymous_slots(&oidc.registry.lock().unwrap()) <= ANONYMOUS_NATIVE_START_SLOTS,
+            "native anonymous pool must stay strictly bounded at ANONYMOUS_NATIVE_START_SLOTS"
         );
     }
     assert_eq!(admitted, 256);
     assert_eq!(
         anonymous_slots(&oidc.registry.lock().unwrap()),
-        ANONYMOUS_START_SLOTS
+        ANONYMOUS_NATIVE_START_SLOTS
     );
     refresh_and_finish(&fixture).await;
 }
@@ -351,8 +382,10 @@ async fn anonymous_intent_pool_cannot_deny_an_existing_native_session_refresh() 
 async fn anonymous_start_rate_cannot_spend_an_admitted_session_refresh_budget() {
     let fixture = fixture().await;
     let mut admitted = 0;
-    for _ in 0..8 {
-        let (status, value) = request(&fixture.state, json!({"kind":"login"}), None).await;
+    for index in 0..8 {
+        let agent = format!("rate-bucket-{}", index / 4);
+        let (status, value) =
+            request_as(&fixture.state, json!({"kind":"login"}), None, Some(&agent)).await;
         if status == StatusCode::TOO_MANY_REQUESTS {
             assert_eq!(value["error"]["code"], "capacity_exhausted");
             break;
@@ -550,10 +583,11 @@ async fn anonymous_start_flood_evicts_oldest_unverified_entry_and_admits_fresh_l
     let router = gateway_router(fixture.state.clone());
     let audit_before = oidc.audit.verify().unwrap();
 
-    // (a) Flood ANONYMOUS_START_SLOTS + 5 web login starts and retain the oldest 5.
+    // (a) Flood ANONYMOUS_WEB_START_SLOTS + 5 web login starts across 5 buckets
+    // and retain the oldest 5.
     let mut oldest_starts = Vec::new();
-    let flood_count = ANONYMOUS_START_SLOTS + 5;
-    for index in 0..flood_count {
+    let web_flood_count = ANONYMOUS_WEB_START_SLOTS + 5;
+    for index in 0..web_flood_count {
         reset_start_window(oidc);
         let response = router
             .clone()
@@ -563,6 +597,7 @@ async fn anonymous_start_flood_evicts_oldest_unverified_entry_and_admits_fresh_l
                     .header("origin", WEB_ORIGIN)
                     .header("sec-fetch-site", "same-origin")
                     .header("sec-fetch-mode", "cors")
+                    .header(header::USER_AGENT, format!("web-flood-{}", index % 5))
                     .body(Body::from(json!({"version":1}).to_string()))
                     .unwrap(),
             )
@@ -595,8 +630,8 @@ async fn anonymous_start_flood_evicts_oldest_unverified_entry_and_admits_fresh_l
             .into_owned();
         let slots = anonymous_slots(&oidc.registry.lock().unwrap());
         assert!(
-            slots <= ANONYMOUS_START_SLOTS,
-            "retained anonymous slots exceeded cap at iteration {index}: {slots}"
+            slots <= ANONYMOUS_WEB_START_SLOTS,
+            "retained web anonymous slots exceeded cap at iteration {index}: {slots}"
         );
         if index < 5 {
             oldest_starts.push((cookie_pair, state_param));
@@ -604,11 +639,11 @@ async fn anonymous_start_flood_evicts_oldest_unverified_entry_and_admits_fresh_l
     }
     assert_eq!(
         anonymous_slots(&oidc.registry.lock().unwrap()),
-        ANONYMOUS_START_SLOTS
+        ANONYMOUS_WEB_START_SLOTS
     );
     assert_eq!(
         oidc.registry.lock().unwrap().transactions.len(),
-        ANONYMOUS_START_SLOTS
+        ANONYMOUS_WEB_START_SLOTS
     );
     assert_eq!(
         oidc.audit.verify().unwrap(),
@@ -635,7 +670,7 @@ async fn anonymous_start_flood_evicts_oldest_unverified_entry_and_admits_fresh_l
     }
     assert_eq!(oidc.audit.verify().unwrap(), audit_before);
 
-    // A legitimate fresh web login completes end-to-end while slots are at cap.
+    // A legitimate fresh web login completes end-to-end while web slots are at cap.
     reset_start_window(oidc);
     let fresh_start = router
         .clone()
@@ -645,6 +680,7 @@ async fn anonymous_start_flood_evicts_oldest_unverified_entry_and_admits_fresh_l
                 .header("origin", WEB_ORIGIN)
                 .header("sec-fetch-site", "same-origin")
                 .header("sec-fetch-mode", "cors")
+                .header(header::USER_AGENT, "legitimate-web-client")
                 .body(Body::from(json!({"version":1}).to_string()))
                 .unwrap(),
         )
@@ -712,12 +748,16 @@ async fn anonymous_start_flood_evicts_oldest_unverified_entry_and_admits_fresh_l
     .unwrap();
     assert_eq!(delivery["access_token"], expected_access);
 
-    // (b) Flood ANONYMOUS_START_SLOTS + 5 native login starts: oldest native intents are evicted
-    // cleanly while total retained slots remain bounded and a fresh CLI login succeeds.
+    // (b) Flood ANONYMOUS_NATIVE_START_SLOTS + 5 native login starts across 5
+    // buckets: oldest native intents are evicted cleanly while web transactions
+    // stay intact and a fresh CLI login succeeds.
     let mut oldest_native_intents = Vec::new();
-    for index in 0..flood_count {
+    let native_flood_count = ANONYMOUS_NATIVE_START_SLOTS + 5;
+    for index in 0..native_flood_count {
         reset_start_window(oidc);
-        let (status, reply) = request(&fixture.state, json!({"kind":"login"}), None).await;
+        let agent = format!("native-flood-{}", index % 5);
+        let (status, reply) =
+            request_as(&fixture.state, json!({"kind":"login"}), None, Some(&agent)).await;
         assert_eq!(status, StatusCode::OK);
         let intent_id = Uuid::parse_str(reply["intent_id"].as_str().unwrap()).unwrap();
         if index < 5 {
@@ -729,8 +769,8 @@ async fn anonymous_start_flood_evicts_oldest_unverified_entry_and_admits_fresh_l
         );
     }
     assert_eq!(
-        anonymous_slots(&oidc.registry.lock().unwrap()),
-        ANONYMOUS_START_SLOTS
+        oidc.registry.lock().unwrap().native.len(),
+        ANONYMOUS_NATIVE_START_SLOTS
     );
     let fresh_token = fixture._issuer.token(
         "cli-public",
@@ -756,7 +796,13 @@ async fn anonymous_start_flood_evicts_oldest_unverified_entry_and_admits_fresh_l
     assert_eq!(stale_admit.status(), StatusCode::CONFLICT);
     // Fresh native login intent succeeds immediately after the flood.
     reset_start_window(oidc);
-    let (status, fresh_intent) = request(&fixture.state, json!({"kind":"login"}), None).await;
+    let (status, fresh_intent) = request_as(
+        &fixture.state,
+        json!({"kind":"login"}),
+        None,
+        Some("legitimate-cli-client"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let admit = router
         .oneshot(
@@ -794,9 +840,11 @@ async fn anonymous_flood_never_evicts_authenticated_refresh_or_non_evictable_slo
     assert_eq!(status, StatusCode::OK);
     let refresh_intent_id = Uuid::parse_str(refresh_reply["intent_id"].as_str().unwrap()).unwrap();
 
-    // Flood ANONYMOUS_START_SLOTS + 5 anonymous starts (mixed web + native login).
-    for index in 0..(ANONYMOUS_START_SLOTS + 5) {
+    // Flood ANONYMOUS_START_SLOTS + 10 anonymous starts across distinct buckets
+    // (mixed web + native login).
+    for index in 0..(ANONYMOUS_START_SLOTS + 10) {
         reset_start_window(oidc);
+        let agent = format!("mixed-flood-{}", index % 10);
         if index % 2 == 0 {
             let res = router
                 .clone()
@@ -806,6 +854,7 @@ async fn anonymous_flood_never_evicts_authenticated_refresh_or_non_evictable_slo
                         .header("origin", WEB_ORIGIN)
                         .header("sec-fetch-site", "same-origin")
                         .header("sec-fetch-mode", "cors")
+                        .header(header::USER_AGENT, &agent)
                         .body(Body::from(json!({"version":1}).to_string()))
                         .unwrap(),
                 )
@@ -813,7 +862,8 @@ async fn anonymous_flood_never_evicts_authenticated_refresh_or_non_evictable_slo
                 .unwrap();
             assert_eq!(res.status(), StatusCode::OK);
         } else {
-            let (st, _) = request(&fixture.state, json!({"kind":"login"}), None).await;
+            let (st, _) =
+                request_as(&fixture.state, json!({"kind":"login"}), None, Some(&agent)).await;
             assert_eq!(st, StatusCode::OK);
         }
         let registry = oidc.registry.lock().unwrap();
@@ -832,8 +882,9 @@ async fn anonymous_flood_never_evicts_authenticated_refresh_or_non_evictable_slo
 
     // Rate-limited anonymous starts must fail closed BEFORE evicting any pending entry.
     reset_start_window(oidc);
-    for _ in 0..8 {
-        let (st, _) = request(&fixture.state, json!({"kind":"login"}), None).await;
+    for index in 0..8 {
+        let agent = format!("rate-fill-{}", index / 4);
+        let (st, _) = request_as(&fixture.state, json!({"kind":"login"}), None, Some(&agent)).await;
         assert_eq!(st, StatusCode::OK);
     }
     retime_full_anonymous_window(oidc);
@@ -920,5 +971,246 @@ async fn anonymous_flood_never_evicts_authenticated_refresh_or_non_evictable_slo
         oidc.registry.lock().unwrap().deliveries.len(),
         ANONYMOUS_START_SLOTS,
         "non-evictable deliveries must never be evicted by anonymous flood"
+    );
+}
+
+#[tokio::test]
+async fn v09_legacy_oidc_authenticate_fast_rejects_unknown_bearer_without_verifying_audit() {
+    let fixture = fixture().await;
+    let oidc = fixture.state.oidc.as_ref().unwrap();
+    // Replace the authentication audit file inode on disk so `audit.verify()`
+    // fails closed with 503 audit_unavailable if reached.
+    let audit_path = fixture._files.path().join("authentication.sqlite");
+    std::fs::remove_file(&audit_path).unwrap();
+    std::fs::write(&audit_path, b"corrupted-not-sqlite").unwrap();
+
+    // An unknown non-local bearer must fast-reject with 401 credential_invalid
+    // from memory without invoking audit.verify().
+    let unknown = oidc
+        .authenticate("arbitrary-unknown-oidc-bearer")
+        .err()
+        .expect("unknown bearer must fail");
+    assert_eq!(unknown.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(unknown.1.0["error"]["code"], "credential_invalid");
+
+    // An admitted session still runs audit.verify() and fails closed with 503.
+    let known = oidc
+        .authenticate(&fixture.raw)
+        .err()
+        .expect("known bearer with corrupted auth audit must fail");
+    assert_eq!(known.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(known.1.0["error"]["code"], "audit_unavailable");
+}
+
+#[tokio::test]
+async fn v13_single_anonymous_client_cannot_starve_or_evict_legitimate_web_or_cli_logins() {
+    const WEB_ORIGIN: &str = "http://127.0.0.1:18100";
+    let fixture = fixture().await;
+    let oidc = fixture.state.oidc.as_ref().unwrap();
+    let router = gateway_router(fixture.state.clone());
+    freeze_admission_clock(oidc);
+
+    // 1. Legitimate user starts one Web login and one CLI login from distinct peer IPs.
+    let mut web_req = Request::post("/auth/oidc/start")
+        .header("content-type", "application/json")
+        .header("origin", WEB_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "cors")
+        .header(header::USER_AGENT, "legitimate-browser-1")
+        .body(Body::from(json!({"version":1}).to_string()))
+        .unwrap();
+    web_req
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 1, 1],
+            40001,
+        ))));
+    let web_start = router.clone().oneshot(web_req).await.unwrap();
+    assert_eq!(web_start.status(), StatusCode::OK);
+    let legit_cookie = web_start.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let web_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(web_start.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let legit_auth_url =
+        reqwest::Url::parse(web_body["authorization_url"].as_str().unwrap()).unwrap();
+    let legit_params: HashMap<_, _> = legit_auth_url.query_pairs().collect();
+    let legit_state = legit_params["state"].to_string();
+    let legit_nonce = legit_params["nonce"].to_string();
+
+    let (cli_status, cli_reply) = request_from(
+        &fixture.state,
+        json!({"kind":"login"}),
+        None,
+        Some([127, 0, 1, 2]),
+        Some("legitimate-cli-1"),
+    )
+    .await;
+    assert_eq!(cli_status, StatusCode::OK);
+    let legit_intent = Uuid::parse_str(cli_reply["intent_id"].as_str().unwrap()).unwrap();
+
+    // 2. Within the same 1s window, a single noisy attacker IP hits its per-bucket
+    //    cap (4/s) on the 5th request EVEN WHEN rotating User-Agent, leaving room
+    //    for another legitimate peer IP.
+    reset_start_window(oidc);
+    for idx in 0..usize::from(ANONYMOUS_BUCKET_STARTS) {
+        let rotated_ua = format!("attacker-rotated-ua-{idx}");
+        let (status, _) = request_from(
+            &fixture.state,
+            json!({"kind":"login"}),
+            None,
+            Some([127, 0, 9, 1]),
+            Some(&rotated_ua),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (attacker_blocked, _) = request_from(
+        &fixture.state,
+        json!({"kind":"login"}),
+        None,
+        Some([127, 0, 9, 1]),
+        Some("attacker-rotated-ua-bypass-attempt"),
+    )
+    .await;
+    assert_eq!(attacker_blocked, StatusCode::TOO_MANY_REQUESTS);
+
+    let (legit_second, _) = request_from(
+        &fixture.state,
+        json!({"kind":"login"}),
+        None,
+        Some([127, 0, 1, 3]),
+        Some("legitimate-cli-2"),
+    )
+    .await;
+    assert_eq!(legit_second, StatusCode::OK);
+
+    // 3. Even across repeated windows and rotating User-Agent headers, the single
+    //    attacker IP caps at ANONYMOUS_BUCKET_SLOTS (28) and is rejected with 429
+    //    without evicting the legitimate Web or CLI logins.
+    for idx in usize::from(ANONYMOUS_BUCKET_STARTS)..ANONYMOUS_BUCKET_SLOTS {
+        reset_start_window(oidc);
+        let rotated_ua = format!("attacker-rotated-slot-{idx}");
+        let (status, _) = request_from(
+            &fixture.state,
+            json!({"kind":"login"}),
+            None,
+            Some([127, 0, 9, 1]),
+            Some(&rotated_ua),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    reset_start_window(oidc);
+    let (attacker_slot_cap, _) = request_from(
+        &fixture.state,
+        json!({"kind":"login"}),
+        None,
+        Some([127, 0, 9, 1]),
+        Some("attacker-rotated-slot-overflow"),
+    )
+    .await;
+    assert_eq!(attacker_slot_cap, StatusCode::TOO_MANY_REQUESTS);
+
+    // 4. Even a multi-IP native-intent flood saturating all 112 Native slots
+    //    NEVER evicts the legitimate Web transaction (separate 112-slot channel).
+    for index in 0..(ANONYMOUS_NATIVE_START_SLOTS + 10) {
+        reset_start_window(oidc);
+        let peer_ip = [127, 0, 20, (index % 8) as u8 + 1];
+        let (status, _) = request_from(
+            &fixture.state,
+            json!({"kind":"login"}),
+            None,
+            Some(peer_ip),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert!(
+        oidc.registry
+            .lock()
+            .unwrap()
+            .native
+            .contains_key(&legit_intent),
+        "heaviest-bucket eviction must protect single-slot legitimate CLI login"
+    );
+
+    // Legitimate Web login still completes its callback without 409 conflict!
+    fixture._issuer.login_response(
+        &legit_nonce,
+        "synthetic-capacity-reader",
+        "v13-legit-web-survives",
+    );
+    let cb = router
+        .oneshot(
+            Request::get(format!(
+                "/auth/oidc/callback?code=controlled-code&state={legit_state}"
+            ))
+            .header(header::COOKIE, &legit_cookie)
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn v14_oidc_start_uses_cached_discovery_without_refetching_or_contending_update_mutex() {
+    const WEB_ORIGIN: &str = "http://127.0.0.1:18100";
+    let fixture = fixture().await;
+    let oidc = fixture.state.oidc.as_ref().unwrap();
+    let router = gateway_router(fixture.state.clone());
+
+    // Fixture setup already warmed provider discovery/JWKS via verify_access.
+    let before_requests = fixture._issuer.requests().len();
+    assert!(
+        before_requests >= 2,
+        "setup: discovery and JWKS must be warm"
+    );
+
+    // Issue 4 concurrent POST /auth/oidc/start calls across distinct peer IPs:
+    // all must succeed using the warm cache with zero additional IdP HTTP calls.
+    reset_start_window(oidc);
+    let calls = (0..4).map(|index| {
+        let router = router.clone();
+        async move {
+            let mut req = Request::post("/auth/oidc/start")
+                .header("content-type", "application/json")
+                .header("origin", WEB_ORIGIN)
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "cors")
+                .body(Body::from(json!({"version":1}).to_string()))
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 30, (index + 1) as u8],
+                    41000 + index as u16,
+                ))));
+            router.oneshot(req).await.unwrap()
+        }
+    });
+    let responses = futures_util::future::join_all(calls).await;
+    for (index, response) in responses.into_iter().enumerate() {
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "concurrent /auth/oidc/start #{index} must not contend on uncached discover()"
+        );
+    }
+    assert_eq!(
+        fixture._issuer.requests().len(),
+        before_requests,
+        "warm /auth/oidc/start must not bypass the discovery/JWKS cache"
     );
 }

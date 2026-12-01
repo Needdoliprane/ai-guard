@@ -77,7 +77,8 @@ impl Store {
         authorization: &KubernetesSessionReservationAuthorizationV2,
         reservation_id: &str,
     ) -> anyhow::Result<ConfirmedSessionReservationV2> {
-        let current = self.observe_kubernetes_session(identity, authorization, reservation_id)?;
+        let current =
+            self.observe_kubernetes_session_before_effect(identity, authorization, reservation_id)?;
         confirmed(&self.tenant_id, current)
     }
 

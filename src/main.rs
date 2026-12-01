@@ -17,9 +17,10 @@ use anyhow::{Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, parser::ValueSource};
 use futures_util::FutureExt;
 use sha2::{Digest, Sha256};
+#[cfg(not(unix))]
+use std::io::Read;
 use std::{
     future::Future,
-    io::Read,
     net::SocketAddr,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -327,7 +328,7 @@ fn preflight_jev(args: &GatewayArgs, selected: SelectedJev) -> Result<JevTrust> 
 #[derive(Args)]
 struct DashboardArgs {
     /// Trusted presentation profile; the gateway enforces authority separately.
-    #[arg(long,default_value="legacy",value_parser=["legacy","owned_sources"])]
+    #[arg(long,default_value="owned_sources",value_parser=["legacy","owned_sources"])]
     human_source_mode: String,
     #[arg(long, default_value = "127.0.0.1:4000")]
     listen: SocketAddr,
@@ -354,6 +355,9 @@ struct IngressArgs {
     gateway_listen: SocketAddr,
     #[arg(long, default_value = "127.0.0.1:4000")]
     dashboard_listen: SocketAddr,
+    /// Optional dedicated control listener isolated from public gateway connections.
+    #[arg(long)]
+    control_listen: Option<SocketAddr>,
     #[arg(long)]
     container_listen: bool,
     #[arg(long, default_value = "http://gateway:8787")]
@@ -392,15 +396,19 @@ struct ModelIngressArgs {
     )]
     exchange_timeout_seconds: u64,
 }
+const MAX_POLICY_BYTES: u64 = 256 * 1024;
+
+#[cfg(unix)]
 fn read_token(path: &Path) -> Result<String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options
+    let file = agentsandbox::control_fs::PrivateFile::open(&absolute_path(path)?, 1025)
+        .context("Impossible de lire le fichier de secret configuré")?;
+    agentsandbox::human_authority::private_input::parse_private_token_file(file.bytes())
+}
+
+#[cfg(not(unix))]
+fn read_token(path: &Path) -> Result<String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
         .open(path)
         .context("Impossible de lire le fichier de secret configuré")?;
     anyhow::ensure!(
@@ -410,6 +418,37 @@ fn read_token(path: &Path) -> Result<String> {
     let mut token = String::new();
     file.take(1025).read_to_string(&mut token)?;
     agentsandbox::human_authority::private_input::parse_private_token_file(token.as_bytes())
+}
+
+/// Read the gateway policy file using the canonical `control_fs` trusted-projection
+/// verifier: ancestor `O_DIRECTORY | O_NOFOLLOW` walk, root-or-euid ownership without
+/// group/other writes, leaf `O_NOFOLLOW | O_NONBLOCK`, regular single-link file
+/// (`nlink == 1`), filesystem permission + POSIX ACL checks, bounded 256 KiB read,
+/// and pre/post-read `(dev, ino, metadata)` revalidation (V07).
+#[cfg(unix)]
+fn read_trusted_policy_file(path: &Path) -> Result<Vec<u8>> {
+    agentsandbox::control_fs::read_trusted_projected_file(path, MAX_POLICY_BYTES)
+        .context("Politique locale invalide ou non fiable")
+}
+
+#[cfg(not(unix))]
+fn read_trusted_policy_file(path: &Path) -> Result<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .context("Politique locale manquante")?;
+    let facts = file.metadata()?;
+    anyhow::ensure!(
+        facts.is_file() && facts.len() <= MAX_POLICY_BYTES,
+        "Politique locale invalide"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_POLICY_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_POLICY_BYTES,
+        "Politique locale trop volumineuse"
+    );
+    Ok(bytes)
 }
 fn validate_bind(addr: SocketAddr, container: bool) -> Result<()> {
     anyhow::ensure!(
@@ -778,8 +817,9 @@ async fn run() -> Result<()> {
         Command::Gateway(args) => {
             let args = *args;
             validate_removed_gateway_flags(&args)?;
+            let human_source_mode = args.human_source_mode.as_deref().unwrap_or("owned_sources");
             gateway_config::validate_human_mode(
-                args.human_source_mode.as_deref().unwrap_or("legacy"),
+                human_source_mode,
                 args.human_sources_manifest.as_deref(),
                 args.human_credentials_envelope.as_deref(),
                 args.tenants_file.as_deref(),
@@ -805,7 +845,7 @@ async fn run() -> Result<()> {
             };
             let selected_jev = select_jev(&args, backend_environment.as_deref())?;
             let jev_trust = preflight_jev(&args, selected_jev)?;
-            let owned_sources = args.human_source_mode.as_deref() == Some("owned_sources");
+            let owned_sources = human_source_mode == "owned_sources";
             let tenants = if let Some(path) = &args.tenants_file {
                 if owned_sources {
                     gateway_config::load_owned_tenants(path)?
@@ -893,10 +933,8 @@ async fn run() -> Result<()> {
             if let Some(backend) = &jev {
                 backend.validate_redaction(&redactor)?;
             }
-            let policy: Policy = serde_json::from_slice(
-                &std::fs::read(&args.policy).context("Politique locale manquante")?,
-            )
-            .context("Politique locale invalide")?;
+            let policy: Policy = serde_json::from_slice(&read_trusted_policy_file(&args.policy)?)
+                .context("Politique locale invalide")?;
             // Validate the complete registry before preparing backups or any
             // fresh origin: a later tenant must not strand an earlier one.
             gateway_config::validate_policies_for(&tenants, args.max_events, args.audit_max_bytes)?;
@@ -1176,21 +1214,48 @@ async fn run() -> Result<()> {
         Command::Ingress(args) => {
             validate_bind(args.gateway_listen, args.container_listen)?;
             validate_bind(args.dashboard_listen, args.container_listen)?;
+            if let Some(control_listen) = args.control_listen {
+                validate_bind(control_listen, args.container_listen)?;
+                anyhow::ensure!(
+                    control_listen.port() == 0
+                        || (control_listen != args.gateway_listen
+                            && control_listen != args.dashboard_listen),
+                    "control listener must differ from gateway and dashboard listeners"
+                );
+            }
             let gateway = agentsandbox::ingress::ingress_router_with_control(
                 &args.gateway_upstream,
                 &args.control_upstream,
             )?;
             let dashboard = agentsandbox::ingress::ingress_router(&args.dashboard_upstream)?;
+            let control = args
+                .control_listen
+                .map(|_| agentsandbox::ingress::control_relay_router(&args.control_upstream))
+                .transpose()?;
             let shutdown = shutdown_signal()?.shared();
             let gateway_listener = tokio::net::TcpListener::bind(args.gateway_listen).await?;
             let dashboard_listener = tokio::net::TcpListener::bind(args.dashboard_listen).await?;
-            eprintln!(
-                "Ingress gateway {} / dashboard {} — relais sans secrets",
-                gateway_listener.local_addr()?,
-                dashboard_listener.local_addr()?
-            );
+            let control_listener = match args.control_listen {
+                Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+                None => None,
+            };
+            if let Some(control_listener) = &control_listener {
+                eprintln!(
+                    "Ingress gateway {} / dashboard {} / control {} — relais sans secrets",
+                    gateway_listener.local_addr()?,
+                    dashboard_listener.local_addr()?,
+                    control_listener.local_addr()?
+                );
+            } else {
+                eprintln!(
+                    "Ingress gateway {} / dashboard {} — relais sans secrets",
+                    gateway_listener.local_addr()?,
+                    dashboard_listener.local_addr()?
+                );
+            }
             let gateway_shutdown = shutdown.clone();
             let dashboard_shutdown = shutdown.clone();
+            let control_shutdown = shutdown.clone();
             let serving = async {
                 tokio::try_join!(
                     async {
@@ -1216,6 +1281,22 @@ async fn run() -> Result<()> {
                             )?,
                         )
                         .await
+                    },
+                    async {
+                        if let (Some(listener), Some(router)) = (control_listener, control) {
+                            agentsandbox::http_listener_bounds::serve(
+                                listener,
+                                router,
+                                control_shutdown,
+                                agentsandbox::http_listener_bounds::ListenerBounds::new(
+                                    128,
+                                    std::time::Duration::from_secs(15),
+                                )?,
+                            )
+                            .await
+                        } else {
+                            Ok(())
+                        }
                     }
                 )
                 .map(|_| ())
@@ -2246,5 +2327,171 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v07_read_trusted_policy_file_refuses_symlink_fifo_writable_hardlink_oversized_and_writable_dir()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let valid = root.path().join("default.json");
+        std::fs::write(&valid, br#"{"default":"allow"}"#).unwrap();
+        std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_trusted_policy_file(&valid).unwrap(),
+            br#"{"default":"allow"}"#
+        );
+        std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_trusted_policy_file(&valid).unwrap(),
+            br#"{"default":"allow"}"#
+        );
+
+        // Symlink refused.
+        let link = root.path().join("link.json");
+        std::os::unix::fs::symlink(&valid, &link).unwrap();
+        assert!(read_trusted_policy_file(&link).is_err());
+
+        // Mode 0666 refused.
+        let writable = root.path().join("writable.json");
+        std::fs::write(&writable, br#"{"default":"allow"}"#).unwrap();
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(read_trusted_policy_file(&writable).is_err());
+
+        // Hard-linked policy (nlink == 2) refused.
+        let hard = root.path().join("hard.json");
+        let hard_alias = root.path().join("hard-alias.json");
+        std::fs::write(&hard, br#"{"default":"allow"}"#).unwrap();
+        std::fs::set_permissions(&hard, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::hard_link(&hard, &hard_alias).unwrap();
+        assert!(read_trusted_policy_file(&hard).is_err());
+
+        // Oversized (> 256 KiB) policy refused.
+        let oversized = root.path().join("oversized.json");
+        std::fs::write(&oversized, vec![b' '; (MAX_POLICY_BYTES as usize) + 1]).unwrap();
+        std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_trusted_policy_file(&oversized).is_err());
+
+        // FIFO refused without blocking.
+        let fifo = root.path().join("policy.fifo");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path and regular FIFO mode.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(read_trusted_policy_file(&fifo).is_err());
+
+        // World-writable parent directory refused.
+        let unsafe_dir = root.path().join("world-writable");
+        std::fs::create_dir(&unsafe_dir).unwrap();
+        std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let in_unsafe_dir = unsafe_dir.join("policy.json");
+        std::fs::write(&in_unsafe_dir, br#"{"default":"allow"}"#).unwrap();
+        std::fs::set_permissions(&in_unsafe_dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_trusted_policy_file(&in_unsafe_dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v08_read_token_enforces_private_file_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let secret = "fixture-private-token-value-1234567890";
+
+        let ok_file = root.path().join("token.ok");
+        std::fs::write(&ok_file, format!("{secret}\n")).unwrap();
+        std::fs::set_permissions(&ok_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_token(&ok_file).unwrap(), secret);
+
+        // Mode 0644 refused.
+        let world_readable = root.path().join("token.0644");
+        std::fs::write(&world_readable, format!("{secret}\n")).unwrap();
+        std::fs::set_permissions(&world_readable, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_token(&world_readable).is_err());
+
+        // Hard-linked token file (nlink == 2) refused.
+        let hard = root.path().join("token.hard");
+        let alias = root.path().join("token.hard.alias");
+        std::fs::write(&hard, format!("{secret}\n")).unwrap();
+        std::fs::set_permissions(&hard, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::hard_link(&hard, &alias).unwrap();
+        assert!(read_token(&hard).is_err());
+
+        // Symlinked parent directory refused.
+        let real_parent = root.path().join("real-parent");
+        std::fs::create_dir(&real_parent).unwrap();
+        std::fs::set_permissions(&real_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let nested = real_parent.join("token");
+        std::fs::write(&nested, format!("{secret}\n")).unwrap();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sym_parent = root.path().join("sym-parent");
+        std::os::unix::fs::symlink(&real_parent, &sym_parent).unwrap();
+        assert!(read_token(&sym_parent.join("token")).is_err());
+    }
+
+    #[test]
+    fn v09_dashboard_and_gateway_default_to_owned_sources_mode() {
+        let dashboard = match Cli::try_parse_from(["agentsandbox", "dashboard"])
+            .unwrap()
+            .command
+        {
+            Command::Dashboard(args) => args,
+            _ => unreachable!(),
+        };
+        assert_eq!(dashboard.human_source_mode, "owned_sources");
+
+        let gateway = gateway_arguments(&["--tenants-file", "tenants.json"]);
+        let effective_mode = gateway
+            .human_source_mode
+            .as_deref()
+            .unwrap_or("owned_sources");
+        assert_eq!(effective_mode, "owned_sources");
+        assert!(
+            gateway_config::validate_human_mode(
+                effective_mode,
+                gateway.human_sources_manifest.as_deref(),
+                gateway.human_credentials_envelope.as_deref(),
+                gateway.tenants_file.as_deref(),
+                gateway.initialize_supervised_stores.is_some(),
+                gateway.initialize_oidc_audit,
+            )
+            .is_err(),
+            "default owned_sources mode must require an explicit closure manifest"
+        );
+    }
+
+    #[test]
+    fn v10_ingress_cli_accepts_dedicated_control_listen() {
+        let parsed = Cli::try_parse_from([
+            "agentsandbox",
+            "ingress",
+            "--gateway-listen",
+            "127.0.0.1:8787",
+            "--dashboard-listen",
+            "127.0.0.1:4000",
+            "--control-listen",
+            "127.0.0.1:8788",
+            "--gateway-upstream",
+            "http://gateway:8787",
+            "--control-upstream",
+            "http://gateway:8788",
+            "--dashboard-upstream",
+            "http://dashboard:4000",
+        ])
+        .unwrap();
+        let Command::Ingress(args) = parsed.command else {
+            panic!("expected Ingress command");
+        };
+        assert_eq!(
+            args.control_listen,
+            Some("127.0.0.1:8788".parse::<SocketAddr>().unwrap())
+        );
     }
 }

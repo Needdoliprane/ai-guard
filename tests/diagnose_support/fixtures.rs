@@ -298,7 +298,14 @@ impl Scenario {
     fn gateway_command(&self, tenants_file: &Path, oidc_config: Option<&Path>) -> Command {
         let mut command = self.product_command();
         command
-            .args(["gateway", "--listen", "127.0.0.1:0", "--policy"])
+            .args([
+                "gateway",
+                "--listen",
+                "127.0.0.1:0",
+                "--human-source-mode",
+                "legacy",
+                "--policy",
+            ])
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/default.json"))
             .arg("--tenants-file")
             .arg(tenants_file);

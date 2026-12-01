@@ -228,7 +228,14 @@ impl Registry {
             .env_clear()
             .env("TMPDIR", &self.root)
             .current_dir(&self.root)
-            .args(["gateway", "--listen", "127.0.0.1:0", "--tenants-file"])
+            .args([
+                "gateway",
+                "--listen",
+                "127.0.0.1:0",
+                "--human-source-mode",
+                "legacy",
+                "--tenants-file",
+            ])
             .arg(self.root.join("tenants.json"))
             .arg("--policy")
             .arg(self.root.join("policy.json"))

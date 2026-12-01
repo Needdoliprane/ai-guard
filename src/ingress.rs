@@ -20,11 +20,25 @@ use std::{
 
 const MAX_URI: usize = 4096;
 const MAX_BODY: usize = 262_144;
+const MAX_HEADERS: usize = 64;
+const MAX_HEADER_BYTES: usize = 16_384;
 const MAX_CONCURRENT: usize = 64;
 const MAX_UPLOADS: usize = 16;
-// Retained SSE responses share the total exchange cap, but cannot consume it
-// completely. The remaining sixteen slots can serve ordinary exchanges.
+// Unauthenticated slow uploads may never consume all upload slots, preserving
+// guaranteed upload headroom for authenticated tenant POST bodies.
+const MAX_UNAUTHENTICATED_UPLOADS: usize = 8;
+// Per-peer-IP fairness cap inside MAX_UPLOADS so a single caller cannot bypass
+// unauthenticated upload limits by attaching syntactically valid forged Bearer
+// headers before upstream authentication.
+const MAX_UPLOADS_PER_CALLER: usize = 4;
+// Retained SSE and slow/chunked streaming responses share the total exchange
+// cap, but cannot consume it completely. The remaining sixteen slots stay open
+// for unary exchanges.
 const MAX_SSE_EXCHANGES: usize = 48;
+// Per-tenant/per-client fairness ceiling inside MAX_SSE_EXCHANGES so one or two
+// tenants cannot monopolize all 48 global streaming slots.
+const MAX_STREAMS_PER_KEY: usize = 16;
+const MAX_UNARY_RESPONSE_BYTES: u64 = 262_144;
 
 mod control;
 
@@ -47,9 +61,57 @@ pub fn ingress_router_with_control(
     Ok(ingress_router(upstream)?.nest("/control", control_relay_router(control_upstream)?))
 }
 
+struct StreamFairness {
+    max_per_key: usize,
+    active: Mutex<std::collections::HashMap<[u8; 16], usize>>,
+}
+impl StreamFairness {
+    fn new(max_per_key: usize) -> Self {
+        Self {
+            max_per_key,
+            active: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+    fn try_acquire(self: &Arc<Self>, key: [u8; 16]) -> Option<StreamKeyLease> {
+        let mut active = match self.active.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let count = active.get(&key).copied().unwrap_or(0);
+        if count >= self.max_per_key {
+            return None;
+        }
+        active.insert(key, count + 1);
+        Some(StreamKeyLease {
+            fairness: Arc::clone(self),
+            key,
+        })
+    }
+}
+struct StreamKeyLease {
+    fairness: Arc<StreamFairness>,
+    key: [u8; 16],
+}
+impl Drop for StreamKeyLease {
+    fn drop(&mut self) {
+        let mut active = match self.fairness.active.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(count) = active.get_mut(&self.key) {
+            if *count <= 1 {
+                active.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 struct ExchangeLease {
     permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     stream_permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    stream_key: Mutex<Option<StreamKeyLease>>,
     body_done: AtomicBool,
     finished: tokio::sync::Notify,
 }
@@ -65,6 +127,14 @@ impl ExchangeLease {
                 Err(poisoned) => {
                     poisoned.into_inner().take();
                 }
+            }
+        }
+        match self.stream_key.lock() {
+            Ok(mut lease) => {
+                lease.take();
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().take();
             }
         }
     }
@@ -116,8 +186,11 @@ struct Ingress {
     origin: reqwest::Url,
     client: reqwest::Client,
     uploads: Arc<tokio::sync::Semaphore>,
+    unauthenticated_uploads: Arc<tokio::sync::Semaphore>,
+    upload_fairness: Arc<StreamFairness>,
     concurrency: Arc<tokio::sync::Semaphore>,
     streams: Arc<tokio::sync::Semaphore>,
+    stream_fairness: Arc<StreamFairness>,
     timeouts: Timeouts,
 }
 
@@ -171,8 +244,11 @@ fn router(upstream: &str, timeouts: Timeouts) -> anyhow::Result<Router> {
             .no_proxy()
             .build()?,
         uploads: Arc::new(tokio::sync::Semaphore::new(MAX_UPLOADS)),
+        unauthenticated_uploads: Arc::new(tokio::sync::Semaphore::new(MAX_UNAUTHENTICATED_UPLOADS)),
+        upload_fairness: Arc::new(StreamFairness::new(MAX_UPLOADS_PER_CALLER)),
         concurrency: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
         streams: Arc::new(tokio::sync::Semaphore::new(MAX_SSE_EXCHANGES)),
+        stream_fairness: Arc::new(StreamFairness::new(MAX_STREAMS_PER_KEY)),
         timeouts,
     };
     // /healthz goes to the real backend, like every other path. It must not
@@ -203,6 +279,125 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
     })
 }
 
+fn is_streaming_response(upstream: &reqwest::Response) -> bool {
+    is_event_stream(upstream.headers())
+        || upstream
+            .headers()
+            .get_all(header::TRANSFER_ENCODING)
+            .iter()
+            .any(|value| !value.is_empty())
+        || upstream
+            .content_length()
+            .is_none_or(|length| length > MAX_UNARY_RESPONSE_BYTES)
+}
+
+fn bounded_headers(headers: &HeaderMap) -> bool {
+    if headers.len() > MAX_HEADERS {
+        return false;
+    }
+    let mut bytes = 0usize;
+    for (name, value) in headers {
+        bytes = bytes
+            .saturating_add(name.as_str().len())
+            .saturating_add(value.as_bytes().len());
+        if bytes > MAX_HEADER_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+fn caller_bearer_digest(headers: &HeaderMap) -> Option<[u8; 16]> {
+    use sha2::{Digest, Sha256};
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let token = value.to_str().ok()?.strip_prefix("Bearer ")?;
+    if token.is_empty()
+        || token.len() > 16_384
+        || token
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"ingress-stream-bearer-v1:");
+    hasher.update(token.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    Some(key)
+}
+
+fn upload_caller_key(request: &Request) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"ingress-upload-peer-v1:");
+    if let Some(axum::extract::ConnectInfo(addr)) = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    {
+        match addr.ip() {
+            std::net::IpAddr::V4(ip) => hasher.update(ip.octets()),
+            std::net::IpAddr::V6(ip) => hasher.update(ip.octets()),
+        }
+    } else {
+        hasher.update(b"local");
+    }
+    let digest = hasher.finalize();
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    key
+}
+
+fn stream_fairness_key(upstream_headers: &HeaderMap, caller_bearer: Option<[u8; 16]>) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    if let Some(tag) = upstream_headers
+        .get(crate::api::STREAM_TENANT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+    {
+        let mut hasher = Sha256::new();
+        hasher.update(b"ingress-stream-tenant-v1:");
+        hasher.update(tag.as_bytes());
+        let digest = hasher.finalize();
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&digest[..16]);
+        return key;
+    }
+    caller_bearer.unwrap_or([0u8; 16])
+}
+
+/// Validate all declared Content-Length headers and reject Transfer-Encoding
+/// smuggling ambiguity before reading or forwarding the body.
+fn validate_content_length(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
+    let Some(first) = lengths.next() else {
+        return Ok(());
+    };
+    if lengths.next().is_some() || headers.contains_key(header::TRANSFER_ENCODING) {
+        return Err((StatusCode::BAD_REQUEST, "En-têtes de requête invalides."));
+    }
+    let raw = first
+        .to_str()
+        .ok()
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or((StatusCode::BAD_REQUEST, "En-têtes de requête invalides."))?;
+    let declared = raw
+        .parse::<u64>()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "En-têtes de requête invalides."))?;
+    if declared > MAX_BODY as u64 {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Corps de requête trop volumineux.",
+        ));
+    }
+    Ok(())
+}
+
 /// Parse all Connection values before deleting the header itself. A caller may
 /// nominate any field as hop-by-hop, including fields unknown to this program.
 pub(crate) fn end_to_end_headers(headers: &HeaderMap, request: bool) -> Result<HeaderMap, ()> {
@@ -230,6 +425,7 @@ pub(crate) fn end_to_end_headers(headers: &HeaderMap, request: bool) -> Result<H
         "transfer-encoding",
         "upgrade",
         "http2-settings",
+        crate::api::STREAM_TENANT_HEADER,
     ] {
         filtered.remove(name);
     }
@@ -390,22 +586,22 @@ async fn forward(State(state): State<Ingress>, request: Request) -> Response {
             "Changement de protocole non autorisé.",
         );
     }
-    if request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .is_some_and(|length| length > MAX_BODY as u64)
-    {
+    if !bounded_headers(request.headers()) {
         return failure(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Corps de requête trop volumineux.",
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "En-têtes de requête trop volumineux.",
         );
     }
-    let headers = match end_to_end_headers(request.headers(), true) {
+    if let Err((status, message)) = validate_content_length(request.headers()) {
+        return failure(status, message);
+    }
+    let caller_bearer = caller_bearer_digest(request.headers());
+    let upload_peer = upload_caller_key(&request);
+    let mut headers = match end_to_end_headers(request.headers(), true) {
         Ok(headers) => headers,
         Err(()) => return failure(StatusCode::BAD_REQUEST, "En-têtes de requête invalides."),
     };
+    headers.remove(header::CONTENT_LENGTH);
     // set_path/set_query preserve the configured authority; Host, forwarded
     // headers, absolute request targets and redirects cannot choose another one.
     let mut destination = state.origin.clone();
@@ -424,6 +620,25 @@ async fn forward(State(state): State<Ingress>, request: Request) -> Response {
     let body = if body.is_end_stream() {
         Vec::new()
     } else {
+        let Some(upload_caller) = state.upload_fairness.try_acquire(upload_peer) else {
+            return failure(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Trop de corps de requête simultanés.",
+            );
+        };
+        let unauth_upload = if caller_bearer.is_none() {
+            match state.unauthenticated_uploads.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    return failure(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Trop de corps de requête simultanés.",
+                    );
+                }
+            }
+        } else {
+            None
+        };
         let upload = match state.uploads.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
@@ -441,6 +656,8 @@ async fn forward(State(state): State<Ingress>, request: Request) -> Response {
         // Both phases are bounded independently; an upload never holds its
         // permit while waiting for an exchange or streaming a response.
         drop(upload);
+        drop(unauth_upload);
+        drop(upload_caller);
         match result {
             Ok(Ok(body)) => body,
             Ok(Err(failure)) => return failure.into_response(),
@@ -483,16 +700,20 @@ async fn forward(State(state): State<Ingress>, request: Request) -> Response {
     }
     // Classify the fixed upstream response, never the request path, Accept
     // header or caller's claimed tenant. Inspect before hop-by-hop filtering,
-    // so a Connection nomination cannot erase its SSE classification.
-    let stream_permit = if is_event_stream(upstream.headers()) {
+    // so a Connection nomination cannot erase its streaming classification.
+    let (stream_permit, stream_key) = if is_streaming_response(&upstream) {
+        let key = stream_fairness_key(upstream.headers(), caller_bearer);
+        let Some(key_lease) = state.stream_fairness.try_acquire(key) else {
+            return failure(StatusCode::TOO_MANY_REQUESTS, "Trop de flux simultanés.");
+        };
         match state.streams.clone().try_acquire_owned() {
-            Ok(permit) => Some(permit),
+            Ok(permit) => (Some(permit), Some(key_lease)),
             Err(_) => {
                 return failure(StatusCode::TOO_MANY_REQUESTS, "Trop de flux simultanés.");
             }
         }
     } else {
-        None
+        (None, None)
     };
     let headers = match end_to_end_headers(upstream.headers(), false) {
         Ok(headers) => headers,
@@ -509,6 +730,7 @@ async fn forward(State(state): State<Ingress>, request: Request) -> Response {
     let lease = Arc::new(ExchangeLease {
         permit: Mutex::new(Some(permit)),
         stream_permit: Mutex::new(stream_permit),
+        stream_key: Mutex::new(stream_key),
         body_done: AtomicBool::new(false),
         finished: tokio::sync::Notify::new(),
     });
@@ -639,10 +861,15 @@ mod tests {
             origin: reqwest::Url::parse(&upstream.url).unwrap(),
             client: client(),
             uploads: Arc::new(tokio::sync::Semaphore::new(MAX_UPLOADS)),
+            unauthenticated_uploads: Arc::new(tokio::sync::Semaphore::new(
+                MAX_UNAUTHENTICATED_UPLOADS,
+            )),
+            upload_fairness: Arc::new(StreamFairness::new(MAX_UPLOADS_PER_CALLER)),
             // Small component budgets exercise the same real HTTP admission;
             // the separate multi-tenant regression uses the production caps.
             concurrency: Arc::new(tokio::sync::Semaphore::new(2)),
             streams: Arc::new(tokio::sync::Semaphore::new(1)),
+            stream_fairness: Arc::new(StreamFairness::new(MAX_STREAMS_PER_KEY)),
             timeouts: Timeouts {
                 headers: Duration::from_secs(5),
                 chunk: Duration::from_secs(10),
@@ -774,8 +1001,11 @@ mod tests {
             origin: reqwest::Url::parse(&upstream.url).unwrap(),
             client: client(),
             uploads: uploads.clone(),
+            unauthenticated_uploads: Arc::new(tokio::sync::Semaphore::new(1)),
+            upload_fairness: Arc::new(StreamFairness::new(MAX_UPLOADS_PER_CALLER)),
             concurrency: exchanges.clone(),
             streams: Arc::new(tokio::sync::Semaphore::new(MAX_SSE_EXCHANGES)),
+            stream_fairness: Arc::new(StreamFairness::new(MAX_STREAMS_PER_KEY)),
             timeouts: Timeouts {
                 upload_total: Duration::from_secs(1),
                 upload_idle: Duration::from_secs(120),
@@ -844,8 +1074,13 @@ mod tests {
             origin: reqwest::Url::parse(&upstream.url).unwrap(),
             client: client(),
             uploads: Arc::new(tokio::sync::Semaphore::new(MAX_UPLOADS)),
+            unauthenticated_uploads: Arc::new(tokio::sync::Semaphore::new(
+                MAX_UNAUTHENTICATED_UPLOADS,
+            )),
+            upload_fairness: Arc::new(StreamFairness::new(MAX_UPLOADS_PER_CALLER)),
             concurrency: permits.clone(),
             streams: Arc::new(tokio::sync::Semaphore::new(MAX_SSE_EXCHANGES)),
+            stream_fairness: Arc::new(StreamFairness::new(MAX_STREAMS_PER_KEY)),
             timeouts: fast_timeouts(),
         };
         let response = Router::new()
@@ -913,8 +1148,13 @@ mod tests {
             origin: reqwest::Url::parse(&upstream.url).unwrap(),
             client: client(),
             uploads: Arc::new(tokio::sync::Semaphore::new(MAX_UPLOADS)),
+            unauthenticated_uploads: Arc::new(tokio::sync::Semaphore::new(
+                MAX_UNAUTHENTICATED_UPLOADS,
+            )),
+            upload_fairness: Arc::new(StreamFairness::new(MAX_UPLOADS_PER_CALLER)),
             concurrency: permits.clone(),
             streams: Arc::new(tokio::sync::Semaphore::new(MAX_SSE_EXCHANGES)),
+            stream_fairness: Arc::new(StreamFairness::new(MAX_STREAMS_PER_KEY)),
             timeouts,
         };
         let router = Router::new().fallback(any(forward)).with_state(state);
@@ -1166,5 +1406,374 @@ mod tests {
         }
         assert_eq!(public_calls.load(Ordering::SeqCst), 4);
         assert_eq!(control_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn v02_ingress_isolates_tenant_sse_fairness_slow_non_sse_exports_and_unauthenticated_uploads()
+     {
+        use tower::ServiceExt;
+        let upstream = serve(Router::new().fallback(any(|request: Request| async move {
+            let path = request.uri().path().to_string();
+            let auth = request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            // Upstream never sees client-spoofed internal stream-tenant header.
+            assert!(
+                request
+                    .headers()
+                    .get(crate::api::STREAM_TENANT_HEADER)
+                    .is_none(),
+                "ingress must strip inbound x-aiguard-stream-tenant"
+            );
+            match path.as_str() {
+                "/sse" => {
+                    let tenant_tag = if auth.contains("tenant-a") {
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    } else if auth.contains("tenant-b") {
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    } else {
+                        "cccccccccccccccccccccccccccccccc"
+                    };
+                    let stream = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>("data: live\n\n");
+                        std::future::pending::<()>().await;
+                    };
+                    let mut response = Response::new(Body::from_stream(stream));
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("text/event-stream"),
+                    );
+                    response.headers_mut().insert(
+                        HeaderName::from_static(crate::api::STREAM_TENANT_HEADER),
+                        axum::http::HeaderValue::from_static(tenant_tag),
+                    );
+                    response
+                }
+                "/export" => {
+                    let stream = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>("{\"seq\":1}\n");
+                        std::future::pending::<()>().await;
+                    };
+                    let mut response = Response::new(Body::from_stream(stream));
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("application/x-ndjson"),
+                    );
+                    response
+                }
+                "/unary" => "ok".into_response(),
+                "/post" => "accepted".into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        })))
+        .await;
+
+        let state = Ingress {
+            origin: reqwest::Url::parse(&upstream.url).unwrap(),
+            client: client(),
+            uploads: Arc::new(tokio::sync::Semaphore::new(2)),
+            unauthenticated_uploads: Arc::new(tokio::sync::Semaphore::new(1)),
+            upload_fairness: Arc::new(StreamFairness::new(1)),
+            concurrency: Arc::new(tokio::sync::Semaphore::new(6)),
+            streams: Arc::new(tokio::sync::Semaphore::new(4)),
+            stream_fairness: Arc::new(StreamFairness::new(1)),
+            timeouts: Timeouts {
+                headers: Duration::from_secs(5),
+                chunk: Duration::from_secs(10),
+                upload_total: Duration::from_secs(5),
+                upload_idle: Duration::from_secs(5),
+                ..Timeouts::default()
+            },
+        };
+        let router = Router::new().fallback(any(forward)).with_state(state);
+
+        // 1. Per-tenant SSE fairness: tenant-a (with distinct bearers) is capped at 1,
+        //    tenant-b at 1, leaving global stream headroom for victim tenant-c.
+        let sse_a1 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sse")
+                    .header(header::AUTHORIZATION, "Bearer tenant-a-user-1")
+                    .header(crate::api::STREAM_TENANT_HEADER, "spoofed")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_a1.status(), StatusCode::OK);
+        assert!(
+            sse_a1
+                .headers()
+                .get(crate::api::STREAM_TENANT_HEADER)
+                .is_none(),
+            "ingress must strip outbound x-aiguard-stream-tenant"
+        );
+        let sse_a2 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sse")
+                    .header(header::AUTHORIZATION, "Bearer tenant-a-user-2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_a2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let sse_b1 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sse")
+                    .header(header::AUTHORIZATION, "Bearer tenant-b-user-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_b1.status(), StatusCode::OK);
+
+        let sse_c1 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sse")
+                    .header(header::AUTHORIZATION, "Bearer tenant-c-victim")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_c1.status(), StatusCode::OK);
+
+        // 2. Slow non-SSE chunked /export responses consume the streaming sub-pool
+        //    (4th of 4 stream slots) so a 5th streaming response is rejected 429
+        //    while the 2 reserved unary slots stay open!
+        let export_1 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/export")
+                    .header(header::AUTHORIZATION, "Bearer export-client-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export_1.status(), StatusCode::OK);
+
+        let export_overflow = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/export")
+                    .header(header::AUTHORIZATION, "Bearer export-client-2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export_overflow.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let unary = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/unary")
+                    .header(header::AUTHORIZATION, "Bearer tenant-c-victim")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unary.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(unary.into_body(), 1024).await.unwrap(),
+            "ok"
+        );
+        drop((sse_a1, sse_b1, sse_c1, export_1));
+
+        // 3. Saturating per-peer upload fairness / unauthenticated uploads from
+        //    attacker IP (127.0.0.10) rejects both unauthenticated and forged-Bearer
+        //    uploads from that IP with 429 while a legitimate tenant POST from
+        //    another peer IP (127.0.0.20) still succeeds.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let slow_body = async_stream::stream! {
+            let _ = entered_tx.send(());
+            yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{"));
+            std::future::pending::<()>().await;
+        };
+        let slow_router = router.clone();
+        let slow_task =
+            tokio::spawn(async move {
+                let mut req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/post")
+                    .body(Body::from_stream(slow_body))
+                    .unwrap();
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    std::net::SocketAddr::from(([127, 0, 0, 10], 41001)),
+                ));
+                slow_router.oneshot(req).await.unwrap()
+            });
+        entered_rx.await.unwrap();
+
+        let second_unauth_body = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{"));
+            std::future::pending::<()>().await;
+        };
+        let mut second_unauth_req = Request::builder()
+            .method(Method::POST)
+            .uri("/post")
+            .body(Body::from_stream(second_unauth_body))
+            .unwrap();
+        second_unauth_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 10],
+                41002,
+            ))));
+        let second_unauth = router.clone().oneshot(second_unauth_req).await.unwrap();
+        assert_eq!(second_unauth.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Even attaching a syntactically valid forged Bearer header from the same
+        // attacker peer IP cannot bypass per-peer upload fairness!
+        let forged_bearer_body = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{"));
+            std::future::pending::<()>().await;
+        };
+        let mut forged_bearer_req = Request::builder()
+            .method(Method::POST)
+            .uri("/post")
+            .header(header::AUTHORIZATION, "Bearer forged-attacker-token")
+            .body(Body::from_stream(forged_bearer_body))
+            .unwrap();
+        forged_bearer_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 10],
+                41003,
+            ))));
+        let forged_bearer = router.clone().oneshot(forged_bearer_req).await.unwrap();
+        assert_eq!(forged_bearer.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let authed_body = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{\"ok\":true}"));
+        };
+        let mut authed_req = Request::builder()
+            .method(Method::POST)
+            .uri("/post")
+            .header(header::AUTHORIZATION, "Bearer tenant-c-victim")
+            .body(Body::from_stream(authed_body))
+            .unwrap();
+        authed_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 20],
+                42001,
+            ))));
+        let authed_post = router.clone().oneshot(authed_req).await.unwrap();
+        assert_eq!(authed_post.status(), StatusCode::OK);
+        slow_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hardening2_ingress_enforces_header_bounds_and_strict_content_length_validation() {
+        use tower::ServiceExt;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let upstream = serve(Router::new().fallback(any(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                "ok"
+            }
+        })))
+        .await;
+        let router = ingress_router(&upstream.url).unwrap();
+
+        // > 64 headers rejected with 431.
+        let mut too_many = Request::builder().uri("/healthz");
+        for i in 0..=MAX_HEADERS {
+            too_many = too_many.header(format!("x-h-{i}"), "v");
+        }
+        let response = router
+            .clone()
+            .oneshot(too_many.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+        );
+
+        // > 16 KiB header bytes rejected with 431.
+        let oversized_headers = Request::builder()
+            .uri("/healthz")
+            .header("x-big-a", "a".repeat(9000))
+            .header("x-big-b", "b".repeat(9000))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(oversized_headers).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+        );
+
+        // Duplicate Content-Length rejected with 400.
+        let dup_cl = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/events")
+            .header(header::CONTENT_LENGTH, "10")
+            .header(header::CONTENT_LENGTH, "10")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(dup_cl).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Non-ASCII-digit Content-Length ("+10") rejected with 400.
+        let bad_cl = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/events")
+            .header(header::CONTENT_LENGTH, "+10")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(bad_cl).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Content-Length + Transfer-Encoding ambiguity rejected with 400.
+        let cl_te = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/events")
+            .header(header::CONTENT_LENGTH, "10")
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(cl_te).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Over-limit Content-Length rejected with 413.
+        let big_cl = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/events")
+            .header(header::CONTENT_LENGTH, (MAX_BODY + 1).to_string())
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(big_cl).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

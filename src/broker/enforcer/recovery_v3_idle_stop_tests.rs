@@ -535,3 +535,117 @@ async fn finish_failed_ledger_fixture(mut fixture: IdleStopFixture) {
     drop(std::mem::replace(&mut fixture.state, fixture_state()));
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn recovery_attempt_owner_retains_non_due_live_target_until_deadline_and_buffers_queue() {
+    let mut fixture = IdleStopFixture::with_stop_budget(1);
+    let attempt = fixture.state.recovery_attempt.as_ref().unwrap().clone();
+
+    // Schedule a non-cancelled live target whose deadline is 1 second in the future.
+    let mut registration = unavailable_registration(fixture.root.path(), "deferred-live-v04");
+    let clock = NativeHostClock::new().unwrap().sample().unwrap();
+    registration.arm.deadline_ns_decimal = checked_deadline(clock.continuous_ns().unwrap(), 1)
+        .unwrap()
+        .to_string();
+    registration.arm.clock = clock;
+    registration.arm.timeout_seconds = 1;
+    registration.receipt.input_hash = registration.arm.input_hash().unwrap();
+    let request = RestoreRequiredStopV1 {
+        version: 1,
+        request_id: Uuid::new_v4(),
+        registration_hash: registration.digest().unwrap(),
+        source: StopSourceV1 {
+            scope_hash: "d".repeat(64),
+            job_id: Uuid::new_v4(),
+            intent_hash: registration.arm.intent_hash.clone(),
+            confirmed_head: RevisionRefV1::new(1, &"b".repeat(64)).unwrap(),
+            arm_operation_index: 0,
+        },
+        registration,
+        cancel_generation: 0,
+        durable_cancel: None,
+        cancel_prefix: Vec::new(),
+    };
+    request.validate().unwrap();
+    attempt.try_schedule(request).unwrap();
+
+    // Before the deadline expires, the target must be retained in the deferred
+    // deadline table (not silently dropped), must not count as an executed stop
+    // attempt yet, and must block idle shutdown.
+    let defer_wait = Instant::now() + Duration::from_millis(500);
+    while attempt.deferred_count() == 0 && Instant::now() < defer_wait {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        attempt.deferred_count(),
+        1,
+        "non-due non-cancelled live target must be retained until its deadline"
+    );
+    assert_eq!(
+        attempt.observations().0,
+        0,
+        "non-due target must not be dropped and counted before deadline expiry"
+    );
+    assert_eq!(
+        attempt.check_sealed_idle(),
+        Err(EnforcerError::NotIdle),
+        "idle shutdown must be refused while a deferred live target awaits its deadline"
+    );
+
+    // Once the 1-second deadline elapses, the catch-up owner must execute the
+    // stop attempt and clear the deferred entry.
+    let due_wait = Instant::now() + Duration::from_secs(3);
+    while attempt.observations().0 == 0 && Instant::now() < due_wait {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        attempt.observations().0,
+        1,
+        "deferred live target must execute a stop attempt when its deadline arrives"
+    );
+    assert_eq!(attempt.deferred_count(), 0);
+
+    // Verify the catch-up queue buffers multiple concurrent overflow submissions
+    // (previously sync_channel(1) dropped surplus after 1 queued target).
+    attempt.fixture_pause_attempt(true);
+    attempt
+        .try_schedule_legacy(unavailable_registration(fixture.root.path(), "burst-0"))
+        .unwrap();
+    let pause_wait = Instant::now() + Duration::from_secs(2);
+    while !attempt.observations().2 && Instant::now() < pause_wait {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(attempt.observations().2);
+    for idx in 1..=4 {
+        attempt
+            .try_schedule_legacy(unavailable_registration(
+                fixture.root.path(),
+                &format!("burst-{idx}"),
+            ))
+            .expect("bounded catch-up queue must retain concurrent overflow burst");
+    }
+    assert_eq!(attempt.overflow_drops(), 0);
+    attempt.fixture_pause_attempt(false);
+    let drain_wait = Instant::now() + Duration::from_secs(5);
+    while (attempt.observations().0 < 6 || attempt.observations().2) && Instant::now() < drain_wait
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(attempt.observations().0, 6);
+    assert!(!attempt.observations().2);
+
+    // Clean idle teardown joins both the catch-up thread and Full3 support.
+    let (mut closing, session) = fixture.authenticated(RequestedRole::Full).await;
+    let reply = request_full(
+        &mut closing,
+        &session,
+        FullCommand::ShutdownIfIdle {},
+        REGISTER_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reply, FullReply::Acknowledged {}));
+    assert!(attempt.known_idle_joined());
+    drop(closing);
+    fixture.finish().await;
+}

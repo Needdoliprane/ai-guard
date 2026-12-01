@@ -548,9 +548,11 @@ impl ControlOwner {
         )
         .await;
         let _ = timeout_at(closing_deadline, output.shutdown()).await;
-        // Timeout leaves the handle retained in IoOwner. The service registry
-        // must retain self/io and refuse replacement until explicit join.
-        timeout_at(closing_deadline, self.io.join_pending())
+        // Timeout leaves the handle retained in IoOwner. Give join_pending its
+        // own bounded deadline so worker-controlled output pipe backpressure
+        // cannot starve joining the tenant-shared IO handle.
+        let join_deadline = Instant::now() + FRAME_TIME;
+        timeout_at(join_deadline, self.io.join_pending())
             .await
             .map_err(|_| ControlError::NeedsReconciliation)??;
         result

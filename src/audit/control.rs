@@ -649,7 +649,8 @@ fn validate_projections(
                 // Only the supervision input carries an owned settlement.
                 anyhow::ensure!(
                     stored.event.kind != "control.worker.transition"
-                        || record.action != worker_transition::OWNED_SETTLEMENT_ACTION,
+                        || (record.action != worker_transition::OWNED_SETTLEMENT_ACTION
+                            && record.action != worker_transition::OWNED_INDOUBT_SETTLEMENT_ACTION),
                     "owned settlement outside its supervision input"
                 );
                 worker_transition::replay_record(previous, &record)?;
@@ -1923,9 +1924,24 @@ impl Store {
         let worker = load_worker(&tx, &mutation.worker_id)?.ok_or(ControlFailure::NotFound)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].contains(&version) {
+            enforce_owned_indoubt_guard(&worker, mutation)?;
             require_execution_step(&tx, &mutation.transition)?;
             if matches!(&mutation.transition, WorkerTransitionV1::CreateIssued) {
                 supervision::can_create(&tx, &worker)?;
+            }
+        } else if worker.state == WorkerStateV1::InDoubt {
+            // Even on historical schema 2 stores, never promote an `InDoubt`
+            // worker back to `Running` or allow a fresh `StartClaim`.
+            match &mutation.transition {
+                WorkerTransitionV1::StartClaim { .. } => {
+                    return Err(ControlFailure::Conflict.into());
+                }
+                WorkerTransitionV1::Observe { .. } => {
+                    let mut probe = worker.clone();
+                    apply_worker_transition(&mut probe, mutation)?;
+                    conflict(probe.state != WorkerStateV1::Running)?;
+                }
+                _ => {}
             }
         }
         let (stored, record) = self.persist_worker_transition(&tx, worker, mutation, input_hash)?;

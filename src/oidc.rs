@@ -308,7 +308,7 @@ impl OidcProvider {
             &self.config,
         )
     }
-    async fn ensure_ready(&self) -> Result<(), OidcError> {
+    pub async fn ensure_ready(&self) -> Result<(), OidcError> {
         let ready = {
             let cache = self
                 .cache

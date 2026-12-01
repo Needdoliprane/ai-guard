@@ -500,7 +500,7 @@ mod tests {
         native.enroll(revoked, BrokerRuntimeKindV1::Docker, "revoked")?;
         native.revoke_grant(revoked, "revoked-grant")?;
         let expired = Uuid::new_v4();
-        let deadline = chrono::Utc::now() + chrono::Duration::seconds(2);
+        let deadline = chrono::Utc::now() + chrono::Duration::seconds(5);
         native.enroll_until(expired, BrokerRuntimeKindV1::Docker, "expired", deadline)?;
         if let Ok(remaining) =
             (deadline - chrono::Utc::now() + chrono::Duration::milliseconds(200)).to_std()

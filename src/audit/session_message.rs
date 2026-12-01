@@ -524,7 +524,8 @@ fn authorize_send(
 
 /// The session's resource ACL for sending: the active nominative grant must
 /// name the caller as owner. Shares carry read permissions only; a shared
-/// reader never gains the mutation.
+/// reader never gains the mutation. Missing and non-owned sessions return
+/// `PermissionDenied` uniformly so session existence cannot be probed.
 fn require_session_owner(
     tx: &Connection,
     current: &AuthorizedScopeV1,
@@ -539,7 +540,7 @@ fn require_session_owner(
         "SELECT payload_json FROM identity_resources WHERE resource_key=?1",
         &resource.key()?,
     )?
-    .ok_or(failure(IdentityFailureV1::NotFound))?;
+    .ok_or(failure(IdentityFailureV1::PermissionDenied))?;
     anyhow::ensure!(
         grant.active
             && grant.resource == resource
@@ -673,6 +674,7 @@ impl Store {
     /// tenant business data: the audit retains metadata only. An exact replay
     /// returns the retained result to a still-authorized caller; divergent
     /// content under the same operation is a conflict.
+    #[cfg(test)]
     pub(crate) fn modern_session_message_send(
         &self,
         epoch: &crate::human_authority::HumanSourcesWriteEpoch,
@@ -680,6 +682,30 @@ impl Store {
         scope: &AuthorizedScopeV1,
         request: &SessionMessageRequestV1,
         expected: HumanDiscoveryGeneration,
+    ) -> anyhow::Result<(SessionMessageReceiptV1, Option<HumanDiscoveryGeneration>)> {
+        self.modern_session_message_send_guarded(
+            epoch,
+            source,
+            scope,
+            request,
+            expected,
+            |_| Ok(()),
+        )
+    }
+
+    /// Guarded variant of `modern_session_message_send` that invokes
+    /// `still_authorized` immediately before SQLite COMMIT (and before
+    /// returning a replayed receipt) so a RegisteredContext or local credential
+    /// closed/expired while waiting for the write epoch aborts with zero effect.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn modern_session_message_send_guarded(
+        &self,
+        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
+        source: &crate::human_authority::OwnedSourceToken,
+        scope: &AuthorizedScopeV1,
+        request: &SessionMessageRequestV1,
+        expected: HumanDiscoveryGeneration,
+        mut still_authorized: impl FnMut(&CheckedTransaction<'_>) -> anyhow::Result<()>,
     ) -> anyhow::Result<(SessionMessageReceiptV1, Option<HumanDiscoveryGeneration>)> {
         request
             .validate()
@@ -694,44 +720,51 @@ impl Store {
         if human_modern::discovery_generation(&tx)? != expected {
             return Err(HumanDiscoveryStale.into());
         }
-        // Authorization is revalidated before any replay disclosure.
+        // Authorization and session ownership precede EVERY lookup, replay
+        // comparison, lifecycle check, and epoch check so neither existence,
+        // state, input_epoch, nor message content hash can be probed.
         let current = authorize_send(&tx, scope, &self.tenant_id)?;
+        let session_id = request.session_id.to_string();
+        require_session_owner(&tx, &current, &session_id)?;
         let clock = workload::capture_control_time(&tx)?;
         let input_hash = request.input_hash()?;
         let content_hash = request.content_hash()?;
         let operation_id = request.operation_id.to_string();
+        let principal_key = current.principal().key()?;
         // An exact replay reconciles a lost response: it serves the retained
-        // result to its still-authorized nominative initiator even if the
-        // channel has since closed or advanced. STOP closes the right to emit
-        // new input, not the reconciliation of an already retained record.
+        // result to its still-authorized nominative initiator in the same
+        // organization and session even if the channel has since closed or
+        // advanced. Principal, organization_scope, and session ownership are
+        // verified BEFORE comparing input_hash so no hash oracle exists.
         if let Some(row) = message_row(&tx, &operation_id)? {
-            anyhow::ensure!(row.input_hash == input_hash, IdentityFailureV1::Conflict);
             anyhow::ensure!(
-                row.principal_key == current.principal().key()?,
+                row.principal_key == principal_key
+                    && row.organization_scope == current.organization_scope()
+                    && row.session_id == session_id,
                 failure(IdentityFailureV1::PermissionDenied)
             );
+            anyhow::ensure!(row.input_hash == input_hash, IdentityFailureV1::Conflict);
             let event = stored_event(&tx, row.event_seq)?;
             anyhow::ensure!(event.hash == row.event_hash, IdentityFailureV1::Conflict);
+            still_authorized(&tx)?;
             let mut receipt: SessionMessageReceiptV1 = serde_json::from_str(&row.receipt_json)?;
             receipt.replayed = true;
             return Ok((receipt, None));
         }
         // A new enqueue revalidates the retained binding (STOP, deadline, epoch
-        // pin), the session's owner ACL and the masking policy before any effect.
-        let session_id = request.session_id.to_string();
-        let binding =
-            conversation_row(&tx, &session_id)?.ok_or(failure(IdentityFailureV1::NotFound))?;
+        // pin) and masking policy before any effect.
+        let binding = conversation_row(&tx, &session_id)?
+            .ok_or(failure(IdentityFailureV1::PermissionDenied))?;
         anyhow::ensure!(
             binding.tenant_id == self.tenant_id,
-            failure(IdentityFailureV1::NotFound)
+            failure(IdentityFailureV1::PermissionDenied)
         );
-        require_emittable_binding(&binding, clock.at())?;
         require_unstopped(&tx, &session_id)?;
+        require_emittable_binding(&binding, clock.at())?;
         anyhow::ensure!(
             binding.input_epoch == request.expected_input_epoch,
             SessionMessageFailureV1::BindingChanged
         );
-        require_session_owner(&tx, &current, &session_id)?;
         // The approved masking policy must preserve the instruction exactly;
         // otherwise it is refused with a fixed reason before enqueue.
         anyhow::ensure!(
@@ -744,7 +777,6 @@ impl Store {
             [&session_id],
             |r| r.get(0),
         )?;
-        let principal_key = current.principal().key()?;
         let unresolved_principal: i64 = tx.query_row(
             "SELECT count(*) FROM session_messages WHERE principal_key=?1 AND status!='acknowledged'",
             [&principal_key],
@@ -780,7 +812,7 @@ impl Store {
             serde_json::to_value(&event)? == original,
             "session message enqueue requires redaction"
         );
-        let stored = self.append_authorized_in_transaction(&tx, event, payload, &clock)?;
+        let stored = self.append_authorized_ordinary_in_transaction(&tx, event, payload, &clock)?;
         let receipt = SessionMessageReceiptV1 {
             version: 1,
             operation_id: request.operation_id,
@@ -816,12 +848,15 @@ impl Store {
             ],
         )?;
         // The enqueue changes no identity authorization revision.
-        self.commit_authorized(tx, &clock)?;
+        workload::validate_fresh_control_time(&tx, &clock)?;
+        self.commit_checked_guarded(tx, |tx| still_authorized(tx))?;
         Ok((receipt, None))
     }
 
     /// Read one retained message receipt (metadata only) for a still-authorized
     /// owner. Revocation of the identity, membership or context closes it.
+    /// Missing and non-owned operations return `PermissionDenied` uniformly so
+    /// operation existence cannot be probed across principals.
     pub(crate) fn modern_session_message_receipt(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -833,7 +868,7 @@ impl Store {
         self.with_modern_read(access, |tx| {
             let current = authorize_send(tx, scope, &self.tenant_id)?;
             let row = message_row(tx, &operation.to_string())?
-                .ok_or(failure(IdentityFailureV1::NotFound))?;
+                .ok_or(failure(IdentityFailureV1::PermissionDenied))?;
             require_session_owner(tx, &current, &row.session_id)?;
             read_message_receipt(tx, operation, &row)
         })
@@ -957,10 +992,9 @@ impl Store {
                 binding.tenant_id == self.tenant_id,
                 failure(IdentityFailureV1::NotFound)
             );
-            anyhow::ensure!(
-                binding.status != SessionConversationStatusV1::Closed,
-                SessionMessageFailureV1::SessionClosed
-            );
+            let clock = workload::capture_control_time(tx)?;
+            require_unstopped(tx, session_id)?;
+            require_emittable_binding(&binding, clock.at())?;
             let mut statement = tx.prepare(
                 "SELECT operation_id FROM session_messages WHERE session_id=?1 AND status='queued' ORDER BY event_seq",
             )?;
@@ -1129,7 +1163,11 @@ impl Store {
             row.status == status_str(SessionMessageStatusV1::Unknown),
             IdentityFailureV1::Conflict
         );
+        let binding =
+            conversation_row(&tx, &row.session_id)?.ok_or(failure(IdentityFailureV1::NotFound))?;
         let clock = workload::capture_control_time(&tx)?;
+        require_unstopped(&tx, &row.session_id)?;
+        require_emittable_binding(&binding, clock.at())?;
         let mut event = Event::new(TRANSMITTED_KIND);
         event.id = event_id;
         event.timestamp = crate::broker_registry::format_time(clock.at());
@@ -1198,14 +1236,13 @@ impl Store {
             row.status == status_str(SessionMessageStatusV1::Transmitted),
             IdentityFailureV1::Conflict
         );
-        // STOP or rebind can commit before a local slot learns of it. Fence
-        // a fresh ACK against the durable binding within this transaction.
+        // STOP, expiry, or rebind can commit before a local slot learns of it.
+        // Fence a fresh ACK against durable STOP, expiry, and binding in tx.
         let binding =
             conversation_row(&tx, &row.session_id)?.ok_or(failure(IdentityFailureV1::NotFound))?;
-        anyhow::ensure!(
-            binding.status != SessionConversationStatusV1::Closed,
-            SessionMessageFailureV1::SessionClosed
-        );
+        let clock = workload::capture_control_time(&tx)?;
+        require_unstopped(&tx, &row.session_id)?;
+        require_emittable_binding(&binding, clock.at())?;
         anyhow::ensure!(
             binding.status == SessionConversationStatusV1::Active,
             SessionMessageFailureV1::ChannelNotAdmitted
@@ -1215,7 +1252,6 @@ impl Store {
                 && binding.fingerprint()? == row.binding_fingerprint,
             SessionMessageFailureV1::BindingChanged
         );
-        let clock = workload::capture_control_time(&tx)?;
         let mut event = Event::new(ACKNOWLEDGED_KIND);
         event.id = event_id;
         event.timestamp = crate::broker_registry::format_time(clock.at());
@@ -1298,10 +1334,9 @@ impl Store {
             binding.tenant_id == self.tenant_id,
             failure(IdentityFailureV1::NotFound)
         );
-        anyhow::ensure!(
-            binding.status != SessionConversationStatusV1::Closed,
-            SessionMessageFailureV1::SessionClosed
-        );
+        let clock = workload::capture_control_time(&tx)?;
+        require_unstopped(&tx, &command.session_id)?;
+        require_emittable_binding(&binding, clock.at())?;
         require_local_session_grant(&tx, &self.tenant_id, &command.session_id)?;
         anyhow::ensure!(
             binding.input_epoch == command.expected_input_epoch,
@@ -1319,7 +1354,6 @@ impl Store {
             .checked_add(1)
             .ok_or(failure(IdentityFailureV1::InvalidRequest))?;
         binding.status = SessionConversationStatusV1::Active;
-        let clock = workload::capture_control_time(&tx)?;
         let mut event = Event::new(CONVERSATION_BOUND_KIND);
         event.id = event_id;
         event.timestamp = crate::broker_registry::format_time(clock.at());

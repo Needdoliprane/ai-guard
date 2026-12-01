@@ -1556,7 +1556,11 @@ fn reserve(
                 if let Some(attempt) = &state.recovery_attempt {
                     // Scheduling an exact attempt is not active ownership.
                     // The source/cache and its cause remain retained.
-                    let _ = attempt.try_schedule(request);
+                    if let Err(error) = attempt.try_schedule(request) {
+                        eprintln!(
+                            "broker enforcer: recovery catch-up scheduling failed for arm {key}: {error:?}"
+                        );
+                    }
                 }
                 return Err(EnforcerError::Capacity);
             }

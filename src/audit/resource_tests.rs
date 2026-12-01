@@ -948,3 +948,91 @@ fn rollback_failure_and_permanent_latch_block_reads_and_clear_lease_authority() 
         assert!(store.overview().is_err());
     }
 }
+
+#[test]
+fn v03_sqlite_ioerr_write_quota_and_legacy_busy_commit_do_not_permanently_latch() {
+    // (1) Typed SQLITE_IOERR_WRITE / FSYNC / SHMSIZE and OS EFBIG / EDQUOT classify as
+    // recoverable disk/capacity exhaustion, while generic IO/corruption stay permanent.
+    for ext in [
+        rusqlite::ffi::SQLITE_IOERR_WRITE,
+        rusqlite::ffi::SQLITE_IOERR_FSYNC,
+        rusqlite::ffi::SQLITE_IOERR_SHMSIZE,
+    ] {
+        let err: anyhow::Error = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::SystemIoFailure,
+                extended_code: ext,
+            },
+            None,
+        )
+        .into();
+        assert!(
+            storage::disk_full(&err),
+            "extended code {ext} should be recoverable"
+        );
+    }
+    let read_ioerr: anyhow::Error = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ErrorCode::SystemIoFailure,
+            extended_code: rusqlite::ffi::SQLITE_IOERR_READ,
+        },
+        None,
+    )
+    .into();
+    assert!(!storage::disk_full(&read_ioerr));
+    let corrupt: anyhow::Error = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+        None,
+    )
+    .into();
+    assert!(!storage::disk_full(&corrupt));
+
+    for code in [libc::EFBIG, libc::EDQUOT] {
+        let (_directory, store) = fixture();
+        fail_names_on(&store, 1, code);
+        let err = store.append(Event::new("fixture.v03_quota")).unwrap_err();
+        assert!(
+            storage::disk_full(&err),
+            "os error {code} should be recoverable"
+        );
+        assert!(store.permanently_healthy());
+        assert!(!store.healthy());
+        assert!(store.events(&EventQuery::default()).is_ok());
+        assert!(store.healthy());
+    }
+
+    // (2) Legacy DELETE-journal Store hitting SQLITE_BUSY during COMMIT (concurrent reader
+    // holding a SHARED lock past busy_timeout) rolls back cleanly without latching unhealthy.
+    let (directory, store) = fixture();
+    {
+        let db = store.db.lock().unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        db.busy_timeout(std::time::Duration::from_millis(25))
+            .unwrap();
+    }
+    let before_head = store.head().unwrap();
+    let reader = Connection::open(directory.path().join("audit.sqlite")).unwrap();
+    reader
+        .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM events;")
+        .unwrap();
+    let busy_err = store
+        .append(Event::new("fixture.v03_busy_commit"))
+        .unwrap_err();
+    assert!(
+        review_access::sqlite_busy(&busy_err),
+        "expected SQLITE_BUSY on DELETE-mode commit, got: {busy_err:#}"
+    );
+    assert!(
+        store.permanently_healthy() && store.healthy(),
+        "SQLITE_BUSY after clean rollback must not permanently latch Store"
+    );
+    reader.execute_batch("COMMIT").unwrap();
+    drop(reader);
+    assert_eq!(store.head().unwrap(), before_head);
+    let appended = store.append(Event::new("fixture.v03_after_busy")).unwrap();
+    assert_eq!(appended.seq, before_head + 1);
+    assert!(store.integrity().unwrap().valid);
+}

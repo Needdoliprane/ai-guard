@@ -88,6 +88,7 @@ const MAX_EXPORT_DEPTH: usize = 64;
 pub struct PreparedWorkspace {
     pub archive: tempfile::NamedTempFile,
     pub manifest: Manifest,
+    pub(crate) directories: BTreeSet<String>,
     pub excluded: Vec<String>,
     pub excluded_count: usize,
     pub source: PathBuf,
@@ -104,7 +105,7 @@ impl Limits {
 }
 
 fn excluded_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = export_policy_name(name);
     [
         ".git",
         ".ssh",
@@ -333,15 +334,33 @@ fn open_beneath(_root: &File, _path: &Path) -> Result<File> {
 }
 
 pub fn prepare_workspace(source: &Path, limits: Limits) -> Result<PreparedWorkspace> {
-    prepare_workspace_excluding(source, limits, &[])
+    prepare_workspace_excluding_in(source, limits, &[], None)
+}
+
+pub fn prepare_workspace_in(
+    source: &Path,
+    staging_dir: &Path,
+    limits: Limits,
+) -> Result<PreparedWorkspace> {
+    prepare_workspace_excluding_in(source, limits, &[], Some(staging_dir))
 }
 
 /// Exclude retained control directories by filesystem identity, including when
 /// their pathname uses a case alias or their name is not a reserved directory.
+#[cfg(test)]
 pub(crate) fn prepare_workspace_excluding(
     source: &Path,
     limits: Limits,
     excluded_roots: &[&File],
+) -> Result<PreparedWorkspace> {
+    prepare_workspace_excluding_in(source, limits, excluded_roots, None)
+}
+
+fn prepare_workspace_excluding_in(
+    source: &Path,
+    limits: Limits,
+    excluded_roots: &[&File],
+    staging_dir: Option<&Path>,
 ) -> Result<PreparedWorkspace> {
     if fs::symlink_metadata(source)?.file_type().is_symlink() {
         bail!("the project root must not be a symlink");
@@ -356,7 +375,7 @@ pub(crate) fn prepare_workspace_excluding(
     let root = open_beneath(&File::open("/")?, source.strip_prefix("/")?)?;
     #[cfg(not(unix))]
     let root = File::open(&source)?;
-    collect_workspace_from_root(&source, &root, limits, excluded_roots)
+    collect_workspace_from_root_in(&source, &root, limits, excluded_roots, staging_dir)
 }
 
 /// Collect using the descriptor selected by the caller, without reopening the
@@ -368,6 +387,16 @@ fn collect_workspace_from_root(
     root: &File,
     limits: Limits,
     excluded_roots: &[&File],
+) -> Result<PreparedWorkspace> {
+    collect_workspace_from_root_in(source, root, limits, excluded_roots, None)
+}
+
+fn collect_workspace_from_root_in(
+    source: &Path,
+    root: &File,
+    limits: Limits,
+    excluded_roots: &[&File],
+    staging_dir: Option<&Path>,
 ) -> Result<PreparedWorkspace> {
     if !root.metadata()?.is_dir() {
         bail!("project must be a directory");
@@ -435,9 +464,13 @@ fn collect_workspace_from_root(
             bail!("project ancestry exceeds the supported control-exclusion bound");
         }
     }
-    let mut archive = tempfile::NamedTempFile::new()?;
+    let mut archive = match staging_dir {
+        Some(dir) => tempfile::NamedTempFile::new_in(dir)?,
+        None => tempfile::NamedTempFile::new()?,
+    };
     let mut builder = tar::Builder::new(archive.as_file_mut());
     let mut manifest = Manifest::new();
+    let mut directories = BTreeSet::new();
     let mut excluded = Vec::new();
     let mut excluded_count = 0;
     let mut bytes = 0_u64;
@@ -500,6 +533,7 @@ fn collect_workspace_from_root(
             header.set_size(0);
             header.set_mode(0o755);
             builder.append_data(&mut header, &relative, std::io::empty())?;
+            directories.insert(relative.to_string_lossy().into_owned());
         } else if metadata.is_file() {
             #[cfg(unix)]
             {
@@ -554,6 +588,7 @@ fn collect_workspace_from_root(
     Ok(PreparedWorkspace {
         archive,
         manifest,
+        directories,
         excluded,
         excluded_count,
         source: source.to_owned(),
@@ -623,12 +658,29 @@ pub fn extract_workspace_with_report<R: Read>(
     Ok(report)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ScannedArchive {
+    report: ExportReport,
+    directories: BTreeSet<String>,
+}
+
 /// Inspect a bounded runtime archive without writing its contents on the host.
 /// Recovery uses the immutable workspace volume, so this operation must not
 /// depend on the continued existence of the original project directory.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn scan_workspace_archive<R: Read>(reader: R, limits: Limits) -> Result<Manifest> {
-    Ok(read_workspace_archive(reader, limits, None)?.manifest)
+    Ok(read_workspace_archive_scanned(reader, limits, None)?
+        .report
+        .manifest)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn scan_workspace_archive_with_directories<R: Read>(
+    reader: R,
+    limits: Limits,
+) -> Result<(Manifest, BTreeSet<String>)> {
+    let scanned = read_workspace_archive_scanned(reader, limits, None)?;
+    Ok((scanned.report.manifest, scanned.directories))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -637,6 +689,15 @@ fn read_workspace_archive<R: Read>(
     limits: Limits,
     staging: Option<&anchored_export::Staging>,
 ) -> Result<ExportReport> {
+    Ok(read_workspace_archive_scanned(reader, limits, staging)?.report)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_workspace_archive_scanned<R: Read>(
+    reader: R,
+    limits: Limits,
+    staging: Option<&anchored_export::Staging>,
+) -> Result<ScannedArchive> {
     let mut archive = tar::Archive::new(reader.take(limits.max_archive_bytes() as u64));
     let mut seen = BTreeMap::new();
     let mut directories = BTreeSet::new();
@@ -798,9 +859,15 @@ fn read_workspace_archive<R: Read>(
         )
         .context("cannot report export safety policy")?;
     }
-    Ok(ExportReport {
-        manifest,
-        omitted_entries,
+    Ok(ScannedArchive {
+        report: ExportReport {
+            manifest,
+            omitted_entries,
+        },
+        directories: directories
+            .into_iter()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .collect(),
     })
 }
 
@@ -1475,6 +1542,44 @@ mod tests {
             assert!(
                 error.to_string().contains("private Claude audit archive"),
                 "{error:#}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_import_excludes_unicode_folded_and_zero_width_sensitive_names() {
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().canonicalize().unwrap();
+        let sensitive_paths = [
+            ".\u{feff}env",
+            ".e\u{200d}nv",
+            ".\u{feff}git/config",
+            ".\u{00df}h/config",
+            "secret\u{017f}/token.txt",
+            "server.\u{212a}ey",
+        ];
+        let safe_file = "src/lib.rs";
+        for rel in sensitive_paths.iter().chain(std::iter::once(&safe_file)) {
+            let path = project_path.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"SYNTHETIC_CONTENT").unwrap();
+        }
+        let prepared = prepare_workspace(&project_path, Limits::default()).unwrap();
+        let authorized =
+            AuthorizedSource::open(&project_path, std::slice::from_ref(&project_path)).unwrap();
+        let anchored = authorized.prepare(Limits::default(), &[]).unwrap();
+
+        assert!(prepared.manifest.contains_key(safe_file));
+        assert!(anchored.manifest.contains_key(safe_file));
+        for rel in sensitive_paths {
+            assert!(
+                !prepared.manifest.contains_key(rel),
+                "prepare_workspace imported sensitive folded path {rel:?}"
+            );
+            assert!(
+                !anchored.manifest.contains_key(rel),
+                "AuthorizedSource::prepare imported sensitive folded path {rel:?}"
             );
         }
     }

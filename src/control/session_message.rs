@@ -352,6 +352,7 @@ impl StdioConversation {
         let mut command = std::process::Command::new(program);
         command
             .args(args)
+            .env_clear()
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
@@ -373,7 +374,8 @@ impl StdioConversation {
         let mut child = command.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
-        let (sender, lines) = std::sync::mpsc::channel();
+        const MAX_BUFFERED_LINES: usize = 64;
+        let (sender, lines) = std::sync::mpsc::sync_channel(MAX_BUFFERED_LINES);
         let channel = Self {
             child: Some(child),
             retire,
@@ -784,3 +786,56 @@ impl Drop for StdioConversation {
 #[cfg(test)]
 #[path = "session_message_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod stdio_hardening_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::time::Duration;
+
+    #[test]
+    fn stdio_conversation_clears_parent_env_and_bounds_stdout_queue() {
+        // Verify env_clear() strips parent environment variables while keeping explicit entries.
+        let mut child = StdioConversation::spawn_with_env(
+            std::ffi::OsStr::new("/usr/bin/env"),
+            &[],
+            &[(
+                OsString::from("AI_GUARD_EXPLICIT_ONLY"),
+                OsString::from("present"),
+            )],
+        )
+        .unwrap();
+        let mut observed = Vec::new();
+        while let Ok(line) = child.read_line(Duration::from_secs(2)) {
+            observed.push(line.trim().to_owned());
+        }
+        assert!(
+            observed
+                .iter()
+                .any(|l| l == "AI_GUARD_EXPLICIT_ONLY=present"),
+            "explicit env entry missing: {observed:?}"
+        );
+        assert!(
+            !observed
+                .iter()
+                .any(|l| l.starts_with("CARGO_MANIFEST_DIR=")),
+            "parent environment leaked into child: {observed:?}"
+        );
+
+        // Verify bounded sync_channel delivers frames in order and handles >64 lines cleanly.
+        let mut flood = StdioConversation::spawn(
+            std::ffi::OsStr::new("/bin/sh"),
+            &[
+                OsString::from("-c"),
+                OsString::from(
+                    "i=0; while [ $i -lt 96 ]; do printf '%s\\n' \"$i\"; i=$((i+1)); done",
+                ),
+            ],
+        )
+        .unwrap();
+        for expected in 0..96 {
+            let line = flood.read_line(Duration::from_secs(2)).unwrap();
+            assert_eq!(line.trim(), expected.to_string());
+        }
+    }
+}

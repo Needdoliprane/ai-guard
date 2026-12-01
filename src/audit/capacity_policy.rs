@@ -21,6 +21,10 @@ pub struct AuditCapacityV1 {
     pub bytes: u64,
 }
 impl AuditCapacityV1 {
+    #[cfg(feature = "mysql-storage")]
+    pub(crate) fn checked_add(self, other: Self) -> anyhow::Result<Self> {
+        self.add(other)
+    }
     pub(super) fn add(self, other: Self) -> anyhow::Result<Self> {
         Ok(Self {
             events: self
@@ -186,6 +190,32 @@ impl AuditCapacityPolicyV1 {
         anyhow::ensure!(
             next.within(physical.subtract(reserves)?),
             AuditCapacityFailureV1::OrdinaryWriteBudgetExhausted
+        );
+        Ok(())
+    }
+
+    /// Admit one human read audit event against the shared capacity policy:
+    /// enforces `human_reads_enabled()`, `control_reserve + identity_reserve`,
+    /// cumulative tenant `human_tenant`, and per-principal `human_principal`
+    /// (matching SQLite `audit::capacity::Cache::admit` for `Class::HumanRead`).
+    #[cfg(feature = "mysql-storage")]
+    pub(crate) fn admit_human_read(
+        &self,
+        physical: AuditCapacityV1,
+        next_total: AuditCapacityV1,
+        next_tenant_reads: AuditCapacityV1,
+        next_principal_reads: AuditCapacityV1,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.human_reads_enabled(),
+            AuditCapacityFailureV1::HumanReadDisabled
+        );
+        let limit = physical.subtract(self.control_reserve.add(self.identity_reserve)?)?;
+        anyhow::ensure!(
+            next_total.within(limit)
+                && next_tenant_reads.within(self.human_tenant)
+                && next_principal_reads.within(self.human_principal),
+            AuditCapacityFailureV1::HumanReadBudgetExhausted
         );
         Ok(())
     }

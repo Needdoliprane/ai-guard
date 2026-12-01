@@ -22,6 +22,7 @@ use super::{
     KubernetesError, KubernetesRuntime,
     bootstrap::BootstrapCapacity,
     session::SessionBootstrapBindingV2,
+    session_admission::{KubernetesSessionAdmissionError, KubernetesSessionAdmissionV2},
     session_attach::{AttachAttemptV2, AttachIdentityV2},
     session_claim::{
         KubernetesSessionClaimRequestV2, KubernetesSessionStorageRequestV2,
@@ -553,13 +554,24 @@ impl<'a, L: SessionLedgerV2> SessionDriverV2<'a, L> {
         }
     }
 
-    /// Gate release of a Held observation with the armed deadline (R3).
+    /// Gate release of a Held observation with the armed deadline (R3) after
+    /// re-verifying the admitted default-deny NetworkPolicy precondition.
     pub(crate) async fn release_pod(
         &mut self,
         subject: Subject,
         instance: &SessionInstanceV2,
+        admission: &KubernetesSessionAdmissionV2,
         deadline: &KubernetesSessionDeadlineArmV2,
     ) -> Driven<()> {
+        self.runtime
+            .verify_network_policy(admission)
+            .await
+            .map_err(|error| match error {
+                KubernetesSessionAdmissionError::Kubernetes(error) => {
+                    KubernetesSessionRuntimeError::Kubernetes(error)
+                }
+                _ => KubernetesSessionRuntimeError::NetworkPolicyChanged,
+            })?;
         let observed = self.runtime.observe_session_instance(instance).await?;
         let body = release_gate_request(
             self.runtime.binding(),
@@ -578,9 +590,13 @@ impl<'a, L: SessionLedgerV2> SessionDriverV2<'a, L> {
                 Some(deadline),
             )
             .await?;
-        let sent = self
-            .runtime
-            .release_session_gate(instance, &observed, permit, &self.cancelled);
+        let sent = self.runtime.release_session_gate(
+            instance,
+            &observed,
+            admission,
+            permit,
+            &self.cancelled,
+        );
         let outcome = self.sent(&ack, sent.await).await?;
         self.finish(&ack, instance.pod_uid(), release_outcome(outcome))
             .await

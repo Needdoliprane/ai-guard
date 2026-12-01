@@ -284,6 +284,74 @@ impl Store {
             discovery_generation(tx)
         })
     }
+
+    /// Streaming startup-only producer for C07 broker candidate isolation:
+    /// visits ONLY active, non-revoked, unexpired `broker` credential digests
+    /// whose broker grant is also active, unexpired, and bound to the same
+    /// credential and incarnation. Historical revoked/expired brokers and
+    /// worker credentials are excluded so they can be fast-rejected in memory.
+    pub(crate) fn modern_visit_active_broker_candidates(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        mut visit: impl FnMut([u8; 32]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<HumanDiscoveryGeneration> {
+        self.with_modern_read(access, |tx| {
+            let now = chrono::Utc::now();
+            let mut statement = tx.prepare(
+                "SELECT sha256_digest, payload_json FROM workload_bindings ORDER BY sha256_digest LIMIT 65537",
+            )?;
+            let mut broker_stmt =
+                tx.prepare("SELECT payload_json FROM broker_registry_brokers WHERE broker_id=?1")?;
+            let mut rows = statement.query([])?;
+            let mut count = 0usize;
+            while let Some(row) = rows.next()? {
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("human discovery capacity exceeded"))?;
+                anyhow::ensure!(count <= 65536, "human discovery capacity exceeded");
+                let value = row.get_ref(0)?.as_str()?;
+                anyhow::ensure!(
+                    value.len() == 64
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "invalid discovery digest"
+                );
+                let payload_json = row.get_ref(1)?.as_str()?;
+                let binding: crate::workload::WorkloadBinding =
+                    serde_json::from_str(payload_json)?;
+                let crate::workload::WorkloadSubjectV1::Broker {
+                    broker_id,
+                    incarnation_id,
+                } = &binding.subject
+                else {
+                    continue;
+                };
+                if binding.revoked || now >= crate::broker_registry::parse_time(&binding.expires_at)?
+                {
+                    continue;
+                }
+                let Some(broker_json) = broker_stmt
+                    .query_row([broker_id.as_str()], |r| r.get::<_, String>(0))
+                    .optional()?
+                else {
+                    continue;
+                };
+                let broker: crate::broker_registry::BrokerV1 = serde_json::from_str(&broker_json)?;
+                if broker.revoked
+                    || broker.credential_id != binding.credential_id
+                    || broker.incarnation_id != *incarnation_id
+                    || now >= crate::broker_registry::parse_time(&broker.not_after)?
+                {
+                    continue;
+                }
+                let mut digest = [0u8; 32];
+                hex::decode_to_slice(value, &mut digest)?;
+                visit(digest)?;
+            }
+            discovery_generation(tx)
+        })
+    }
     /// Coverage-generation observation only, never a principal or permission.
     pub(crate) fn modern_discovery_generation(
         &self,

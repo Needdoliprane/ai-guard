@@ -16,7 +16,7 @@ use std::{
     sync::Arc,
 };
 use tokio::{
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout_at},
 };
 
@@ -82,6 +82,22 @@ pub(crate) type LookupFuture = Pin<Box<dyn Future<Output = io::Result<Vec<Socket
 /// Name lookup port. Production uses the trusted host's resolver.
 pub(crate) trait HostLookup: Send + Sync {
     fn lookup(&self, name: String, port: u16) -> LookupFuture;
+
+    /// Perform the lookup while retaining the concurrency slot until the
+    /// underlying resolution work finishes, even if the caller times out or
+    /// cancels the outer future.
+    fn lookup_with_slot(
+        &self,
+        name: String,
+        port: u16,
+        slot: OwnedSemaphorePermit,
+    ) -> LookupFuture {
+        let future = self.lookup(name, port);
+        Box::pin(async move {
+            let _slot = slot;
+            future.await
+        })
+    }
 }
 
 /// getaddrinfo through Tokio's blocking pool; no cache of ours.
@@ -89,9 +105,29 @@ pub(crate) struct SystemLookup;
 impl HostLookup for SystemLookup {
     fn lookup(&self, name: String, port: u16) -> LookupFuture {
         Box::pin(async move {
-            Ok(tokio::net::lookup_host((name.as_str(), port))
-                .await?
-                .collect())
+            tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs;
+                Ok((name.as_str(), port).to_socket_addrs()?.collect())
+            })
+            .await
+            .map_err(|_| io::Error::other("host resolver task failed"))?
+        })
+    }
+
+    fn lookup_with_slot(
+        &self,
+        name: String,
+        port: u16,
+        slot: OwnedSemaphorePermit,
+    ) -> LookupFuture {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                use std::net::ToSocketAddrs;
+                Ok((name.as_str(), port).to_socket_addrs()?.collect())
+            })
+            .await
+            .map_err(|_| io::Error::other("host resolver task failed"))?
         })
     }
 }
@@ -214,7 +250,7 @@ impl Resolver {
                 source: ResolutionSource::InternalService,
             });
         }
-        let _slot = self
+        let slot = self
             .slots
             .clone()
             .try_acquire_owned()
@@ -222,7 +258,7 @@ impl Resolver {
         let answer = timeout_at(
             deadline,
             self.lookup
-                .lookup(authority.name().into(), authority.port()),
+                .lookup_with_slot(authority.name().into(), authority.port(), slot),
         )
         .await
         .map_err(|_| ResolveError::Timeout)?

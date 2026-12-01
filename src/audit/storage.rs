@@ -36,7 +36,9 @@ pub(super) fn descriptor_shortage(error: &anyhow::Error) -> bool {
     error.is::<DescriptorShortage>()
 }
 
-/// Typed disk-space exhaustion (`SQLITE_FULL` or OS `ENOSPC`). Never matches
+/// Typed disk-space, file-size, filesystem-quota, or WAL-SHM expansion
+/// exhaustion (`SQLITE_FULL`, `SQLITE_IOERR_WRITE`, `SQLITE_IOERR_FSYNC`,
+/// `SQLITE_IOERR_SHMSIZE`, or OS `ENOSPC` / `EFBIG` / `EDQUOT`). Never matches
 /// formatted error text, generic I/O faults (`EIO`), or corruption codes.
 pub(super) fn disk_full(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -47,11 +49,21 @@ pub(super) fn disk_full(error: &anyhow::Error) -> bool {
                     sqlite,
                     rusqlite::Error::SqliteFailure(code, _)
                         if code.code == rusqlite::ErrorCode::DiskFull
+                            || (code.code == rusqlite::ErrorCode::SystemIoFailure
+                                && matches!(
+                                    code.extended_code,
+                                    rusqlite::ffi::SQLITE_IOERR_WRITE
+                                        | rusqlite::ffi::SQLITE_IOERR_FSYNC
+                                        | rusqlite::ffi::SQLITE_IOERR_SHMSIZE
+                                ))
                 )
             })
-            || cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.raw_os_error() == Some(libc::ENOSPC))
+            || cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.raw_os_error(),
+                    Some(libc::ENOSPC | libc::EFBIG | libc::EDQUOT)
+                )
+            })
     })
 }
 

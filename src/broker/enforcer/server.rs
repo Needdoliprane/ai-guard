@@ -665,7 +665,12 @@ async fn register(
             if admitted.entries.len() >= state.permanent_capacity() {
                 state.recovery_incomplete.store(true, Ordering::SeqCst);
                 if let Some(attempt) = &state.recovery_attempt {
-                    let _ = attempt.try_schedule_legacy(registration);
+                    let arm_id = registration.arm_id().to_owned();
+                    if let Err(error) = attempt.try_schedule_legacy(registration) {
+                        eprintln!(
+                            "broker enforcer: legacy recovery catch-up scheduling failed for arm {arm_id}: {error:?}"
+                        );
+                    }
                 }
                 return Err(EnforcerError::Capacity);
             }
